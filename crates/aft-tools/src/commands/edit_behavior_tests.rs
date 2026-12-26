@@ -297,9 +297,10 @@ fn glob_rollback_keeps_a_later_save_and_names_the_file() {
     assert_eq!(text(&formatted), "export const c = 'oldName';\n");
     assert_eq!(response.data["rollback_succeeded"], false);
     let message = response.data["message"].as_str().unwrap();
+    let checkpoint = response.data["recovery_checkpoint"].as_str().unwrap();
     assert!(
         message.ends_with(&format!(
-            "Affected: {}. Not rolled back, because they no longer hold what the edit wrote: {}",
+            "Affected: {}. Not rolled back, because they no longer hold what the edit wrote: {}; recovery checkpoint: {checkpoint}",
             breaks.display(),
             saved.display()
         )),

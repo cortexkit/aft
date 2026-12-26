@@ -19,7 +19,7 @@ use crate::commands::multi_file::{
 };
 use crate::commands::rollback_outcome::RollbackOutcome;
 use crate::context::AppContext;
-use crate::edit::guarded::ReplacedFiles;
+use crate::edit::guarded::{ReplacedFiles, NOT_OURS};
 use crate::edit::{self, check_edited_file_syntax};
 use crate::format;
 
@@ -854,36 +854,24 @@ fn literal_matches(source: &str, variants: &[Cow<'_, str>]) -> Vec<(usize, usize
     found
 }
 
-/// Undo a glob edit, except in files that changed after it. `written` pairs
-/// each written file with the text the edit left there. Returns the files left
-/// alone; their undo entries stay, so the original is still recoverable. The
-/// caller holds the files' locks and re-reads what it needs afterwards.
+/// Undo a glob edit of `files`, except in the ones that changed after it wrote
+/// them. Returns those, each with the reason. Their undo steps and the
+/// checkpoint stay, so the old text is still recoverable. The caller holds the
+/// files' locks.
 fn roll_back_glob_edit(
     ctx: &AppContext,
     session: &str,
     op_id: &str,
     checkpoint: &str,
-    written: &[(&Path, &str)],
-) -> Result<Vec<String>, String> {
-    let (ours, changed): (Vec<_>, Vec<_>) = written.iter().partition(|(path, left)| {
-        edit::mutation::read_regular_text(path).is_ok_and(|current| current == *left)
-    });
-    let paths: Vec<PathBuf> = ours.iter().map(|(path, _)| path.to_path_buf()).collect();
-    let restored = restore_glob_checkpoint(ctx, session, checkpoint, &paths);
-    delete_glob_checkpoint(ctx, session, checkpoint);
-    restored?;
-    let mut backup = ctx.backup().lock();
-    if changed.is_empty() {
-        backup.discard_operation_entries(session, op_id);
-    } else {
-        for path in &paths {
-            backup.discard_latest_operation_entry_for_path(session, op_id, path);
-        }
+    files: &[&Path],
+    replaced: ReplacedFiles<'_>,
+) -> Vec<(PathBuf, String)> {
+    let left = replaced.restore(|_, _| {});
+    discard_undo_steps_except(ctx, session, op_id, files.iter().copied(), &left);
+    if left.is_empty() {
+        delete_glob_checkpoint(ctx, session, checkpoint);
     }
-    Ok(changed
-        .iter()
-        .map(|(path, _)| path.display().to_string())
-        .collect())
+    left
 }
 
 /// Up to five file names for an error message, then how many more there are.
@@ -895,15 +883,34 @@ fn summarize_files(files: &[String]) -> String {
     }
 }
 
-/// The sentence naming files a rollback left alone, empty when it left none.
-fn not_rolled_back_note(changed: &[String]) -> String {
-    if changed.is_empty() {
+/// What a rollback left behind, and where the old text is: the end of the error
+/// message, empty when every file is back.
+fn not_rolled_back_note(left: &[(PathBuf, String)], checkpoint: &str) -> String {
+    if left.is_empty() {
         return String::new();
     }
-    format!(
-        ". Not rolled back, because they no longer hold what the edit wrote: {}",
-        summarize_files(changed)
-    )
+    let (changed, failed): (Vec<_>, Vec<_>) =
+        left.iter().partition(|(_, reason)| reason == NOT_OURS);
+    let mut note = String::new();
+    if !changed.is_empty() {
+        let changed: Vec<_> = changed
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect();
+        note.push_str(". Not rolled back, because they no longer hold what the edit wrote: ");
+        note.push_str(&summarize_files(&changed));
+    }
+    if !failed.is_empty() {
+        let failed: Vec<_> = failed
+            .iter()
+            .map(|(path, reason)| format!("{} ({reason})", path.display()))
+            .collect();
+        note.push_str(". Rollback failed: ");
+        note.push_str(&summarize_files(&failed));
+    }
+    note.push_str("; recovery checkpoint: ");
+    note.push_str(checkpoint);
+    note
 }
 
 fn handle_glob_edit_match_inner(
@@ -1227,12 +1234,15 @@ fn handle_glob_edit_match_inner(
             &edit.version,
         );
         if let Err(error) = result {
-            let left = replaced.restore(|_, _| {});
-            discard_undo_steps_except(ctx, req.session(), op_id, lock_paths.iter().copied(), &left);
+            let left = roll_back_glob_edit(
+                ctx,
+                req.session(),
+                op_id,
+                &checkpoint_name,
+                &lock_paths,
+                replaced,
+            );
             let outcome = RollbackOutcome::from_left(&left);
-            if outcome.complete() {
-                delete_glob_checkpoint(ctx, req.session(), &checkpoint_name);
-            }
             let message = format!("failed to write {}: {error}", edit.file_str);
             let mut data = serde_json::json!({});
             outcome.append_to(&mut data, &checkpoint_name);
@@ -1264,23 +1274,16 @@ fn handle_glob_edit_match_inner(
     let mut syntax_failures: Vec<String> = Vec::new();
     let mut format_skipped_count: usize = 0;
     let mut format_skip_reasons = std::collections::BTreeSet::new();
-    // The text this edit left in each file formatted so far. It comes from the
-    // formatter's own result, not from reading the file again: an editor may
-    // have saved newer text by then, which a rollback must keep.
-    let mut left: Vec<Cow<'_, str>> = Vec::with_capacity(pending.len());
-    let roll_back = |left: &[Cow<'_, str>]| {
+    let roll_back = |replaced: ReplacedFiles<'_>| {
         let _locks = edit::mutation::lock_files(&lock_paths);
-        let written: Vec<_> = pending
-            .iter()
-            .enumerate()
-            .map(|(index, edit)| {
-                let text = left
-                    .get(index)
-                    .map_or(edit.new_source.as_str(), AsRef::as_ref);
-                (edit.path.as_path(), text)
-            })
-            .collect();
-        roll_back_glob_edit(ctx, req.session(), op_id, &checkpoint_name, &written)
+        roll_back_glob_edit(
+            ctx,
+            req.session(),
+            op_id,
+            &checkpoint_name,
+            &lock_paths,
+            replaced,
+        )
     };
     for edit in &pending {
         let file_str = edit.path.display().to_string();
@@ -1298,13 +1301,15 @@ fn handle_glob_edit_match_inner(
             format_skipped_count += 1;
             format_skip_reasons.insert(reason.clone());
         }
-        left.push(formatted_text.map_or(Cow::Borrowed(edit.new_source.as_str()), Cow::Owned));
+        // The formatter's own result, not the file read again: an editor may
+        // have saved newer text by now, which a rollback must keep.
+        if let Some(text) = formatted_text {
+            replaced.now_holds(&edit.path, text.as_bytes());
+        }
         let syntax = match check_edited_file_syntax(&edit.path) {
             Ok(valid) => valid,
             Err(e) => {
-                let note = roll_back(&left)
-                    .map(|changed| not_rolled_back_note(&changed))
-                    .unwrap_or_default();
+                let note = not_rolled_back_note(&roll_back(replaced), &checkpoint_name);
                 return Response::error(&req.id, e.code(), format!("{e}{note}"));
             }
         };
@@ -1348,7 +1353,7 @@ fn handle_glob_edit_match_inner(
     // batch back to the pre-edit checkpoint. Don't leave the project in a
     // partially-broken state across many files at once.
     if !syntax_failures.is_empty() {
-        let rollback = roll_back(&left);
+        let left = roll_back(replaced);
         // Re-notify LSP so any cached diagnostics for the rolled-back
         // files reflect the restored content, not the broken edits.
         for edit in &pending {
@@ -1356,39 +1361,28 @@ fn handle_glob_edit_match_inner(
                 ctx.lsp_notify_file_changed(&edit.path, &restored);
             }
         }
-        let summary = summarize_files(&syntax_failures);
-        return match rollback {
-            Err(reason) => Response::error_with_data(
-                &req.id,
-                "syntax_invalid",
-                format!(
-                    "edit_match (glob): replacement would leave {} of {} file(s) syntax-invalid; rollback FAILED: {}. Files may be in inconsistent state. Affected: {}",
-                    syntax_failures.len(),
-                    pending.len(),
-                    reason,
-                    summary
-                ),
-                serde_json::json!({ "rollback_succeeded": false }),
+        let mut data = serde_json::json!({ "rollback_succeeded": left.is_empty() });
+        if !left.is_empty() {
+            data["recovery_checkpoint"] = serde_json::json!(checkpoint_name);
+        }
+        return Response::error_with_data(
+            &req.id,
+            "syntax_invalid",
+            format!(
+                "edit_match (glob): replacement would leave {} of {} file(s) syntax-invalid{}. Affected: {}{}",
+                syntax_failures.len(),
+                pending.len(),
+                // Not one file is back if none holds what was written.
+                if left.len() < pending.len() {
+                    "; rolled back"
+                } else {
+                    ""
+                },
+                summarize_files(&syntax_failures),
+                not_rolled_back_note(&left, &checkpoint_name),
             ),
-            Ok(changed) => Response::error_with_data(
-                &req.id,
-                "syntax_invalid",
-                format!(
-                    "edit_match (glob): replacement would leave {} of {} file(s) syntax-invalid{}. Affected: {}{}",
-                    syntax_failures.len(),
-                    pending.len(),
-                    // Not one file is back if none holds what was written.
-                    if changed.len() < pending.len() {
-                        "; rolled back"
-                    } else {
-                        ""
-                    },
-                    summary,
-                    not_rolled_back_note(&changed),
-                ),
-                serde_json::json!({ "rollback_succeeded": changed.is_empty() }),
-            ),
-        };
+            data,
+        );
     }
 
     delete_glob_checkpoint(ctx, req.session(), &checkpoint_name);
@@ -1484,32 +1478,6 @@ mod checkpoint_name_tests {
     }
 }
 
-fn restore_glob_checkpoint(
-    ctx: &AppContext,
-    session: &str,
-    name: &str,
-    paths: &[PathBuf],
-) -> Result<(), String> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    match ctx
-        .checkpoint()
-        .lock()
-        .restore_validated(session, name, paths)
-    {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            crate::slog_warn!(
-                "edit_match glob rollback: failed to restore checkpoint {}: {}",
-                name,
-                e
-            );
-            Err(e.to_string())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1518,7 +1486,7 @@ mod tests {
     use crate::language::StubProvider;
     use crate::protocol::RawRequest;
 
-    use super::{handle_edit_match, restore_glob_checkpoint};
+    use super::handle_edit_match;
 
     #[test]
     fn edit_review_opus_1_undo_skips_failed_append_open() {
@@ -1834,48 +1802,6 @@ mod tests {
             fs::metadata(&outside_file).unwrap().modified().unwrap(),
             outside_modified
         );
-    }
-
-    #[test]
-    fn restore_glob_checkpoint_reports_failures() {
-        // Isolate the checkpoint store's lock-file dir with a per-test
-        // configured storage_dir. This used to mutate the process-global
-        // AFT_CACHE_DIR env var instead, which raced parallel lib tests:
-        // resolve_manifest_dir prefers AFT_CACHE_DIR over configured storage,
-        // so a configure running in another test during this test's window
-        // looked for its artifact-owner manifest in OUR tempdir, found
-        // nothing, and claimed Owner where ReadOnly was expected (the
-        // Windows-CI sibling_clone flake).
-        let cache = tempfile::tempdir().unwrap();
-
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let a = root.join("a.ts");
-        let b = root.join("b.ts");
-        fs::write(&a, "const a = TARGET;\n").unwrap();
-
-        let ctx = crate::test_context(Box::new(StubProvider), Config::default());
-        ctx.checkpoint()
-            .lock()
-            .set_lock_path_for_test(cache.path().join("checkpoint.lock"));
-        let backup = ctx.backup().lock();
-        let checkpoint_name = ctx
-            .checkpoint()
-            .lock()
-            .create(
-                "default",
-                "__edit_match_glob_missing_path__",
-                vec![a.clone()],
-                &backup,
-            )
-            .unwrap()
-            .name;
-        drop(backup);
-
-        let result = restore_glob_checkpoint(&ctx, "default", &checkpoint_name, &[a, b]);
-        ctx.checkpoint().lock().delete("default", &checkpoint_name);
-
-        assert!(result.unwrap_err().contains("file not found"));
     }
 }
 

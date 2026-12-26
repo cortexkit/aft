@@ -104,7 +104,8 @@ fn write_if(
     }
 }
 
-const NOT_OURS: &str = "it no longer holds what AFT wrote, so it was left as it is";
+/// Why a rollback left a file that was changed after the operation wrote it.
+pub const NOT_OURS: &str = "it no longer holds what AFT wrote, so it was left as it is";
 
 /// A written file, and what it takes to put back what was there before.
 struct Replaced<'a> {
@@ -115,18 +116,22 @@ struct Replaced<'a> {
 }
 
 impl Replaced<'_> {
-    fn restore(&self) -> io::Result<()> {
+    /// Whether the path holds what it held before the operation. A failed write
+    /// can leave the old text in place, and two names can lead to one file.
+    fn is_back(&self) -> bool {
         let now = mutation::read_regular(&self.path);
-        let restored = match &self.original {
-            // A failed write can leave the old text in place, and two names can
-            // lead to the same file.
+        match &self.original {
             Some(original) => now.is_ok_and(|now| *now == **original),
             None => now.is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
-        };
-        if restored {
+        }
+    }
+
+    fn restore(&self) -> io::Result<()> {
+        if self.is_back() {
             return Ok(());
         }
         let still_ours = || {
+            mutation::before_last_look(&self.path);
             if holds(&self.path, &self.installed) {
                 Ok(())
             } else {
@@ -211,6 +216,14 @@ impl<'a> ReplacedFiles<'a> {
             .any(|other| identity(&other.path) == Some(file) && holds(path, &other.installed))
     }
 
+    /// Note that the caller changed the file at `path` once more, for example to
+    /// the formatter's result, and that it now holds `installed`.
+    pub fn now_holds(&mut self, path: &Path, installed: &[u8]) {
+        if let Some(file) = self.0.iter_mut().rfind(|file| file.path == path) {
+            file.installed = PathFingerprint::of_bytes(installed);
+        }
+    }
+
     /// Put back every file that still holds what the operation wrote, the last
     /// one first, and call `restored` with its path and content. A file that the
     /// operation created is removed instead. Returns the files that were left,
@@ -224,10 +237,14 @@ impl<'a> ReplacedFiles<'a> {
                         restored(&file.path, original);
                     }
                 }
-                Err(error) => left.push((file.path, error.to_string())),
+                Err(error) => left.push((file, error.to_string())),
             }
         }
-        left
+        // Another name of a file that was left can have put it back since.
+        left.retain(|(file, _)| !file.is_back());
+        left.into_iter()
+            .map(|(file, reason)| (file.path, reason))
+            .collect()
     }
 }
 
