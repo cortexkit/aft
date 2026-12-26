@@ -522,6 +522,8 @@ struct Response {
 struct ResultError {
     code: String,
     class: String,
+    #[serde(default, deserialize_with = "crate::secret::wire::read_reasons")]
+    reason: crate::secret::wire::Reasons,
 }
 
 fn decode_material(text: &str) -> Result<Material, Refusal<'static>> {
@@ -594,6 +596,12 @@ pub fn decode_answer(request: &Request, bytes: &[u8]) -> Result<Answer, Refusal<
             return Err(invalid());
         }
         return match error.code.as_str() {
+            "not_found"
+                if error.reason.not_found
+                    == Some(crate::secret::NotFoundReason::ComputerRemoved) =>
+            {
+                Err(Refusal::SecretComputerRemoved)
+            }
             "not_found" => Ok(Answer::NotFound),
             "ambiguous" => Ok(Answer::Ambiguous),
             "invalid_params" => Err(invalid()),

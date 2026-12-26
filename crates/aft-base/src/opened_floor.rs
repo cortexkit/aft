@@ -111,6 +111,8 @@ pub struct ProtectedAlias {
     protected: Option<PathBuf>,
     opened: PathBuf,
     is_location_unknown: bool,
+    #[cfg(target_os = "linux")]
+    proc_unavailable: bool,
 }
 
 impl ProtectedAlias {
@@ -120,7 +122,7 @@ impl ProtectedAlias {
         self.protected.as_deref()
     }
 
-    /// Whether the file was refused with [`LOCATION_UNKNOWN`].
+    /// Whether the file was refused because its location could not be checked.
     pub fn is_location_unknown(&self) -> bool {
         self.is_location_unknown
     }
@@ -128,6 +130,10 @@ impl ProtectedAlias {
 
 impl std::fmt::Display for ProtectedAlias {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(target_os = "linux")]
+        if self.proc_unavailable {
+            return write!(formatter, "path '{}' can't be checked, because /proc isn't available here. Mount /proc in this container and try again.", self.opened.display());
+        }
         if self.is_location_unknown {
             return formatter.write_str(LOCATION_UNKNOWN);
         }
@@ -149,25 +155,29 @@ pub fn protected_alias(error: &io::Error) -> Option<&ProtectedAlias> {
 }
 
 pub(crate) fn refusal(opened: &Path, protected: Option<PathBuf>) -> io::Error {
-    refusal_because(opened, protected, false)
+    refusal_because(opened, protected, None)
 }
 
-/// The refusal for `opened` with the text [`LOCATION_UNKNOWN`].
-pub(crate) fn location_unknown(opened: &Path) -> io::Error {
-    refusal_because(opened, None, true)
+/// Keep the same path refusal when the system could not tell us the location.
+pub(crate) fn location_unknown(opened: &Path, cause: &io::Error) -> io::Error {
+    refusal_because(opened, None, Some(cause))
 }
 
 fn refusal_because(
     opened: &Path,
     protected: Option<PathBuf>,
-    is_location_unknown: bool,
+    location_error: Option<&io::Error>,
 ) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         ProtectedAlias {
             protected,
             opened: opened.to_path_buf(),
-            is_location_unknown,
+            is_location_unknown: location_error.is_some(),
+            #[cfg(target_os = "linux")]
+            proc_unavailable: location_error
+                .and_then(io::Error::get_ref)
+                .is_some_and(|error| error.is::<crate::opened_location::ProcUnavailable>()),
         },
     )
 }

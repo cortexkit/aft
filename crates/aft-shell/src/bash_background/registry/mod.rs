@@ -718,6 +718,8 @@ pub struct BgTaskSnapshot {
     pub app_launch_blocked: bool,
     #[serde(skip)]
     pub missed_login: Option<super::closed_login::MissedLogin>,
+    #[serde(skip)]
+    pub saved_key_write_refused: bool,
     #[serde(
         rename = "_bash_changed_files",
         skip_serializing_if = "Option::is_none"

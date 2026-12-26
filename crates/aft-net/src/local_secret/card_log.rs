@@ -86,7 +86,9 @@ impl CardEnd {
         match refusal {
             Refusal::SecretNotApproved { .. } => Self::ScopeEnded,
             Refusal::SecretCardLost => Self::RouteClosed,
-            Refusal::SecretApprovalExpired { .. } => Self::Expired,
+            Refusal::SecretApprovalExpired { .. } | Refusal::SudoAnswerTimedOut { .. } => {
+                Self::Expired
+            }
             Refusal::SecretCallerUnverified { .. } | Refusal::SecretProgramNotServed { .. } => {
                 Self::ProcessUnverified
             }
@@ -100,7 +102,9 @@ impl CardEnd {
     /// The cause of a refusal by the vault after the person approved.
     pub fn of_vault(refusal: &Refusal<'_>) -> Self {
         match refusal {
-            Refusal::SecretApprovalUnavailable => Self::VaultUnreachable,
+            Refusal::SecretApprovalUnavailable | Refusal::SecretApprovalUnreachable { .. } => {
+                Self::VaultUnreachable
+            }
             _ => Self::VaultRefused,
         }
     }

@@ -127,6 +127,7 @@ pub(super) fn no_key_sentence(reason: Option<NotFoundReason>) -> &'static str {
         Some(NotFoundReason::NoFonso) => {
             "this command belongs to no Fonso, so nobody can be asked."
         }
+        Some(NotFoundReason::ComputerRemoved) => crate::local_secret::refusal::COMPUTER_REMOVED,
     }
 }
 
@@ -165,7 +166,7 @@ pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String 
         }
         (
             false,
-            Cause::NoKey(Some(NotFoundReason::NoFonso))
+            Cause::NoKey(Some(NotFoundReason::NoFonso | NotFoundReason::ComputerRemoved))
             | Cause::PlainHttp(_)
             | Cause::Declined
             | Cause::Expired,

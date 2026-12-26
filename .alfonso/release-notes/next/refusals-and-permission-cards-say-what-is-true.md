@@ -1,0 +1,1 @@
+- Permission cards explain what you’re allowing. AFT gives clearer reasons for sudo, saved-key, and write refusals, and says when file tools need `/proc`.

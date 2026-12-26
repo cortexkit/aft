@@ -1004,12 +1004,6 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "a process-group check keeps at most 16 members and reports the exact omitted count in live_descendants_omitted; each member's name is shortened with an ellipsis and its arguments are never kept; the record keeps at most 1,024 member identities for recognising the group later and flags when more were found; this is task status detail, not a paginated result list",
     },
     ExclusionEntry {
-        file: "subc/consent.rs",
-        enclosing_item: "scope_reason_path",
-        location_or_primitive: "160-character reason limit, middle path-component elision, repository basename chars().take()",
-        reason: "consent-card display text, not a tool result list; the approved sentence stays intact while its path shows home as ~, keeps the repository basename before ancestor components, and visibly middle-elides a basename only when it alone cannot fit; the request path, scope pattern and stored grant retain the full path",
-    },
-    ExclusionEntry {
         file: "subc/health.rs",
         enclosing_item: "budget_health_metrics_with_limits, fit_health_metrics, group_health_roots, trim_health_root_groups, reduce_health_root_details, gap_largest_ancillary_health_field, compact_health_lsp_preview, enforce_health_hard_limit, abbreviate_health_root, abbreviated_health_path, abbreviated_health_refusal, build_health_diagnostic_rollup_from_actors",
         location_or_primitive: "HEALTH_PROJECT_BUDGET_BYTES, HEALTH_ROOT_GROUP_EXAMPLES truncate, example pop and preview removal, healthy root detail cap and removal, default root counter removal, abnormal root reduction with largest-only overflow prefix, LSP preview clear, cache/root path and free-text caps, v2_family_sweeps and data_store_failed pop, named telemetry gaps under HEALTH_METRICS_BUDGET_BYTES, root and optional gap-id pop under project and reply ceilings",

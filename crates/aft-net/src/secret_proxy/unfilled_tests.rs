@@ -119,7 +119,7 @@ async fn a_name_in_a_header_or_the_target_refuses_the_request() {
 }
 
 /// The vault's reason, the sentence for it, and the ending of a refused request.
-const REASONS: [(NotFoundReason, &str, &str); 3] = [
+const REASONS: [(NotFoundReason, &str, &str); 4] = [
     (
         NotFoundReason::UnknownName,
         "the vault has no key with this name for you.",
@@ -133,6 +133,11 @@ const REASONS: [(NotFoundReason, &str, &str); 3] = [
     (
         NotFoundReason::NoFonso,
         "this command belongs to no Fonso, so nobody can be asked.",
+        "The request wasn't sent.",
+    ),
+    (
+        NotFoundReason::ComputerRemoved,
+        "This computer isn't in the person's CortexKit account any more, so saved keys given for all their computers can't be used here.",
         "The request wasn't sent.",
     ),
 ];

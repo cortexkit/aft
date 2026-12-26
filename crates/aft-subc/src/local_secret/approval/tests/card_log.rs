@@ -183,7 +183,7 @@ fn a_declined_card_is_logged() {
             deposit_sudo(f);
             *f.cards.mode.lock().unwrap() = "decline".into();
         });
-        assert_eq!(result, Err(not_approved(program)));
+        assert_eq!(result, Err(declined(program)));
         assert_line(&lines, program, "declined", "secret_not_approved", "el_1");
     }
 }

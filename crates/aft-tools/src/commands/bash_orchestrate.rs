@@ -1442,6 +1442,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
                 &mut output,
                 snapshot.app_launch_blocked,
                 snapshot.missed_login,
+                snapshot.saved_key_write_refused,
                 None,
             );
             push_line(&mut output, &task_line);
@@ -1460,6 +1461,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
                 &mut output,
                 snapshot.app_launch_blocked,
                 snapshot.missed_login,
+                snapshot.saved_key_write_refused,
                 None,
             );
             push_line(&mut output, &task_line);
@@ -1985,6 +1987,7 @@ mod tests {
             sudo_refusal: None,
             app_launch_blocked: false,
             missed_login: None,
+            saved_key_write_refused: false,
             changed_files: None,
             exit_marker_unavailable: None,
             info: BgTaskInfo {
@@ -2067,6 +2070,19 @@ mod tests {
         assert!(output.contains(&format!("{NOTICE}\n[task bash-test]")));
         crate::commands::bash_status::append_ending_notices(&mut snapshot);
         assert_eq!(snapshot.output_preview, format!("command output\n{NOTICE}"));
+    }
+
+    #[test]
+    fn saved_key_write_notice_renders_once_in_foreground_and_status() {
+        const LINE: &str = "This command names a saved key, so it ran in a closed sandbox that may write in fewer places than other commands: mainly the project's folder and its own temporary folder.";
+        let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
+        snapshot.saved_key_write_refused = true;
+        let foreground = foreground_result_response("refused", snapshot.clone());
+        let output = foreground.data["output"].as_str().unwrap();
+        assert_eq!(output.matches(LINE).count(), 1);
+        assert!(output.contains(&format!("{LINE}\n[task bash-test]")));
+        crate::commands::bash_status::append_ending_notices(&mut snapshot);
+        assert_eq!(snapshot.output_preview, format!("command output\n{LINE}"));
     }
 
     #[test]

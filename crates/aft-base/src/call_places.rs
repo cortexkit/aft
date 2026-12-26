@@ -191,7 +191,7 @@ pub fn check_opened(named: &Path, file: &File) -> io::Result<()> {
         // The name led to another file meanwhile.
         Err(error) if crate::opened_floor::protected_alias(&error).is_some() => Err(error),
         Ok(_) => Err(refused(named)),
-        Err(_) => Err(crate::opened_floor::location_unknown(named)),
+        Err(error) => Err(crate::opened_floor::location_unknown(named, &error)),
     }
 }
 
@@ -201,7 +201,7 @@ pub fn check_member(real: &Path, file: &File) -> io::Result<()> {
     #[cfg(windows)]
     {
         let location = crate::task_temp_reads::opened_location_as(file, real)
-            .map_err(|_| crate::opened_floor::location_unknown(real))?;
+            .map_err(|error| crate::opened_floor::location_unknown(real, &error))?;
         if plain(&location) != plain(real) {
             return Err(refused(real));
         }

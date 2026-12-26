@@ -459,6 +459,12 @@ pub struct PersistedTask {
     /// Decided once, when the command ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed_login: Option<super::closed_login::MissedLogin>,
+    /// The launch used a strict sandbox because the command named a saved key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_confines_saved_keys: bool,
+    /// The command with a saved key failed and reported a refused write.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_key_write_refused: bool,
     /// AFT's lines about saved keys that the command's requests named and didn't
     /// get. The proxy that counted them stops with the command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -840,6 +846,8 @@ impl PersistedTask {
             app_launch_blocked: false,
             closed_logins: None,
             missed_login: None,
+            sandbox_confines_saved_keys: false,
+            saved_key_write_refused: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
             sandbox_temp_dir: None,
@@ -1048,6 +1056,8 @@ impl From<BashTaskRow> for PersistedTask {
             app_launch_blocked: false,
             closed_logins: None,
             missed_login: None,
+            sandbox_confines_saved_keys: false,
+            saved_key_write_refused: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
             sandbox_temp_dir: None,

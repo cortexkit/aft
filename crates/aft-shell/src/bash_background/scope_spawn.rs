@@ -12,6 +12,10 @@ pub(super) fn attach_sandbox_metadata(metadata: &mut PersistedTask, spawn_plan: 
     metadata.sandbox_native = spawn_plan.is_native_launcher();
     metadata.app_launch_denied = spawn_plan.enforced_level().is_some();
     metadata.sandbox_temp_dir = spawn_plan.temp_dir().map(Path::to_path_buf);
+    #[cfg(unix)]
+    {
+        metadata.sandbox_confines_saved_keys = spawn_plan.confines_saved_keys();
+    }
 }
 
 pub(super) fn write_unenforced_sandbox_warning(

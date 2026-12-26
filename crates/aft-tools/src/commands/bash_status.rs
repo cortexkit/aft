@@ -569,6 +569,7 @@ pub(crate) fn append_ending_notices(
         &mut snapshot.output_preview,
         snapshot.app_launch_blocked,
         snapshot.missed_login,
+        snapshot.saved_key_write_refused,
         trailer.as_deref(),
     );
 }
