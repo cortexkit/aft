@@ -653,7 +653,9 @@ fn linux_support_status(
         "partially_enforced": partially_enforced,
         "signal_scope": signal_scope_label(signal_scope_enforced),
         "signal_scope_profile": "worker",
-        "unenforced": unenforced
+        "unenforced": unenforced,
+        "local_sockets_refused_call":
+            aft::sandbox_spawn::native_profile::service_calls::refused_call(),
     });
     if let bubblewrap_probe::Bubblewrap::Failed(detail) = bubblewrap {
         status["bubblewrap_error"] = detail.as_str().into();
@@ -740,6 +742,10 @@ mod tests {
             assert_eq!(status["bubblewrap"], "missing");
             assert_eq!(status["signal_scope"], "not_enforced");
             assert_eq!(status["signal_scope_profile"], "worker");
+            assert_eq!(
+                status.get("local_sockets_refused_call"),
+                Some(&serde_json::Value::Null)
+            );
             assert!(status["unenforced"]
                 .as_array()
                 .unwrap()

@@ -37,6 +37,8 @@ struct Probe {
     landlock_unavailable: bool,
     /// `None` when bubblewrap works, or failed in a way AFT has no advice for.
     bubblewrap: Option<Problem>,
+    /// Without bubblewrap, commands reach only the local sockets that AFT lists.
+    socket_list: bool,
 }
 
 /// The findings for this computer. Nothing is run when the sandbox is off.
@@ -103,7 +105,7 @@ fn findings(
         found.push(landlock_unavailable_finding());
     }
     if let Some(problem) = probe.bubblewrap {
-        found.extend(describe(problem, system()));
+        found.extend(describe(problem, system(), probe.socket_list));
     }
     found
 }
@@ -150,11 +152,16 @@ fn sandbox_is_off(settings: Option<&str>) -> bool {
     profile.head == Off && profile.worker == Off
 }
 
+/// What a command can do without bubblewrap where it reaches every local socket.
+const OPEN: &str = "A command can start programs outside its limits. So it can also reach your saved keys and passwords, and CortexKit's own files.";
+/// The same where it reaches only the sockets that AFT lists.
+const LISTED: &str = OPEN;
+
 /// The doctor protocol allows 200 characters and one line for each finding, so the text
 /// is split at its sentences, in reading order. All parts are warnings, because
 /// `ck doctor` only counts findings of a lower severity. It also ends each text
 /// with a full stop, which the backticks keep apart from a command.
-fn describe(problem: Problem, system: System) -> Vec<Finding> {
+fn describe(problem: Problem, system: System, socket_list: bool) -> Vec<Finding> {
     let command = match problem {
         Problem::TooOld => None,
         _ if system.restricted_ubuntu => Some(UBUNTU_COMMAND),
@@ -205,7 +212,7 @@ fn describe(problem: Problem, system: System) -> Vec<Finding> {
         super::finding(
             "sandbox.weaker_effect",
             Severity::Warning,
-            "A command can start programs outside its limits. So it can also reach your saved keys and passwords, and CortexKit's own files.",
+            if socket_list { LISTED } else { OPEN },
             Vec::new(),
         ),
     ];
@@ -262,9 +269,12 @@ fn parse_support(json: &str) -> Option<Probe> {
         _ => None,
     };
     let landlock_unavailable = support["landlock_abi"].as_str() == Some("unsupported");
+    // A launcher that doesn't answer this has no list.
+    let socket_list = support.get("local_sockets_refused_call") == Some(&serde_json::Value::Null);
     Some(Probe {
         landlock_unavailable,
         bubblewrap,
+        socket_list,
     })
 }
 
@@ -332,6 +342,7 @@ mod tests {
         Probe {
             landlock_unavailable,
             bubblewrap,
+            socket_list: false,
         }
     }
 
@@ -506,7 +517,7 @@ mod tests {
             (Problem::Blocked, "user_namespaces_blocked"),
             (Problem::TooOld, "bubblewrap_too_old"),
         ] {
-            let findings = describe(problem, System::default());
+            let findings = describe(problem, System::default(), false);
             assert_eq!(findings[0].evidence()[0].name(), "reason");
             assert_eq!(
                 findings[0].evidence()[0].value(),
@@ -562,6 +573,19 @@ mod tests {
                     Some(probe_of(landlock_unavailable, problem))
                 );
             }
+        }
+        for (refused, socket_list) in [
+            (serde_json::Value::Null, true),
+            ("pidfd_getfd".into(), false),
+        ] {
+            let json = serde_json::json!({
+                "bubblewrap": "missing", "landlock_abi": "V7",
+                "local_sockets_refused_call": refused,
+            });
+            let probe = parse_support(&json.to_string()).unwrap();
+            assert_eq!(probe.socket_list, socket_list);
+            let effect = &describe(Problem::Missing, System::default(), probe.socket_list)[1];
+            assert_eq!(effect.summary(), if socket_list { LISTED } else { EFFECT });
         }
         assert_eq!(parse_support("not json"), None);
         assert_eq!(parse_support("{}"), None);

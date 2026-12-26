@@ -50,6 +50,7 @@ fn hooks<'a>(profile: &'a SandboxProfile, no_search_dirs: Vec<PathBuf>) -> Outer
         profile,
         no_search_dirs,
         fell_back: false,
+        refused_call: None,
         error: None,
         reports: ReportSink::default(),
         inner_report_fd: None,
@@ -217,6 +218,22 @@ fn the_list_of_local_sockets_is_reported_and_closes_the_session_bus() {
         assert!(!lines[0].contains("session_dbus_keyring"), "{lines:?}");
         assert_eq!(lines[1..], ["sandbox-launch: local_sockets=served"]);
     }
+    // Where the computer allows no list, the line stands beside the open bus.
+    let aft = profile(root.path(), SandboxMode::Standard, true);
+    let mut hooks = hooks(&aft, Vec::new());
+    hooks.refused_call = Some("pidfd_getfd");
+    hooks.report(&LaunchEvent::LandlockReport {
+        profile: &translated(&aft),
+        effective_abi: 6,
+        required_abi: 1,
+        unenforced: &["app_launch".to_string()],
+    });
+    let lines = hooks.reports.lines();
+    assert!(lines[0].contains("session_dbus_keyring"), "{lines:?}");
+    assert_eq!(
+        lines[1..],
+        ["sandbox-launch: local_sockets=unavailable reason=pidfd_getfd"]
+    );
     assert!(reports::local_sockets_line(false).contains("local_sockets=closed (kernel.yama"));
 }
 
