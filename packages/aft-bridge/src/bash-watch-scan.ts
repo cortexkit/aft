@@ -9,6 +9,7 @@ import { isTerminalStatus } from "./bash-format.js";
 import {
   BashOutputPageDecoder,
   OUTPUT_DROPPED_SCAN_INCOMPLETE_TEXT,
+  originalByteOffset,
   REGEX_WINDOW_SCAN_INCOMPLETE_TEXT,
 } from "./bash-output-page.js";
 
@@ -71,10 +72,10 @@ export function scanIncompleteText(waited: BashStatusWaited): string {
     .join("");
 }
 
-/** One stream's position in its capture and the scanned text a later match may still need. */
+/** One stream's position in its capture and the scanned bytes a later match may still need. */
 class StreamScan {
-  text = "";
-  /** Byte offset in the capture where `text` starts. */
+  bytes: Buffer = Buffer.alloc(0);
+  /** Byte offset in the capture where `bytes` starts. */
   baseOffset = 0;
   /**
    * The character just before a trimmed regex window. It is sent with the text
@@ -85,7 +86,7 @@ class StreamScan {
   /** Byte offset in the capture where the next page starts. */
   cursor = 0;
   hasMore = false;
-  /** A regex match reached the end of `text` while more output was to be read. */
+  /** A regex match reached the end of the decoded window while more output was to be read. */
   held = false;
   /** The output limit removed bytes that this scan had not read. */
   outputDropped = false;
@@ -104,45 +105,44 @@ class StreamScan {
     this.removed = removed;
     const requested = this.cursor;
     if (requested < shift) {
-      // What follows the gap must not be joined to the text before it.
+      // What follows the gap must not be joined to the bytes before it.
       this.outputDropped = true;
-      this.text = "";
+      this.bytes = Buffer.alloc(0);
       this.context = "";
       this.held = false;
       this.cursor = 0;
     } else {
       // Read the start of a character split across the page edge again.
       this.cursor = Math.max(0, requested - shift - this.decoder.pendingBytes);
-      this.dropLeadingText(shift - this.baseOffset);
+      if (shift > this.baseOffset) {
+        this.context = "";
+        this.dropLeadingBytes(shift - this.baseOffset);
+      }
       this.baseOffset -= shift;
     }
     this.decoder = new BashOutputPageDecoder();
     return this.cursor === requested;
   }
 
-  /** Cuts the text to what a match continuing on the next page can need. */
-  trim(pattern: BashWaitPattern): boolean {
-    const keepFrom =
-      pattern.kind === "substring"
-        ? substringKeepStart(this.text, pattern.value)
-        : regexKeepStart(this.text);
-    if (keepFrom <= 0) return false;
-    if (pattern.kind === "regex") this.context = characterBefore(this.text, keepFrom);
-    this.baseOffset += Buffer.byteLength(this.text.slice(0, keepFrom), "utf8");
-    this.text = this.text.slice(keepFrom);
+  /** Keeps just enough scanned output to find a match continuing on the next page. */
+  trim(literal: Buffer | undefined): boolean {
+    if (literal !== undefined) {
+      const overlap = Math.max(0, literal.length - 1);
+      if (this.bytes.length > overlap) this.dropLeadingBytes(this.bytes.length - overlap);
+      return false;
+    }
+    const text = this.bytes.toString("utf8");
+    const textLength = Buffer.byteLength(text, "utf8");
+    const keepFrom = regexKeepStart(text, textLength);
+    if (keepFrom === 0) return false;
+    this.context = characterBefore(text, keepFrom);
+    const prefixLength = Buffer.byteLength(text.slice(0, keepFrom), "utf8");
+    this.dropLeadingBytes(originalByteOffset(this.bytes, prefixLength, textLength));
     return true;
   }
 
-  /** Forgets text that no longer has an offset in the shortened capture. */
-  private dropLeadingText(bytes: number): void {
-    if (bytes <= 0) return;
-    this.context = "";
-    let kept = Buffer.from(this.text, "utf8").subarray(bytes);
-    while (kept.length > 0 && (kept.readUInt8(0) & 0xc0) === 0x80) {
-      kept = kept.subarray(1);
-      bytes++;
-    }
-    this.text = kept.toString("utf8");
+  private dropLeadingBytes(bytes: number): void {
+    this.bytes = this.bytes.subarray(bytes);
     this.baseOffset += bytes;
   }
 }
@@ -151,13 +151,21 @@ class StreamScan {
 export class BashWatchScan {
   private readonly output = new StreamScan();
   private readonly stderr = new StreamScan();
+  private readonly pattern:
+    | { kind: "substring"; value: string; bytes: Buffer }
+    | { kind: "regex"; source: string };
   /** Text was cut from the regex window and then more output was scanned. */
   private windowDropped = false;
 
   constructor(
-    private readonly pattern: BashWaitPattern,
+    pattern: BashWaitPattern,
     private readonly matchRegex: BashRegexMatcher,
-  ) {}
+  ) {
+    this.pattern =
+      pattern.kind === "substring"
+        ? { ...pattern, bytes: Buffer.from(pattern.value, "utf8") }
+        : pattern;
+  }
 
   /** Rejects an invalid regex before the watch starts to wait. */
   async validate(): Promise<void> {
@@ -215,59 +223,46 @@ export class BashWatchScan {
       return undefined;
     }
 
-    // A stream really ends only when its task has exited and no captured
-    // bytes remain; only then may a held-back partial character be flushed.
-    const ended = isTerminalStatus(data.status) && !scan.hasMore;
-    const chunk = scan.decoder.decode(bytes, scan.cursor, ended);
+    // Regex needs whole characters, even across pages. A literal can search
+    // the original bytes as soon as they arrive.
+    const literal = this.pattern.kind === "substring" ? this.pattern.bytes : undefined;
+    const chunk =
+      literal === undefined
+        ? scan.decoder.completeBytes(
+            bytes,
+            scan.cursor,
+            isTerminalStatus(data.status) && !scan.hasMore,
+          )
+        : { bytes, baseOffset: scan.cursor };
     const next = data[`${name}_next_offset`];
     scan.cursor = typeof next === "number" ? next : scan.cursor + bytes.length;
 
-    // A held match is checked again once its stream is known to end there.
-    if (chunk.text === "" && !(scan.held && !scan.hasMore)) return undefined;
+    // A held match is checked again when new text arrives or no bytes follow it.
+    const moreText = scan.hasMore || scan.decoder.pendingBytes > 0;
+    if (chunk.bytes.length === 0 && !(scan.held && !moreText)) return undefined;
     scan.held = false;
-    if (chunk.text !== "") {
+    if (chunk.bytes.length > 0) {
       // Trimmed only now, so a match of up to the window's size that ends on
       // this page is still whole.
-      const trimmed = scan.trim(this.pattern);
-      if (trimmed && this.pattern.kind === "regex") this.windowDropped = true;
-      if (scan.text === "") scan.baseOffset = chunk.baseOffset;
-      scan.text += chunk.text;
+      if (scan.trim(literal)) this.windowDropped = true;
+      if (scan.bytes.length === 0) scan.baseOffset = chunk.baseOffset;
+      scan.bytes = scan.bytes.length === 0 ? chunk.bytes : Buffer.concat([scan.bytes, chunk.bytes]);
     }
 
-    const found = await this.find(scan);
-    if (!found) return undefined;
-    // A page ends where the read stopped, not where the output ends. A regex
-    // match reaching the end of the text may depend on what follows ($, \z,
-    // \b, a greedy repeat), so it waits for the next page. A literal is
-    // complete once its bytes are in.
-    if (
-      this.pattern.kind === "regex" &&
-      scan.hasMore &&
-      found.byteOffset + Buffer.byteLength(found.text, "utf8") ===
-        Buffer.byteLength(scan.text, "utf8")
-    ) {
-      scan.held = true;
-      return undefined;
-    }
-    return { match: found.text, match_offset: scan.baseOffset + found.byteOffset };
+    return this.find(scan, moreText);
   }
 
-  /** The first match in the scanned text, with its byte offset in that text. */
-  private async find(scan: StreamScan): Promise<{ text: string; byteOffset: number } | undefined> {
+  private async find(scan: StreamScan, moreText: boolean): Promise<BashWatchMatch | undefined> {
     if (this.pattern.kind === "substring") {
-      const index = scan.text.indexOf(this.pattern.value);
+      const index = scan.bytes.indexOf(this.pattern.bytes);
       if (index < 0) return undefined;
-      return {
-        text: this.pattern.value,
-        byteOffset: Buffer.byteLength(scan.text.slice(0, index), "utf8"),
-      };
+      return { match: this.pattern.value, match_offset: scan.baseOffset + index };
     }
     const pattern = this.pattern.source;
+    const text = scan.bytes.toString("utf8");
     const start = Buffer.byteLength(scan.context, "utf8");
     const reply = await this.matchRegex(
-      start === 0
-        ? { pattern, text: scan.text }
-        : { pattern, text: scan.context + scan.text, start },
+      start === 0 ? { pattern, text } : { pattern, text: scan.context + text, start },
     );
     if (reply.matched !== true) return undefined;
     // An engine without `start` searches from the beginning of the text, so a
@@ -276,22 +271,25 @@ export class BashWatchScan {
     const reported = Number(reply.match_offset ?? 0);
     const offset = Number.isFinite(reported) && reported >= 0 ? reported : 0;
     if (offset < start) return undefined;
+    const match = typeof reply.match_text === "string" ? reply.match_text : "";
+    const textLength = Buffer.byteLength(text, "utf8");
+    const decodedOffset = offset - start;
+    if (decodedOffset > textLength) return undefined;
+    // A regex match at the end of the decoded window may depend on what follows
+    // ($, \z, \b, a greedy repeat), so wait if there are more bytes to decode.
+    if (moreText && decodedOffset + Buffer.byteLength(match, "utf8") === textLength) {
+      scan.held = true;
+      return undefined;
+    }
     return {
-      text: typeof reply.match_text === "string" ? reply.match_text : "",
-      byteOffset: offset - start,
+      match,
+      match_offset: scan.baseOffset + originalByteOffset(scan.bytes, decodedOffset, textLength),
     };
   }
 }
 
-/** Where the last characters start that could begin a match of `pattern`. */
-function substringKeepStart(text: string, pattern: string): number {
-  const start = Math.max(0, text.length - Math.max(0, pattern.length - 1));
-  // Half a character has no byte length of its own, so keep the whole pair.
-  return splitsSurrogatePair(text, start) ? start - 1 : start;
-}
-
-function regexKeepStart(text: string): number {
-  if (Buffer.byteLength(text, "utf8") <= REGEX_SCAN_WINDOW_BYTES) return 0;
+function regexKeepStart(text: string, textLength: number): number {
+  if (textLength <= REGEX_SCAN_WINDOW_BYTES) return 0;
 
   let low = 0;
   let high = text.length;

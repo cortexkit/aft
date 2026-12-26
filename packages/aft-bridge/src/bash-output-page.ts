@@ -48,6 +48,16 @@ export class BashOutputPageDecoder {
   }
 
   decode(bytes: Buffer, offset: number, end: boolean): { text: string; baseOffset: number } {
+    const complete = this.completeBytes(bytes, offset, end);
+    return { text: complete.bytes.toString("utf8"), baseOffset: complete.baseOffset };
+  }
+
+  /** Returns the same complete prefix as `decode` without losing the original bytes. */
+  completeBytes(
+    bytes: Buffer,
+    offset: number,
+    end: boolean,
+  ): { bytes: Buffer; baseOffset: number } {
     const contiguous =
       this.pending.length > 0 && offset === this.pendingOffset + this.pending.length;
     const baseOffset = contiguous ? this.pendingOffset : offset;
@@ -56,7 +66,7 @@ export class BashOutputPageDecoder {
     // Copy the at-most-three-byte carry instead of retaining a whole page's backing buffer.
     this.pending = Buffer.from(combined.subarray(cut));
     this.pendingOffset = baseOffset + cut;
-    return { text: combined.subarray(0, cut).toString("utf8"), baseOffset };
+    return { bytes: combined.subarray(0, cut), baseOffset };
   }
 }
 
@@ -72,28 +82,53 @@ function completePrefixLength(bytes: Buffer): number {
   for (let count = 0; count < 3 && lead > 0 && (bytes.readUInt8(lead) & 0xc0) === 0x80; count++) {
     lead--;
   }
-  const first = bytes.readUInt8(lead);
-  const width =
-    first >= 0xc2 && first <= 0xdf
-      ? 2
-      : first >= 0xe0 && first <= 0xef
-        ? 3
-        : first >= 0xf0 && first <= 0xf4
-          ? 4
-          : 0;
+  const width = utf8Width(bytes.readUInt8(lead));
   const available = bytes.length - lead;
-  if (width === 0 || available >= width) return bytes.length;
-  for (let index = lead + 1; index < bytes.length; index++) {
-    if ((bytes.readUInt8(index) & 0xc0) !== 0x80) return bytes.length;
+  return available < width && utf8PrefixWidth(bytes, lead, width) === available
+    ? lead
+    : bytes.length;
+}
+
+/** Maps a character boundary in the decoded text back to the original capture bytes. */
+export function originalByteOffset(bytes: Buffer, offset: number, decodedLength: number): number {
+  // Lossy decoding cannot shorten the byte length: each replacement takes three
+  // bytes and replaces at most three. Equal lengths need no offset adjustment.
+  if (decodedLength === bytes.length) return offset;
+  let decoded = 0;
+  let raw = 0;
+  while (decoded < offset) {
+    const width = utf8Width(bytes.readUInt8(raw));
+    const consumed = utf8PrefixWidth(bytes, raw, width);
+    decoded += width === consumed ? width : 3;
+    raw += consumed;
   }
-  const second = bytes[lead + 1];
-  if (
-    second !== undefined &&
-    ((first === 0xe0 && second < 0xa0) ||
-      (first === 0xed && second >= 0xa0) ||
-      (first === 0xf0 && second < 0x90) ||
-      (first === 0xf4 && second >= 0x90))
-  )
-    return bytes.length;
-  return lead;
+  return raw;
+}
+
+function utf8Width(first: number): number {
+  if (first < 0x80) return 1;
+  if (first >= 0xc2 && first <= 0xdf) return 2;
+  if (first >= 0xe0 && first <= 0xef) return 3;
+  if (first >= 0xf0 && first <= 0xf4) return 4;
+  return 0;
+}
+
+/** A malformed sequence consumes only the prefix that could have made one valid character. */
+function utf8PrefixWidth(bytes: Buffer, lead: number, width: number): number {
+  if (width <= 1) return 1;
+  const first = bytes.readUInt8(lead);
+  let count = 1;
+  for (; count < width && lead + count < bytes.length; count++) {
+    const byte = bytes.readUInt8(lead + count);
+    if ((byte & 0xc0) !== 0x80) break;
+    if (
+      count === 1 &&
+      ((first === 0xe0 && byte < 0xa0) ||
+        (first === 0xed && byte >= 0xa0) ||
+        (first === 0xf0 && byte < 0x90) ||
+        (first === 0xf4 && byte >= 0x90))
+    )
+      break;
+  }
+  return count;
 }
