@@ -63,6 +63,12 @@ pub struct RouteIdentityData {
     pub run_owner: Option<Arc<codemode::RunOwner>>,
 }
 
+impl RouteIdentityData {
+    pub(super) fn log_session(&self) -> log_ctx::SessionContext {
+        log_ctx::SessionContext::new(self.session.clone(), Some(&self.harness))
+    }
+}
+
 impl Deref for RouteIdentity {
     type Target = RouteIdentityData;
 

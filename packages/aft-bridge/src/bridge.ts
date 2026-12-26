@@ -200,24 +200,14 @@ export function __setBinaryFingerprintForTests(impl: BinaryFingerprintReader | n
  * Compare two semver version strings (major.minor.patch plus pre-release).
  * Returns: negative if a < b, 0 if equal, positive if a > b.
  */
-/**
- * Re-tag a single stderr line forwarded from the `aft` child process.
- *
- * env_logger in `aft` emits each log line with an outer `[aft]` or `[aft-lsp]`
- * tag based on log target. The plugin logger then wraps those lines with its
- * own `[aft-plugin]` outer tag. We must NOT add a second `[aft]` here when
- * the line is already tagged, or LSP errors end up rendered as
- * `[aft-plugin] [aft] [aft-lsp] [aft] ...` (the v0.19.0 doubled-prefix bug).
- *
- * Rule:
- * - Already starts with `[aft]` or `[aft-<word>]` → leave as-is.
- * - Untagged (rare child-library output, panics, etc.) → prepend `[aft]`.
- *
- * Exported for unit testing; production callers use it inside the stderr
- * `on("data")` handler in `BinaryBridge.spawn`.
- */
+const FLEET_STDERR_HEAD =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z (TRACE|DEBUG|INFO|WARN|ERROR) {1,2}aft(?:\.lsp)?:(?: |$)/;
+const LEGACY_STDERR_HEAD =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z \[aft(?:-lsp)?\] (INFO|WARN|ERROR|DEBUG) /;
+
+/** Identify bare child stderr without adding another tag to a native record. */
 export function tagStderrLine(line: string): string {
-  return /^\[aft(-\w+)?\] /.test(line) ? line : `[aft] ${line}`;
+  return /^\[aft(-\w+)?\] /.test(line) || FLEET_STDERR_HEAD.test(line) ? line : `[aft] ${line}`;
 }
 
 const BENIGN_CPUINFO_PROC_CPUINFO_PARSE_FAILURE =
@@ -2162,14 +2152,11 @@ export class BinaryBridge implements AftProjectTransport {
     if (!line || !shouldSurfaceStderrLine(line)) return;
     const tagged = tagStderrLine(line);
     // Only the engine's own formatter supplies a trustworthy severity prefix.
-    const level =
-      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z \[aft(?:-lsp)?\] (INFO|WARN|ERROR|DEBUG) /.exec(
-        line,
-      )?.[1];
+    const level = (FLEET_STDERR_HEAD.exec(line) ?? LEGACY_STDERR_HEAD.exec(line))?.[1];
     const meta: LogMeta | undefined = level ? { engineRecord: true } : undefined;
     if (level === "WARN") this.warnVia(tagged, meta);
     else if (level === "ERROR") this.errorVia(tagged, meta);
-    else if (level === "DEBUG") this.debugVia(tagged, meta);
+    else if (level === "DEBUG" || level === "TRACE") this.debugVia(tagged, meta);
     else this.logVia(tagged, meta);
     this.pushStderrLine(tagged);
   }

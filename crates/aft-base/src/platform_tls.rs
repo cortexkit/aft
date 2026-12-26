@@ -8,9 +8,6 @@
 use std::sync::{Arc, OnceLock};
 
 use rustls::ClientConfig;
-use tracing::field::{Field, Visit};
-use tracing::span;
-use tracing::subscriber::Interest;
 
 static CLIENT_CONFIG: OnceLock<Result<ClientConfig, String>> = OnceLock::new();
 
@@ -72,73 +69,6 @@ fn shared_client(
         .clone()
 }
 
-/// Write what `cortexkit_tls` reports to AFT's log: that the computer's list
-/// couldn't be read, or that it was needed. The crate reports through
-/// `tracing`, which nothing else in AFT listens to. Call it once, where the
-/// process sets up its logger.
-pub(crate) fn log_certificate_events() {
-    let _ = tracing::subscriber::set_global_default(CertificateEvents);
-}
-
-const EVENT_TARGET: &str = "cortexkit_tls";
-
-/// Takes the events of `cortexkit_tls` and refuses those of every other crate,
-/// so AFT's log doesn't fill up with their `tracing` output.
-struct CertificateEvents;
-
-impl tracing::Subscriber for CertificateEvents {
-    fn register_callsite(&self, metadata: &'static tracing::Metadata<'static>) -> Interest {
-        if self.enabled(metadata) {
-            Interest::always()
-        } else {
-            Interest::never()
-        }
-    }
-
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.is_event()
-            && *metadata.level() <= tracing::Level::INFO
-            && metadata
-                .target()
-                .strip_prefix(EVENT_TARGET)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
-    }
-
-    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-        Some(tracing::level_filters::LevelFilter::INFO)
-    }
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut message = Message::default();
-        event.record(&mut message);
-        if *event.metadata().level() == tracing::Level::INFO {
-            crate::logging::emit_slog_info(EVENT_TARGET, message.0);
-        } else {
-            crate::logging::emit_slog_warn(EVENT_TARGET, message.0);
-        }
-    }
-
-    // `enabled` refuses every span, so none of these is ever called for one.
-    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-        span::Id::from_u64(1)
-    }
-    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-    fn enter(&self, _: &span::Id) {}
-    fn exit(&self, _: &span::Id) {}
-}
-
-#[derive(Default)]
-struct Message(String);
-
-impl Visit for Message {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.0 = format!("{value:?}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,19 +82,5 @@ mod tests {
         assert!(groups
             .iter()
             .any(|group| group.name() == NamedGroup::X25519));
-    }
-
-    #[test]
-    fn only_certificate_events_reach_the_log() {
-        let ((), lines) = crate::logging::capture_log_lines(|| {
-            tracing::subscriber::with_default(CertificateEvents, || {
-                tracing::warn!(target: "cortexkit_tls::computer_list", "not read: {}", "why");
-                tracing::info!(target: "cortexkit_tls", "used");
-                tracing::debug!(target: "cortexkit_tls", "detail");
-                tracing::error!(target: "cortexkit_tls_other", "another crate");
-                tracing::error!(target: "ort", "another crate");
-            });
-        });
-        assert_eq!(lines, ["WARN not read: why", "INFO used"]);
     }
 }

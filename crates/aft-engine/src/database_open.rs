@@ -71,7 +71,7 @@ mod tests {
                 epoch: 1,
                 canonical_cache_root: dir.path().into(),
                 storage_root: dir.path().into(),
-                session_id: "session".into(),
+                session: crate::log_ctx::SessionContext::new("session".into(), None),
                 committed_at: Instant::now(),
                 dispatched_at: None,
             });
@@ -101,7 +101,7 @@ pub(crate) struct DatabaseOpenRequest {
     pub(crate) epoch: u64,
     pub(crate) canonical_cache_root: PathBuf,
     pub(crate) storage_root: PathBuf,
-    pub(crate) session_id: String,
+    pub(crate) session: crate::log_ctx::SessionContext,
     /// When the configure committed and marked persistence as initializing.
     pub(crate) committed_at: Instant,
     /// When the bind acknowledgement was sent and the open was handed to the
@@ -250,7 +250,7 @@ pub fn run_staged_open(ctx: &AppContext, runner: DatabaseOpenRunner, wait_for_in
         let started_at = Instant::now();
         #[cfg(feature = "test-support")]
         let recorded = record_open_started_for_test(&request, runner, started_at);
-        crate::log_ctx::with_session(Some(request.session_id.clone()), || {
+        crate::log_ctx::with_context(Some(request.session.clone()), || {
             let open = crate::runtime_drain::configure::command_hooks()
                 .and_then(|hooks| hooks.database_open);
             let report = match open {

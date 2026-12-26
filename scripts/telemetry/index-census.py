@@ -80,7 +80,9 @@ ROOT_SESSION_RE = re.compile(r"\broot=(?P<root>\S+)\s+session=(?P<session>\S+)")
 # Exact sample: 2026-09-02T04:08:47Z [aft] [ses___default__] project root set: /Users/ufukaltinok/Work/Projects/CortexKit/anthropic-auth
 PROJECT_ROOT_RE = re.compile(r"project root set: (?P<root>\S+)")
 SESSION_RE = re.compile(r"\[(?P<session>ses_[^\]]+)\]")
-TIMESTAMP_RE = re.compile(r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)")
+FLEET_HEAD_RE = re.compile(r"^\S+ (?:TRACE|DEBUG|INFO|WARN|ERROR) {1,2}aft(?:\.lsp)?: ")
+FLEET_SESSION_RE = re.compile(r"\[session=(?P<session>[^\s\]]+:[^\s\]]+)\]")
+TIMESTAMP_RE = re.compile(r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z)")
 
 PATTERN_NAMES = (
     "cold_build_decision",
@@ -227,6 +229,15 @@ def normalized_session(raw: str) -> str:
     return raw if raw.startswith("ses_") else f"ses_{raw}"
 
 
+def session_key(line: str) -> str | None:
+    # Keep issuers distinct even when two harnesses use the same session id.
+    if head := FLEET_HEAD_RE.match(line):
+        match = FLEET_SESSION_RE.match(line, head.end())
+    else:
+        match = SESSION_RE.search(line)
+    return match.group("session") if match else None
+
+
 def parse_index_event_fields(line: str) -> dict[str, str] | None:
     match = INDEX_EVENT_RE.search(line)
     if not match:
@@ -287,10 +298,7 @@ def root_from_session_line(line: str, session_roots: dict[str, str]) -> str | No
     direct = re.search(r"\broot=(\S+)", line)
     if direct:
         return clean_root(direct.group(1))
-    session = SESSION_RE.search(line)
-    if session:
-        return session_roots.get(session.group("session"))
-    return None
+    return session_roots.get(session_key(line))
 
 
 def read_paths_from_git(root: Path) -> list[str] | None:
@@ -435,13 +443,13 @@ def build_session_roots(log_files: list[Path]) -> dict[str, str]:
     for path in log_files:
         with path.open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
+                session = session_key(line)
                 match = ROOT_SESSION_RE.search(line)
                 if match:
-                    observed[normalized_session(match.group("session"))][clean_root(match.group("root"))] += 1
+                    observed[session or normalized_session(match.group("session"))][clean_root(match.group("root"))] += 1
                 project = PROJECT_ROOT_RE.search(line)
-                session = SESSION_RE.search(line)
                 if project and session:
-                    observed[session.group("session")][clean_root(project.group("root"))] += 1
+                    observed[session][clean_root(project.group("root"))] += 1
     resolved: dict[str, str] = {}
     for session, roots in observed.items():
         if len(roots) == 1:
@@ -845,6 +853,9 @@ def main() -> int:
 
 
 def self_test() -> None:
+    shared = "2026-09-03T00:00:00.123Z INFO  aft: [session=pi:fixture] semantic collect"
+    assert parse_timestamp(shared).microsecond == 123000
+    assert root_from_session_line(shared, {"pi:fixture": "/repo", "opencode:fixture": "/other"}) == "/repo"
     lines = [
         "2026-09-03T00:00:00Z [aft] index_event kind=build_started plane=search build_id=b-1-1 root=/tmp/proj key=abc",
         "2026-09-03T00:00:01Z [aft] index_event kind=build_progress plane=search build_id=b-1-1 root=/tmp/proj key=abc stage=streaming completed=1 total=1 elapsed_ms=12",

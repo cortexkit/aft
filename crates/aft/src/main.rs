@@ -106,7 +106,10 @@ fn enable_server_allocator_background_threads() {
         return;
     }
     if let Err(error) = tikv_jemalloc_ctl::background_thread::write(true) {
-        eprintln!("aft: cannot enable jemalloc background threads: {error}");
+        aft::logging::write_stderr_diagnostic(
+            log::Level::Warn,
+            &format!("cannot enable jemalloc background threads: {error}"),
+        );
     }
 }
 
@@ -233,7 +236,10 @@ fn initialize_global_rayon_pool() {
             .thread_name(|index| format!("aft-rayon-{index}"))
             .build_global()
         {
-            eprintln!("aft: Rayon pool already started; its threads stay unnamed: {error}");
+            aft::logging::write_stderr_diagnostic(
+                log::Level::Warn,
+                &format!("Rayon pool already started; its threads stay unnamed: {error}"),
+            );
         }
     });
 }
@@ -405,9 +411,9 @@ fn clear_stdio_inheritance() {
             && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
         {
             let error = io::Error::last_os_error();
-            let _ = writeln!(
-                io::stderr().lock(),
-                "[aft] could not prevent {name} handle inheritance: {error}"
+            aft::logging::write_stderr_diagnostic(
+                log::Level::Warn,
+                &format!("could not prevent {name} handle inheritance: {error}"),
             );
         }
     }
@@ -495,11 +501,13 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     let startup_started = Instant::now();
     let startup_phase = |phase: &str| {
         if trace_subc_startup {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "[aft-startup] pid={} phase={phase} elapsed_ms={}",
-                std::process::id(),
-                startup_started.elapsed().as_millis()
+            aft::logging::write_stderr_diagnostic(
+                log::Level::Info,
+                &format!(
+                    "startup pid={} phase={phase} elapsed_ms={}",
+                    std::process::id(),
+                    startup_started.elapsed().as_millis()
+                ),
             );
         }
     };
@@ -514,7 +522,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         let registration = match aft::subc::AdoptedRegistration::adopt() {
             Ok(registration) => registration,
             Err(error) => {
-                eprintln!("{error}");
+                aft::logging::write_stderr_diagnostic(log::Level::Error, &error.to_string());
                 std::process::exit(1);
             }
         };
@@ -696,7 +704,10 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     if subc_connection_file.is_some() {
         startup_phase("executable_pin_start");
         if let Err(error) = aft::pinned_executable::initialize() {
-            eprintln!("cannot pin the running AFT executable: {error}");
+            aft::logging::write_stderr_diagnostic(
+                log::Level::Error,
+                &format!("cannot pin the running AFT executable: {error}"),
+            );
             std::process::exit(1);
         }
         startup_phase("executable_pin_done");
@@ -877,9 +888,10 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     aft::subc::exit_elapsed().as_millis()
                 );
                 if let Err(error) = aft::logging::write_terminal_log_sync(&terminal) {
-                    aft::logging::write_stderr_diagnostic(&format!(
-                        "[aft] terminal log persistence failed: {error}; {terminal}\n"
-                    ));
+                    aft::logging::write_stderr_diagnostic(
+                        log::Level::Error,
+                        &format!("terminal log persistence failed: {error}; {terminal}"),
+                    );
                 }
                 #[cfg(debug_assertions)]
                 storage_lease_exit_probe();
@@ -1220,11 +1232,11 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     let session_id = req.session().to_string();
                     let command = req.command.clone();
                     let attach_command = attach_command_for_request(&req);
-                    let session_id_for_log = req.session_id.clone();
                     // Standalone requests share one selected runtime. The envelope
                     // has no separate root selector, so do not infer a runtime from
                     // a file path inside an individual tool's arguments.
                     let runtime = registry.current();
+                    let log_session = standalone_log_session(&req, runtime);
                     if retry_epoch.is_none()
                         && database_retry.is_none()
                         && runtime.claim_database_runtime_retry(
@@ -1244,7 +1256,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     // standalone response finalization.
                     let _request_pin = runtime.pin_config();
                     let dispatch_result = catch_unwind(AssertUnwindSafe(|| {
-                        log_ctx::with_session(session_id_for_log, || {
+                        log_ctx::with_context(log_session, || {
                             dispatch_with_pending_admission(req, runtime, &mut pending)
                         })
                     }));
@@ -2102,6 +2114,22 @@ fn attach_command_for_request(req: &RawRequest) -> String {
     }
 }
 
+fn standalone_log_session(req: &RawRequest, ctx: &AppContext) -> Option<log_ctx::SessionContext> {
+    let session = req.session_id.clone()?;
+    // A standalone client configures its own harness; tool arguments are not
+    // an identity source, and requests before configure may not have one.
+    let harness = if req.command == "configure" {
+        req.params
+            .get("harness")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|label| label.parse::<aft_base::harness::Harness>().ok())
+    } else {
+        ctx.config().harness.clone()
+    };
+    let issuer = harness.map(|harness| harness.wire_label());
+    Some(log_ctx::SessionContext::new(session, issuer.as_deref()))
+}
+
 fn tool_call_name(req: &RawRequest) -> Option<&str> {
     (req.command == "tool_call")
         .then(|| req.params.get("name").and_then(serde_json::Value::as_str))
@@ -2142,7 +2170,7 @@ fn handle_dispatch_deferred(req: RawRequest, ctx: Arc<AppContext>) -> DispatchOu
     let shutdown_command = attach_command.clone();
     let cancellation = aft::executor::JobCancellation::new();
     let worker_cancellation = cancellation.clone();
-    let worker_session_id = req.session_id.clone();
+    let worker_log_session = standalone_log_session(&req, &ctx);
     let disconnected_request_id = request_id.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     let admitted_config = ctx.config();
@@ -2163,7 +2191,7 @@ fn handle_dispatch_deferred(req: RawRequest, ctx: Arc<AppContext>) -> DispatchOu
             &id,
             &command,
             tx,
-            || log_ctx::with_session(worker_session_id, || dispatch(req, &ctx)),
+            || log_ctx::with_context(worker_log_session, || dispatch(req, &ctx)),
             wake_standalone_loop_for_deferred_response,
         );
     });
@@ -2429,7 +2457,7 @@ fn dispatch_with_offloaded_validation(req: RawRequest, ctx: Arc<AppContext>) -> 
     let request_id = req.id.clone();
     let session_id = req.session().to_string();
     let attach_command = attach_command_for_request(&req);
-    let worker_session_id = req.session_id.clone();
+    let worker_log_session = standalone_log_session(&req, &ctx);
     let (tx, rx) = mpsc::channel::<OffloadedEditEvent>();
     let started_tx = tx.clone();
     let admitted_config = ctx.config();
@@ -2444,7 +2472,7 @@ fn dispatch_with_offloaded_validation(req: RawRequest, ctx: Arc<AppContext>) -> 
                 Box::new(move || {
                     let _ = started_tx.send(OffloadedEditEvent::ValidationStarted);
                 }),
-                || log_ctx::with_session(worker_session_id, || dispatch(req, &ctx)),
+                || log_ctx::with_context(worker_log_session, || dispatch(req, &ctx)),
             )
         }));
         let _ = tx.send(OffloadedEditEvent::Finished(result));

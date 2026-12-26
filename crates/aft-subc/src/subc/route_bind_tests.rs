@@ -417,7 +417,7 @@ fn slow_pending_bind_warning_carries_the_bind_session_not_the_last_served() {
         ver: PROTOCOL_VERSION,
         flags: control_flags(),
         cancellation: crate::executor::JobCancellation::new(),
-        session: session.map(str::to_string),
+        session: session.map(|id| log_ctx::SessionContext::new(id.to_owned(), Some("opencode"))),
     };
     let owned = route_key(352, 1);
     let unowned = route_key(353, 1);

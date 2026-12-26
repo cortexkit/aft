@@ -82,7 +82,7 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
             ) {
                 Ok(results) => results,
                 Err(err) => {
-                    crate::slog_warn!("[lsp_inspect] pull_file_diagnostics failed: {err}");
+                    crate::slog_warn!("lsp_inspect: pull_file_diagnostics failed: {err}");
                     let server_ids = outcomes
                         .successful
                         .iter()

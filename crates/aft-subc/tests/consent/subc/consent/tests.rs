@@ -2360,7 +2360,7 @@ fn consent_covering_withdraw_log_names_grant_without_raw_path() {
     };
     let ((), lines) = aft_engine::logging::capture_log_lines(|| {
         aft_base::log_ctx::with_session(Some("worker".to_string()), || {
-            log_covered_withdrawn("worker", "acc_718", "acc_717", &grant);
+            log_covered_withdrawn("worker", "runner", "acc_718", "acc_717", &grant);
         });
     });
     let covered: Vec<_> = lines
@@ -2395,11 +2395,18 @@ fn consent_folder_grant_logs_card_withdrawal_separately_from_call_resumption() {
     let ((), lines) = aft_engine::logging::capture_log_lines(|| {
         log_consent(
             "worker",
+            "runner",
             ConsentEvent::Settled(&Settlement::Refused("access_withdrawn".into())),
             "acc_718",
             &grant,
         );
-        log_consent("worker", ConsentEvent::CoveredByGrant, "acc_718", &grant);
+        log_consent(
+            "worker",
+            "runner",
+            ConsentEvent::CoveredByGrant,
+            "acc_718",
+            &grant,
+        );
     });
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(

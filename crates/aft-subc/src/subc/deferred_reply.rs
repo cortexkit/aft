@@ -380,7 +380,7 @@ fn finish(
         entry.bare_name,
         crate::logging::ToolCallCaller::Agent,
         identity.project_root.clone(),
-        entry.session_id,
+        crate::log_ctx::SessionContext::new(entry.session_id, Some(&identity.harness)),
         entry.route.channel,
         entry.corr,
     );

@@ -930,7 +930,7 @@ impl BgTaskRegistry {
                             log_bash_kill(task_id, pty.child_pid, pgid, kill_reason);
                             if let Err(error) = pty.killer.kill() {
                                 crate::slog_warn!(
-                                    "[pty-kill] {task_id} ChildKiller::kill failed: {error}"
+                                    "pty-kill: {task_id} ChildKiller::kill failed: {error}"
                                 );
                             }
                         }

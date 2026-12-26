@@ -143,7 +143,10 @@ impl Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         if let Err(error) = self.release(|| {}) {
-            log::warn!("[lsp] could not release {}: {error}", self.path.display());
+            log::warn!(
+                "LSP installer: could not release {}: {error}",
+                self.path.display()
+            );
         }
     }
 }

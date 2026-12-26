@@ -213,7 +213,7 @@ impl PlainToolRun {
                 .as_ref()
                 .map(|owner| owner.run_id.as_str());
             phase_trace.mark_job_admitted();
-            log_ctx::with_session(Some(identity_for_run.session.clone()), || {
+            log_ctx::with_context(Some(identity_for_run.log_session()), || {
                 // Both the tool's run and the reply's finishing use the trace.
                 let phase_trace = std::cell::RefCell::new(Some(phase_trace));
                 let finalizer = |response: &mut Response, text: &mut String, agent_visible| {
@@ -1798,7 +1798,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             };
             let confined = bare_name_for_run == "search"
                 && remote_policy::confined(ctx, &identity_for_run) != Ok(false);
-            let response = log_ctx::with_session(Some(identity_for_run.session.clone()), || {
+            let response = log_ctx::with_context(Some(identity_for_run.log_session()), || {
                 let run = || match admission
                     .map_err(|response| ToolCallResult {
                         text: crate::subc_format::format_response_with_context(
@@ -2128,7 +2128,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 bare_name.clone(),
                                 caller,
                                 identity.project_root.clone(),
-                                identity.session.clone(),
+                                identity.log_session(),
                                 route.channel,
                                 corr,
                             );
@@ -2202,7 +2202,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
     }
 
     let bare_name_for_frame = bare_name.clone();
-    let completion_session = identity.session.clone();
+    let completion_session = identity.log_session();
     let completion_root = identity.project_root.clone();
     let format_context_for_frame = format_context.clone();
     let (tool_call_tx, tool_call_rx) = oneshot::channel::<ToolCallCompletion>();

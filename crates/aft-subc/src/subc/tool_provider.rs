@@ -10881,7 +10881,7 @@ pub(in crate::subc) mod route_tests {
         let completed = trace
             .finish(now, now, now, reply.frame.body.len(), None)
             .expect("tool.catalog trace must have executor and writer timings");
-        assert_eq!(completed.session, "catalog-session");
+        assert_eq!(completed.session.id(), "catalog-session");
         assert!(warmup_still_pending);
         assert_eq!(executor.heavy_permits(), 1);
     }
@@ -11557,7 +11557,7 @@ pub(in crate::subc) mod route_tests {
             identity.spawn_principal.clone(),
             || {
                 crate::sandbox_spawn::with_worker_jail(true, || {
-                    crate::log_ctx::with_session(Some(identity.session.clone()), || {
+                    crate::log_ctx::with_issuer(identity.session.clone(), &identity.harness, || {
                         ToolLaunchPolicy::resolve(&ctx)
                     })
                 })
