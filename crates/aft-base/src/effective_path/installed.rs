@@ -1,6 +1,7 @@
 //! Finds a program on Windows that AFT's own search path doesn't lead to yet,
 //! or that lies behind a Store app's alias.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// [`super::which`], and on Windows also through the `Path` as it is set now:
@@ -21,6 +22,15 @@ pub fn which_installed(program: &str) -> which::Result<PathBuf> {
         })
         .map(|path| windows::behind_alias(&path).unwrap_or(path));
     found
+}
+
+/// The search paths that [`which_installed`] looks in now. What it found while
+/// they were different is out of date.
+pub fn installed_search_path() -> Vec<OsString> {
+    let paths = super::search_path().into_iter();
+    #[cfg(windows)]
+    let paths = paths.chain(super::reread::registry_path());
+    paths.collect()
 }
 
 /// The program that a Store app's alias stands for, from the alias's reparse

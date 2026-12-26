@@ -1296,6 +1296,7 @@ impl BgTaskRegistry {
             metadata.mark_running(child_pid, child_pid as i32);
         } else {
             metadata.status = BgTaskStatus::Running;
+            metadata.restart_time_used();
             metadata.pgid = None;
         }
         if let Err(error) = self.persist_task(&paths, &metadata) {

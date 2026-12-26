@@ -57,6 +57,7 @@ pub mod agent_commands;
 pub mod alert_records;
 pub mod alloc_trace;
 pub mod atomic_replace;
+pub mod awake_time;
 pub mod bash_env;
 pub mod bounded_io;
 pub mod cache_freshness;

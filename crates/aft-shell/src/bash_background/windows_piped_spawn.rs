@@ -418,6 +418,7 @@ impl BgTaskRegistry {
                         // Replay may adopt the root only after the payload is released.
                         // Keep kill-on-close armed until that state is durable.
                         metadata.status = BgTaskStatus::Running;
+                        metadata.restart_time_used();
                         self.persist_task(&paths, &metadata)
                             .map_err(|error| error.to_string())?;
                         #[cfg(test)]
@@ -463,6 +464,7 @@ impl BgTaskRegistry {
         log_bash_spawn(&task_id, child_pid, &session_id, &spawn_log_root, command);
         if metadata.status == BgTaskStatus::Starting {
             metadata.status = BgTaskStatus::Running;
+            metadata.restart_time_used();
             if let Err(error) = self.persist_task(&paths, &metadata) {
                 crate::slog_warn!(
                     "running bash task {task_id} persistence failed; retaining live task: {error}"

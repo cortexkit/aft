@@ -1,6 +1,7 @@
 //! Task registration, lookup, admission, and registry health.
 
 use super::*;
+use aft_base::awake_time::AwakeTime;
 
 /// Most of the caller's own slot holders a refusal lists; the rest are counted.
 const SLOT_REFUSAL_MAX_ROWS: usize = 8;
@@ -106,6 +107,15 @@ impl BgTask {
         } else {
             self.started.elapsed()
         }
+    }
+    /// How much of its time limit the command has used. Unlike
+    /// [`Self::elapsed_for_metadata`], this leaves out time in which the
+    /// computer slept.
+    pub(crate) fn time_used(&self, metadata: &PersistedTask) -> Duration {
+        metadata.time_used.as_ref().map_or_else(
+            || self.elapsed_for_metadata(metadata),
+            |time| time.elapsed(),
+        )
     }
     pub(super) fn snapshot(&self, preview_bytes: usize) -> BgTaskSnapshot {
         let state = self
@@ -626,6 +636,11 @@ impl BgTaskRegistry {
         let task_id = metadata.task_id.clone();
         let session_id = metadata.session_id.clone();
         let started = started_instant_from_unix_millis(metadata.started_at);
+        let time_used = match metadata.time_used.take() {
+            Some(time) => time.resumed(),
+            // An older AFT saved only the start.
+            None => AwakeTime::with_used(started.elapsed()),
+        };
         let renewable = metadata.default_hard_kill;
         // A worker may have been waiting on this task when AFT stopped, and
         // its last renewal may have reached the record up to a minute late,
@@ -637,10 +652,11 @@ impl BgTaskRegistry {
         if renewable && !metadata.status.is_terminal() {
             if let Some(limit) = metadata.timeout_ms {
                 let window = self.inner.worker_wait_window_ms.load(Ordering::Relaxed);
-                let granted = (started.elapsed().as_millis() as u64).saturating_add(window);
+                let granted = (time_used.elapsed().as_millis() as u64).saturating_add(window);
                 metadata.timeout_ms = Some(limit.max(granted));
             }
         }
+        metadata.time_used = (!metadata.status.is_terminal()).then_some(time_used);
         if metadata.cancelled_call_unannounced {
             self.index_cancelled_call(&session_id, &task_id);
         }

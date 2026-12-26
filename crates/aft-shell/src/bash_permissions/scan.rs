@@ -82,6 +82,7 @@ mod named_directories;
 pub(super) mod recursive_operands;
 mod unpacked_links;
 mod unreadable_paths;
+pub use crate::windows_shell::same_shell_for_call;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use launch_shell::mock_windows_old_git_with_pwsh;

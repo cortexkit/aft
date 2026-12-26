@@ -92,6 +92,8 @@ fn hard_kill_for(params: &BashParams) -> crate::bash_background::HardKill {
 }
 
 pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
+    // The permission check below reads the command in the shell that runs it.
+    let _same_shell = crate::bash_permissions::scan::same_shell_for_call();
     handle_with_preflight(
         req,
         ctx,

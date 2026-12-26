@@ -139,6 +139,7 @@ fn watchdog_cost_idle_cleanup_does_not_lock_retained_history() {
 fn metadata_persistence_running_task(storage: &Path, registry: &BgTaskRegistry) -> Arc<BgTask> {
     let (mut metadata, paths) = fixture(storage, "metadata-persistence", false, 0);
     metadata.status = BgTaskStatus::Running;
+    metadata.restart_time_used();
     metadata.mode = BgMode::Pty;
     metadata.finished_at = None;
     metadata.duration_ms = None;
