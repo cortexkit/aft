@@ -3072,6 +3072,29 @@ fn runner_notices_distinguishes_queued_submission_from_delivered_notice() {
     ));
 }
 
+/// A receipt can also say that the notice is not delivered yet. Taking it for
+/// a delivery ends the notice while the runner may still lose it.
+#[test]
+fn runner_notices_follow_a_receipt_that_is_not_a_delivery() {
+    for receipt_semantics in [true, false] {
+        let outcome = |receipt: &str| {
+            decode_send_reply(
+                &serde_json::to_vec(&json!({"result":{
+                    "state":"active", "run_id":"run-1", "delivered":{"as":receipt, "ref":"row-1"},
+                }}))
+                .unwrap(),
+                receipt_semantics,
+            )
+        };
+        for waiting in ["pending", "a_later_word"] {
+            assert!(matches!(outcome(waiting), Outcome::Pending), "{waiting}");
+        }
+        for last in ["step", "turn", "unknown"] {
+            assert!(matches!(outcome(last), Outcome::Accepted), "{last}");
+        }
+    }
+}
+
 #[test]
 fn runner_notices_decode_open_states_and_error_envelopes() {
     assert!(matches!(

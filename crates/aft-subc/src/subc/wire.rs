@@ -154,6 +154,10 @@ pub struct WriterFrame {
     pub(super) bash_display_handoff: Option<super::bash::DisplayHandoff>,
     /// The drain reply ends the request, but the shell still owns the ledger outcome.
     pub(super) bash_drain_detach: bool,
+    /// With `bash_drain_detach`: the session this reply promises a completion
+    /// notice. The promise is saved before the reply leaves. `None` for a
+    /// command that its run owns, which gets no notice.
+    pub(super) bash_drain_notice_session: Option<String>,
     /// An error code for logging when the response body omits it on purpose.
     pub(super) native_error_code: Option<Box<str>>,
     /// The replay was rebuilt from a terminal frame already stored in the ledger.
@@ -195,6 +199,7 @@ impl WriterFrame {
             held_mark: None,
             bash_display_handoff: None,
             bash_drain_detach: false,
+            bash_drain_notice_session: None,
             native_error_code: None,
             retained_call_replay: false,
             response_policy: None,
@@ -228,6 +233,7 @@ impl WriterFrame {
             held_mark: None,
             bash_display_handoff: None,
             bash_drain_detach: false,
+            bash_drain_notice_session: None,
             native_error_code: None,
             retained_call_replay: false,
             response_policy: None,
