@@ -596,13 +596,7 @@ fn scan_content(
             let (line, column, line_text) =
                 crate::grep_executor::line_details(content, &line_starts, offset);
             hits.push(SweepHit {
-                grep: GrepMatch {
-                    file: path.to_path_buf(),
-                    line,
-                    column,
-                    line_text,
-                    match_text: term.to_string(),
-                },
+                grep: GrepMatch::new(path, line, column, line_text, term.to_string()),
                 // A long line is cut around the match so the match stays visible.
                 snippet: super::snippet_bounds::window_snippet_line(raw_line, offset - line_start),
                 kind,
@@ -649,13 +643,7 @@ fn declaration_hit(path: &Path, content: &str, class: FileClass, query: &str) ->
     let snippet =
         super::snippet_bounds::window_snippet_line(&line_text, column.saturating_sub(1) as usize);
     Some(SweepHit {
-        grep: GrepMatch {
-            file: path.to_owned(),
-            line,
-            column,
-            line_text,
-            match_text: declaration.name.to_owned(),
-        },
+        grep: GrepMatch::new(path, line, column, line_text, declaration.name.to_owned()),
         snippet,
         kind: HitKind::Exact,
         class,

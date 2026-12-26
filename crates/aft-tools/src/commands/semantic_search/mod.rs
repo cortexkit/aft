@@ -7049,13 +7049,8 @@ fn read_degraded_grep_file(
                 total += 1;
             }
             if rows.len() < max_results {
-                rows.push(GrepMatch {
-                    file: file.to_path_buf(),
-                    line,
-                    column,
-                    line_text,
-                    match_text: lines.match_text(start, end),
-                });
+                let match_text = lines.match_text(start, end);
+                rows.push(GrepMatch::new(file, line, column, line_text, match_text));
             }
             MatchVisit::Recorded { next_line_start }
         },
@@ -7671,13 +7666,7 @@ fn record_degraded_grep_match(
         return (true, false);
     }
 
-    matches.push(GrepMatch {
-        file: file.to_path_buf(),
-        line,
-        column,
-        line_text,
-        match_text,
-    });
+    matches.push(GrepMatch::new(file, line, column, line_text, match_text));
     (true, true)
 }
 

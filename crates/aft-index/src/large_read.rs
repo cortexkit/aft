@@ -591,6 +591,54 @@ pub trait ScanLines {
     fn line_details(&mut self, offset: usize) -> (u32, u32, String, usize);
     /// The matched bytes, decoded lossily.
     fn match_text(&self, start: usize, end: usize) -> String;
+    /// As much of [`Self::match_text`] as `kept` asks for and, when that is
+    /// less than all of it, the byte length of the whole text.
+    fn kept_match(&self, start: usize, end: usize, kept: MatchTextKept) -> (String, Option<usize>);
+}
+
+/// How much of a match's text a scan keeps in its row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum MatchTextKept {
+    /// All of it, for callers that look at the text again.
+    #[default]
+    Whole,
+    /// What the grep tool prints: text of more than [`MATCH_TEXT_BYTES`] bytes
+    /// is cut to fit them, with an ellipsis for the rest. One wide match per
+    /// line would otherwise hold the whole of every file it is found in.
+    Printed,
+}
+
+/// The most bytes of one match's text that the grep tool prints.
+#[doc(hidden)]
+pub const MATCH_TEXT_BYTES: usize = 2 * 1024;
+
+fn kept_match_text(bytes: &[u8], kept: MatchTextKept) -> (String, Option<usize>) {
+    // A byte that is not UTF-8 is replaced by a character of three bytes, so
+    // the decoded text is at most three times as long.
+    if kept == MatchTextKept::Whole || bytes.len() <= MATCH_TEXT_BYTES / 3 {
+        return (String::from_utf8_lossy(bytes).into_owned(), None);
+    }
+    let mut decoded_bytes = 0;
+    let mut start = String::with_capacity(bytes.len().min(MATCH_TEXT_BYTES + 3));
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        decoded_bytes += valid.len();
+        let room = MATCH_TEXT_BYTES.saturating_sub(start.len());
+        start.push_str(&valid[..valid.ceil_char_boundary(room)]);
+        if !chunk.invalid().is_empty() {
+            decoded_bytes += char::REPLACEMENT_CHARACTER.len_utf8();
+            if start.len() < MATCH_TEXT_BYTES {
+                start.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+    }
+    if decoded_bytes <= MATCH_TEXT_BYTES {
+        return (start, None);
+    }
+    start.truncate(start.floor_char_boundary(MATCH_TEXT_BYTES - '…'.len_utf8()));
+    start.push('…');
+    (start, Some(decoded_bytes))
 }
 
 /// [`ScanLines`] over a file's whole bytes, building the line table on the
@@ -649,6 +697,10 @@ impl ScanLines for WholeLines<'_> {
 
     fn match_text(&self, start: usize, end: usize) -> String {
         String::from_utf8_lossy(&self.content[start..end]).into_owned()
+    }
+
+    fn kept_match(&self, start: usize, end: usize, kept: MatchTextKept) -> (String, Option<usize>) {
+        kept_match_text(&self.content[start..end], kept)
     }
 }
 
@@ -734,6 +786,10 @@ impl ScanLines for RegionLines<'_> {
 
     fn match_text(&self, start: usize, end: usize) -> String {
         String::from_utf8_lossy(&self.bytes[start - self.base..end - self.base]).into_owned()
+    }
+
+    fn kept_match(&self, start: usize, end: usize, kept: MatchTextKept) -> (String, Option<usize>) {
+        kept_match_text(&self.bytes[start - self.base..end - self.base], kept)
     }
 }
 
@@ -1186,7 +1242,7 @@ pub(crate) fn generated_lines(seed: u64, min_len: usize, invalid: bool, last_lf:
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Deterministic pseudo-random numbers, so a failing case reproduces.
@@ -1208,6 +1264,88 @@ mod tests {
     /// The step sizes every differential test runs: 1 to 8 bytes, a few odd
     /// ones, and a full step.
     const STEPS: [usize; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 13, 64, STEP_BYTES];
+
+    /// The text of a match as the grep tool prints it, cut after decoding all
+    /// of it.
+    fn printed(bytes: &[u8]) -> (String, Option<usize>) {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        if text.len() <= MATCH_TEXT_BYTES {
+            return (text, None);
+        }
+        let end = text.floor_char_boundary(MATCH_TEXT_BYTES - 3);
+        (format!("{}…", &text[..end]), Some(text.len()))
+    }
+
+    #[test]
+    fn kept_match_text_is_cut_as_the_printed_text_is() {
+        let mut cases = 0;
+        for unit in ["x", "é", "€", "🦀"] {
+            for length in (600..=700)
+                .chain(1360..=1370)
+                .chain(2030..=2060)
+                .chain([9000])
+            {
+                for lead in 0..4 {
+                    let mut bytes = b"abc"[..lead.min(3)].to_vec();
+                    while bytes.len() < length {
+                        bytes.extend_from_slice(unit.as_bytes());
+                    }
+                    let mut broken_start = bytes.clone();
+                    broken_start[0] = 0xFF;
+                    let mut broken_end = bytes.clone();
+                    broken_end.push(0xE2);
+                    let mut broken = bytes.clone();
+                    for index in (0..broken.len()).step_by(7) {
+                        broken[index] = 0xFF;
+                    }
+                    let all_broken = vec![0xFF; bytes.len()];
+                    for bytes in [bytes, broken_start, broken_end, broken, all_broken] {
+                        let kept = kept_match_text(&bytes, MatchTextKept::Printed);
+                        assert_eq!(kept, printed(&bytes), "{unit}, {length}, {lead}");
+                        assert!(kept.0.len() <= MATCH_TEXT_BYTES);
+                        assert_eq!(
+                            kept_match_text(&bytes, MatchTextKept::Whole),
+                            (String::from_utf8_lossy(&bytes).into_owned(), None)
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert!(cases > 1000);
+    }
+
+    /// Pattern, whether some lines are not UTF-8, and the size from which a
+    /// file is read in steps. Only a pattern that matches whole characters can
+    /// run on a file read in steps.
+    pub(crate) const WIDE_SCANS: [(&str, bool, u64); 3] = [
+        ("record .*", false, u64::MAX),
+        ("record .*", false, 0),
+        ("record (?-u:.*)", true, u64::MAX),
+    ];
+
+    /// Lines whose match spans the whole line, far wider than what is printed,
+    /// with what a scan must keep of them.
+    pub(crate) fn wide_lines(
+        lines: usize,
+        invalid: bool,
+    ) -> (Vec<u8>, Vec<(String, Option<usize>)>) {
+        let mut bytes = Vec::new();
+        let mut kept = Vec::new();
+        for line in 0..lines {
+            let mut wide = b"record ".to_vec();
+            for index in 0..2048 {
+                if invalid && line % 4 == 3 && index % 100 == 0 {
+                    wide.push(0xFF);
+                }
+                wide.extend_from_slice("x€".as_bytes());
+            }
+            kept.push(printed(&wide));
+            bytes.extend_from_slice(&wide);
+            bytes.push(b'\n');
+        }
+        (bytes, kept)
+    }
 
     #[test]
     fn site_names_follow_the_site_order() {
