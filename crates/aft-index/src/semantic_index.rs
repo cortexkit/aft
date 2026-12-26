@@ -593,6 +593,7 @@ use backend_probe::probe_remote_backend;
 mod model;
 use model::normalize_base_url;
 mod root_state;
+mod synapse_embedding;
 pub(crate) use root_state::try_lock_root_state;
 #[doc(hidden)]
 pub use root_state::try_retire_root_embedding_state;
@@ -3630,25 +3631,7 @@ impl SemanticEmbeddingModel {
                 Ok(vectors)
             }
             SemanticEmbeddingEngine::Synapse(client) => {
-                let mut client = client
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let vectors = match policy {
-                    EmbeddingRequestPolicy::Build(_) => client
-                        .embed_batch(&texts)
-                        .map_err(|error| error.to_string())?,
-                    EmbeddingRequestPolicy::Query(budget) => {
-                        let timeout = Duration::from_millis(budget.timeout_ms);
-                        texts
-                            .iter()
-                            .map(|text| client.embed_query(text, timeout))
-                            .collect::<Result<Vec<_>, _>>()
-                            .map_err(|error| error.to_string())?
-                    }
-                };
-                drop(client);
-                self.dimension = vectors.first().map(Vec::len);
-                Ok(vectors)
+                synapse_embedding::embed(client, texts, policy, &mut self.dimension)
             }
         })();
         drop(backend_wait);

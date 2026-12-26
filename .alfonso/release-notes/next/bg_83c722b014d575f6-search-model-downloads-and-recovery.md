@@ -1,0 +1,3 @@
+- Search starts using a ranking model downloaded after you opened the project, without a restart.
+- Search tells you how to download a missing model or free graphics memory, and keeps keyword search available in the meantime.
+- Search keeps indexing with smaller engine batches and gets past text that repeatedly stops the embedding model.

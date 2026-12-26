@@ -22,6 +22,15 @@ pub struct Computer {
     pub models: Value,
     /// The `models.catalog` reply; `None` for a Synapse without a catalog.
     pub catalog: Option<Value>,
+    pub replies: Option<Arc<ScriptedReply>>,
+}
+
+pub type ScriptedReply = dyn Fn(&Value) -> Option<Reply> + Send + Sync;
+
+pub enum Reply {
+    Response(Value),
+    Error(Value),
+    EngineDisconnected,
 }
 
 impl Computer {
@@ -32,6 +41,7 @@ impl Computer {
             installed: true,
             listed: true,
             models: json!({"result": {"alias_rows": [], "models": [], "module_generation": 1, "table_epoch": 2}}),
+            replies: None,
             catalog: catalog.map(|states| {
                 let models = states
                     .iter()
@@ -69,10 +79,7 @@ impl Computer {
         match request["method"].as_str()? {
             MODELS_LIST_OPERATION => Some(self.models.clone()),
             MODELS_CATALOG_OPERATION => {
-                assert_eq!(
-                    request["params"],
-                    json!({"task": "embed", "runnable_here": true})
-                );
+                assert_eq!(request["params"]["task"], "embed");
                 Some(self.catalog.clone().unwrap_or_else(
                     || json!({"error": {"code": "unknown_method", "message": "unknown method"}}),
                 ))
@@ -254,6 +261,20 @@ impl Daemon {
                                     let computer = computer
                                         .as_ref()
                                         .map(|computer| computer.lock().unwrap_or_else(PoisonError::into_inner).clone());
+                                    if let Some(reply) = computer.as_ref().and_then(|computer| computer.replies.as_ref()).and_then(|reply| reply(&value)) {
+                                        match reply {
+                                            Reply::Response(body) => respond(&mut stream, &request, body, false).await,
+                                            Reply::Error(body) => respond(&mut stream, &request, body, true).await,
+                                            Reply::EngineDisconnected => {
+                                                let push = Frame::build_with_version(request.header.ver, FrameType::Push, Flags(0), 0, 0, 0,
+                                                    serde_json::to_vec(&json!({"op":"route.closed", "module_id":"synapse", "reason":"restart", "channels":[request.header.channel]})).unwrap()).unwrap();
+                                                subc_transport::write_frame(&mut stream, &push).await.unwrap();
+                                                let goodbye = Frame::build_with_version(request.header.ver, FrameType::Goodbye, Flags(0), request.header.channel, request.header.epoch, 0, Vec::new()).unwrap();
+                                                subc_transport::write_frame(&mut stream, &goodbye).await.unwrap();
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     if let Some(reply) = computer.as_ref().and_then(|computer| computer.reply(&value)) {
                                         respond(&mut stream, &request, reply, false).await;
                                         continue;
@@ -400,7 +421,7 @@ impl Daemon {
     }
 
     #[cfg(test)]
-    pub(super) fn config(&self, root: usize) -> SemanticBackendConfig {
+    pub(crate) fn config(&self, root: usize) -> SemanticBackendConfig {
         SemanticBackendConfig {
             backend: crate::config::SemanticBackend::Synapse,
             model: pause_test_support::MODEL.into(),
