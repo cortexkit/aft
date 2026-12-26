@@ -321,7 +321,10 @@ mod windows {
             match status {
                 ERROR_SUCCESS => {
                     let end = buffer.iter().position(|unit| *unit == 0)?;
-                    return Some(OsString::from_wide(&buffer[..end]));
+                    let path = OsString::from_wide(&buffer[..end]);
+                    return Some(super::fill_in_profile(path, || {
+                        crate::production_storage::account_home().ok()
+                    }));
                 }
                 ERROR_FILE_NOT_FOUND => return Some(OsString::new()),
                 // With variables to fill in, the size in the reply can be too
@@ -373,6 +376,36 @@ mod other {
             None
         }
     }
+}
+
+/// `path` with `%USERPROFILE%` replaced. Windows fills it in from the variables
+/// of this process, and the service starts `doctor` with hardly any. Without
+/// it, a program that `winget` installed for this person is not found.
+#[cfg(any(windows, test))]
+fn fill_in_profile(
+    path: OsString,
+    profile: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> OsString {
+    const NAME: &str = "%userprofile%";
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains(NAME) {
+        return path;
+    }
+    let Some(profile) = profile() else {
+        return path;
+    };
+    let mut filled = OsString::new();
+    let mut end = 0;
+    for (at, _) in lower.match_indices(NAME) {
+        filled.push(&text[end..at]);
+        filled.push(&profile);
+        end = at + NAME.len();
+    }
+    filled.push(&text[end..]);
+    filled
 }
 
 /// `path` without the folders of `before` that aren't in `now`, and with the
