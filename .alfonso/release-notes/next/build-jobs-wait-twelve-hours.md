@@ -1,0 +1,1 @@
+- **A job for a build server waits up to 12 hours for its turn** instead of 4 to 6, on every system. A job that gave up had to start again at the end of the line.

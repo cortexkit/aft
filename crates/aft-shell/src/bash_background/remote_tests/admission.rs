@@ -225,18 +225,14 @@ async fn runon_draining_retry_does_not_reuse_its_original_key_when_capability_re
 }
 
 #[tokio::test]
-async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
-    for (platform, timeout_ms, runtime_s, queue_wait_s) in [
-        (None, None, 1800, 14_400),
-        (Some(Platform::Linux), None, 1800, 14_400),
-        (Some(Platform::Macos), None, 1800, 14_400),
-        (Some(Platform::Macos), Some(30_001), 31, 14_400),
-        (Some(Platform::Windows), None, 1800, 14_400),
-        (Some(Platform::Windows), Some(30_001), 31, 14_400),
-        (None, Some(30_001), 31, 14_400),
-        (None, Some(14_400_001), 14401, 14_401),
-        (None, Some(4_000_001), 4001, 14_400),
-        (None, Some(21_600_001), 21601, 21_600),
+async fn runon_queue_wait_is_twelve_hours_whatever_the_runtime() {
+    for (platform, timeout_ms, runtime_s) in [
+        (None, None, 1800),
+        (Some(Platform::Linux), None, 1800),
+        (Some(Platform::Macos), Some(30_001), 31),
+        (Some(Platform::Windows), None, 1800),
+        (Some(Platform::Windows), Some(30_001), 31),
+        (None, Some(43_200_001), 43201),
     ] {
         let script = if platform == Some(Platform::Windows) {
             Script::Windows {
@@ -267,7 +263,7 @@ async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
         assert_eq!(runs[0]["timeout"], runtime_s);
         assert_eq!(
             runs[0].get("queue_wait_limit_s"),
-            Some(&serde_json::Value::from(queue_wait_s)),
+            Some(&serde_json::Value::from(43_200)),
             "platform={platform:?}, timeout_ms={timeout_ms:?}"
         );
     }
@@ -293,7 +289,7 @@ fn remote_admission_recovery_allows_queue_and_runtime() {
         reattached: false,
         refusal: None,
     };
-    let expected_end = metadata.started_at + (14_400 + 1_800) * 1_000;
+    let expected_end = metadata.started_at + (43_200 + 1_800) * 1_000;
     for platform in [None, Some(Platform::Windows)] {
         metadata.remote.as_mut().unwrap().requested_platform = platform;
         assert_eq!(ReattachBudget::job_end(&metadata).0, expected_end);

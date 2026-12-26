@@ -1356,7 +1356,7 @@ async fn large_queued_runon_recovers_after_the_small_queue_deadline() {
         run["params"]
             .get("queue_wait_limit_s")
             .and_then(serde_json::Value::as_u64),
-        Some(14_400),
+        Some(43_200),
         "a job with a timeout waits as long in the queue as one without"
     );
 
@@ -4820,8 +4820,8 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
             .as_secs_f64()
             / 60.0
     };
-    // No saved queue limit: four hours for the queue plus 30 minutes of run.
-    let full_window = 270.0;
+    // No saved queue limit: twelve hours for the queue plus 30 minutes of run.
+    let full_window = 750.0;
 
     let mut budget = ReattachBudget::new(dir.path(), &metadata);
     let before = minutes_left(&budget);

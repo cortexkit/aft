@@ -10,8 +10,8 @@ const UNCONFIRMED: &str = "cancelled before start; runner did not confirm cancel
 const KILL_UNCONFIRMED: &str = "killed; the runner did not confirm cancellation within 2 minutes, so the job may still run on the build server; don't rerun it unless you have checked";
 const ADMISSION_EXPIRED: &str =
     "runner never admitted the job within its queue limit; it did not run";
-// The four-hour queue minimum and another five minutes of grace.
-const ADMISSION_WAIT: Duration = Duration::from_secs(14_400 + 300);
+// The queue limit and another five minutes of grace.
+const ADMISSION_WAIT: Duration = Duration::from_secs(super::super::admission::QUEUE_WAIT_S + 300);
 
 #[test]
 fn remote_unknown_outcome_without_a_sent_cancel_keeps_existing_advice() {

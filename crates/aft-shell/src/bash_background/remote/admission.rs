@@ -150,18 +150,12 @@ pub(super) const ADMISSION_EXPIRED_NOTE: &str =
 pub(super) const ADMISSION_UNCONFIRMED_NOTE: &str =
     "runner never admitted the job within its queue limit; cancellation not confirmed, so it may still run";
 
-/// Six hours. Remote Builds stores a job's `queue_wait_limit_s` as given on
-/// every target and never clamps or refuses it. The one-hour ceiling was the
-/// limit of the earlier route that sent the job straight to the runner; jobs
-/// are no longer admitted that way.
-const QUEUE_WAIT_LIMIT_CAP_S: u64 = 21_600;
-
-/// How long a job waits for a build machine at least. The machines are few on
-/// every platform, so a queue can take several hours, and a job that gives up
-/// early starts again at the end of it. An explicit timeout limits how long the
-/// command runs; a caller who gives a job a short limit doesn't mean that it
-/// should give up its place in the queue as quickly.
-const DEFAULT_QUEUE_WAIT_S: u64 = 14_400;
+/// How long a job waits for a build machine. The machines are few on every
+/// platform, and a job that gives up starts again at the end of the line, so
+/// giving up early makes the wait longer for everybody. An explicit timeout
+/// limits how long the command runs, not its place in the queue. Remote Builds
+/// takes the limit as given on every target.
+pub(super) const QUEUE_WAIT_S: u64 = 43_200;
 
 /// When the runner's limits for a task's latest submission pass.
 pub(super) struct JobLimits {
@@ -182,14 +176,11 @@ impl JobLimits {
         // The saved deadline is the limit AFT sent, plus the grace that callers
         // add themselves. Without one, the record comes from an AFT that saved
         // none or from a submission still being sent. Nothing then says which
-        // limit applies, so allow the longest that this timeout can have.
+        // limit applies, so allow the longest that AFT sends.
         let queue_end_ms = remote
             .and_then(|remote| remote.admission_deadline_ms)
             .map_or_else(
-                || {
-                    let explicit = run_timeout.as_secs().min(QUEUE_WAIT_LIMIT_CAP_S);
-                    submitted_at_ms.saturating_add(DEFAULT_QUEUE_WAIT_S.max(explicit) * 1000)
-                },
+                || submitted_at_ms.saturating_add(QUEUE_WAIT_S * 1000),
                 |deadline| deadline.saturating_sub(duration_ms(REMOTE_REATTACH_GRACE)),
             );
         // AFT can see the start late, after an outage. The queue limit still
@@ -219,22 +210,7 @@ impl JobLimits {
 /// The queue wait limit of a request. A retry request saved by an older AFT can
 /// name none; the runner then applies its own, which is no longer than this.
 pub(super) fn queue_wait_limit(request: &RunRequest) -> Duration {
-    Duration::from_secs(request.queue_wait_limit_s.unwrap_or(DEFAULT_QUEUE_WAIT_S))
-}
-
-pub(super) fn request_queue_wait_limit_s(
-    hard_kill: super::super::super::HardKill,
-    timeout_seconds: u64,
-) -> u64 {
-    match hard_kill {
-        super::super::super::HardKill::After(_) => queue_wait_limit_s(timeout_seconds),
-        _ => DEFAULT_QUEUE_WAIT_S,
-    }
-}
-
-/// The queue wait for a job with this explicit timeout.
-pub(super) fn queue_wait_limit_s(timeout_seconds: u64) -> u64 {
-    timeout_seconds.clamp(DEFAULT_QUEUE_WAIT_S, QUEUE_WAIT_LIMIT_CAP_S)
+    Duration::from_secs(request.queue_wait_limit_s.unwrap_or(QUEUE_WAIT_S))
 }
 
 impl BgTaskRegistry {

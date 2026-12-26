@@ -2409,10 +2409,7 @@ impl BgTaskRegistry {
                         siblings: launch.params.siblings,
                         weight_hint: requested_vcpus,
                         memory_mib: launch.requested_memory_mib,
-                        queue_wait_limit_s: Some(admission::request_queue_wait_limit_s(
-                            hard_kill,
-                            timeout_seconds,
-                        )),
+                        queue_wait_limit_s: Some(admission::QUEUE_WAIT_S),
                         network: launch.requested_network.then_some(Network::Outbound),
                         return_paths: launch.return_paths,
                         ..Default::default()
