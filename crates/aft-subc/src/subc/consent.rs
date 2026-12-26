@@ -41,7 +41,8 @@
 //! - `consent.await {elicitation_id, timeout_ms}` returns the ask's record once
 //!   it leaves its pending states or the timeout (at most 120 s) passes.
 //! - `consent.withdraw {elicitation_id}` settles a pending ask as
-//!   `access_withdrawn` and returns the record.
+//!   `access_withdrawn` and returns the record. An ask that was answered before
+//!   comes back unchanged, and [`answers`] keeps that answer.
 use super::*;
 use crate::access_policy::{
     AccessGrant, AccessOperation, AccessPolicy, AskRoute, GrantKind, HeadPolicy,
@@ -56,6 +57,8 @@ use subc_protocol::scope::ScopeSelector;
 #[path = "consent_test_hooks.rs"]
 pub(in crate::subc) mod test_hooks;
 
+#[path = "consent_answers.rs"]
+pub(super) mod answers;
 #[path = "consent_expiry.rs"]
 pub(super) mod expiry;
 #[path = "card_presence.rs"]
@@ -1502,6 +1505,13 @@ pub enum Hold {
     Shared((Response, Option<String>)),
     /// The card can't be used or sent as it was saved; ask again with a fresh key.
     Refile(Permission),
+    /// Cingulate refused to read the card with `code`, because it doesn't know
+    /// the card any more. The ask is still saved, so asking again files it anew.
+    Lost {
+        grant: Permission,
+        code: String,
+        message: String,
+    },
     /// Nobody waits for this call any more (cancelled, route closed, transport
     /// gone); the caller sends nothing.
     Abandoned,
@@ -1701,8 +1711,9 @@ impl SettlementGroup {
 }
 
 /// Keep ownership of an approval from the blocking claim through its rerun.
-/// Cancellation consumes an unused claim; hold expiry can return a one-time
-/// answer to its original ask so an identical retry does not need approval again.
+/// An unused claim is consumed, unless `retry_after_deadline` is set: hold expiry
+/// and cancellation return a one-time answer to its original ask, so an
+/// identical retry does not need approval again.
 pub struct ClaimedAsk {
     db: Arc<crate::db::DbMutex>,
     key: AskKey,
@@ -1732,7 +1743,13 @@ impl ClaimedAsk {
                         Some(&elicitation),
                         &sandbox_escape::stored_request(&original.request),
                         &original.grant,
-                    ),
+                    )
+                    .and_then(|released| {
+                        if released {
+                            asks::leave(&conn, &key, &original.call_key, expiry::wall_now())?;
+                        }
+                        Ok(released)
+                    }),
                     None => asks::consume(&conn, &key, &holder),
                 };
                 if let Err(error) = cleaned {
@@ -1891,6 +1908,7 @@ where
             .unwrap_or_else(Instant::now),
     );
     let mut holder: Option<Arc<ClaimedAsk>> = None;
+    let mut asked_again = false;
     loop {
         let budget = run_permission_budget(call);
         let waiting = budget.map(|budget| budget.wait(call.route, call.corr));
@@ -1901,6 +1919,13 @@ where
         let deadline = budget.map_or(deadline, |budget| Instant::now() + budget.remaining());
         let held = hold(call, grant, deadline, &route_hold, own, flight).await;
         drop(waiting);
+        let held = match held {
+            Hold::Lost { grant, .. } if !asked_again => {
+                asked_again = true;
+                Hold::Refile(grant)
+            }
+            held => held,
+        };
         match held {
             Hold::Run {
                 once,
@@ -1988,6 +2013,15 @@ where
                 }
                 flight.group.settled.store(false, Ordering::SeqCst);
                 grant = next;
+            }
+            Hold::Lost {
+                grant,
+                code,
+                message,
+            } => {
+                let key = flight.key.clone();
+                let _ = with_db(call, move |conn, _| asks::discard(conn, &key)).await;
+                return Some((refused_answer(call, &grant, &code, Some(&message)), None));
             }
             Hold::Answer(response) => return Some((response, None)),
             Hold::Shared(result) => return Some(result),
@@ -2833,10 +2867,15 @@ fn consent_call(
     }
 }
 
+/// Take the card back because its call ended. The person may have answered it
+/// just before; that answer is kept for a repeat of the call, or saved.
 async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
-    sandbox_escape::refuse_token(call, &prep.grant);
+    let offer = sandbox_escape::refuse_for_withdrawal(call, &prep.grant);
+    let mut reply = Err(ConsentError::Unavailable(
+        "no consent transport is connected".into(),
+    ));
     if let Some(transport) = transport() {
-        if let Err(error) = transport
+        reply = transport
             .call(consent_call(
                 call,
                 prep,
@@ -2844,14 +2883,13 @@ async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
                 json!({"elicitation_id": elicitation}),
                 UNARY_TIMEOUT,
             ))
-            .await
-        {
+            .await;
+        if let Err(error) = &reply {
             log::warn!("consent.withdraw failed for {elicitation}: {error:?}");
         }
         if call.identity.run_owner.is_some() {
             // An ended run can retrieve only an existing ask. Re-send its
-            // original key to settle a racing answer, never to resume work or
-            // install grants after withdrawal.
+            // original key to settle a racing answer, never to resume work.
             if let Ok(id) = presence::file(
                 &*transport,
                 consent_call(
@@ -2886,7 +2924,14 @@ async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
             }
         }
     }
-    discard(call, prep).await;
+    if sandbox_escape::is_escape(&prep.grant) {
+        if let Ok(record) = &reply {
+            sandbox_escape::save_withdrawn(call, prep, elicitation, offer, record).await;
+        }
+        discard(call, prep).await;
+    } else {
+        answers::after_withdrawal(call, prep, elicitation, reply).await;
+    }
 }
 
 async fn discard(call: &HeldCall, prep: &Prepared) {
@@ -3206,6 +3251,12 @@ pub async fn hold(
                     match stop_signal(call, route_hold) {
                         Some(Stop::Detach) => return Hold::Abandoned,
                         Some(Stop::Withdraw) => {
+                            // The answer can be claimed for this call at this very
+                            // moment. Give it back to its card then, except for an
+                            // escape, whose token ends with the call.
+                            if !sandbox_escape::is_escape(&prep.grant) {
+                                retry_after_deadline.store(true, Ordering::SeqCst);
+                            }
                             withdraw(call, &prep, &elicitation).await;
                             return Hold::Abandoned;
                         }
@@ -3273,15 +3324,32 @@ pub async fn hold(
                 )
                 .await
             }
+            Some(Err(ConsentError::Refused { code, message }))
+                if card_unknown(&code) && !sandbox_escape::is_escape(&prep.grant) =>
+            {
+                log::info!("Cingulate doesn't know consent card {elicitation} any more: {code}");
+                return Hold::Lost {
+                    grant: prep.grant.clone(),
+                    code,
+                    message,
+                };
+            }
             Some(Err(error)) => return failed(call, &prep, error).await,
         }
     }
 }
 
+/// Whether Cingulate's refusal means that it has no such card of AFT's. That
+/// happens when it starts with an empty database, or with one that was restored
+/// from before the card was filed.
+fn card_unknown(code: &str) -> bool {
+    matches!(code, "elicitation_not_found" | "elicitation_not_owner")
+}
+
 /// A transport failure, and Cingulate's own `access_unavailable`, keep the
 /// persisted ask so the retried call re-sends its call key. Any other refusal
 /// code Cingulate sends (for example `access_no_head`, `access_not_alfonso`,
-/// `elicitation_not_found`, `elicitation_invalid_request`) discards the ask, and
+/// `elicitation_invalid_request`) discards the ask, and
 /// the held call ends with that same code.
 async fn failed(call: &HeldCall, prep: &Prepared, error: ConsentError) -> Hold {
     match error {
@@ -3706,7 +3774,9 @@ pub struct ParkedAsk {
     pub db: Arc<crate::db::DbMutex>,
 }
 
-/// Withdraw the asks a codemode run left open, once its scope has ended.
+/// Withdraw the asks a codemode run left open, once its scope has ended. An
+/// answer in the reply is of no use then: no call can be repeated in the run,
+/// and an ended scope can't get a permission.
 pub(super) async fn withdraw_parked(parked: Vec<ParkedAsk>) {
     for ask in parked {
         let _waiting = if let Some(call_key) = ask.file_call_key.as_ref() {
@@ -3822,24 +3892,53 @@ async fn reconcile_scope_answer(
         .await
         .ok()?;
     let settled = decode_record(&reply).ok()?;
+    let lasting = lasting_allow(&prep, &settled, &reply).await?;
+    save_scope_answer(ctx, identity, db, prep, lasting, elicitation).await
+}
+
+/// A person's or head's allow for more than the call that asked.
+struct LastingAllow {
+    grant: AccessGrant,
+    by_user: bool,
+}
+
+/// `None` when there is nothing to save. The answer then stays on its call,
+/// whose retry runs once or is refused.
+async fn lasting_allow(
+    prep: &Prepared,
+    settled: &Settlement,
+    record: &Value,
+) -> Option<LastingAllow> {
     let Settlement::Allow {
         scope: true,
         by_user,
-    } = settled
+    } = *settled
     else {
         return None;
     };
-    if !presence::accepts(&prep.request, &reply) {
+    if !presence::accepts(&prep.request, record) || !may_be_saved(&prep.grant).await {
         return None;
     }
-    if !may_be_saved(&prep.grant).await {
-        // Nothing to save. The answer stays on its call, whose retry runs once.
-        return None;
-    }
-    let grant = advertised_scope(&prep)?;
+    let grant = advertised_scope(prep)?;
+    Some(LastingAllow { grant, by_user })
+}
+
+/// Save a lasting allow without its call. Returns the ask's call key once the
+/// permission is saved and the ask is used up.
+async fn save_scope_answer(
+    ctx: &Arc<AppContext>,
+    identity: &RouteIdentity,
+    db: Arc<crate::db::DbMutex>,
+    prep: Prepared,
+    LastingAllow { grant, by_user }: LastingAllow,
+    elicitation: String,
+) -> Option<String> {
     log_consent(
         &identity.session,
-        ConsentEvent::Settled(&settled),
+        ConsentEvent::Settled(&Settlement::Allow {
+            scope: true,
+            by_user,
+        }),
         &elicitation,
         &prep.grant,
     );

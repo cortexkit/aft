@@ -980,6 +980,47 @@ pub(super) fn refuse_token(call: &HeldCall, grant: &Permission) {
     let _ = (call, grant);
 }
 
+/// What a card offered to save when AFT withdrew it.
+#[cfg(unix)]
+pub(super) type WithdrawnOffer =
+    Option<Arc<aft_engine::sandbox_spawn::sandbox_escape::ProgramOffer>>;
+#[cfg(not(unix))]
+pub(super) type WithdrawnOffer = ();
+
+/// Refuse the card's token before its withdrawal, so nothing can start with it
+/// any more. The save offer goes with the token, so hand it out first.
+pub(super) fn refuse_for_withdrawal(call: &HeldCall, grant: &Permission) -> WithdrawnOffer {
+    #[cfg(unix)]
+    let offer = is_escape(grant)
+        .then(|| call.executor.actor_context(&call.identity.root))
+        .flatten()
+        .and_then(|ctx| program_offer::existing(&ctx, grant));
+    refuse_token(call, grant);
+    #[cfg(unix)]
+    offer
+}
+
+/// Save the programs if the person chose "always" just before the withdrawal.
+/// "Run once" is not kept: its token is refused, so a repeat asks again.
+pub(super) async fn save_withdrawn(
+    call: &HeldCall,
+    prep: &Prepared,
+    elicitation: &str,
+    offer: WithdrawnOffer,
+    record: &Value,
+) {
+    #[cfg(unix)]
+    if let (Some(offer), Ok((Settlement::Allow { .. }, Some(include)))) =
+        (offer, decode_for_prep(prep, record, elicitation))
+    {
+        if presence::accepts(&prep.request, record) {
+            program_offer::save_offer(call, prep, elicitation, include, offer, true).await;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (call, prep, elicitation, offer, record);
+}
+
 pub(super) fn watch_offer(
     call: &HeldCall,
     prep: &Prepared,

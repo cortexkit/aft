@@ -84,8 +84,14 @@ pub struct AskRecord {
     /// Capabilities already approved once for this call and not yet used up.
     pub approved: Vec<Permission>,
     /// The dispatch that claimed `approved`, as `<process incarnation>:<token>`.
+    /// On an ask that no dispatch claimed it is empty or [`LEFT`].
     pub holder: Option<String>,
 }
+
+/// `holder` of an ask whose call has ended and which only waits for a repeat of
+/// that call. Its `created_at` is the time of the person's answer, and the
+/// idle sweep deletes it a day later without asking Cingulate again.
+pub const LEFT: &str = "left";
 
 impl AskRecord {
     /// A holder from an earlier process can never finish its call, so after a
@@ -291,6 +297,24 @@ pub fn set_elicitation(
             key.args_hash,
             call_key,
             elicitation_id
+        ],
+    )?;
+    Ok(())
+}
+
+/// Mark the open ask sent under `call_key` as [`LEFT`] since `at`. An ask that
+/// a dispatch has claimed, or that is gone, stays as it is.
+pub fn leave(conn: &Connection, key: &AskKey, call_key: &str, at: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE access_asks SET holder=?6, created_at=?7 WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND args_hash=?4 AND call_key=?5",
+        params![
+            key.scope.owner,
+            key.scope.scope_ref,
+            key.scope.epoch.to_string(),
+            key.args_hash,
+            call_key,
+            LEFT,
+            at
         ],
     )?;
     Ok(())

@@ -4,6 +4,9 @@ use super::*;
 use expiry::{Sweep, IDLE_MS};
 use std::task::Poll;
 
+#[path = "consent_answer_race_tests.rs"]
+mod answer_race;
+
 const BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Default)]

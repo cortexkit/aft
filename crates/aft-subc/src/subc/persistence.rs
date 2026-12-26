@@ -36,6 +36,7 @@ pub(super) fn register_bound_scope(
             match access_grants::register(&identity, ctx) {
                 Ok(()) => {
                     codemode_owners::save(ctx, &identity);
+                    consent::answers::remember_open(&consent_executor, ctx, &identity);
                     // After a restart, asks this worker left open are sent
                     // again under their original call keys, never withdrawn.
                     if let Some(ctx) = consent_executor.actor_context(&identity.root) {

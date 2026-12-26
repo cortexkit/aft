@@ -77,10 +77,28 @@ pub(super) async fn save(
     elicitation: &str,
     include: bool,
 ) -> bool {
-    let Some(ctx) = call.executor.actor_context(&call.identity.root) else {
+    let Some(offer) = call
+        .executor
+        .actor_context(&call.identity.root)
+        .and_then(|ctx| existing(&ctx, &prep.grant))
+    else {
         return false;
     };
-    let Some(offer) = existing(&ctx, &prep.grant) else {
+    save_offer(call, prep, elicitation, include, offer, false).await
+}
+
+/// `token_refused` says that AFT has already refused the card's token because
+/// its call ended. The saved programs don't need the token: only a command that
+/// is about to run does.
+pub(super) async fn save_offer(
+    call: &HeldCall,
+    prep: &Prepared,
+    elicitation: &str,
+    include: bool,
+    offer: Arc<host::ProgramOffer>,
+    token_refused: bool,
+) -> bool {
+    let Some(ctx) = call.executor.actor_context(&call.identity.root) else {
         return false;
     };
     let Some(stamp) = consent_stamp(&call.identity) else {
@@ -103,7 +121,7 @@ pub(super) async fn save(
             let result = (|| {
                 let db = ctx.db().ok_or("aft.db is unavailable")?;
                 let conn = db.lock().map_err(|_| POISONED)?;
-                if existing(&ctx, &grant).is_none() {
+                if !token_refused && existing(&ctx, &grant).is_none() {
                     return Err("the in-memory escape expired or was withdrawn".into());
                 }
                 let member = &offer.member;

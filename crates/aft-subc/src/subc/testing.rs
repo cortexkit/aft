@@ -55,6 +55,10 @@ pub mod consent {
         };
     }
 
+    pub mod answers {
+        pub use super::super::super::consent::answers::remember_open;
+    }
+
     pub mod expiry {
         pub use super::super::super::consent::expiry::{start, touch, Sweep, IDLE_MS};
     }
