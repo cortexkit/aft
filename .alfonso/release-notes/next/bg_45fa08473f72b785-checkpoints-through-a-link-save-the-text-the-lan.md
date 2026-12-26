@@ -1,0 +1,1 @@
+- A checkpoint of a link to a file, for example `CLAUDE.md` that links to `AGENTS.md`, now also saves that file, and restoring the link brings its text back. Before, only the link was saved, and the edited text stayed.

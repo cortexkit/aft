@@ -140,6 +140,7 @@ const IMPORTED_CHECKPOINT_SCHEMA_VERSION: u32 = 2;
 #[cfg(test)]
 #[path = "checkpoint_limit_tests.rs"]
 mod limit_tests;
+mod link_targets;
 #[cfg(test)]
 #[path = "agent_data/ordinary_checkpoint_format_tests.rs"]
 mod ordinary_format_tests;
