@@ -539,7 +539,7 @@ fn daemon_connection_selector_can_follow_module_arguments() {
         let invocation = run(&args);
         assert_eq!(invocation.output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&invocation.output.stderr);
-        assert!(stderr.contains("subc attach failed:"), "{stderr}");
+        assert!(stderr.contains("subc attach failed code="), "{stderr}");
         assert!(stderr.contains("missing-connection.json"), "{stderr}");
         assert!(!stderr.contains("unknown option"), "{stderr}");
     }

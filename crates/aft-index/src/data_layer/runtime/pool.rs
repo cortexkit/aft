@@ -185,7 +185,7 @@ impl Pool {
                             .map(|message| (*message).to_string())
                             .or_else(|| panic.downcast_ref::<String>().cloned())
                             .unwrap_or_else(|| "non-string panic payload".to_string());
-                        crate::slog_warn!("data layer {self:?} job panicked: {message}");
+                        tracing::warn!(worker = ?self, error = %message, "data layer job panicked");
                     }
                     if matches!(self, Pool::Build) {
                         // A build frees most of what it allocated when it
@@ -209,7 +209,7 @@ impl Pool {
             });
         if let Err(error) = spawned {
             self.state().lock().leave(place);
-            crate::slog_warn!("data layer could not start a {self:?} worker: {error}");
+            tracing::warn!(worker = ?self, code = ?error.kind(), error = %error, "data layer could not start a worker");
         }
     }
 }

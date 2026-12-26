@@ -1645,13 +1645,13 @@ fn format_fingerprint_mismatch_details(
 
 fn log_fingerprint_mismatch(cached: Option<&SemanticIndexFingerprint>, expected: &str) {
     match serde_json::from_str::<SemanticIndexFingerprint>(expected) {
-        Ok(current) => slog_warn!(
-            "cached semantic index fingerprint mismatch, rebuilding without deleting the shared artifact: {}",
-            format_fingerprint_mismatch_details(cached, &current)
+        Ok(current) => tracing::warn!(
+            reason = "fingerprint_mismatch", detail = %format_fingerprint_mismatch_details(cached, &current),
+            "cached semantic index will be rebuilt without deleting the shared artifact"
         ),
-        Err(error) => slog_warn!(
-            "cached semantic index fingerprint mismatch, rebuilding without deleting the shared artifact: could not parse current fingerprint: {}",
-            error
+        Err(error) => tracing::warn!(
+            reason = "fingerprint_parse_failed", error = %error,
+            "cached semantic index will be rebuilt without deleting the shared artifact"
         ),
     }
 }
@@ -5593,10 +5593,9 @@ impl SemanticIndex {
                     if error.is_expected_non_code() {
                         continue;
                     }
-                    slog_warn!(
-                        "failed to collect semantic chunks for {}: {}",
-                        file.display(),
-                        error
+                    tracing::warn!(
+                        path = %file.display(), error = %error,
+                        "failed to collect semantic index chunks"
                     );
                 }
             }
@@ -6992,10 +6991,11 @@ impl SemanticIndex {
                 for path in &deferred_new_files {
                     self.deferred_files.insert(path.clone());
                 }
-                slog_warn!(
-                    "semantic refresh deferred {} new file(s): indexed-file cap {} is reached",
-                    deferred_new_files.len(),
-                    max_files
+                tracing::warn!(
+                    reason = "indexed_file_limit",
+                    deferred_count = deferred_new_files.len(),
+                    limit_count = max_files,
+                    "semantic index refresh deferred new files"
                 );
             }
         }
@@ -7853,7 +7853,7 @@ impl SemanticIndex {
             }
             Ok(_) => return false,
             Err(error) => {
-                slog_warn!("failed to load semantic index for compaction: {}", error);
+                tracing::warn!(error = %error, "failed to load the semantic index for compaction");
                 return false;
             }
         };
@@ -7884,7 +7884,7 @@ impl SemanticIndex {
                 true
             }
             Err(error) => {
-                slog_warn!("failed to compact semantic index: {}", error);
+                tracing::warn!(error = %error, "failed to compact the semantic index");
                 false
             }
         }
@@ -7945,7 +7945,7 @@ impl SemanticIndex {
             return false;
         }
         if let Err(error) = crate::private_storage::open_dir(storage_dir, &dir) {
-            slog_warn!("failed to create semantic cache dir: {}", error);
+            tracing::warn!(error = %error, "failed to create the semantic cache directory");
             return false;
         }
         let artifact_bytes = semantic_artifact_identity(&data_path)
@@ -7954,7 +7954,7 @@ impl SemanticIndex {
         let _persistence_lock = match acquire_semantic_persistence_lock(&dir, artifact_bytes) {
             Ok(lock) => lock,
             Err(error) => {
-                slog_warn!("failed to acquire semantic persistence lock: {}", error);
+                tracing::warn!(error = %error, "failed to acquire the semantic persistence lock");
                 return false;
             }
         };
@@ -8091,7 +8091,7 @@ impl SemanticIndex {
                 {
                     Ok(()) => {}
                     Err(error) => {
-                        slog_warn!("failed to truncate torn semantic segment: {}", error);
+                        tracing::warn!(error = %error, "failed to truncate a torn semantic segment");
                         return false;
                     }
                 }
@@ -8113,12 +8113,12 @@ impl SemanticIndex {
             ) {
                 Ok(frame) => frame,
                 Err(error) => {
-                    slog_warn!("failed to encode semantic delta: {}", error);
+                    tracing::warn!(error = %error, "failed to encode a semantic index delta");
                     return false;
                 }
             };
             if let Err(error) = Self::append_segment_frame(&data_path, &frame) {
-                slog_warn!("failed to append semantic delta: {}", error);
+                tracing::warn!(error = %error, "failed to append a semantic index delta");
                 return false;
             }
             let Some(identity) = semantic_artifact_identity(&data_path) else {
@@ -8175,7 +8175,7 @@ impl SemanticIndex {
                 true
             }
             Err(error) => {
-                slog_warn!("failed to write semantic index: {}", error);
+                tracing::warn!(error = %error, "failed to write the semantic index");
                 false
             }
         }
@@ -8534,9 +8534,9 @@ impl SemanticIndex {
             return None;
         }
         if file_len < HEADER_BYTES_V1 {
-            slog_warn!(
-                "corrupt semantic index (too small: {} bytes), removing",
-                file_len
+            tracing::warn!(
+                path = %data_path.display(), reason = "too_small", file_bytes = file_len,
+                "corrupt semantic index is too small to read"
             );
             if !is_worktree_bridge {
                 let _ = fs::remove_file(&data_path);
@@ -8576,9 +8576,9 @@ impl SemanticIndex {
                     }
                 }
                 if loaded.torn_tail {
-                    slog_warn!(
-                        "ignoring torn semantic segment tail after {} committed bytes",
-                        loaded.valid_bytes
+                    tracing::warn!(
+                        path = %data_path.display(), committed_bytes = loaded.valid_bytes,
+                        "ignoring the torn tail of a semantic index segment"
                     );
                     if !is_worktree_bridge {
                         let truncate_result = OpenOptions::new()
@@ -8586,7 +8586,7 @@ impl SemanticIndex {
                             .open(&data_path)
                             .and_then(|file| file.set_len(loaded.valid_bytes as u64));
                         if let Err(error) = truncate_result {
-                            slog_warn!("failed to truncate torn semantic segment: {}", error);
+                            tracing::warn!(error = %error, "failed to truncate a torn semantic segment");
                         }
                     }
                 }
@@ -8602,7 +8602,7 @@ impl SemanticIndex {
                     crate::persisted_format::refuse(refusal);
                     return None;
                 }
-                slog_warn!("corrupt semantic index, rebuilding: {}", error);
+                tracing::warn!(error = %error, "corrupt semantic index will be rebuilt");
                 if !is_worktree_bridge {
                     let _ = fs::remove_file(&data_path);
                 }

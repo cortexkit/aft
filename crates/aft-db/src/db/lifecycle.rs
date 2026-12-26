@@ -455,11 +455,11 @@ impl WalHookState {
         }
         let large = self.bytes_for_frames(self.outstanding_frames()) >= WAL_LAG_WARN_BYTES;
         if large && !self.lag_warned.swap(true, Ordering::Relaxed) {
-            crate::slog_warn!(
-                "background WAL checkpoint lag: root={} log_frames={} checkpointed_frames={}; no inline fallback",
-                self.checkpoint_counter.root_id(),
-                self.last_log_frames.load(Ordering::Relaxed),
-                self.last_checkpointed_frames.load(Ordering::Relaxed),
+            tracing::warn!(
+                root_id = %self.checkpoint_counter.root_id(),
+                log_frame_count = self.last_log_frames.load(Ordering::Relaxed),
+                checkpointed_frame_count = self.last_checkpointed_frames.load(Ordering::Relaxed),
+                "background WAL checkpoint is behind; no inline fallback will run"
             );
         } else if first && !large {
             crate::slog_debug!(

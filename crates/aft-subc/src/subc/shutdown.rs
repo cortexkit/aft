@@ -77,14 +77,14 @@ pub(super) fn module_loop_exit_result(exit: ModuleLoopExit) -> Result<(), SubcEr
 pub(super) fn note_fatal_panic_response(response: &Response) -> bool {
     let fatal = response_is_fatal_panic(response);
     if fatal {
-        log::error!(
-            "subc attach: request {} returned a fatal panic response; tearing the module down: {}",
-            response.id,
-            response
+        tracing::error!(
+            request_id = %response.id,
+            error = %response
                 .data
                 .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("(no message)")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("(no message)"),
+            "subc request returned a fatal panic response; tearing the module down"
         );
     }
     fatal
@@ -174,15 +174,16 @@ pub(super) async fn signal_fatal_teardown(
     if let Some(route) = route {
         if let Ok(frame) = build_goodbye_frame(ver, route.channel, route.epoch, corr) {
             if let Err(error) = send_frame(tx, metrics, frame).await {
-                log::warn!(
-                    "subc attach: failed to queue fatal route Goodbye for route {route}: {error}"
+                tracing::warn!(
+                    route = %route, code = error.code(), error = %error,
+                    "subc failed to queue a route Goodbye after a fatal error"
                 );
             }
         }
     }
     if let Ok(frame) = build_goodbye_frame(ver, 0, 0, 0) {
         if let Err(error) = send_frame(tx, metrics, frame).await {
-            log::warn!("subc attach: failed to queue fatal channel-0 Goodbye: {error}");
+            tracing::warn!(code = error.code(), error = %error, "subc failed to queue the control-channel Goodbye after a fatal error");
         }
     }
     shutdown.notify_one();

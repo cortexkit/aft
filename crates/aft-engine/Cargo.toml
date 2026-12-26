@@ -48,6 +48,7 @@ aft-parse = { path = "../aft-parse", version = "0.76.0" }
 aft-shell = { path = "../aft-shell", version = "0.76.0" }
 aft-store = { path = "../aft-store", version = "0.76.0" }
 log = "0.4"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

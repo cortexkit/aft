@@ -180,7 +180,7 @@ pub fn run_from_stdin() -> io::Result<i32> {
     let code = match child.wait() {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
-            crate::slog_warn!("could not wait for approved host shell: {error}");
+            tracing::warn!(error = %error, "could not wait for the approved host shell");
             return Ok(1);
         }
     };
@@ -194,7 +194,7 @@ pub fn run_from_stdin() -> io::Result<i32> {
         std::fs::rename(marker, payload.exit)
     };
     if let Err(error) = publish() {
-        crate::slog_warn!("could not record approved host shell exit: {error}");
+        tracing::warn!(error = %error, "could not record the approved host shell exit");
     }
     Ok(code)
 }

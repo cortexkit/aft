@@ -34,6 +34,7 @@ globset = "0.4"
 ignore = "0.4"
 libc = "0.2"
 log = "0.4"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 lsp-types = "0.97"
 oxc_allocator = "0.126"
 oxc_ast = "0.126"

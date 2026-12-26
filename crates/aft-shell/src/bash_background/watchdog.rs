@@ -259,7 +259,7 @@ pub(crate) fn start(registry: BgTaskRegistry) {
         .send(std::sync::Arc::downgrade(&registry.inner))
         .is_err()
     {
-        crate::slog_warn!("bash watchdog scheduler stopped");
+        tracing::warn!("bash watchdog scheduler stopped");
     }
 }
 
@@ -341,7 +341,9 @@ fn timeout_kills() -> Option<crossbeam_channel::Sender<TimeoutKill>> {
                     }
                 }) {
                 Ok(_) => workers += 1,
-                Err(error) => crate::slog_warn!("failed to start bash timeout worker: {error}"),
+                Err(error) => {
+                    tracing::warn!(code = ?error.kind(), error = %error, "failed to start the bash timeout worker")
+                }
             }
         }
         (workers > 0).then_some(tx)
@@ -583,7 +585,7 @@ fn scheduler() -> &'static crossbeam_channel::Sender<std::sync::Weak<super::regi
                         }))
                         .is_err()
                         {
-                            log::error!("background watchdog pass panicked");
+                            tracing::error!("background watchdog pass panicked");
                         }
                         CURRENT_PASS.with(|pass| pass.set(None));
                     }

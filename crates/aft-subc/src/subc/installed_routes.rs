@@ -40,10 +40,10 @@ pub(super) fn register_actor_for_bind(
     }
 
     if root_was_live {
-        log::warn!(
-            "subc attach: recreating missing actor for live root {} on route {}",
-            bind_root_id.as_path().display(),
-            route_channel
+        tracing::warn!(
+            path = %bind_root_id.as_path().display(),
+            route_channel,
+            "subc is recreating a missing actor for an active route root"
         );
     }
 
@@ -236,11 +236,11 @@ impl RootChannels {
             (Some(current), Some(next))
                 if current.registered() && next.registered() && current.id != next.id =>
             {
-                log::warn!(
-                    "project settings conflict for {}: bound to {}, requested {}",
-                    root.as_path().display(),
-                    current.id,
-                    next.id
+                tracing::warn!(
+                    path = %root.as_path().display(),
+                    bound_project_id = %current.id,
+                    requested_project_id = %next.id,
+                    "project settings conflict with an existing route bind"
                 );
                 Err("configure failed during route bind")
             }

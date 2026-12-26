@@ -80,10 +80,10 @@ pub fn maybe_spawn_fold(db: Option<Arc<DbMutex>>) {
                     FOLDS_DEFERRED.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(crate::db::MaintenanceWriteError::Poisoned) => {
-                    log::warn!("write ledger minute fold skipped: database mutex poisoned");
+                    tracing::warn!(reason = "mutex_poisoned", "write ledger minute fold skipped because the database mutex was poisoned");
                 }
                 Err(crate::db::MaintenanceWriteError::Failed(error)) => {
-                    crate::slog_warn!("write ledger minute fold failed: {error}")
+                    tracing::warn!(error = %error, "write ledger minute fold failed")
                 }
             }
         });

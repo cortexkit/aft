@@ -1684,7 +1684,7 @@ pub fn spawn_with_secrets(
         match persistence::allocate_task_layout(&storage_dir, session_id) {
             Ok(task) => Some(task),
             Err(error) => {
-                crate::slog_warn!("could not create the MXC provider task layout: {error}");
+                tracing::warn!(error = %error, "could not create the MXC provider task layout");
                 return Response::error(
                     request_id,
                     "sandbox_unavailable",
@@ -2081,7 +2081,7 @@ fn execution_error_response(
         // ran or advise disabling sandbox protection.
         Response::error(request_id, "internal_error", message)
     } else if native {
-        crate::slog_warn!("native sandbox failed before command execution: {message}");
+        tracing::warn!(error = %message, "native sandbox failed before command execution");
         let message = crate::sandbox_spawn::start_failure::message(
             &format!("sandbox_unavailable: {message}"),
             service,

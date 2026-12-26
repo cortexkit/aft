@@ -2281,6 +2281,34 @@ pub enum SubcError {
     },
 }
 
+impl SubcError {
+    /// Stable error categories for reports that omit the local error text.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::RuntimeThread(_) => "runtime_thread",
+            Self::Runtime(_) => "runtime",
+            Self::Registration(_) => "registration",
+            Self::StorageLease(_) => "storage_lease",
+            Self::ConnectionFile { .. } => "connection_file",
+            Self::NoEndpoint { .. } => "no_endpoint",
+            Self::InvalidEndpoint { .. } => "invalid_endpoint",
+            Self::Connect { .. } => "connect",
+            Self::Auth { .. } => "authentication",
+            Self::FrameIo(_) => "frame_io",
+            Self::FrameBuild(_) => "frame_build",
+            Self::WriterClosed => "writer_closed",
+            Self::WriterBackpressureTimeout => "writer_backpressure_timeout",
+            Self::WriterJoin(_) => "writer_join",
+            Self::Json(_) => "json",
+            Self::ClosedBeforeHelloAck => "closed_before_hello_ack",
+            Self::ConnectionLost => "connection_lost",
+            Self::ActorFatal => "actor_fatal",
+            Self::HelloRejected { .. } => "hello_rejected",
+            Self::UnexpectedFrame { .. } => "unexpected_frame",
+        }
+    }
+}
+
 impl fmt::Display for SubcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

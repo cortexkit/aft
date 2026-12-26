@@ -396,9 +396,9 @@ impl GithubInstaller {
                 let retry_at = match marker.write(&pkg) {
                     Ok(()) => marker.retry_at(now, pin),
                     Err(cause) => {
-                        log::warn!(
-                            "LSP installer: could not write GitHub failure marker for {}: {cause}",
-                            spec.id
+                        tracing::warn!(
+                            server = %spec.id, code = ?cause.kind(), error = %cause,
+                            "LSP installer could not write the GitHub failure marker"
                         );
                         None
                     }
@@ -848,18 +848,18 @@ impl Drop for Swap<'_> {
                 Ok::<_, io::Error>(())
             })();
             if let Err(error) = result {
-                log::error!(
-                    "LSP installer: could not roll back {}: {error}",
-                    destination.display()
+                tracing::error!(
+                    path = %destination.display(), code = ?error.kind(), error = %error,
+                    "LSP installer could not roll back a server installation"
                 );
                 restore_failed = true;
             }
         }
         if restore_failed {
             let path = saved.keep();
-            log::error!(
-                "LSP installer: preserved prior GitHub payload at {}",
-                path.display()
+            tracing::error!(
+                path = %path.display(), reason = "rollback_failed",
+                "LSP installer preserved the prior GitHub payload after rollback failed"
             );
         }
     }

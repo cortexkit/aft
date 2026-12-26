@@ -61,7 +61,7 @@ pub(super) fn wake_when_free(family_dir: &Path, wake: Wake) -> bool {
         }
         Err(error) => {
             families.remove(family_dir);
-            crate::slog_warn!("data layer could not start a fill-lock waiter: {error}");
+            tracing::warn!(code = ?error.kind(), error = %error, "data layer could not start a fill-lock waiter");
             false
         }
     }

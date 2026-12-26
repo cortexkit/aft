@@ -228,7 +228,7 @@ impl Drop for DbGuard<'_> {
         #[cfg(any(test, feature = "test-support"))]
         test_support::observe(&hold);
         if held > LONG_HOLD {
-            crate::slog_warn!("{}", hold.warning());
+            hold.log_warning();
         }
     }
 }
@@ -311,26 +311,18 @@ pub struct Hold {
 }
 
 impl Hold {
-    fn warning(&self) -> String {
+    fn log_warning(&self) {
         let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
-        let phase = if self.sql.statements == 0 {
-            "sql=none".to_owned()
-        } else {
-            format!(
-                "sql_statements={} sql_ms={:.1} slowest_sql_ms={:.1} slowest_sql={:?}",
-                self.sql.statements,
-                ms(self.sql.total),
-                ms(self.sql.slowest),
-                self.sql.slowest_sql
-            )
-        };
-        format!(
-            "long database connection hold: site={}:{} held_ms={:.1} store={} {phase}",
-            self.site.file(),
-            self.site.line(),
-            ms(self.held),
-            self.store,
-        )
+        tracing::warn!(
+            site = %format_args!("{}:{}", self.site.file(), self.site.line()),
+            held_ms = %format_args!("{:.1}", ms(self.held)),
+            store = self.store,
+            sql_statement_count = self.sql.statements,
+            sql_ms = %format_args!("{:.1}", ms(self.sql.total)),
+            slowest_sql_ms = %format_args!("{:.1}", ms(self.sql.slowest)),
+            slowest_sql = ?self.sql.slowest_sql,
+            "long database connection hold"
+        );
     }
 }
 
@@ -366,7 +358,8 @@ pub mod test_support {
 
     /// The warning text a released guard logs when held past the threshold.
     pub fn warning(hold: &Hold) -> String {
-        hold.warning()
+        let (_, lines) = crate::logging::capture_log_lines(|| hold.log_warning());
+        lines.into_iter().next().expect("database hold warning")
     }
 }
 
@@ -442,21 +435,21 @@ mod tests {
             text.contains(&format!("site={}:{site_line} ", file!())),
             "{text}"
         );
-        assert!(text.contains("sql_statements=1 "), "{text}");
+        assert!(text.contains("sql_statement_count=1 "), "{text}");
 
         let (waited, waiter_holds) = waiter;
         assert!(waited > LONG_HOLD, "the waiter never queued: {waited:?}");
         assert_eq!(waiter_holds.len(), 1);
         assert!(waiter_holds[0].held < LONG_HOLD, "{waiter_holds:?}");
         assert_eq!(waiter_holds[0].sql.statements, 0);
-        assert!(warning(&waiter_holds[0]).ends_with("sql=none"));
+        assert!(warning(&waiter_holds[0]).contains("sql_statement_count=0 "));
     }
 
     /// The store, the hold time and the SQL fields of a logged warning for a
     /// hold that ran one `SELECT count(*) FROM bash_tasks`.
     fn assert_warning_fields(line: &str) {
         assert!(line.contains(" store=aft.db "), "{line}");
-        assert!(line.contains(" sql_statements=1 "), "{line}");
+        assert!(line.contains(" sql_statement_count=1 "), "{line}");
         assert!(line.contains(" sql_ms="), "{line}");
         assert!(line.contains(" slowest_sql_ms="), "{line}");
         assert!(
@@ -611,7 +604,7 @@ mod tests {
                 .iter()
                 .find(|warning| warning.contains(&format!("site={}:{line} ", file!())))
                 .unwrap_or_else(|| panic!("no warning for line {line}: {lines:?}"));
-            assert!(warning.contains(" sql_statements=2 "), "{warning}");
+            assert!(warning.contains(" sql_statement_count=2 "), "{warning}");
             assert!(own.iter().any(|sql| warning.contains(sql)), "{warning}");
             assert!(!warning.contains("after"), "{warning}");
         }

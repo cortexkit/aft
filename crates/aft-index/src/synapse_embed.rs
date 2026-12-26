@@ -817,7 +817,7 @@ impl ModelServability {
         };
         if changed {
             if let Self::Refused(Some(reason)) = self {
-                crate::slog_warn!("[synapse-model-admission] model={model} {reason}");
+                tracing::warn!(model = %model, error = %reason, "Synapse rejected or could not admit the embedding model");
             }
         }
     }

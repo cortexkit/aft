@@ -1652,14 +1652,16 @@ fn log_scoped_preset_refusal_at(
         return;
     }
     if suppressed > 0 {
-        let line =
-            format!("tool call refusals suppressed={suppressed} session={session} root={root}");
-        crate::slog_warn!("{line}");
+        tracing::warn!(
+            reason = "missing_preset", suppressed_count = suppressed,
+            session_id = session, root_path = %root,
+            "repeated tool call refusals were suppressed"
+        );
     }
-    let line = format!(
-        "tool call refused: scoped route without preset tool={tool} session={session} root={root} channel={channel}"
+    tracing::warn!(
+        reason = "missing_preset", tool, session_id = session, root_path = %root, channel,
+        "tool call refused because the scoped route requires a preset"
     );
-    crate::slog_warn!("{line}");
 }
 
 // A keyed shell may ask an untrusted consumer for permission, but the
@@ -7709,12 +7711,12 @@ mod tests {
         let root = root.display().to_string();
         assert_eq!(lines.len(), 3, "captured warning lines: {lines:?}");
         let refusal = format!(
-            "tool call refused: scoped route without preset tool=status session={session} root={root} channel={channel}"
+            "tool call refused because the scoped route requires a preset reason=missing_preset tool=status session_id={session} root_path={root} channel={channel}"
         );
         assert!(lines[0].ends_with(&refusal), "{}", lines[0]);
         assert!(
             lines[1].ends_with(&format!(
-                "tool call refusals suppressed=4 session={session} root={root}"
+                "repeated tool call refusals were suppressed reason=missing_preset suppressed_count=4 session_id={session} root_path={root}"
             )),
             "{}",
             lines[1]

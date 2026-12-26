@@ -1354,7 +1354,7 @@ impl LspManager {
             .spawn(move || run_background_document_pulls(owner))
         {
             self.background_pull_running = false;
-            slog_warn!("could not start document diagnostics helper: {error}");
+            tracing::warn!(code = ?error.kind(), error = %error, "could not start the language server diagnostics helper");
         }
     }
 
@@ -1511,20 +1511,6 @@ impl LspManager {
     fn note_start_succeeded(&mut self, key: &ServerKey) {
         self.failed_spawns.remove(key);
         self.transient_backoff.remove(key);
-    }
-
-    /// The most recent server-exit log lines, oldest first.
-    #[doc(hidden)]
-    pub fn recent_server_exit_log_lines(&self) -> Vec<String> {
-        self.recent_exit_log_lines.iter().cloned().collect()
-    }
-
-    fn record_exit_log_line(&mut self, line: String) {
-        slog_info!("{line}");
-        if self.recent_exit_log_lines.len() == RECENT_EXIT_LOG_LINES {
-            self.recent_exit_log_lines.pop_front();
-        }
-        self.recent_exit_log_lines.push_back(line);
     }
 
     /// Set the child-PID registry. Must be called before any servers spawn.
@@ -5702,6 +5688,7 @@ impl LspManager {
                 if owned_by_live_client {
                     if let Some(mut client) = self.clients.remove(&key) {
                         let report = client.reap_with_report(reason);
+                        report.log_exit(reason.code(), &reason_text);
                         self.record_exit_log_line(report.log_line(&reason_text));
                     }
                 } else if self.consume_pending_exit_report(receipt) {
@@ -5709,6 +5696,9 @@ impl LspManager {
                     // already reported to a caller); its full report was
                     // kept for this moment so the exit is logged once.
                 } else {
+                    tracing::info!(server = ?server_kind, path = %root.display(), pid = *pid,
+                        reason = reason.code(), detail = %reason_text,
+                        "language server exit was received after its process was released");
                     self.record_exit_log_line(format!(
                         "exited {:?} {} ({reason_text}): pid={pid} status unavailable (aft had already released this server)",
                         server_kind,
@@ -6428,6 +6418,7 @@ impl LspManager {
                 error,
                 exit_log_line,
             } => {
+                tracing::info!(error = %exit_log_line, "language server stopped before it could start");
                 self.record_exit_log_line(exit_log_line);
                 let durability = process_start_durability(&error);
                 StartFailure { error, durability }
@@ -6444,35 +6435,6 @@ impl LspManager {
                 StartFailure { error, durability }
             }
         }
-    }
-
-    /// Keep a dead server's report until its reader's exit event is drained.
-    fn remember_exit_report(&mut self, instance: ServerInstanceId, report: ServerExitReport) {
-        if self.pending_exit_reports.len() >= PENDING_EXIT_REPORTS_CAP {
-            // Never expected: each report is consumed by its reader's exit
-            // event. Log directly rather than grow without bound.
-            self.record_exit_log_line(report.log_line("exit event not yet seen"));
-            return;
-        }
-        self.pending_exit_reports
-            .insert((instance, report.pid), report);
-    }
-
-    /// Retiring a reader must not lose its saved failure details. Removing only
-    /// its instance/PID pair also protects a replacement's report if the OS has
-    /// reused the PID; this cleanup never changes live clients or diagnostics.
-    fn consume_pending_exit_report(&mut self, receipt: &ReceivedLspEvent) -> bool {
-        let LspEvent::ServerExited { pid, reason, .. } = &receipt.event else {
-            return false;
-        };
-        let Some(instance) = receipt.instance else {
-            return false;
-        };
-        let Some(report) = self.pending_exit_reports.remove(&(instance, *pid)) else {
-            return false;
-        };
-        self.record_exit_log_line(report.log_line(&reason.to_string()));
-        true
     }
 
     fn server_key_for_file(&self, file_path: &Path, config: &Config) -> Option<ServerKey> {

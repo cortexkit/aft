@@ -81,9 +81,9 @@ pub(super) fn run_subc_mode_on_runtime_thread(
                 connect_and_authenticate(connection_file_path, lifecycle_probe.as_ref()).await?,
             ),
         };
-        log::info!(
-            "subc attach: authenticated to daemon via {}",
-            connection_file_path.display()
+        tracing::info!(
+            path = %connection_file_path.display(),
+            "subc attach authenticated to the daemon"
         );
         let (read_half, write_half) = tokio::io::split(stream);
         heap_module_future(|| {
@@ -368,10 +368,11 @@ fn jittered_attach_delay(base: Duration, jitter_percent: u64, attempt: u32) -> D
 }
 
 fn log_attach_final_failure(elapsed: Duration, history: &[String]) {
-    log::error!(
-        "subc initial attach failed after {} attempt(s) in {elapsed:?}; attempt history: {}",
-        history.len(),
-        history.join(" | ")
+    tracing::error!(
+        attempt_count = history.len(),
+        elapsed_ms = elapsed.as_millis(),
+        error_history = %history.join(" | "),
+        "subc initial attach failed"
     );
 }
 

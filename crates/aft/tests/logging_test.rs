@@ -40,13 +40,13 @@ fn spawned_aft_writes_durable_log_under_aft_cache_dir() {
             .and_then(|contents| {
                 contents
                     .lines()
-                    .find(|line| line.contains("started, pid"))
+                    .find(|line| line.contains("standalone bridge started"))
                     .map(str::to_string)
             })
         {
             // The stderr copy is byte-for-byte the durable record.
             assert!(
-                file_line.contains(" INFO  aft: started, pid "),
+                file_line.contains(" INFO  aft: standalone bridge started pid="),
                 "{file_line}"
             );
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -105,7 +105,7 @@ fn malformed_request_body_leaves_no_trace_in_the_log() {
     // The parse-error line must exist, or the absence checks prove nothing.
     let parse_line = contents
         .lines()
-        .find(|line| line.contains("parse error"))
+        .find(|line| line.contains("bridge refused a malformed request"))
         .unwrap_or_else(|| panic!("no parse error line in {}:\n{contents}", log_path.display()));
     let expected_bytes = format!("bytes={}", malformed.trim_end().len());
     assert!(parse_line.contains(&expected_bytes), "{parse_line}");
