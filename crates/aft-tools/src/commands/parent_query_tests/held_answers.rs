@@ -2,6 +2,7 @@
 //! repositories wait for each other.
 
 use super::*;
+use crate::executor::{install_job_cancellation, JobCancellation};
 use crate::parent_search::query::held_answers_for_test as held_answers;
 
 const CHILDREN: usize = 4;
@@ -14,19 +15,31 @@ const WIDE: &str = "HELD_ANSWERS_WIDE_TOKEN";
 
 /// The reply when `threads` repositories are searched at once.
 fn grep_with(threads: usize, ctx: &AppContext, pattern: &str) -> Value {
+    cancellable_grep_with(threads, ctx, pattern, JobCancellation::new())
+}
+
+/// [`grep_with`] for a call that `job` can cancel.
+fn cancellable_grep_with(
+    threads: usize,
+    ctx: &AppContext,
+    pattern: &str,
+    job: JobCancellation,
+) -> Value {
     let pool = rayon::ThreadPoolBuilder::new()
         .thread_name(|index| format!("aft-rayon-held-answers-{index}"))
         .num_threads(threads)
         .build()
         .unwrap();
-    let mut reply = pool.install(|| grep(ctx, pattern));
+    let mut reply = pool.install(|| {
+        let _job = install_job_cancellation(job);
+        grep(ctx, pattern)
+    });
     reply["search_ms"] = Value::Null;
     reply
 }
 
-#[test]
-fn a_parent_grep_holds_few_rows_of_the_repositories_that_wait_their_turn() {
-    let temp = tempfile::tempdir().unwrap();
+/// A folder of [`CHILDREN`] indexed repositories, whose greps keep [`CAP`] rows.
+fn searched_folder(temp: &tempfile::TempDir) -> (PathBuf, Arc<AppContext>) {
     let base = std::fs::canonicalize(temp.path()).unwrap();
     let root = base.join("projects");
     let storage = base.join("storage");
@@ -58,6 +71,13 @@ fn a_parent_grep_holds_few_rows_of_the_repositories_that_wait_their_turn() {
         |reply| reply["index_status"] == "Ready" && matched_files(reply).len() == CHILDREN,
     );
     crate::commands::grep::work_probe::set_store_cap(&root, CAP);
+    (root, parent)
+}
+
+#[test]
+fn a_parent_grep_holds_few_rows_of_the_repositories_that_wait_their_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, parent) = searched_folder(&temp);
 
     // One repository at a time: nothing waits, so each search keeps all that
     // the reply can use.
@@ -100,4 +120,36 @@ fn a_parent_grep_holds_few_rows_of_the_repositories_that_wait_their_turn() {
         held_answers::take(&root).searches,
         CHILDREN + (CHILDREN - 1)
     );
+}
+
+/// The second searches share the time limit of the first ones, and the call
+/// can cancel both.
+#[test]
+fn a_parent_grep_out_of_time_or_cancelled_searches_no_repository_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, parent) = searched_folder(&temp);
+    held_answers::take(&root);
+
+    let budget = Duration::from_secs(3);
+    held_answers::set_scan_budget(&root, budget);
+    held_answers::before_second_searches(&root, move || std::thread::sleep(budget));
+    let reply = grep_with(CHILDREN, &parent, DENSE);
+    assert_eq!(held_answers::take(&root).searches, CHILDREN);
+    // The rows that waited are kept, and the reply says that it stopped early.
+    let files = matched_files(&reply);
+    assert_eq!(files.len(), CAP);
+    assert!(files.iter().any(|file| !file.contains("child-0")));
+    assert_eq!(reply["scan_deadline_reached"], true);
+    assert_eq!(reply["complete"], false);
+
+    held_answers::set_scan_budget(&root, DEADLINE);
+    let job = JobCancellation::new();
+    let cancel = job.clone();
+    held_answers::before_second_searches(&root, move || cancel.request_cancel());
+    cancellable_grep_with(CHILDREN, &parent, DENSE, job.clone());
+    assert_eq!(held_answers::take(&root).searches, CHILDREN);
+
+    // The searches that run side by side know of the cancellation too.
+    cancellable_grep_with(CHILDREN, &parent, DENSE, job);
+    assert_eq!(held_answers::take(&root).most_rows, 0);
 }
