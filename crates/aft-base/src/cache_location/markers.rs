@@ -735,11 +735,14 @@ mod tests {
 
         let now = 1_700_000_000_000;
         // Windows sets a file's time only through a handle that may write.
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .open(&marker_path)
-            .unwrap();
+        let writable = || {
+            File::options()
+                .read(true)
+                .write(true)
+                .open(&marker_path)
+                .unwrap()
+        };
+        let file = writable();
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(now + 60_000))
             .unwrap();
         assert_eq!(
@@ -747,7 +750,7 @@ mod tests {
             MarkerProtection::Protected
         );
 
-        let file = File::open(&marker_path).unwrap();
+        let file = writable();
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(now + 60_001))
             .unwrap();
         assert_eq!(
@@ -756,7 +759,7 @@ mod tests {
             "an mtime more than a minute in the future must not protect a cache"
         );
 
-        let file = File::open(&marker_path).unwrap();
+        let file = writable();
         let far_ahead = SystemTime::now()
             .checked_add(Duration::from_millis(READ_MARKER_CROSS_HOST_STALE_MS * 2))
             .unwrap();
