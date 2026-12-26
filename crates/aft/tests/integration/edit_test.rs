@@ -222,6 +222,50 @@ fn write_auto_rollback_discards_fake_undo_entry() {
     assert!(status.success());
 }
 
+/// With a history of one step, a write that AFT rolled back must not cost the
+/// step of the last change that stayed.
+#[test]
+fn a_rolled_back_write_leaves_a_full_undo_history_as_it_was() {
+    let mut aft = AftProcess::spawn();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let target = dir.path().join("value.ts");
+    fs::write(&target, "const value = 0;\n").unwrap();
+    let mut send =
+        |request: serde_json::Value| -> serde_json::Value { aft.send(&request.to_string()) };
+    let configured = send(serde_json::json!({
+        "id": "cfg-one-step",
+        "command": "configure",
+        "harness": "opencode",
+        "project_root": dir.path(),
+        "storage_dir": storage.path(),
+        "config": [{
+            "tier": "user",
+            "source": "test",
+            "doc": serde_json::json!({"backup": {"max_depth": 1}}).to_string(),
+        }],
+    }));
+    assert_eq!(configured["success"], true, "{configured:?}");
+    for (id, content, rolled_back) in [
+        ("valid", "const value = 1;\n", false),
+        ("invalid", "const value = {;\n", true),
+    ] {
+        let reply = send(serde_json::json!({
+            "id": id, "command": "write", "file": target, "content": content,
+        }));
+        assert_eq!(reply["success"], true, "{reply:?}");
+        assert_eq!(reply["rolled_back"] == true, rolled_back, "{reply:?}");
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), "const value = 1;\n");
+
+    let undo = send(serde_json::json!({"id": "undo", "command": "undo", "file": target}));
+    assert_eq!(undo["success"], true, "{undo:?}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "const value = 0;\n");
+
+    let status = aft.shutdown();
+    assert!(status.success());
+}
+
 #[test]
 fn configured_storage_writes_backups_under_harness_namespace() {
     let mut aft = AftProcess::spawn();

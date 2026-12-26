@@ -19,6 +19,9 @@ use sha2::{Digest, Sha256};
 #[cfg(any(test, feature = "test-support"))]
 mod bridge_fixture;
 mod capture_reads;
+mod depth;
+#[cfg(test)]
+mod depth_tests;
 #[cfg(test)]
 mod interrupted_step_tests;
 pub mod keys;
@@ -45,6 +48,7 @@ mod stack_discovery;
 use capture_reads::read_captured_content;
 #[cfg(any(test, feature = "test-support"))]
 pub use capture_reads::{capture_read_count, reset_capture_read_count};
+use depth::trim_stack_to_depth;
 use keys::canonicalize_key;
 pub use post_state::{external_change_warning, installed, with_expected_content};
 use post_state::{PendingPostState, PostStateDurability};
@@ -2953,7 +2957,9 @@ impl BackupStore {
             self.link_to_previous(session, key, previous, &mut entry, &captured_state);
         let previous_id = stack.last().map(|previous| previous.backup_id.clone());
 
-        let mut evicted = drain_stack_to_depth(&mut stack, max_depth.saturating_sub(1));
+        let ended = restamped_previous.is_some();
+        let over = self.steps_over_limit_before(session, key, &stack, &entry, ended);
+        let mut evicted = stack.drain(..over).collect::<Vec<_>>();
         let new_entry_id = entry.backup_id.clone();
         let op_id = entry.op_id.clone();
         if max_depth > 0 {
@@ -4790,10 +4796,7 @@ impl BackupStore {
             message: error.to_string(),
         })?;
 
-        let max_depth = self.policy.max_depth;
-        let retained_start = stack.len().saturating_sub(max_depth);
-        let retained = &stack[retained_start..];
-        let schema_version = if retained.iter().any(|entry| entry.imported_guard.is_some()) {
+        let schema_version = if stack.iter().any(|entry| entry.imported_guard.is_some()) {
             if let Some(root) = self.storage_dir.as_deref() {
                 crate::reader_floor::raise(
                     root,
@@ -4814,7 +4817,7 @@ impl BackupStore {
         let mut referenced_content = HashSet::new();
         let mut ledger_bytes = 0_u64;
 
-        for entry in retained {
+        for entry in stack {
             if let Some(content_path) = content_filename_for_entry(entry) {
                 referenced_content.insert(content_path.clone());
                 let final_path = dir.join(&content_path);
@@ -4836,7 +4839,7 @@ impl BackupStore {
             }
         }
 
-        let entries: Vec<serde_json::Value> = retained
+        let entries: Vec<serde_json::Value> = stack
             .iter()
             .map(|entry| {
                 let mut meta = entry_meta_json(entry);
@@ -4849,7 +4852,7 @@ impl BackupStore {
             "format_version": V2_FORMAT_VERSION,
             "session_id": session,
             "path": key.display().to_string(),
-            "count": retained.len(),
+            "count": stack.len(),
             "entries": entries,
         });
         // Each content file above was flushed to the device on its own, so
@@ -4892,7 +4895,7 @@ impl BackupStore {
             message: error.to_string(),
         })?;
         drop(device_flush);
-        self.persist_stack_post_states(session, key, retained, post_state_durability)?;
+        self.persist_stack_post_states(session, key, stack, post_state_durability)?;
 
         let prune = latency::time(latency::Part::Prune);
         prune_unreferenced_backup_files(&dir, &referenced_content).map_err(|error| {
@@ -4918,10 +4921,10 @@ impl BackupStore {
                 key.to_path_buf(),
                 DiskMeta {
                     dir: dir.clone(),
-                    count: retained.len(),
+                    count: stack.len(),
                 },
             );
-        self.mirror_stack_to_db(session, key, retained, db_plan);
+        self.mirror_stack_to_db(session, key, stack, db_plan);
         Ok(())
     }
 
@@ -6024,16 +6027,6 @@ fn entry_meta_json(entry: &BackupEntry) -> serde_json::Value {
         value["imported_guard"] = serde_json::json!(guard);
     }
     value
-}
-
-fn drain_stack_to_depth(stack: &mut Vec<BackupEntry>, max_depth: usize) -> Vec<BackupEntry> {
-    let overflow = stack.len().saturating_sub(max_depth);
-    stack.drain(..overflow).collect()
-}
-
-fn trim_stack_to_depth(stack: &mut Vec<BackupEntry>, max_depth: usize) {
-    let overflow = stack.len().saturating_sub(max_depth);
-    drop(stack.drain(..overflow));
 }
 
 /// Creates `path` and any missing ancestors as owner-only directories (0700 on
@@ -7373,7 +7366,8 @@ mod tests {
                     BackupEntryKind::Content
                 };
                 let entry = db_mirror_entry(step, kind);
-                let evicted = drain_stack_to_depth(&mut stack, max_depth - 1);
+                let overflow = stack.len().saturating_sub(max_depth - 1);
+                let evicted = stack.drain(..overflow).collect::<Vec<_>>();
                 saw_eviction |= !evicted.is_empty();
                 let evicted_orders = evicted.iter().map(|entry| entry.order).collect::<Vec<_>>();
                 stack.push(entry);
@@ -7442,6 +7436,7 @@ mod tests {
         store
             .snapshot(DB_MIRROR_SESSION, &file, "measured append")
             .unwrap();
+        store.record_post_mutation_states();
         shared
             .lock()
             .unwrap()
@@ -7461,8 +7456,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             dml.len(),
-            2,
-            "one eviction plus one append must execute exactly two DML statements: {traced:?}"
+            3,
+            "one append, one eviction and the recorded result must execute exactly three DML statements: {traced:?}"
         );
         assert_eq!(
             dml.iter()
@@ -7474,7 +7469,7 @@ mod tests {
             dml.iter()
                 .filter(|sql| sql.trim_start().starts_with("INSERT INTO backups"))
                 .count(),
-            1
+            2
         );
     }
 
@@ -8438,6 +8433,7 @@ mod tests {
         for i in 0..(MAX_UNDO_DEPTH + 5) {
             fs::write(&path, format!("a{}", i)).unwrap();
             store.snapshot("session_a", &path, "a").unwrap();
+            store.record_post_mutation_states();
         }
         fs::write(&path, "b_initial").unwrap();
         store.snapshot("session_b", &path, "b").unwrap();
@@ -10507,6 +10503,7 @@ mod tests {
             .snapshot(DEFAULT_SESSION_ID, &path, "steady push")
             .unwrap()
             .unwrap();
+        store.record_post_mutation_states();
         let after = backup_content_names(&stack_dir);
         assert_eq!(after.len(), MAX_UNDO_DEPTH);
         assert_eq!(after.difference(&before).count(), 1);
@@ -10623,6 +10620,7 @@ mod tests {
         store_a
             .snapshot(DEFAULT_SESSION_ID, &path, "a captures v2")
             .unwrap();
+        store_a.record_post_mutation_states();
 
         let mut fresh = BackupStore::new();
         fresh.set_storage_dir(storage.path().to_path_buf());
@@ -10960,7 +10958,8 @@ mod tests {
             .snapshot(session, &path, "after failure")
             .unwrap()
             .unwrap();
-        let successful_stack = store.entries.get(session).unwrap().get(&key).unwrap();
+        store.record_post_mutation_states();
+        let successful_stack = store.history(session, &path);
         assert_eq!(successful_stack.len(), 2);
         assert_eq!(successful_stack[0].description, "second");
         assert_eq!(successful_stack[1].description, "after failure");
@@ -11008,12 +11007,8 @@ mod tests {
             .snapshot_op_tombstone(session, "op-four", &tombstone, "created four")
             .unwrap()
             .unwrap();
-        let successful_stack = store
-            .entries
-            .get(session)
-            .unwrap()
-            .get(&tombstone_key)
-            .unwrap();
+        store.record_post_mutation_states();
+        let successful_stack = store.history(session, &tombstone);
         assert_eq!(successful_stack.len(), 2);
         assert_eq!(successful_stack[0].op_id.as_deref(), Some("op-two"));
         assert_eq!(successful_stack[1].op_id.as_deref(), Some("op-four"));
@@ -11040,6 +11035,7 @@ mod tests {
         let second_id = store.snapshot(session, &path, "second").unwrap().unwrap();
         fs::write(&path, "v2").unwrap();
         let third_id = store.snapshot(session, &path, "third").unwrap().unwrap();
+        store.record_post_mutation_states();
 
         let history = store.history(session, &path);
         assert_eq!(history.len(), 2);

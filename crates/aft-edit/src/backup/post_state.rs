@@ -109,6 +109,13 @@ enum Left {
     InstalledOrOnDisk,
 }
 
+/// Whether the operation of a step has ended, or still writes to its path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Ended,
+    Running,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum PostStateDurability {
     BestEffort,
@@ -311,7 +318,8 @@ impl BackupStore {
                 || unfinished.contains(&(operation.session.as_str(), operation.op_id.as_str()))
         });
         for pending in finished {
-            if let Err(error) = self.record_post_mutation_state(&pending, left()) {
+            if let Err(error) = self.record_post_mutation_state(&pending, left(), Operation::Ended)
+            {
                 crate::slog_warn!(
                     "backup post-mutation state not recorded for {} (session {}, backup {}): {}",
                     pending.key.display(),
@@ -363,7 +371,9 @@ impl BackupStore {
         };
         let pending = self.pending_post_states.remove(index);
         let expected = PathFingerprint::of_bytes(content);
-        if let Err(error) = self.record_post_mutation_state(&pending, Left::Announced(expected)) {
+        if let Err(error) =
+            self.record_post_mutation_state(&pending, Left::Announced(expected), Operation::Running)
+        {
             crate::slog_warn!(
                 "backup expected content not recorded for {} (session {session}, backup {}): {error}",
                 key.display(),
@@ -396,7 +406,7 @@ impl BackupStore {
         // content as AFT's own. Undo then finds content it doesn't know.
         let pending = self.pending_post_states.remove(index);
         let unknown = Left::Announced(PathFingerprint::Absent);
-        if let Err(error) = self.record_post_mutation_state(&pending, unknown) {
+        if let Err(error) = self.record_post_mutation_state(&pending, unknown, Operation::Ended) {
             crate::slog_warn!(
                 "backup step not marked for {} (session {session}, backup {}): {error}",
                 key.display(),
@@ -405,11 +415,13 @@ impl BackupStore {
         }
     }
 
-    /// Record what `pending` leaves at its path.
+    /// Record what `pending` leaves at its path. Once its operation has ended,
+    /// the steps that it put over the limit go.
     fn record_post_mutation_state(
         &mut self,
         pending: &PendingPostState,
         left: Left,
+        operation: Operation,
     ) -> Result<(), AftError> {
         let (session, key) = (pending.session.as_str(), pending.key.as_path());
         let _disk_lock = self.acquire_stack_disk_lock(session, key)?;
@@ -438,6 +450,13 @@ impl BackupStore {
         let state = left.at(pending, stack.get(index + 1));
         let before = stack[index].post_state.replace(state);
         let result = self.write_post_states(session, key, &stack, PostStateDurability::BestEffort);
+        let over = match operation {
+            Operation::Ended => self.steps_over_limit(session, key, &stack, None),
+            Operation::Running => 0,
+        };
+        if result.is_ok() && over > 0 {
+            return self.drop_oldest_steps_locked(session, key, stack, over, &pending.backup_id);
+        }
         if result.is_ok() {
             self.mirror_stack_to_db(
                 session,
@@ -561,7 +580,7 @@ impl BackupStore {
                 None,
                 PathFingerprint::Other,
             );
-            self.record_post_mutation_state(&pending, Left::InstalledOrOnDisk)
+            self.record_post_mutation_state(&pending, Left::InstalledOrOnDisk, Operation::Ended)
         });
         if let Err(error) = recorded {
             crate::slog_warn!(
