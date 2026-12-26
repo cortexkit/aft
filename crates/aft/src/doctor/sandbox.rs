@@ -155,7 +155,7 @@ fn sandbox_is_off(settings: Option<&str>) -> bool {
 /// What a command can do without bubblewrap where it reaches every local socket.
 const OPEN: &str = "A command can start programs outside its limits. So it can also reach your saved keys and passwords, and CortexKit's own files.";
 /// The same where it reaches only the sockets that AFT lists.
-const LISTED: &str = OPEN;
+const LISTED: &str = "Commands can still change most of your files and read CortexKit's own files. Docker, your SSH agent and other programs outside the project don't work in them.";
 
 /// The doctor protocol allows 200 characters and one line for each finding, so the text
 /// is split at its sentences, in reading order. All parts are warnings, because
@@ -585,7 +585,8 @@ mod tests {
             let probe = parse_support(&json.to_string()).unwrap();
             assert_eq!(probe.socket_list, socket_list);
             let effect = &describe(Problem::Missing, System::default(), probe.socket_list)[1];
-            assert_eq!(effect.summary(), if socket_list { LISTED } else { EFFECT });
+            let listed = "Commands can still change most of your files and read CortexKit's own files. Docker, your SSH agent and other programs outside the project don't work in them.";
+            assert_eq!(effect.summary(), if socket_list { listed } else { EFFECT });
         }
         assert_eq!(parse_support("not json"), None);
         assert_eq!(parse_support("{}"), None);
