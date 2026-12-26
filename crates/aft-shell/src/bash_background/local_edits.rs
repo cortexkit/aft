@@ -166,8 +166,6 @@ impl FileStamp {
         };
         now == self.version
             || (now.size == self.version.size
-                && (now.modified_s, now.modified_ns)
-                    != (self.version.modified_s, self.version.modified_ns)
                 && self.checksum.as_ref().is_some_and(|submitted| {
                     let mut budget = CHECKSUM_MAX_BYTES;
                     checksum(path, now, &mut budget).as_ref() == Some(submitted)
