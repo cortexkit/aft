@@ -153,10 +153,10 @@ pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String 
             "The request wasn't sent. Ask the person to check the name."
         }
         (false, Cause::NoKey(Some(NotFoundReason::OtherDestination))) => {
-            "The request wasn't sent. Ask the person to add the site to the key."
+            "The request wasn't sent. Ask the person to save the key for this site too, under another name."
         }
         (false, Cause::Port(_)) => {
-            "The request wasn't sent. Ask the person to add the port to the key."
+            "The request wasn't sent. Ask the person to save the key for this port too, under another name."
         }
         (false, Cause::Open { notice: true }) => {
             "The request wasn't sent. You get a notice when they answer. If they allow it, run the command again."
@@ -168,9 +168,12 @@ pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String 
             false,
             Cause::NoKey(Some(NotFoundReason::NoFonso | NotFoundReason::ComputerRemoved))
             | Cause::PlainHttp(_)
-            | Cause::Declined
             | Cause::Expired,
         ) => "The request wasn't sent.",
+        // The vault raises no new card in the first minute after a no.
+        (false, Cause::Declined) => {
+            "The request wasn't sent. They can be asked again a minute after their answer."
+        }
     };
     format!("The saved key `{label}` wasn't filled in for {site}: {why} {ending}")
 }

@@ -20,7 +20,7 @@ const QUERY: &str = "where the scheduler drains the work queue";
 
 const NO_MODEL: &str = "Search by meaning is off, because this computer has no model for it yet. These results come from text and names. The person can turn it on with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB).";
 const NO_GRAPHICS: &str = "Search by meaning is off, because the Local AI Engine can't use this computer's graphics. These results come from text and names.";
-const NO_ENGINE: &str = "Search by meaning is off, because the Local AI Engine isn't installed. These results come from text and names. The person can add it with `ck setup synapse`.";
+const NO_ENGINE: &str = "Search by meaning is off, because the Local AI Engine isn't installed. These results come from text and names. The person can add it with `ck setup synapse`, if this computer has a graphics card that it can use.";
 
 struct Setup {
     _project: tempfile::TempDir,

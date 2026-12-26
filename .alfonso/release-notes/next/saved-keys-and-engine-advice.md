@@ -1,0 +1,1 @@
+When a saved key isn't allowed for a site, or the Local AI Engine is missing, AFT now gives advice that works: it no longer asks for a change to the key that isn't possible, and says that the engine needs a graphics card.

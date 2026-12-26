@@ -57,7 +57,7 @@ async fn a_declined_fetch_uses_the_exact_approved_line() {
     exact_line(
         "fetch-declined",
         ConsentOutcome::Declined,
-        "The saved key `repo` wasn't filled in for x.test: the person declined. The request wasn't sent.",
+        "The saved key `repo` wasn't filled in for x.test: the person declined. The request wasn't sent. They can be asked again a minute after their answer.",
     )
     .await;
 }

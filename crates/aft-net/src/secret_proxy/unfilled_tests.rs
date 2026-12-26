@@ -53,7 +53,7 @@ fn the_lines_are_the_approved_texts() {
     assert_eq!(line("test", "localhost", Cause::NoKey(None), true), SENT);
     assert_eq!(
         line("test", "example.com", Cause::Port(8443), false),
-        "The saved key `test` wasn't filled in for example.com:8443: the key isn't allowed for this port. The request wasn't sent. Ask the person to add the port to the key."
+        "The saved key `test` wasn't filled in for example.com:8443: the key isn't allowed for this port. The request wasn't sent. Ask the person to save the key for this port too, under another name."
     );
     assert_eq!(
         line("test", "example.com", Cause::Port(8443), true),
@@ -67,7 +67,7 @@ fn the_lines_are_the_approved_texts() {
     for (cause, rest) in [
         (Cause::Open { notice: true }, "the person hasn't answered the card yet. The request wasn't sent. You get a notice when they answer. If they allow it, run the command again."),
         (Cause::Open { notice: false }, "the person hasn't answered the card yet. The request wasn't sent. Once they allow it, run the command again."),
-        (Cause::Declined, "the person declined. The request wasn't sent."),
+        (Cause::Declined, "the person declined. The request wasn't sent. They can be asked again a minute after their answer."),
         (Cause::Expired, "nobody answered the card in time. The request wasn't sent."),
     ] {
         assert_eq!(
@@ -128,7 +128,7 @@ const REASONS: [(NotFoundReason, &str, &str); 4] = [
     (
         NotFoundReason::OtherDestination,
         "the key isn't allowed for this site.",
-        "The request wasn't sent. Ask the person to add the site to the key.",
+        "The request wasn't sent. Ask the person to save the key for this site too, under another name.",
     ),
     (
         NotFoundReason::NoFonso,
