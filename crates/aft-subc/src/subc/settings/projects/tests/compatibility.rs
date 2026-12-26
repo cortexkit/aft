@@ -555,7 +555,8 @@ fn settings_refused_refetch_keeps_the_projects_raised_sandbox() {
         assert!(
             warnings
                 .iter()
-                .any(|line| line.contains(&format!("({code}); keeping the current project view"))),
+                .any(|line| line.contains("keeping the current project view")
+                    && line.contains(&format!("refusal_code={code}"))),
             "{logs:?}"
         );
     }

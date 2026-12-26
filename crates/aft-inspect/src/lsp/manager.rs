@@ -9277,7 +9277,7 @@ mod transient_retry_tests {
         assert_eq!(lines.len(), 3, "{lines:?}");
         for line in &lines {
             assert!(line.starts_with("INFO "), "{line}");
-            assert!(line.contains("cap=2 current=3"), "{line}");
+            assert!(line.contains("limit_count=2 server_count=3"), "{line}");
         }
         assert!(lines[0].contains(&key.root.display().to_string()));
         assert!(lines[1].contains(&other.root.display().to_string()));

@@ -90,8 +90,8 @@ fn server_capacity_counts_reservations_refuses_without_caching_and_retries() {
     });
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        lines[0]
-            .ends_with("scope=project; slot holders: [typescript:package0, typescript:package1]"),
+        lines[0].contains(" reason=project ")
+            && lines[0].contains("[typescript:package0, typescript:package1]"),
         "{lines:?}"
     );
     assert_eq!(error.durability, FailureDurability::Capacity);
@@ -180,21 +180,17 @@ fn server_capacity_warns_once_per_kind_and_root_per_minute_across_managers() {
         request(&mut second, ServerKind::Rust, "first");
     });
     let expected = [
-        "rust root=first",
-        "rust root=second",
-        "python root=first",
-        "rust root=first",
+        "server=rust path=first ",
+        "server=rust path=second ",
+        "server=python path=first ",
+        "server=rust path=first ",
     ];
     assert_eq!(lines.len(), expected.len(), "{lines:?}");
     for (line, request) in lines.iter().zip(expected) {
         assert!(line.starts_with("WARN "), "{line}");
-        assert!(line.contains("lsp.max_servers=1"), "{line}");
-        assert!(
-            line.ends_with(&format!(
-                "deferred {request} scope=process; slot holders: [rust:holder]"
-            )),
-            "{line}"
-        );
+        for part in [request, " reason=process limit_count=1 ", "[rust:holder]"] {
+            assert!(line.contains(part), "{line}");
+        }
     }
 }
 
