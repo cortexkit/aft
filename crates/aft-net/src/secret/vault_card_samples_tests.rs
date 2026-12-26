@@ -8,16 +8,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const SUMS: &str =
-    include_str!("../../tests/fixtures/secret/secret-use-fleet-v1-pretag/SHA256SUMS");
+const SUMS: &str = include_str!("../../tests/fixtures/secret/secret-use-fleet-v1/SHA256SUMS");
 const FILES: [(&str, &str); 2] = [
     (
         "README.md",
-        include_str!("../../tests/fixtures/secret/secret-use-fleet-v1-pretag/README.md"),
+        include_str!("../../tests/fixtures/secret/secret-use-fleet-v1/README.md"),
     ),
     (
         "samples.json",
-        include_str!("../../tests/fixtures/secret/secret-use-fleet-v1-pretag/samples.json"),
+        include_str!("../../tests/fixtures/secret/secret-use-fleet-v1/samples.json"),
     ),
 ];
 
@@ -139,7 +138,7 @@ async fn request(vault: &Arc<Recorded>) -> End {
 #[tokio::test(start_paused = true)]
 async fn every_recorded_use_of_a_key_ends_as_the_vault_means_it() {
     let cases: Vec<Value> = serde_json::from_str(include_str!(
-        "../../tests/fixtures/secret/secret-use-fleet-v1-pretag/samples.json"
+        "../../tests/fixtures/secret/secret-use-fleet-v1/samples.json"
     ))
     .unwrap();
     let mut keys = 0;

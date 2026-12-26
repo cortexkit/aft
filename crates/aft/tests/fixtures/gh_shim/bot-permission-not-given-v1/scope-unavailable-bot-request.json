@@ -1,0 +1,41 @@
+{
+  "reply": {
+    "content": [
+      {
+        "text": "{\n  \"repo_binding_generation\": 1,\n  \"result\": {\n    \"code\": \"bot_permission_not_given\",\n    \"detail\": {\n      \"message\": \"Your GitHub bot's app can't do this at GitHub yet (github.actions.run.rerun on org/repo). Mostly the app can't use the repository: the person adds it at https://github.com/apps/app-fixture/installations/new, under \\\"Repository access\\\". If it's there already, the app lacks a permission, or a new one waits there to be accepted. If the repository was moved to another account or an organization, that page doesn't offer it until the app belongs to that account, too: the person transfers the app to it, in the app's settings at GitHub under \\\"Advanced\\\", and then installs it there. In an organization, an owner may have to install it.\"\n    },\n    \"refusal_code\": \"bot_permission_not_given\",\n    \"retry_same_nonce\": true,\n    \"retryable\": false,\n    \"status\": \"refused\",\n    \"transmission\": \"not_sent\"\n  }\n}",
+        "type": "text"
+      }
+    ],
+    "isError": false,
+    "repo_binding_generation": 1,
+    "result": {
+      "code": "bot_permission_not_given",
+      "detail": {
+        "message": "Your GitHub bot's app can't do this at GitHub yet (github.actions.run.rerun on org/repo). Mostly the app can't use the repository: the person adds it at https://github.com/apps/app-fixture/installations/new, under \"Repository access\". If it's there already, the app lacks a permission, or a new one waits there to be accepted. If the repository was moved to another account or an organization, that page doesn't offer it until the app belongs to that account, too: the person transfers the app to it, in the app's settings at GitHub under \"Advanced\", and then installs it there. In an organization, an owner may have to install it."
+      },
+      "refusal_code": "bot_permission_not_given",
+      "retry_same_nonce": true,
+      "retryable": false,
+      "status": "refused",
+      "transmission": "not_sent"
+    },
+    "structuredContent": {
+      "code": "bot_permission_not_given",
+      "detail": {
+        "message": "Your GitHub bot's app can't do this at GitHub yet (github.actions.run.rerun on org/repo). Mostly the app can't use the repository: the person adds it at https://github.com/apps/app-fixture/installations/new, under \"Repository access\". If it's there already, the app lacks a permission, or a new one waits there to be accepted. If the repository was moved to another account or an organization, that page doesn't offer it until the app belongs to that account, too: the person transfers the app to it, in the app's settings at GitHub under \"Advanced\", and then installs it there. In an organization, an owner may have to install it."
+      },
+      "refusal_code": "bot_permission_not_given",
+      "retry_same_nonce": true,
+      "retryable": false,
+      "status": "refused",
+      "transmission": "not_sent"
+    }
+  },
+  "request": {
+    "action": "run rerun",
+    "repository": "org/repo",
+    "target": {
+      "run_id": 123
+    }
+  }
+}

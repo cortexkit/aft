@@ -1,7 +1,7 @@
 # Provenance
 
-From the vault's repository (claustrum), handed over on 2026-12-24 before the tag
-`secret-use-fleet-v1` was set. All files except this one are copied byte for byte, and
+From the vault's repository (claustrum), at the tag
+`secret-use-fleet-v1`. All files except this one are copied byte for byte, and
 `SHA256SUMS` is the one that came with them.
 
 `README.md` describes how the vault's real request handlers recorded the replies. AFT
