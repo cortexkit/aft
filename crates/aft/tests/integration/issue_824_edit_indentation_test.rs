@@ -5,11 +5,9 @@
 //! the `edit` tool, the same request the OpenCode and Pi plugins send),
 //! through both argument shapes that reach find/replace.
 //!
-//! Two diagnostics stay ignored. One prints the tree-sitter-python trees for
-//! the broken results, to show why tree-sitter's `has_error()` alone accepts
-//! them. The other runs edit syntax validation over an external list of valid
-//! Python files to measure false rejections. Run them with
-//! `cargo test -p agent-file-tools --test integration issue_824 -- --ignored`.
+//! The ignored corpus test runs edit syntax validation over an external list
+//! of valid Python files to measure false rejections. Set `AFT_ISSUE_824_CORPUS`
+//! and run `cargo test --features test-hooks -p agent-file-tools --test integration issue_824 -- --ignored`.
 
 use std::fs;
 use std::path::Path;
