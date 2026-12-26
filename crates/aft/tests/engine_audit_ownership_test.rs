@@ -73,6 +73,7 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Exact(
                     "crates/aft-index/src/search_state/evidence_descriptor.rs",
                 ),
+                FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/embed_refusal.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/external_disk_check.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/external_exact.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/external_pattern.rs"),

@@ -1840,9 +1840,9 @@ async fn s1_database_unavailable_refuses_keyed_read_and_shell_but_not_keyless_re
             response["structuredContent"]["code"], "database_unavailable",
             "{response}"
         );
-        // The persistence gate retries opening on the next call. Refusal occurs
-        // before durable admission or execution, so retrying cannot duplicate work.
-        assert_eq!(response["structuredContent"]["retryable"], true);
+        // Only an update helps against a newer database, so the caller must not
+        // try again by itself. AFT still looks again before the next call.
+        assert_eq!(response["structuredContent"]["retryable"], false);
     }
     let plain = route
         .raw(

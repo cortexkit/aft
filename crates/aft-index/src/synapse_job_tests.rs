@@ -99,7 +99,7 @@ struct Sample {
 }
 
 fn sample(set: &str, name: &str) -> Sample {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
         .join("tests/fixtures/synapse")
         .join(set)
         .join(format!("{name}.json"));

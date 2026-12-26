@@ -204,6 +204,9 @@ impl Connection {
             let reply = if body["op"] == "route.open" {
                 routes += 1;
                 json!({"op":"route.open","route_channel":routes,"route_epoch":1})
+            } else if body["op"] == "catalog.list" {
+                // AFT asks what Cingulate can do. This one offers nothing extra.
+                aft_base::subc_fake::catalog_reply(&body, 1, &json!([]))
             } else {
                 let method = body["method"].as_str().unwrap();
                 let number = {
