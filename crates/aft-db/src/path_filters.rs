@@ -1,11 +1,12 @@
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)]
 pub struct PathFilters {
-    includes: Option<GlobSet>,
-    excludes: Option<GlobSet>,
+    includes: Option<Arc<GlobSet>>,
+    excludes: Option<Arc<GlobSet>>,
     directory: Option<PathBuf>,
     file: Option<PathBuf>,
     filter_root: Option<PathBuf>,
+    secondary_filter_root: Option<PathBuf>,
     named_paths: Option<Arc<[NamedPath]>>,
 }
 
@@ -51,19 +52,10 @@ impl NamedPath {
 #[doc(hidden)]
 pub fn build_path_filters(include: &[String], exclude: &[String]) -> Result<PathFilters, String> {
     Ok(PathFilters {
-        includes: build_globset(include)?,
-        excludes: build_globset(exclude)?,
-        directory: None,
-        file: None,
-        filter_root: None,
-        named_paths: None,
+        includes: build_globset(include)?.map(Arc::new),
+        excludes: build_globset(exclude)?.map(Arc::new),
+        ..PathFilters::default()
     })
-}
-
-pub(crate) fn relative_to_root(root: &Path, path: &Path) -> PathBuf {
-    path.strip_prefix(root)
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 impl PathFilters {
@@ -71,20 +63,39 @@ impl PathFilters {
     /// empty include as a match. Closed paths may only be checked by name.
     #[doc(hidden)]
     pub fn matches_include_name(&self, root: &Path, path: &Path) -> bool {
-        self.includes.as_ref().is_some_and(|includes| {
-            let relative = relative_to_root(
-                &lexical_normalize(self.filter_root.as_deref().unwrap_or(root)),
-                &lexical_normalize(path),
-            );
-            includes.is_match(to_glob_path(&relative))
-        })
+        self.includes
+            .as_deref()
+            .is_some_and(|includes| self.matches_globs(root, path, Some(includes), None))
     }
 
     /// Resolve include/exclude globs against the caller's scope, not the
     /// repository whose index supplied the candidates.
     #[doc(hidden)]
     pub fn with_filter_root(mut self, root: &Path) -> Self {
-        self.filter_root = Some(root.to_path_buf());
+        self.filter_root = Some(normalize_path(root));
+        self
+    }
+
+    /// Also interpret includes and excludes relative to a second base.
+    #[doc(hidden)]
+    pub fn with_secondary_filter_root(mut self, root: &Path) -> Self {
+        self.secondary_filter_root = Some(normalize_path(root));
+        self
+    }
+
+    pub(crate) fn has_secondary_filter_root(&self) -> bool {
+        self.secondary_filter_root.is_some()
+    }
+
+    /// For searches already matching below the requested path, add the
+    /// project-relative form only when the request starts inside the project.
+    #[doc(hidden)]
+    pub fn with_project_relative_patterns(mut self, project: &Path, search: &Path) -> Self {
+        let project = normalize_path(project);
+        let search = normalize_path(search);
+        if search != project && search.starts_with(&project) {
+            self.secondary_filter_root = Some(project);
+        }
         self
     }
 
@@ -146,28 +157,49 @@ impl PathFilters {
         }
         #[cfg(any(test, feature = "test-support"))]
         audit_record(|work| work.filter_keys += 1);
-        // Compare normalized copies: the search root arrives non-verbatim while
-        // indexed entries may carry the Windows `\\?\` form, and a raw
-        // strip_prefix between the two forms fails, which read as "no match".
-        let relative = to_glob_path(&relative_to_root(
-            &lexical_normalize(self.filter_root.as_deref().unwrap_or(root)),
-            &lexical_normalize(path),
-        ));
-        if self
-            .includes
-            .as_ref()
-            .is_some_and(|includes| !includes.is_match(&relative))
-        {
+        self.matches_globs(
+            root,
+            path,
+            self.includes.as_deref(),
+            self.excludes.as_deref(),
+        )
+    }
+
+    fn matches_globs(
+        &self,
+        root: &Path,
+        path: &Path,
+        includes: Option<&GlobSet>,
+        excludes: Option<&GlobSet>,
+    ) -> bool {
+        // Normalize both sides before strip_prefix: indexed Windows paths
+        // may carry a verbatim drive prefix that the input path does not.
+        let path = normalize_path(path);
+        let root = self
+            .filter_root
+            .as_deref()
+            .map_or_else(|| Cow::Owned(normalize_path(root)), Cow::Borrowed);
+        let relative = glob_path(path.strip_prefix(&*root).unwrap_or(&path));
+        if excludes.is_some_and(|set| set.is_match(&*relative)) {
             return false;
         }
-        if self
-            .excludes
-            .as_ref()
-            .is_some_and(|excludes| excludes.is_match(&relative))
-        {
-            return false;
+        let included = includes.is_none_or(|set| set.is_match(&*relative));
+        if included && excludes.is_none() {
+            return true;
         }
-        true
+        let Some(other) = self
+            .secondary_filter_root
+            .as_deref()
+            .filter(|other| *other != &*root)
+        else {
+            return included;
+        };
+        let Ok(below) = path.strip_prefix(other) else {
+            return included;
+        };
+        let relative = glob_path(below);
+        (included || includes.is_some_and(|set| set.is_match(&*relative)))
+            && !excludes.is_some_and(|set| set.is_match(&*relative))
     }
 }
 
@@ -186,10 +218,20 @@ fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>, String> {
 
 #[doc(hidden)]
 pub fn to_glob_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    glob_path(path).into_owned()
 }
-use crate::path_identity::{lexical_normalize, normalize_path};
+
+fn glob_path(path: &Path) -> Cow<'_, str> {
+    let text = path.to_string_lossy();
+    if text.contains('\\') {
+        Cow::Owned(text.replace('\\', "/"))
+    } else {
+        text
+    }
+}
+use crate::path_identity::normalize_path;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -199,6 +241,22 @@ use crate::executor::audit::audit_record;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_path_patterns_exclude_even_when_the_other_form_includes() {
+        let project = Path::new("project");
+        let folder = project.join("notes");
+        let filters = build_path_filters(
+            &["private/**".into(), "notes/open.ts".into()],
+            &["notes/private/**".into()],
+        )
+        .unwrap()
+        .with_secondary_filter_root(project);
+        assert!(filters.matches(&folder, &folder.join("open.ts")));
+        assert!(filters.matches_include_name(&folder, &folder.join("private/a.ts")));
+        assert!(!filters.matches(&folder, &folder.join("private/a.ts")));
+        assert!(!filters.matches(&folder, &folder.join("other.ts")));
+    }
 
     #[test]
     fn single_file_filter_admits_walk_ancestors_but_not_other_results() {

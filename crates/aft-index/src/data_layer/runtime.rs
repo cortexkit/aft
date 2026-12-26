@@ -4235,7 +4235,7 @@ pub(crate) mod tests {
             let (files, _, _) = scope
                 .candidates(&pattern)
                 .unwrap()
-                .glob_profiled("**/*.txt", root, false);
+                .glob_profiled("**/*.txt", root, None, false);
             assert_eq!(files, [expected], "grep candidates");
             let rows: Vec<_> = scope
                 .listing_rows()
@@ -4243,7 +4243,7 @@ pub(crate) mod tests {
                 .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
                 .collect();
             assert_eq!(rows, [expected], "bounded glob input");
-            let (files, _, _) = scope.listing().glob_profiled("**/*.txt", root, false);
+            let (files, _, _) = scope.listing().glob_profiled("**/*.txt", root, None, false);
             assert_eq!(files, [expected], "unbounded glob listing");
         };
         assert_listing(fixture.handle.view().unwrap(), &denied);
