@@ -974,7 +974,7 @@ fn handle_with_preflight(
                 &crate::sandbox_spawn::HostEscalationAttempt {
                     grant_id: String::new(),
                     command: execution_command.as_bytes().to_vec(),
-                    root,
+                    root: root.clone(),
                     cwd: cwd.clone(),
                     shell_path: shell_path.clone(),
                     environment,

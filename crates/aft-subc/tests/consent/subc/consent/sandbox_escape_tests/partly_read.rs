@@ -5,20 +5,27 @@
 use super::*;
 use sha2::Digest as _;
 
-const DIR: &str = "../../../../../src/subc/fixtures/sandbox-escape-v1.4-pretag/";
+macro_rules! fixture_path {
+    ($name:literal) => {
+        concat!(
+            "../../../../../src/subc/fixtures/sandbox-escape-v1.4-pretag/",
+            $name
+        )
+    };
+}
 const REASON_TEXT: &str = "Run this command outside the sandbox.";
 const PARTLY: &str = "partly_read";
 
 fn sample(file: &str) -> Value {
     match file {
         "partly-read.json" => {
-            serde_json::from_str(include_str!(concat!(DIR, "partly-read.json"))).unwrap()
+            serde_json::from_str(include_str!(fixture_path!("partly-read.json"))).unwrap()
         }
-        "cases.json" => serde_json::from_str(include_str!(concat!(DIR, "cases.json"))).unwrap(),
+        "cases.json" => serde_json::from_str(include_str!(fixture_path!("cases.json"))).unwrap(),
         "development.json" => {
-            serde_json::from_str(include_str!(concat!(DIR, "development.json"))).unwrap()
+            serde_json::from_str(include_str!(fixture_path!("development.json"))).unwrap()
         }
-        "always.json" => serde_json::from_str(include_str!(concat!(DIR, "always.json"))).unwrap(),
+        "always.json" => serde_json::from_str(include_str!(fixture_path!("always.json"))).unwrap(),
         other => panic!("unknown sample {other}"),
     }
 }
@@ -41,18 +48,18 @@ fn validate_card_fields(fields: escape::CardFields) -> Result<(), &'static str> 
 
 #[test]
 fn partly_read_samples_keep_approvals_bytes_and_checksums() {
-    let sums = include_str!(concat!(DIR, "SHA256SUMS"));
+    let sums = include_str!(fixture_path!("SHA256SUMS"));
     let files: [(&str, &[u8]); 5] = [
-        ("README.md", include_bytes!(concat!(DIR, "README.md"))),
-        ("always.json", include_bytes!(concat!(DIR, "always.json"))),
-        ("cases.json", include_bytes!(concat!(DIR, "cases.json"))),
+        ("README.md", include_bytes!(fixture_path!("README.md"))),
+        ("always.json", include_bytes!(fixture_path!("always.json"))),
+        ("cases.json", include_bytes!(fixture_path!("cases.json"))),
         (
             "development.json",
-            include_bytes!(concat!(DIR, "development.json")),
+            include_bytes!(fixture_path!("development.json")),
         ),
         (
             "partly-read.json",
-            include_bytes!(concat!(DIR, "partly-read.json")),
+            include_bytes!(fixture_path!("partly-read.json")),
         ),
     ];
     assert_eq!(
@@ -120,7 +127,7 @@ fn partly_read_sample_roundtrips_and_our_readers_accept_both_booleans() {
     // The requester shape is also decoded by `decode_answer` in either state.
     let mut record = cases["requester-get"]["reply"]["result"].clone();
     for value in [json!(true), json!(false)] {
-        record["sandbox_escape"][PARTLY] = value;
+        record["sandbox_escape"][PARTLY] = value.clone();
         assert_eq!(
             escape::decode_record(&record).unwrap(),
             Settlement::Pending,
