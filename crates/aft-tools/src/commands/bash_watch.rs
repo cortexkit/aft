@@ -146,11 +146,6 @@ struct BashWatchParams {
     background: Option<Value>,
     #[serde(default)]
     timeout_ms: Option<Value>,
-    /// Accepted for the plugin tool's shape; only an async watch reads it,
-    /// and the module always waits synchronously (see [`handle_deferred`]).
-    #[serde(default)]
-    #[allow(dead_code)]
-    once: Option<Value>,
 }
 
 /// What the watch waits for besides the task's exit.
@@ -1680,6 +1675,32 @@ mod tests {
             serde_json::to_value(&response).unwrap()["message"],
             r#"bash_watch: deliver: "each_line" needs background: true."#
         );
+    }
+
+    #[test]
+    fn sync_watch_accepts_and_ignores_once() {
+        let project = tempfile::tempdir().unwrap();
+        let ctx = context(project.path(), project.path());
+        for once in [
+            None,
+            Some(json!(true)),
+            Some(json!(false)),
+            Some(json!("invalid")),
+        ] {
+            let mut request = json!({"id":"sync-once", "command":"bash_watch", "task_id":"task", "deliver":"each_line"});
+            if let Some(once) = once {
+                request["once"] = once;
+            }
+            let req = serde_json::from_value(request).unwrap();
+            let DispatchOutcome::Immediate(response) = handle_deferred(&req, ctx.clone()) else {
+                panic!("sync delivery must refuse immediately");
+            };
+            assert!(!response.success);
+            assert_eq!(
+                serde_json::to_value(&response).unwrap()["message"],
+                r#"bash_watch: deliver: "each_line" needs background: true."#
+            );
+        }
     }
 
     #[test]
