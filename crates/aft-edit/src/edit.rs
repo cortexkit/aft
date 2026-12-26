@@ -72,6 +72,9 @@ pub mod test_support;
 
 mod moved_access;
 
+#[doc(hidden)]
+pub mod guarded;
+
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod finished_file;
@@ -184,9 +187,15 @@ fn atomic_write_source_with(
     )
 }
 
+#[derive(Clone, Copy)]
 enum SourceWriteTarget<'a> {
     ReplaceOrCreate,
-    CreateNew { moved_from: &'a Path },
+    /// Replace the file only if this check passes. It runs as the last thing
+    /// before the new content takes effect.
+    ReplaceIf(&'a dyn Fn() -> std::io::Result<()>),
+    CreateNew {
+        moved_from: &'a Path,
+    },
 }
 
 /// Write `bytes`, and note them for the path's undo step, and the change if
@@ -218,9 +227,13 @@ fn replace_or_rewrite(
     use crate::durability::{sync_immediately, EventKind};
     use std::fs;
     use std::io;
+    let still_expected: &dyn Fn() -> io::Result<()> = match target {
+        SourceWriteTarget::ReplaceIf(still_expected) => still_expected,
+        _ => &expects_nothing,
+    };
     let moved_from = match target {
-        SourceWriteTarget::ReplaceOrCreate => None,
         SourceWriteTarget::CreateNew { moved_from } => Some(moved_from),
+        _ => None,
     };
     let create_only = moved_from.is_some();
     // The folder stays open from here on, and every step below works in it, so
@@ -255,6 +268,7 @@ fn replace_or_rewrite(
                 &mut writer,
                 warnings,
                 restore_mode,
+                still_expected,
             );
         }
     }
@@ -289,6 +303,7 @@ fn replace_or_rewrite(
                 &mut writer,
                 warnings,
                 restore_mode,
+                still_expected,
             );
         }
         Err(error) => return Err(error),
@@ -320,6 +335,7 @@ fn replace_or_rewrite(
                 &mut writer,
                 warnings,
                 restore_mode,
+                still_expected,
             );
         }
     }
@@ -354,9 +370,11 @@ fn replace_or_rewrite(
     if !create_only {
         remote_links::check_entry(&destination)?;
     }
-    // Last, so that as little as possible happens between this check and the
-    // rename that puts the new content in place.
+    // Last, so that as little as possible happens between these checks and the
+    // rename that puts the new content in place. The first can wait for an
+    // answer, and the file can change meanwhile.
     settings_approval::before_write(path)?;
+    still_expected()?;
     #[cfg(windows)]
     if let Some(metadata) = original.as_ref() {
         if source_replacement::replace_keeping_identity(&destination, &temporary)? {
@@ -374,6 +392,7 @@ fn replace_or_rewrite(
             &mut writer,
             warnings,
             restore_mode,
+            still_expected,
         );
     }
     {
@@ -396,6 +415,10 @@ fn replace_or_rewrite(
     })
 }
 
+fn expects_nothing() -> std::io::Result<()> {
+    Ok(())
+}
+
 /// 32 random hex digits for sibling temporary and recovery file names.
 
 fn random_suffix() -> std::io::Result<String> {
@@ -413,6 +436,9 @@ fn random_suffix() -> std::io::Result<String> {
 /// that also fails, the error names the copy. On Unix a write by a non-owner
 /// clears set-user-ID and set-group-ID bits, so the original mode is put back
 /// and a `mode_not_restored` warning reports when that is refused.
+///
+/// Nothing is written if `still_expected`, the last check before the file is
+/// truncated, fails.
 
 fn write_source_in_place(
     destination: &HeldEntry,
@@ -421,6 +447,7 @@ fn write_source_in_place(
     writer: &mut impl FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
     mut warnings: Vec<String>,
     restore_mode: Option<u32>,
+    still_expected: &dyn Fn() -> std::io::Result<()>,
 ) -> std::io::Result<SourceWriteOutcome> {
     use std::io::{self, Read, Seek, SeekFrom, Write};
     #[cfg(windows)]
@@ -461,7 +488,13 @@ fn write_source_in_place(
             None
         }
     };
-    settings_approval::before_write(shown)?;
+    if let Err(error) = settings_approval::before_write(shown).and_then(|()| still_expected()) {
+        // The file is untouched, so the copy has nothing to recover.
+        if let Some(copy) = &copy {
+            source_recovery::discard(copy);
+        }
+        return Err(error);
+    }
     fn rewrite(
         file: &mut std::fs::File,
         destination: &Path,
@@ -1580,6 +1613,11 @@ impl EditObservation {
     #[doc(hidden)]
     pub fn check(&self, path: &Path) -> Result<(), AftError> {
         self.expected.check(path)
+    }
+    /// The version of the file that was read.
+    #[doc(hidden)]
+    pub fn seen(&self) -> &mutation::Version {
+        &self.expected
     }
     #[doc(hidden)]
     pub fn missing(path: &Path) -> Self {
@@ -5012,8 +5050,23 @@ pub(crate) fn atomic_write_source_with_mode(
     bytes: &[u8],
     restore_mode: Option<u32>,
 ) -> std::io::Result<SourceWriteOutcome> {
+    write_source_and_log(
+        path,
+        bytes,
+        restore_mode,
+        SourceWriteTarget::ReplaceOrCreate,
+    )
+}
+
+/// Write a source file, and log where the time went if it was slow.
+fn write_source_and_log(
+    path: &Path,
+    bytes: &[u8],
+    restore_mode: Option<u32>,
+    target: SourceWriteTarget<'_>,
+) -> std::io::Result<SourceWriteOutcome> {
     let started = std::time::Instant::now();
-    let result = atomic_write_source_with(path, bytes, restore_mode, |file, bytes| {
+    let result = atomic_write_source_to(path, bytes, restore_mode, target, |file, bytes| {
         use std::io::Write;
         file.write_all(bytes)
     });

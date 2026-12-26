@@ -30,6 +30,11 @@ impl RollbackOutcome {
         }
     }
 
+    /// The outcome of a rollback that could not put back the files in `left`.
+    pub(super) fn from_left(left: &[(PathBuf, String)]) -> Self {
+        Self::from_restore(super::multi_file::describe_left(left).map_or(Ok(()), Err))
+    }
+
     pub(super) fn record_deletion(&mut self, path: &Path, result: std::io::Result<()>) {
         match result {
             Ok(()) => {

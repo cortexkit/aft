@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,9 @@ use lsp_types::{
 use serde::Deserialize;
 
 use crate::backup::CapturedRegularFile;
+use crate::commands::multi_file::{discard_undo_steps_except, UnwrittenSteps};
 use crate::context::AppContext;
+use crate::edit::guarded::{ReplaceError, ReplacedFiles};
 use crate::edit::mutation;
 use crate::error::AftError;
 use crate::lsp::manager::SentTexts;
@@ -235,7 +238,7 @@ fn apply_workspace_edit(
         ctx,
         file_changes.keys().map(|path| path.as_path()),
     );
-    let mut rollback = snapshot_affected_files(&file_changes, session, ctx, op_id)
+    let rollback = snapshot_affected_files(&file_changes, session, ctx, op_id)
         .map_err(|err| Response::error(req_id, "lsp_error", format!("rename failed: {err}")))?;
     if let Some(changed) = find_stale_file(&file_changes, &rollback.captures, sent_texts) {
         ctx.backup()
@@ -244,8 +247,8 @@ fn apply_workspace_edit(
         delete_rename_checkpoint(ctx, session, &rollback.checkpoint_name);
         return Err(stale_file_response(ctx, req_id, changed));
     }
-    let mut written = Vec::new();
-    let result = apply_collected_changes(&file_changes, &rollback.captures, ctx, &mut written);
+    let mut replaced = ReplacedFiles::default();
+    let result = apply_collected_changes(&file_changes, &rollback.captures, ctx, &mut replaced);
 
     match result {
         Ok(changes) => {
@@ -253,9 +256,7 @@ fn apply_workspace_edit(
             Ok(changes)
         }
         Err(err) => {
-            // The others are as they were, or hold someone else's new save.
-            rollback.files = written;
-            let outcome = rollback_rename(ctx, session, &rollback);
+            let outcome = rollback_rename(ctx, session, &rollback, replaced);
             Err(rename_failure_response(
                 req_id,
                 &err,
@@ -412,6 +413,7 @@ fn snapshot_affected_files(
             })?;
     }
 
+    let undo_steps = UnwrittenSteps::new(ctx, session, op_id);
     let snapshot_result = (|| -> Result<(), LspError> {
         let mut backup = ctx.backup().lock();
         for path in &files {
@@ -437,6 +439,7 @@ fn snapshot_affected_files(
         delete_rename_checkpoint(ctx, session, &checkpoint_name);
         return Err(error);
     }
+    undo_steps.keep();
 
     Ok(RenameRollback {
         checkpoint_name,
@@ -446,29 +449,25 @@ fn snapshot_affected_files(
     })
 }
 
+/// Put back the files that still hold what the rename wrote. If that leaves
+/// one out, the checkpoint and that file's undo step stay.
 fn rollback_rename(
     ctx: &AppContext,
     session: &str,
     rollback: &RenameRollback,
+    replaced: ReplacedFiles<'_>,
 ) -> super::rollback_outcome::RollbackOutcome {
-    let _view_intent =
-        crate::write_intent::record_paths(rollback.files.iter().map(|path| path.as_path()));
-    let result = ctx
-        .checkpoint()
-        .lock()
-        .restore_validated(session, &rollback.checkpoint_name, &rollback.files)
-        .map(|_| ())
-        .map_err(|error| error.to_string());
-    let outcome = super::rollback_outcome::RollbackOutcome::from_restore(result);
-    if outcome.complete() {
-        ctx.backup()
-            .lock()
-            .discard_operation_entries(session, &rollback.op_id);
-        for path in rollback.files.iter().rev() {
-            if let Ok(content) = call_places::read_to_string(path) {
-                ctx.lsp_notify_file_changed(path, &content);
-            }
+    let paths: Vec<_> = rollback.files.iter().map(PathBuf::as_path).collect();
+    let _locks = mutation::lock_files(&paths);
+    let _view_intent = crate::write_intent::record_paths(paths.iter().copied());
+    let left = replaced.restore(|path, original| {
+        if let Ok(original) = std::str::from_utf8(original) {
+            ctx.lsp_notify_file_changed(path, original);
         }
+    });
+    discard_undo_steps_except(ctx, session, &rollback.op_id, paths, &left);
+    let outcome = super::rollback_outcome::RollbackOutcome::from_left(&left);
+    if outcome.complete() {
         delete_rename_checkpoint(ctx, session, &rollback.checkpoint_name);
     }
     outcome
@@ -478,11 +477,11 @@ fn delete_rename_checkpoint(ctx: &AppContext, session: &str, checkpoint_name: &s
     ctx.checkpoint().lock().delete(session, checkpoint_name);
 }
 
-fn apply_collected_changes(
+fn apply_collected_changes<'a>(
     file_changes: &BTreeMap<PathBuf, Vec<PendingTextEdit>>,
-    captures: &HashMap<PathBuf, CapturedRegularFile>,
+    captures: &'a HashMap<PathBuf, CapturedRegularFile>,
     ctx: &AppContext,
-    written_files: &mut Vec<PathBuf>,
+    replaced: &mut ReplacedFiles<'a>,
 ) -> Result<Vec<FileChange>, LspError> {
     let paths = file_changes
         .keys()
@@ -494,27 +493,39 @@ fn apply_collected_changes(
     let mut results = Vec::with_capacity(file_changes.len());
 
     for (path, edits) in file_changes {
-        let original_content = if let Some(capture) = captures.get(path) {
-            std::str::from_utf8(capture.bytes())
-                .map_err(|error| {
-                    LspError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-                })?
-                .to_owned()
-        } else {
-            call_places::read_to_string(path).map_err(LspError::Io)?
+        // Taken before the text is compared below, so a save after this point
+        // is noticed right before the file is replaced.
+        let (current, observation) = crate::edit::read_edit_bytes(path).map_err(LspError::Io)?;
+        let original: Cow<'a, [u8]> = match captures.get(path) {
+            Some(capture) => capture.bytes().into(),
+            None => current.to_vec().into(),
         };
-        let updated_content = apply_text_edits(&original_content, edits)?;
-
-        mutation::before_check(path);
-        if call_places::read(path).map_err(LspError::Io)? != original_content.as_bytes() {
+        let updated_content = {
+            let original = std::str::from_utf8(&original).map_err(|error| {
+                LspError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+            })?;
+            apply_text_edits(original, edits)?
+        };
+        let not_replaced = |error: ReplaceError| {
+            LspError::Io(std::io::Error::other(format!(
+                "{}: {error}",
+                path.display()
+            )))
+        };
+        if *current != *original {
             let error = AftError::FileChangedSinceRead {
                 path: path.display().to_string(),
             };
-            return Err(LspError::Io(std::io::Error::other(error.to_string())));
+            return Err(not_replaced(ReplaceError::Changed(error)));
         }
-        written_files.push(path.clone());
-        let written = crate::edit::atomic_write_source(path, updated_content.as_bytes())
-            .map_err(LspError::Io)?;
+        let written = replaced
+            .replace(
+                path,
+                original,
+                updated_content.as_bytes(),
+                observation.seen(),
+            )
+            .map_err(not_replaced)?;
         ctx.lsp_notify_file_changed(path, &updated_content);
 
         results.push(FileChange {
@@ -730,8 +741,9 @@ mod tests {
             new_text: "new".into(),
         };
         let changes = BTreeMap::from([(path.clone(), vec![edit])]);
-        let done =
-            apply_collected_changes(&changes, &HashMap::new(), &ctx, &mut Vec::new()).unwrap();
+        let captures = HashMap::new();
+        let mut replaced = ReplacedFiles::default();
+        let done = apply_collected_changes(&changes, &captures, &ctx, &mut replaced).unwrap();
         assert!(done[0].warnings.is_empty(), "{:?}", done[0].warnings);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "let new = 1;\n");
         assert_eq!(std::io::read_to_string(&old).unwrap(), "let old = 1;\n");
@@ -954,6 +966,59 @@ mod rollback_tests {
         );
     }
 
+    /// "Save All" in an editor saves a file that the rename already changed,
+    /// together with the one it is about to change.
+    #[test]
+    fn a_rename_rollback_keeps_a_save_of_every_file() {
+        let (_dir, [first, second], ctx, edit) = two_files();
+        let sent = SentTexts::from_disk_now();
+        let saved = [first.clone(), second.clone()];
+        mutation::set_before_check(
+            &second,
+            Some(std::sync::Arc::new(move || {
+                for path in &saved {
+                    std::fs::write(path, "saved();\n").unwrap();
+                }
+            })),
+        );
+
+        let result = apply_rename_response(&edit, &sent, &ctx, "rename-session", "rename");
+        mutation::set_before_check(&second, None);
+
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "saved();\n");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "saved();\n");
+        assert_eq!(result.data["rollback_complete"], false, "{result:?}");
+        let left = result.data["rollback_error"].as_str().unwrap();
+        assert!(
+            left.ends_with("a.ts: it no longer holds what AFT wrote, so it was left as it is"),
+            "{left}"
+        );
+        // The old text is still in the checkpoint and in undo, for this file only.
+        let undoable = ctx
+            .backup()
+            .lock()
+            .preview_last_operation_paths("rename-session")
+            .unwrap();
+        assert_eq!(undoable.len(), 1, "{undoable:?}");
+        assert!(undoable[0].ends_with("a.ts"), "{undoable:?}");
+        let checkpoint = result.data["recovery_checkpoint"].as_str().unwrap();
+        ctx.checkpoint()
+            .lock()
+            .restore("rename-session", checkpoint)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "old();\n");
+    }
+
+    /// Replace the fixture's file as a rename does.
+    fn replace(file: &Path) -> ReplacedFiles<'static> {
+        let mut replaced = ReplacedFiles::default();
+        let seen = mutation::Version::read(file);
+        replaced
+            .replace(file, &b"before"[..], b"after", &seen)
+            .unwrap();
+        replaced
+    }
+
     fn fixture() -> (tempfile::TempDir, PathBuf, AppContext, RenameRollback) {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("source.ts");
@@ -971,9 +1036,10 @@ mod rollback_tests {
     #[test]
     fn rename_restore_failure_is_reported_and_recovery_is_retained() {
         let (_dir, file, ctx, rollback) = fixture();
+        let replaced = replace(&file);
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
-        let outcome = rollback_rename(&ctx, "rename-recovery", &rollback);
+        let outcome = rollback_rename(&ctx, "rename-recovery", &rollback, replaced);
         let response = rename_failure_response(
             "rename",
             &LspError::NotFound("apply failed".into()),
@@ -1013,8 +1079,8 @@ mod rollback_tests {
     #[test]
     fn complete_rename_rollback_preserves_error_text_and_discards_backups() {
         let (_dir, file, ctx, rollback) = fixture();
-        std::fs::write(&file, "after").unwrap();
-        let outcome = rollback_rename(&ctx, "rename-recovery", &rollback);
+        let replaced = replace(&file);
+        let outcome = rollback_rename(&ctx, "rename-recovery", &rollback, replaced);
         let error = LspError::NotFound("apply failed".into());
         let response =
             rename_failure_response("rename", &error, &rollback.checkpoint_name, &outcome);

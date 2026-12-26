@@ -446,7 +446,7 @@ pub enum PathFingerprint {
 }
 
 impl PathFingerprint {
-    fn of_bytes(bytes: &[u8]) -> Self {
+    pub(crate) fn of_bytes(bytes: &[u8]) -> Self {
         #[cfg(any(test, feature = "test-support"))]
         A03_FINGERPRINT_HASHES.with(|count| count.set(count.get() + 1));
         Self::Content(blake3::hash(bytes).to_hex().to_string())

@@ -183,6 +183,16 @@ impl Version {
         }
     }
 
+    /// The version of the file at `path` without its content, for a file that
+    /// can be too large to keep in memory.
+    #[doc(hidden)]
+    pub fn without_content(path: &Path) -> Self {
+        Self {
+            bytes: None,
+            ..Self::existing(path, std::sync::Arc::from([]))
+        }
+    }
+
     #[doc(hidden)]
     pub fn missing(path: &Path) -> Self {
         Self {

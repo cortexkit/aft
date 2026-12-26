@@ -10,6 +10,7 @@ use crate::context::AppContext;
 use crate::edit;
 use crate::edit::case_rename::is_case_only_alias;
 use crate::edit::case_rename::rename_noreplace;
+use crate::edit::mutation::Version;
 use crate::protocol::{RawRequest, Response};
 
 /// Handle a `move_file` request.
@@ -200,6 +201,10 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
     Response::success(&req.id, result)
 }
 
+/// Stands in for the system's reason why the source wasn't deleted.
+const SOURCE_CHANGED: &str =
+    "it changed during the move, so it was kept; the destination may hold an older version";
+
 #[derive(Debug, PartialEq, Eq)]
 enum MoveOutcome {
     Moved,
@@ -228,6 +233,7 @@ fn move_file_on_disk(src_path: &Path, dst_path: &Path) -> MoveOutcome {
 /// Install a completed copy without exposing partial bytes or replacing a
 /// destination created after preflight. Staging stays on its filesystem.
 fn copy_regular_file_noreplace(source: &Path, destination: &Path) -> MoveOutcome {
+    let copied_version = Version::without_content(source);
     let copied = (|| {
         let (source, destination) = (HeldEntry::of(source)?, HeldEntry::of(destination)?);
         let staging = destination.sibling(format!(".aft-move-{}", crate::backup::new_op_id()));
@@ -246,7 +252,7 @@ fn copy_regular_file_noreplace(source: &Path, destination: &Path) -> MoveOutcome
         installed
     })();
     match copied {
-        Ok(()) => remove_source_after_fallback(source),
+        Ok(()) => remove_source_after_fallback(source, &copied_version),
         Err(error) => MoveOutcome::Failed(error.to_string()),
     }
 }
@@ -256,6 +262,7 @@ fn move_symlink_after_rename_failure(
     dst_path: &Path,
     rename_error: &std::io::Error,
 ) -> MoveOutcome {
+    let moved_version = Version::without_content(src_path);
     let Ok((source, target)) = HeldEntry::of(src_path).and_then(|source| {
         let target = source.read_link()?;
         Ok((source, target))
@@ -268,13 +275,24 @@ fn move_symlink_after_rename_failure(
     // a relative target stays relative and can legitimately dangle after a move.
     let folder = target_is_folder(&source, &target);
     match HeldEntry::of(dst_path).and_then(|entry| entry.create_link(&target, folder)) {
-        Ok(()) => remove_source_after_fallback(src_path),
+        Ok(()) => remove_source_after_fallback(src_path, &moved_version),
         Err(error) => MoveOutcome::Failed(error.to_string()),
     }
 }
 
-fn remove_source_after_fallback(src_path: &Path) -> MoveOutcome {
-    match crate::edit::remote_links::unlink(src_path) {
+/// Remove the source of a finished copy if it is still the version that was
+/// copied. Copying takes time, and an editor can save the file meanwhile: that
+/// text is then only at the source.
+fn remove_source_after_fallback(src_path: &Path, copied: &Version) -> MoveOutcome {
+    let still_copied = || {
+        crate::edit::mutation::before_check(src_path);
+        // Removing a file that is gone reports that by itself.
+        if copied.check(src_path).is_err() && fs::symlink_metadata(src_path).is_ok() {
+            return Err(std::io::Error::other(SOURCE_CHANGED));
+        }
+        Ok(())
+    };
+    match crate::edit::remote_links::unlink_if(src_path, still_copied) {
         Ok(()) => MoveOutcome::Moved,
         Err(remove_error) => MoveOutcome::CopiedSourceDeleteFailed(remove_error.to_string()),
     }
@@ -454,6 +472,77 @@ mod audit_regressions {
         );
         assert_eq!(std::fs::read_to_string(&destination).unwrap(), "source");
         assert!(!source.exists());
+    }
+
+    /// Has an editor save `source`, by putting a new file in its place, right
+    /// before the move would delete it.
+    fn save_before_removal<T>(source: &std::path::Path, run: impl FnOnce() -> T) -> T {
+        let saved = source.to_path_buf();
+        crate::edit::mutation::set_before_check(
+            source,
+            Some(std::sync::Arc::new(move || {
+                let new = saved.with_extension("new");
+                std::fs::write(&new, "saved during the move").unwrap();
+                std::fs::rename(&new, &saved).unwrap();
+            })),
+        );
+        let result = run();
+        crate::edit::mutation::set_before_check(source, None);
+        result
+    }
+
+    #[test]
+    fn copy_fallback_keeps_a_source_saved_during_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let destination = dir.path().join("destination.txt");
+        std::fs::write(&source, "source").unwrap();
+        let outcome = save_before_removal(&source, || {
+            super::copy_regular_file_noreplace(&source, &destination)
+        });
+        assert_eq!(
+            outcome,
+            super::MoveOutcome::CopiedSourceDeleteFailed(super::SOURCE_CHANGED.into())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "saved during the move"
+        );
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "source");
+    }
+
+    /// An editor that saves by replacing the name puts a file where the link was.
+    #[cfg(unix)]
+    #[test]
+    fn copy_fallback_keeps_a_file_that_replaced_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("link.txt");
+        let destination = dir.path().join("moved.txt");
+        std::fs::write(dir.path().join("target.txt"), "target").unwrap();
+        std::os::unix::fs::symlink("target.txt", &source).unwrap();
+        // The hook is found through the link, by the target's path.
+        let saved = source.clone();
+        crate::edit::mutation::set_before_check(
+            &source,
+            Some(std::sync::Arc::new(move || {
+                std::fs::remove_file(&saved).unwrap();
+                std::fs::write(&saved, "saved during the move").unwrap();
+            })),
+        );
+        let outcome = super::move_symlink_after_rename_failure(
+            &source,
+            &destination,
+            &std::io::Error::from(std::io::ErrorKind::CrossesDevices),
+        );
+        crate::edit::mutation::set_before_check(&dir.path().join("target.txt"), None);
+        assert_eq!(
+            outcome,
+            super::MoveOutcome::CopiedSourceDeleteFailed(super::SOURCE_CHANGED.into())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "saved during the move"
+        );
     }
 
     #[test]

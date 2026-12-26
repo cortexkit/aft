@@ -719,6 +719,10 @@ Groovy replacements use the same `lang: "groovy"` path rules as `ast_grep_search
 Meta-variables captured in `pattern` are available in `rewrite`. Returns unified diffs per file
 in dry-run mode, or writes changes with backups when applied.
 
+If the rewrite would break the syntax of one file, no file is written. A file that didn't parse
+before is changed like the others, and the reply names it. A file that isn't valid UTF-8 is
+listed as skipped.
+
 ---
 
 ### aft_outline

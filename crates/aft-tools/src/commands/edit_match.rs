@@ -12,7 +12,13 @@ use aft_base::held_entry::HeldEntry;
 
 use crate::access_policy::AccessOperation;
 use crate::backup::CapturedRegularFile;
+use crate::commands::multi_file::{
+    broke_syntax, discard_undo_steps_except, report_skipped_files, SkipReason, SkippedFile,
+    UnwrittenSteps,
+};
+use crate::commands::rollback_outcome::RollbackOutcome;
 use crate::context::AppContext;
+use crate::edit::guarded::ReplacedFiles;
 use crate::edit::{self, check_edited_file_syntax};
 use crate::format;
 
@@ -801,28 +807,8 @@ fn handle_glob_edit_match(
     if ignored_files > 0 {
         response.data["ignored_files"] = serde_json::json!(ignored_files);
     }
-    if !skipped_files.is_empty() {
-        response.data["skipped_files"] = serde_json::json!(skipped_files);
-        response.data["complete"] = serde_json::json!(false);
-    }
+    report_skipped_files(&mut response.data, &skipped_files);
     response
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum GlobEditSkipReason {
-    DeniedFloor,
-    /// The searched text is in the file, but the file isn't valid UTF-8, so
-    /// it can't be edited as text.
-    NotUtf8,
-    /// The file couldn't be read, so whether it holds the text is unknown.
-    Unreadable,
-}
-
-#[derive(serde::Serialize)]
-struct SkippedGlobEditFile {
-    file: String,
-    reason: GlobEditSkipReason,
 }
 
 /// The spellings of a glob edit's searched text. Files matched by one glob can
@@ -868,8 +854,7 @@ fn literal_matches(source: &str, variants: &[Cow<'_, str>]) -> Vec<(usize, usize
 }
 
 /// Undo a glob edit, except in files that changed after it. `written` pairs
-/// each written file with the text the edit left there, or `None` when the
-/// file had already changed by the time that was read. Returns the files left
+/// each written file with the text the edit left there. Returns the files left
 /// alone; their undo entries stay, so the original is still recoverable. The
 /// caller holds the files' locks and re-reads what it needs afterwards.
 fn roll_back_glob_edit(
@@ -877,12 +862,10 @@ fn roll_back_glob_edit(
     session: &str,
     op_id: &str,
     checkpoint: &str,
-    written: &[(&Path, Option<&str>)],
+    written: &[(&Path, &str)],
 ) -> Result<Vec<String>, String> {
     let (ours, changed): (Vec<_>, Vec<_>) = written.iter().partition(|(path, left)| {
-        left.is_some_and(|left| {
-            edit::mutation::read_regular_text(path).is_ok_and(|current| current == left)
-        })
+        edit::mutation::read_regular_text(path).is_ok_and(|current| current == *left)
     });
     let paths: Vec<PathBuf> = ours.iter().map(|(path, _)| path.to_path_buf()).collect();
     let restored = restore_glob_checkpoint(ctx, session, checkpoint, &paths);
@@ -929,7 +912,7 @@ fn handle_glob_edit_match_inner(
     match_str: &str,
     replacement: &str,
     op_id: &str,
-    skipped_files: &mut Vec<SkippedGlobEditFile>,
+    skipped_files: &mut Vec<SkippedFile>,
     ignored_files: &mut usize,
 ) -> Response {
     // Resolve glob relative to project root (or cwd)
@@ -1010,10 +993,7 @@ fn handle_glob_edit_match_inner(
             .file_floor(AccessOperation::Write, &location)
             .is_some()
         {
-            skipped_files.push(SkippedGlobEditFile {
-                file: path.display().to_string(),
-                reason: GlobEditSkipReason::DeniedFloor,
-            });
+            skipped_files.push(SkippedFile::new(path, SkipReason::DeniedFloor));
             continue;
         }
         if let Some(judged) = &judged {
@@ -1029,10 +1009,7 @@ fn handle_glob_edit_match_inner(
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
-                skipped_files.push(SkippedGlobEditFile {
-                    file: path.display().to_string(),
-                    reason: GlobEditSkipReason::Unreadable,
-                });
+                skipped_files.push(SkippedFile::new(path, SkipReason::Unreadable));
                 continue;
             }
         };
@@ -1044,10 +1021,7 @@ fn handle_glob_edit_match_inner(
                 if needles.iter().any(|needle| {
                     memchr::memmem::find(error.as_bytes(), needle.as_bytes()).is_some()
                 }) {
-                    skipped_files.push(SkippedGlobEditFile {
-                        file: path.display().to_string(),
-                        reason: GlobEditSkipReason::NotUtf8,
-                    });
+                    skipped_files.push(SkippedFile::new(path, SkipReason::NotUtf8));
                 }
                 continue;
             }
@@ -1061,10 +1035,7 @@ fn handle_glob_edit_match_inner(
         let validated_path = match validate_glob_edit_path(ctx, &req.id, path) {
             Ok(validated) => validated,
             Err(resp) if resp.data["code"] == "denied_floor" => {
-                skipped_files.push(SkippedGlobEditFile {
-                    file: path.display().to_string(),
-                    reason: GlobEditSkipReason::DeniedFloor,
-                });
+                skipped_files.push(SkippedFile::new(path, SkipReason::DeniedFloor));
                 continue;
             }
             Err(resp) => return resp,
@@ -1210,6 +1181,7 @@ fn handle_glob_edit_match_inner(
         name
     };
 
+    let undo_steps = UnwrittenSteps::new(ctx, req.session(), op_id);
     for edit in &pending {
         let description = format!("glob_edit_match: {}", match_str);
         let backup_result =
@@ -1233,37 +1205,35 @@ fn handle_glob_edit_match_inner(
         }
     }
 
-    // Write all changed files under a checkpoint-backed transaction. If any
-    // write fails, restore files already written so callers never observe a
-    // partially-applied glob edit.
-    for (index, edit) in pending.iter().enumerate() {
-        if let Err(e) = edit::atomic_write_source(&edit.path, edit.new_source.as_bytes()) {
-            let attempted_restored =
-                edit::atomic_write_source(&edit.path, edit.original_source.as_bytes());
-            if let Err(rollback_error) = &attempted_restored {
-                crate::slog_warn!(
-                    "glob edit_match rollback: failed to restore attempted file {}: {}",
-                    edit.path.display(),
-                    rollback_error
-                );
+    undo_steps.keep();
+
+    // If one file can't be written, put back the ones before it, so callers
+    // never observe a partially-applied glob edit. Saving the checkpoint and the
+    // undo steps took time, so every file is compared again right before it is
+    // replaced.
+    let mut replaced = ReplacedFiles::default();
+    for edit in &pending {
+        let result = replaced.replace(
+            &edit.path,
+            edit.original_source.as_bytes(),
+            edit.new_source.as_bytes(),
+            &edit.version,
+        );
+        if let Err(error) = result {
+            let left = replaced.restore(|_, _| {});
+            discard_undo_steps_except(ctx, req.session(), op_id, lock_paths.iter().copied(), &left);
+            let outcome = RollbackOutcome::from_left(&left);
+            if outcome.complete() {
+                delete_glob_checkpoint(ctx, req.session(), &checkpoint_name);
             }
-            // The attempted file counts as changed when it could not be put
-            // back, so its undo entry stays and the error names it.
-            let attempted = attempted_restored
-                .is_ok()
-                .then_some(edit.original_source.as_str());
-            let written: Vec<_> = pending[..index]
-                .iter()
-                .map(|edit| (edit.path.as_path(), Some(edit.new_source.as_str())))
-                .chain(std::iter::once((edit.path.as_path(), attempted)))
-                .collect();
-            let note = roll_back_glob_edit(ctx, req.session(), op_id, &checkpoint_name, &written)
-                .map(|changed| not_rolled_back_note(&changed))
-                .unwrap_or_default();
-            return Response::error(
+            let message = format!("failed to write {}: {error}", edit.file_str);
+            let mut data = serde_json::json!({});
+            outcome.append_to(&mut data, &checkpoint_name);
+            return Response::error_with_data(
                 &req.id,
-                "write_error",
-                format!("failed to write {}: {}{}", edit.file_str, e, note),
+                error.code("write_error"),
+                outcome.failure_message(&message, &checkpoint_name),
+                data,
             );
         }
         crate::tool_progress::report();
@@ -1300,7 +1270,7 @@ fn handle_glob_edit_match_inner(
                 let text = left
                     .get(index)
                     .map_or(edit.new_source.as_str(), AsRef::as_ref);
-                (edit.path.as_path(), Some(text))
+                (edit.path.as_path(), text)
             })
             .collect();
         roll_back_glob_edit(ctx, req.session(), op_id, &checkpoint_name, &written)
@@ -1332,10 +1302,7 @@ fn handle_glob_edit_match_inner(
             }
         };
 
-        if syntax.valid == Some(false)
-            && edit::check_edited_source_syntax(&edit.path, &edit.original_source).valid
-                != Some(false)
-        {
+        if broke_syntax(syntax.valid, &edit.path, &edit.original_source) {
             syntax_failures.push(file_str.clone());
         }
 
