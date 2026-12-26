@@ -573,6 +573,18 @@ fn purge_backups_inner(
             storage_dir,
             namespace.as_deref(),
         );
+        if !request.dry_run {
+            let sessions: BTreeSet<_> = purged
+                .iter()
+                .map(|(session, _)| session.as_str())
+                .chain(session)
+                .collect();
+            for session in sessions {
+                working.forget_skips(session, |skip| {
+                    key_matches(&skip.path, path_filter.as_ref())
+                });
+            }
+        }
     }
 
     report.matched = matched.finish();
@@ -596,15 +608,16 @@ fn lock_namespace_stores<'a>(
         .collect()
 }
 
-/// Whether undoing `entry` deletes a file that was moved from a path whose
-/// history is in `purged`.
+/// Whether undoing `entry` only deletes a file that was moved from a path whose
+/// history is in `purged`. A step that also puts an older file back is kept.
 fn moved_from_purged(
     purged: &BTreeSet<(String, PathBuf)>,
     session: &str,
     entry: &BackupEntry,
 ) -> bool {
-    super::moves::moved_from(entry)
-        .is_some_and(|source| purged.contains(&(session.to_owned(), source.clone())))
+    entry.kind == super::BackupEntryKind::Tombstone
+        && super::moves::moved_from(entry)
+            .is_some_and(|source| purged.contains(&(session.to_owned(), source.clone())))
 }
 
 /// Undo can no longer bring back a moved file once the history of its old path
@@ -1158,7 +1171,7 @@ fn session_id_from_marker(session_dir: &Path) -> Option<String> {
     (hash_session(&session) == dir_name).then_some(session)
 }
 
-fn recorded_key(path_dir: &Path) -> Option<PathBuf> {
+pub(super) fn recorded_key(path_dir: &Path) -> Option<PathBuf> {
     let content = std::fs::read_to_string(path_dir.join("meta.json")).ok()?;
     let meta: serde_json::Value = serde_json::from_str(&content).ok()?;
     let key = PathBuf::from(meta.get("path")?.as_str()?);

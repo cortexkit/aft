@@ -1,4 +1,5 @@
 use super::*;
+use crate::backup::BackupSkippedReason;
 use crate::db::backups::BackupStackSummary;
 use crate::harness::Harness;
 use std::fs;
@@ -234,6 +235,47 @@ fn session_narrows_a_path_purge() {
     let remaining = fx.db_stacks();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].session_id, S2);
+}
+
+/// The record of changes without a backup goes with the history it belongs to.
+#[test]
+fn purge_forgets_changes_without_a_backup() {
+    let fx = Fixture::new();
+    let path = fx.file("one.txt", "1");
+    let other = fx.file("two.txt", "2");
+    let live = parking_lot::Mutex::new(fx.store());
+    for session in [S1, S2] {
+        let mut store = live.lock();
+        edit(&mut store, session, &path, "1a");
+        for skipped in [&path, &other] {
+            store.record_skipped_without_snapshot(
+                session,
+                skipped,
+                "skipped",
+                BackupSkippedReason::TooLarge,
+            );
+        }
+        store.record_post_mutation_states();
+    }
+    let left = |session| {
+        let skips = fx.store().skips(session);
+        skips.into_iter().map(|skip| skip.path).collect::<Vec<_>>()
+    };
+    let (path, other) = (backup_key_for_path(&path), backup_key_for_path(&other));
+    assert_eq!(left(S1), [path.clone(), other.clone()]);
+
+    let purge = |path: Option<&Path>| {
+        purge_backups(
+            &fx.request(path, Some(S1), false),
+            Some(Arc::clone(&fx.db)),
+            &[&live],
+        )
+    };
+    purge(Some(&path));
+    assert_eq!(left(S1), [other.clone()]);
+    purge(None);
+    assert!(left(S1).is_empty());
+    assert_eq!(left(S2), [path, other]);
 }
 
 #[test]

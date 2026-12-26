@@ -465,6 +465,12 @@ fn snapshot_for_write_once(
     backed_paths: &mut HashSet<PathBuf>,
 ) -> Result<bool, String> {
     if backed_paths.contains(path) {
+        if let Some(source) = moved_from {
+            ctx.backup()
+                .lock()
+                .mark_move_destination(req.session(), op_id, path, source)
+                .map_err(|error| error.to_string())?;
+        }
         return Ok(false);
     }
 
@@ -1100,6 +1106,9 @@ fn apply_move_update(
             "patch: case-only move source backup",
             backed_paths,
         )?;
+        ctx.backup()
+            .lock()
+            .mark_case_change(req.session(), op_id, source, &dest.abs);
         if let Err(error) = edit::case_rename::rename(source, &dest.abs) {
             return Err(format!("move: could not change filename casing: {error}").into());
         }

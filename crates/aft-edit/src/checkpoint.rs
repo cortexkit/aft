@@ -23,6 +23,36 @@ const CHECKPOINT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// cannot grow an unbounded durable artifact store.
 pub(crate) const MAX_NAMED_CHECKPOINTS_PER_SESSION: usize = 20;
 
+/// Checkpoints that AFT makes itself, before an undo overwrites a changed file
+/// or for the rollback of an operation, have a limit of their own. Otherwise
+/// they would push out the ones that an agent or a person made on purpose.
+const MAX_AUTOMATIC_CHECKPOINTS_PER_SESSION: usize = 20;
+
+pub(crate) const MAX_CHECKPOINTS_PER_SESSION: usize =
+    MAX_NAMED_CHECKPOINTS_PER_SESSION + MAX_AUTOMATIC_CHECKPOINTS_PER_SESSION;
+
+/// Who asked for a checkpoint, and what it has to hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckpointRequest {
+    /// An agent or a person named it.
+    Named { explicit_files: bool },
+    /// AFT can roll an operation back with it.
+    Automatic,
+    /// An undo is about to overwrite the files. It must hold all of them.
+    BeforeUndo,
+}
+
+/// Whether AFT made the checkpoint `name` to save files before an undo. AFT
+/// 0.75.0 didn't record that apart from the name `external-change-<file>-<time
+/// in nanoseconds>`.
+pub(crate) fn is_name_of_saved_change(name: &str) -> bool {
+    name.strip_prefix("external-change-")
+        .and_then(|rest| rest.rsplit_once('-'))
+        .is_some_and(|(_, time)| {
+            time.len() >= 19 && time.bytes().all(|digit| digit.is_ascii_digit())
+        })
+}
+
 // Status is a bounded observation, not hydration: it reads each checkpoint's
 // `meta.json` and none of its saved files. Generous session budgets keep
 // normal stores numeric. A larger or ambiguous store reports null on a push,
@@ -108,6 +138,9 @@ const NAMED_CHECKPOINT_RETENTION_SECS: u64 = NAMED_CHECKPOINT_RETENTION_DAYS * 2
 const CHECKPOINT_SCHEMA_VERSION: u32 = 1;
 const IMPORTED_CHECKPOINT_SCHEMA_VERSION: u32 = 2;
 #[cfg(test)]
+#[path = "checkpoint_limit_tests.rs"]
+mod limit_tests;
+#[cfg(test)]
 #[path = "agent_data/ordinary_checkpoint_format_tests.rs"]
 mod ordinary_format_tests;
 #[path = "agent_data/checkpoint.rs"]
@@ -141,7 +174,8 @@ pub struct CheckpointInfo {
     pub created_at: u64,
     /// Durable checkpoint directory, when the store has a storage namespace.
     pub storage_path: Option<PathBuf>,
-    /// Older checkpoint names evicted to keep the per-session retention cap.
+    /// Older checkpoint names evicted to keep the per-session retention cap,
+    /// also those that an interrupted creation had left over it.
     pub evicted: Vec<String>,
     /// Paths that could not be snapshotted (e.g. deleted since last edit),
     /// paired with the OS-level error that stopped us from reading them.
@@ -182,6 +216,8 @@ struct Checkpoint {
     /// Nanosecond-resolution creation ordering prevents ties from making
     /// retention nondeterministic when callers create several checkpoints in a second.
     created_order: u64,
+    /// AFT made it itself, so it counts towards the limit for those.
+    automatic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +245,8 @@ struct DiskCheckpointMeta {
     name: String,
     created_at: u64,
     created_order: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    automatic: bool,
     files: Vec<DiskCheckpointFileMeta>,
     /// Keep the path-to-blob mapping until unlink succeeds, including across restarts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -823,28 +861,38 @@ impl CheckpointStore {
         files: Vec<PathBuf>,
         backup_store: &BackupStore,
     ) -> Result<CheckpointInfo, AftError> {
-        let explicit_request = !files.is_empty();
-        self.create_impl(
-            session,
-            name,
-            files,
-            Some(backup_store),
-            None,
-            explicit_request,
-        )
+        let request = CheckpointRequest::Named {
+            explicit_files: !files.is_empty(),
+        };
+        self.create_impl(session, name, files, Some(backup_store), None, request)
     }
 
     /// Checkpoint exactly `files`, with no fallback to the backup store's
-    /// tracked files. Used by undo to preserve content changed outside AFT
-    /// while the backup store is already borrowed for the restore.
+    /// tracked files.
     pub fn create_for_files(
         &mut self,
         session: &str,
         name: &str,
         files: Vec<PathBuf>,
     ) -> Result<CheckpointInfo, AftError> {
-        let explicit_request = !files.is_empty();
-        self.create_impl(session, name, files, None, None, explicit_request)
+        let request = CheckpointRequest::Named {
+            explicit_files: !files.is_empty(),
+        };
+        self.create_impl(session, name, files, None, None, request)
+    }
+
+    /// Save exactly `files` before an undo overwrites them, while the backup
+    /// store is already borrowed for the restore. If one of them can't be read,
+    /// nothing is saved and no other checkpoint goes. The result then names it
+    /// in `skipped`, and the undo must not go on.
+    pub fn create_before_undo(
+        &mut self,
+        session: &str,
+        name: &str,
+        files: Vec<PathBuf>,
+    ) -> Result<CheckpointInfo, AftError> {
+        let request = CheckpointRequest::BeforeUndo;
+        self.create_impl(session, name, files, None, None, request)
     }
 
     /// Snapshot a previously authorized tracked set without reacquiring the
@@ -856,9 +904,13 @@ impl CheckpointStore {
         name: &str,
         files: Vec<PathBuf>,
     ) -> Result<CheckpointInfo, AftError> {
-        self.create_impl(session, name, files, None, None, false)
+        let request = CheckpointRequest::Named {
+            explicit_files: false,
+        };
+        self.create_impl(session, name, files, None, None, request)
     }
 
+    /// Save files that AFT already read, for the rollback of an operation.
     #[doc(hidden)]
     pub fn create_from_captures(
         &mut self,
@@ -868,14 +920,13 @@ impl CheckpointStore {
         backup_store: &BackupStore,
         captures: &mut HashMap<PathBuf, CapturedRegularFile>,
     ) -> Result<CheckpointInfo, AftError> {
-        let explicit_request = !files.is_empty();
         self.create_impl(
             session,
             name,
             files,
             Some(backup_store),
             Some(captures),
-            explicit_request,
+            CheckpointRequest::Automatic,
         )
     }
 
@@ -886,14 +937,18 @@ impl CheckpointStore {
         files: Vec<PathBuf>,
         backup_store: Option<&BackupStore>,
         mut captures: Option<&mut HashMap<PathBuf, CapturedRegularFile>>,
-        explicit_request: bool,
+        request: CheckpointRequest,
     ) -> Result<CheckpointInfo, AftError> {
+        let explicit_request = match request {
+            CheckpointRequest::Named { explicit_files } => explicit_files,
+            CheckpointRequest::Automatic | CheckpointRequest::BeforeUndo => !files.is_empty(),
+        };
         let native_session = session;
         let session = &*namespace::request_session(native_session)?;
         let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
         validate_checkpoint_name(name)?;
         self.run_process_maintenance_once_locked(session)?;
-        self.hydrate_session_locked(session)?;
+        let mut evicted = self.hydrate_session_locked(session)?;
         let file_list = match backup_store {
             Some(backup_store) if files.is_empty() => {
                 backup_store.try_tracked_files(native_session)?
@@ -950,6 +1005,18 @@ impl CheckpointStore {
         }
 
         let created_at = current_timestamp();
+        if request == CheckpointRequest::BeforeUndo && !skipped.is_empty() {
+            return Ok(CheckpointInfo {
+                name: name.to_string(),
+                file_count: 0,
+                created_at,
+                storage_path: None,
+                evicted,
+                skipped,
+                paths: Vec::new(),
+                unchanged: Vec::new(),
+            });
+        }
         let created_order = current_timestamp_nanos()
             .saturating_add(self.blob_counter.fetch_add(1, Ordering::Relaxed));
         let file_count = file_contents.len();
@@ -962,6 +1029,7 @@ impl CheckpointStore {
             file_contents,
             created_at,
             created_order,
+            automatic: !matches!(request, CheckpointRequest::Named { .. }),
         };
         let storage_path = self.durable_checkpoint_dir(session, name);
 
@@ -971,7 +1039,7 @@ impl CheckpointStore {
             .or_default()
             .insert(name.to_string(), checkpoint);
 
-        let evicted = self.evict_excess_checkpoints_locked(session)?;
+        evicted.extend(self.evict_excess_checkpoints_locked(session)?);
 
         if skipped.is_empty() {
             crate::slog_info!("checkpoint created: {} ({} files)", name, file_count);
@@ -1638,27 +1706,31 @@ impl CheckpointStore {
         Ok(swept)
     }
 
-    fn hydrate_session_locked(&mut self, session: &str) -> Result<(), AftError> {
+    /// Returns the checkpoints that went because an interrupted creation had
+    /// left more than the limit.
+    fn hydrate_session_locked(&mut self, session: &str) -> Result<Vec<String>, AftError> {
         self.hydrate_session(session, true)
     }
 
     fn hydrate_for_read(&mut self, session: &str) -> Result<(), AftError> {
         if crate::backup::namespace::request_is_read_only() {
             self.apply_namespace_request();
-            self.hydrate_session(session, false)
+            self.hydrate_session(session, false)?;
         } else {
             self.run_process_maintenance_once_locked(session)?;
-            self.hydrate_session_locked(session)
+            self.hydrate_session_locked(session)?;
         }
+        Ok(())
     }
 
-    fn hydrate_session(&mut self, session: &str, repair: bool) -> Result<(), AftError> {
+    fn hydrate_session(&mut self, session: &str, repair: bool) -> Result<Vec<String>, AftError> {
+        let mut evicted = Vec::new();
         let Some(session_dir) = self.durable_session_dir(session) else {
-            return Ok(());
+            return Ok(evicted);
         };
         if !session_dir.exists() {
             self.checkpoints.remove(session);
-            return Ok(());
+            return Ok(evicted);
         }
 
         if repair {
@@ -1718,7 +1790,7 @@ impl CheckpointStore {
         } else {
             self.checkpoints.insert(session.to_string(), hydrated);
             if repair {
-                self.evict_excess_checkpoints_locked(session)?;
+                evicted = self.evict_excess_checkpoints_locked(session)?;
             }
         }
         // Keep cache ownership bounded to names still present in this session.
@@ -1733,7 +1805,7 @@ impl CheckpointStore {
                         .and_then(|name| name.to_str())
                         .is_some_and(|name| names.is_some_and(|names| names.contains_key(name)))
             });
-        Ok(())
+        Ok(evicted)
     }
 
     fn persist_checkpoint_locked(
@@ -1812,6 +1884,7 @@ impl CheckpointStore {
             name: checkpoint.name.clone(),
             created_at: checkpoint.created_at,
             created_order: checkpoint.created_order,
+            automatic: checkpoint.automatic,
             files,
             pending_purge: checkpoint.pending_purge.clone(),
             pending_drop: false,
@@ -1884,19 +1957,20 @@ impl CheckpointStore {
         let Some(checkpoints) = self.checkpoints.get(session) else {
             return Ok(Vec::new());
         };
-        let overflow = checkpoints
-            .len()
-            .saturating_sub(MAX_NAMED_CHECKPOINTS_PER_SESSION);
-        let mut checkpoints = checkpoints
-            .values()
-            .map(|checkpoint| (checkpoint.created_order, checkpoint.name.clone()))
-            .collect::<Vec<_>>();
-        checkpoints.sort();
-        let evicted = checkpoints
-            .into_iter()
-            .take(overflow)
-            .map(|(_, name)| name)
-            .collect::<Vec<_>>();
+        let mut evicted = Vec::new();
+        for (automatic, limit) in [
+            (false, MAX_NAMED_CHECKPOINTS_PER_SESSION),
+            (true, MAX_AUTOMATIC_CHECKPOINTS_PER_SESSION),
+        ] {
+            let mut kind = checkpoints
+                .values()
+                .filter(|checkpoint| checkpoint.automatic == automatic)
+                .map(|checkpoint| (checkpoint.created_order, checkpoint.name.clone()))
+                .collect::<Vec<_>>();
+            kind.sort();
+            let overflow = kind.len().saturating_sub(limit);
+            evicted.extend(kind.into_iter().take(overflow).map(|(_, name)| name));
+        }
 
         for name in &evicted {
             self.remove_checkpoint_from_disk_locked(session, name)?;
@@ -2305,6 +2379,7 @@ fn read_checkpoint_from_disk(
     }
 
     let checkpoint = Checkpoint {
+        automatic: meta.automatic || is_name_of_saved_change(&meta.name),
         name: meta.name,
         imported_guards: meta.imported_guards,
         file_contents,
@@ -3468,6 +3543,7 @@ mod tests {
             file_contents: HashMap::from([(path, checkpoint_file("newest"))]),
             created_at: current_timestamp(),
             created_order: u64::MAX,
+            automatic: false,
         };
         {
             let _lock = first.acquire_mutation_lock(None).unwrap();
@@ -4110,6 +4186,7 @@ mod tests {
                     file_contents: HashMap::new(),
                     created_at: 1000, // far in the past
                     created_order: 1000,
+                    automatic: false,
                 },
             );
 
@@ -4637,6 +4714,7 @@ mod tests {
             ]),
             created_at: current_timestamp(),
             created_order: current_timestamp_nanos(),
+            automatic: false,
         };
 
         let result = restore_paths_atomically(&checkpoint, &[path_a.clone(), path_b.clone()]);

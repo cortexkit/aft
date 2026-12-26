@@ -19,9 +19,12 @@ use sha2::{Digest, Sha256};
 #[cfg(any(test, feature = "test-support"))]
 mod bridge_fixture;
 mod capture_reads;
+mod case_changes;
+mod depth;
 #[cfg(test)]
 mod interrupted_step_tests;
 pub mod keys;
+mod link_steps;
 mod locks;
 use locks::*;
 pub mod latency;
@@ -39,12 +42,14 @@ mod post_state;
 pub mod purge;
 pub(crate) mod restore_files;
 pub mod retention;
+mod session_record;
 mod skipped_undo;
 mod stack_discovery;
 
 use capture_reads::read_captured_content;
 #[cfg(any(test, feature = "test-support"))]
 pub use capture_reads::{capture_read_count, reset_capture_read_count};
+use depth::trim_stack_to_depth;
 use keys::canonicalize_key;
 pub use post_state::{external_change_warning, installed, with_expected_content};
 use post_state::{PendingPostState, PostStateDurability};
@@ -331,9 +336,12 @@ pub struct BackupEntry {
     /// the undo overwrote it (restore it with `aft_safety restore`).
     pub external_change_checkpoint: Option<String>,
     /// For a [`BackupEntryKind::HardLink`] entry: the key of the entry in the
-    /// same operation that carries the shared content; undo links to it. For a
-    /// tombstone: the key of the file that the operation moved here.
+    /// same operation that carries the shared content; undo links to it. For any
+    /// other entry: the key of the file that the operation moved here.
     pub link_to: Option<PathBuf>,
+    /// The key that the file got when the operation changed only the case of
+    /// its name, so that undo finds this entry by the new name too.
+    pub renamed_to: Option<PathBuf>,
     /// For a content entry of a hard-linked file that also had links outside
     /// the deleted tree: undo can restore the content, but only as an
     /// independent copy that no longer shares data with those outside links.
@@ -795,6 +803,7 @@ impl TryFrom<BackupRow> for BackupEntry {
                 .as_ref()
                 .and_then(|metadata| metadata.imported_guard.clone()),
             link_to,
+            renamed_to: None,
             created_dirs: restore_metadata
                 .map(|metadata| metadata.created_dirs)
                 .unwrap_or_default(),
@@ -867,7 +876,7 @@ fn refuse_external_change(paths: &[PathBuf]) -> Result<String, AftError> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupSkippedReason {
     TooLarge,
@@ -883,14 +892,6 @@ impl BackupSkippedReason {
             Self::Disabled => "disabled",
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct SkippedBackup {
-    path: PathBuf,
-    op_id: Option<String>,
-    reason: BackupSkippedReason,
-    order: u128,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -959,8 +960,8 @@ pub struct BackupStore {
     /// Unknown stacks take the full repair path once before append deltas begin.
     db_mirrored_stacks: RwLock<HashMap<String, HashSet<PathBuf>>>,
     policy: BackupPolicy,
-    /// In-process mutation records whose undo snapshot was intentionally skipped.
-    skipped_backups: HashMap<(Option<String>, String), Vec<SkippedBackup>>,
+    /// Changes without a backup that are not in the session's record yet.
+    skipped_backups: HashMap<(Option<String>, String), Vec<skipped_undo::SkippedBackup>>,
     /// Stack entries whose mutation has not finished yet. Once the request that
     /// took them has written, `record_post_mutation_states` stamps each with
     /// what it left.
@@ -1570,7 +1571,7 @@ impl BackupStore {
                     message: format!("backup: '{}' is not a directory", path.display()),
                 });
             }
-            let mut entry = metadata_only_entry(id, order, description, op_id);
+            let mut entry = metadata_only_entry(id, order, description, Some(op_id));
             entry.kind = BackupEntryKind::Directory;
             entry.mode = file_mode(&metadata);
             Ok(entry)
@@ -1589,7 +1590,7 @@ impl BackupStore {
     ) -> Result<Option<String>, AftError> {
         let link_to = canonicalize_key(link_to);
         self.snapshot_built_entry(session, path, op_id, |id, order| {
-            let mut entry = metadata_only_entry(id, order, description, op_id);
+            let mut entry = metadata_only_entry(id, order, description, Some(op_id));
             entry.kind = BackupEntryKind::HardLink;
             entry.link_to = Some(link_to);
             Ok(entry)
@@ -1824,13 +1825,9 @@ impl BackupStore {
     ) -> Result<RestoredOperation, AftError> {
         let (restored, warnings, external_change_checkpoint) =
             self.apply_operation_restore_locked(session, &plan.op_id, &plan.keys, save_external)?;
-        let skipped = self.skipped_session(session);
-        if let Some(skips) = self.skipped_backups.get_mut(&skipped) {
-            skips.retain(|skip| skip.op_id.as_deref() != Some(plan.op_id.as_str()));
-            if skips.is_empty() {
-                self.skipped_backups.remove(&skipped);
-            }
-        }
+        self.forget_skips(session, |skip| {
+            skip.op_id.as_deref() == Some(plan.op_id.as_str())
+        });
         self.touch_session(session);
         Ok(RestoredOperation {
             op_id: plan.op_id.clone(),
@@ -2031,10 +2028,8 @@ impl BackupStore {
         let _ = rollback_created_dirs(&tombstone_created_dirs);
 
         let mut warnings = self
-            .skipped_backups
-            .get(&self.skipped_session(session))
+            .skips(session)
             .into_iter()
-            .flatten()
             .filter(|skip| skip.op_id.as_deref() == Some(op_id))
             .map(|skip| {
                 format!(
@@ -2128,7 +2123,13 @@ impl BackupStore {
         let session = &*request_session(session)?;
         refuse_storage_path(path)?;
         self.run_restore_maintenance()?;
-        let key = canonicalize_key(path);
+        let key = self.undo_key(session, path);
+        // Undo of a change of case writes the file under its old name.
+        let path = if key == canonicalize_key(path) {
+            path
+        } else {
+            key.as_path()
+        };
         let _disk_lock = self.acquire_stack_disk_lock(session, &key)?;
 
         match self.read_stack_from_disk_unlocked(session, &key) {
@@ -2312,7 +2313,7 @@ impl BackupStore {
             return Vec::new();
         };
         let session = &*session;
-        let key = canonicalize_key(path);
+        let key = self.undo_key(session, path);
         let _disk_lock = match self.acquire_stack_disk_lock(session, &key) {
             Ok(lock) => lock,
             Err(error) => {
@@ -2420,7 +2421,7 @@ impl BackupStore {
     /// without popping the undo stack or writing restored file contents.
     pub fn preview_latest_path(&self, session: &str, path: &Path) -> Result<PathBuf, AftError> {
         let session = &*request_session(session)?;
-        let key = canonicalize_key(path);
+        let key = self.undo_key(session, path);
         if self.latest_head_for_key(session, &key).is_some() {
             Ok(key)
         } else {
@@ -2953,7 +2954,9 @@ impl BackupStore {
             self.link_to_previous(session, key, previous, &mut entry, &captured_state);
         let previous_id = stack.last().map(|previous| previous.backup_id.clone());
 
-        let mut evicted = drain_stack_to_depth(&mut stack, max_depth.saturating_sub(1));
+        let ended = restamped_previous.is_some();
+        let over = self.steps_over_limit_before(session, key, &stack, &entry, ended);
+        let mut evicted = stack.drain(..over).collect::<Vec<_>>();
         let new_entry_id = entry.backup_id.clone();
         let op_id = entry.op_id.clone();
         if max_depth > 0 {
@@ -3201,13 +3204,7 @@ impl BackupStore {
         let session = &*session;
         self.select_resident_namespace();
         let namespace = self.effective_storage_harness();
-        let skipped = self.skipped_session(session);
-        if let Some(skips) = self.skipped_backups.get_mut(&skipped) {
-            skips.retain(|skip| skip.op_id.as_deref() != Some(op_id));
-            if skips.is_empty() {
-                self.skipped_backups.remove(&skipped);
-            }
-        }
+        self.forget_skips(session, |skip| skip.op_id.as_deref() == Some(op_id));
         // Rolled-back mutations have no post-state to annotate. In particular,
         // annotation must not wait on a lease that cleanup just failed to take.
         self.pending_post_states.retain(|pending| {
@@ -3356,13 +3353,9 @@ impl BackupStore {
         self.select_resident_namespace();
         let budget = BackupIoBudget::rollback_cleanup();
         let key = canonicalize_key(path);
-        let skipped = self.skipped_session(session);
-        if let Some(skips) = self.skipped_backups.get_mut(&skipped) {
-            skips.retain(|skip| skip.op_id.as_deref() != Some(op_id) || skip.path != key);
-            if skips.is_empty() {
-                self.skipped_backups.remove(&skipped);
-            }
-        }
+        self.forget_skips(session, |skip| {
+            skip.op_id.as_deref() == Some(op_id) && skip.path == key
+        });
         self.discard_operation_entries_for_path(
             session,
             op_id,
@@ -4146,38 +4139,7 @@ impl BackupStore {
             }
             BackupSkippedReason::Disabled => {}
         }
-        let (_, order) = self.next_id_and_order();
-        self.skipped_backups
-            .entry(self.skipped_session(session))
-            .or_default()
-            .push(SkippedBackup {
-                path: canonicalize_key(path),
-                op_id: op_id.map(str::to_string),
-                reason,
-                order,
-            });
-    }
-
-    pub fn skipped_reason_for_operation(
-        &self,
-        session: &str,
-        op_id: &str,
-        path: Option<&Path>,
-    ) -> Option<BackupSkippedReason> {
-        let key = path.map(canonicalize_key);
-        self.skipped_backups
-            .get(&self.skipped_session(&request_session(session).ok()?))?
-            .iter()
-            .rev()
-            .find(|skip| {
-                skip.op_id.as_deref() == Some(op_id)
-                    && key.as_ref().is_none_or(|key| &skip.path == key)
-            })
-            .map(|skip| skip.reason)
-    }
-
-    fn skipped_session(&self, session: &str) -> (Option<String>, String) {
-        (self.effective_storage_harness(), session.to_owned())
+        self.add_skip(session, path, op_id, reason);
     }
 
     fn ensure_session_marker(&self, session_dir: &Path, session: &str) -> Result<(), AftError> {
@@ -4790,10 +4752,7 @@ impl BackupStore {
             message: error.to_string(),
         })?;
 
-        let max_depth = self.policy.max_depth;
-        let retained_start = stack.len().saturating_sub(max_depth);
-        let retained = &stack[retained_start..];
-        let schema_version = if retained.iter().any(|entry| entry.imported_guard.is_some()) {
+        let schema_version = if stack.iter().any(|entry| entry.imported_guard.is_some()) {
             if let Some(root) = self.storage_dir.as_deref() {
                 crate::reader_floor::raise(
                     root,
@@ -4814,7 +4773,7 @@ impl BackupStore {
         let mut referenced_content = HashSet::new();
         let mut ledger_bytes = 0_u64;
 
-        for entry in retained {
+        for entry in stack {
             if let Some(content_path) = content_filename_for_entry(entry) {
                 referenced_content.insert(content_path.clone());
                 let final_path = dir.join(&content_path);
@@ -4836,7 +4795,7 @@ impl BackupStore {
             }
         }
 
-        let entries: Vec<serde_json::Value> = retained
+        let entries: Vec<serde_json::Value> = stack
             .iter()
             .map(|entry| {
                 let mut meta = entry_meta_json(entry);
@@ -4849,7 +4808,7 @@ impl BackupStore {
             "format_version": V2_FORMAT_VERSION,
             "session_id": session,
             "path": key.display().to_string(),
-            "count": retained.len(),
+            "count": stack.len(),
             "entries": entries,
         });
         // Each content file above was flushed to the device on its own, so
@@ -4892,7 +4851,7 @@ impl BackupStore {
             message: error.to_string(),
         })?;
         drop(device_flush);
-        self.persist_stack_post_states(session, key, retained, post_state_durability)?;
+        self.persist_stack_post_states(session, key, stack, post_state_durability)?;
 
         let prune = latency::time(latency::Part::Prune);
         prune_unreferenced_backup_files(&dir, &referenced_content).map_err(|error| {
@@ -4918,10 +4877,10 @@ impl BackupStore {
                 key.to_path_buf(),
                 DiskMeta {
                     dir: dir.clone(),
-                    count: retained.len(),
+                    count: stack.len(),
                 },
             );
-        self.mirror_stack_to_db(session, key, retained, db_plan);
+        self.mirror_stack_to_db(session, key, stack, db_plan);
         Ok(())
     }
 
@@ -5555,35 +5514,29 @@ fn backup_entry_from_path(
     };
 
     Ok(BackupEntry {
-        backup_id,
         content,
-        timestamp: current_timestamp(),
-        order,
-        description: description.to_string(),
-        op_id: op_id.map(str::to_string),
         kind,
         mode,
         link_target,
-        created_dirs: Vec::new(),
-        post_state: None,
-        external_change_before: false,
-        external_change_checkpoint: None,
-        link_to: None,
-        hardlink_detached: false,
-        imported_guard: None,
+        ..metadata_only_entry(backup_id, order, description, op_id)
     })
 }
 
 /// An entry with no content, for kinds that record only metadata; the caller
 /// sets the kind and its fields.
-fn metadata_only_entry(id: String, order: u128, description: &str, op_id: &str) -> BackupEntry {
+fn metadata_only_entry(
+    id: String,
+    order: u128,
+    description: &str,
+    op_id: Option<&str>,
+) -> BackupEntry {
     BackupEntry {
         backup_id: id,
         content: BackupContent::Captured(Arc::from([])),
         timestamp: current_timestamp(),
         order,
         description: description.to_string(),
-        op_id: Some(op_id.to_string()),
+        op_id: op_id.map(str::to_string),
         kind: BackupEntryKind::Content,
         mode: None,
         link_target: None,
@@ -5592,6 +5545,7 @@ fn metadata_only_entry(id: String, order: u128, description: &str, op_id: &str) 
         external_change_checkpoint: None,
         created_dirs: Vec::new(),
         link_to: None,
+        renamed_to: None,
         hardlink_detached: false,
         imported_guard: None,
     }
@@ -5605,22 +5559,9 @@ fn backup_entry_from_capture(
     op_id: Option<&str>,
 ) -> BackupEntry {
     BackupEntry {
-        backup_id,
         content: BackupContent::Captured(capture.shared_bytes()),
-        timestamp: current_timestamp(),
-        order,
-        description: description.to_string(),
-        op_id: op_id.map(str::to_string),
-        kind: BackupEntryKind::Content,
         mode: file_mode(capture.metadata()),
-        link_target: None,
-        created_dirs: Vec::new(),
-        post_state: None,
-        external_change_before: false,
-        external_change_checkpoint: None,
-        link_to: None,
-        hardlink_detached: false,
-        imported_guard: None,
+        ..metadata_only_entry(backup_id, order, description, op_id)
     }
 }
 
@@ -5906,6 +5847,9 @@ fn entry_from_meta(
             .and_then(|meta| meta.get("link_to"))
             .and_then(|value| value.as_str())
             .map(PathBuf::from),
+        renamed_to: entry_meta
+            .and_then(|meta| meta_string(meta, "renamed_to"))
+            .map(PathBuf::from),
         hardlink_detached: entry_meta
             .and_then(|meta| meta.get("hardlink_detached"))
             .and_then(|value| value.as_bool())
@@ -6020,20 +5964,13 @@ fn entry_meta_json(entry: &BackupEntry) -> serde_json::Value {
         "link_to": entry.link_to.as_ref().map(|key| key.display().to_string()),
         "hardlink_detached": entry.hardlink_detached,
     });
+    if let Some(renamed) = &entry.renamed_to {
+        value["renamed_to"] = serde_json::json!(renamed.display().to_string());
+    }
     if let Some(guard) = &entry.imported_guard {
         value["imported_guard"] = serde_json::json!(guard);
     }
     value
-}
-
-fn drain_stack_to_depth(stack: &mut Vec<BackupEntry>, max_depth: usize) -> Vec<BackupEntry> {
-    let overflow = stack.len().saturating_sub(max_depth);
-    stack.drain(..overflow).collect()
-}
-
-fn trim_stack_to_depth(stack: &mut Vec<BackupEntry>, max_depth: usize) {
-    let overflow = stack.len().saturating_sub(max_depth);
-    drop(stack.drain(..overflow));
 }
 
 /// Creates `path` and any missing ancestors as owner-only directories (0700 on
@@ -7114,6 +7051,7 @@ mod tests {
             external_change_before: false,
             external_change_checkpoint: None,
             link_to: None,
+            renamed_to: None,
             hardlink_detached: false,
             imported_guard: None,
         }
@@ -7373,7 +7311,8 @@ mod tests {
                     BackupEntryKind::Content
                 };
                 let entry = db_mirror_entry(step, kind);
-                let evicted = drain_stack_to_depth(&mut stack, max_depth - 1);
+                let overflow = stack.len().saturating_sub(max_depth - 1);
+                let evicted = stack.drain(..overflow).collect::<Vec<_>>();
                 saw_eviction |= !evicted.is_empty();
                 let evicted_orders = evicted.iter().map(|entry| entry.order).collect::<Vec<_>>();
                 stack.push(entry);
@@ -7442,6 +7381,7 @@ mod tests {
         store
             .snapshot(DB_MIRROR_SESSION, &file, "measured append")
             .unwrap();
+        store.record_post_mutation_states();
         shared
             .lock()
             .unwrap()
@@ -7461,8 +7401,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             dml.len(),
-            2,
-            "one eviction plus one append must execute exactly two DML statements: {traced:?}"
+            3,
+            "one append, one eviction and the recorded result must execute exactly three DML statements: {traced:?}"
         );
         assert_eq!(
             dml.iter()
@@ -7474,7 +7414,7 @@ mod tests {
             dml.iter()
                 .filter(|sql| sql.trim_start().starts_with("INSERT INTO backups"))
                 .count(),
-            1
+            2
         );
     }
 
@@ -8438,6 +8378,7 @@ mod tests {
         for i in 0..(MAX_UNDO_DEPTH + 5) {
             fs::write(&path, format!("a{}", i)).unwrap();
             store.snapshot("session_a", &path, "a").unwrap();
+            store.record_post_mutation_states();
         }
         fs::write(&path, "b_initial").unwrap();
         store.snapshot("session_b", &path, "b").unwrap();
@@ -10507,6 +10448,7 @@ mod tests {
             .snapshot(DEFAULT_SESSION_ID, &path, "steady push")
             .unwrap()
             .unwrap();
+        store.record_post_mutation_states();
         let after = backup_content_names(&stack_dir);
         assert_eq!(after.len(), MAX_UNDO_DEPTH);
         assert_eq!(after.difference(&before).count(), 1);
@@ -10623,6 +10565,7 @@ mod tests {
         store_a
             .snapshot(DEFAULT_SESSION_ID, &path, "a captures v2")
             .unwrap();
+        store_a.record_post_mutation_states();
 
         let mut fresh = BackupStore::new();
         fresh.set_storage_dir(storage.path().to_path_buf());
@@ -10960,7 +10903,8 @@ mod tests {
             .snapshot(session, &path, "after failure")
             .unwrap()
             .unwrap();
-        let successful_stack = store.entries.get(session).unwrap().get(&key).unwrap();
+        store.record_post_mutation_states();
+        let successful_stack = store.history(session, &path);
         assert_eq!(successful_stack.len(), 2);
         assert_eq!(successful_stack[0].description, "second");
         assert_eq!(successful_stack[1].description, "after failure");
@@ -11008,12 +10952,8 @@ mod tests {
             .snapshot_op_tombstone(session, "op-four", &tombstone, "created four")
             .unwrap()
             .unwrap();
-        let successful_stack = store
-            .entries
-            .get(session)
-            .unwrap()
-            .get(&tombstone_key)
-            .unwrap();
+        store.record_post_mutation_states();
+        let successful_stack = store.history(session, &tombstone);
         assert_eq!(successful_stack.len(), 2);
         assert_eq!(successful_stack[0].op_id.as_deref(), Some("op-two"));
         assert_eq!(successful_stack[1].op_id.as_deref(), Some("op-four"));
@@ -11040,6 +10980,7 @@ mod tests {
         let second_id = store.snapshot(session, &path, "second").unwrap().unwrap();
         fs::write(&path, "v2").unwrap();
         let third_id = store.snapshot(session, &path, "third").unwrap().unwrap();
+        store.record_post_mutation_states();
 
         let history = store.history(session, &path);
         assert_eq!(history.len(), 2);

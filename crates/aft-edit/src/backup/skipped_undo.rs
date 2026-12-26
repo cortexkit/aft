@@ -1,163 +1,240 @@
-//! Undo steps without the text that an undo would have to put back: the backup
-//! was skipped, or it holds only a link.
-//!
-//! An edit through a link changes the file that the link leads to, and its step
-//! is saved for that file. Up to AFT 0.75 it was saved for the link, and then
-//! it holds only the link. Restoring that changes nothing, so an undo that
-//! meets such a step must not count it as restored. It drops the step, so that
-//! the next undo reaches the one below.
+//! Changes that AFT made without a backup, for example of a file over the size
+//! limit. Undo has to say that such a change can't be undone, and must not take
+//! back an older one instead. So that this also holds after a restart, a small
+//! record of them is saved beside the session's undo stacks.
 
-use super::{
-    canonicalize_key, request_session, BackupEntry, BackupEntryHead, BackupEntryKind,
-    BackupSkippedReason, BackupStore, OperationPlan, PathFingerprint,
-};
-use crate::error::AftError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::thread::ThreadId;
 
-/// Whether `entry`, a step of `path`, belongs to an edit through a link and
-/// holds only the link.
-fn holds_only_the_link(entry: &BackupEntry, path: &Path) -> bool {
-    if entry.kind != BackupEntryKind::Symlink {
-        return false;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    canonicalize_key, request_session, session_record, BackupEntryHead, BackupSkippedReason,
+    BackupStore,
+};
+use crate::error::AftError;
+
+#[cfg(test)]
+#[path = "skipped_undo_tests.rs"]
+mod tests;
+
+const FILE_NAME: &str = "skipped.json";
+
+/// How many changes without a backup a session's record keeps. Undo takes back
+/// one change at a time, so only the newest ones matter.
+const SAVED_LIMIT: usize = 100;
+
+#[derive(Debug, Clone)]
+pub(super) struct SkippedBackup {
+    pub(super) path: PathBuf,
+    pub(super) op_id: Option<String>,
+    pub(super) reason: BackupSkippedReason,
+    pub(super) order: u128,
+    /// The thread whose request made the change. Its end saves the record. One
+    /// that is already saved has none.
+    owner: Option<ThreadId>,
+}
+
+/// A [`SkippedBackup`] on disk. The order is text, as in the undo stacks: it
+/// can be larger than what JSON readers take as a number.
+#[derive(Serialize, Deserialize)]
+struct SavedSkip {
+    path: String,
+    op_id: Option<String>,
+    reason: BackupSkippedReason,
+    order: String,
+}
+
+impl SavedSkip {
+    fn of(skip: &SkippedBackup) -> Self {
+        Self {
+            path: skip.path.display().to_string(),
+            op_id: skip.op_id.clone(),
+            reason: skip.reason,
+            order: skip.order.to_string(),
+        }
     }
-    let link = PathFingerprint::of_entry(entry);
-    match &entry.post_state {
-        // Deleting or moving the link itself leaves nothing at the path. Such
-        // a step may also have been cut short before it was noted.
-        None | Some(PathFingerprint::Absent) => false,
-        // An edit left the link in place. If AFT stopped before the edit was
-        // finished, the step names the text that was to be written instead.
-        Some(left) => *left == link || PathFingerprint::of_path(path) == link,
+
+    fn skip(self) -> Option<SkippedBackup> {
+        Some(SkippedBackup {
+            path: self.path.into(),
+            op_id: self.op_id,
+            reason: self.reason,
+            order: self.order.parse().ok()?,
+            owner: None,
+        })
     }
 }
 
 impl BackupStore {
-    /// The path under which the newest step is saved that a caller means with
-    /// `path`. If a link stands there, that can be the file it leads to, or the
-    /// link itself, for example if it was deleted once.
-    pub fn newest_step_path(&self, session: &str, path: &Path) -> PathBuf {
-        let named = path.to_path_buf();
-        let Ok(session) = request_session(session) else {
-            return named;
-        };
-        if !path.is_symlink() {
-            return named;
-        }
-        // Also finds the place of a target that is missing by now.
-        let target = aft_base::policy_path::policy_path(path);
-        if self.newest_step_order(&session, &target) > self.newest_step_order(&session, path) {
-            target
-        } else {
-            named
-        }
-    }
-
-    fn newest_step_order(&self, session: &str, path: &Path) -> Option<u128> {
-        let key = canonicalize_key(path);
-        let saved = self
-            .latest_head_for_key(session, &key)
-            .map(|head| head.order);
-        let skipped = self
-            .skipped_backups
-            .get(&self.skipped_session(session))
-            .into_iter()
-            .flatten()
-            .filter(|skip| skip.path == key)
-            .map(|skip| skip.order)
-            .max();
-        saved.max(skipped)
-    }
-
-    /// Whether the newest step of `path` holds only a link, not the text that
-    /// an edit through it replaced.
-    pub fn newest_step_is_only_a_link(&self, session: &str, path: &Path) -> bool {
-        self.history(session, path)
-            .last()
-            .is_some_and(|entry| holds_only_the_link(entry, path))
-    }
-
-    /// Drop the newest step of `path` if it holds only a link. Returns whether
-    /// it did.
-    pub fn drop_link_step(&mut self, session: &str, path: &Path) -> Result<bool, AftError> {
-        let session = &*request_session(session)?;
-        self.run_restore_maintenance()?;
-        let key = canonicalize_key(path);
-        let _disk_lock = self.acquire_stack_disk_lock(session, &key)?;
-        self.ensure_stack_hydrated_locked(session, &key)?;
-        let Some(backup_id) = self.link_step(session, &key) else {
-            return Ok(false);
-        };
-        self.commit_restored_backup_locked(session, &key, &backup_id)?;
-        Ok(true)
-    }
-
-    /// Drop the steps of `plan` that hold only a link, and add their paths to
-    /// `dropped`. Returns what is left of the plan, or `None` if nothing is.
-    pub fn drop_link_steps(
+    /// Remember that `path` was changed without a backup. The end of the
+    /// request saves it, so a change that is rolled back leaves no trace.
+    pub(super) fn add_skip(
         &mut self,
         session: &str,
-        mut plan: OperationPlan,
-        dropped: &mut Vec<PathBuf>,
-    ) -> Result<Option<OperationPlan>, AftError> {
-        let session = &*request_session(session)?;
-        if !plan
-            .keys
+        path: &Path,
+        op_id: Option<&str>,
+        reason: BackupSkippedReason,
+    ) {
+        let (_, order) = self.next_id_and_order();
+        self.skipped_backups
+            .entry(self.skipped_session(session))
+            .or_default()
+            .push(SkippedBackup {
+                path: canonicalize_key(path),
+                op_id: op_id.map(str::to_string),
+                reason,
+                order,
+                owner: Some(std::thread::current().id()),
+            });
+    }
+
+    pub fn skipped_reason_for_operation(
+        &self,
+        session: &str,
+        op_id: &str,
+        path: Option<&Path>,
+    ) -> Option<BackupSkippedReason> {
+        let key = path.map(canonicalize_key);
+        self.skipped_backups
+            .get(&self.skipped_session(&request_session(session).ok()?))?
             .iter()
-            .any(|key| self.link_step(session, key).is_some())
-        {
-            return Ok(Some(plan));
+            .rev()
+            .find(|skip| {
+                skip.op_id.as_deref() == Some(op_id)
+                    && key.as_ref().is_none_or(|key| &skip.path == key)
+            })
+            .map(|skip| skip.reason)
+    }
+
+    fn skipped_session(&self, session: &str) -> (Option<String>, String) {
+        (self.effective_storage_harness(), session.to_owned())
+    }
+
+    /// The session's changes without a backup: the saved ones, and those of
+    /// requests that still run.
+    pub(super) fn skips(&self, session: &str) -> Vec<SkippedBackup> {
+        let mut skips = self.saved_skips(session);
+        skips.extend(
+            self.skipped_backups
+                .get(&self.skipped_session(session))
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        skips
+    }
+
+    fn saved_skips(&self, session: &str) -> Vec<SkippedBackup> {
+        let Some(dir) = self.session_dir(session) else {
+            return Vec::new();
+        };
+        session_record::read::<Vec<SavedSkip>>(&dir.join(FILE_NAME))
+            .into_iter()
+            .filter_map(SavedSkip::skip)
+            .collect()
+    }
+
+    /// Forget every change without a backup that `matches` selects, because it
+    /// was rolled back or undo has answered for it.
+    pub(super) fn forget_skips(&mut self, session: &str, matches: impl Fn(&SkippedBackup) -> bool) {
+        let key = self.skipped_session(session);
+        if let Some(skips) = self.skipped_backups.get_mut(&key) {
+            skips.retain(|skip| !matches(skip));
+            if skips.is_empty() {
+                self.skipped_backups.remove(&key);
+            }
         }
-        let (_disk_locks, current) = self.select_last_operation_locked(session)?;
-        if current != plan {
-            // The restore refuses a plan that is out of date, and the caller
-            // then makes a new one.
-            return Ok(Some(plan));
+        // Most sessions have no record, and then no lock is needed.
+        if self.saved_skips(session).iter().any(&matches) {
+            if let Err(error) =
+                self.change_saved_skips(session, |saved| saved.retain(|skip| !matches(skip)))
+            {
+                crate::slog_warn!("record of changes without a backup not updated: {error}");
+            }
         }
-        for key in std::mem::take(&mut plan.keys) {
-            let Some(backup_id) = self.link_step(session, &key) else {
-                plan.keys.push(key);
+    }
+
+    /// Save what the requests that ended on this thread changed without a
+    /// backup. `ended` selects their namespace and session.
+    pub(super) fn save_skips(&mut self, ended: impl Fn(&Option<String>, &str) -> bool) {
+        let thread = Some(std::thread::current().id());
+        let sessions = self
+            .skipped_backups
+            .iter()
+            .filter(|((namespace, session), skips)| {
+                ended(namespace, session) && skips.iter().any(|skip| skip.owner == thread)
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in sessions {
+            // Without any history there, undo has no older change to take back.
+            if self.session_dir(&key.1).is_none_or(|dir| !dir.is_dir()) {
                 continue;
-            };
-            self.commit_restored_backup_locked(session, &key, &backup_id)?;
-            plan.tops.retain(|top| *top != backup_id);
-            plan.touched.retain(|path| *path != key);
-            dropped.push(key);
+            }
+            let ended = self.skipped_backups[&key]
+                .iter()
+                .filter(|skip| skip.owner == thread)
+                .cloned()
+                .collect::<Vec<_>>();
+            match self.change_saved_skips(&key.1, |saved| saved.extend(ended)) {
+                Ok(()) => {
+                    if let Some(skips) = self.skipped_backups.get_mut(&key) {
+                        skips.retain(|skip| skip.owner != thread);
+                        if skips.is_empty() {
+                            self.skipped_backups.remove(&key);
+                        }
+                    }
+                }
+                Err(error) => {
+                    crate::slog_warn!("changes without a backup not recorded: {error}");
+                }
+            }
         }
-        Ok((!plan.keys.is_empty()).then_some(plan))
     }
 
-    /// The newest loaded step of `key`, if it holds only a link.
-    fn link_step(&self, session: &str, key: &Path) -> Option<String> {
-        let top = self.entries.get(session)?.get(key)?.last()?;
-        holds_only_the_link(top, key).then(|| top.backup_id.clone())
+    fn change_saved_skips(
+        &self,
+        session: &str,
+        change: impl FnOnce(&mut Vec<SkippedBackup>),
+    ) -> Result<(), AftError> {
+        let Some(dir) = self.session_dir(session) else {
+            return Ok(());
+        };
+        let file = dir.join(FILE_NAME);
+        let _lock = self.acquire_stack_disk_lock(session, &file)?;
+        let mut skips = self.saved_skips(session);
+        change(&mut skips);
+        skips.sort_by_key(|skip| skip.order);
+        let over = skips.len().saturating_sub(SAVED_LIMIT);
+        let saved = skips[over..].iter().map(SavedSkip::of).collect::<Vec<_>>();
+        if saved.is_empty() {
+            let _ = std::fs::remove_file(&file);
+            return Ok(());
+        }
+        session_record::write(&file, &saved)
     }
-}
 
-impl BackupStore {
     pub fn latest_skipped_reason_for_undo(
         &self,
         session: &str,
         path: Option<&Path>,
     ) -> Option<BackupSkippedReason> {
-        self.latest_skipped_candidate_for_undo(&request_session(session).ok()?, path)
-            .map(|(_, reason, _)| reason)
+        self.latest_skip_for_undo(&request_session(session).ok()?, path)
+            .map(|skip| skip.reason)
     }
 
-    fn latest_skipped_candidate_for_undo(
-        &self,
-        session: &str,
-        path: Option<&Path>,
-    ) -> Option<(usize, BackupSkippedReason, Option<String>)> {
+    fn latest_skip_for_undo(&self, session: &str, path: Option<&Path>) -> Option<SkippedBackup> {
         let key = path.map(canonicalize_key);
-        let skips = self.skipped_backups.get(&self.skipped_session(session))?;
-        let (index, skip) = skips
-            .iter()
-            .enumerate()
-            .filter(|(_, skip)| key.as_ref().is_none_or(|key| &skip.path == key))
-            .max_by_key(|(_, skip)| skip.order)?;
+        let skip = self
+            .skips(session)
+            .into_iter()
+            .filter(|skip| key.as_ref().is_none_or(|key| &skip.path == key))
+            .max_by_key(|skip| skip.order)?;
 
         // A route switch evicts cached stacks, but not the namespace's skip records.
+        let key = path.map(|path| self.undo_key(session, path));
         let disk_head = if let Some(key) = key.as_ref() {
             self.read_stack_heads_from_disk(session, key)
                 .and_then(|mut heads| heads.pop())
@@ -188,7 +265,7 @@ impl BackupStore {
         }) {
             return None;
         }
-        Some((index, skip.reason, skip.op_id.clone()))
+        Some(skip)
     }
 
     pub fn take_latest_skipped_reason_for_undo(
@@ -197,19 +274,14 @@ impl BackupStore {
         path: Option<&Path>,
     ) -> Option<BackupSkippedReason> {
         let session = &*request_session(session).ok()?;
-        let (index, reason, op_id) = self.latest_skipped_candidate_for_undo(session, path)?;
-        let skipped = self.skipped_session(session);
-        let skips = self.skipped_backups.get_mut(&skipped)?;
-        if path.is_some() {
-            skips.remove(index);
-        } else if let Some(op_id) = op_id {
-            skips.retain(|skip| skip.op_id.as_deref() != Some(op_id.as_str()));
-        } else {
-            skips.remove(index);
-        }
-        if skips.is_empty() {
-            self.skipped_backups.remove(&skipped);
-        }
-        Some(reason)
+        let latest = self.latest_skip_for_undo(session, path)?;
+        self.forget_skips(session, |skip| {
+            if path.is_none() && latest.op_id.is_some() {
+                skip.op_id == latest.op_id
+            } else {
+                skip.order == latest.order
+            }
+        });
+        Some(latest.reason)
     }
 }

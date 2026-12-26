@@ -282,6 +282,85 @@ fn undo_after_the_source_history_is_purged_keeps_the_moved_file() {
     }
 }
 
+/// A move can replace a file that the same operation backed up. After the
+/// history of the old path is purged, undo brings that older file back, and
+/// must first save the moved one, which nothing else holds any more.
+#[test]
+fn undo_after_the_source_history_is_purged_saves_a_file_moved_over_another() {
+    let content = "export function only(): number {\n  return 1;\n}\nexport const rest = 2;\n";
+    let older = "export const older = 0;\n";
+    for command in ["apply_patch", "move_symbol"] {
+        for per_file in [false, true] {
+            let tmp = tempfile::tempdir().expect("create temp dir");
+            let storage = tempfile::tempdir().expect("create storage dir");
+            let root = tmp.path();
+            let source = root.join("before.ts");
+            let moved = root.join("moved.ts");
+            std::fs::write(&source, content).expect("write source");
+            std::fs::write(&moved, older).expect("write older file");
+            let start = || {
+                let mut aft = AftProcess::spawn();
+                let configured = send(
+                    &mut aft,
+                    json!({
+                        "id": "cfg",
+                        "command": "configure",
+                        "harness": "opencode",
+                        "project_root": root.display().to_string(),
+                        "storage_dir": storage.path().display().to_string(),
+                    }),
+                );
+                assert_eq!(configured["success"], true, "configure: {configured:?}");
+                aft
+            };
+            let mut aft = start();
+            let reply = send(
+                &mut aft,
+                json!({
+                    "id": "move",
+                    "command": command,
+                    "file": source.display().to_string(),
+                    "symbol": "only",
+                    "destination": moved.display().to_string(),
+                    "patch_text": "*** Begin Patch\n*** Delete File: moved.ts\n*** Update File: before.ts\n*** Move to: moved.ts\n@@\n-export const rest = 2;\n+export const rest = 3;\n*** End Patch",
+                }),
+            );
+            assert_eq!(reply["success"], true, "{command}: {reply:?}");
+            let left = std::fs::read_to_string(&moved).expect("read moved file");
+            assert!(left.contains("function only"), "{command}: {left}");
+            let purged = send(
+                &mut aft,
+                json!({
+                    "id": "purge",
+                    "command": "safety_purge",
+                    "file": source.display().to_string(),
+                }),
+            );
+            assert_eq!(purged["success"], true, "{command}: {purged:?}");
+            assert!(aft.shutdown().success());
+
+            let mut aft = start();
+            let mut undo = json!({"id": "undo", "command": "undo"});
+            if per_file {
+                undo["file"] = json!(moved.display().to_string());
+            }
+            let undone = send(&mut aft, undo);
+            assert_eq!(undone["success"], true, "{command}: {undone:?}");
+            assert_eq!(std::fs::read_to_string(&moved).unwrap(), older, "{command}");
+            let checkpoint = undone["external_change_checkpoint"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{command}: the only copy was not saved: {undone:?}"));
+            let restored = send(
+                &mut aft,
+                json!({"id": "back", "command": "restore_checkpoint", "name": checkpoint}),
+            );
+            assert_eq!(restored["success"], true, "{command}: {restored:?}");
+            assert_eq!(std::fs::read_to_string(&moved).unwrap(), left, "{command}");
+            assert!(aft.shutdown().success());
+        }
+    }
+}
+
 /// A new file at the old path can push the move's backup out of a short
 /// history. The file at the new path is then the only copy, so undo saves it
 /// before it removes it.
@@ -378,6 +457,80 @@ fn undo_after_a_change_of_case_restores_the_old_name() {
         "content\n"
     );
     assert!(aft.shutdown().success());
+}
+
+/// The same with undo of that one file, also after a restart. The file answers
+/// to both names there.
+#[test]
+fn undo_of_one_file_after_a_change_of_case_restores_the_old_name() {
+    for command in ["move_file", "apply_patch"] {
+        for asked in ["name.txt", "Name.txt"] {
+            let tmp = tempfile::tempdir().expect("create temp dir");
+            let storage = tempfile::tempdir().expect("create storage dir");
+            let root = tmp.path();
+            std::fs::write(root.join("Name.txt"), "content\n").expect("write source");
+            if !root.join("NAME.TXT").exists() {
+                assert!(
+                    std::env::var_os("AFT_REQUIRE_CASE_INSENSITIVE_TEST_VOLUME").is_none(),
+                    "test volume must be case insensitive"
+                );
+                return;
+            }
+            let start = || {
+                let mut aft = AftProcess::spawn();
+                let configured = send(
+                    &mut aft,
+                    json!({
+                        "id": "cfg",
+                        "command": "configure",
+                        "harness": "opencode",
+                        "project_root": root.display().to_string(),
+                        "storage_dir": storage.path().display().to_string(),
+                    }),
+                );
+                assert_eq!(configured["success"], true, "configure: {configured:?}");
+                aft
+            };
+            let mut aft = start();
+            let reply = send(
+                &mut aft,
+                json!({
+                    "id": "case",
+                    "command": command,
+                    "file": root.join("Name.txt").display().to_string(),
+                    "destination": root.join("name.txt").display().to_string(),
+                    "patch_text": "*** Begin Patch\n*** Update File: Name.txt\n*** Move to: name.txt\n@@\n-content\n+changed\n*** End Patch",
+                }),
+            );
+            assert_eq!(reply["success"], true, "{command}: {reply:?}");
+            assert!(aft.shutdown().success());
+
+            let mut aft = start();
+            let file = root.join(asked).display().to_string();
+            let shown = send(
+                &mut aft,
+                json!({"id": "show", "command": "undo_preview", "file": file}),
+            );
+            assert_eq!(shown["success"], true, "{command}: {shown:?}");
+            let undone = send(
+                &mut aft,
+                json!({"id": "undo", "command": "undo", "file": file}),
+            );
+            assert_eq!(undone["success"], true, "{command}: {undone:?}");
+            let names: Vec<_> = std::fs::read_dir(root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.eq_ignore_ascii_case("name.txt"))
+                .collect();
+            assert_eq!(names, ["Name.txt"], "{command}: {undone:?}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("Name.txt")).unwrap(),
+                "content\n",
+                "{command}"
+            );
+            assert!(aft.shutdown().success());
+        }
+    }
 }
 
 #[test]

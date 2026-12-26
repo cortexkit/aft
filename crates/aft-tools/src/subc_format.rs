@@ -752,6 +752,10 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                         .filter_map(Value::as_str)
                         .map(|warning| format!("warning {warning}")),
                 );
+                lines.extend(
+                    evicted_checkpoints(response)
+                        .map(|names| format!("evicted older checkpoint {names}")),
+                );
                 lines.join("\n")
             } else {
                 // Prefer the agent's own path spelling: translate resolves a
@@ -773,6 +777,10 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                 if let Some(warning) = json_string_field(response, "warning") {
                     lines.push(format!("warning {warning}"));
                 }
+                lines.extend(
+                    evicted_checkpoints(response)
+                        .map(|names| format!("evicted older checkpoint {names}")),
+                );
                 lines.join("\n")
             }
         }
@@ -900,20 +908,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                 });
             }
             lines.push(skipped_text);
-            let evicted = response
-                .get("evicted")
-                .and_then(Value::as_array)
-                .map(|names| {
-                    names
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .filter(|names| !names.is_empty());
-            if let Some(evicted) = evicted {
-                lines.push(format!("evicted {evicted}"));
-            }
+            lines.extend(evicted_checkpoints(response).map(|names| format!("evicted {names}")));
             if let Some(durability) = json_string_field(response, "durability") {
                 lines.push(durability);
             }
@@ -1070,6 +1065,12 @@ fn format_safety_purge(response: &serde_json::Map<String, Value>) -> String {
         aft_base::host_tool_names::reply_tool_name("aft_safety")
     ));
     lines.join("\n")
+}
+
+/// The older checkpoints that went because of this call.
+fn evicted_checkpoints(response: &serde_json::Map<String, Value>) -> Option<String> {
+    let names = string_array(response.get("evicted")).join(", ");
+    (!names.is_empty()).then_some(names)
 }
 
 /// Most paths a checkpoint or restore result lists before summarising the rest.
@@ -5482,6 +5483,27 @@ mod safety_checkpoint_format_tests {
             text,
             "checkpoint created cp\nfiles 1 of 2 requested\n  ↳ /repo/a.txt\nskipped\n  ↳ /repo/gone.txt: No such file"
         );
+    }
+
+    #[test]
+    fn undo_names_the_checkpoints_that_went_for_its_own() {
+        for (mut response, restored) in [
+            (
+                json!({ "path": "/repo/a.txt", "backup_id": "backup-1" }),
+                "restored /repo/a.txt\nbackup backup-1",
+            ),
+            (
+                json!({ "operation": true, "op_id": "op-1", "restored_count": 1 }),
+                "restored operation op-1\nfiles 1",
+            ),
+        ] {
+            assert_eq!(render("undo", response.clone()), restored);
+            response["evicted"] = json!(["old-1", "old-2"]);
+            assert_eq!(
+                render("undo", response),
+                format!("{restored}\nevicted older checkpoint old-1, old-2")
+            );
+        }
     }
 
     #[test]

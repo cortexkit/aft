@@ -1,0 +1,6 @@
+- A change that AFT refuses or rolls back no longer costs an undo step. With a full history, it used to push out the oldest one.
+- Undoing a move that replaced another file no longer destroys the moved file when nothing else holds its content. Undo saves it as a checkpoint first. This also covers moves made with AFT 0.75.0 to a free path.
+- A rename through the language server that is refused because a file changed in the meantime no longer costs undo steps or named checkpoints.
+- After only the case of a file's name changed, for example `Name.txt` to `name.txt`, undo of that one file works and brings the old name back.
+- Checkpoints that AFT makes itself no longer push out the ones that you or an agent named. They have their own limit of 20, and undo names each checkpoint that goes for a new one.
+- After a restart, undo still says that the last change can't be undone when it had no backup, instead of taking back an older change.

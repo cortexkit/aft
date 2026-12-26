@@ -127,7 +127,7 @@ impl CheckpointStore {
                 Ok(items) => {
                     for item in items {
                         names += 1;
-                        if names > MAX_NAMED_CHECKPOINTS_PER_SESSION + 4 {
+                        if names > MAX_CHECKPOINTS_PER_SESSION + 4 {
                             return Err("checkpoint count limit".into());
                         }
                         let item = item.map_err(|error| error.to_string())?;
@@ -181,6 +181,7 @@ impl CheckpointStore {
             }
         }
         self.hydrate_session(session, repair)
+            .map(|_| ())
             .map_err(|error| error.to_string())
     }
 
@@ -341,13 +342,14 @@ impl CheckpointStore {
                 imported_guards,
                 created_at: *created_at,
                 created_order: *created_order,
+                automatic: is_name_of_saved_change(name),
                 pending_purge: Vec::new(),
             };
             if imported.insert(name.clone(), checkpoint).is_some() {
                 return Err("duplicate checkpoint".into());
             }
         }
-        if imported.len() > MAX_NAMED_CHECKPOINTS_PER_SESSION {
+        if imported.len() > MAX_CHECKPOINTS_PER_SESSION {
             return Err("checkpoint count limit".into());
         }
         for checkpoint in imported.values() {

@@ -239,8 +239,17 @@ fn apply_workspace_edit(
         ctx,
         file_changes.keys().map(|path| path.as_path()),
     );
-    let rollback = snapshot_affected_files(&file_changes, session, ctx, op_id)
-        .map_err(|err| Response::error(req_id, "lsp_error", format!("rename failed: {err}")))?;
+    let failed =
+        |err: LspError| Response::error(req_id, "lsp_error", format!("rename failed: {err}"));
+    // Checked before anything is saved: a full undo history or checkpoint
+    // list would otherwise lose an older entry to a rename that never ran.
+    let captures = capture_affected_files(&file_changes).map_err(failed)?;
+    if let Some(changed) = find_stale_file(&file_changes, &captures, sent_texts) {
+        return Err(stale_file_response(ctx, req_id, changed));
+    }
+    let rollback =
+        snapshot_affected_files(&file_changes, captures, session, ctx, op_id).map_err(failed)?;
+    // Saving reads a file again that was written in the meantime.
     if let Some(changed) = find_stale_file(&file_changes, &rollback.captures, sent_texts) {
         ctx.backup()
             .lock()
@@ -388,19 +397,26 @@ fn add_edits(known: &mut Vec<PendingTextEdit>, edits: Vec<PendingTextEdit>) {
     }
 }
 
+fn capture_affected_files(
+    file_changes: &BTreeMap<PathBuf, Vec<PendingTextEdit>>,
+) -> Result<HashMap<PathBuf, CapturedRegularFile>, LspError> {
+    let mut captures = HashMap::new();
+    for path in file_changes.keys() {
+        if let Some(capture) = CapturedRegularFile::read(path).map_err(LspError::Io)? {
+            captures.insert(path.clone(), capture);
+        }
+    }
+    Ok(captures)
+}
+
 fn snapshot_affected_files(
     file_changes: &BTreeMap<PathBuf, Vec<PendingTextEdit>>,
+    mut captures: HashMap<PathBuf, CapturedRegularFile>,
     session: &str,
     ctx: &AppContext,
     op_id: &str,
 ) -> Result<RenameRollback, LspError> {
     let files = file_changes.keys().cloned().collect::<Vec<_>>();
-    let mut captures = HashMap::new();
-    for path in &files {
-        if let Some(capture) = CapturedRegularFile::read(path).map_err(LspError::Io)? {
-            captures.insert(path.clone(), capture);
-        }
-    }
     let checkpoint_name = format!("lsp_rename-{op_id}");
     {
         let backup = ctx.backup().lock();
@@ -950,6 +966,71 @@ mod rollback_tests {
     }
 
     #[test]
+    fn a_refused_rename_saves_nothing_and_loses_no_older_entry() {
+        let (_dir, files, ctx, edit) = two_files();
+        let session = "rename-session";
+        {
+            let mut backup = ctx.backup().lock();
+            backup.set_storage_dir(ctx.config().storage_dir.clone().unwrap());
+            backup.set_temp_path_policy_for_tests(false);
+            backup.set_policy(crate::backup::BackupPolicy {
+                max_depth: 1,
+                ..Default::default()
+            });
+            for file in &files {
+                backup
+                    .snapshot_with_op(session, file, "earlier edit", Some("earlier"))
+                    .unwrap()
+                    .unwrap();
+            }
+            backup.record_post_mutation_states();
+        }
+        let checkpoints: std::collections::BTreeSet<String> =
+            (0..20).map(|index| format!("named-{index}")).collect();
+        for name in &checkpoints {
+            ctx.checkpoint()
+                .lock()
+                .create_for_files(session, name, files.to_vec())
+                .unwrap();
+        }
+        let steps = |ctx: &AppContext| {
+            let backup = ctx.backup().lock();
+            files.each_ref().map(|file| {
+                backup
+                    .history(session, file)
+                    .into_iter()
+                    .map(|entry| entry.backup_id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let steps_before = steps(&ctx);
+        assert!(steps_before.iter().all(|steps| steps.len() == 1));
+        let sent = SentTexts::from_disk_now();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&files[1], "log();\nold();\n").unwrap();
+        let used_before = ctx.backup().lock().disk_io_count_for_tests();
+
+        let result = apply_rename_response(&edit, &sent, &ctx, session, "rename");
+
+        assert_eq!(result.data["code"], "file_changed_since_read", "{result:?}");
+        assert_eq!(
+            ctx.backup().lock().disk_io_count_for_tests(),
+            used_before,
+            "the undo history was not opened"
+        );
+        assert_eq!(steps(&ctx), steps_before);
+        let kept: std::collections::BTreeSet<String> = ctx
+            .checkpoint()
+            .lock()
+            .list(session)
+            .unwrap()
+            .into_iter()
+            .map(|checkpoint| checkpoint.name)
+            .collect();
+        assert_eq!(kept, checkpoints);
+    }
+
+    #[test]
     fn a_rename_keeps_a_save_that_lands_just_before_its_write() {
         let (_dir, [first, second], ctx, edit) = two_files();
         let sent = SentTexts::from_disk_now();
@@ -1036,8 +1117,15 @@ mod rollback_tests {
             crate::config::Config::default(),
         );
         let changes = BTreeMap::from([(file.clone(), Vec::new())]);
-        let rollback =
-            snapshot_affected_files(&changes, "rename-recovery", &ctx, "rename-operation").unwrap();
+        let captures = capture_affected_files(&changes).unwrap();
+        let rollback = snapshot_affected_files(
+            &changes,
+            captures,
+            "rename-recovery",
+            &ctx,
+            "rename-operation",
+        )
+        .unwrap();
         (dir, file, ctx, rollback)
     }
 

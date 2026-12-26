@@ -12,6 +12,10 @@ mod interrupted_tests;
 mod concurrent_save_tests;
 
 #[cfg(test)]
+#[path = "undo_checkpoint_limit_tests.rs"]
+mod checkpoint_limit_tests;
+
+#[cfg(test)]
 mod audit_regressions {
     use super::*;
 
@@ -224,16 +228,20 @@ fn external_change_checkpoint_name(paths: &[PathBuf]) -> String {
 
 /// Save `paths` as one session-scoped checkpoint. Every file must make it
 /// in; a partial checkpoint would let undo overwrite the file left out.
+/// `evicted` gets the names of the older checkpoints that went for it.
 fn save_external_change(
     ctx: &AppContext,
     session: &str,
     paths: &[PathBuf],
+    evicted: &mut Vec<String>,
 ) -> Result<String, AftError> {
     let name = external_change_checkpoint_name(paths);
-    let mut checkpoints = ctx.checkpoint().lock();
-    let info = checkpoints.create_for_files(session, &name, paths.to_vec())?;
+    let info = ctx
+        .checkpoint()
+        .lock()
+        .create_before_undo(session, &name, paths.to_vec())?;
+    evicted.extend(info.evicted);
     if let Some((path, error)) = info.skipped.first() {
-        checkpoints.delete(session, &name);
         return Err(AftError::IoError {
             path: path.display().to_string(),
             message: format!(
@@ -340,7 +348,9 @@ pub(super) fn authorization_hook_for_test(req_id: &str) {
 /// Params: `file` (string, optional) — path to a single file to undo.
 /// Returns: `{ path, backup_id }` on success, or `no_undo_history` error. When
 /// the file had changed outside AFT, its content is first saved as a
-/// checkpoint, named in `external_change_checkpoint` and in `warning`.
+/// checkpoint, named in `external_change_checkpoint` and in `warning`. If an
+/// older checkpoint went for it, `evicted` names that one, also when the undo
+/// then failed.
 ///
 /// Authorization can run bounded filesystem probes or return a request for user
 /// approval. Keep those probes outside the backup store and stack locks so
@@ -348,8 +358,17 @@ pub(super) fn authorization_hook_for_test(req_id: &str) {
 /// releases them, authorizes the plan, then restores only if the plan is
 /// still current, planning again (a bounded number of times) if not.
 pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
+    let mut evicted = Vec::new();
+    let mut response = undo(req, ctx, &mut evicted);
+    if !evicted.is_empty() {
+        response.data["evicted"] = serde_json::json!(evicted);
+    }
+    response
+}
+
+fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Response {
     let session = req.session();
-    let mut save = |paths: &[PathBuf]| save_external_change(ctx, session, paths);
+    let mut save = |paths: &[PathBuf]| save_external_change(ctx, session, paths, evicted);
 
     let Some(file) = req
         .params
