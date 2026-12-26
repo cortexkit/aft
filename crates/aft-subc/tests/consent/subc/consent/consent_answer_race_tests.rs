@@ -79,15 +79,10 @@ async fn swept(f: &Fixture, reply: impl Fn(i64) -> Reply + Send + Sync + 'static
 }
 
 async fn sweep_at(f: &Fixture, endpoint: &dyn ConsentTransport, time: i64) {
-    Sweep::default()
-        .run(
-            &f.ctx.db().unwrap(),
-            Some(endpoint),
-            32,
-            BUDGET,
-            time,
-            Instant::now,
-        )
+    let db = f.ctx.db().unwrap();
+    observe(&db, time)
+        .await
+        .run(&db, Some(endpoint), 32, BUDGET, aged_at(time), Instant::now)
         .await
         .unwrap();
 }
