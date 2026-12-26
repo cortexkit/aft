@@ -113,9 +113,9 @@ export async function requestPermission(
   const terminalText = isTerminalTextRequest(request);
   // OpenCode v2.4.4, packages/core/src/managed-policy.ts:73-89, is the first
   // stable release that checks hidden shell commands against managed policy.
-  // An older release can have such a policy too (`tool.use`), and nothing that a
-  // plugin can read there tells whether it has one, so an unreadable command
-  // keeps its question also when the rules only allow.
+  // An older release can also have a policy that denies shell commands, and
+  // nothing that a plugin can read there tells whether it has one. There, an
+  // unreadable command keeps its question also when the rules only allow.
   const canUseNativeGuard = v2HostAtLeast(host, 4, 4);
   const rules =
     terminalText || (unreadable && canUseNativeGuard)

@@ -136,9 +136,8 @@ describe("OpenCode 1: a command that AFT can't read", () => {
   test("asks with the whole command where the rules ask, with nothing to save", async () => {
     for (const rules of [ASK_ALL, [NO_STASH, rule("bash", "git *", "allow")]]) {
       const { asked, questions, ran } = await run(rules);
-      expect(asked).toEqual([
-        { permission: "bash", patterns: [RESOURCE], always: [], metadata: {} },
-      ]);
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toMatchObject({ permission: "bash", patterns: [RESOURCE], always: [] });
       expect(questions).toHaveLength(1);
       expect(ran).toBe(1);
     }

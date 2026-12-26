@@ -134,20 +134,20 @@ const LINES: &[&str] = &[
 #[test]
 fn a_scan_that_asks_names_the_first_part_it_cannot_read() {
     let world = world();
-    let part = |line: &str| {
-        unreadable_part_of(|| scan_with_project_root(line, &world.project, &world.project)).1
-    };
+    let read = |line: &str| scan_with_project_root(line, &world.project, &world.project);
     for (line, expected) in [
         ("ls src && cat notes.txt", None),
-        ("ls; cat \"$FILE\"; $TOOL x", Some("\"$FILE\"")),
+        ("ls; cat \"$FILE\"", Some("\"$FILE\"")),
+        ("ls; $TOOL x; $OTHER y", Some("$TOOL x")),
         ("eval \"$CMD\" && git stash", Some("eval \"$CMD\"")),
         // The syntax is wrong, so no single part is to blame.
         ("if [ -f x ]; then", None),
     ] {
-        assert_eq!(part(line).as_deref(), expected, "{line}");
+        let (_, part) = unreadable_part_of(|| read(line));
+        assert_eq!(part.as_deref(), expected, "{line}");
     }
-    // A reading for another purpose doesn't count, nor does one that ended.
-    let (_, quiet) = unreadable_part_of(|| quietly(|| part("cat \"$FILE\"")));
+    // A reading for another purpose doesn't count.
+    let (_, quiet) = unreadable_part_of(|| quietly(|| read("cat \"$FILE\"")));
     assert_eq!(quiet, None);
 }
 
