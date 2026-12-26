@@ -30,7 +30,10 @@ pub(super) fn plain(id: &str, path: &Path) -> Response {
 /// what this session may read. Text after the path is only ever added, because
 /// callers compare the start of this message.
 pub(super) fn response(req: &RawRequest, ctx: &AppContext, path: &Path) -> Response {
-    let Some((folder, names)) = nearest(req, ctx, path) else {
+    // The hint is optional: a folder that answers too slowly must not replace
+    // the reply that the file is missing.
+    let nearest = crate::bounded_io::with_optional_read(|| nearest(req, ctx, path));
+    let Some((folder, names)) = nearest.flatten() else {
         return plain(&req.id, path);
     };
     let similar = if names.is_empty() {
