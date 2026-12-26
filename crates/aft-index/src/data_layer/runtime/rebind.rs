@@ -10,7 +10,7 @@
 //! that unnecessary. It does when the last whole comparison began while the
 //! same watcher ran and nothing has broken its reports since
 //! ([`WatcherCoverage`]): the watcher has then heard of every later change.
-//! Events take time to arrive, so the comparison creates a cookie file and
+//! Events take time to arrive, so the comparison creates a cookie folder and
 //! waits until the watcher filter meets it. The filter takes events in the
 //! order the system reported them, and notes what it reports before it goes
 //! on, so by then it has noted every change made before the bind. Those paths
@@ -440,7 +440,7 @@ impl GapAttempt {
         let Ok(deadline) = deadline else {
             return Err(self);
         };
-        // It waits before the file exists: the filter can meet the cookie
+        // It waits before the folder exists: the filter can meet the cookie
         // before this thread runs again.
         work.rebind.lock().waiting = Some(Waiting {
             cookie: path.clone(),
@@ -457,11 +457,9 @@ impl GapAttempt {
                 }
             }),
         );
-        let created = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path);
-        if created.is_ok() {
+        // An empty folder proves the watcher's place in the event stream and
+        // never shows up in `git status` when it stands in the project root.
+        if std::fs::create_dir(&path).is_ok() {
             return Ok(());
         }
         let waiting = {
@@ -524,12 +522,12 @@ impl GapAttempt {
 }
 
 impl Waiting {
-    /// Stops waiting. The filter deletes a cookie it meets; it may never meet
-    /// this one, so it is deleted here.
+    /// Stops waiting. The filter removes a cookie folder it meets; it may never
+    /// meet this one, so it is removed here.
     fn abandon(self) -> GapAttempt {
         let root = self.attempt.work.checkout.root();
         watcher_counters_for_root(root).forget_cookie(&self.cookie);
-        let _ = std::fs::remove_file(&self.cookie);
+        let _ = crate::watcher_markers::remove_marker(&self.cookie);
         self.attempt
     }
 }

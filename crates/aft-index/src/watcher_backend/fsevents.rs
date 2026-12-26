@@ -834,6 +834,7 @@ fn translate_event(flags: fs::FSEventStreamEventFlags, path: &Path) -> Vec<Event
     if has_flag(flags, fs::kFSEventStreamEventFlagItemIsDir)
         && (has_flag(flags, fs::kFSEventStreamEventFlagItemCreated)
             || has_flag(flags, fs::kFSEventStreamEventFlagItemRenamed))
+        && !crate::watcher_markers::is_marker_path(path)
     {
         // A populated directory can arrive without child notifications. One
         // arrival marker discovers its files; redundant data flags must not
@@ -1362,6 +1363,36 @@ mod tests {
         let wrapped = translate_event(fs::kFSEventStreamEventFlagEventIdsWrapped, path);
         assert!(wrapped[0].need_rescan());
         assert!(translate_event(fs::kFSEventStreamEventFlagHistoryDone, path).is_empty());
+    }
+
+    #[test]
+    fn fsevents_marker_folders_are_not_directory_arrivals() {
+        let dir_flags = |flag| flag | fs::kFSEventStreamEventFlagItemIsDir;
+        for name in [".aft-flush-12-3", ".aft-cookie-12-bind-3"] {
+            let path = Path::new("/project").join(name);
+            let created = translate_event(dir_flags(fs::kFSEventStreamEventFlagItemCreated), &path);
+            assert!(created
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::Create(CreateKind::Folder))));
+            assert!(created
+                .iter()
+                .all(|event| event.info() != Some(crate::watcher_filter::DIRECTORY_ARRIVAL_INFO)));
+            let removed = translate_event(dir_flags(fs::kFSEventStreamEventFlagItemRemoved), &path);
+            assert!(removed
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::Remove(RemoveKind::Folder))));
+            assert!(removed
+                .iter()
+                .all(|event| event.info() != Some(crate::watcher_filter::DIRECTORY_ARRIVAL_INFO)));
+        }
+        let git_marker = Path::new("/project/.git/aft-flush-12-3");
+        let events = translate_event(
+            dir_flags(fs::kFSEventStreamEventFlagItemCreated),
+            git_marker,
+        );
+        assert!(events
+            .iter()
+            .all(|event| event.info() != Some(crate::watcher_filter::DIRECTORY_ARRIVAL_INFO)));
     }
 
     #[test]

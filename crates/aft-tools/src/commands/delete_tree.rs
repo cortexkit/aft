@@ -275,6 +275,10 @@ impl Walk<'_> {
             }
             let entry = entry?;
             let path = entry.path();
+            // Watcher acknowledgment markers are never part of a delete manifest.
+            if crate::watcher_backend::flush::is_marker_path(&path) {
+                continue;
+            }
             self.count_entry()?;
             if let Some(message) = (self.entry_denial)(&path) {
                 return Err(CollectError::DeniedFloor(message));
@@ -1144,6 +1148,31 @@ mod tests {
             .iter()
             .filter(|entry| matches!(entry.kind, NodeKind::File { .. }))
             .count()
+    }
+
+    #[test]
+    fn delete_manifest_never_lists_watcher_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("kept.rs"), b"keep").unwrap();
+        std::fs::write(root.join(".aft-flush-123-1"), b"old marker").unwrap();
+        let cookie_folder = root.join(".aft-cookie-123-nonce");
+        std::fs::create_dir(&cookie_folder).unwrap();
+        std::fs::write(cookie_folder.join("inside.rs"), b"inside").unwrap();
+        let flush_folder = root.join(".aft-flush-123-2");
+        std::fs::create_dir(&flush_folder).unwrap();
+
+        let manifest = walk(root, BackupPolicy::default(), 100, 10_000).unwrap();
+        assert!(manifest
+            .entries
+            .iter()
+            .all(|entry| !crate::watcher_backend::flush::is_marker_path(&entry.path)));
+        assert_eq!(
+            files(&manifest),
+            1,
+            "only kept.rs is a file of the manifest"
+        );
+        assert_eq!(manifest.entries_counted, 2, "root and kept.rs counted");
     }
 
     #[test]

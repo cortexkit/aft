@@ -886,8 +886,16 @@ fn bash_changed_files_flush_markers_are_excluded_from_project_walks() {
     for name in [".aft-flush-123-1", ".aft-flush-not-private", "visible.rs"] {
         std::fs::write(root.path().join(name), "pub const VALUE: usize = 1;\n").unwrap();
     }
+    // Folder form of both marker kinds, even with content inside: never walked.
+    let flush_folder = root.path().join(".aft-flush-123-2");
+    std::fs::create_dir(&flush_folder).unwrap();
+    std::fs::write(flush_folder.join("inside.rs"), b"pub fn hidden() {}\n").unwrap();
+    let cookie_folder = root.path().join(".aft-cookie-123-nonce");
+    std::fs::create_dir(&cookie_folder).unwrap();
     let marker = root.path().join(".aft-flush-123-1");
     assert!(crate::project_content::is_excluded(&marker));
+    assert!(crate::project_content::is_excluded(&flush_folder));
+    assert!(crate::project_content::is_excluded(&cookie_folder));
     assert!(!crate::project_content::is_excluded(
         &root.path().join(".aft-flush-not-private")
     ));
@@ -897,6 +905,9 @@ fn bash_changed_files_flush_markers_are_excluded_from_project_walks() {
         .map(|entry| entry.path().to_path_buf())
         .collect::<Vec<_>>();
     assert!(!paths.contains(&marker));
+    assert!(!paths
+        .iter()
+        .any(|p| p.starts_with(&flush_folder) || p.starts_with(&cookie_folder)));
     assert!(paths.contains(&root.path().join("visible.rs")));
 }
 

@@ -1050,6 +1050,14 @@ impl PendingNewDirectoryFiles {
 }
 
 fn is_directory_arrival(event: &Event) -> bool {
+    // Marker folders are acknowledgments, never trees to watch and walk.
+    if event
+        .paths
+        .iter()
+        .any(|path| crate::watcher_markers::is_marker_path(path))
+    {
+        return false;
+    }
     match event.kind {
         EventKind::Create(CreateKind::Folder) => true,
         EventKind::Modify(ModifyKind::Name(mode)) if mode != RenameMode::From => {
@@ -1076,6 +1084,7 @@ fn new_tree_event_paths(event: &Event, changed_external_paths: &[PathBuf]) -> BT
     ) {
         paths.extend(event.paths.iter().cloned());
     }
+    paths.retain(|path| !crate::watcher_markers::is_marker_path(path));
     paths
 }
 
@@ -1121,6 +1130,9 @@ fn watch_new_tree(
     let mut found = 0usize;
     let mut scan = NewDirectoryScan::Complete;
     while let Some((directory, below_retried)) = stack.pop() {
+        if crate::watcher_markers::is_marker_path(&directory) {
+            continue;
+        }
         if excluded(&directory, true) {
             continue;
         }
@@ -1437,6 +1449,9 @@ fn register_initial_tree(
     let mut installed = DirectoryWatches::new();
     let mut gaps = Vec::new();
     while let Some(directory) = stack.pop() {
+        if directory != root && crate::watcher_markers::is_marker_path(&directory) {
+            continue;
+        }
         if exclusions
             .iter()
             .any(|excluded| directory.starts_with(excluded))
@@ -1561,6 +1576,9 @@ fn collect_watch_directories_until(
         if cancelled() {
             break;
         }
+        if directory != root && crate::watcher_markers::is_marker_path(&directory) {
+            continue;
+        }
         if exclusions
             .iter()
             .any(|excluded| directory.starts_with(excluded))
@@ -1641,7 +1659,8 @@ fn desired_watch_directories(
             .cloned(),
     );
     desired.retain(|directory| {
-        !exclusions.iter().any(|path| directory.starts_with(path))
+        !crate::watcher_markers::is_marker_path(directory)
+            && !exclusions.iter().any(|path| directory.starts_with(path))
             && !watcher_directory_is_ignored_by_matcher(matcher, directory, root)
     });
     desired
@@ -4175,6 +4194,101 @@ pub(super) mod tests {
         )
         .expect("walk new tree");
         (scan, watched.into_keys().collect(), pending)
+    }
+
+    #[test]
+    fn new_tree_walk_neither_watches_nor_lists_marker_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical_root = std::fs::canonicalize(temp.path()).unwrap();
+        let fresh = canonical_root.join("fresh");
+        let marker_dir = fresh.join(".aft-cookie-123-nonce");
+        let flush_dir = fresh.join(".aft-flush-123-45");
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        std::fs::create_dir_all(&flush_dir).unwrap();
+        std::fs::write(marker_dir.join("trap.rs"), "pub fn trap() {}\n").unwrap();
+        std::fs::write(flush_dir.join("trap2.rs"), "pub fn trap2() {}\n").unwrap();
+        let kept = fresh.join("src/lib.rs");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "pub fn kept() {}\n").unwrap();
+        let matcher: SharedGitignore = Arc::new(RwLock::new(None));
+
+        let (scan, watched, pending) = walk_new_tree(
+            &fresh,
+            &matcher,
+            &[],
+            NEW_DIRECTORY_FILE_CAP,
+            Instant::now() + Duration::from_secs(5),
+            |_| {},
+        );
+        assert_eq!(scan, NewDirectoryScan::Complete);
+        assert!(!watched.contains(&marker_dir), "{watched:?}");
+        assert!(!watched.contains(&flush_dir), "{watched:?}");
+        assert!(watched.contains(&fresh));
+        assert!(watched.contains(&fresh.join("src")));
+        assert!(pending.files.contains(&kept), "{:?}", pending.files);
+        assert_eq!(pending.files.len(), 1, "marker contents are never listed");
+
+        let boundary =
+            crate::watcher_filter::WatcherWalkBoundary::for_root(&canonical_root).unwrap();
+        let collected = collect_watch_directories(&boundary, &matcher, &[]);
+        assert!(collected.contains_key(&fresh.join("src")));
+        assert!(!collected
+            .keys()
+            .any(|path| crate::watcher_markers::is_marker_path(path)));
+    }
+
+    #[test]
+    fn inotify_marker_folder_create_is_not_walked_or_watched_and_beside_file_is_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let watcher = ProjectWatcher::create(
+            root.clone(),
+            Vec::new(),
+            tx,
+            Arc::new(RwLock::new(None)),
+            Arc::new(AtomicU64::new(1)),
+        )
+        .unwrap();
+        let watched_before = watcher.watched_directory_count();
+        let marker = root.join(".aft-cookie-123-live");
+        std::fs::create_dir(&marker).unwrap();
+        let beside = root.join("beside-marker.rs");
+        std::fs::write(&beside, "pub fn beside() {}\n").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut saw_marker = false;
+        let mut saw_beside = false;
+        while (!saw_marker || !saw_beside) && Instant::now() < deadline {
+            let event = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("events arrive")
+                .unwrap();
+            for path in &event.paths {
+                if path == &marker {
+                    saw_marker = true;
+                    assert!(
+                        !event.need_rescan(),
+                        "marker event never rescans: {event:?}"
+                    );
+                    assert_ne!(
+                        event.info(),
+                        Some(crate::watcher_filter::DIRECTORY_ARRIVAL_INFO),
+                        "marker folder is never a directory arrival: {event:?}"
+                    );
+                }
+                if path == &beside {
+                    saw_beside = true;
+                }
+            }
+        }
+        assert!(saw_marker, "marker creation reached backend stream");
+        assert!(saw_beside, "file beside marker is still reported");
+        assert_eq!(
+            watcher.watched_directory_count(),
+            watched_before,
+            "marker folder was not watched"
+        );
     }
 
     #[test]

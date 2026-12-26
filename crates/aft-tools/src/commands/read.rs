@@ -3159,6 +3159,8 @@ mod tests {
         for name in [".aft-flush-123-1", ".aft-flush-not-private", "visible.rs"] {
             std::fs::write(root.path().join(name), "").unwrap();
         }
+        std::fs::create_dir(root.path().join(".aft-flush-123-2")).unwrap();
+        std::fs::create_dir(root.path().join(".aft-cookie-123-nonce")).unwrap();
         let request = serde_json::from_value(
             serde_json::json!({"id":"flush-list", "command":"read", "params":{}}),
         )

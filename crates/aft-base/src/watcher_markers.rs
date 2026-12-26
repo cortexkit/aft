@@ -11,7 +11,7 @@ const PREFIX: &str = ".aft-cookie-";
 /// How long a finished command waits for the watcher to acknowledge its flush marker.
 ///
 /// Native Windows file notifications are slower and less prompt than inotify or
-/// FSEvents: on a busy machine building the marker file itself can take most of a
+/// FSEvents: on a busy machine creating the marker folder itself can take most of a
 /// second, so a 300 ms cap reports changes as incomplete even though every file was
 /// seen. The larger Windows cap gives the acknowledgement more time without
 /// delaying the usual case where the marker is seen and removed promptly.
@@ -35,6 +35,22 @@ pub fn is_cookie_path(path: &Path) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
+}
+
+/// Removes a watcher marker without recursing. Markers are empty folders;
+/// a leftover marker from an older AFT can still be a file, so accept both.
+/// A path that is already gone counts as removed.
+pub fn remove_marker(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir(path) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {}
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn is_marker_path(path: &Path) -> bool {
@@ -87,5 +103,29 @@ mod tests {
         ] {
             assert!(!is_marker_path(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn remove_marker_deletes_folders_and_leftover_files_without_recursing() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(".aft-cookie-12-a");
+        std::fs::create_dir(&folder).unwrap();
+        remove_marker(&folder).unwrap();
+        assert!(!folder.exists());
+
+        let leftover = root.path().join(".aft-flush-12-3");
+        std::fs::write(&leftover, b"").unwrap();
+        remove_marker(&leftover).unwrap();
+        assert!(!leftover.exists());
+
+        let absent = root.path().join(".aft-flush-12-4");
+        remove_marker(&absent).unwrap();
+
+        let nonempty = root.path().join(".aft-cookie-12-b");
+        std::fs::create_dir(&nonempty).unwrap();
+        let child = nonempty.join("kept.txt");
+        std::fs::write(&child, b"keep").unwrap();
+        assert!(remove_marker(&nonempty).is_err());
+        assert!(child.exists(), "marker removal must never be recursive");
     }
 }
