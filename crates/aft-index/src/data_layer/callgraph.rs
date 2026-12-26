@@ -1906,7 +1906,7 @@ impl<'a> BoundFiles<'a> {
         // update's resolution reaches many files it binds this way.
         let (_, parse) = self.inputs.parses.read(path)?;
         self.cache.bound_on_first_use.note(path);
-        match bind_file(path, &parse, &self.facts, None) {
+        match bind_file(path, &parse, &self.facts) {
             Ok(bound) => Some(self.cache.set_new(path, BoundFile::new(bound))),
             Err(error) => {
                 self.error.borrow_mut().get_or_insert(error);
@@ -1925,7 +1925,7 @@ impl<'a> BoundFiles<'a> {
             return Some(bound);
         }
         let (_, parse) = self.inputs.parses.read(path)?;
-        match bind_file(path, &parse, &self.facts, None) {
+        match bind_file(path, &parse, &self.facts) {
             Ok(bound) => Some(self.cache.set(path.to_string(), BoundFile::new(bound))),
             Err(error) => {
                 self.error.borrow_mut().get_or_insert(error);
@@ -2676,7 +2676,7 @@ pub(super) fn bind_all_checked(
                     .parses
                     .read(path)
                     .unwrap_or_else(|| panic!("{path} is not a parsed file"));
-                let bound = bind_file(path, &parse, facts, None)?;
+                let bound = bind_file(path, &parse, facts)?;
                 Ok(((*path).clone(), BoundFile::new(bound)))
             },
         )

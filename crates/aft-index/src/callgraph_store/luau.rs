@@ -88,7 +88,7 @@ mod tests {
             else {
                 panic!("parse expected")
             };
-            let (surface, binding) = join::bind_file(path, &blob, &facts, None).unwrap();
+            let (surface, binding) = join::bind_file(path, &blob, &facts).unwrap();
             surfaces.insert(path.to_string(), surface);
             bindings.insert(path.to_string(), binding);
             blobs.insert(path.to_string(), blob);
