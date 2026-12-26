@@ -15,14 +15,18 @@ use rayon::prelude::*;
 
 #[doc(hidden)]
 pub mod git_exclude;
+pub(crate) mod merge;
 pub mod multi_path;
 mod walk_coverage;
 
 #[doc(hidden)]
 pub use walk_coverage::{plural, walk_coverage_note};
 
-use self::multi_path::{
-    canonical_key, dedupe_nested_paths, resolve_path_or_multi, SearchPathResolution,
+use self::multi_path::{dedupe_nested_paths, resolve_path_or_multi, SearchPathResolution};
+#[cfg(test)]
+use self::{
+    merge::{merge_grep_results, merge_grep_results_with_canonicalizer},
+    multi_path::canonical_key,
 };
 use crate::data_layer::host::{IndexHost, TextView};
 use crate::large_read::{MatchVisit, ScanLines};
@@ -1135,7 +1139,7 @@ pub fn execute_profiled_with_filters_in_order(
         return (result, phases);
     }
 
-    let mut results = Vec::new();
+    let mut merge = merge::GrepMerge::new(&project_root, params.max_results);
     let mut phases: Option<GrepExecutionPhaseTimings> = None;
     for root in &scope.roots {
         let (result, root_phases) = execute_root_profiled(
@@ -1149,7 +1153,7 @@ pub fn execute_profiled_with_filters_in_order(
             &project_root,
             order,
         );
-        results.push(result);
+        merge.add(result);
         if let Some(phases) = phases.as_mut() {
             phases.add(root_phases);
         } else {
@@ -1158,10 +1162,7 @@ pub fn execute_profiled_with_filters_in_order(
     }
     let mut phases = phases.unwrap_or_default();
     phases.query_decomposition = query_decomposition;
-    (
-        merge_grep_results(results, &project_root, params.max_results),
-        phases,
-    )
+    (merge.finish(), phases)
 }
 
 fn resolve_roots(
@@ -1676,106 +1677,6 @@ fn grep_explicit_file_until(
         scan_deadline_reached: deadline.reached(),
         files_read_directly: files_searched,
         walk_bound: None,
-    }
-}
-
-pub fn merge_grep_results(
-    results: Vec<GrepResult>,
-    project_root: &Path,
-    max_results: usize,
-) -> GrepResult {
-    merge_grep_results_with_canonicalizer(results, project_root, max_results, canonical_key)
-}
-
-fn merge_grep_results_with_canonicalizer(
-    results: Vec<GrepResult>,
-    project_root: &Path,
-    max_results: usize,
-    mut canonicalize: impl FnMut(&Path) -> PathBuf,
-) -> GrepResult {
-    let index_sources_unavailable = !results.is_empty()
-        && results
-            .iter()
-            .all(|result| result.index_sources_unavailable);
-    let mut index_read_gaps = Vec::new();
-    let mut canonical_files = HashMap::new();
-    let mut matches = Vec::new();
-    let mut total_matches = 0usize;
-    let mut files_searched = 0usize;
-    let mut files_with_matches = 0usize;
-    let mut index_status = IndexStatus::Ready;
-    let mut any_child_truncated = false;
-    let mut fully_degraded = false;
-    let mut engine_capped = false;
-    let mut walk_truncated = false;
-    let mut skipped_foreign_mounts = 0usize;
-    let mut missing_on_disk = 0usize;
-    let mut scan_deadline_reached = false;
-    let mut files_read_directly = 0usize;
-    let mut walk_bound = None;
-    let mut seen_match_keys = HashSet::new();
-    let mut seen_files_with_matches = HashSet::new();
-
-    for result in results {
-        let mut child_files = HashSet::new();
-        index_read_gaps.extend(result.index_read_gaps);
-        total_matches += result.total_matches;
-        files_searched += result.files_searched;
-        files_with_matches += result.files_with_matches;
-        index_status = weakest_index_status(index_status, result.index_status);
-        any_child_truncated |= result.truncated;
-        fully_degraded |= result.fully_degraded;
-        engine_capped |= result.engine_capped;
-        walk_truncated |= result.walk_truncated;
-        skipped_foreign_mounts += result.skipped_foreign_mounts;
-        missing_on_disk += result.missing_on_disk;
-        scan_deadline_reached |= result.scan_deadline_reached;
-        files_read_directly += result.files_read_directly;
-        walk_bound = walk_bound.or(result.walk_bound);
-
-        for grep_match in result.matches {
-            let file_key = canonical_files
-                .entry(grep_match.file.clone())
-                .or_insert_with(|| Arc::new(canonicalize(&grep_match.file)))
-                .clone();
-            if child_files.insert(file_key.clone())
-                && !seen_files_with_matches.insert(file_key.clone())
-            {
-                files_with_matches = files_with_matches.saturating_sub(1);
-            }
-            let match_key = (file_key, grep_match.line, grep_match.column);
-            if seen_match_keys.insert(match_key) {
-                matches.push(grep_match);
-            } else {
-                // A truncated child can omit matching locations, so the merged
-                // total may still count duplicates. Subtract only visible ones.
-                total_matches = total_matches.saturating_sub(1);
-            }
-        }
-    }
-
-    sort_grep_matches_by_mtime_desc(&mut matches, project_root);
-    if matches.len() > max_results {
-        matches.truncate(max_results);
-    }
-
-    GrepResult {
-        index_sources_unavailable,
-        index_read_gaps,
-        matches,
-        total_matches,
-        files_searched,
-        files_with_matches,
-        index_status,
-        truncated: any_child_truncated || total_matches > max_results,
-        fully_degraded,
-        engine_capped,
-        walk_truncated,
-        skipped_foreign_mounts,
-        missing_on_disk,
-        scan_deadline_reached,
-        files_read_directly,
-        walk_bound,
     }
 }
 

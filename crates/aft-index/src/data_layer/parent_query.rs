@@ -404,7 +404,7 @@ pub fn grep_fan_out(
 ) -> Option<(GrepResult, GrepExecutionPhaseTimings, Vec<Value>)> {
     let project_root = crate::grep_executor::project_root(ctx);
     let query = crate::search_index::decompose_grep_pattern(pattern);
-    let mut results = Vec::new();
+    let mut merge = crate::grep_executor::merge::GrepMerge::new(&project_root, params.max_results);
     let mut gaps = Gaps::default();
     let mut phases = GrepExecutionPhaseTimings::default();
     let mut scope_has_files = false;
@@ -426,7 +426,7 @@ pub fn grep_fan_out(
                     ctx, pattern, &single, params, filters, order,
                 );
             scope_has_files |= root_phases.indexed_scope_has_files.unwrap_or(true);
-            results.push(result);
+            merge.add(result);
             continue;
         }
         let max_results = if scope.roots.len() > 1 {
@@ -478,7 +478,7 @@ pub fn grep_fan_out(
                     .walk_counts
                     .get_or_insert_with(Default::default)
                     .add(counts);
-                results.push(result);
+                merge.add(result);
                 continue;
             }
             if text.has_files(search_root) {
@@ -492,83 +492,65 @@ pub fn grep_fan_out(
         use rayon::prelude::*;
         let own_workspace = crate::project_content::own_agent_workspace();
         let judged = crate::data_layer::read_fence::judged_call();
-        let answers = sources
-            .par_iter()
-            .map(|(child, text)| {
-                // Rayon's threads know nothing about the call they work for.
-                let _own_workspace =
-                    crate::data_layer::read_fence::own_workspace_guard(own_workspace.clone());
-                let _judged = crate::data_layer::read_fence::carry_judged_call(judged.clone());
-                let has_files = text.has_files_matching(search_root, filters);
-                let snapshot = match text.candidates(pattern) {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        // A child view that cannot be read fails the call
-                        // with its cause, as a single checkout's does.
-                        let error = session.note_child_failure(child, "parent_trigram", &error);
-                        return (
-                            has_files,
-                            crate::grep_executor::failed_index_grep(std::io::Error::other(
-                                crate::data_layer::status::view_load_failure_message(error),
-                            )),
+        // As many children at once as there are threads to search them, so that
+        // the rows of the others are not held until the last one is done.
+        for group in sources.chunks(rayon::current_num_threads().max(1)) {
+            let answers = group
+                .par_iter()
+                .map(|(child, text)| {
+                    // Rayon's threads know nothing about the call they work for.
+                    let _own_workspace =
+                        crate::data_layer::read_fence::own_workspace_guard(own_workspace.clone());
+                    let _judged = crate::data_layer::read_fence::carry_judged_call(judged.clone());
+                    let has_files = text.has_files_matching(search_root, filters);
+                    let snapshot = match text.candidates(pattern) {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            // A child view that cannot be read fails the call
+                            // with its cause, as a single checkout's does.
+                            let error = session.note_child_failure(child, "parent_trigram", &error);
+                            return (
+                                has_files,
+                                crate::grep_executor::failed_index_grep(std::io::Error::other(
+                                    crate::data_layer::status::view_load_failure_message(error),
+                                )),
+                                crate::search_index::GrepQueryPhaseTimings::default(),
+                            );
+                        }
+                    };
+                    let (result, timings) = match snapshot
+                        .search_grep_profiled_with_filters_and_query_in_order_with_row_budget(
+                            pattern,
+                            &query,
+                            filters,
+                            search_root,
+                            max_results,
+                            params.path_exclusion,
+                            order,
+                            row_budget,
+                        ) {
+                        Ok(result) => result,
+                        Err(error) => (
+                            crate::grep_executor::failed_index_grep(error),
                             crate::search_index::GrepQueryPhaseTimings::default(),
-                        );
-                    }
-                };
-                let (result, timings) = match snapshot
-                    .search_grep_profiled_with_filters_and_query_in_order_with_row_budget(
-                        pattern,
-                        &query,
-                        filters,
-                        search_root,
-                        max_results,
-                        params.path_exclusion,
-                        order,
-                        row_budget,
-                    ) {
-                    Ok(result) => result,
-                    Err(error) => (
-                        crate::grep_executor::failed_index_grep(error),
-                        crate::search_index::GrepQueryPhaseTimings::default(),
-                    ),
-                };
-                (has_files, result, timings)
-            })
-            .collect::<Vec<_>>();
-        for (has_files, result, timings) in answers {
-            scope_has_files |= has_files;
-            phases.query.trigram_lookup += timings.trigram_lookup;
-            phases.query.pread_verify += timings.pread_verify;
-            phases.query.candidate_count += timings.candidate_count;
-            phases.query.bytes_verified += timings.bytes_verified;
-            results.push(result);
+                        ),
+                    };
+                    (has_files, result, timings)
+                })
+                .collect::<Vec<_>>();
+            for (has_files, result, timings) in answers {
+                scope_has_files |= has_files;
+                phases.query.trigram_lookup += timings.trigram_lookup;
+                phases.query.pread_verify += timings.pread_verify;
+                phases.query.candidate_count += timings.candidate_count;
+                phases.query.bytes_verified += timings.bytes_verified;
+                merge.add(result);
+            }
         }
         gaps.scope(&coverage, search_root);
     }
     phases.indexed_scope_has_files = Some(scope_has_files || !gaps.is_empty());
-    let result = if results.is_empty() {
-        GrepResult {
-            index_sources_unavailable: false,
-            index_read_gaps: Vec::new(),
-            matches: Vec::new(),
-            total_matches: 0,
-            files_searched: 0,
-            files_with_matches: 0,
-            index_status: IndexStatus::Ready,
-            truncated: false,
-            fully_degraded: false,
-            engine_capped: false,
-            walk_truncated: false,
-            scan_deadline_reached: false,
-            files_read_directly: 0,
-            walk_bound: None,
-            skipped_foreign_mounts: 0,
-            missing_on_disk: 0,
-        }
-    } else {
-        crate::grep_executor::merge_grep_results(results, &project_root, params.max_results)
-    };
-    Some((result, phases, gaps.into_values()))
+    Some((merge.finish(), phases, gaps.into_values()))
 }
 
 /// The parent session's glob answer for `search_roots`.

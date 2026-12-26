@@ -833,6 +833,24 @@ pub struct GrepMatch {
     pub match_text: String,
 }
 
+impl GrepMatch {
+    pub fn new(
+        file: impl Into<PathBuf>,
+        line: u32,
+        column: u32,
+        line_text: String,
+        match_text: String,
+    ) -> Self {
+        Self {
+            file: file.into(),
+            line,
+            column,
+            line_text,
+            match_text,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GrepResult {
     /// Index sources whose posting evidence could not be read. Successful
@@ -4238,13 +4256,30 @@ fn sort_paths_by_mtime_desc_with_key_normalization(
 /// the sort. Same fix, applied to grep matches that share files.
 #[doc(hidden)]
 pub fn sort_grep_matches_by_mtime_desc(matches: &mut [GrepMatch], project_root: &Path) {
+    sort_grep_matches_by_mtime_desc_with(matches, project_root, |path| {
+        match_file_modified(project_root, path)
+    });
+}
+
+/// [`sort_grep_matches_by_mtime_desc`] with the modification times supplied
+/// by a caller that sorts more than once and must see the same ones each time.
+pub(crate) fn sort_grep_matches_by_mtime_desc_with(
+    matches: &mut [GrepMatch],
+    project_root: &Path,
+    modified: impl Fn(&Path) -> Option<SystemTime>,
+) {
     sort_matches_by_file_rank(
         matches,
         project_root,
         |m| &m.file,
         |m| (m.line, m.column),
-        |path| path_modified_time(&resolve_match_path(project_root, path)),
+        modified,
     );
+}
+
+/// The modification time of the file a match names.
+pub(crate) fn match_file_modified(project_root: &Path, path: &Path) -> Option<SystemTime> {
+    path_modified_time(&resolve_match_path(project_root, path))
 }
 
 /// See `sort_paths_by_mtime_desc` for why mtimes are snapshotted ahead of
