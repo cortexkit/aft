@@ -2052,6 +2052,87 @@ fn undelivered(reason: &str) -> SendReply {
 // Serialize the tests that assert process-wide not_delivered counter deltas.
 static DELIVERY_COUNTER_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn runner_vector(name: &str) -> Value {
+    serde_json::from_str(cortexkit_role_llm_runner::vectors::file(name).unwrap()).unwrap()
+}
+
+#[test]
+fn runner_notices_new_send_refusals_end_followup_and_keep_detail() {
+    let errors = runner_vector("errors.json");
+    let spending = runner_vector("on-spend-limit.json");
+    let sample = |code: &str| {
+        errors["codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|sample| sample["code"] == code)
+            .unwrap()
+    };
+    for (code, refusal) in [
+        ("model_unknown", sample("model_unknown")),
+        ("provider_not_signed_in", sample("provider_not_signed_in")),
+        ("spend_limit_reached", &spending["refusal"]),
+    ] {
+        let body = serde_json::to_vec(&json!({"error": refusal})).unwrap();
+        let outcome = decode_send_reply(&body, true);
+        assert!(ends_notice_followup(&outcome), "{code}");
+        let Outcome::Final(failure) = outcome else {
+            panic!("expected a final refusal for {code}");
+        };
+        assert_eq!(failure.code.as_deref(), Some(code));
+        let kept: Value = serde_json::from_str(&failure.detail).unwrap();
+        assert_eq!(kept["detail"], refusal["detail"]);
+    }
+
+    let mut switched_off = sample("harness_broken").clone();
+    switched_off["detail"]["cause"] = json!("switched_off");
+    let body = serde_json::to_vec(&json!({"error": switched_off})).unwrap();
+    let Outcome::Retry(failure) = decode_send_reply(&body, true) else {
+        panic!("switching the harness back on can let this notice continue");
+    };
+    let kept: Value = serde_json::from_str(&failure.detail).unwrap();
+    assert_eq!(kept["detail"]["cause"], "switched_off");
+}
+
+#[test]
+fn runner_notices_start_and_spend_limit_refusals_do_not_resend() {
+    let held = runner_vector("session-hold.json");
+    let spending = runner_vector("on-spend-limit.json");
+    let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
+    for (index, refused) in [&held["start_refused"], &spending["send_status"]]
+        .into_iter()
+        .enumerate()
+    {
+        let task = Completion::new(&format!("bash-00000000000f008{index}"), 0);
+        let capture = test_endpoint::capture(&task.task, false);
+        capture.send_status(true);
+        capture.reply(serde_json::from_value(held["hold_wait"].clone()).unwrap());
+        capture.reply(serde_json::from_value(refused.clone()).unwrap());
+        let scheduler = Scheduler::default();
+        let clock = Arc::new(AtomicU64::new(task.finished));
+        task.offer(&scheduler, clock.clone());
+        let mut due = std::time::Instant::now();
+        let Next::Retry(delay) = step(&scheduler, due) else {
+            panic!("waiting for the person is not delivery");
+        };
+        let send = capture.receiver.try_recv().unwrap();
+        assert_eq!(send.request["method"], "session.send");
+        assert!(send.request["params"].get("on_spend_limit").is_none());
+        assert!(matches!(
+            advance_notice(&scheduler, &clock, &mut due, delay),
+            Next::Done
+        ));
+        let status = capture.receiver.try_recv().unwrap();
+        assert_eq!(status.request["method"], "session.send_status");
+        assert_eq!(
+            status.request["params"]["send_id"],
+            send.request["params"]["send_id"]
+        );
+        assert!(scheduler.entries.lock().unwrap().is_empty());
+        assert!(capture.receiver.try_recv().is_err());
+    }
+}
+
 #[test]
 fn runner_notices_host_refused_retires_completion_without_new_generation() {
     let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();

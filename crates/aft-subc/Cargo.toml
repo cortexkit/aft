@@ -75,8 +75,8 @@ rustls.workspace = true
 # the protocol's control bodies must agree on the wire-v2 epoch envelope. Tokio
 # runs only at the --subc transport edge; AFT's command core stays synchronous.
 cortexkit-persona = "=0.3.0"
-cortexkit-role-tool-provider = "=0.15.43"
-cortexkit-role-llm-runner = "=0.10.72"
+cortexkit-role-tool-provider = "=0.15.45"
+cortexkit-role-llm-runner = "=0.10.83"
 cortexkit-role-tool-display = "=0.1.18"
 cortexkit-role-agent-data = "=0.4.2"
 cortexkit-role-agent-orchestrator = "=0.2.0"
@@ -137,7 +137,8 @@ aft-base = { path = "../aft-base", version = "0.75.0", features = ["test-support
 aft-net = { path = "../aft-net", version = "0.75.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.75.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
-cortexkit-role-tool-provider = { version = "=0.15.43", features = ["test-vectors"] }
+cortexkit-role-tool-provider = { version = "=0.15.45", features = ["test-vectors"] }
+cortexkit-role-llm-runner = { version = "=0.10.83", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-agent-orchestrator = { version = "=0.2.0", features = ["test-vectors"] }
 subc-client-rs = { version = ">=0.52.32, <0.53", features = ["test-support"] }

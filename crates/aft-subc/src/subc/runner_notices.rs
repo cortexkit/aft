@@ -17,7 +17,8 @@ use crate::bash_background::TaskIdentityAuth;
 use aft_engine::test_bridge::bash_remote::QUEUE_CAPACITY;
 use cortexkit_role_llm_runner::{
     delivery_order::{render, template_digest, DeliveryOrder, Mode, TemplateUse},
-    send::{states, DeliveredAs, SendReply, SendRequest},
+    errors::{MODEL_UNKNOWN, PROVIDER_NOT_SIGNED_IN, SPEND_LIMIT_REACHED},
+    send::{states, DeliveredAs, SendReply, SendRequest, REASON_START_REFUSED},
     send_status::SendStatusRequest,
 };
 use subc_client_rs::{CallError, CallOptions, CloseRouteOptions, ConsumerOptions, SubcConsumer};
@@ -1587,6 +1588,9 @@ fn refusal(code: &str) -> Outcome {
         | "session_held_elsewhere"
         | "send_id_reuse"
         | "delivery_unsupported"
+        | MODEL_UNKNOWN
+        | PROVIDER_NOT_SIGNED_IN
+        | SPEND_LIMIT_REACHED
         | "invalid_params" => Outcome::Final(Failure::coded(FailureClass::PeerRefusal, code, code)),
         _ => Outcome::Retry(Failure::coded(FailureClass::PeerRefusal, code, code)),
     }
@@ -1787,7 +1791,8 @@ fn completion_reply(outcome: Outcome, ack: Option<&SendAck>) -> Outcome {
 fn ends_notice_followup(outcome: &Outcome) -> bool {
     matches!(outcome, Outcome::Final(failure) if failure.class == FailureClass::Expired
         || matches!(failure.code.as_deref(), Some("scope_ended" | "scope_owner_mismatch"
-            | "session_released" | "unknown_session" | "session_unconverted" | "session_held_elsewhere")))
+            | "session_released" | "unknown_session" | "session_unconverted" | "session_held_elsewhere"
+            | MODEL_UNKNOWN | PROVIDER_NOT_SIGNED_IN | SPEND_LIMIT_REACHED)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2615,7 +2620,6 @@ fn offer_with_clock(
                 NOT_DELIVERED.fetch_add(1, Ordering::Relaxed);
                 if completion {
                     let request = current_request.expect("send reply has a frozen request");
-                    // llm-runner 0.8.58 defines host_refused as permanent: resending cannot help.
                     let routing_refused = reason == ROUTING_REFUSED;
                     // Waiting for an account can use up more tries than the cap. A later
                     // refusal for another reason then goes on at the slow pace, instead
@@ -2626,7 +2630,11 @@ fn offer_with_clock(
                     } else {
                         retry_delay(*attempt)
                     };
-                    let (request, next_generation, phase) = if reason == "host_refused" {
+                    // A host refusal is permanent. A start refusal needs a run error
+                    // proving it was transient, which notice delivery does not read.
+                    // A spend limit is not an account wait and needs a later send,
+                    // not another automatic attempt for this completion.
+                    let (request, next_generation, phase) = if matches!(reason.as_str(), "host_refused" | REASON_START_REFUSED | SPEND_LIMIT_REACHED) {
                         crate::slog_info!("runner notice task={task_id} session={} not_delivered reason={reason}; retired", owner.session);
                         (request, generation, RunnerCompletionPhase::Retired)
                     } else if generation < MAX_GENERATIONS || routing_refused || beyond_cap || reason == "expired" {

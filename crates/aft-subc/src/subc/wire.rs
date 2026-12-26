@@ -1963,6 +1963,8 @@ fn model_only_body(body: &[u8]) -> Result<Vec<u8>, serde_json::Error> {
         is_error: &'a RawValue,
         #[serde(borrow)]
         error_code: Option<&'a RawValue>,
+        #[serde(borrow)]
+        refused: Option<&'a RawValue>,
     }
     let result: ModelResult<'_> = serde_json::from_slice(body)?;
     let mut slim = Vec::with_capacity(result.content.get().len() + 128);
@@ -1973,6 +1975,10 @@ fn model_only_body(body: &[u8]) -> Result<Vec<u8>, serde_json::Error> {
     if let Some(code) = result.error_code {
         slim.extend_from_slice(b",\"errorCode\":");
         slim.extend_from_slice(code.get().as_bytes());
+    }
+    if let Some(refused) = result.refused {
+        slim.extend_from_slice(b",\"refused\":");
+        slim.extend_from_slice(refused.get().as_bytes());
     }
     slim.push(b'}');
     Ok(slim)
@@ -2367,6 +2373,29 @@ pub(super) mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use subc_protocol::PROTOCOL_VERSION;
+
+    #[test]
+    fn model_only_tool_result_keeps_deliberate_refusals() {
+        use cortexkit_role_tool_provider::{result, vectors};
+
+        let vectors: Value = serde_json::from_str(vectors::TOOL_RESULT_V1_JSON).unwrap();
+        for name in ["refused_by_person", "refused_by_future_reason"] {
+            let sample = vectors["valid"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|sample| sample["name"] == name)
+                .unwrap();
+            let mut retained = sample["body"].clone();
+            retained["structuredContent"] = json!({"only_for_display": true});
+            let bytes = model_only_body(&serde_json::to_vec(&retained).unwrap()).unwrap();
+            let projected: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(projected, sample["body"], "{name}");
+            let decoded = serde_json::from_slice(&bytes).unwrap();
+            result::validate(&decoded).unwrap();
+            assert!(!decoded.counts_as_tool_failure());
+        }
+    }
 
     #[test]
     fn writer_depth_counter_tracks_enqueued_frames_until_drain() {

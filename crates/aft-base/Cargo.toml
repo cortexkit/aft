@@ -53,7 +53,7 @@ rustls.workspace = true
 cortexkit-tls = { version = "0.1.2", features = ["tokio"] }
 # cortexkit-tls reports through `tracing`; AFT writes its log with `log`.
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-cortexkit-role-tool-provider = "=0.15.43"
+cortexkit-role-tool-provider = "=0.15.45"
 schemars = "1"
 subc-protocol = "=0.40.14"
 subc-transport = { version = "=0.20.3", optional = true }

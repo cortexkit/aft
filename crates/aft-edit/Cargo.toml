@@ -21,7 +21,7 @@ aft-store = { path = "../aft-store", version = "0.75.0" }
 base64 = "0.22"
 blake3 = "1"
 content_inspector = "0.2.4"
-cortexkit-agent-identity = "=0.1.1"
+cortexkit-agent-identity = "=0.2.1"
 cortexkit-paths = "0.1"
 cortexkit-project-identity = "=0.1.6"
 cortexkit-role-agent-data = "=0.4.2"
