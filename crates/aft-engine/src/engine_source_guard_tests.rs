@@ -374,7 +374,9 @@ impl Guard {
                     }
                 }
                 match self.scan {
-                    Scan::Engine | Scan::Area => self.check(child, path, source),
+                    Scan::Engine | Scan::Area => {
+                        self.check(child, node.kind(), path, source);
+                    }
                     Scan::UpperRegistration if child_scope.test => {
                         self.check_registration(child, path, source, &aliases);
                     }
@@ -432,17 +434,25 @@ impl Guard {
     }
 
     fn check_registration(&mut self, node: Node<'_>, path: &Path, source: &str, aliases: &[&str]) {
-        if !constructs_context(node, source, aliases) {
+        if path == self.root.join(REGISTERING_HELPER) {
+            // The helper names the application, so it needs the longer
+            // constructor. Its imports of the name itself don't count.
+            let called = node.kind() == "call_expression"
+                && node
+                    .child_by_field_name("function")
+                    .is_some_and(|it| text(it, source) == "AppContext::with_app_and_provider");
+            self.helper_calls += usize::from(called);
             return;
         }
-        if path == self.root.join(REGISTERING_HELPER) {
-            self.helper_calls += 1;
+        if !constructs_context(node, source, aliases) {
             return;
         }
         self.report(node, path, source);
     }
 
-    fn check(&mut self, node: Node<'_>, path: &Path, source: &str) {
+    /// `parent` is the parent's kind. The caller knows it, while `Node::parent`
+    /// searches for it from the root of the tree.
+    fn check(&mut self, node: Node<'_>, parent: &str, path: &Path, source: &str) {
         if matches!(self.scan, Scan::Area)
             && matches!(
                 node.kind(),
@@ -466,17 +476,15 @@ impl Guard {
             ),
             "scoped_identifier" | "scoped_type_identifier" | "scoped_use_list" => {
                 // The containing import was already checked with its full prefix.
-                if node.parent().is_some_and(|parent| {
-                    matches!(
-                        parent.kind(),
-                        "scoped_identifier"
-                            | "scoped_type_identifier"
-                            | "scoped_use_list"
-                            | "use_list"
-                            | "use_as_clause"
-                            | "use_declaration"
-                    )
-                }) {
+                if matches!(
+                    parent,
+                    "scoped_identifier"
+                        | "scoped_type_identifier"
+                        | "scoped_use_list"
+                        | "use_list"
+                        | "use_as_clause"
+                        | "use_declaration"
+                ) {
                     return;
                 }
                 use_paths(node, source, &mut Vec::new())

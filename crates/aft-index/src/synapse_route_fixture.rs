@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, PoisonError};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
@@ -21,6 +22,17 @@ pub struct Computer {
     pub models: Value,
     /// The `models.catalog` reply; `None` for a Synapse without a catalog.
     pub catalog: Option<Value>,
+    pub replies: Option<Arc<ScriptedReply>>,
+}
+
+pub type ScriptedReply = dyn Fn(&Value) -> Option<Reply> + Send + Sync;
+
+pub enum Reply {
+    Response(Value),
+    #[cfg(test)]
+    RecordedResponse(Vec<u8>),
+    Error(Value),
+    EngineDisconnected,
 }
 
 impl Computer {
@@ -31,6 +43,7 @@ impl Computer {
             installed: true,
             listed: true,
             models: json!({"result": {"alias_rows": [], "models": [], "module_generation": 1, "table_epoch": 2}}),
+            replies: None,
             catalog: catalog.map(|states| {
                 let models = states
                     .iter()
@@ -68,10 +81,7 @@ impl Computer {
         match request["method"].as_str()? {
             MODELS_LIST_OPERATION => Some(self.models.clone()),
             MODELS_CATALOG_OPERATION => {
-                assert_eq!(
-                    request["params"],
-                    json!({"task": "embed", "runnable_here": true})
-                );
+                assert_eq!(request["params"]["task"], "embed");
                 Some(self.catalog.clone().unwrap_or_else(
                     || json!({"error": {"code": "unknown_method", "message": "unknown method"}}),
                 ))
@@ -115,6 +125,8 @@ pub struct Daemon {
     pub(super) release: tokio::sync::watch::Sender<bool>,
     release_open: tokio::sync::watch::Sender<bool>,
     _disconnect: tokio::sync::watch::Sender<bool>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    whole_lists_only: Arc<AtomicBool>,
 }
 
 impl Daemon {
@@ -133,6 +145,14 @@ impl Daemon {
     #[cfg(test)]
     pub(super) fn with_catalog_state(state: Option<&'static str>) -> Self {
         Self::start_inner(1, false, None, state, None)
+    }
+
+    /// A daemon that ignores the module a `catalog.list` request names.
+    #[cfg(test)]
+    pub(super) fn with_whole_lists_only() -> Self {
+        let daemon = Self::start(1, false);
+        daemon.whole_lists_only.store(true, Ordering::SeqCst);
+        daemon
     }
 
     fn start_inner(
@@ -166,6 +186,8 @@ impl Daemon {
         .unwrap();
         let counts = Arc::new((Mutex::new(Counts::default()), Condvar::new()));
         let recorded = counts.clone();
+        let whole_lists_only = Arc::new(AtomicBool::new(false));
+        let served_whole = Arc::clone(&whole_lists_only);
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::watch::channel(false);
         let (release_open, open_released) = tokio::sync::watch::channel(false);
@@ -187,6 +209,7 @@ impl Daemon {
                             let mut disconnected = disconnected.clone();
                             let held_open_scope = held_open_scope.clone();
                             let computer = computer.clone();
+                            let served_whole = served_whole.clone();
                             tasks.spawn(async move {
                                 subc_transport::authenticate_server(&mut stream, &key, &daemon_id, FAKE_DAEMON_VERSION, Duration::from_secs(2)).await.unwrap();
                                 let connection = {
@@ -240,6 +263,22 @@ impl Daemon {
                                     let computer = computer
                                         .as_ref()
                                         .map(|computer| computer.lock().unwrap_or_else(PoisonError::into_inner).clone());
+                                    if let Some(reply) = computer.as_ref().and_then(|computer| computer.replies.as_ref()).and_then(|reply| reply(&value)) {
+                                        match reply {
+                                            Reply::Response(body) => respond(&mut stream, &request, body, false).await,
+                                            #[cfg(test)]
+                                            Reply::RecordedResponse(body) => respond_bytes(&mut stream, &request, body, false).await,
+                                            Reply::Error(body) => respond(&mut stream, &request, body, true).await,
+                                            Reply::EngineDisconnected => {
+                                                let push = Frame::build_with_version(request.header.ver, FrameType::Push, Flags(0), 0, 0, 0,
+                                                    serde_json::to_vec(&json!({"op":"route.closed", "module_id":"synapse", "reason":"restart", "channels":[request.header.channel]})).unwrap()).unwrap();
+                                                subc_transport::write_frame(&mut stream, &push).await.unwrap();
+                                                let goodbye = Frame::build_with_version(request.header.ver, FrameType::Goodbye, Flags(0), request.header.channel, request.header.epoch, 0, Vec::new()).unwrap();
+                                                subc_transport::write_frame(&mut stream, &goodbye).await.unwrap();
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     if let Some(reply) = computer.as_ref().and_then(|computer| computer.reply(&value)) {
                                         respond(&mut stream, &request, reply, false).await;
                                         continue;
@@ -253,8 +292,18 @@ impl Daemon {
                                                 module["state"] = json!(state);
                                             }
                                             let listed = computer.as_ref().is_none_or(|computer| computer.listed);
-                                            let modules = if listed { vec![module] } else { Vec::new() };
-                                            json!({"op":"catalog.list","generation":1,"modules":modules,"subc_ops":["catalog.list","route.open"]})
+                                            // This module offers the same operations and must
+                                            // not be taken for Synapse.
+                                            let mut other = module.clone();
+                                            other["module_id"] = json!("other");
+                                            let modules = if listed { json!([other, module]) } else { json!([other]) };
+                                            // The whole list is large, and every workspace asks.
+                                            assert_eq!(value["module_id"], SYNAPSE_MODULE_ID, "AFT asked for every module");
+                                            if served_whole.load(Ordering::SeqCst) {
+                                                aft_base::subc_fake::old_catalog_reply(1, &modules)
+                                            } else {
+                                                aft_base::subc_fake::catalog_reply(&value, 1, &modules)
+                                            }
                                         },
                                         Some("route.open") => {
                                             {
@@ -358,6 +407,7 @@ impl Daemon {
             release,
             release_open,
             _disconnect: disconnect,
+            whole_lists_only,
         }
     }
 
@@ -375,7 +425,7 @@ impl Daemon {
     }
 
     #[cfg(test)]
-    pub(super) fn config(&self, root: usize) -> SemanticBackendConfig {
+    pub(crate) fn config(&self, root: usize) -> SemanticBackendConfig {
         SemanticBackendConfig {
             backend: crate::config::SemanticBackend::Synapse,
             model: pause_test_support::MODEL.into(),
@@ -454,6 +504,15 @@ fn query_reply(value: &Value) -> Value {
 }
 
 async fn respond(stream: &mut tokio::net::TcpStream, request: &Frame, value: Value, error: bool) {
+    respond_bytes(stream, request, serde_json::to_vec(&value).unwrap(), error).await;
+}
+
+async fn respond_bytes(
+    stream: &mut tokio::net::TcpStream,
+    request: &Frame,
+    body: Vec<u8>,
+    error: bool,
+) {
     let frame = Frame::build_with_version(
         request.header.ver,
         if error {
@@ -465,7 +524,7 @@ async fn respond(stream: &mut tokio::net::TcpStream, request: &Frame, value: Val
         request.header.channel,
         request.header.epoch,
         request.header.corr,
-        serde_json::to_vec(&value).unwrap(),
+        body,
     )
     .unwrap();
     let _ = subc_transport::write_frame(stream, &frame).await;

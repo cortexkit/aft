@@ -62,17 +62,16 @@ fn survey_both_ways(plane: &VectorPlane) -> (usize, usize) {
                     file.path.clone(),
                     file.content,
                     file.holder,
-                    file.members_end,
-                    file.embedded,
+                    file.members.clone(),
+                    file.chunks.clone(),
                 )
             })
             .collect::<Vec<_>>()
     };
     assert_eq!(reused.coverage, fresh.coverage);
     assert_eq!(files(&reused), files(&fresh));
-    let set = |members: &Members| members.set.as_ref().unwrap().members();
-    assert_eq!(set(&reused), set(&fresh));
-    assert_eq!(reused.partial, fresh.partial);
+    assert!(reused.count.is_some());
+    assert_eq!(reused.count, fresh.count);
     assert_eq!(
         reused.past_cap_outside_closed_data,
         fresh.past_cap_outside_closed_data

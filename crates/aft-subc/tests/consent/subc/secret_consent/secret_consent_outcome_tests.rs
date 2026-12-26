@@ -57,7 +57,7 @@ async fn a_declined_fetch_uses_the_exact_approved_line() {
     exact_line(
         "fetch-declined",
         ConsentOutcome::Declined,
-        "The saved key `repo` wasn't filled in for x.test: the person declined. The request wasn't sent.",
+        "The saved key `repo` wasn't filled in for x.test: the person declined. The request wasn't sent. They can be asked again a minute after their answer.",
     )
     .await;
 }
@@ -95,14 +95,16 @@ fn each_approved_fetch_line_scrubs_both_name_and_host_against_an_earlier_release
     let mut held = aft_net::url_fetch::HeldKeys::default();
     held.hold("first", KEY.as_bytes()).unwrap();
     use aft_net::secret::requests::UseError;
-    let of_the_card = (
-        "The saved key `{{ck-secret:first}}` wasn't filled in for",
-        " The request wasn't sent.",
+    let unfilled = "The saved key `{{ck-secret:first}}` wasn't filled in for";
+    let declined = (
+        unfilled,
+        " The request wasn't sent. They can be asked again a minute after their answer.",
     );
+    let expired = (unfilled, " The request wasn't sent.");
     let other = ("secret {{ck-secret:first}}:", "; the request was not sent");
     for (reason, (start, end)) in [
-        (UseError::Declined, of_the_card),
-        (UseError::Expired, of_the_card),
+        (UseError::Declined, declined),
+        (UseError::Expired, expired),
         (UseError::Cancelled, other),
         (UseError::Unavailable, other),
     ] {

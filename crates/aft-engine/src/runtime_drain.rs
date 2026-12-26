@@ -15,9 +15,9 @@ use crate::watcher_filter::{watcher_path_is_infra_skip_under, WatcherDispatchEve
 use std::collections::HashMap;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 #[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -486,19 +486,22 @@ pub fn spawn_standalone_log_maintenance() {
             }
         })
         .unwrap_or(false);
-    if !should_attempt || STANDALONE_LOG_SWEEP_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+    use aft_base::clock_pass::{ClearRunning, Pass};
+    if !should_attempt {
         return;
     }
+    let Some(running) = ClearRunning::acquire(&STANDALONE_LOG_SWEEP_IN_FLIGHT) else {
+        return;
+    };
 
     if let Err(error) = thread::Builder::new()
         .name("aft-log-retention-sweep".to_string())
-        .spawn(|| {
+        .spawn(move || {
+            let _running = running;
             crate::logging::maybe_sweep_logs();
-            STANDALONE_LOG_SWEEP_IN_FLIGHT.store(false, Ordering::Release);
         })
     {
-        STANDALONE_LOG_SWEEP_IN_FLIGHT.store(false, Ordering::Release);
-        crate::slog_warn!("failed to spawn log retention maintenance thread: {error}");
+        Pass::StandaloneLogs.failed(format_args!("could not start the sweep: {error}"));
     }
 }
 

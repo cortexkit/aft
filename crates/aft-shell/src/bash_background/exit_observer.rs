@@ -1,17 +1,23 @@
 //! Kernel exit observation without taking ownership of the child handle.
+#[cfg(any(unix, test))]
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
 /// Dropping a foreground wait stops its observer, even if the command continues
-/// in the background. The timeout below bounds cancellation, not exit detection:
-/// the kernel wait returns immediately when the process exits.
+/// in the background. The observer's thread sleeps in the kernel until either
+/// the process exits or this drop wakes it.
 #[doc(hidden)]
-pub struct ForegroundExitObserver(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct ForegroundExitObserver {
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: CancelSender,
+}
 
 impl Drop for ForegroundExitObserver {
     fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.cancel.wake();
     }
 }
 
@@ -44,8 +50,9 @@ pub(crate) fn observe_foreground_exit(
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => None,
         Err(error) => return Err(error),
     };
-    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stopping = cancelled.clone();
+    let (cancel, cancelled) = cancel_pair()?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopping = stop.clone();
     #[cfg(all(unix, feature = "test-hooks"))]
     let early_exit = std::env::var_os("AFT_TEST_BASH_EARLY_EXIT_DIR");
     #[cfg(unix)]
@@ -66,10 +73,12 @@ pub(crate) fn observe_foreground_exit(
                 let result = match &early_exit {
                     Some(dir) => std::fs::write(std::path::Path::new(dir).join("notified"), b"")
                         .map(|()| true),
-                    None => monitor.wait(Duration::from_millis(100)),
+                    None => monitor.wait_or_cancelled(&cancelled),
                 };
                 #[cfg(not(all(unix, feature = "test-hooks")))]
-                let result = monitor.wait(Duration::from_millis(100));
+                let result = monitor.wait_or_cancelled(&cancelled);
+                #[cfg(test)]
+                tests::record_wake(pid);
                 match result {
                     Ok(false) => continue,
                     Ok(true) => {
@@ -94,7 +103,68 @@ pub(crate) fn observe_foreground_exit(
                 break;
             }
         })?;
-    Ok(ForegroundExitObserver(cancelled))
+    Ok(ForegroundExitObserver {
+        stopping: stop,
+        cancel,
+    })
+}
+
+/// Ends an observer's kernel wait. A byte is written rather than the stream
+/// closed: a command started meanwhile can briefly hold a copy of the
+/// descriptor, and then a close alone would wake nobody.
+#[cfg(unix)]
+struct CancelSender(std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+struct CancelReceiver(std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+fn cancel_pair() -> std::io::Result<(CancelSender, CancelReceiver)> {
+    let (sender, receiver) = std::os::unix::net::UnixStream::pair()?;
+    Ok((CancelSender(sender), CancelReceiver(receiver)))
+}
+
+#[cfg(unix)]
+impl CancelSender {
+    fn wake(&self) {
+        use std::io::Write;
+        let _ = (&self.0).write_all(&[1]);
+    }
+}
+
+/// Ends an observer's kernel wait through an event that stays signalled.
+#[cfg(windows)]
+struct CancelSender(std::sync::Arc<std::os::windows::io::OwnedHandle>);
+
+#[cfg(windows)]
+struct CancelReceiver(std::sync::Arc<std::os::windows::io::OwnedHandle>);
+
+#[cfg(windows)]
+fn cancel_pair() -> std::io::Result<(CancelSender, CancelReceiver)> {
+    use std::os::windows::io::FromRawHandle;
+    let event = unsafe {
+        windows_sys::Win32::System::Threading::CreateEventW(
+            std::ptr::null(),
+            1,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if event.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let event =
+        std::sync::Arc::new(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(event) });
+    Ok((CancelSender(event.clone()), CancelReceiver(event)))
+}
+
+#[cfg(windows)]
+impl CancelSender {
+    fn wake(&self) {
+        use std::os::windows::io::AsRawHandle;
+        // The handle stays open for as long as this sender does.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(self.0.as_raw_handle()) };
+    }
 }
 
 /// First pause between reapability checks after an exit signal. On Darwin the
@@ -346,25 +416,43 @@ impl ProcessExit {
 
     #[cfg(target_os = "linux")]
     fn exited(&self) -> std::io::Result<bool> {
-        self.wait(Duration::ZERO)
+        self.poll(None, 0)
+    }
+
+    /// Waits for the exit or for `cancelled`, whichever comes first, and
+    /// returns whether the process has exited.
+    #[cfg(target_os = "linux")]
+    fn wait_or_cancelled(&self, cancelled: &CancelReceiver) -> std::io::Result<bool> {
+        self.poll(Some(cancelled), -1)
     }
 
     #[cfg(target_os = "linux")]
-    fn wait(&self, timeout: Duration) -> std::io::Result<bool> {
+    fn poll(&self, cancelled: Option<&CancelReceiver>, timeout_ms: i32) -> std::io::Result<bool> {
         use std::os::fd::AsRawFd;
-        let mut poll = libc::pollfd {
-            fd: self.0.as_raw_fd(),
+        let entry = |fd| libc::pollfd {
+            fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        let result = unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as i32) };
+        // poll ignores entries with a negative descriptor.
+        let mut polled = [
+            entry(self.0.as_raw_fd()),
+            entry(cancelled.map_or(-1, |cancelled| cancelled.0.as_raw_fd())),
+        ];
+        let result = unsafe {
+            libc::poll(
+                polled.as_mut_ptr(),
+                polled.len() as libc::nfds_t,
+                timeout_ms,
+            )
+        };
         if result < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        if poll.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+        if polled[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
             return Err(std::io::Error::other("invalid pidfd"));
         }
-        Ok(poll.revents & (libc::POLLIN | libc::POLLHUP) != 0)
+        Ok(polled[0].revents & (libc::POLLIN | libc::POLLHUP) != 0)
     }
 
     #[cfg(any(
@@ -375,7 +463,39 @@ impl ProcessExit {
         target_os = "dragonfly"
     ))]
     fn exited(&self) -> std::io::Result<bool> {
-        self.wait(Duration::ZERO)
+        self.next_event(Some(Duration::ZERO))
+    }
+
+    /// Waits for the exit or for `cancelled`, whichever comes first, and
+    /// returns whether the process has exited.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    fn wait_or_cancelled(&self, cancelled: &CancelReceiver) -> std::io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        event.ident = cancelled.0.as_raw_fd() as _;
+        event.filter = libc::EVFILT_READ;
+        event.flags = libc::EV_ADD;
+        // Adding the same filter again after an interrupted wait changes nothing.
+        let result = unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                &event,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if result < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        self.next_event(None)
     }
 
     #[cfg(any(
@@ -385,13 +505,13 @@ impl ProcessExit {
         target_os = "netbsd",
         target_os = "dragonfly"
     ))]
-    fn wait(&self, duration: Duration) -> std::io::Result<bool> {
+    fn next_event(&self, duration: Option<Duration>) -> std::io::Result<bool> {
         use std::os::fd::AsRawFd;
         let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-        let timeout = libc::timespec {
+        let timeout = duration.map(|duration| libc::timespec {
             tv_sec: duration.as_secs() as _,
             tv_nsec: duration.subsec_nanos() as _,
-        };
+        });
         let result = unsafe {
             libc::kevent(
                 self.0.as_raw_fd(),
@@ -399,7 +519,9 @@ impl ProcessExit {
                 0,
                 &mut event,
                 1,
-                &timeout,
+                timeout
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
             )
         };
         if result < 0 {
@@ -408,7 +530,8 @@ impl ProcessExit {
         if result > 0 && event.flags & libc::EV_ERROR != 0 {
             return Err(std::io::Error::from_raw_os_error(event.data as i32));
         }
-        Ok(result > 0 && event.fflags & libc::NOTE_EXIT != 0)
+        // A stream's fflags mean something else than a process's.
+        Ok(result > 0 && event.filter == libc::EVFILT_PROC && event.fflags & libc::NOTE_EXIT != 0)
     }
 
     #[cfg(not(any(
@@ -431,7 +554,7 @@ impl ProcessExit {
         target_os = "netbsd",
         target_os = "dragonfly"
     )))]
-    fn wait(&self, _timeout: Duration) -> std::io::Result<bool> {
+    fn wait_or_cancelled(&self, _cancelled: &CancelReceiver) -> std::io::Result<bool> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "no kernel exit observer",
@@ -455,17 +578,19 @@ impl ProcessExit {
         }))
     }
 
-    fn wait(&self, timeout: Duration) -> std::io::Result<bool> {
+    /// Waits for the exit or for `cancelled`, whichever comes first, and
+    /// returns whether the process has exited.
+    fn wait_or_cancelled(&self, cancelled: &CancelReceiver) -> std::io::Result<bool> {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-        match unsafe {
-            windows_sys::Win32::System::Threading::WaitForSingleObject(
-                self.0.as_raw_handle(),
-                timeout.as_millis() as u32,
-            )
-        } {
-            WAIT_OBJECT_0 => Ok(true),
-            WAIT_TIMEOUT => Ok(false),
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+        let handles = [self.0.as_raw_handle(), cancelled.0.as_raw_handle()];
+        // With both signalled, the result names the first: the process.
+        let result =
+            unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE) };
+        match result.wrapping_sub(WAIT_OBJECT_0) {
+            0 => Ok(true),
+            1 => Ok(false),
             _ => Err(std::io::Error::last_os_error()),
         }
     }
@@ -474,6 +599,52 @@ impl ProcessExit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    fn wakes() -> &'static Mutex<HashMap<u32, usize>> {
+        static WAKES: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
+        WAKES.get_or_init(Default::default)
+    }
+
+    /// Counts how often the observer of `pid` came back from the kernel.
+    pub(super) fn record_wake(pid: u32) {
+        *wakes().lock().unwrap().entry(pid).or_default() += 1;
+    }
+
+    /// While a command runs, its observer stays asleep in the kernel. Dropping
+    /// it ends its thread at once, without reporting an exit.
+    #[test]
+    fn foreground_exit_observer_sleeps_until_it_is_dropped() {
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observer = observe_foreground_exit(child.id(), move || tx.send(()).unwrap()).unwrap();
+        std::thread::sleep(Duration::from_millis(450));
+        assert_eq!(
+            wakes().lock().unwrap().get(&child.id()),
+            None,
+            "the observer woke up although nothing happened"
+        );
+        drop(observer);
+        // The thread owns the sender, so its end closes the channel.
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(30)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "the dropped observer must end without reporting an exit"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 
     #[test]
     fn foreground_exit_observer_signals_without_reaping() {

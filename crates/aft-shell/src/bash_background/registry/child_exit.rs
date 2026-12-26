@@ -257,7 +257,7 @@ impl BgTaskRegistry {
         }
         let child_exit_observed = state.child_exit_observed;
         let memory_reason = pending_resource_stop_reason(state);
-        let updated = self.update_task_metadata_locked(task, db, |metadata| {
+        let updated = self.update_task_metadata_locked(task, &state.metadata, db, |metadata| {
             if let Some(reason) = &memory_reason {
                 metadata.mark_terminal(BgTaskStatus::Failed, Some(137), Some(reason.clone()));
                 super::super::persistence::persist_terminal_exit(&task.paths, metadata);
@@ -417,12 +417,14 @@ impl BgTaskRegistry {
                 state.pending_terminal_override = None;
                 return Ok(());
             }
-            // A committed macOS piped timeout publishes the cleanup result
-            // with the exit status. Until it commits, a natural exit wins.
+            // A committed macOS piped stop that still has to end or check
+            // processes outside the group publishes its cleanup result with the
+            // exit status. It marks that by saving a provisional result when it
+            // commits. Until then, a natural exit wins.
             #[cfg(target_os = "macos")]
             if state.kill_in_flight
                 && state.metadata.mode == BgMode::Pipes
-                && state.pending_terminal_override == Some(BgTaskStatus::TimedOut)
+                && state.metadata.timeout_cleanup.is_some()
             {
                 return Ok(());
             }
@@ -456,6 +458,11 @@ impl BgTaskRegistry {
                 (reason, None) => reason,
             };
             let sudo_refusal = state.metadata.sudo_refusal.clone();
+            // Only an exit that a stop caused keeps what the stop could verify.
+            let stop_owns_exit = memory_reason.is_some()
+                || committed_piped_override.is_some()
+                || (is_pty && marker == ExitMarker::Killed);
+            let cleanup = state.metadata.timeout_cleanup.filter(|_| stop_owns_exit);
             let transition = |metadata: &mut PersistedTask| {
                 // This update reloads the durable record. Preserve the stderr
                 // reader's sudo outcome even if its earlier checkpoint failed.
@@ -489,11 +496,17 @@ impl BgTaskRegistry {
                 // Capture uncertainty must not turn a successful command
                 // into a failure: retrying it could repeat side effects.
                 new_metadata.output_incomplete |= output_incomplete.is_some();
+                new_metadata.timeout_cleanup = cleanup;
                 *metadata = new_metadata;
             };
             let mut observed = state.metadata.clone();
             transition(&mut observed);
-            state.metadata = match self.update_task_metadata_locked(task, &mut db, transition) {
+            state.metadata = match self.update_task_metadata_locked(
+                task,
+                &state.metadata,
+                &mut db,
+                transition,
+            ) {
                 Ok(updated) => updated,
                 Err(error) => {
                     // The exit marker is authoritative even when storage is

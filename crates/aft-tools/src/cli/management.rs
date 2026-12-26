@@ -46,11 +46,10 @@ pub(super) fn fetch_management(
         )
         .await
         .map_err(|error| format!("daemon connection failed: {error}"))?;
-        let catalog = consumer
-            .catalog_list()
+        let listed = aft_base::protocol::module_list::listed_module(&consumer, "aft")
             .await
             .map_err(|error| format!("daemon catalog failed: {error}"))?;
-        require_operation(&catalog.modules, operation)?;
+        require_operation(listed.as_slice(), operation)?;
 
         let route = consumer
             .open_route(

@@ -110,6 +110,44 @@ async fn sandbox_escape_one_card_covers_a_folder_in_the_home_folder() {
     assert!(!copy.exists());
 }
 
+/// A command whose folder nobody knows after `source` runs once the person
+/// approves it, also with a file outside the project. If that file has become
+/// a link to a protected one meanwhile, nothing runs.
+#[tokio::test]
+async fn sandbox_escape_unknown_folder_runs_after_its_card_is_approved() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let (f, identity, notes) = notes_fixture();
+    let root = &identity.project_root;
+    std::fs::write(root.join("setup.sh"), "cd sub\n").unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let key = f.dir.path().join("key");
+    std::fs::write(&key, "denied").unwrap();
+    f.ctx
+        .update_config(|cfg| cfg.sandbox.read_deny = vec![key.clone()]);
+    let note = notes.join("n");
+    std::fs::write(&note, "note").unwrap();
+    let command = format!("source ./setup.sh; cat '{}' > out", note.display());
+    let out = root.join("sub/out");
+
+    let done = submit(&f, &identity, &command);
+    let approved = answer_card(&f, 0, &command, "run_once", done, || {
+        assert!(!out.exists(), "the command ran before the answer");
+    })
+    .await;
+    assert!(approved.success, "{approved:?}");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "note");
+
+    std::fs::remove_file(&out).unwrap();
+    let done = submit(&f, &identity, &command);
+    let refused = answer_card(&f, 1, &command, "run_once", done, || {
+        std::fs::remove_file(&note).unwrap();
+        std::os::unix::fs::symlink(&key, &note).unwrap();
+    })
+    .await;
+    assert_eq!(refused.data["code"], "path_access_denied", "{refused:?}");
+    assert!(!out.exists());
+}
+
 #[tokio::test]
 async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -166,19 +204,6 @@ async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
             format!("cp ~/{folder}/notes/key copy"),
             "path_access_denied",
         ),
-        // A command the scan can't read keeps its question.
-        (
-            format!("HOME=/other; cp x ~/{folder}/open/"),
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
-        ),
-        (
-            format!("{plain}; echo '"),
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
-        ),
-        (
-            format!("{plain}; git log --ext-diff"),
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
-        ),
         // Commands that AFT never runs.
         (format!("{plain}; pkill -f a"), "unsafe_kill_refused"),
     ];
@@ -230,6 +255,26 @@ async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
     let done = submit(&f, &identity, &plain);
     let declined = answer_card(&f, 0, &plain, "decline", done, || {}).await;
     assert_eq!(declined.data["code"], "sandbox_escape_declined");
+
+    // The card decides about a command that the scan can't read.
+    f.ctx
+        .update_config(|cfg| cfg.file_access.outside_project = OutsideProject::Ask);
+    for command in [
+        format!("HOME=/other; cp x ~/{folder}/open/"),
+        format!("{plain}; echo '"),
+        format!("{plain}; git log --ext-diff"),
+    ] {
+        let reply = escape_preflight_reply(
+            &f,
+            true,
+            json!({ "command": command, "escape_sandbox": "Copy the notes." }),
+        );
+        assert_eq!(
+            reply.data["code"],
+            aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE,
+            "{command}: {reply:?}"
+        );
+    }
 }
 
 /// The sandbox protects more login files than the file tools refuse. Their
@@ -390,7 +435,8 @@ async fn sandbox_escape_outside_approval_is_bound_to_its_command_and_folder() {
 }
 
 /// `sandbox.escape: allow` says that commands may leave the sandbox without a
-/// card. It never approved other folders, so those still get the card.
+/// card. It never approved other folders, so those still get the card, and so
+/// does a command that AFT can't read, which may use one.
 #[tokio::test]
 async fn sandbox_escape_allow_setting_still_files_the_card_for_an_outside_folder() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -416,6 +462,11 @@ async fn sandbox_escape_allow_setting_still_files_the_card_for_an_outside_folder
         std::fs::read_to_string(notes.join("copy")).unwrap(),
         "notes"
     );
+    // Nobody knows which folder this one writes in.
+    let command = "source ./setup.sh; cp x made";
+    let done = submit(&f, &identity, command);
+    let declined = answer_card(&f, 2, command, "decline", done, || {}).await;
+    assert_eq!(declined.data["code"], "sandbox_escape_declined");
 }
 
 /// A worker's outside folder was never refused for want of an answer: its

@@ -74,7 +74,7 @@ impl MeaningOff {
                 "Search by meaning is off, because the Local AI Engine can't use this computer's graphics. These results come from text and names."
             }
             Self::EngineNotInstalled => {
-                "Search by meaning is off, because the Local AI Engine isn't installed. These results come from text and names. The person can add it with `ck setup synapse`."
+                "Search by meaning is off, because the Local AI Engine isn't installed. These results come from text and names. The person can add it with `ck setup synapse`, if this computer has a graphics card that it can use."
             }
         }
     }

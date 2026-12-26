@@ -28,6 +28,9 @@ const LIVE_OUTPUT_PROBE_INTERVAL: Duration = Duration::from_secs(3);
 enum SampleRows {
     OnFactsChange,
     ProbeLiveOutput,
+    /// Collect the rows only if a file or a registry shows a change to some
+    /// row, live or saved.
+    ProbeSources,
     Requested,
 }
 
@@ -180,9 +183,13 @@ pub(in crate::subc) struct Service {
     executor: Arc<Executor>,
     state: RwLock<state::State>,
     sources: RwLock<HashMap<String, ShellReader>>,
-    db_facts: RwLock<DbFacts>,
+    /// What the last collection read, for the next one to reuse. Only the
+    /// blocking job of the refresh that holds `refresh_gate` takes it out, and
+    /// it puts it back before the gate opens, so this large cache moves from
+    /// job to job and is never copied.
+    db_facts: Arc<std::sync::Mutex<DbFacts>>,
     changed: watch::Sender<u64>,
-    refresh_gate: Mutex<()>,
+    refresh_gate: Arc<Mutex<()>>,
     subscriptions: Mutex<HashMap<(RouteChannel, u64), Subscription>>,
     /// Counts the subscriptions above for every project's watchdog pass. The
     /// service's own metadata subscription is not a viewer.
@@ -191,10 +198,22 @@ pub(in crate::subc) struct Service {
     stop: CancellationToken,
     #[cfg(test)]
     collect_calls: std::sync::atomic::AtomicU64,
+    /// Rows built by this service's refreshes.
+    #[cfg(test)]
+    rows_built: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     driver_done: CancellationToken,
     #[cfg(test)]
     fixed_revisions: Option<(u64, u64)>,
+    /// Runs in the next refresh's blocking job, between collecting and storing.
+    #[cfg(test)]
+    after_collect: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+fn lock_facts(facts: &std::sync::Mutex<DbFacts>) -> std::sync::MutexGuard<'_, DbFacts> {
+    facts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn now() -> u64 {
@@ -228,9 +247,9 @@ impl Service {
             executor,
             state: RwLock::new(state::State::new(blake3::hash(&epoch).to_hex().to_string())),
             sources: RwLock::new(HashMap::new()),
-            db_facts: RwLock::new(DbFacts::default()),
+            db_facts: Arc::default(),
             changed: watch::channel(0).0,
-            refresh_gate: Mutex::new(()),
+            refresh_gate: Arc::default(),
             subscriptions: Mutex::new(HashMap::new()),
             viewers: Arc::default(),
             draining: AtomicBool::new(false),
@@ -238,9 +257,13 @@ impl Service {
             #[cfg(test)]
             collect_calls: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
+            rows_built: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
             driver_done: CancellationToken::new(),
             #[cfg(test)]
             fixed_revisions,
+            #[cfg(test)]
+            after_collect: std::sync::Mutex::new(None),
         });
         let weak = Arc::downgrade(&service);
         let stop = service.stop.clone();
@@ -263,17 +286,23 @@ impl Service {
                 if service.subscriptions.lock().await.is_empty() {
                     continue;
                 }
-                let rows = rows
-                    || service
+                // No watchdog reports what happens to a task without a registry
+                // here, so each tick looks for changes to those itself.
+                let unwatched = !rows
+                    && service
                         .sources
                         .read()
                         .await
                         .values()
                         .any(ShellReader::is_persisted);
                 let at = tokio::time::Instant::now();
-                let sampling = if rows {
+                let sampling = if rows || unwatched {
                     next_live_probe = at + LIVE_OUTPUT_PROBE_INTERVAL;
-                    SampleRows::Requested
+                    if rows {
+                        SampleRows::Requested
+                    } else {
+                        SampleRows::ProbeSources
+                    }
                 } else if at >= next_live_probe {
                     // A descendant can keep writing after its task leaves the
                     // watchdog. Check for late output without rebuilding rows
@@ -284,7 +313,7 @@ impl Service {
                     SampleRows::OnFactsChange
                 };
                 service.refresh_if_subscribed(sampling).await;
-                if rows {
+                if rows || unwatched {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
@@ -318,7 +347,7 @@ impl Service {
             }
         };
         mark("refresh_gate");
-        let _refresh = self.refresh_gate.lock().await;
+        let gate = Arc::clone(&self.refresh_gate).lock_owned().await;
         // A viewer may leave while a background refresh waits for a direct
         // request's refresh. Recheck after acquiring the collection gate so
         // queued background work cannot restart collection without a viewer.
@@ -328,12 +357,13 @@ impl Service {
         let executor = self.executor.clone();
         mark("refresh_db_slot");
         let db = self.app.db();
-        mark("refresh_facts_read");
-        let previous = self.db_facts.read().await.clone();
+        let cache = Arc::clone(&self.db_facts);
         #[cfg(test)]
         self.collect_calls.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         let fixed_revisions = self.fixed_revisions;
+        #[cfg(test)]
+        let after_collect = self.after_collect.lock().unwrap().take();
         mark("refresh_collect");
         let viewers = Arc::clone(&self.viewers);
         let collected = tokio::task::spawn_blocking(move || {
@@ -342,27 +372,48 @@ impl Service {
             for ctx in executor.actor_contexts() {
                 ctx.bash_background().share_shell_viewers(&viewers);
             }
+            // If this job panics, the empty cache it leaves makes the next
+            // refresh read everything again.
+            let previous = std::mem::take(&mut *lock_facts(&cache));
+            #[cfg(not(test))]
+            let mut collected = collect(&executor, db.as_deref(), sampling, previous);
             #[cfg(test)]
-            if let Some((revision, generation)) = fixed_revisions {
-                return collect_with_revisions(
+            let mut collected = match fixed_revisions {
+                Some((revision, generation)) => collect_with_revisions(
                     &executor,
                     db.as_deref(),
                     sampling,
                     previous,
                     revision,
                     generation,
-                );
+                ),
+                None => collect(&executor, db.as_deref(), sampling, previous),
+            };
+            #[cfg(test)]
+            if let Some(hook) = after_collect {
+                hook();
             }
-            collect(&executor, db.as_deref(), sampling, previous)
+            let mut facts = std::mem::take(&mut collected.db);
+            facts.unpublished |= collected.rows_refreshed;
+            *lock_facts(&cache) = facts;
+            // A caller that stops waiting drops its refresh but not this job.
+            // Handing the gate back with the result keeps the next refresh
+            // from starting before this job has returned the cache.
+            (gate, collected)
         })
         .await;
-        let Ok(mut collected) = collected else {
+        let Ok((_refresh, mut collected)) = collected else {
             return;
         };
-        mark("refresh_facts_write");
-        *self.db_facts.write().await = collected.db;
+        #[cfg(test)]
+        self.rows_built
+            .fetch_add(collected.rows.len() as u64, Ordering::Relaxed);
         mark("refresh_state_write");
         let mut state = self.state.write().await;
+        mark("refresh_sources_write");
+        let mut sources = self.sources.write().await;
+        // Nothing below waits, so a dropped refresh has published either all
+        // of this or none of it.
         mark("refresh_publish");
         for root in &mut collected.status.roots {
             if root.lsp.is_none() {
@@ -377,13 +428,18 @@ impl Service {
         let before = state.sequence;
         if collected.rows_refreshed && collected.db_available {
             state.replace(collected.rows, collected.status);
-            mark("refresh_sources_write");
-            *self.sources.write().await = collected.sources;
-            mark("refresh_publish");
+            *sources = collected.sources;
+            lock_facts(&self.db_facts).unpublished = false;
         } else {
             state.update_status(collected.status);
         }
+        let listed = state.rows.len();
         state.expire(now());
+        if state.rows.len() != listed {
+            // Without its row a source can't be asked for any more, but a
+            // saved one would keep the driver looking for changes to it.
+            sources.retain(|id, _| state.rows.contains_key(id));
+        }
         if before != state.sequence {
             self.changed.send_replace(state.sequence);
         }
@@ -1088,14 +1144,17 @@ fn project_row(
     }
 }
 
-fn set_row_revision(row: &mut Row, reader: &ShellReader, previous: u64) {
+/// Whether the row's revision is recorded with its task. If that failed, the
+/// row keeps the `previous` one.
+fn set_row_revision(row: &mut Row, reader: &ShellReader, previous: u64) -> bool {
     row.revision = 0;
     let fingerprint = blake3::hash(&serde_json::to_vec(row).unwrap())
         .to_hex()
         .to_string();
-    row.revision = reader
-        .shell_revision_if_changed(&row.task_id, &fingerprint)
-        .unwrap_or(previous);
+    let recorded = reader.shell_revision_if_changed(&row.task_id, &fingerprint);
+    let saved = recorded.is_ok();
+    row.revision = recorded.unwrap_or(previous);
+    saved
 }
 
 fn readiness(value: &Value) -> Readiness {
@@ -1126,22 +1185,58 @@ fn readiness(value: &Value) -> Readiness {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct DbFacts {
     key: Option<FactsKey>,
+    /// The last rows collected with these facts were not published: their
+    /// refresh was dropped, or the database became busy halfway. The keys in
+    /// here then describe rows nobody has seen, so the next collection must
+    /// not take equal keys to mean that nothing changed.
+    unpublished: bool,
+    /// The revision of a row without a registry could not be recorded. No
+    /// change will announce that it can be now, so every tick tries again.
+    unsaved_revision: bool,
     root_agents: BTreeMap<String, Vec<String>>,
     truncated_roots: std::collections::BTreeSet<String>,
     holders: HashMap<ScopeKey, GrantHolder>,
-    saved: Vec<crate::db::bash_tasks::BashTaskRow>,
-    saved_key: Option<(usize, u64, i64)>,
+    /// By row id, which is the order the list reads them in.
+    saved: SavedRows,
+    saved_key: Option<SavedKey>,
     samples: ShellSnapshotCache,
+}
+
+type SavedRows = BTreeMap<i64, crate::db::bash_tasks::BashTaskRow>;
+
+/// The state of the task store that saved rows were read at: the connection,
+/// this process's write generation, and SQLite's count of the commits that
+/// other connections made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SavedKey {
+    connection: u64,
+    generation: u64,
+    data_version: i64,
+}
+
+/// How cached [`SavedRows`] have to change to match the store.
+struct SavedChanges {
+    /// Row ids that are still shown and not written since, ascending.
+    kept: Vec<i64>,
+    /// The other shown rows, as they are now.
+    read: Vec<(i64, crate::db::bash_tasks::BashTaskRow)>,
+}
+
+impl SavedChanges {
+    fn apply(self, saved: &mut SavedRows) {
+        saved.retain(|id, _| self.kept.binary_search(id).is_ok());
+        saved.extend(self.read);
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct FactsKey {
     revision: u64,
     roots: std::collections::BTreeSet<String>,
-    db_identity: Option<usize>,
+    db_identity: Option<u64>,
 }
 
 // Root-agent associations are sidebar hints, not an exhaustive agent inventory.
@@ -1278,12 +1373,10 @@ fn read_db_facts(
     // Only scopes observed on live or retained shell rows need a holder. No
     // context, registry, file or language-server lock is held in this closure.
     let loaded = with_db_read(db, |conn| {
-        let mut facts = DbFacts::default();
-        for key in scopes {
-            if let Some(holder) = crate::db::access_grant_rows::holder_for_scope(conn, key)? {
-                facts.holders.insert(key.clone(), holder);
-            }
-        }
+        let mut facts = DbFacts {
+            holders: crate::db::access_grant_rows::holders_for_scopes(conn, scopes)?,
+            ..Default::default()
+        };
         read_root_agents(conn, roots, &mut facts)?;
         Ok(facts)
     });
@@ -1291,6 +1384,7 @@ fn read_db_facts(
         facts.saved = std::mem::take(&mut previous.saved);
         facts.saved_key = previous.saved_key;
         facts.samples = previous.samples;
+        facts.unpublished = previous.unpublished;
         (facts, true)
     } else {
         (previous, false)
@@ -1350,8 +1444,13 @@ fn collect_at_store_revision(
     )
 }
 
-/// The saved task rows the pane can show, keyed by the database state they
-/// were read at; `None` for the rows when that state matches `previous_key`.
+/// What changed in the saved task rows the pane can show since `saved` was read
+/// at `previous_key`, with the state they are at now; no changes when that
+/// state is the same.
+///
+/// Rows that nobody wrote since are kept, not read again. That needs the name
+/// of every task written: if another connection committed, the connection was
+/// replaced or this process no longer knows its own writes, all are read.
 ///
 /// `bash_tasks` keeps every task until retention deletes it, so the table can
 /// be large while the pane shows few rows. The row ids come from one indexed
@@ -1361,38 +1460,88 @@ fn collect_at_store_revision(
 /// on the next collection: it changes the key read with the ids.
 fn read_saved_rows(
     db: &crate::db::DbMutex,
-    previous_key: Option<(usize, u64, i64)>,
+    previous_key: Option<SavedKey>,
+    saved: &SavedRows,
     generation: u64,
-) -> Option<(
-    (usize, u64, i64),
-    Option<Vec<crate::db::bash_tasks::BashTaskRow>>,
-)> {
-    let (saved_key, ids) = with_db_read(db, |conn| {
+) -> Option<(SavedKey, Option<SavedChanges>)> {
+    let (saved_key, changed) = with_db_read(db, |conn| {
         // data_version catches committed writes from other connections
         // and processes; the process generation covers this connection's
         // own writes, which SQLite excludes from data_version.
-        let version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        let saved_key = (std::ptr::from_ref(db) as usize, generation, version);
-        let ids = if previous_key == Some(saved_key) {
-            None
-        } else {
-            Some(crate::db::bash_tasks::operator_shell_row_ids(
-                conn,
-                now().saturating_sub(RETENTION_MS),
-            )?)
+        let saved_key = SavedKey {
+            connection: db.identity(),
+            generation,
+            data_version: conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
         };
-        Ok((saved_key, ids))
+        if previous_key == Some(saved_key) {
+            return Ok((saved_key, None));
+        }
+        let ids = crate::db::bash_tasks::operator_shell_row_ids(
+            conn,
+            now().saturating_sub(RETENTION_MS),
+        )?;
+        // Asked under the lock and not only up to `generation`, so a write that
+        // got in just before the lock is read now, together with its row id.
+        let written = previous_key
+            .filter(|previous| {
+                previous.connection == saved_key.connection
+                    && previous.data_version == saved_key.data_version
+            })
+            .and_then(|previous| crate::db::bash_tasks::tasks_written_since(previous.generation));
+        Ok((saved_key, Some((ids, written))))
     })?;
-    let Some(ids) = ids else {
+    let Some((ids, written)) = changed else {
         return Some((saved_key, None));
     };
-    let mut saved = Vec::with_capacity(ids.len());
-    for batch in ids.chunks(crate::db::bash_tasks::OPERATOR_SHELL_ROW_BATCH) {
-        saved.extend(with_db_read_batch(db, |conn| {
+    // SQLite gives the row id of a deleted task to a new one. The cached row
+    // names the deleted task, whose deletion is a write like any other.
+    let (kept, changed): (Vec<i64>, Vec<i64>) = ids.into_iter().partition(|id| {
+        written.as_ref().is_some_and(|written| {
+            saved
+                .get(id)
+                .is_some_and(|row| !written.contains(&row.task_id))
+        })
+    });
+    let mut read = Vec::with_capacity(changed.len());
+    for batch in changed.chunks(crate::db::bash_tasks::OPERATOR_SHELL_ROW_BATCH) {
+        read.extend(with_db_read_batch(db, |conn| {
             crate::db::bash_tasks::bash_task_rows_by_rowid(conn, batch)
         })?);
     }
-    Some((saved_key, Some(saved)))
+    Some((saved_key, Some(SavedChanges { kept, read })))
+}
+
+/// Whether the database still offers this row to the list. Rows are read again
+/// only when the store changes, so one that was in the window when it was read
+/// can have left it since.
+fn saved_in_window(row: &crate::db::bash_tasks::BashTaskRow, observed_at: u64) -> bool {
+    let completed_at = row.completed_at.map(|ms| u64::try_from(ms).unwrap_or(0));
+    state::ended_retained(completed_at, observed_at)
+}
+
+/// Whether collecting the rows now could give others than the last time, given
+/// that the store and the facts did not change since. Rows that only left the
+/// window are not a change: they expire from the published list by themselves.
+fn sources_changed(
+    contexts: &[Arc<crate::context::AppContext>],
+    facts: &DbFacts,
+    observed_at: u64,
+) -> bool {
+    let in_window = |metadata: &crate::bash_background::persistence::PersistedTask| {
+        state::ended_retained(metadata.finished_at, observed_at)
+    };
+    let mut live = std::collections::HashSet::new();
+    facts.unsaved_revision
+        || contexts.iter().any(|ctx| {
+            ctx.bash_background()
+                .shell_tasks_changed(&facts.samples, in_window, &mut live)
+        })
+        || facts.samples.live_task_gone(&live, in_window)
+        || facts
+            .saved
+            .values()
+            .filter(|row| saved_in_window(row, observed_at) && !live.contains(&row.task_id))
+            .any(|row| facts.samples.saved_row_changed(row))
 }
 
 fn collect_with_revisions(
@@ -1418,15 +1567,17 @@ fn collect_with_revisions(
     let key = FactsKey {
         revision,
         roots: bound_roots.clone(),
-        db_identity: db.map(|db| std::ptr::from_ref(db) as usize),
+        db_identity: db.map(crate::db::DbMutex::identity),
     };
-    let mut dirty = previous.key.as_ref() != Some(&key);
+    let mut dirty = previous.unpublished || previous.key.as_ref() != Some(&key);
     let mut facts = previous;
     let mut db_available = true;
     if let Some(db) = db {
-        if let Some((saved_key, saved)) = read_saved_rows(db, facts.saved_key, generation) {
-            if let Some(saved) = saved {
-                facts.saved = saved;
+        if let Some((saved_key, changes)) =
+            read_saved_rows(db, facts.saved_key, &facts.saved, generation)
+        {
+            if let Some(changes) = changes {
+                changes.apply(&mut facts.saved);
                 dirty = true;
             }
             facts.saved_key = Some(saved_key);
@@ -1448,6 +1599,7 @@ fn collect_with_revisions(
                     ctx.bash_background()
                         .shell_outputs_changed(&facts.samples, in_window)
                 }),
+                SampleRows::ProbeSources => sources_changed(&contexts, &facts, observed_at),
                 SampleRows::Requested => true,
             });
     let mut observations = Vec::new();
@@ -1456,7 +1608,7 @@ fn collect_with_revisions(
         if observe {
             let registry = ctx.bash_background();
             for snapshot in registry.shell_snapshots_cached(&mut facts.samples, in_window) {
-                if !state::retained(&project_row(&snapshot, None), now()) {
+                if !state::ended_retained(snapshot.metadata.finished_at, now()) {
                     continue;
                 }
                 if let Some(reader) = registry.shell_reader(&snapshot.metadata.task_id) {
@@ -1468,31 +1620,28 @@ fn collect_with_revisions(
     }
     if observe {
         let observed_at = now();
-        for saved in facts.saved.iter().cloned() {
+        let mut offered = std::collections::HashSet::new();
+        for saved in facts.saved.values() {
             if sources.contains_key(&saved.task_id) {
                 continue;
             }
-            // `facts.saved` is reloaded only when the store changes, so a row
-            // loaded while in the window can expire later. Skip it before
-            // sampling, or each collection would reopen its files and then
-            // drop the sample again.
-            let completed_at = saved.completed_at.map(|ms| u64::try_from(ms).unwrap_or(0));
-            if !state::ended_retained(completed_at, observed_at) {
+            // Skip an expired row before sampling, or each collection would
+            // reopen its files and then drop the sample again.
+            if !saved_in_window(saved, observed_at) {
                 continue;
             }
+            offered.insert(saved.task_id.as_str());
             if let Some((snapshot, reader)) =
                 ShellReader::persisted_cached(saved, &mut facts.samples)
             {
-                if !state::retained(&project_row(&snapshot, None), now()) {
+                if !state::ended_retained(snapshot.metadata.finished_at, now()) {
                     continue;
                 }
                 sources.insert(snapshot.metadata.task_id.clone(), reader);
                 observations.push(snapshot);
             }
         }
-    }
-    if observe {
-        facts.samples.retain(&sources);
+        facts.samples.retain(&sources, &offered);
     }
     if dirty && db_available {
         let scopes = observations
@@ -1526,13 +1675,15 @@ fn collect_with_revisions(
             );
             rows.push(row);
         }
+        facts.unsaved_revision = false;
     }
     let mut root_agents = facts.root_agents.clone();
     root_agents.retain(|root, _| bound_roots.contains(root));
     for row in &mut rows {
         if let Some(reader) = sources.get(&row.task_id) {
             let previous = row.revision;
-            set_row_revision(row, reader, previous);
+            let saved = set_row_revision(row, reader, previous);
+            facts.unsaved_revision |= !saved && reader.is_persisted();
         }
     }
     let mut roots = Vec::new();

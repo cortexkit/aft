@@ -69,31 +69,4 @@ mod tests {
         assert_eq!(thread_cpu_time(), None);
         assert!(ThreadCpuSample::now().is_none());
     }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    #[ignore = "clock-read microbenchmark, run explicitly with --ignored --nocapture"]
-    fn cpu_phase_clock_overhead() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        const N: u32 = 100_000;
-        let start = Instant::now();
-        for _ in 0..N {
-            black_box(Instant::now());
-        }
-        let wall_only = start.elapsed();
-        let start = Instant::now();
-        for _ in 0..N {
-            black_box(Instant::now());
-            black_box(ThreadCpuSample::now());
-        }
-        let paired = start.elapsed();
-        println!(
-            "{N} boundaries: wall-only={:.1} ns, wall+CPU={:.1} ns, added={:.1} ns/boundary",
-            wall_only.as_nanos() as f64 / f64::from(N),
-            paired.as_nanos() as f64 / f64::from(N),
-            paired.saturating_sub(wall_only).as_nanos() as f64 / f64::from(N)
-        );
-    }
 }

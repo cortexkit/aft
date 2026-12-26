@@ -11,19 +11,19 @@
 //! reranked, and nothing is committed for its list.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{RerankSettings, SelectedBackend, FIXTURE_PACK_ENV, RECORD_PACK_ENV};
 use crate::config::{Config, RerankBackendKind, SearchConfig, SemanticBackendConfig};
 
-/// Most build attempts for one set of inputs before the slot gives up until
-/// the inputs change again.
+/// Quick attempts for one set of inputs before switching to search-driven probes.
 #[doc(hidden)]
 pub const MAX_BUILD_ATTEMPTS: u32 = 6;
 /// Wait before the second attempt; each later wait doubles, up to
 /// `MAX_BUILD_BACKOFF`.
 pub(crate) const BUILD_BACKOFF: Duration = Duration::from_secs(2);
 pub(crate) const MAX_BUILD_BACKOFF: Duration = Duration::from_secs(60);
+const RECHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Everything that decides which backend a context uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +80,21 @@ impl BuildInputs {
 /// Runs off the search path and may block and do I/O.
 pub(crate) type Constructor =
     Arc<dyn Fn(&BuildInputs) -> Result<Option<SelectedBackend>, String> + Send + Sync>;
+type Builder =
+    Arc<dyn Fn(&BuildInputs) -> Result<Option<SelectedBackend>, BuildFailure> + Send + Sync>;
+
+enum BuildFailure {
+    Absent(String),
+    Fault(String),
+}
+
+impl BuildFailure {
+    fn reason(self) -> String {
+        match self {
+            Self::Absent(reason) | Self::Fault(reason) => reason,
+        }
+    }
+}
 
 /// What a search finds in the slot.
 #[derive(Clone)]
@@ -98,6 +113,8 @@ struct SlotState {
     generation: u64,
     inputs: Option<BuildInputs>,
     installed: Installed,
+    retry_at: Option<Instant>,
+    absence_reported: bool,
 }
 
 /// A context's reranker backend, rebuilt in the background when its inputs
@@ -105,34 +122,46 @@ struct SlotState {
 #[doc(hidden)]
 pub struct BackendSlot {
     state: Arc<Mutex<SlotState>>,
-    constructor: Mutex<Constructor>,
+    constructor: Mutex<Builder>,
     backoff: Mutex<Duration>,
+    recheck_interval: Duration,
 }
 
 impl Default for BackendSlot {
     fn default() -> Self {
-        Self::with_constructor(Arc::new(build_backend))
+        Self::new(Arc::new(build), RECHECK_INTERVAL)
     }
 }
 
 impl BackendSlot {
     #[doc(hidden)]
     pub fn with_constructor(constructor: Constructor) -> Self {
+        Self::new(
+            Arc::new(move |inputs| constructor(inputs).map_err(BuildFailure::Fault)),
+            RECHECK_INTERVAL,
+        )
+    }
+
+    fn new(constructor: Builder, recheck_interval: Duration) -> Self {
         Self {
             state: Arc::new(Mutex::new(SlotState {
                 generation: 0,
                 inputs: None,
                 installed: Installed::Off,
+                retry_at: None,
+                absence_reported: false,
             })),
             constructor: Mutex::new(constructor),
             backoff: Mutex::new(BUILD_BACKOFF),
+            recheck_interval,
         }
     }
 
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn set_constructor_for_test(&self, constructor: Constructor, backoff: Duration) {
-        *lock(&self.constructor) = constructor;
+        *lock(&self.constructor) =
+            Arc::new(move |inputs| constructor(inputs).map_err(BuildFailure::Fault));
         *lock(&self.backoff) = backoff;
     }
 
@@ -142,38 +171,76 @@ impl BackendSlot {
     /// returns so the first benchmark search already has it.
     #[doc(hidden)]
     pub fn reconcile(&self, inputs: BuildInputs) {
+        self.update(inputs, false);
+    }
+
+    fn update(&self, inputs: BuildInputs, requested: bool) -> Installed {
         let mut state = lock(&self.state);
-        if state.inputs.as_ref() == Some(&inputs) {
-            return;
+        let changed = state.inputs.as_ref() != Some(&inputs);
+        let stale_pin = matches!(&state.installed, Installed::Ready(backend) if backend.backend.needs_rebuild());
+        let slow_probe = state
+            .retry_at
+            .is_some_and(|retry_at| Instant::now() >= retry_at);
+        if !(changed || requested && (slow_probe || stale_pin)) {
+            return state.installed.clone();
         }
+        let slow_probe = !changed && slow_probe;
         state.generation += 1;
         let generation = state.generation;
+        state.retry_at = None;
+        if !slow_probe {
+            state.absence_reported = false;
+        }
         if inputs.reranking_off() {
             state.inputs = Some(inputs);
             state.installed = Installed::Off;
-            return;
+            return Installed::Off;
         }
         state.inputs = Some(inputs.clone());
-        state.installed = Installed::NotReady("backend not ready".to_string());
+        if !slow_probe {
+            state.installed = Installed::NotReady("backend not ready".to_string());
+        }
+        let not_ready = state.installed.clone();
         drop(state);
 
         let constructor = lock(&self.constructor).clone();
         let backoff = *lock(&self.backoff);
         let shared = self.state.clone();
+        let recheck_interval = self.recheck_interval;
+        let attempts = if slow_probe { 1 } else { MAX_BUILD_ATTEMPTS };
+        let build = move || {
+            build_with_retries(
+                shared,
+                generation,
+                inputs,
+                constructor,
+                backoff,
+                recheck_interval,
+                attempts,
+            )
+        };
         if crate::environment::non_empty_os_var(FIXTURE_PACK_ENV).is_some() {
-            build_with_retries(shared, generation, inputs, constructor, backoff);
-            return;
+            build();
+            let state = lock(&self.state);
+            return if state.generation == generation {
+                state.installed.clone()
+            } else {
+                not_ready
+            };
         }
         let spawned = std::thread::Builder::new()
             .name("aft-rerank-build".to_string())
-            .spawn(move || build_with_retries(shared, generation, inputs, constructor, backoff));
+            .spawn(build);
         if let Err(error) = spawned {
             let mut state = lock(&self.state);
             if state.generation == generation {
                 state.installed =
                     Installed::NotReady(format!("backend build not started: {error}"));
+                state.retry_at = Some(Instant::now() + recheck_interval);
+                return state.installed.clone();
             }
         }
+        not_ready
     }
 
     /// The installed backend for `inputs`, without I/O and without waiting.
@@ -181,14 +248,7 @@ impl BackendSlot {
     /// starts a build and returns `NotReady` until it finishes.
     #[doc(hidden)]
     pub fn read(&self, inputs: BuildInputs) -> Installed {
-        {
-            let state = lock(&self.state);
-            if state.inputs.as_ref() == Some(&inputs) {
-                return state.installed.clone();
-            }
-        }
-        self.reconcile(inputs);
-        lock(&self.state).installed.clone()
+        self.update(inputs, true)
     }
 }
 
@@ -196,11 +256,16 @@ fn build_with_retries(
     state: Arc<Mutex<SlotState>>,
     generation: u64,
     inputs: BuildInputs,
-    constructor: Constructor,
+    constructor: Builder,
     backoff: Duration,
+    recheck_interval: Duration,
+    attempts: u32,
 ) {
     let mut wait = backoff;
-    for attempt in 1..=MAX_BUILD_ATTEMPTS {
+    for attempt in 1..=attempts {
+        if lock(&state).generation != generation {
+            return;
+        }
         let built = constructor(&inputs);
         let mut current = lock(&state);
         if current.generation != generation {
@@ -217,18 +282,30 @@ fn build_with_retries(
                 current.installed = Installed::Ready(backend);
                 return;
             }
-            Err(reason) => {
+            Err(BuildFailure::Absent(reason)) => {
+                if !current.absence_reported {
+                    crate::slog_info!("rerank backend unavailable: {reason}");
+                    current.absence_reported = true;
+                }
+                current.installed = Installed::NotReady(reason);
+                current.retry_at = Some(Instant::now() + recheck_interval);
+                return;
+            }
+            Err(BuildFailure::Fault(reason)) => {
                 crate::slog_warn!(
-                    "rerank backend build failed (attempt {attempt}/{MAX_BUILD_ATTEMPTS}): {reason}"
+                    "rerank backend build failed (attempt {attempt}/{attempts}): {reason}"
                 );
                 current.installed = Installed::NotReady(reason);
+                current.absence_reported = false;
+                if attempt == attempts {
+                    current.retry_at = Some(Instant::now() + recheck_interval);
+                    return;
+                }
             }
         }
         drop(current);
-        if attempt < MAX_BUILD_ATTEMPTS {
-            std::thread::sleep(wait);
-            wait = (wait * 2).min(MAX_BUILD_BACKOFF);
-        }
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(MAX_BUILD_BACKOFF);
     }
 }
 
@@ -241,18 +318,24 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The production constructor. Runs on the slot's build thread.
 #[doc(hidden)]
 pub fn build_backend(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, String> {
+    build(inputs).map_err(BuildFailure::reason)
+}
+
+fn build(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, BuildFailure> {
     if inputs.cache_unavailable {
-        return Err(aft_db::root_cache::CACHE_DIR_UNAVAILABLE.into());
+        return Err(BuildFailure::Fault(
+            aft_db::root_cache::CACHE_DIR_UNAVAILABLE.into(),
+        ));
     }
     if let Some(path) = crate::environment::non_empty_os_var(FIXTURE_PACK_ENV) {
-        return super::fixture::shared_fixture_backend(std::path::Path::new(&path)).map(
-            |backend| {
+        return super::fixture::shared_fixture_backend(std::path::Path::new(&path))
+            .map(|backend| {
                 Some(SelectedBackend {
                     backend,
                     fail_closed: true,
                 })
-            },
-        );
+            })
+            .map_err(BuildFailure::Fault);
     }
     let settings = RerankSettings::resolve(&inputs.search);
     match settings.backend {
@@ -262,10 +345,11 @@ pub fn build_backend(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, St
                 settings.model.as_deref(),
                 inputs.semantic.local_cache_dir.clone(),
                 inputs.cache_lease.as_ref().map(Arc::downgrade),
-            )?;
+            )
+            .map_err(BuildFailure::Fault)?;
             // Download and load now, so the backend is installed only once it
             // can score.
-            backend.ensure_loaded()?;
+            backend.ensure_loaded().map_err(BuildFailure::Fault)?;
             let backend: Arc<dyn super::RerankBackend> = backend;
             let backend = match crate::environment::non_empty_os_var(RECORD_PACK_ENV) {
                 Some(path) => super::fixture::recording(backend, path.into()),
@@ -276,7 +360,7 @@ pub fn build_backend(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, St
                 fail_closed: false,
             }))
         }
-        RerankBackendKind::Remote => build_remote(inputs),
+        RerankBackendKind::Remote => build_remote(inputs).map_err(BuildFailure::Fault),
         RerankBackendKind::Synapse => build_synapse(inputs),
     }
 }
@@ -322,12 +406,13 @@ fn build_remote(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, String>
 /// Discover the served model fingerprint on the build thread and keep it fixed
 /// for the backend's lifetime, so paging never mixes orders from different models.
 /// Failed discovery leaves NotReady rather than installing an unverified model.
-fn build_synapse(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, String> {
+fn build_synapse(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, BuildFailure> {
+    use super::synapse::DiscoveryError;
     let config = inputs
         .search
         .rerank
         .as_ref()
-        .ok_or("synapse rerank configuration is missing")?;
+        .ok_or_else(|| BuildFailure::Fault("synapse rerank configuration is missing".into()))?;
     let model = config.model.clone().unwrap_or_default();
     let timeout = RerankSettings::resolve(&inputs.search)
         .timeout
@@ -336,7 +421,7 @@ fn build_synapse(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, String
     // admission waits short instead of queuing behind bulk inference.
     let required_fingerprint = None;
     let max_queue_ms = 100;
-    let backend = super::synapse::SynapseReranker::connect(
+    let backend = super::synapse::SynapseReranker::discover(
         &inputs.semantic,
         model,
         required_fingerprint,
@@ -344,9 +429,118 @@ fn build_synapse(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, String
         inputs.under_subc,
         std::time::Instant::now() + timeout,
     )
-    .map_err(|error| error.skip_reason())?;
+    .map_err(|error| match error {
+        DiscoveryError::Absent(reason) => BuildFailure::Absent(reason),
+        DiscoveryError::Fault(error) => BuildFailure::Fault(error.skip_reason()),
+    })?;
     Ok(Some(SelectedBackend {
         backend: Arc::new(backend),
         fail_closed: false,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RerankConfig;
+    use crate::synapse_embed::route_fixture::{Computer, Daemon, Reply};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn synapse_slot_finds_a_late_download_and_repins_after_refusals() {
+        let revision = Arc::new(AtomicUsize::new(0));
+        let model_checks = Arc::new(AtomicUsize::new(0));
+        let replies = Arc::new({
+            let revision = revision.clone();
+            let model_checks = model_checks.clone();
+            move |request: &serde_json::Value| {
+                let revision = revision.load(Ordering::SeqCst);
+                let pin = format!("pin-{revision}");
+                match request["method"].as_str()? {
+                    "models.list" => {
+                        model_checks.fetch_add(1, Ordering::SeqCst);
+                        let model = json!({"model_id":"ranking", "default_for_task":"rerank", "fingerprints":[pin]});
+                        let models = if revision == 0 { vec![] } else { vec![model] };
+                        Some(Reply::Response(json!({"result":{"models":models}})))
+                    }
+                    "rerank.score" if request["params"]["required_fingerprint"] == pin => Some(
+                        Reply::Response(json!({"result":{"fingerprint":pin,"scores":[2.0]}})),
+                    ),
+                    "rerank.score" if revision == 2 => Some(Reply::Error(json!({
+                        "code":"substitution_rejected", "message":"required fingerprint cannot be substituted"
+                    }))),
+                    "rerank.score" => Some(Reply::Response(
+                        json!({"result":{"error":{"code":"model_not_installed"}}}),
+                    )),
+                    method => panic!("unexpected method {method}"),
+                }
+            }
+        });
+        let daemon = Daemon::with_computer(Arc::new(Mutex::new(Computer {
+            replies: Some(replies),
+            ..Computer::without_models(None)
+        })));
+        let mut config = Config::default();
+        config.semantic = super::super::synapse::synapse_fixture::config(daemon.path.clone());
+        config.search.rerank = Some(RerankConfig {
+            backend: Some(RerankBackendKind::Synapse),
+            ..RerankConfig::default()
+        });
+        let inputs = BuildInputs::from_config(&config, true);
+        let slot = BackendSlot::new(Arc::new(build), Duration::from_millis(25));
+        let wait_for = |condition: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !condition() {
+                assert!(
+                    Instant::now() < deadline,
+                    "backend did not reach expected state"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(matches!(slot.read(inputs.clone()), Installed::NotReady(_)));
+        wait_for(&mut || {
+            lock(&slot.state)
+                .retry_at
+                .is_some_and(|at| Instant::now() >= at)
+        });
+        assert_eq!(model_checks.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(lock(&slot.state).installed, Installed::NotReady(ref reason) if reason == super::super::synapse::MODEL_REQUIRED)
+        );
+
+        for new_revision in 1..=3 {
+            let previous = lock(&slot.state).installed.clone();
+            revision.store(new_revision, Ordering::SeqCst);
+            slot.reconcile(inputs.clone());
+            assert_eq!(model_checks.load(Ordering::SeqCst), new_revision);
+            if let Installed::Ready(old) = previous {
+                assert!(old
+                    .backend
+                    .score(
+                        "q",
+                        &[super::super::RerankDoc { text: "doc" }],
+                        Instant::now() + Duration::from_secs(2)
+                    )
+                    .is_err());
+                assert_eq!(
+                    old.backend.fingerprint().revision,
+                    format!("pin-{}", new_revision - 1)
+                );
+                assert_eq!(
+                    model_checks.load(Ordering::SeqCst),
+                    new_revision,
+                    "scoring must not wait on rediscovery"
+                );
+            }
+            assert!(matches!(slot.read(inputs.clone()), Installed::NotReady(_)));
+            wait_for(
+                &mut || matches!(slot.read(inputs.clone()), Installed::Ready(ref backend) if backend.backend.fingerprint().revision == format!("pin-{new_revision}")),
+            );
+        }
+        assert_eq!(model_checks.load(Ordering::SeqCst), 4);
+        drop(slot);
+        daemon.finish();
+    }
 }

@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use super::content_target::{language_link, validate_content_path};
 use crate::context::AppContext;
 use crate::edit;
 use crate::extract::{
@@ -107,7 +108,7 @@ pub fn handle_extract_function(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     // --- Validate file ---
-    let path = match ctx.validate_path(&req.id, Path::new(file)) {
+    let path = match validate_content_path(ctx, &req.id, Path::new(file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
@@ -118,9 +119,11 @@ pub fn handle_extract_function(req: &RawRequest, ctx: &AppContext) -> Response {
             format!("extract_function: file not found: {}", file),
         );
     }
+    let link = language_link(ctx, Path::new(file), &path);
+    let language_path = link.as_deref().unwrap_or(&path);
 
     // --- Language guard (D101) ---
-    let lang = match detect_language(&path) {
+    let lang = match detect_language(language_path) {
         Some(l) => l,
         None => {
             return Response::error(
@@ -157,7 +160,7 @@ pub fn handle_extract_function(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
-    let tree = match crate::parser::FileParser::parse_source(&path, &source, lang) {
+    let tree = match crate::parser::FileParser::parse_source(language_path, &source, lang) {
         Ok(tree) => tree,
         Err(error) => {
             return Response::error_with_data(
@@ -340,7 +343,7 @@ pub fn handle_extract_function(req: &RawRequest, ctx: &AppContext) -> Response {
         tool_policy,
         &path,
         &new_source,
-        &ctx.config(),
+        edit::WriteConfig::from(&ctx.config()).with_language_of(link.as_deref()),
         &req.params,
         &source,
         &observation,
@@ -372,8 +375,8 @@ pub fn handle_extract_function(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     }
 
-    if let Ok(final_content) = std::fs::read_to_string(&path) {
-        write_result.lsp_outcome = ctx.lsp_post_write(&path, &final_content, &req.params);
+    if let Ok(final_content) = aft_base::call_places::read_to_string(&path) {
+        write_result.lsp_outcome = ctx.lsp_post_write(language_path, &final_content, &req.params);
     }
 
     let param_count = free_vars.parameters.len();

@@ -2576,7 +2576,8 @@ async fn consent_open_timeout_closes_a_late_accepted_route() {
     tokio::time::resume();
     let result = pending.await.unwrap();
     assert!(
-        matches!(&result, Err(ConsentError::Unavailable(message)) if message.contains("timed out at its deadline")),
+        // The open and its reply have the same deadline, and either can end first.
+        matches!(&result, Err(ConsentError::Unavailable(message)) if message.contains("deadline")),
         "expected a route.open timeout, got {result:?}"
     );
     assert!(transport.routes.lock().unwrap().is_empty());

@@ -130,30 +130,3 @@ fn watcher_without_clients_has_no_overflow_reload_target() {
     assert!(backlog.apply(&mut manager).is_empty());
     assert!(manager.watched_file_skip_logged.is_empty());
 }
-
-#[test]
-#[ignore = "release-mode watcher lock-hold measurement"]
-fn measure_watcher_without_clients_lock_hold() {
-    let tmp = tempfile::tempdir().unwrap();
-    for index in 0..WATCHER_FORWARD_BACKLOG_CAP {
-        std::fs::write(
-            tmp.path().join(format!("file-{index}.rs")),
-            "fn example() {}\n",
-        )
-        .unwrap();
-    }
-    let manager = parking_lot::Mutex::new(LspManager::new());
-    let mut elapsed = Vec::new();
-    for _ in 0..101 {
-        let backlog = backlog(tmp.path());
-        let mut manager = manager.lock();
-        let started = Instant::now();
-        assert!(backlog.apply(&mut manager).is_empty());
-        elapsed.push(started.elapsed());
-    }
-    elapsed.sort();
-    eprintln!(
-        "2048-path no-client backlog, 101 samples: locked apply p50={:?}, p95={:?}",
-        elapsed[50], elapsed[95]
-    );
-}

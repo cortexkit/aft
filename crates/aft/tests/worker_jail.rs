@@ -2659,6 +2659,17 @@ fn linux_launcher_has_landlock() -> bool {
     true
 }
 
+/// How the launcher confines commands on this computer: `bwrap` or `landlock`.
+#[cfg(target_os = "linux")]
+fn linux_backend() -> String {
+    let output = Command::new(aft_binary::aft_binary())
+        .args(["sandbox-launch", "--support"])
+        .output()
+        .unwrap();
+    let support: Value = serde_json::from_slice(&output.stdout).unwrap();
+    support["backend"].as_str().unwrap_or_default().to_owned()
+}
+
 fn native_available() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -3652,7 +3663,7 @@ fn worker_jail_session_dbus_listener_requires_a_worker_probe() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn worker_jail_session_dbus_socket_is_hidden_or_reported_reachable() {
+async fn worker_jail_session_dbus_socket_is_never_reachable() {
     if !native_available() {
         return;
     }
@@ -3703,17 +3714,20 @@ async fn worker_jail_session_dbus_socket_is_hidden_or_reported_reachable() {
             );
             continue;
         }
-        assert!(reply.contains("BUS_REACHABLE_2"), "{profile}: {reply}");
+        // Without bubblewrap the socket stays visible, but the worker can't connect.
+        assert!(!reply.contains("BUS_REACHABLE_2"), "{profile}: {reply}");
+        assert!(reply.contains("PermissionError"), "{profile}: {reply}");
         assert!(
-            reply.contains("unenforced=[session_dbus_keyring,")
-                && (reply.contains(",app_launch,") || reply.contains(",app_launch]")),
-            "missing named unenforced capability: {reply}"
+            reply.contains("sandbox-launch: local_sockets=")
+                && !reply.contains("session_dbus_keyring")
+                && !reply.contains("app_launch"),
+            "{profile}: {reply}"
         );
-        // A real AF_UNIX connect and payload, not merely an environment check,
-        // demonstrate data exchange at the configured session-bus socket path.
+        // Not even an empty connection of the worker got through.
         let listener = listener.take().unwrap();
-        let bytes = read_worker_session_bus_probe(&listener, Duration::from_secs(30)).unwrap();
-        assert_eq!(&bytes, b"worker-session-bus-probe");
+        let error =
+            read_worker_session_bus_probe(&listener, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 }
 
@@ -4205,11 +4219,17 @@ printf 'ISOLATION_OK\n'
         output.contains("CROSS_CONNECT_DENIED") && output.contains("ALIAS_CONNECT_DENIED"),
         "{output}"
     );
+    // Without bubblewrap the launcher makes the connections and refuses every
+    // socket that isn't this command's own.
     #[cfg(target_os = "linux")]
-    assert!(
-        output.contains("CROSS_CONNECT_ALLOWED"),
-        "Landlock pathname AF_UNIX measurement changed: {output}"
-    );
+    if linux_backend() == "bwrap" {
+        assert!(output.contains("CROSS_CONNECT_ALLOWED"), "{output}");
+    } else {
+        assert!(
+            output.contains("CROSS_CONNECT_DENIED") && output.contains("ALIAS_CONNECT_DENIED"),
+            "{output}"
+        );
+    }
     let status = jail
         .tool_reply("bash_status", json!({"taskId":first_task}))
         .await;
@@ -4415,7 +4435,7 @@ async fn worker_gh_read_t10_retained_descendants_fail_after_end_cancel_timeout_a
             r#"set -eu
 gh api repos/cortexkit/aft >/dev/null
 python3 - {} {} {} <<'PY'
-import os, json, socket, struct, sys, time
+import fcntl, os, json, socket, struct, sys, time
 with open(os.environ['AFT_GH_READ_CAPABILITY_FILE']) as f:
  capability = f.read()
 endpoint = os.environ['AFT_GH_READ_SOCKET']
@@ -4426,6 +4446,7 @@ fd = os.open('/dev/null', os.O_RDWR)
 for n in range(3): os.dup2(fd, n)
 if fd > 2: os.close(fd)
 ready, go, outcome = sys.argv[1:]
+alive = open(ready + '-alive', 'w'); fcntl.flock(alive, fcntl.LOCK_EX)
 with open(ready, 'w') as f: f.write(endpoint + chr(10) + os.environ['TMPDIR'])
 stop = time.monotonic() + 60
 while not os.path.exists(go):
@@ -4501,6 +4522,26 @@ PY
             }
         }
         std::fs::write(&go, "go").unwrap();
+        if matches!(mode, "cancel" | "timeout") {
+            // Stop and the time limit may also end what left the command's
+            // group. Then nobody is left to replay anything.
+            let alive = jail.worktree.join("descendant-ready-alive");
+            let alive = std::fs::File::open(alive).unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(30), async {
+                while alive.try_lock().is_err() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(
+                ended.is_ok(),
+                "{mode}: the descendant neither answered nor ended"
+            );
+            if !outcome.exists() {
+                assert!(!jail.worktree.join("native-gh.log").exists(), "{mode}");
+                continue;
+            }
+        }
         assert_eq!(wait_test_file(&outcome).await, "REPLAY_DENIED", "{mode}");
         std::fs::write(&finish, "finish").unwrap();
         if mode == "restart" {

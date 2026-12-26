@@ -508,6 +508,20 @@ const BG_DISPATCH_PROBE_INTERVAL_MS = 60_000;
  */
 const DEFAULT_SESSION_ID = "__default__";
 
+/** How many delivered tasks one session remembers (`SessionRecord.deliveredTasks`). */
+const MAX_DELIVERED_TASKS = 256;
+
+/**
+ * The codes with which `bash_notify` refuses to make a watch
+ * (`crates/aft-tools/src/commands/bash_notify.rs`). It never sends them once a
+ * watch exists. Any other failure leaves that open.
+ */
+const NOTIFY_REFUSALS: ReadonlySet<string> = new Set([
+  "invalid_request",
+  "too_many_watches",
+  "task_not_adopted",
+]);
+
 /**
  * Commands the plugin issues via `send()` that have NO meaning over subc and must
  * never hit the wire. `configure` is the prime case: under subc the RouteBind IS
@@ -1152,6 +1166,11 @@ interface SessionRecord {
   observedFromStart: boolean;
   readonly backgroundTasks: Map<string, "running" | "terminal" | "unknown">;
   readonly backgroundWatches: Map<string, string>;
+  /**
+   * The latest finished tasks whose result is confirmed as delivered, so that
+   * reading their output again doesn't hold the session open.
+   */
+  readonly deliveredTasks: Set<string>;
   unknownBackgroundWork: boolean;
   pendingBgNudge: boolean;
   pendingDetach: boolean;
@@ -2053,6 +2072,7 @@ export class SubcTransportPool implements AftTransportPool {
       observedFromStart: this.observedStarts.delete(key),
       backgroundTasks: new Map(),
       backgroundWatches: new Map(),
+      deliveredTasks: new Set(),
       unknownBackgroundWork: false,
       pendingBgNudge: false,
       pendingDetach: false,
@@ -2144,6 +2164,15 @@ export class SubcTransportPool implements AftTransportPool {
     return this.observedStarts.size;
   }
 
+  /** Stops holding the session for a finished task whose result reached the host. */
+  private settleDeliveredTask(record: SessionRecord, taskId: string): void {
+    record.backgroundTasks.delete(taskId);
+    record.deliveredTasks.delete(taskId);
+    if (record.deliveredTasks.size >= MAX_DELIVERED_TASKS)
+      record.deliveredTasks.delete(record.deliveredTasks.values().next().value as string);
+    record.deliveredTasks.add(taskId);
+  }
+
   private observeBackgroundReply(
     record: SessionRecord,
     body: Record<string, unknown>,
@@ -2169,14 +2198,17 @@ export class SubcTransportPool implements AftTransportPool {
         "bash_ack_completions",
       ].includes(name);
     if (!data || data.success !== true) {
-      // A definitive miss from a read-only poll establishes no new ownership.
-      // Leave existing work alone; a missed poll does not acknowledge its result.
+      // No such task in this session, so there is nothing to wait for. A task that
+      // an earlier reply reported stays noted: this reply doesn't deliver its result.
       if (
-        name === "bash_status" &&
-        (data?.code === "task_not_found" || data?.code === "task_erased")
+        (data?.code === "task_not_found" || data?.code === "task_erased") &&
+        (name === "bash_status" || typeof args.task_id === "string")
       ) {
         return;
       }
+      // The daemon refused registration before making a watch. A transport failure
+      // does not tell us whether registration happened.
+      if (name === "bash_notify" && NOTIFY_REFUSALS.has(String(data?.code))) return;
       if (affectsBackground) {
         // This invalid_request refusal occurs before bash or powershell launches work.
         if (data?.code === "invalid_request" && launchesShell && typeof args.task_id !== "string")
@@ -2194,9 +2226,15 @@ export class SubcTransportPool implements AftTransportPool {
       // string output_preview, or a terminal bash_watch from the task's session,
       // delivers the result inline.
       // A launch without output_preview and a bash_status poll still need an ACK.
-      if (terminal && name === "bash_watch") {
-        record.backgroundTasks.delete(data.task_id);
-      } else if (!(terminal && launchesShell && typeof data.output_preview === "string")) {
+      if (
+        terminal &&
+        (name === "bash_watch" || (launchesShell && typeof data.output_preview === "string"))
+      ) {
+        this.settleDeliveredTask(record, data.task_id);
+      } else if (!(terminal && record.deliveredTasks.has(data.task_id))) {
+        // Reading a delivered task's output again leaves nothing to confirm.
+        // A reply that calls it unfinished disproves the delivery.
+        record.deliveredTasks.delete(data.task_id);
         const running = ["starting", "running", "killing"].includes(String(data.status));
         record.backgroundTasks.set(
           data.task_id,
@@ -2207,9 +2245,10 @@ export class SubcTransportPool implements AftTransportPool {
     }
     if (Array.isArray(data.bg_completions)) {
       for (const completion of data.bg_completions) {
-        if (isRecord(completion) && typeof completion.task_id === "string")
+        if (isRecord(completion) && typeof completion.task_id === "string") {
+          record.deliveredTasks.delete(completion.task_id);
           record.backgroundTasks.set(completion.task_id, "terminal");
-        else record.unknownBackgroundWork = true;
+        } else record.unknownBackgroundWork = true;
       }
     }
     if (Array.isArray(data.pending_matches)) {
@@ -2244,15 +2283,18 @@ export class SubcTransportPool implements AftTransportPool {
         // Only the daemon knows whether this match also settled the completion.
         // Removing one watch alone does not prove that the task is settled.
         if (match.task_settled === true && typeof match.task_id === "string")
-          record.backgroundTasks.delete(match.task_id);
+          this.settleDeliveredTask(record, match.task_id);
       }
     }
     if (name === "bash_ack_completions" && Array.isArray(data.acked_task_ids)) {
       // ACK also acknowledges mid-run pattern matches. It does not prove a
       // running/unknown task is terminal, so those must keep their carrier.
       for (const task of data.acked_task_ids)
-        if (typeof task === "string" && record.backgroundTasks.get(task) === "terminal") {
-          record.backgroundTasks.delete(task);
+        if (
+          typeof task === "string" &&
+          (record.backgroundTasks.get(task) === "terminal" || record.deliveredTasks.has(task))
+        ) {
+          this.settleDeliveredTask(record, task);
           // The daemon's terminal ACK also removes every watch on that task.
           for (const [watch, owner] of record.backgroundWatches) {
             if (owner === task) record.backgroundWatches.delete(watch);

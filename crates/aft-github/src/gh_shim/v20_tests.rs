@@ -183,14 +183,14 @@ fn v20_worker_read_oversize_names_size_and_cap() {
     let error = executor::decode_reply(
         &wire,
         &json!({"isError":false,"result":{
-            "status":200,"body":"x".repeat(1_048_577),"next_page":null
+            "status":200,"body":"x".repeat(3_145_728 + 1),"next_page":null
         }}),
     )
     .unwrap_err();
     assert_eq!(error.status(), 86);
     assert_eq!(
         error.message("bot"),
-        "governed read response is 1048577 bytes; cap is 1048576 bytes (1 MiB); narrow the request"
+        "governed read response is 3145729 bytes; cap is 3145728 bytes (3 MiB); narrow the request"
     );
 }
 fn log_reply(body: &[u8], offset: u64, total_bytes: u64) -> ReadReply {
@@ -201,6 +201,15 @@ fn log_reply(body: &[u8], offset: u64, total_bytes: u64) -> ReadReply {
         total_bytes,
     })
 }
+fn search_reply(items: Vec<Value>) -> ReadReply {
+    ReadReply::Search(read_contract::SearchReply {
+        total_count: items.len() as u64,
+        incomplete_results: false,
+        items,
+        next_page: None,
+    })
+}
+
 fn run_json(raw: &[&str], responses: Vec<Value>) -> (Value, Vec<ReadRequest>, i32) {
     let plan = planned(raw);
     let mut responses = responses.into_iter();
@@ -431,8 +440,8 @@ fn v20_unqualified_search_uses_named_actions_without_adding_repo_in_the_shim() {
 
 #[test]
 fn v20_three_megabyte_job_log_pages_into_one_byte_exact_stream() {
-    let mut log = Vec::with_capacity(3 * REPLY_BYTES);
-    for index in 0..3 * REPLY_BYTES {
+    let mut log = Vec::with_capacity(3 * read_contract::MAX_JOB_LOG_BYTES as usize);
+    for index in 0..3 * read_contract::MAX_JOB_LOG_BYTES as usize {
         log.push(b'a' + (index % 26) as u8);
     }
     let window = render::LOG_WINDOW_BYTES;
@@ -594,7 +603,7 @@ fn v20_full_log_window_with_split_characters_at_both_edges_is_accepted() {
     // The middle page is split at both edges: three lone continuation bytes at
     // the start and one lead byte at the end.
     assert_eq!(bodies[1].len() as u64, window + 8);
-    assert!(bodies[1].len() <= REPLY_BYTES);
+    assert!(bodies[1].len() <= read_contract::MAX_JOB_LOG_BYTES as usize);
     assert_eq!(output, bodies.concat().into_bytes());
 }
 
@@ -1179,7 +1188,11 @@ fn v20_log_protocol_rejects_missing_total_stalls_and_oversized_replies() {
     for response in [
         reply(json!("wrong reply type")),
         log_reply(b"", 0, 3),
-        log_reply(&vec![b'a'; REPLY_BYTES + 1], 0, 3_000_000),
+        log_reply(
+            &vec![b'a'; read_contract::MAX_JOB_LOG_BYTES as usize + 1],
+            0,
+            3_000_000,
+        ),
         log_reply(b"too long", 0, 2),
         log_reply(b"offset mismatch", 1, 100),
     ] {
@@ -1944,7 +1957,7 @@ fn v20_list_oversize_floor_returns_original_refusal() {
     assert_eq!(error.status(), 86);
     assert_eq!(
         error.message("bot"),
-        "worker read response exceeds 1 MiB; narrow the request: page size 1"
+        "worker read response exceeds 3 MiB; narrow the request: page size 1"
     );
     assert!(output.is_empty());
 }
@@ -2290,6 +2303,156 @@ fn v20_rest_backed_json_preserves_native_aliases() {
         ],
     );
     assert_eq!(value["files"][0]["path"], "src/lib.rs");
+}
+
+#[test]
+fn merge_commit_is_null_until_the_pull_request_is_merged() {
+    // A reply GitHub gave for an open pull request, which names a test merge.
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../fixtures/gh_shim/workflow-approval-replies.json"
+    ))
+    .unwrap();
+    let open = recorded["pull"].clone();
+    let sha = open["merge_commit_sha"].clone();
+    assert_eq!(open["state"], "open");
+    assert!(sha.is_string());
+    let mut closed = open.clone();
+    closed["state"] = json!("closed");
+    closed["merged"] = json!(false);
+    closed["merged_at"] = Value::Null;
+    let mut merged = closed.clone();
+    merged["merged"] = json!(true);
+    let mut merged_at = closed.clone();
+    merged_at["merged_at"] = json!("2026-10-19T12:00:00Z");
+
+    for (row, state, commit) in [
+        (open, "OPEN", Value::Null),
+        (closed, "CLOSED", Value::Null),
+        (merged, "MERGED", json!({"oid": sha})),
+        (merged_at, "MERGED", json!({"oid": sha})),
+    ] {
+        let expected = json!({"state": state, "mergeCommit": commit});
+        let (view, _, _) = run_json(
+            &["pr", "view", "2013", "--json", "state,mergeCommit"],
+            vec![row.clone()],
+        );
+        assert_eq!(view, expected);
+
+        let plan = planned(&[
+            "pr",
+            "list",
+            "--state",
+            "all",
+            "--json",
+            "state,mergeCommit",
+        ]);
+        let mut output = Vec::new();
+        render::run(
+            &plan,
+            &mut |request| match request {
+                ReadRequest::Search { .. } => Ok(search_reply(vec![json!({"number": 2013})])),
+                _ => Ok(reply(row.clone())),
+            },
+            &mut output,
+        )
+        .unwrap();
+        let list: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(list, json!([expected]));
+    }
+}
+
+#[test]
+fn rest_members_with_another_meaning_do_not_answer_for_gh_fields() {
+    // A release asset's REST `url` is its API address, not its download.
+    let (value, _, _) = run_json(
+        &["release", "view", "v1", "--json", "assets"],
+        vec![json!({"assets": [{
+            "id": 5,
+            "node_id": "RA_5",
+            "name": "aft.zip",
+            "url": "https://api.github.com/repos/cortexkit/aft/releases/assets/5",
+            "browser_download_url": "https://github.com/cortexkit/aft/releases/download/v1/aft.zip",
+        }]})],
+    );
+    let asset = &value["assets"][0];
+    assert_eq!(
+        asset["url"],
+        "https://github.com/cortexkit/aft/releases/download/v1/aft.zip"
+    );
+    assert_eq!(
+        asset["apiUrl"],
+        "https://api.github.com/repos/cortexkit/aft/releases/assets/5"
+    );
+    assert_eq!(asset["id"], "RA_5");
+
+    // A check's `html_url` is GitHub's page, not the page of the service that ran it.
+    let (value, _, _) = run_json(
+        &["pr", "checks", "42", "--json", "name,link"],
+        vec![
+            json!({"head":{"sha":"abc"}}),
+            json!({"check_runs":[
+                {"name":"external","html_url":"https://github.com/check/7","details_url":"https://ci.example/7"},
+                {"name":"no page","html_url":"https://github.com/check/8","details_url":null},
+            ]}),
+            json!({"statuses":[{"context":"status","state":"success","target_url":"https://ci.example/9"}]}),
+        ],
+    );
+    assert_eq!(
+        value,
+        json!([
+            {"name":"external","link":"https://ci.example/7"},
+            {"name":"no page","link":"https://github.com/check/8"},
+            {"name":"status","link":"https://ci.example/9"},
+        ])
+    );
+
+    // REST's numeric `id` is the database ID; gh's `id` is the node ID.
+    let (value, _, _) = run_json(
+        &["issue", "view", "42", "--json", "labels"],
+        vec![json!({"number":42,"labels":[{"id":7,"node_id":"LA_7","name":"bug"}]})],
+    );
+    assert_eq!(value["labels"][0]["id"], "LA_7");
+    assert_eq!(value["labels"][0]["name"], "bug");
+    let (value, _, _) = run_json(
+        &["repo", "view", "--json", "parent"],
+        vec![json!({"parent":{"id":7,"node_id":"R_7","name":"aft"}})],
+    );
+    assert_eq!(value["parent"]["id"], "R_7");
+    assert_eq!(value["parent"]["name"], "aft");
+}
+
+#[test]
+fn searched_pull_requests_report_that_they_were_merged() {
+    let plan = planned(&[
+        "search",
+        "issues",
+        "fix",
+        "--include-prs",
+        "--json",
+        "number,state",
+    ]);
+    let mut output = Vec::new();
+    render::run(
+        &plan,
+        &mut |_| {
+            Ok(search_reply(vec![
+                json!({"number":1,"state":"closed","pull_request":{"merged_at":"2026-10-19T12:00:00Z"}}),
+                json!({"number":2,"state":"closed","pull_request":{"merged_at":null}}),
+                json!({"number":3,"state":"open"}),
+            ]))
+        },
+        &mut output,
+    )
+    .unwrap();
+    let rows: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(
+        rows,
+        json!([
+            {"number":1,"state":"MERGED"},
+            {"number":2,"state":"CLOSED"},
+            {"number":3,"state":"OPEN"},
+        ])
+    );
 }
 
 #[test]
@@ -2922,4 +3085,429 @@ fn v20_worker_download_refusal_names_the_supported_alternative() {
         assert_eq!(*lines.lock().unwrap(), vec![refusal_line(RefusalCode::WorkerNativeGh,
             "gh run download isn't available in worker shells; ask your head agent to download the artifacts")]);
     }
+}
+
+fn patterned_bytes(size: usize) -> String {
+    let unit = b"diff line \"quoted\" with \\backslash and tab\ttext\n";
+    let mut bytes = Vec::with_capacity(size + unit.len());
+    while bytes.len() < size {
+        bytes.extend_from_slice(unit);
+    }
+    String::from_utf8(bytes[..size].to_vec()).unwrap()
+}
+
+#[test]
+fn v20_2_5_mib_rest_reply_prints_exact_body_for_main_agent() {
+    let body = patterned_bytes(5 * 1024 * 1024 / 2);
+    assert_eq!(body.len(), 2_621_440);
+    let binding = AgentBinding {
+        repo: "cortexkit/aft".into(),
+        agent_id: "aft-bot".into(),
+    };
+    let relay = RelayContext {
+        worker_broker: None,
+        connection_file: None,
+        ticket: None,
+        transient_delays: [Duration::ZERO; 2],
+        relay_budget: Duration::from_secs(30),
+    };
+    let context = ExecutionContext {
+        binding: &binding,
+        relay: &relay,
+    };
+    let wire_reply = json!({"isError":false,"result":{"status":200,"body":body,"next_page":null}});
+    let mut calls = 0;
+    let mut output = Vec::new();
+    let status = render::run(
+        &planned(&["pr", "diff", "285"]),
+        &mut |request| {
+            calls += 1;
+            executor::execute_read_with(&context, request, &mut |_| Ok(wire_reply.clone()))
+        },
+        &mut output,
+    )
+    .unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(calls, 1);
+    assert_eq!(output, body.as_bytes(), "printed bytes must equal the body");
+
+    // The renderer's own body check keeps job logs to 1 MiB and names MiB.
+    let plan = planned(&["api", "repos/cortexkit/aft/actions/jobs/42/logs"]);
+    let big_log = vec![b'a'; read_contract::MAX_JOB_LOG_BYTES as usize + 1];
+    let error = render::run(
+        &plan,
+        &mut |_| Ok(log_reply(&big_log, 0, 3_000_000)),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.message("bot"),
+        "governed read reply exceeds the 1 MiB limit"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn v20_2_5_mib_rest_reply_passes_through_worker_broker_and_caps_hold() {
+    let bulk_cap = read_contract::MAX_READ_REPLY_BYTES as usize;
+    let log_cap = read_contract::MAX_JOB_LOG_BYTES as usize;
+    assert_eq!(bulk_cap, 3 * 1024 * 1024);
+    let diff_body = patterned_bytes(5 * 1024 * 1024 / 2);
+    let json_body = json!({
+        "notes": patterned_bytes(5 * 1024 * 1024 / 2),
+        "tag_name": "v1.2.3"
+    });
+    assert!(serde_json::to_vec(&json_body).unwrap().len() >= 5 * 1024 * 1024 / 2);
+
+    // Legacy-shaped replies also carry content and structuredContent copies to
+    // prove the broker drops those duplicates before framing large bodies.
+    let diff_result = json!({"status":200,"body":diff_body.clone(),"next_page":null});
+    let over_result = json!({"status":200,"body":"x".repeat(bulk_cap + 1),"next_page":null});
+    let log_full = "l".repeat(log_cap);
+    let log_over = "l".repeat(log_cap + 1);
+    let server_data = vec![
+        json!({
+            "isError": false,
+            "result": diff_result,
+            "structuredContent": diff_result.clone(),
+            "content": [{"type":"text","text": serde_json::to_string(&diff_result).unwrap()}]
+        }),
+        json!({"isError": false, "result": {"status":200,"body":json_body.clone(),"next_page":null}}),
+        json!({"isError": false, "result": over_result}),
+        json!({"result": {
+            "body": log_over, "offset": 0, "length": log_cap, "total_bytes": log_cap
+        }}),
+        json!({"result": {
+            "body": log_full, "offset": 0, "length": log_cap, "total_bytes": log_cap
+        }}),
+    ];
+
+    let root = tempfile::tempdir().unwrap();
+    let socket_path = root.path().join("broker.sock");
+    let capability_file = root.path().join("capability");
+    std::fs::write(&capability_file, "0123456789abcdef0123456789abcdef").unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+    let server = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for data in server_data {
+                let (std_stream, _) = listener.accept().unwrap();
+                std_stream.set_nonblocking(true).unwrap();
+                let mut stream = tokio::net::UnixStream::from_std(std_stream).unwrap();
+                let request_bytes = crate::gh_shim_worker_broker::read_frame(
+                    &mut stream,
+                    crate::gh_shim_worker_broker::MAX_FRAME,
+                )
+                .await
+                .unwrap();
+                let envelope = crate::gh_shim_worker_broker::decode(&request_bytes).unwrap();
+                let body_cap =
+                    crate::gh_shim_worker_broker::operation_reply_body_cap(&envelope.operation);
+                crate::gh_shim_worker_broker::write_reply(
+                    &mut stream,
+                    crate::gh_shim_relay::RelayReply { ok: true, data },
+                    body_cap,
+                )
+                .await
+                .unwrap();
+            }
+        });
+    });
+
+    let client = crate::gh_shim_worker_broker::Client {
+        socket: socket_path,
+        capability_file,
+    };
+    let binding = AgentBinding {
+        repo: "cortexkit/aft".into(),
+        agent_id: "aft-bot".into(),
+    };
+    let relay = RelayContext {
+        worker_broker: Some(Ok(client)),
+        connection_file: None,
+        ticket: None,
+        transient_delays: [Duration::ZERO; 2],
+        relay_budget: Duration::from_secs(30),
+    };
+    let context = ExecutionContext {
+        binding: &binding,
+        relay: &relay,
+    };
+
+    // 1. A 2.5 MiB REST diff reply passes through the worker broker and prints exactly.
+    let mut printed = Vec::new();
+    let status = render::run(
+        &planned(&["pr", "diff", "285"]),
+        &mut |request| execute_read(&context, request),
+        &mut printed,
+    )
+    .unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(printed, diff_body.as_bytes());
+
+    // 2. A 2.5 MiB JSON REST reply (non-string body) also passes through intact.
+    let json_reply = execute_read(
+        &context,
+        &ReadRequest::Get {
+            path: "/repos/cortexkit/aft/releases".into(),
+            accept: None,
+        },
+    )
+    .unwrap();
+    let ReadReply::Get(json_reply) = json_reply else {
+        panic!("expected a GET reply");
+    };
+    assert_eq!(json_reply.body, json_body);
+
+    // 3. A 3 MiB + 1 bulk body is refused with response_too_large and the numbers.
+    let mut over_output = Vec::new();
+    let error = render::run(
+        &planned(&["pr", "diff", "285"]),
+        &mut |request| execute_read(&context, request),
+        &mut over_output,
+    )
+    .unwrap_err();
+    assert_eq!(error.status(), REFUSAL_EXIT_STATUS);
+    let text = error.message("bot");
+    assert!(text.contains("response_too_large"), "{text}");
+    assert!(text.contains("3145729"), "{text}");
+    assert!(text.contains("3145728"), "{text}");
+    assert!(text.contains("(3 MiB)"), "{text}");
+    assert!(over_output.is_empty());
+
+    // 4. A job log over 1 MiB is still refused through the worker broker.
+    let log_read = |range: Option<ByteRange>| ReadRequest::JobLog { job_id: 42, range };
+    let error = execute_read(
+        &context,
+        &log_read(Some(ByteRange {
+            offset: 0,
+            length: log_cap as u64,
+        })),
+    )
+    .unwrap_err();
+    assert_eq!(error.status(), REFUSAL_EXIT_STATUS);
+    let text = error.message("bot");
+    assert!(text.contains("response_too_large"), "{text}");
+    assert!(text.contains("1048577"), "{text}");
+    assert!(text.contains("1048576"), "{text}");
+    assert!(text.contains("(1 MiB)"), "{text}");
+
+    // 5. A job log window of exactly 1 MiB still passes.
+    let log_reply = execute_read(
+        &context,
+        &log_read(Some(ByteRange {
+            offset: 0,
+            length: log_cap as u64,
+        })),
+    )
+    .unwrap();
+    let ReadReply::JobLog(log_reply) = log_reply else {
+        panic!("expected a job log reply");
+    };
+    assert_eq!(log_reply.body.len(), log_cap);
+
+    server.join().unwrap();
+}
+
+struct LoopbackRelay {
+    _daemon: relay_client::tests::FakeRelayDaemon,
+    _dir: tempfile::TempDir,
+}
+
+fn loopback_relay(
+    handler: std::sync::Arc<dyn Fn(&Value) -> (bool, Value) + Send + Sync>,
+) -> (LoopbackRelay, RelayContext) {
+    let daemon = relay_client::tests::FakeRelayDaemon::spawn_with_frame_choice(handler);
+    let dir = tempfile::tempdir().unwrap();
+    let connection_file = dir.path().join("connection.json");
+    daemon.write_connection_file(&connection_file);
+    let relay = RelayContext {
+        worker_broker: None,
+        connection_file: Some(connection_file),
+        ticket: Some("opaque-command-ticket".into()),
+        transient_delays: [Duration::ZERO; 2],
+        relay_budget: Duration::from_secs(20),
+    };
+    (
+        LoopbackRelay {
+            _daemon: daemon,
+            _dir: dir,
+        },
+        relay,
+    )
+}
+
+/// Matches aft-subc's `transport_limit_message` for an oversized encoded reply.
+fn daemon_transport_limit_message(encoded_len: usize) -> String {
+    // CLIENT_REPLY_BODY_LIMIT is MAX_DELIVERED_FRAME_LEN (4 MiB) minus HEADER_LEN (21).
+    let max_body_len: usize = 4 * 1024 * 1024 - 21;
+    let mib = max_body_len.div_ceil(1024 * 1024).max(1);
+    format!(
+        "tool response serialized to {encoded_len} bytes, exceeding the daemon transport limit of {max_body_len} bytes; re-run with a narrower range, a smaller limit, or offset+limit paging; output over {mib} MiB cannot cross the daemon transport"
+    )
+}
+
+#[test]
+fn v20_plain_2_9_mib_body_under_transport_limit_passes_main_agent() {
+    let body = "a".repeat(29 * 1024 * 1024 / 10); // 2.9 MiB
+    assert!(body.len() < read_contract::MAX_READ_REPLY_BYTES as usize);
+    let control_envelope = json!({
+        "op": crate::gh_shim_relay::READ_REQUEST_OPERATION,
+        "status": "ok",
+        "data": {"isError": false, "result": {"status": 200, "body": body, "next_page": null}}
+    });
+    assert!(serde_json::to_vec(&control_envelope).unwrap().len() < 4 * 1024 * 1024 - 21);
+    drop(control_envelope);
+    let expected = body.clone();
+    let (_relay_daemon, relay) = loopback_relay(std::sync::Arc::new(move |_| {
+        (
+            false,
+            json!({"op":crate::gh_shim_relay::READ_REQUEST_OPERATION,"status":"ok","data":{
+                "isError": false,
+                "result": {"status":200,"body":body,"next_page":null}
+            }}),
+        )
+    }));
+    let binding = AgentBinding {
+        repo: "cortexkit/aft".into(),
+        agent_id: "aft-bot".into(),
+    };
+    let context = ExecutionContext {
+        binding: &binding,
+        relay: &relay,
+    };
+    let reply = execute_read(
+        &context,
+        &ReadRequest::Get {
+            path: "/repos/cortexkit/aft/pulls/285".into(),
+            accept: Some("diff".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(reply.bytes().unwrap(), expected.as_bytes());
+}
+
+#[test]
+fn v20_encoded_over_limit_transport_refusal_is_narrowable_response_too_large() {
+    // A 2.9 MiB body is under the 3 MiB body cap, but JSON escaping quotes or
+    // control bytes pushes its encoded reply past the daemon's 4 MiB delivery
+    // limit, so the daemon answers with a response_too_large Error frame.
+    for fill in ['"', '\0'] {
+        let body = fill.to_string().repeat(29 * 1024 * 1024 / 10);
+        assert!(body.len() < read_contract::MAX_READ_REPLY_BYTES as usize);
+        let envelope = json!({
+            "op": crate::gh_shim_relay::READ_REQUEST_OPERATION,
+            "status": "ok",
+            "data": {"isError": false, "result": {"status": 200, "body": body, "next_page": null}}
+        });
+        let encoded_len = serde_json::to_vec(&envelope).unwrap().len();
+        assert!(
+            encoded_len > 4 * 1024 * 1024 - 21,
+            "{fill:?}: {encoded_len}"
+        );
+
+        let message = daemon_transport_limit_message(encoded_len);
+        let (_relay_daemon, relay) = loopback_relay(std::sync::Arc::new(move |_| {
+            (
+                true,
+                json!({"code": "response_too_large", "message": message}),
+            )
+        }));
+        let binding = AgentBinding {
+            repo: "cortexkit/aft".into(),
+            agent_id: "aft-bot".into(),
+        };
+        let context = ExecutionContext {
+            binding: &binding,
+            relay: &relay,
+        };
+        let request = ReadRequest::Get {
+            path: "/repos/cortexkit/aft/pulls/285".into(),
+            accept: Some("diff".into()),
+        };
+        let error = execute_read(&context, &request).unwrap_err();
+        assert!(
+            matches!(error, ReadError::ResponseTooLarge(_)),
+            "{fill:?}: {error:?}"
+        );
+        assert_eq!(error.status(), REFUSAL_EXIT_STATUS);
+        let text = error.message("aft-bot");
+        assert!(text.contains("narrow the request"), "{fill:?}: {text}");
+        assert!(text.contains(&encoded_len.to_string()), "{fill:?}: {text}");
+        assert!(!text.contains("malformed"), "{fill:?}: {text}");
+        assert!(
+            !text.contains("governed read transport failed"),
+            "{fill:?}: {text}"
+        );
+
+        let mut output = Vec::new();
+        let error = render::run(
+            &planned(&["pr", "diff", "285"]),
+            &mut |request| execute_read(&context, request),
+            &mut output,
+        )
+        .unwrap_err();
+        assert_eq!(error.status(), REFUSAL_EXIT_STATUS);
+        let text = error.message("aft-bot");
+        assert!(text.contains("narrow the request"), "{fill:?}: {text}");
+        assert!(!text.contains("malformed"), "{fill:?}: {text}");
+        assert!(output.is_empty());
+    }
+}
+
+#[test]
+fn v20_encoded_over_limit_transport_refusal_halves_list_page_size() {
+    let seen_per_page = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&seen_per_page);
+    let (_relay_daemon, relay) = loopback_relay(std::sync::Arc::new(move |body| {
+        let per_page = body
+            .pointer("/params/request/args/query/per_page")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        seen.lock().unwrap().push(per_page.clone());
+        if per_page == "10" {
+            // 2.9 MiB of quotes is encoded over 4 MiB, so daemon refused framing.
+            let message = daemon_transport_limit_message(6_100_000);
+            (
+                true,
+                json!({"code": "response_too_large", "message": message}),
+            )
+        } else {
+            let runs: Vec<Value> = (0..5).map(|id| json!({"databaseId": id})).collect();
+            (
+                false,
+                json!({"op":crate::gh_shim_relay::READ_REQUEST_OPERATION,"status":"ok","data":{
+                    "isError": false,
+                    "result": {"status":200,"body":{"workflow_runs": runs},"next_page":null}
+                }}),
+            )
+        }
+    }));
+    let binding = AgentBinding {
+        repo: "cortexkit/aft".into(),
+        agent_id: "aft-bot".into(),
+    };
+    let context = ExecutionContext {
+        binding: &binding,
+        relay: &relay,
+    };
+    let mut output = Vec::new();
+    let status = render::run(
+        &planned(&["run", "list", "--limit", "20", "--json", "databaseId"]),
+        &mut |request| execute_read(&context, request),
+        &mut output,
+    )
+    .unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output).unwrap(),
+        json!((0..5)
+            .map(|id| json!({"databaseId": id}))
+            .collect::<Vec<_>>())
+    );
+    assert_eq!(seen_per_page.lock().unwrap().join(","), "10,5");
 }

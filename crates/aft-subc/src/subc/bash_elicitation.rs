@@ -444,7 +444,7 @@ pub(super) async fn handle_bash_elicitation_reply(
         if let Some(identity) = routes.get(&key.route).or(pending.custody_identity.as_ref()) {
             let _secret_identity = secret_consent::SecretIdentityGuard::install(identity.clone());
             let _grant_scope =
-                crate::access_policy::scope_guard(Some(access_grants::policy_scope_key(identity)));
+                crate::access_policy::scope_guard(Some(access_grants::call_scope(identity)));
             let _grants = crate::access_policy::scope_grants_guard(
                 access_grants::scope_grants_denial(identity),
             );

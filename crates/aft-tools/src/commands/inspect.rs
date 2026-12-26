@@ -831,11 +831,13 @@ fn handle_inspect_payload(
         let (tx, rx) = std::sync::mpsc::channel();
         let cancellation = crate::executor::current_job_cancellation();
         let io_budget = crate::bounded_io::current();
+        let judged = crate::context::confinement::judged_call();
         let grant_scope = crate::access_policy::current_scope();
         let ask_route = crate::access_policy::capture_ask_route();
         let inventory = crate::inspect::inventory::current(&snapshot.project_root);
         std::thread::spawn(move || {
             let _io = crate::bounded_io::enter(io_budget);
+            let _judged = crate::context::confinement::carry_judged_call(judged);
             let _inventory = inventory.as_ref().map(|inventory| inventory.install());
             let _ask_route = ask_route.install();
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
@@ -1380,6 +1382,8 @@ pub(crate) fn handle_inspect_deferred_with_clock(
             .unwrap_or_else(|| crate::bounded_io::Budget::after(deadline.budget))
             .capped(deadline.terminal_at),
     );
+    let judged = crate::context::confinement::judged_call();
+    let server_caller = crate::lsp::server_start::current();
     let reply_names = crate::host_tool_names::ReplyToolNames::current();
     std::thread::Builder::new()
         .name("aft-inspect-request".into())
@@ -1390,6 +1394,8 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                 deferred_terminal_tests::checkpoint_worker_budget(&request.id, deadline, io_budget);
             let _io = crate::bounded_io::enter(io_budget);
             let _read_deny = crate::context::confinement::carry_read_deny(read_deny);
+            let _judged = crate::context::confinement::carry_judged_call(judged);
+            let _server_caller = crate::lsp::server_start::enter(server_caller);
             let _ask_route = ask_route.install();
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
             let _config_pin = ctx.pin_config_to(admitted_config);
@@ -2542,7 +2548,8 @@ fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncomple
                         | crate::inspect::diagnostics_category::EXCLUDED_BY_TSCONFIG_REASON_CODE
                         | OUTSIDE_PROJECT_REASON_CODE
                 )
-            );
+            ) && crate::lsp::server_start::rights_gap(reason)
+                .is_none_or(|gap| gap.retryable);
             let files = if uncovered {
                 1
             } else {
@@ -8714,25 +8721,6 @@ mod deferred_terminal_tests {
         assert_eq!(initial, final_stats);
         assert_eq!(initial.0.len(), 3);
         assert_eq!(INSPECT_STAT_CALLS.with(std::cell::Cell::get), 6);
-    }
-
-    #[test]
-    #[ignore = "opt-in CPU measurement on the checkout containing the crate"]
-    fn live_cpu_root_stats_checkout_cost() {
-        let root =
-            std::fs::canonicalize(Path::new(crate::test_support::manifest_dir()).join("../.."))
-                .unwrap();
-        INSPECT_STAT_CALLS.with(|count| count.set(0));
-        crate::callgraph::PROJECT_WALK_ENTRIES.with(|count| count.set(0));
-        let started = Instant::now();
-        let initial = capture_inspect_root_stats_until(&root, None).unwrap();
-        let first = started.elapsed();
-        let started = Instant::now();
-        let final_stats = capture_inspect_root_stats_until(&root, None).unwrap();
-        let second = started.elapsed();
-        assert_eq!(initial, final_stats);
-        println!("inspect root stats (unchanged algorithm): files={} first={first:?} second={second:?} per_inspect={:?} stat_calls={} walk_entries={}",
-            initial.0.len(), first + second, INSPECT_STAT_CALLS.with(std::cell::Cell::get), crate::callgraph::PROJECT_WALK_ENTRIES.with(std::cell::Cell::get));
     }
 
     #[test]

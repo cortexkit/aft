@@ -688,7 +688,7 @@ exec "$REAL_GIT" "$@"
     assert_eq!(walks.lines().count(), 2, "a bind or checkout walked again");
     for pid in walks.lines() {
         assert!(
-            !aft_inspect::process::is_process_alive(pid.parse().unwrap()),
+            !aft_base::process::is_process_alive(pid.parse().unwrap()),
             "Git child {pid} still running"
         );
     }

@@ -23,7 +23,7 @@ fn revoke_subjects_and_wire_names_match_the_holder_contract() {
             .parse_event_subject("ck.box_example.event.aft.grant_revoke_applied.v1.cingulate")
             .unwrap()
     );
-    assert_eq!(request().requested_at_ms, 1500000);
+    assert_eq!(request().requested_at_ms, Some(1500000));
     assert!(decode(br#"{"revoke_id":"rvk_42","module":"plexus","grant_id":"aftg_example","requested_at_ms":1500000}"#).is_none());
 }
 
@@ -198,6 +198,50 @@ impl Delivery for FakeDelivery {
         self.0.acked.store(true, Ordering::Release);
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn grant_revoke_with_new_body_still_revokes_by_id_before_acking() {
+    let gate = Arc::new(Gate::default());
+    let _running = gate.begin().unwrap();
+    gate.drained(gate.probe_time());
+    let bus = Arc::new(FakeBus::default());
+    let event = FakeDelivery(bus.clone());
+    let apply = {
+        let bus = bus.clone();
+        Arc::new(move |request: &Request| {
+            assert_eq!(request.grant_id, "aftg_example");
+            assert_eq!(request.requested_at_ms, None);
+            bus.trace.lock().push("apply");
+            Ok(Outcome::Revoked)
+        }) as Arc<Apply>
+    };
+    handle_body(bus.as_ref(), &event, br#"{"module":"aft","revoke_id":"rvk_42","grant_id":"aftg_example","requested_at_ms":{"new":1}}"#, &gate, apply).await.unwrap();
+    assert_eq!(*bus.trace.lock(), ["apply", "publish", "ack"]);
+    assert_eq!(bus.bodies.lock()[0]["revoke_id"], "rvk_42");
+}
+
+#[tokio::test]
+async fn grant_revoke_without_a_readable_grant_keeps_programs_gated_and_the_event_pending() {
+    let gate = Arc::new(Gate::default());
+    let _running = gate.begin().unwrap();
+    gate.drained(gate.probe_time());
+    assert!(gate.programs_ready());
+    let bus = Arc::new(FakeBus::default());
+    let event = FakeDelivery(bus.clone());
+    handle_body(
+        bus.as_ref(),
+        &event,
+        br#"{"module":"aft","revoke_id":"rvk_42","grant_id":{}}"#,
+        &gate,
+        Arc::new(|_| panic!("the grant ID was unreadable")),
+    )
+    .await
+    .unwrap();
+    assert!(!gate.programs_ready());
+    assert!(!bus.acked.load(Ordering::Acquire));
+    assert_eq!(bus.pending().await.unwrap(), (0, 1));
+    assert!(bus.trace.lock().is_empty());
 }
 
 struct FakeReader {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::bash_background::sandbox_refusal;
 use crate::log_redact::aft_redactor;
-use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary};
+use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary, preserve_token_boundaries};
 use std::borrow::Cow;
 
 pub(super) const RAN_REMOTELY_NOTE: &str = "ran remotely on ck-motor";
@@ -119,7 +119,7 @@ pub(super) fn append_ending_notices(
     output_preview: &mut String,
     envelope: Option<&ListEnvelope>,
 ) {
-    let trailer = envelope.map(crate::list_surfaces::bash::envelope_trailer);
+    let trailer = envelope.map(aft_compress::bash_list_surface::envelope_trailer);
     if let Some(refusal) = &metadata.sudo_refusal {
         refusal.append_notice(output_preview, trailer.as_deref());
     }
@@ -127,6 +127,7 @@ pub(super) fn append_ending_notices(
         output_preview,
         metadata.app_launch_blocked,
         metadata.missed_login,
+        metadata.saved_key_write_refused,
         trailer.as_deref(),
     );
     secret_custody::append_lines(output_preview, &metadata.approval_lines, envelope);
@@ -559,8 +560,12 @@ impl BgTaskRegistry {
             preview
         };
         state.metadata.completion_preview = Some(preview.clone());
-        if let Err(error) = self.persist_task_locked(&task, &state.metadata, &mut db) {
-            crate::slog_warn!("failed to persist masked completion preview for {task_id}: {error}");
+        match self.persist_task_locked(&task, &state.metadata, &mut db) {
+            // The whole task was written, with what the finish collected.
+            Ok(()) => task.terminal_persist_dirty.store(false, Ordering::SeqCst),
+            Err(error) => crate::slog_warn!(
+                "failed to persist masked completion preview for {task_id}: {error}"
+            ),
         }
         preview
     }
@@ -1354,10 +1359,14 @@ fn raw_ending_notice(
         masked.get(range).map(str::to_owned)
     };
     let mut stream_end = |stream| {
-        let text =
-            capture_reads::read_notice_stream_end(buffer, stream, width + TICKET_HALO_BYTES)?;
+        let text = capture_reads::read_notice_stream_end(
+            buffer,
+            stream,
+            width + width.max(TICKET_HALO_BYTES),
+        )?;
         let start = text.ceil_char_boundary(text.len().saturating_sub(width));
-        mask(&text, start..text.len())
+        let range = preserve_token_boundaries(text.as_bytes(), start..text.len(), width);
+        mask(&text, range)
     };
     let stdout = stream_end(StreamKind::Stdout)?;
     let stderr = stream_end(StreamKind::Stderr)?;

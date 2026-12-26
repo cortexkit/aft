@@ -985,15 +985,4 @@ pub mod warm_reload_tests {
             WarmVerifyPlan::Skip
         );
     }
-
-    #[cfg(unix)]
-    pub fn process_cpu_time() -> Duration {
-        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-        let result = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-        assert_eq!(result, 0, "getrusage should report process CPU time");
-        let usage = unsafe { usage.assume_init() };
-        let seconds = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) as u64;
-        let micros = (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as u64;
-        Duration::from_secs(seconds) + Duration::from_micros(micros)
-    }
 }

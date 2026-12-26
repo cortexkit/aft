@@ -748,6 +748,7 @@ fn translate_buffer(
                 // lists existing children, so request bounded subtree discovery.
                 let directory_arrival =
                     matches!(action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME)
+                        && !crate::watcher_markers::is_marker_path(&path)
                         && std::fs::symlink_metadata(&path).is_ok_and(|metadata| {
                             metadata.is_dir() && !metadata.file_type().is_symlink()
                         });
@@ -949,6 +950,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("incoming")).unwrap();
         std::fs::write(root.path().join("file.rs"), b"source").unwrap();
+        std::fs::create_dir(root.path().join(".aft-flush-12-3")).unwrap();
+        std::fs::create_dir(root.path().join(".aft-cookie-12-nonce")).unwrap();
         let notification = |action: u32, name: &str| {
             let filename: Vec<_> = name.encode_utf16().collect();
             let mut bytes = Vec::new();
@@ -970,6 +973,8 @@ mod tests {
                 Some(crate::watcher_filter::DIRECTORY_ARRIVAL_INFO)
             );
             assert_eq!(notification(action, "file.rs").info(), None);
+            assert_eq!(notification(action, ".aft-flush-12-3").info(), None);
+            assert_eq!(notification(action, ".aft-cookie-12-nonce").info(), None);
         }
         assert!(!notification(FILE_ACTION_MODIFIED, "incoming").need_rescan());
     }

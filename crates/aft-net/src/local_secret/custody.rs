@@ -1,8 +1,8 @@
 //! Owns approved material until an authorized, synchronous handoff.
 
 use super::authorization::Authorization;
-use super::card_log::{CardEnd, CardLog};
-use super::refusal::{Program, Refusal};
+use super::card_log::CardLog;
+use super::refusal::{NothingGiven, Program, Refusal};
 use super::{AuthorizationStamp, RuleLease};
 use crate::secret::vault::Material;
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -98,7 +98,7 @@ impl<T> Approved<T> {
     /// even when the approved sudo command never asks for a password.
     pub async fn spawn_sudo<R>(&mut self, spawn: impl FnOnce() -> R) -> Result<R> {
         let result = if self.program != Program::Sudo || self.spawned {
-            Err(not_approved(self.program))
+            Err(self.nothing(NothingGiven::SudoNotStarted))
         } else {
             self.transfer(|approved| {
                 approved.spawned = true;
@@ -119,19 +119,19 @@ impl<T> Approved<T> {
             match fetch().await {
                 Ok(value) => self.value = Some(value),
                 Err(error) => {
-                    let end = if self.authorization.is_current(&self.stamp) {
-                        CardEnd::of_vault(&error)
+                    // An ended command is the reason, whatever the vault said.
+                    let error = if self.authorization.is_current(&self.stamp) {
+                        error
                     } else {
-                        CardEnd::ScopeEnded
+                        self.nothing(NothingGiven::AskerEnded)
                     };
-                    let error = self.log.refused(end, error);
                     return self.reject(error).await;
                 }
             }
         }
         if let Some(card) = &self.card {
-            if let Err(error) = card.settle() {
-                let error = self.log.refused(CardEnd::StorageFailed, error);
+            if card.settle().is_err() {
+                let error = self.nothing(NothingGiven::ApprovalNotSaved);
                 return self.reject(error).await;
             }
         }
@@ -150,38 +150,42 @@ impl<T> Approved<T> {
         }
     }
 
+    fn nothing(&self, reason: NothingGiven) -> Refusal<'static> {
+        Refusal::nothing(self.program, reason)
+    }
+
     // Both revocation and runtime loss wait for the synchronous handoff.
     // Keep both non-Send guards inside this function, never across an await.
     fn transfer<R>(&mut self, handoff: impl FnOnce(&mut Self) -> R) -> Result<R> {
         let authorization = self.authorization.clone();
         let _authorization = authorization
             .hold(&self.stamp)
-            .ok_or_else(|| not_approved(self.program))?;
+            .ok_or_else(|| self.nothing(NothingGiven::AskerEnded))?;
         let lost = self.lost.clone();
         let lost = lost.borrow();
         if *lost {
-            return Err(Refusal::SecretCardLost);
+            return Err(self.nothing(NothingGiven::RouteLost));
         }
         if self.value.is_none() && self.deferred.is_none() {
-            return Err(not_approved(self.program));
+            return Err(self.nothing(NothingGiven::HandoffFailed));
         }
         let is_expired = |expiry: i64| (self.now_ms)() >= expiry;
         if self.sudo_expires_at_ms.is_some_and(is_expired) {
-            return Err(expired(self.program));
+            return Err(self.nothing(NothingGiven::ApprovalRanOut));
         }
         if let Some(rule) = &self.rule {
             if rule.scope != AuthorizationStamp::from(&self.stamp) {
-                return Err(not_approved(self.program));
+                return Err(self.nothing(NothingGiven::HandoffFailed));
             }
             if rule.expires_at_ms.is_some_and(is_expired) {
-                return Err(expired(self.program));
+                return Err(self.nothing(NothingGiven::ApprovalRanOut));
             }
         }
         Ok(handoff(self))
     }
 
     async fn reject<R>(&mut self, error: Refusal<'static>) -> Result<R> {
-        let error = self.log.refused(CardEnd::of_handoff(&error), error);
+        let error = self.log.refuse(error);
         drop(self.value.take());
         drop(self.deferred.take());
         self.spawned = true;
@@ -198,17 +202,6 @@ impl<T> Drop for Approved<T> {
         if let Some(card) = self.card.take() {
             card.cancel_on_drop();
         }
-    }
-}
-
-fn not_approved(program: Program) -> Refusal<'static> {
-    Refusal::SecretNotApproved { program }
-}
-
-fn expired(program: Program) -> Refusal<'static> {
-    Refusal::SecretApprovalExpired {
-        program,
-        minutes: 10,
     }
 }
 

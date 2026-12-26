@@ -100,11 +100,19 @@ pub fn register(
     let _ = (trees, data_roots);
 }
 
+/// What a refusal says when the system can't tell where an open file or folder
+/// is. No rule denies the path then, but nothing can be compared either.
+pub const LOCATION_UNKNOWN: &str =
+    "AFT can't tell where this file really lies, so it doesn't open it.";
+
 /// The refusal for an opened file that is also a protected file.
 #[derive(Debug)]
 pub struct ProtectedAlias {
     protected: Option<PathBuf>,
     opened: PathBuf,
+    is_location_unknown: bool,
+    #[cfg(target_os = "linux")]
+    proc_unavailable: bool,
 }
 
 impl ProtectedAlias {
@@ -113,10 +121,22 @@ impl ProtectedAlias {
     pub fn protected(&self) -> Option<&Path> {
         self.protected.as_deref()
     }
+
+    /// Whether the file was refused because its location could not be checked.
+    pub fn is_location_unknown(&self) -> bool {
+        self.is_location_unknown
+    }
 }
 
 impl std::fmt::Display for ProtectedAlias {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(target_os = "linux")]
+        if self.proc_unavailable {
+            return write!(formatter, "path '{}' can't be checked, because /proc isn't available here. Mount /proc in this container and try again.", self.opened.display());
+        }
+        if self.is_location_unknown {
+            return formatter.write_str(LOCATION_UNKNOWN);
+        }
         // The access policy's generic floor refusal, so callers that only
         // show the error text use the wording a direct path would get.
         write!(
@@ -135,13 +155,74 @@ pub fn protected_alias(error: &io::Error) -> Option<&ProtectedAlias> {
 }
 
 pub(crate) fn refusal(opened: &Path, protected: Option<PathBuf>) -> io::Error {
+    refusal_because(opened, protected, None)
+}
+
+/// Keep the same path refusal when the system could not tell us the location.
+pub(crate) fn location_unknown(opened: &Path, cause: &io::Error) -> io::Error {
+    refusal_because(opened, None, Some(cause))
+}
+
+fn refusal_because(
+    opened: &Path,
+    protected: Option<PathBuf>,
+    location_error: Option<&io::Error>,
+) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         ProtectedAlias {
             protected,
             opened: opened.to_path_buf(),
+            is_location_unknown: location_error.is_some(),
+            #[cfg(target_os = "linux")]
+            proc_unavailable: location_error
+                .and_then(io::Error::get_ref)
+                .is_some_and(|error| error.is::<crate::opened_location::ProcUnavailable>()),
         },
     )
+}
+
+/// Called when files that were refused only because nothing could tell yet
+/// whether they are protected can be judged. See [`tell_when_complete`].
+pub type Listener = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(unix)]
+static LISTENERS: parking_lot::Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// Call `listener`, as long as it lives, after each complete walk that follows
+/// a refusal without an answer (see [`check_member`]). It runs on the thread
+/// that walks, so it should only start work elsewhere. Windows needs no walk
+/// and always has its answer at once.
+pub fn tell_when_complete(listener: &Listener) {
+    #[cfg(unix)]
+    {
+        let mut listeners = LISTENERS.lock();
+        listeners.retain(|known| known.strong_count() > 0);
+        listeners.push(std::sync::Arc::downgrade(listener));
+    }
+    #[cfg(not(unix))]
+    let _ = listener;
+}
+
+/// [`check_file`] for a scan that keeps its result. A file with several names
+/// is refused as long as no walk was complete, though most of them are ordinary
+/// files, so the listeners hear when it is worth reading them again.
+pub(crate) fn check_member(path: &Path, file: &File) -> io::Result<()> {
+    let checked = check_file(path, file);
+    #[cfg(unix)]
+    if let Err(error) = &checked {
+        if protected_alias(error).is_some_and(|alias| alias.protected().is_none()) {
+            unix::note_unanswered();
+        }
+    }
+    checked
+}
+
+/// Refuse `file`, opened as `path`, if it is a protected file under another
+/// name. For readers that open files without [`crate::call_places::open`].
+pub fn check_file(path: &Path, file: &File) -> io::Result<()> {
+    check(path, file, &file.metadata()?, None)
 }
 
 /// Judge an opened content file before any byte is read. `metadata` is the
@@ -252,7 +333,7 @@ mod windows {
         }
         // A file whose names cannot be listed cannot be shown to be outside
         // every protected folder, so it is refused.
-        let names = crate::task_temp_reads::opened_location(file)
+        let names = crate::task_temp_reads::opened_location_as(file, path)
             .and_then(|opened| link_names(&opened))
             .map_err(|_| refusal(path, None))?;
         match names

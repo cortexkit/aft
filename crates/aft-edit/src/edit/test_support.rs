@@ -52,7 +52,6 @@ impl std::fmt::Write for BoundedDiffText {
 pub mod edit {
     use std::cell::RefCell;
     use std::thread::LocalKey;
-    use std::time::Duration;
 
     fn with_slot<T: 'static, R>(
         key: &'static LocalKey<RefCell<Option<T>>>,
@@ -79,11 +78,6 @@ pub mod edit {
     ) -> (R, Vec<(String, &'static str)>) {
         let (result, files) = with_slot(&crate::edit::REPORTED_FILES, Vec::new(), run);
         (result, files.unwrap())
-    }
-
-    pub fn measure_batch_syntax_hold_for_test<R>(run: impl FnOnce() -> R) -> (R, Vec<Duration>) {
-        let (result, times) = with_slot(&crate::edit::BATCH_SYNTAX_HOLD_TIMES, Vec::new(), run);
-        (result, times.unwrap())
     }
 
     pub fn with_before_syntax_rollback_for_test<R>(

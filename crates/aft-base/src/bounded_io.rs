@@ -137,8 +137,9 @@ pub struct Budget {
     id: u64,
     disclosure_only: bool,
     pub deadline: Instant,
-    // Default I/O budgets can give back grammar preparation time; caller deadlines cannot.
-    excludes_grammar_preparation: bool,
+    // A default I/O budget gets back the time that `outside_budget` spends;
+    // a caller's deadline doesn't move.
+    excludes_waits: bool,
     failure: Arc<Mutex<Option<Failure>>>,
     failed: Arc<AtomicBool>,
     walk_partial: Arc<AtomicBool>,
@@ -158,6 +159,8 @@ pub struct Budget {
     /// The request's own agent workspace. Parallel readers enter the budget on
     /// threads that know nothing else about the request.
     own_workspace: Option<crate::cortexkit_data::AgentWorkspace>,
+    /// What the request's path checks decided, for the same readers.
+    call_places: Option<Arc<dyn crate::call_places::CallPlaces>>,
     /// Set once the end of the budget has been kept back for the reply.
     reply_margin_kept: bool,
     #[cfg(any(test, feature = "test-support"))]
@@ -186,7 +189,7 @@ impl Budget {
     pub fn capped(&self, deadline: Instant) -> Self {
         let mut budget = self.clone();
         budget.deadline = budget.deadline.min(deadline);
-        budget.excludes_grammar_preparation = false;
+        budget.excludes_waits = false;
         budget
     }
     #[doc(hidden)]
@@ -202,7 +205,7 @@ impl Budget {
             id: NEXT_BUDGET.fetch_add(1, Ordering::Relaxed),
             disclosure_only: false,
             deadline: Instant::now() + duration,
-            excludes_grammar_preparation: false,
+            excludes_waits: false,
             failure: Arc::new(Mutex::new(None)),
             failed: Arc::new(AtomicBool::new(false)),
             walk_partial: Arc::new(AtomicBool::new(false)),
@@ -218,6 +221,7 @@ impl Budget {
             walk_names: Arc::default(),
             walk_root: None,
             own_workspace: crate::project_content::own_agent_workspace(),
+            call_places: crate::call_places::current(),
             reply_margin_kept: false,
             #[cfg(any(test, feature = "test-support"))]
             measurements: Arc::new(Measurements::default()),
@@ -976,12 +980,17 @@ pub struct Scope {
     budget: Option<Budget>,
     /// The thread's earlier workspace, when the budget brought one along.
     workspace: Option<Option<crate::cortexkit_data::AgentWorkspace>>,
+    /// The same for what the thread's earlier call decided about paths.
+    places: Option<Option<Arc<dyn crate::call_places::CallPlaces>>>,
 }
 impl Drop for Scope {
     fn drop(&mut self) {
         CURRENT.with(|current| *current.borrow_mut() = self.budget.take());
         if let Some(earlier) = self.workspace.take() {
             crate::project_content::replace_own_agent_workspace(earlier);
+        }
+        if let Some(earlier) = self.places.take() {
+            crate::call_places::replace_current(earlier);
         }
     }
 }
@@ -993,6 +1002,7 @@ pub fn current() -> Option<Budget> {
 pub fn capture() -> Option<Budget> {
     let mut budget = CURRENT.with(|current| current.borrow().clone())?;
     budget.own_workspace = crate::project_content::own_agent_workspace();
+    budget.call_places = crate::call_places::current();
     Some(budget)
 }
 
@@ -1015,7 +1025,7 @@ pub fn exclude_secret_approval_wait(elapsed: Duration) {
 pub fn enter_if_absent(duration: Duration) -> Scope {
     let budget = current().unwrap_or_else(|| {
         let mut budget = Budget::after(duration);
-        budget.excludes_grammar_preparation = true;
+        budget.excludes_waits = true;
         budget
     });
     enter(Some(budget))
@@ -1033,15 +1043,46 @@ pub fn with_grammar_preparation<T>(path: &Path, prepare: impl FnOnce() -> T) -> 
     #[cfg(not(any(test, feature = "test-support")))]
     let simulated = Duration::ZERO;
     let elapsed = finished.duration_since(started) + simulated;
+    give_back(elapsed);
+    check_grammar_preparation_deadline(path, finished, finished + simulated)?;
+    Ok(result)
+}
+
+/// Run `wait`, which reads no file of the caller, such as waiting for an index
+/// that is being built. A default filesystem budget doesn't count that time, so
+/// the reads after it have theirs. Whoever calls this bounds the wait itself.
+pub fn outside_budget<T>(wait: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = wait();
+    give_back(started.elapsed());
+    result
+}
+
+fn give_back(elapsed: Duration) {
     CURRENT.with(|current| {
         if let Some(budget) = current.borrow_mut().as_mut() {
-            if budget.excludes_grammar_preparation {
+            if budget.excludes_waits {
                 budget.deadline += elapsed;
             }
         }
     });
-    check_grammar_preparation_deadline(path, finished, finished + simulated)?;
-    Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn a_wait_outside_the_budget_leaves_the_reads_their_time() {
+    let path = Path::new("file");
+    let wait = || std::thread::sleep(Duration::from_millis(60));
+    let after_wait = |budget: Scope| {
+        outside_budget(wait);
+        let checked = check_request_deadline(path, Instant::now());
+        drop(budget);
+        checked.is_ok()
+    };
+    assert!(after_wait(enter_if_absent(Duration::from_millis(50))));
+    // The time limit of a caller holds for the wait, too.
+    let caller = Budget::after(Duration::from_millis(50));
+    assert!(!after_wait(enter(Some(caller))));
 }
 
 fn check_grammar_preparation_deadline(
@@ -1149,9 +1190,14 @@ pub fn enter(budget: Option<Budget>) -> Scope {
         .as_ref()
         .and_then(|budget| budget.own_workspace.clone())
         .map(|own| crate::project_content::replace_own_agent_workspace(Some(own)));
+    let places = budget
+        .as_ref()
+        .and_then(|budget| budget.call_places.clone())
+        .map(|places| crate::call_places::replace_current(Some(places)));
     Scope {
         budget: CURRENT.with(|current| current.replace(budget)),
         workspace,
+        places,
     }
 }
 /// Keep the last `margin` of the current request's budget for its reply:
@@ -2025,6 +2071,8 @@ fn run_with_timeout<T: Send + 'static>(
     let budget = current();
     // A guarded read's open checks must follow the read onto the helper.
     let checked_folder = crate::task_temp_reads::checked_folder();
+    let for_itself = crate::call_places::ForItself::is_active();
+    let project_work = crate::call_places::ProjectWork::of_this_thread();
     let alloc_label = crate::alloc_trace::carry();
     let carry = capture_carry(path)?;
     #[cfg(any(test, feature = "test-support"))]
@@ -2040,10 +2088,14 @@ fn run_with_timeout<T: Send + 'static>(
     permit.send(Box::new(move || {
             let _alloc_label = alloc_label.enter();
             let _checked_folder = crate::task_temp_reads::enter_checked_folder(checked_folder);
+            let _for_itself = crate::call_places::ForItself::enter(for_itself);
             #[cfg(any(test, feature = "test-support"))]
             regression_tests::before_helper(&owned);
             let result = (|| {
                 let _carry = enter_carry(&owned, carry)?;
+                // `carry` also sets who judges opened files, but it was made
+                // earlier. What applies on the caller's thread now comes last.
+                let _project_work = project_work.enter();
                 with_budget(budget, || {
                 // Owning a slot does not mean the OS has scheduled this helper.
                 // Never start expired work or blame its scheduling delay on I/O.
@@ -2651,10 +2703,11 @@ impl Reader {
     }
 }
 
-/// Open project content without waiting for a FIFO writer. Judge the opened
-/// handle so replacing an admitted path cannot bypass the regular-file check.
+/// Open a file that AFT reads for itself, such as a manifest, without waiting
+/// for a FIFO writer. Judge the opened handle so replacing an admitted path
+/// cannot bypass the regular-file check.
 pub fn open_content_file(path: &Path) -> io::Result<std::fs::File> {
-    open_content_file_with_observation(path, false, false)
+    crate::call_places::for_itself(|| open_content_file_with_observation(path, false, false))
 }
 
 /// Open content after a successful stat of a regular file. On Windows this
@@ -2664,7 +2717,7 @@ pub fn open_observed_content_file(path: &Path) -> io::Result<std::fs::File> {
     open_content_file_with_observation(path, false, true)
 }
 
-/// Read UTF-8 project content with the same opened-handle requirement.
+/// Read a UTF-8 file that AFT reads for itself, like [`open_content_file`].
 pub fn read_content_to_string(path: impl AsRef<Path>) -> io::Result<String> {
     std::io::read_to_string(open_content_file(path.as_ref())?)
 }
@@ -2692,6 +2745,8 @@ fn open_content_file_opened(
     if crate::network_share::withheld(path) {
         return Err(crate::network_share::withheld_error());
     }
+    #[cfg(any(test, feature = "test-support"))]
+    crate::call_places::test_hook::run(crate::call_places::test_hook::Step::Open, path);
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -2727,6 +2782,9 @@ fn open_content_file_opened(
     // Path floors judged the name; a hard link can give a protected file this
     // name too. Judge the opened file before the caller reads any byte.
     crate::opened_floor::check(path, &file, &metadata, at)?;
+    // A folder on the way can have been replaced since the running call's
+    // check, so compare where the opened file really is with what was judged.
+    crate::call_places::check_opened(path, &file)?;
     Ok((file, metadata.len()))
 }
 
@@ -2768,6 +2826,10 @@ fn regular_read(path: &Path, no_follow: bool, at: Option<Instant>) -> io::Result
         .content_read_bytes
         .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
     Ok(bytes)
+}
+/// [`read`] a manifest or configuration file that AFT reads for itself.
+pub fn read_config(path: &Path) -> io::Result<Vec<u8>> {
+    crate::call_places::for_itself(|| read(path, None))
 }
 pub fn read_to_string(path: &Path) -> io::Result<String> {
     String::from_utf8(read(path, None)?)

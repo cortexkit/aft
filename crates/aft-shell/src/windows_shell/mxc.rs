@@ -10,13 +10,8 @@ pub(crate) enum Unavailable {
 
 #[cfg(windows)]
 pub(crate) fn probe_shell() -> Result<WindowsShell, Unavailable> {
-    static SHELL: std::sync::Mutex<Option<WindowsShell>> = std::sync::Mutex::new(None);
-    let mut found = SHELL.lock().unwrap_or_else(|poison| poison.into_inner());
-    if found.is_none() {
-        // Not remembered when there is none: the person can install one.
-        *found = Some(detect()?);
-    }
-    Ok(found.clone().expect("set above"))
+    static FOUND: super::chosen::Remembered<WindowsShell> = super::chosen::Remembered::new();
+    super::chosen::for_call(|call| &mut call.sandbox, || FOUND.get(detect))
 }
 
 pub(crate) fn shell_for_launch(requested: BashShell) -> Result<WindowsShell, Unavailable> {

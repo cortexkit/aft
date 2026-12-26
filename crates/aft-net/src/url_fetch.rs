@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
 
+use aft_base::clock::age_of_ms;
 use aft_base::lang_id::language_by_extension;
 use aft_base::outbound_proxy::{self, Fault};
 
@@ -124,6 +125,9 @@ pub struct UrlFetchOptions {
     /// connecting, standing in for a host that does not answer the connect.
     #[doc(hidden)]
     pub connect_delay: Option<Duration>,
+    /// A shorter [`CONNECT_TIMEOUT`], for a test that needs it to run out.
+    #[cfg(test)]
+    connect_timeout_for_test: Option<Duration>,
     /// Test hook: the TLS configuration to use instead of the platform
     /// verifier, so a test can trust a local HTTPS server's certificate.
     #[doc(hidden)]
@@ -650,6 +654,7 @@ fn bounded_cache_check(
                         &input.hash,
                         &input.meta_file,
                         &input.url,
+                        now_ms(),
                     );
                     *worker
                         .result
@@ -731,7 +736,7 @@ fn download_to_cache(
         ))
     })?;
 
-    let cached = fresh_cached_document(storage_dir, &hash, &meta_file, &fetch_url)?;
+    let cached = fresh_cached_document(storage_dir, &hash, &meta_file, &fetch_url, now_ms())?;
     // A cache hit is checked too: the request may refuse private addresses
     // that the call which filled the cache allowed.
     validate_public_url(&fetch_url, &options, &deadline, &approved)?;
@@ -2142,19 +2147,22 @@ fn rewrite_url_for_fetch(url: &Url) -> Url {
         } else {
             return rewritten;
         }
-    } else if host == "gitlab.com"
-        && segments.len() >= 6
-        && segments[2] == "-"
-        && segments[3] == "blob"
-    {
+    } else if host == "gitlab.com" {
+        // A project can lie in nested groups, so its path has two or more
+        // segments. The first `-` ends it; a later one belongs to the ref or
+        // the file path.
+        let project = segments.iter().position(|segment| *segment == "-");
+        let Some(project) = project.filter(|project| {
+            *project >= 2 && segments.len() >= project + 4 && segments[project + 1] == "blob"
+        }) else {
+            return rewritten;
+        };
         (
             "gitlab.com",
             format!(
-                "/{}/{}/-/raw/{}/{}",
-                segments[0],
-                segments[1],
-                segments[4],
-                segments[5..].join("/")
+                "/{}/-/raw/{}",
+                segments[..project].join("/"),
+                segments[project + 2..].join("/")
             ),
         )
     } else {
@@ -2187,6 +2195,7 @@ fn fresh_cached_document(
     hash: &str,
     meta_file: &Path,
     url: &Url,
+    now: u64,
 ) -> CacheCheckResult {
     #[cfg(any(test, feature = "test-support"))]
     stall_cache_read_if_requested(storage_dir);
@@ -2201,7 +2210,25 @@ fn fresh_cached_document(
         Some(meta) => meta,
         None => return Ok(None),
     };
-    let age = now_ms().saturating_sub(meta.fetched_at);
+    let Some(age) = age_of_ms(meta.fetched_at, now) else {
+        // `fetched_at` far ahead of our clock has unknown age: not fresh. Remove
+        // the entry under the cache lock (re-checking it is still that entry)
+        // so neither a later read nor a failed refetch serves it.
+        let _removing = cache_cleanup::CACHE_FILES
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let still_unknown = fs::read_to_string(meta_file)
+            .ok()
+            .and_then(|content| serde_json::from_str::<CacheMeta>(&content).ok())
+            .is_some_and(|current| age_of_ms(current.fetched_at, now).is_none());
+        if still_unknown {
+            if !meta.extension.contains(['/', '\\']) {
+                let _ = fs::remove_file(content_path(storage_dir, hash, &meta.extension));
+            }
+            let _ = fs::remove_file(meta_file);
+        }
+        return Ok(None);
+    };
     if meta.extension == ".html" {
         return Ok(None);
     }
@@ -2557,9 +2584,13 @@ fn build_client(
         lookup_override: options.lookup_override.clone(),
         progress: Arc::clone(&progress),
     };
+    #[cfg(test)]
+    let connect_timeout = options.connect_timeout_for_test.unwrap_or(CONNECT_TIMEOUT);
+    #[cfg(not(test))]
+    let connect_timeout = CONNECT_TIMEOUT;
     let builder = Client::builder()
         .redirect(Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
+        .connect_timeout(connect_timeout)
         .proxy(proxy)
         .connector_layer(TrackConnect {
             progress,
@@ -3958,6 +3989,14 @@ mod tests {
                 "https://gitlab.com/owner/repo/-/blob/main/docs/guide.md?plain=1#L4",
                 "https://gitlab.com/owner/repo/-/raw/main/docs/guide.md?plain=1",
             ),
+            (
+                "https://gitlab.com/group/subgroup/project/-/blob/main/guide.md?plain=1#L4",
+                "https://gitlab.com/group/subgroup/project/-/raw/main/guide.md?plain=1",
+            ),
+            (
+                "https://gitlab.com/group/one/two/project/-/blob/v1/docs/-/blob/guide.md",
+                "https://gitlab.com/group/one/two/project/-/raw/v1/docs/-/blob/guide.md",
+            ),
         ];
 
         for (input, expected) in cases {
@@ -3975,6 +4014,9 @@ mod tests {
             "https://api.github.com/repos/owner/repo",
             "https://notgithub.com/owner/repo/blob/main/file.md",
             "https://gitlab.example.com/owner/repo/-/blob/main/file.md",
+            "https://gitlab.com/group/subgroup/project/-/tree/main/docs",
+            "https://gitlab.com/group/subgroup/project/-/tree/main/-/blob/x/y.md",
+            "https://gitlab.com/group/subgroup/project/-/blob/main",
         ] {
             let url = Url::parse(input).unwrap();
             assert_eq!(rewrite_url_for_fetch(&url).as_str(), input);
@@ -4072,7 +4114,7 @@ mod tests {
             fs::write(&cached, "doc").unwrap();
             fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
             assert_eq!(
-                fresh_cached_document(storage.path(), &hash, &meta_file, &url)
+                fresh_cached_document(storage.path(), &hash, &meta_file, &url, now_ms())
                     .unwrap()
                     .map(|document| document.path),
                 expected_hit.then_some(cached),
@@ -4649,5 +4691,66 @@ mod secret_audit_regressions {
             before + person_wait
         );
         assert_eq!(deadline.allowed, URL_FETCH_CEILING);
+    }
+}
+
+#[cfg(test)]
+mod future_cache_tests {
+    use super::*;
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    fn write_page(storage: &Path, hash: &str, fetched_at: u64) -> (PathBuf, PathBuf) {
+        fs::create_dir_all(cache_dir(storage)).unwrap();
+        let meta = CacheMeta {
+            format_version: URL_CACHE_FORMAT,
+            url: "https://example.com/page".to_string(),
+            content_type: "text/markdown".to_string(),
+            response_content_type: None,
+            extension: ".md".to_string(),
+            html_converted: Some(false),
+            html_refresh_target: None,
+            fetched_at,
+            download_truncated: false,
+            downloaded_bytes: 4,
+            total_bytes: Some(4),
+        };
+        let content = content_path(storage, hash, ".md");
+        let meta_file = meta_path(storage, hash);
+        fs::write(&content, b"page").unwrap();
+        fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
+        (content, meta_file)
+    }
+
+    #[test]
+    fn page_with_future_fetched_at_is_not_served_and_files_are_removed() {
+        let storage = tempfile::tempdir().unwrap();
+        let url = Url::parse("https://example.com/page").unwrap();
+
+        let (future_content, future_meta) =
+            write_page(storage.path(), "00000000000000a1", NOW + 120_000);
+        assert!(
+            fresh_cached_document(storage.path(), "00000000000000a1", &future_meta, &url, NOW)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !future_meta.exists(),
+            "unknown-age metadata must be deleted"
+        );
+        assert!(
+            !future_content.exists(),
+            "unknown-age content must be deleted"
+        );
+
+        // Exactly one minute ahead is tolerated jitter, not unknown age.
+        let (jitter_content, jitter_meta) =
+            write_page(storage.path(), "00000000000000a2", NOW + 60_000);
+        let hit =
+            fresh_cached_document(storage.path(), "00000000000000a2", &jitter_meta, &url, NOW)
+                .unwrap()
+                .expect("entry at most one minute ahead still has a known age");
+        assert_eq!(hit.path, jitter_content);
+        assert!(jitter_meta.exists());
     }
 }

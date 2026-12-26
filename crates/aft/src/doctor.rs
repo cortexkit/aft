@@ -1,6 +1,7 @@
 //! The standalone doctor/v1 entry point. It does not initialize AFT.
 
 mod config;
+mod plugins;
 #[cfg(any(target_os = "linux", test))]
 mod sandbox;
 mod store;
@@ -58,6 +59,7 @@ fn run_module(args: &[OsString]) -> ExitCode {
         if let Some(home) =
             home_path("XDG_CONFIG_HOME").and_then(|path| PinnedDir::open(&path).ok())
         {
+            findings.extend(config::card_check_move_finding(&home));
             match config::Migration::preview(&home) {
                 Ok(Some(migration)) => {
                     findings.push(migration.finding());
@@ -67,6 +69,7 @@ fn run_module(args: &[OsString]) -> ExitCode {
                 Ok(None) => {}
             }
         }
+        findings.extend(plugins::check());
         #[cfg(target_os = "linux")]
         findings.extend(sandbox::check(home_path("XDG_CONFIG_HOME").as_deref()));
         #[cfg(windows)]

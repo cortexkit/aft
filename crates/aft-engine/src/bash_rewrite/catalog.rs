@@ -1,4 +1,5 @@
 pub use aft_shell::bash_rewrite::catalog::*;
+use std::collections::BTreeSet;
 use std::fs;
 #[cfg(not(test))]
 use std::path::PathBuf;
@@ -39,10 +40,8 @@ pub fn baseline_source_resolves(source: &str) -> bool {
 }
 
 pub fn validate_catalog() -> Result<(), String> {
+    validate_rule_coverage(rule_inventory())?;
     for class in DECISION_CLASSES {
-        if !rule_exists(class.rule_id) {
-            return Err(format!("decision class {} names unknown rule", class.id));
-        }
         if !baseline_source_resolves(class.baseline_source) {
             return Err(format!(
                 "decision class {} has unresolved baseline source {}",
@@ -50,11 +49,42 @@ pub fn validate_catalog() -> Result<(), String> {
             ));
         }
     }
-    for branch in BRANCH_INVENTORY {
-        if let Some(rule_id) = branch.rule_id {
-            if !rule_exists(rule_id) {
-                return Err(format!("branch {} names unknown rule", branch.id));
-            }
+    Ok(())
+}
+
+fn validate_rule_coverage(rules: impl Iterator<Item = &'static str>) -> Result<(), String> {
+    let mut production = BTreeSet::new();
+    for rule in rules {
+        if !production.insert(rule) {
+            return Err(format!("duplicate production rewrite rule {rule}"));
+        }
+    }
+    let decisions = DECISION_CLASSES.iter().map(|class| class.rule_id).collect();
+    for (inventory, ids) in [
+        ("decision class", decisions),
+        (
+            "accept branch",
+            BRANCH_INVENTORY
+                .iter()
+                .filter(|branch| branch.role == ControlRole::Accept)
+                .filter_map(|branch| branch.rule_id)
+                .collect(),
+        ),
+        (
+            "decline branch",
+            BRANCH_INVENTORY
+                .iter()
+                .filter(|branch| branch.role == ControlRole::Decline)
+                .filter_map(|branch| branch.rule_id)
+                .collect(),
+        ),
+    ] {
+        if production != ids {
+            return Err(format!(
+                "{inventory} inventory differs from production rules: missing {:?}, unknown {:?}",
+                production.difference(&ids).collect::<Vec<_>>(),
+                ids.difference(&production).collect::<Vec<_>>(),
+            ));
         }
     }
     Ok(())
@@ -64,10 +94,10 @@ pub fn validate_catalog() -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
-    fn catalog_sources_and_rule_counts_are_closed() {
+    fn catalog_sources_and_production_rules_are_closed() {
         validate_catalog().expect("catalog sources resolve");
-        assert_eq!(RULE_INVENTORY.len(), 7);
-        assert_eq!(RULE_INVENTORY[0].1, RULE_INVENTORY[1].1);
-        assert_eq!(RULE_INVENTORY[0].1, "grep_request");
+        let error = validate_rule_coverage(rule_inventory().chain(["new_rule"]))
+            .expect_err("an executable rule with no fixture inventory must fail closure");
+        assert!(error.contains("missing [\"new_rule\"]"), "{error}");
     }
 }

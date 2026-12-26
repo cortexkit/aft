@@ -99,7 +99,7 @@ fn recovery_hint(recovery: &RecoveryContext) -> String {
     }
 }
 
-pub(super) fn is_recovery_marker(line: &str) -> bool {
+pub(in crate::bash_background) fn is_recovery_marker(line: &str) -> bool {
     line.starts_with('[')
         && line.ends_with(']')
         && (line.contains("full output: read ")

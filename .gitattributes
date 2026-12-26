@@ -84,7 +84,9 @@ crates/aft/tests/fixtures/cingulate_consent_v1_1/** -text
 crates/aft/tests/fixtures/ssh-version/** -text
 crates/aft-net/tests/fixtures/sealed-text-v1.1/** -text
 crates/aft-net/tests/fixtures/secret/secret-use-fleet-v1-pretag/** -text
+crates/aft-subc/src/subc/fixtures/sandbox-escape-v1.4-pretag/** -text
 crates/aft-net/tests/fixtures/secret/secret-use-reason-v1.1/** -text
+crates/aft-net/tests/fixtures/secret/secret-card-day-v1/** -text
 crates/aft-net/tests/fixtures/secret_rule_port_v1/** -text
 # Store-diet parity compares raw golden bytes and hashes source-derived facts.
 # Preserve fixture/oracle blobs verbatim even with Windows core.autocrlf=true;
@@ -115,6 +117,7 @@ test-vectors/** -text
 # App view templates are served as-is and their canonical bytes are pinned by
 # sha256 in tests and in Occipital's checker, so they must stay LF on every
 # platform (Windows autocrlf would otherwise serve and hash CRLF bytes).
+# The served.json generator also compares its output byte for byte.
 crates/aft-subc/src/subc/tool_views/*.ui text eol=lf
 crates/aft-subc/src/subc/tool_views/*.json text eol=lf
 crates/aft-subc/src/subc/tool_views/read_side/*.ui text eol=lf
@@ -144,3 +147,5 @@ crates/aft-github/fixtures/test-vectors/** -text
 # byte for byte with what this build writes.
 crates/aft-store/tests/fixtures/checkout_state/** binary
 crates/aft-index/tests/fixtures/graph_segment/** binary
+# Captured command output is compared with text that has LF line ends.
+crates/aft-compress/tests/fixtures/** text eol=lf

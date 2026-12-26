@@ -90,11 +90,18 @@ pub(super) fn draining_window_end(deadline_ms: u64) -> Instant {
 #[derive(Clone, Default)]
 pub struct ModuleDrainWindow {
     until: Arc<StdMutex<Option<Instant>>>,
+    begun: Arc<tokio::sync::Notify>,
 }
 
 impl ModuleDrainWindow {
     pub(super) fn begin(&self, until: Instant) {
         *self.lock() = Some(until);
+        self.begun.notify_waiters();
+    }
+
+    /// Ends when the window opens after this future was created.
+    pub(super) fn begun(&self) -> tokio::sync::futures::Notified<'_> {
+        self.begun.notified()
     }
 
     /// True while the drain window is open.

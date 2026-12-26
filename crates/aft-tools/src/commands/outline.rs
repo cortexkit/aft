@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use super::include_tests_param;
 use super::url_resolution::resolve_file_or_url;
 use crate::commands::read::{handle_github_outline, is_github_read_target};
 use crate::context::AppContext;
@@ -313,7 +314,7 @@ fn outline_resolved_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Re
             Ok(source) => source,
             Err(error) => return Response::error(&req.id, "url_fetch_failed", error.to_string()),
         };
-        let mut response = super::url_output::json_preview(req, &source, None);
+        let mut response = super::url_output::JsonKeys::scan(&source).preview(req, &source, None);
         super::url_output::disclose_download(&path, &mut response);
         let mut text = response.data["content"]
             .as_str()
@@ -630,14 +631,6 @@ fn is_read_excluded(excluded: &HashSet<PathBuf>, path: &Path) -> bool {
         || std::fs::canonicalize(path).is_ok_and(|canonical| {
             excluded.contains(&crate::path_identity::normalize_path(&canonical))
         })
-}
-
-fn include_tests_param(req: &RawRequest) -> bool {
-    req.params
-        .get("includeTests")
-        .or_else(|| req.params.get("include_tests"))
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
 }
 
 fn outline_files_from_discovery(
@@ -1589,7 +1582,7 @@ struct OutlineFileContentStats {
     lines: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct OutlineFileDiscovery {
     entries_examined: usize,
     files: Vec<String>,
@@ -1755,6 +1748,10 @@ fn handle_outline_files_mode(
     let mut skipped_foreign_mounts = 0usize;
     let mut empty_targets = Vec::new();
     let mut skipped_files = Vec::new();
+    let mut names_folder = false;
+    // Files that already have their row. Folders of one call can overlap, and
+    // a file can be named beside a folder that holds it.
+    let mut listed_files = HashSet::<PathBuf>::new();
 
     for target in targets {
         capture::next_files_target();
@@ -1773,6 +1770,8 @@ fn handle_outline_files_mode(
             Err(response) if multiple_targets && response.data["code"] == "denied_floor" => {
                 capture::files_problem(false);
                 skipped_files.push(SkippedFile::new(&target, "denied_floor"));
+                // Its kind stays unknown, so it can't make this a files-only call.
+                names_folder = true;
                 continue;
             }
             Err(response) => return response,
@@ -1783,16 +1782,50 @@ fn handle_outline_files_mode(
             return refusal;
         }
 
-        if crate::bounded_io::metadata(&dir_path).is_err() {
+        let Ok(metadata) = crate::bounded_io::metadata(&dir_path) else {
             return outline_directory_not_found(&req.id, &target);
+        };
+        if multiple_targets && metadata.is_file() {
+            // A file named beside folders gets one row, unless a folder before
+            // it already listed it.
+            let already_listed = listed_files.contains(&dir_path);
+            let parent = dir_path.parent().unwrap_or(&dir_path);
+            let display_root = project_root.as_deref().unwrap_or(parent);
+            let discovery = OutlineFileDiscovery {
+                files: (!already_listed)
+                    .then(|| dir_path.to_string_lossy().into_owned())
+                    .into_iter()
+                    .collect(),
+                ..OutlineFileDiscovery::default()
+            };
+            capture::files_group(&dir_path, &discovery);
+            let files_before = file_entries.len();
+            let root = append_outline_directory_tree(
+                parent,
+                display_root,
+                discovery,
+                ctx,
+                true,
+                &mut file_entries,
+                &mut directory_nodes,
+            );
+            capture::files_group_range(
+                root,
+                directory_nodes.len(),
+                files_before..file_entries.len(),
+            );
+            tree_roots.push(root);
+            listed_files.insert(dir_path);
+            continue;
         }
-        if !crate::bounded_io::metadata(&dir_path).is_ok_and(|m| m.is_dir()) {
+        if !metadata.is_dir() {
             return Response::error(
                 &req.id,
                 "invalid_request",
                 "files mode requires a directory target",
             );
         }
+        names_folder = true;
 
         let display_root = if multiple_targets {
             project_root.as_deref().unwrap_or(&dir_path)
@@ -1816,7 +1849,21 @@ fn handle_outline_files_mode(
                 Err(response) => return response,
             }
         }
-        discovery.files = admitted_files;
+        // A file listed for an earlier target keeps its one row, and a folder
+        // left with nothing but such files gets no row of its own.
+        let (repeated, new_files): (Vec<String>, Vec<String>) = admitted_files
+            .into_iter()
+            .partition(|file| listed_files.contains(Path::new(file)));
+        let listed_before = !repeated.is_empty();
+        if listed_before {
+            let holds_repeated = folders_holding(&repeated);
+            let holds_new = folders_holding(&new_files);
+            discovery.directories.retain(|folder| {
+                let folder = Path::new(folder);
+                holds_new.contains(folder) || !holds_repeated.contains(folder)
+            });
+        }
+        discovery.files = new_files;
         entries_examined += discovery.entries_examined;
         walk_truncated |= discovery.walk_truncated;
         collection_truncated |= discovery.collection_truncated;
@@ -1854,13 +1901,25 @@ fn handle_outline_files_mode(
             directory_nodes.len(),
             files_before..file_entries.len(),
         );
-        if file_entries.len() == files_before {
+        listed_files.extend(
+            file_entries[files_before..]
+                .iter()
+                .map(|entry| entry.absolute_path.clone()),
+        );
+        if file_entries.len() == files_before && !listed_before {
             empty_targets.push(format!(
                 "0 files under {} ({empty_reason})\n",
                 display_path(&dir_path, &target, project_root.as_deref())
             ));
         }
         tree_roots.push(root);
+    }
+    if !names_folder {
+        return Response::error(
+            &req.id,
+            "invalid_request",
+            "files mode requires a directory target",
+        );
     }
 
     // Keep reporting gaps for other downloaded grammars even in rolled-up rows.
@@ -2046,6 +2105,14 @@ fn handle_outline_files_mode(
     }
     crate::context::confinement::disclose_denied(&mut response_data);
     Response::success(&req.id, response_data)
+}
+
+/// Every folder above one of `files`.
+fn folders_holding(files: &[String]) -> HashSet<&Path> {
+    files
+        .iter()
+        .flat_map(|file| Path::new(file).ancestors().skip(1))
+        .collect()
 }
 
 fn outline_files_mode_targets(req: &RawRequest) -> Result<Vec<String>, Response> {
@@ -2658,7 +2725,7 @@ fn cached_symbol_count(
 fn inspect_outline_file_content(path: &Path) -> std::io::Result<OutlineFileContentStats> {
     #[cfg(all(test, unix))]
     crate::bounded_io::tests::note_open(path);
-    let mut file = std::fs::File::open(path)?;
+    let mut file = aft_base::call_places::open(path)?;
     let mut sample = [0u8; BINARY_SAMPLE_BYTES];
     let sample_len = file.read(&mut sample)?;
     if sample_len > 0 && content_inspector::inspect(&sample[..sample_len]).is_binary() {
@@ -3803,6 +3870,9 @@ where
             if entry.depth() == 0 {
                 return true;
             }
+            if crate::watcher_backend::flush::is_marker_path(entry.path()) {
+                return false;
+            }
             let Some(file_type) = entry.file_type() else {
                 return false;
             };
@@ -3987,6 +4057,9 @@ fn collect_outline_files_breadth_first_with_device_lookup(
             if !crate::bounded_io::walk_path(&entry.path()) {
                 *collection_truncated = true;
                 return entries_examined;
+            }
+            if crate::watcher_backend::flush::is_marker_path(&entry.path()) {
+                continue;
             }
             if !crate::bash_background::registry::safe_task_entry(&entry.path()) {
                 continue;
@@ -6321,76 +6394,6 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
         }
     }
 
-    #[test]
-    #[ignore = "manual release-mode files planner performance probe"]
-    fn files_planner_perf_probe() {
-        let (nodes, files) = planner_fixture();
-        let mut times = Vec::new();
-        for _ in 0..21 {
-            let start = std::time::Instant::now();
-            let rows = plan_outline_file_rows(&[0], &nodes, &files, 30 * 1024);
-            std::hint::black_box(format_files_table(&rows, &nodes, &files, 30 * 1024));
-            times.push(start.elapsed().as_micros());
-        }
-        times.sort();
-        println!(
-            "PLANNER PERF entries=10000 p50_us={} p95_us={}",
-            times[10], times[19]
-        );
-    }
-
-    #[test]
-    #[ignore = "manual release-mode navigation performance probe"]
-    fn navigation_perf_probe() {
-        use std::time::Instant;
-        for lines in [1_000, 10_000] {
-            let temp = tempfile::tempdir().unwrap();
-            let source = "// padding\n".repeat(lines - 2)
-                + "export function alpha() {}\nfunction beta() {}\n";
-            let files = (0..200)
-                .map(|i| {
-                    let path = temp.path().join(format!("f{i:03}.ts"));
-                    std::fs::write(&path, &source).unwrap();
-                    path
-                })
-                .collect::<Vec<_>>();
-            let request = serde_json::from_value(
-                serde_json::json!({"id":"perf", "command":"outline", "files":files}),
-            )
-            .unwrap();
-            for cold in [true, false] {
-                let mut timings = Vec::new();
-                let mut ctx = crate::test_context(
-                    Box::new(TreeSitterProvider::new()),
-                    crate::config::Config::default(),
-                );
-                if !cold {
-                    handle_outline(&request, &ctx);
-                }
-                for _ in 0..11 {
-                    if cold {
-                        ctx = crate::test_context(
-                            Box::new(TreeSitterProvider::new()),
-                            crate::config::Config::default(),
-                        );
-                    }
-                    let start = Instant::now();
-                    let (response, reads, parses) = navigation_counts(&request, &ctx);
-                    timings.push(start.elapsed().as_micros());
-                    assert_eq!(response["files_shown"], 200);
-                    if timings.len() == 1 {
-                        println!("lines={lines} cold={cold} reads={reads} parses={parses}");
-                    }
-                }
-                timings.sort();
-                println!(
-                    "NAV PERF lines={lines} cold={cold} p50_us={} p95_us={}",
-                    timings[5], timings[10]
-                );
-            }
-        }
-    }
-
     /// The same harness can be appended to the older outline implementation.
     /// Comparing separately compiled revisions avoids a reference path that
     /// accidentally includes the optimization it is supposed to measure.
@@ -7986,6 +7989,74 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
     }
 
     #[test]
+    fn files_mode_lists_named_files_beside_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("src/b.rs"), "fn b() {}\n").unwrap();
+        std::fs::write(root.join("tests/c_test.rs"), "fn c() {}\n").unwrap();
+        let ctx = restricted_outline_context(&root);
+        let outline = |targets: &[&str]| {
+            let targets = targets.iter().map(|t| root.join(t)).collect::<Vec<_>>();
+            let req: RawRequest = serde_json::from_value(serde_json::json!({
+                "id":"mixed", "command":"outline", "target":targets, "files":true,
+            }))
+            .unwrap();
+            handle_outline(&req, &ctx)
+        };
+        // Whatever the order, each file is listed once, also when a folder of
+        // the call holds it.
+        for targets in [
+            ["src", "tests/c_test.rs", "src/a.rs"],
+            ["src/a.rs", "tests/c_test.rs", "src"],
+        ] {
+            let response = outline(&targets);
+            assert!(response.success, "{response:?}");
+            let paths = response.data["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file["path"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(paths, ["src/a.rs", "src/b.rs", "tests/c_test.rs"]);
+            assert_eq!(response.data["complete"], true, "{response:?}");
+        }
+        assert_eq!(
+            outline(&["src/a.rs", "src/b.rs"]).data["message"],
+            "files mode requires a directory target"
+        );
+
+        // Folders that overlap list a file once as well, in the text too.
+        std::fs::create_dir_all(root.join("src/sub")).unwrap();
+        std::fs::write(root.join("src/sub/d.rs"), "fn d() {}\n").unwrap();
+        for targets in [
+            ["src", "src/sub", "src/sub/d.rs"],
+            ["src/sub/d.rs", "src/sub", "src"],
+            ["src/sub", "src/sub/d.rs", "src"],
+        ] {
+            let response = outline(&targets);
+            assert!(response.success, "{targets:?}: {response:?}");
+            let paths = response.data["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file["path"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                ["src/a.rs", "src/b.rs", "src/sub/d.rs"],
+                "{targets:?}"
+            );
+            let text = response.data["text"].as_str().unwrap();
+            assert_eq!(text.matches("d.rs").count(), 1, "{targets:?}: {text}");
+            assert_eq!(response.data["rollup_count"], 0, "{targets:?}: {text}");
+            assert!(!text.contains("0 files under"), "{targets:?}: {text}");
+        }
+    }
+
+    #[test]
     fn files_mode_revision_regression_explicit_ignored_target_lists_files() {
         let temp = tempfile::tempdir().unwrap();
         files_mode_ignore_fixture(
@@ -8387,6 +8458,42 @@ impl<T> Boxed for GenericBox<T> { pub fn boxed(&self) {} }
             !files.iter().any(|path| Path::new(path).ends_with(&skip)),
             "foreign-mount contents must not be traversed"
         );
+    }
+
+    #[test]
+    fn outline_walk_never_lists_or_enters_marker_folders_or_files() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        for name in [".aft-flush-123-45", ".aft-cookie-123-nonce"] {
+            let marker_dir = root.join(name);
+            std::fs::create_dir(&marker_dir).unwrap();
+            std::fs::write(marker_dir.join("inside.rs"), "pub fn inside() {}\n").unwrap();
+        }
+        std::fs::write(root.join(".aft-flush-123-46"), "pub fn old() {}\n").unwrap();
+        std::fs::write(root.join("visible.rs"), "pub fn visible() {}\n").unwrap();
+
+        let boundary = crate::walk_boundary::DeviceBoundary::from_device_for_test(41);
+        let mut files = Vec::new();
+        let mut directories = Vec::new();
+        let mut walk_truncated = false;
+        let mut collection_truncated = false;
+        let mut skipped_foreign_mounts = 0usize;
+        collect_outline_files_with_device_lookup(
+            &root,
+            &mut files,
+            &mut directories,
+            &mut walk_truncated,
+            &mut collection_truncated,
+            &mut skipped_foreign_mounts,
+            &boundary,
+            |_| Ok(Some(41)),
+            None,
+        );
+
+        assert_eq!(files.len(), 1, "files={files:?}");
+        assert!(Path::new(&files[0]).ends_with("visible.rs"));
+        assert!(directories.is_empty(), "directories={directories:?}");
     }
 
     fn make_symbol(
@@ -9287,53 +9394,6 @@ impl<T> Boxed for GenericBox<T> { pub fn boxed(&self) {} }
         )];
         let text = format_files_table(&[OutlineTableRow::File(0)], &[], &files, 30 * 1024);
         assert!(text.contains("      - lines"), "binary row: {text}");
-    }
-
-    /// Manual release-mode probe for the directory walk paid by one outline
-    /// `files: true` request on a realistic 10k-file monorepo.
-    #[test]
-    #[ignore = "manual release-mode outline files performance probe"]
-    fn outline_files_walk_perf_probe() {
-        const DIRECTORIES: usize = 100;
-        const FILES_PER_DIRECTORY: usize = 100;
-        const SAMPLES: usize = 9;
-        const ITERATIONS: usize = 3;
-
-        let temp = tempfile::tempdir().expect("tempdir");
-        for directory in 0..DIRECTORIES {
-            let path = temp.path().join(format!("package-{directory:03}/src"));
-            std::fs::create_dir_all(&path).expect("create package directory");
-            for file in 0..FILES_PER_DIRECTORY {
-                std::fs::write(
-                    path.join(format!("module-{file:03}.ts")),
-                    b"export const value = 1;\n",
-                )
-                .expect("write source fixture");
-            }
-        }
-
-        let discovery = discover_outline_files(temp.path());
-        assert_eq!(discovery.files.len(), OUTLINE_FILE_WALK_CAP);
-        assert!(discovery.walk_truncated);
-
-        let mut micros_per_operation = Vec::with_capacity(SAMPLES);
-        for _ in 0..SAMPLES {
-            let started = std::time::Instant::now();
-            for _ in 0..ITERATIONS {
-                let discovery = discover_outline_files(std::hint::black_box(temp.path()));
-                std::hint::black_box(discovery);
-            }
-            micros_per_operation.push(started.elapsed().as_micros() / ITERATIONS as u128);
-        }
-        micros_per_operation.sort_unstable();
-        let median = micros_per_operation[SAMPLES / 2];
-
-        eprintln!(
-            "outline files walk: files={} samples={SAMPLES} iterations={ITERATIONS}",
-            DIRECTORIES * FILES_PER_DIRECTORY
-        );
-        eprintln!("microseconds per outline operation: {micros_per_operation:?}");
-        eprintln!("median: {median}us per outline operation");
     }
 }
 

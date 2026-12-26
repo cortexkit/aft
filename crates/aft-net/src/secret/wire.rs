@@ -324,14 +324,21 @@ pub enum NotFoundReason {
     /// The call belongs to no Fonso (the name that people see for an agent), so
     /// there is nobody whose use of the key a person could approve.
     NoFonso,
+    /// The caller has an all-computers permission, but this computer was removed.
+    ComputerRemoved,
 }
 
 impl NotFoundReason {
     /// Read the vault's word. An unknown word is no reason, never an error.
     pub(super) fn from_wire(word: &str) -> Option<Self> {
-        [Self::UnknownName, Self::OtherDestination, Self::NoFonso]
-            .into_iter()
-            .find(|reason| reason.code() == word)
+        [
+            Self::UnknownName,
+            Self::OtherDestination,
+            Self::NoFonso,
+            Self::ComputerRemoved,
+        ]
+        .into_iter()
+        .find(|reason| reason.code() == word)
     }
 
     /// The vault's word for this reason, also used in AFT's log.
@@ -340,6 +347,7 @@ impl NotFoundReason {
             Self::UnknownName => "unknown_name",
             Self::OtherDestination => "other_destination",
             Self::NoFonso => "no_fonso",
+            Self::ComputerRemoved => "computer_removed",
         }
     }
 }

@@ -246,7 +246,11 @@ fn shells_v1_local_store_writer_generations_cover_insert_update_delete_and_rollb
 }
 
 #[test]
-fn shells_v1_production_task_store_writers_are_generation_tracked() {
+fn shells_v1_source_guard_task_store_writers_are_generation_tracked() {
+    /// Whether `code` contains `call`, wherever its lines are broken.
+    fn calls(code: &str, call: &str) -> bool {
+        code.split_whitespace().collect::<String>().contains(call)
+    }
     fn sources(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -296,13 +300,13 @@ fn shells_v1_production_task_store_writers_are_generation_tracked() {
                                 // The narrow updates share one helper, which counts
                                 // the write itself.
                                 tracked |= match source[function.byte_range()].rsplit("::").next() {
-                                    Some("record_store_write") => true,
+                                    Some("record_store_write" | "record_task_write") => true,
                                     Some("execute_narrow_update") => source
                                         .split("fn execute_narrow_update(")
                                         .nth(1)
                                         .and_then(|helper| helper.split("\n}").next())
                                         .is_some_and(|helper| {
-                                            helper.contains("record_store_write(conn.execute(")
+                                            calls(helper, "record_task_write(conn.execute(")
                                                 && helper.matches(".execute(").count() == 1
                                         }),
                                     _ => false,
@@ -313,7 +317,7 @@ fn shells_v1_production_task_store_writers_are_generation_tracked() {
                             // Prepared retention deletes execute the statement
                             // later, once per candidate, rather than at prepare.
                             tracked |= code.contains("fn delete_prepared_terminal_rows(")
-                                && code.contains("record_store_write(delete.execute(");
+                                && calls(code, "record_task_write(delete.execute(");
                             break;
                         }
                         parent = ancestor.parent();
@@ -352,6 +356,9 @@ fn shells_v1_production_task_store_writers_are_generation_tracked() {
     let mut count = 0;
     for file in files {
         let source = std::fs::read_to_string(&file).unwrap();
+        if !writer.is_match(&source) {
+            continue;
+        }
         let tree = parser.parse(&source, None).unwrap();
         visit(tree.root_node(), &source, &file, &writer, &mut count);
     }
@@ -573,7 +580,7 @@ fn shells_v1_saved_row_expiring_after_priming_opens_nothing() {
         .unwrap();
     let mut facts = primed.db;
     assert_eq!(facts.saved.len(), 1);
-    facts.saved[0].completed_at = Some(expired);
+    facts.saved.values_mut().next().unwrap().completed_at = Some(expired);
     for _ in 0..2 {
         with_artifact_opens(|count| count.set(0));
         work_counts::reset();

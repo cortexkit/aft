@@ -134,6 +134,16 @@ pub(super) struct GraphProjection {
 
 impl GraphProjection {
     pub(super) fn load(published: &Published) -> Result<Self, DataError> {
+        Self::load_planes(
+            published,
+            Planes {
+                text: false,
+                callgraph: true,
+            },
+        )
+    }
+
+    fn load_planes(published: &Published, planes: Planes) -> Result<Self, DataError> {
         let known = known_sections();
         let cache = Arc::new(BlockCache::new(COPY_CACHE));
         let snapshot = published.snapshot();
@@ -148,15 +158,8 @@ impl GraphProjection {
                     .map_err(DataError::store)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let plan = Checkout::plan(
-            &published.state,
-            Planes {
-                text: false,
-                callgraph: true,
-            },
-            &segments,
-        )?
-        .map_err(DataError::Damaged)?;
+        let plan =
+            Checkout::plan(&published.state, planes, &segments)?.map_err(DataError::Damaged)?;
         Ok(Self {
             segments,
             plan,
@@ -525,6 +528,27 @@ impl Checkout {
         }
         report.ms = elapsed_ms(started);
         Ok(report)
+    }
+
+    /// Copies into a new segment what `published` reads and `snapshot`, the
+    /// generation that `session` changes, no longer names. The lease of
+    /// `published` still keeps it on disk.
+    pub(super) fn store_missing(
+        &self,
+        session: &mut WriteSession<'_>,
+        snapshot: &Snapshot,
+        published: &Published,
+    ) -> Result<Vec<SegmentId>, DataError> {
+        let mut held = GraphProjection::load_planes(published, self.planes)?;
+        let read = self.segments_read_by(snapshot, &[&published.state])?;
+        held.plan.leave_out(|unit| !read.unheld.contains(&unit));
+        if held.plan.units().next().is_none() {
+            return Ok(Vec::new());
+        }
+        let mut pending = session.create_segment().map_err(DataError::store)?;
+        held.write(pending.writer()).map_err(DataError::store)?;
+        let segment = session.finish_segment(pending).map_err(DataError::store)?;
+        Ok(vec![segment])
     }
 
     /// Every unit `state` reads in the planes `planes` serves, from the

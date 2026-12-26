@@ -10,8 +10,8 @@ use aft::bash_background::BgTaskStatus;
 use aft::bash_rewrite::differential::{parse_corpus, AggregateFailures, CorpusRow};
 use aft::bash_rewrite::dispatch::{DispatchRecord, DispatchRoute};
 use aft::bash_rewrite::observation::{
-    observation_from_aft_response, observation_from_process, observation_summary,
-    reduce_observation,
+    apply_presentation_normalizations, observation_from_aft_response, observation_from_process,
+    observation_summary, reduce_observation,
 };
 use serde_json::{json, Value};
 
@@ -175,20 +175,25 @@ fn run_row(row: &CorpusRow) -> Result<(), String> {
         ),
     ]);
 
-    let configured = aft.send(
-        &json!({
+    let mut config = json!({
+        "bash": { "rewrite": true },
+        "indexes": { "trigram": false, "semantic": false, "callgraph": false },
+    });
+    if row.hashline.is_some() {
+        config["edit_mode"] = json!("hashline");
+    }
+    let mut configure = json!({
             "id": format!("{}-configure", row.id),
             "command": "configure",
-            "harness": "runner",
+            "harness": if row.hashline.is_some() { "opencode" } else { "runner" },
             "project_root": aft_root.path(),
             "storage_dir": storage.path(),
-            "config": user_config(json!({
-                "bash": { "rewrite": true },
-                "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-            })),
-        })
-        .to_string(),
-    );
+            "config": user_config(config),
+    });
+    if let Some(registered) = row.hashline {
+        configure["edit_slot_survives"] = json!(registered);
+    }
+    let configured = aft.send(&configure.to_string());
     if configured["success"] != true {
         let _ = aft.shutdown();
         return Err(format!("configure failed: {configured}"));
@@ -216,6 +221,9 @@ fn run_row(row: &CorpusRow) -> Result<(), String> {
     };
     let mut aft_observation =
         observation_from_aft_response(&aft_response, aft_root.path(), aft_exit_code);
+    if row.hashline == Some(true) {
+        aft_observation.raw_stdout = tagged_line_payload(row, &aft_response)?;
+    }
     if row.mutating && !row.route.starts_with("native") {
         // The internal edit response is a tool presentation, not shell
         // stdout. Mutation rows compare the exact filesystem manifest below.
@@ -259,6 +267,42 @@ fn run_row(row: &CorpusRow) -> Result<(), String> {
         return Err("read-only row changed its filesystem manifest".to_string());
     }
     Ok(())
+}
+
+fn tagged_line_payload(row: &CorpusRow, response: &Value) -> Result<Vec<u8>, String> {
+    let tag = response["hashline_tag"]
+        .as_str()
+        .filter(|tag| !tag.is_empty())
+        .ok_or_else(|| format!("missing Hashline tag: {response}"))?;
+    let output = response["output"]
+        .as_str()
+        .ok_or_else(|| format!("missing output: {response}"))?;
+    let output = apply_presentation_normalizations(output.as_bytes(), &["footer-removal"])?;
+    let text = std::str::from_utf8(&output).map_err(|error| error.to_string())?;
+    let mut lines = text.lines();
+    let header = lines.next().unwrap_or_default();
+    if !header.starts_with('[') || !header.ends_with(&format!("#{}]", tag.to_ascii_uppercase())) {
+        return Err(format!(
+            "Hashline tag does not match the output header: {response}"
+        ));
+    }
+    let mut numbers = Vec::new();
+    let mut payload = String::new();
+    for line in lines {
+        let (number, content) = line
+            .split_once(':')
+            .ok_or_else(|| format!("missing line number in {line:?}"))?;
+        numbers.push(number.parse::<usize>().map_err(|error| error.to_string())?);
+        payload.push_str(content);
+        payload.push('\n');
+    }
+    if numbers != row.tagged_lines {
+        return Err(format!(
+            "expected tag line numbers {:?}, got {numbers:?}",
+            row.tagged_lines
+        ));
+    }
+    Ok(payload.into_bytes())
 }
 
 fn run_oracle(
@@ -373,8 +417,16 @@ fn assert_route(row: &CorpusRow, record: &DispatchRecord) -> Result<(), String> 
         return Err(format!("route request ID is {}", record.request_id));
     }
     match (row.route.strip_prefix("rewritten:"), &record.route) {
-        (Some(expected_rule), DispatchRoute::Rewritten { rule_id, .. })
-            if expected_rule == rule_id =>
+        (
+            Some(expected_rule),
+            DispatchRoute::Rewritten {
+                rule_id,
+                branch_id,
+                decision_class_id,
+            },
+        ) if expected_rule == rule_id
+            && row.branch_ids.contains(branch_id)
+            && row.decision_class.as_deref() == Some(decision_class_id.as_str()) =>
         {
             Ok(())
         }

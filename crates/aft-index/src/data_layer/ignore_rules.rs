@@ -685,64 +685,6 @@ mod tests {
         assert!(!after.has_same_effective_inputs(Some(&before)));
     }
 
-    #[test]
-    #[ignore = "opt-in CPU measurement on the checkout containing the crate"]
-    fn live_cpu_ignore_snapshot_checkout_cost() {
-        let root =
-            std::fs::canonicalize(Path::new(crate::test_support::manifest_dir()).join("../.."))
-                .unwrap();
-        let before = std::time::Instant::now();
-        let mut inputs = Vec::new();
-        if let Some(global) = ignore::gitignore::gitconfig_excludes_path() {
-            push_input(&mut inputs, InputKind::Global, global, root.clone(), false);
-        }
-        for path in [
-            root.join(".gitignore"),
-            root.join(".aftignore"),
-            root.join(".git/info/exclude"),
-        ] {
-            push_input(&mut inputs, InputKind::Gitignore, path, root.clone(), false);
-        }
-        let mut directories = 0;
-        let mut nested = ignore::WalkBuilder::new(&root)
-            .same_file_system(true)
-            .standard_filters(true)
-            .hidden(false)
-            .filter_entry(|entry| {
-                !matches!(
-                    entry.file_name().to_string_lossy().as_ref(),
-                    "node_modules" | "target" | ".git" | ".opencode" | ".alfonso"
-                )
-            })
-            .build()
-            .flatten()
-            .inspect(|entry| {
-                directories += usize::from(entry.file_type().is_some_and(|kind| kind.is_dir()));
-            })
-            .filter_map(|entry| {
-                matches!(
-                    entry.file_name().to_str(),
-                    Some(".gitignore" | ".aftignore")
-                )
-                .then(|| entry.into_path())
-            })
-            .filter(|path| path.parent() != Some(root.as_path()))
-            .collect::<Vec<_>>();
-        nested.sort();
-        for path in nested {
-            let scope = path.parent().unwrap().to_path_buf();
-            push_input(&mut inputs, InputKind::Gitignore, path, scope, true);
-        }
-        std::hint::black_box(hash_inputs(&root, &inputs, &[]));
-        let before_time = before.elapsed();
-        SNAPSHOT_DIRECTORY_VISITS.with(|visits| visits.set(0));
-        let after = std::time::Instant::now();
-        let snapshot = IgnoreInputSnapshot::collect(root, None);
-        let after_time = after.elapsed();
-        println!("ignore snapshot: before={before_time:?} directories={directories} inputs={} after={after_time:?} directories={} inputs={}",
-            inputs.len(), SNAPSHOT_DIRECTORY_VISITS.with(|visits| visits.get()), snapshot.inputs.len());
-    }
-
     fn snapshot(root: &Path, bytes: &[u8]) -> IgnoreInputSnapshot {
         let path = root.join("nested/.gitignore");
         let input = IgnoreInput {

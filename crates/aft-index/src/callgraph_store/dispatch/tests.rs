@@ -311,7 +311,7 @@ fn perf_audit2_dispatch_repeated_sites_do_not_rescan_the_project() {
         dynamic: false,
     };
     let unknown = resolver.resolve("p000.ts", &site);
-    assert_eq!(unknown.protected.len(), 128);
+    assert_eq!(resolver.protected_methods(&unknown.protected).len(), 128);
     site.receiver = Some("C0".into());
     let typed = resolver.resolve("p000.ts", &site);
     assert!(!typed.targets.is_empty());
@@ -338,8 +338,25 @@ fn resolutions(parse: &ParseBlob) -> Vec<Resolution> {
         .dispatch
         .sites
         .iter()
-        .map(|site| resolver.resolve("fixture", site))
+        .map(|site| expanded(&resolver, resolver.resolve("fixture", site)))
         .collect()
+}
+
+/// `resolution` listing the methods it protects.
+fn expanded(resolver: &Resolver<'_>, resolution: Resolution) -> Resolution {
+    let protected = Protected::Inline(resolver.protected_methods(&resolution.protected));
+    Resolution {
+        protected,
+        ..resolution
+    }
+}
+
+/// The methods an [`expanded`] resolution protects.
+fn protected(resolution: &Resolution) -> &BTreeSet<(String, String)> {
+    match &resolution.protected {
+        Protected::Inline(methods) => methods,
+        other => panic!("not expanded: {other:?}"),
+    }
 }
 
 #[test]
@@ -726,8 +743,8 @@ fn unknown_arity_and_private_methods_remain_live_without_edges() {
     assert_eq!(result.len(), 1, "{:#?}", parse.dispatch);
     assert!(result[0].targets.is_empty());
     assert_eq!(result[0].unresolved, 1);
-    assert_eq!(result[0].protected.len(), 2, "{:#?}", parse.dispatch);
-    assert!(result[0].protected.iter().all(|(_, s)| s.ends_with("m")));
+    assert_eq!(protected(&result[0]).len(), 2, "{:#?}", parse.dispatch);
+    assert!(protected(&result[0]).iter().all(|(_, s)| s.ends_with("m")));
 }
 
 #[test]
@@ -743,7 +760,7 @@ fn unknown_and_dynamic_public_fixture_python_js_ts() {
         assert_eq!(result.iter().map(|r| r.dynamic).sum::<usize>(), 1, "{language}: {:#?}", parse.dispatch);
         assert_eq!(result.iter().map(|r| r.external).sum::<usize>(), 0, "{language}: {:#?}", parse.dispatch);
         assert!(result.iter().all(|r| r.targets.is_empty()));
-        assert_eq!(result.iter().flat_map(|r| &r.protected).collect::<BTreeSet<_>>().len(), 2);
+        assert_eq!(result.iter().flat_map(protected).collect::<BTreeSet<_>>().len(), 2);
     }
 }
 
@@ -757,7 +774,7 @@ fn builtin_type_does_not_link_project_names() {
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].external, 1);
     assert!(result[0].targets.is_empty());
-    assert!(result[0].protected.is_empty());
+    assert!(protected(&result[0]).is_empty());
 }
 
 #[test]
@@ -768,7 +785,7 @@ fn python_unknown_abstract_receivers_stay_live_without_caller_guesses() {
     for resolution in result {
         assert!(resolution.targets.is_empty(), "{resolution:#?}");
         assert_eq!(resolution.unresolved, 1);
-        assert_eq!(resolution.protected.len(), 2);
+        assert_eq!(protected(&resolution).len(), 2);
     }
 }
 
@@ -818,7 +835,7 @@ fn python_super_unknown_cyclic_and_inconsistent_bases_never_guess() {
         assert_eq!(result[0].unresolved, usize::from(!external));
         assert_eq!(result[0].external, usize::from(external));
         if external {
-            assert!(result[0].protected.is_empty());
+            assert!(protected(&result[0]).is_empty());
         }
     }
 }
@@ -1004,21 +1021,21 @@ fn unknown_zero_one_two_overload_private_and_language_exclusions() {
             .iter()
             .find(|s| s.member.as_deref() == Some("m"))
             .unwrap();
-        let result = resolver.resolve("fixture", site);
+        let result = expanded(&resolver, resolver.resolve("fixture", site));
         assert_eq!(
-            result.protected.len(),
+            protected(&result).len(),
             3,
             "{language}: {:#?}",
             parsed.dispatch
         );
         assert_eq!(result.unresolved, 1);
         assert!(result.targets.is_empty());
-        assert!(result.protected.iter().all(|(f, _)| f == "fixture"));
+        assert!(protected(&result).iter().all(|(f, _)| f == "fixture"));
         let mut absent = site.clone();
         absent.member = Some("absent".into());
-        let result = resolver.resolve("fixture", &absent);
+        let result = expanded(&resolver, resolver.resolve("fixture", &absent));
         assert_eq!(result.external, 1);
-        assert!(result.protected.is_empty());
+        assert!(protected(&result).is_empty());
         assert_eq!(result.dynamic, 0);
     }
 }
@@ -1059,7 +1076,7 @@ fn unsupported_and_reassigned_receivers_are_unknown() {
     for r in result {
         assert!(r.targets.is_empty());
         assert_eq!(r.unresolved, 1);
-        assert_eq!(r.protected.len(), 1);
+        assert_eq!(protected(&r).len(), 1);
     }
 }
 
@@ -1206,16 +1223,16 @@ fn every_receiver_form_crosses_target_and_unknown_columns() {
                 let resolver = Resolver::new(BTreeMap::from([("fixture".into(), &fixture)]));
                 let mut unknown = site.clone();
                 unknown.receiver = None;
-                let resolution = resolver.resolve("fixture", &unknown);
+                let resolution = expanded(&resolver, resolver.resolve("fixture", &unknown));
                 assert!(resolution.targets.is_empty());
-                assert_eq!(resolution.protected.len(), candidates);
+                assert_eq!(protected(&resolution).len(), candidates);
                 assert_eq!(resolution.unresolved, usize::from(candidates > 0));
                 assert_eq!(resolution.external, usize::from(candidates == 0));
                 let mut external = site.clone();
                 external.receiver = Some("LibraryType".into());
-                let resolution = resolver.resolve("fixture", &external);
+                let resolution = expanded(&resolver, resolver.resolve("fixture", &external));
                 assert!(resolution.targets.is_empty());
-                assert!(resolution.protected.is_empty());
+                assert!(protected(&resolution).is_empty());
                 assert_eq!(resolution.external, 1);
             }
         }

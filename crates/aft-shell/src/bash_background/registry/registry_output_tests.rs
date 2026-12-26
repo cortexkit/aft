@@ -181,6 +181,177 @@ fn artifact_read_capability_requires_exact_canonical_path_and_session() {
     assert!(!registry.is_session_owned_artifact_path("session", &unregistered));
 }
 
+/// A finished task saved in a folder of its own, with its output there.
+fn insert_finished_folder_task(
+    registry: &BgTaskRegistry,
+    storage: &Path,
+    task_id: &str,
+    owner: Option<crate::bash_background::TaskIdentity>,
+) -> TaskPaths {
+    let resolved = create_task_layout(storage, "session", task_id).unwrap();
+    let mut metadata = PersistedTask::starting(
+        task_id.to_string(),
+        "session".to_string(),
+        "printf output".to_string(),
+        storage.to_path_buf(),
+        Some(storage.to_path_buf()),
+        None,
+        true,
+        false,
+    );
+    metadata.launching_identity = owner;
+    metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+    write_task_at(&resolved, &metadata).unwrap();
+    fs::write(&resolved.paths.stdout, "folder output\n").unwrap();
+    registry
+        .insert_rehydrated_task(metadata, resolved.paths.clone(), true)
+        .unwrap();
+    resolved.paths
+}
+
+/// How many task records `lookup` compared with its path.
+fn records_compared<T>(lookup: impl FnOnce() -> T) -> (T, usize) {
+    task_records::OUTPUT_OWNERS_COMPARED.with(|count| count.set(0));
+    let result = lookup();
+    (
+        result,
+        task_records::OUTPUT_OWNERS_COMPARED.with(std::cell::Cell::get),
+    )
+}
+
+#[test]
+fn output_lookup_compares_only_the_task_its_path_names() {
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let flat: Vec<_> = (0..30)
+        .map(|index| {
+            let output = format!("flat output {index}\n");
+            let (_, task) =
+                insert_terminal_piped_task(&registry, &dir, "true", &output, "", false);
+            (task.paths.stdout.clone(), output)
+        })
+        .collect();
+    let id = "bash-1111111111111111";
+    let folder = insert_finished_folder_task(&registry, dir.path(), id, None);
+    let owned = |session: &str, path: &Path| {
+        records_compared(|| registry.is_session_owned_artifact_path(session, path))
+    };
+    let read = |session: &str, path: &Path| {
+        records_compared(|| registry.read_artifact_path(session, path))
+    };
+
+    let ordinary = dir.path().join("source.rs");
+    fs::write(&ordinary, "fn main() {}\n").unwrap();
+    assert_eq!(owned("session", &ordinary), (false, 0));
+    assert_eq!(read("session", &ordinary), (None, 0));
+
+    for (path, output) in flat
+        .iter()
+        .chain([&(folder.stdout.clone(), "folder output\n".to_string())])
+    {
+        assert_eq!(owned("session", path), (true, 1));
+        assert_eq!(
+            read("session", path),
+            (Some(Ok(output.clone().into_bytes())), 1)
+        );
+        assert_eq!(owned("other", path), (false, 1));
+        assert_eq!(read("other", path), (None, 1));
+    }
+
+    // A registered id in the path is not enough: the whole path must match.
+    let beside = folder.io_dir.join("unregistered");
+    let copied_name = dir.path().join(flat[0].0.file_name().unwrap());
+    let copied_folder = dir.path().join("elsewhere").join(id).join("io");
+    fs::create_dir_all(&copied_folder).unwrap();
+    for path in [beside, copied_name, copied_folder.join("stdout")] {
+        fs::write(&path, "not this task's output\n").unwrap();
+        assert_eq!(owned("session", &path), (false, 1), "{}", path.display());
+        assert_eq!(read("session", &path), (None, 1), "{}", path.display());
+    }
+}
+
+#[test]
+fn output_lookup_keeps_the_launching_identity_and_link_checks() {
+    use crate::bash_background::{task_identity_scope, TaskIdentity};
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let owner = TaskIdentity {
+        principal: None,
+        harness: "opencode".into(),
+        session: "session".into(),
+    };
+    let other = TaskIdentity {
+        harness: "pi".into(),
+        ..owner.clone()
+    };
+    let paths = insert_finished_folder_task(
+        &registry,
+        dir.path(),
+        "bash-1111111111111111",
+        Some(owner.clone()),
+    );
+    let read = |identity: &TaskIdentity| {
+        let _scope = task_identity_scope(Some(identity.clone()));
+        registry.read_artifact_path("session", &paths.stdout)
+    };
+    assert_eq!(read(&owner), Some(Ok(b"folder output\n".to_vec())));
+    assert_eq!(read(&other), Some(Err("task_not_found".to_string())));
+
+    fs::hard_link(&paths.stdout, dir.path().join("second-name")).unwrap();
+    let refused = read(&owner).unwrap().unwrap_err();
+    assert!(refused.starts_with("artifact_refused: "), "{refused}");
+}
+
+/// Reading an open artifact goes on with the checked file when another one takes
+/// its path.
+#[cfg(unix)]
+#[test]
+fn open_artifact_keeps_the_checked_file_after_a_replacement() {
+    use std::io::Read as _;
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, task) = insert_terminal_piped_task(&registry, &dir, "true", "first\n", "", false);
+    let open = |session: &str| registry.open_artifact_path(session, &task.paths.stdout);
+
+    let mut file = open("session").unwrap().unwrap();
+    let replacement = dir.path().join("replacement");
+    fs::write(&replacement, "second\n").unwrap();
+    fs::rename(&replacement, &task.paths.stdout).unwrap();
+    let mut output = String::new();
+    file.read_to_string(&mut output).unwrap();
+    assert_eq!(output, "first\n");
+    assert!(open("other").is_none());
+}
+
+/// A task whose output folder was a link when it was registered owns the files
+/// where the link led, so their path does not name the task.
+#[cfg(unix)]
+#[test]
+fn output_lookup_finds_a_captured_folder_that_does_not_name_its_task() {
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let id = "bash-1111111111111111";
+    let paths = insert_finished_folder_task(&registry, dir.path(), id, None);
+    let metadata = read_task(&paths.json).unwrap();
+    registry.inner.tasks.lock().unwrap().remove(id);
+    let captured = dir.path().join("captured");
+    fs::rename(&paths.io_dir, &captured).unwrap();
+    std::os::unix::fs::symlink(&captured, &paths.io_dir).unwrap();
+    let output = captured.join("stdout");
+    let owned = |session: &str| {
+        records_compared(|| registry.is_session_owned_artifact_path(session, &output))
+    };
+
+    assert_eq!(owned("session"), (false, 0));
+    registry
+        .insert_rehydrated_task(metadata, paths, true)
+        .unwrap();
+    assert_eq!(owned("session"), (true, 1));
+    assert_eq!(owned("other"), (false, 1));
+    registry.inner.tasks.lock().unwrap().remove(id);
+    assert_eq!(owned("session"), (false, 0));
+}
+
 #[cfg(unix)]
 #[test]
 fn artifact_directory_symlink_does_not_create_a_prefix_exception() {
@@ -1421,14 +1592,6 @@ fn cargo_verdict_nextest_keeps_fail_and_timeout_names() {
     let (foreground, completion) = nextest_agent_text();
     for text in [foreground, completion] {
         assert!(text.contains("FAIL [   0.004s] demo::unit fails"));
-        assert!(text.contains("TIMEOUT [  60.001s] demo::unit hangs"));
-    }
-}
-
-#[test]
-fn cargo_verdict_nextest_keeps_timeout_name_independently() {
-    let (foreground, completion) = nextest_agent_text();
-    for text in [foreground, completion] {
         assert!(text.contains("TIMEOUT [  60.001s] demo::unit hangs"));
     }
 }

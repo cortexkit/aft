@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use lsp_types::FileChangeType;
 use serde_json::Value;
 
+use crate::commands::delete_open_files::OpenFileCheck;
 use crate::commands::delete_tree::{
     delete_recorded_tree, plan_file_backups, walk_tree, BudgetExceeded, BudgetLimit, CollectError,
     FileBackup, NodeKind, RecursiveDeleteBackupBudget, TreeEntry, TreeManifest, UnsupportedKind,
@@ -353,7 +354,7 @@ mod incident_tests {
         let project = tempfile::tempdir().unwrap();
         let ctx = context(project.path());
         let req = delete_request(Path::new(".."));
-        match unlink_pinned(&req, &ctx, Path::new("..")) {
+        match unlink_pinned(&req, &ctx, Path::new(".."), &mut OpenFileCheck::default()) {
             Err(UnlinkError::Refused(response)) => {
                 assert_eq!(
                     response.data["code"], "invalid_request",
@@ -440,6 +441,7 @@ fn handle_delete_file_with_skip(
         .and_then(crate::subc_translate::model_boolean)
         .unwrap_or(false);
     let mut budget = budget_for_request(ctx);
+    let mut open_files = OpenFileCheck::default();
 
     let parsed_files = match req.params.get("files") {
         Some(Value::String(raw)) => match serde_json::from_str::<Vec<String>>(raw) {
@@ -467,7 +469,7 @@ fn handle_delete_file_with_skip(
             .map(|value| {
                 value
                     .as_str()
-                    .map(|file| ctx.validate_write_location(&req.id, Path::new(file)))
+                    .map(|file| ctx.authorize_delete_location(&req.id, Path::new(file)))
             })
             .collect::<Vec<_>>();
         if let Some(index) = decisions
@@ -479,6 +481,11 @@ fn handle_delete_file_with_skip(
                 .expect("refused target has a decision")
                 .unwrap_err();
         }
+        for (value, decision) in files.iter().zip(&decisions) {
+            if let (Some(file), Some(Ok((_, identity)))) = (value.as_str(), decision) {
+                open_files.add(file, identity);
+            }
+        }
         let mut deleted = Vec::new();
         let mut skipped = Vec::new();
         for (index, (value, decision)) in files.iter().zip(decisions).enumerate() {
@@ -487,9 +494,16 @@ fn handle_delete_file_with_skip(
                 continue;
             };
             let result = match decision.expect("string target has a decision") {
-                Ok(_) => {
-                    delete_one_or_dir(req, ctx, file, recursive, &op_id, &mut budget, forced_skip)
-                }
+                Ok(_) => delete_one_or_dir(
+                    req,
+                    ctx,
+                    file,
+                    recursive,
+                    &op_id,
+                    &mut budget,
+                    forced_skip,
+                    &mut open_files,
+                ),
                 Err(response) => Err(DeleteError::Refused(response)),
             };
             match result {
@@ -501,10 +515,18 @@ fn handle_delete_file_with_skip(
                 // answer an ask and retry, and it reports what was already
                 // deleted and what was never attempted.
                 Err(DeleteError::Refused(mut resp)) => {
-                    let not_attempted: Vec<&Value> = files.iter().skip(index + 1).collect();
                     if let Some(data) = resp.data.as_object_mut() {
+                        // The check for open files can refuse a later member.
+                        let refused = data
+                            .entry("refused_file")
+                            .or_insert_with(|| serde_json::json!(file))
+                            .clone();
+                        let not_attempted: Vec<&Value> = files
+                            .iter()
+                            .skip(index)
+                            .filter(|member| **member != refused)
+                            .collect();
                         data.insert("complete".into(), Value::Bool(false));
-                        data.insert("refused_file".into(), serde_json::json!(file));
                         data.insert("deleted".into(), serde_json::json!(deleted));
                         data.insert("skipped_files".into(), serde_json::json!(skipped));
                         data.insert("not_attempted".into(), serde_json::json!(not_attempted));
@@ -576,7 +598,16 @@ fn handle_delete_file_with_skip(
         }
     };
 
-    match delete_one_or_dir(req, ctx, file, recursive, &op_id, &mut budget, forced_skip) {
+    match delete_one_or_dir(
+        req,
+        ctx,
+        file,
+        recursive,
+        &op_id,
+        &mut budget,
+        forced_skip,
+        &mut open_files,
+    ) {
         Ok(result) => Response::success(&req.id, result),
         Err(DeleteError::Refused(resp) | DeleteError::Failed(resp)) => resp,
     }
@@ -640,6 +671,7 @@ fn delete_one_or_dir(
     op_id: &str,
     budget: &mut RecursiveDeleteBackupBudget,
     forced_skip: Option<crate::backup::BackupSkippedReason>,
+    open_files: &mut OpenFileCheck,
 ) -> Result<serde_json::Value, DeleteError> {
     if crate::executor::current_job_cancelled() {
         return Err(Response::error_with_data(
@@ -650,7 +682,7 @@ fn delete_one_or_dir(
         )
         .into());
     }
-    let (path, identity) = match ctx.authorize_write_location(&req.id, Path::new(file)) {
+    let (path, identity) = match ctx.authorize_delete_location(&req.id, Path::new(file)) {
         Ok(paths) => paths,
         Err(resp) => return Err(DeleteError::Refused(resp)),
     };
@@ -715,14 +747,23 @@ fn delete_one_or_dir(
                 ),
             ).into());
         }
-        return delete_directory(req, ctx, (&path, &identity), file, op_id, budget, no_backup);
+        return delete_directory(
+            req,
+            ctx,
+            (&path, &identity),
+            file,
+            op_id,
+            budget,
+            no_backup,
+            open_files,
+        );
     }
 
     if let Some(reason) = no_backup {
         // Nothing here would be backed up, so there is no undo whose shape a
         // symlink, hard link, or special file could break: delete the entry
         // itself (never a link's target) and report why undo is unavailable.
-        return delete_entry_without_backup(req, ctx, &path, file, op_id, reason);
+        return delete_entry_without_backup(req, ctx, &path, file, op_id, reason, open_files);
     }
 
     let mut warnings = Vec::new();
@@ -783,7 +824,7 @@ fn delete_one_or_dir(
     // The entry itself is unlinked, never a symlink's target. On Unix that
     // happens relative to the directory that was authorized for it; on other
     // platforms it is removed by path after authorization.
-    if let Err(error) = unlink_pinned(req, ctx, &path) {
+    if let Err(error) = unlink_pinned(req, ctx, &path, open_files) {
         // A failed remove leaves this file unchanged. Discard its snapshot so
         // the failed request does not become a phantom undo operation.
         ctx.backup()
@@ -846,7 +887,13 @@ pub fn handle_delete_deferred_with_restriction(
     let (tx, rx) = crate::response_finalize::pending_response_channel();
     let reply_names = crate::host_tool_names::ReplyToolNames::current();
     let history = crate::backup::namespace::RequestNamespace::capture();
+    // The worker thread keeps what this call may use. Only the list of
+    // protected paths that a search left out stays behind: the code that puts
+    // it into a reply has already run by then.
+    let fence = crate::context::confinement::capture().without_floor_disclosure();
+    let settings_notes = aft_base::settings_notes::share();
     std::thread::spawn(move || {
+        let _settings_notes = settings_notes.install();
         let _names = reply_names.enter();
         let writer = crate::concurrent_change::WriteScope::enter(writer);
         let _io = crate::bounded_io::enter(io_budget);
@@ -858,7 +905,9 @@ pub fn handle_delete_deferred_with_restriction(
         // Preserve the admitted no-backup decision even if a concurrent bind
         // changes the policy; this continuation must never acquire snapshots.
         let response = crate::backup::namespace::RequestNamespace::run(history, || {
-            handle_delete_file_with_skip(&request, &ctx, Some(reason))
+            crate::context::confinement::inherit(fence, || {
+                handle_delete_file_with_skip(&request, &ctx, Some(reason))
+            })
         });
         let response = crate::bounded_io::finish_response(response);
         drop(writer);
@@ -917,8 +966,9 @@ fn external_unbacked_request(
     let mut reason = None;
     for file in files {
         let path = ctx
-            .validate_write_location(&req.id, Path::new(&file))
-            .ok()?;
+            .authorize_delete_location(&req.id, Path::new(&file))
+            .ok()?
+            .0;
         let path = resolved_delete_location(&path)?;
         if !outside_project_root(ctx, &path) {
             return None;
@@ -974,11 +1024,12 @@ fn delete_entry_without_backup(
     file: &str,
     op_id: &str,
     reason: crate::backup::BackupSkippedReason,
+    open_files: &mut OpenFileCheck,
 ) -> Result<serde_json::Value, DeleteError> {
     // The entry itself is unlinked, never a symlink's target. On Unix that
     // happens relative to the directory that was authorized for it; on other
     // platforms it is removed by path after authorization.
-    unlink_pinned(req, ctx, path).map_err(|error| error.into_delete_error(req))?;
+    unlink_pinned(req, ctx, path, open_files).map_err(|error| error.into_delete_error(req))?;
     ctx.backup()
         .lock()
         .record_skipped_without_snapshot(req.session(), path, op_id, reason);
@@ -1022,6 +1073,9 @@ pub(crate) enum UnlinkStage {
     /// After the caller's authorization, before the parent directory (Unix)
     /// or the entry itself (Windows) is opened.
     BeforePin,
+    /// After the parent directory was opened (Unix), before it is located.
+    #[cfg(unix)]
+    Pinned,
     /// After the opened directory or entry was located, before that location
     /// is authorized.
     BeforeAuthorize,
@@ -1081,6 +1135,36 @@ fn no_entry_name(req: &RawRequest, path: &Path) -> UnlinkError {
     ))
 }
 
+#[cfg(any(unix, windows))]
+fn location_unknown(req: &RawRequest) -> UnlinkError {
+    UnlinkError::Refused(Response::error(
+        &req.id,
+        "path_changed",
+        aft_base::opened_floor::LOCATION_UNKNOWN,
+    ))
+}
+
+/// The device and inode of `name` in the open `directory`, without following a
+/// symlink. `None` when there is no such entry.
+#[cfg(unix)]
+fn entry_identity(directory: &std::fs::File, name: &std::ffi::CStr) -> Option<(u64, u64)> {
+    use std::os::fd::AsRawFd;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: an open directory, a NUL-terminated name and a writable result.
+    let status = unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    // SAFETY: a successful fstatat initialized the structure.
+    (status == 0)
+        .then(|| unsafe { stat.assume_init() })
+        .map(|stat| (stat.st_dev as u64, stat.st_ino as u64))
+}
+
 /// Remove one non-directory entry (a file, symlink or socket; a symlink itself,
 /// never its target) at an authorized `path`.
 ///
@@ -1092,7 +1176,13 @@ fn no_entry_name(req: &RawRequest, path: &Path) -> UnlinkError {
 /// still be the one the policy judged, and the entry is unlinked relative to
 /// that open directory. Swaps after that check cannot move the unlink.
 #[cfg(unix)]
-fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), UnlinkError> {
+fn unlink_pinned(
+    req: &RawRequest,
+    ctx: &AppContext,
+    path: &Path,
+    open_files: &mut OpenFileCheck,
+) -> Result<(), UnlinkError> {
+    use aft_base::call_places::{held_folder, plain};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1120,33 +1210,27 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
             ),
         ))
     };
-    // Find where the open directory is now: resolve the parent path and
-    // accept it only if it is the same directory (device and inode) as the
-    // one held open.
-    let pinned = directory.metadata().map_err(UnlinkError::Io)?;
-    let located = std::fs::canonicalize(parent).map_err(|_| changed())?;
-    let current = std::fs::metadata(&located).map_err(|_| changed())?;
-    if current.dev() != pinned.dev() || current.ino() != pinned.ino() {
-        return Err(changed());
-    }
+    #[cfg(test)]
+    unlink_seam(UnlinkStage::Pinned);
+    // Ask the open directory itself where it is. Resolving the parent path
+    // again would ask whatever stands there now, and a folder that keeps
+    // changing places with a link could give the right answer each time.
+    let located = held_folder(&directory, parent).map_err(|_| location_unknown(req))?;
     #[cfg(test)]
     unlink_seam(UnlinkStage::BeforeAuthorize);
     // Authorize the entry at that location. The policy resolves the path
     // again, so a swap after the check above could make it judge a different
     // directory than the one held open.
     let (_, judged) = ctx
-        .authorize_write_location(&req.id, &located.join(name))
+        .authorize_delete_location(&req.id, &located.join(name))
         .map_err(UnlinkError::Refused)?;
     #[cfg(test)]
     unlink_seam(UnlinkStage::AfterAuthorize);
     // So check again: the directory the policy judged must be the located
-    // one, and that path must still lead to the directory held open. Only
-    // then is the open directory known to be an authorized location.
-    let judged_parent = judged.parent().map(Path::to_path_buf);
-    let relocated = std::fs::metadata(&located).map_err(|_| changed())?;
-    if judged_parent.as_deref() != Some(located.as_path())
-        || relocated.dev() != pinned.dev()
-        || relocated.ino() != pinned.ino()
+    // one, and the directory held open must still be there. Only then is the
+    // open directory known to be an authorized location.
+    if judged.parent().map(plain).as_ref() != Some(&located)
+        || held_folder(&directory, parent).ok().as_ref() != Some(&located)
     {
         return Err(changed());
     }
@@ -1155,12 +1239,21 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
     let name = std::ffi::CString::new(name.as_bytes()).map_err(|error| {
         UnlinkError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
     })?;
+    open_files
+        .check_entry(req, ctx, path, &judged, || {
+            entry_identity(&directory, &name)
+        })
+        .map_err(UnlinkError::Refused)?;
     crate::edit::remote_links::check_at(directory.as_raw_fd(), &name, path)
         .map_err(UnlinkError::Io)?;
+    let watched = aft_base::settings_notes::watch(path);
     // SAFETY: `directory` is an open descriptor for the whole call and `name`
     // is a NUL-terminated single path component.
     if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
         return Err(UnlinkError::Io(std::io::Error::last_os_error()));
+    }
+    if let Some(watched) = watched {
+        watched.removed();
     }
     Ok(())
 }
@@ -1176,7 +1269,12 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
 /// `SetFileInformationByHandle` (POSIX semantics where the volume supports
 /// them, otherwise delete-on-close). A mismatch refuses with `path_changed`.
 #[cfg(windows)]
-fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), UnlinkError> {
+fn unlink_pinned(
+    req: &RawRequest,
+    ctx: &AppContext,
+    path: &Path,
+    open_files: &mut OpenFileCheck,
+) -> Result<(), UnlinkError> {
     use crate::commands::delete_tree::win::{dispose, location, open_entry};
     let changed = || {
         UnlinkError::Refused(Response::error(
@@ -1201,25 +1299,32 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
     if entry.metadata().map_err(UnlinkError::Io)?.is_dir() {
         return Err(changed());
     }
-    let located = location(&entry).map_err(|_| changed())?;
+    let located = location(&entry, path).map_err(|_| location_unknown(req))?;
     #[cfg(test)]
     unlink_seam(UnlinkStage::BeforeAuthorize);
     let (_, judged) = ctx
-        .authorize_write_location(&req.id, &located)
+        .authorize_delete_location(&req.id, &located)
         .map_err(UnlinkError::Refused)?;
     #[cfg(test)]
     unlink_seam(UnlinkStage::AfterAuthorize);
     // The handle must still be at the location the policy judged.
     if crate::path_identity::normalize_path(&judged) != located
-        || location(&entry).ok().as_deref() != Some(located.as_path())
+        || location(&entry, path).ok().as_deref() != Some(located.as_path())
     {
         return Err(changed());
     }
     #[cfg(test)]
     unlink_seam(UnlinkStage::BeforeUnlink);
+    open_files
+        .check_entry(req, ctx, path, &judged, || None)
+        .map_err(UnlinkError::Refused)?;
     crate::edit::remote_links::check_open(&entry, path).map_err(UnlinkError::Io)?;
+    let watched = aft_base::settings_notes::watch(path);
     dispose(&entry).map_err(UnlinkError::Io)?;
     drop(entry);
+    if let Some(watched) = watched {
+        watched.removed();
+    }
     Ok(())
 }
 
@@ -1227,7 +1332,12 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
 /// handle bound to the authorized entry, so a single-entry delete is refused
 /// rather than done by path.
 #[cfg(not(any(unix, windows)))]
-fn unlink_pinned(req: &RawRequest, _ctx: &AppContext, path: &Path) -> Result<(), UnlinkError> {
+fn unlink_pinned(
+    req: &RawRequest,
+    _ctx: &AppContext,
+    path: &Path,
+    _open_files: &mut OpenFileCheck,
+) -> Result<(), UnlinkError> {
     Err(UnlinkError::Refused(Response::error(
         &req.id,
         "delete_unsupported",
@@ -1278,6 +1388,7 @@ fn delete_directory(
     op_id: &str,
     budget: &mut RecursiveDeleteBackupBudget,
     no_backup: Option<crate::backup::BackupSkippedReason>,
+    open_files: &mut OpenFileCheck,
 ) -> Result<serde_json::Value, DeleteError> {
     // A vanished mounted child can make std::fs::ReadDir::drop panic after
     // closedir returns ENXIO, aborting the daemon. Capture the root device
@@ -1312,6 +1423,7 @@ fn delete_directory(
             &boundary,
             reason,
             &entry_denial,
+            open_files,
         );
     }
 
@@ -1470,8 +1582,9 @@ fn delete_directory(
     inject_entry_for_tests(path);
 
     let mut authorize = |root: &Path| {
-        ctx.authorize_write_location(&req.id, root)
-            .map(|(_, judged)| judged)
+        let (_, judged) = ctx.authorize_delete_location(&req.id, root)?;
+        open_files.check_tree(req, ctx, root, &judged, &manifest)?;
+        Ok(judged)
     };
     if let Err(mut stopped) = delete_recorded_tree(&manifest, &req.id, &mut authorize) {
         if let Some(refusal) = stopped.refusal.take() {
@@ -1623,16 +1736,15 @@ fn delete_directory_without_backups(
     boundary: &crate::walk_boundary::DeviceBoundary,
     reason: crate::backup::BackupSkippedReason,
     entry_denial: &dyn Fn(&Path) -> Option<String>,
+    open_files: &mut OpenFileCheck,
 ) -> Result<serde_json::Value, DeleteError> {
     let mut manifest = TreeManifest::default();
-    let identity = std::fs::symlink_metadata(path)
-        .ok()
-        .and_then(|metadata| crate::commands::delete_tree::recorded_identity(&metadata));
-    manifest.entries.push(TreeEntry {
-        path: path.to_path_buf(),
-        kind: NodeKind::Directory,
-        identity,
-    });
+    let metadata = std::fs::symlink_metadata(path).ok();
+    manifest.entries.push(TreeEntry::record(
+        path.to_path_buf(),
+        NodeKind::Directory,
+        metadata.as_ref(),
+    ));
     let mut mounts = Vec::new();
     let mut visits = 0;
     collect_for_unbacked_delete(
@@ -1670,8 +1782,9 @@ fn delete_directory_without_backups(
     // Descriptor-relative removal never follows links and can stop between
     // entries, including for an explicit Cancel after some unlinks succeeded.
     let mut authorize = |root: &Path| {
-        ctx.authorize_write_location(&req.id, root)
-            .map(|(_, judged)| judged)
+        let (_, judged) = ctx.authorize_delete_location(&req.id, root)?;
+        open_files.check_tree(req, ctx, root, &judged, &manifest)?;
+        Ok(judged)
     };
     let mut stopped = delete_recorded_tree(&manifest, &req.id, &mut authorize).err();
     if let Some(refusal) = stopped
@@ -1768,15 +1881,15 @@ fn collect_for_unbacked_delete(
         // Neither `DirEntry::file_type` nor `DirEntry::metadata` follows
         // symlinks. The identity lets the delete refuse an entry that was
         // replaced after this walk instead of unlinking it by name.
-        let identity = crate::commands::delete_tree::recorded_identity(&entry.metadata()?);
+        let metadata = entry.metadata()?;
         crate::tool_progress::report();
         if entry.file_type()?.is_dir() {
             if boundary.should_descend(&path)? {
-                manifest.entries.push(TreeEntry {
-                    path: path.clone(),
-                    kind: NodeKind::Directory,
-                    identity,
-                });
+                manifest.entries.push(TreeEntry::record(
+                    path.clone(),
+                    NodeKind::Directory,
+                    Some(&metadata),
+                ));
                 collect_for_unbacked_delete(
                     &path,
                     boundary,
@@ -1789,11 +1902,9 @@ fn collect_for_unbacked_delete(
                 mounts.push(path.display().to_string());
             }
         } else {
-            manifest.entries.push(TreeEntry {
-                path,
-                kind: NodeKind::Unbacked,
-                identity,
-            });
+            manifest
+                .entries
+                .push(TreeEntry::record(path, NodeKind::Unbacked, Some(&metadata)));
         }
     }
     Ok(())

@@ -29,7 +29,7 @@ const NAMED: usize = 5;
 const HOST_BYTES: usize = 255;
 /// How long the result of an ended command waits to learn whether a notice will
 /// come. Without that knowledge the line promises none.
-const NOTICE_LIMIT: Duration = Duration::from_secs(2);
+pub(crate) const NOTICE_LIMIT: Duration = Duration::from_secs(2);
 
 /// Why a key wasn't filled in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +52,8 @@ pub(crate) enum Cause {
     Declined,
     /// Nobody answered the card before its time was over.
     Expired,
+    /// So many of the vault's questions wait for the person that it asks no more.
+    TooManyOpen,
 }
 
 impl Cause {
@@ -64,6 +66,7 @@ impl Cause {
             Self::Open { .. } => Reason::ApprovalPendingAtDeadline,
             Self::Declined => Reason::ApprovalDeclined,
             Self::Expired => Reason::ApprovalExpired,
+            Self::TooManyOpen => Reason::TooManyOpen,
         }
     }
 
@@ -93,7 +96,8 @@ impl Cause {
     /// Whether one line speaks for both. The reason can change between two
     /// tries, for example when the person adds the key: the last one counts.
     fn same_line(self, other: Self) -> bool {
-        let of_the_host = |cause: Self| cause.is_card() || matches!(cause, Self::NoKey(_));
+        let of_the_host =
+            |cause: Self| cause.is_card() || matches!(cause, Self::NoKey(_) | Self::TooManyOpen);
         self == other || (of_the_host(self) && of_the_host(other))
     }
 }
@@ -116,6 +120,10 @@ pub(super) const HTTPS_ONLY: &str = "AFT fills keys in only over HTTPS.";
 const NOT_ANSWERED_YET: &str = "the person hasn't answered the card yet.";
 const DECLINED: &str = "the person declined.";
 const NOT_ANSWERED_IN_TIME: &str = "nobody answered the card in time.";
+/// The vault's limit counts for each chat and in all, and its refusal doesn't
+/// say which of the two was reached.
+pub(super) const TOO_MANY_OPEN: &str =
+    "too many questions about saved keys and logins are still open.";
 
 /// Why the vault didn't give the key. A vault that says no reason can mean any
 /// of them, so that sentence covers the name and the site.
@@ -127,6 +135,7 @@ pub(super) fn no_key_sentence(reason: Option<NotFoundReason>) -> &'static str {
         Some(NotFoundReason::NoFonso) => {
             "this command belongs to no Fonso, so nobody can be asked."
         }
+        Some(NotFoundReason::ComputerRemoved) => crate::local_secret::refusal::COMPUTER_REMOVED,
     }
 }
 
@@ -141,6 +150,7 @@ pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String 
         Cause::Open { .. } => (host.to_owned(), NOT_ANSWERED_YET),
         Cause::Declined => (host.to_owned(), DECLINED),
         Cause::Expired => (host.to_owned(), NOT_ANSWERED_IN_TIME),
+        Cause::TooManyOpen => (host.to_owned(), TOO_MANY_OPEN),
     };
     let ending = match (sent, cause) {
         (true, _) => "The request went out with the key's name as plain text.",
@@ -152,10 +162,10 @@ pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String 
             "The request wasn't sent. Ask the person to check the name."
         }
         (false, Cause::NoKey(Some(NotFoundReason::OtherDestination))) => {
-            "The request wasn't sent. Ask the person to add the site to the key."
+            "The request wasn't sent. Ask the person to save the key for this site too, under another name."
         }
         (false, Cause::Port(_)) => {
-            "The request wasn't sent. Ask the person to add the port to the key."
+            "The request wasn't sent. Ask the person to save the key for this port too, under another name."
         }
         (false, Cause::Open { notice: true }) => {
             "The request wasn't sent. You get a notice when they answer. If they allow it, run the command again."
@@ -165,11 +175,17 @@ pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String 
         }
         (
             false,
-            Cause::NoKey(Some(NotFoundReason::NoFonso))
+            Cause::NoKey(Some(NotFoundReason::NoFonso | NotFoundReason::ComputerRemoved))
             | Cause::PlainHttp(_)
-            | Cause::Declined
             | Cause::Expired,
         ) => "The request wasn't sent.",
+        (false, Cause::TooManyOpen) => {
+            "The request wasn't sent. Ask the person to answer or decline them, then try again."
+        }
+        // The vault raises no new card in the first minute after a no.
+        (false, Cause::Declined) => {
+            "The request wasn't sent. They can be asked again a minute after their answer."
+        }
     };
     format!("The saved key `{label}` wasn't filled in for {site}: {why} {ending}")
 }
@@ -216,7 +232,7 @@ pub(crate) fn log_line(
         Cause::NoKey(None) | Cause::Open { .. } | Cause::Declined | Cause::Expired => String::new(),
         Cause::NoKey(Some(reason)) => format!(" vault_reason={}", reason.code()),
         Cause::Port(port) | Cause::PlainHttp(port) => format!(" port={port}"),
-        Cause::NoPlace => String::new(),
+        Cause::NoPlace | Cause::TooManyOpen => String::new(),
     };
     let sent = sent.map_or("unknown".to_owned(), |sent| sent.to_string());
     format!(

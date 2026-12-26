@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use serde_json::Value;
 
-use super::model::GithubDocument;
+use super::model::{GithubDocument, GithubTimelineEvent};
 use super::normalize::{normalize_structured_document, normalize_timeline_events};
 use super::resource::{GithubResource, GithubResourceKind};
 
@@ -304,30 +304,34 @@ impl<R: GhCommandRunner> GithubFetcher for GhCliFetcher<R> {
             request.resource.kind.data_label(),
         )?;
         let mut document = normalize_document(&request.resource, &json)?;
-        if request.resource.kind == GithubResourceKind::PullRequest {
-            let (sections, reviews_fetched) =
-                self.fetch_review_comment_sections(request, &document.repository)?;
+        let repository = document.repository.clone();
+        let timeline = if request.resource.kind == GithubResourceKind::PullRequest {
+            // These need only the repository, not each other, so a reader
+            // waits for the slowest of them instead of for all three in turn.
+            // Each one still reads its own pages one after the other.
+            let (reviews, threads, timeline) = std::thread::scope(|scope| {
+                let reviews =
+                    scope.spawn(|| self.fetch_review_comment_sections(request, &repository));
+                let threads = scope.spawn(|| self.fetch_review_threads(request, &repository));
+                let timeline = self.fetch_timeline(request, &repository);
+                (joined(reviews), joined(threads), timeline)
+            });
+            // Unlike thread state and timeline events, review comments are required.
+            let (sections, reviews_fetched) = reviews?;
             document.review_comment_sections = sections;
             document.review_pages_cut_after = reviews_fetched;
             // Thread lookup is independent: a failed lookup must not hide comments.
-            document.review_threads = self
-                .fetch_review_threads(request, &document.repository)
-                .ok();
-        }
-        let (stdout, capped) = self.bounded_structured_output(
-            &request.working_directory,
-            &gh_timeline_args(&request.resource, &document.repository)?,
-        )?;
-        let timeline_json = if capped {
-            // `gh` streams the slurped pages as one JSON array, so the pages
-            // that arrived whole before the ceiling are still usable; the
-            // rendered document names the cut.
-            document.timeline_cut_at_bytes = Some(MAX_STRUCTURED_BYTES);
-            Value::Array(complete_leading_array_elements(&stdout))
+            document.review_threads = threads.ok();
+            timeline
         } else {
-            parse_structured_json(&stdout)?
+            self.fetch_timeline(request, &repository)
         };
-        document.timeline = normalize_timeline_events(&timeline_json);
+        if let Some((events, capped)) = timeline {
+            document.timeline = events;
+            document.timeline_cut_at_bytes = capped.then_some(MAX_STRUCTURED_BYTES);
+        } else {
+            document.timeline_unavailable = true;
+        }
         Ok(document)
     }
 
@@ -339,7 +343,27 @@ impl<R: GhCommandRunner> GithubFetcher for GhCliFetcher<R> {
     }
 }
 
+fn joined<T>(branch: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    branch
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 impl<R: GhCommandRunner> GhCliFetcher<R> {
+    /// The events that arrived, and whether the timeline was cut at
+    /// [`MAX_STRUCTURED_BYTES`].
+    fn fetch_timeline(
+        &self,
+        request: &GithubFetchRequest,
+        repository: &str,
+    ) -> Option<(Vec<GithubTimelineEvent>, bool)> {
+        let args = gh_timeline_args(&request.resource, repository).ok()?;
+        let (stdout, capped) = self
+            .bounded_structured_output(&request.working_directory, &args)
+            .ok()?;
+        Some((parse_timeline_pages(&stdout, capped)?, capped))
+    }
+
     /// Inline review comments, one section per review, following the review
     /// connection's pages up to [`MAX_REVIEW_PAGES`]. The second value is the
     /// number of reviews fetched when more pages were left unfetched.
@@ -425,6 +449,26 @@ impl<R: GhCommandRunner> GhCliFetcher<R> {
 /// and `gh` is stopped, so a long-lived issue cannot make AFT buffer and parse
 /// an unbounded response.
 pub const MAX_STRUCTURED_BYTES: usize = 4 * 1024 * 1024;
+
+fn parse_timeline_pages(stdout: &[u8], capped: bool) -> Option<Vec<GithubTimelineEvent>> {
+    // Older GitHub CLI versions print one array per page, sometimes with
+    // nothing between arrays. Since 2.31, `gh` can join the pages into one array.
+    let mut pages = Vec::new();
+    for page in serde_json::Deserializer::from_slice(stdout).into_iter::<Value>() {
+        match page {
+            Ok(page @ Value::Array(_)) => pages.push(page),
+            Err(error) if capped && error.is_eof() => {
+                if pages.is_empty() {
+                    // The ceiling can cut a joined array before its closing bracket.
+                    pages = complete_leading_array_elements(stdout);
+                }
+                break;
+            }
+            _ => return None,
+        }
+    }
+    (capped || !pages.is_empty()).then(|| normalize_timeline_events(&Value::Array(pages)))
+}
 
 fn parse_structured_json(stdout: &[u8]) -> Result<Value, GithubReadError> {
     let json: Value = serde_json::from_slice(stdout).map_err(|error| {
@@ -528,7 +572,6 @@ pub fn gh_timeline_args(
             resource.number
         ),
         "--paginate".to_string(),
-        "--slurp".to_string(),
     ])
 }
 
@@ -702,7 +745,10 @@ mod tests {
     #[derive(Default)]
     struct FixtureRunner {
         calls: Mutex<Vec<(PathBuf, Vec<String>)>>,
-        output: Mutex<Vec<Result<GhCommandOutput, GhCommandError>>>,
+        /// Each output with a text that one argument of its command holds. The
+        /// branches of a pull request read run at once, so only the outputs of
+        /// one branch have an order.
+        output: Mutex<Vec<(&'static str, Result<GhCommandOutput, GhCommandError>)>>,
     }
 
     impl GhCommandRunner for FixtureRunner {
@@ -715,7 +761,22 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((working_directory.to_path_buf(), args.to_vec()));
-            self.output.lock().unwrap().remove(0)
+            if let Some(flag) = args.iter().find(|arg| {
+                arg.starts_with('-')
+                    && !matches!(arg.as_str(), "-R" | "--json" | "--paginate" | "-f" | "-F")
+            }) {
+                return Ok(GhCommandOutput {
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: format!("unknown flag: {flag}").into_bytes(),
+                });
+            }
+            let mut outputs = self.output.lock().unwrap();
+            let next = outputs
+                .iter()
+                .position(|(key, _)| args.iter().any(|argument| argument.contains(key)))
+                .expect("unexpected GitHub call");
+            outputs.remove(next).1
         }
 
         fn run_bounded(
@@ -792,6 +853,69 @@ mod tests {
         })
     }
 
+    fn issue_view() -> (&'static str, Result<GhCommandOutput, GhCommandError>) {
+        (
+            "--json",
+            ok_output(br#"{"number":1,"title":"fixture","body":"issue body","url":"https://github.com/owner/repo/issues/1"}"#.to_vec()),
+        )
+    }
+
+    #[test]
+    fn timeline_read_keeps_events_from_separate_arrays_without_a_new_gh_flag() {
+        let runner = FixtureRunner::default();
+        *runner.output.lock().unwrap() = vec![
+            issue_view(),
+            (
+                "/timeline?",
+                ok_output(br#"[{"event":"closed"}][{"event":"reopened"}]"#.to_vec()),
+            ),
+        ];
+        let document = GhCliFetcher::new(runner).fetch(&issue_request()).unwrap();
+        assert_eq!(document.timeline[0].event, "closed");
+        assert_eq!(document.timeline[1].event, "reopened");
+        assert!(!document.has_fetch_gap());
+    }
+
+    #[test]
+    fn unavailable_timeline_preserves_issue_body_and_pr_review_comments() {
+        let issue = FixtureRunner::default();
+        *issue.output.lock().unwrap() = vec![
+            issue_view(),
+            (
+                "/timeline?",
+                Ok(GhCommandOutput {
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"HTTP 403".to_vec(),
+                }),
+            ),
+        ];
+        let pr = pr_outputs(vec![review_page("reviewer", "inline comment", None)]);
+        let mut outputs = pr.output.lock().unwrap();
+        outputs
+            .iter_mut()
+            .find(|(key, _)| *key == "/timeline?")
+            .unwrap()
+            .1 = ok_output(br#"[{"event":"closed"}] [{"event":"reopened""#.to_vec());
+        drop(outputs);
+
+        for (runner, request, retained_text) in [
+            (issue, issue_request(), "issue body"),
+            (pr, pr_request(), "inline comment"),
+        ] {
+            let document = GhCliFetcher::new(runner).fetch(&request).unwrap();
+            assert!(document.timeline.is_empty());
+            assert!(document.has_fetch_gap());
+            let text = crate::github_read::render_document(&document);
+            let warning = "Timeline couldn't be read; some discussion events are not shown.";
+            assert_eq!(text.lines().filter(|line| *line == warning).count(), 1);
+            assert!(text.contains(retained_text));
+            let outline =
+                super::super::render::render_outline_for_resource(&document, &request.resource);
+            assert_eq!(outline.lines().filter(|line| *line == warning).count(), 1);
+        }
+    }
+
     #[test]
     fn a_timeline_past_the_fetch_ceiling_keeps_whole_pages_and_names_the_cut() {
         let event = json!({
@@ -802,21 +926,13 @@ mod tests {
             "padding": "p".repeat(500),
         });
         let page = serde_json::to_string(&vec![event; 100]).unwrap();
-        // `gh api --paginate --slurp` streams the pages as one JSON array.
         let pages = 100;
-        let timeline = format!("[{}]", vec![page.as_str(); pages].join(","));
+        let timeline = page.repeat(pages);
         assert!(timeline.len() > MAX_STRUCTURED_BYTES);
         let runner = FixtureRunner::default();
         *runner.output.lock().unwrap() = vec![
-            ok_output(
-                serde_json::to_vec(&json!({
-                    "number": 1,
-                    "title": "fixture",
-                    "url": "https://github.com/owner/repo/issues/1"
-                }))
-                .unwrap(),
-            ),
-            ok_output(timeline.into_bytes()),
+            issue_view(),
+            ("/timeline?", ok_output(timeline.into_bytes())),
         ];
         let document = GhCliFetcher::new(runner).fetch(&issue_request()).unwrap();
         assert_eq!(document.timeline_cut_at_bytes, Some(MAX_STRUCTURED_BYTES));
@@ -831,14 +947,17 @@ mod tests {
     #[test]
     fn issue_data_past_the_fetch_ceiling_is_refused_not_parsed() {
         let runner = FixtureRunner::default();
-        *runner.output.lock().unwrap() = vec![ok_output(
-            serde_json::to_vec(&json!({
-                "number": 1,
-                "title": "fixture",
-                "body": "b".repeat(MAX_STRUCTURED_BYTES),
-                "url": "https://github.com/owner/repo/issues/1"
-            }))
-            .unwrap(),
+        *runner.output.lock().unwrap() = vec![(
+            "--json",
+            ok_output(
+                serde_json::to_vec(&json!({
+                    "number": 1,
+                    "title": "fixture",
+                    "body": "b".repeat(MAX_STRUCTURED_BYTES),
+                    "url": "https://github.com/owner/repo/issues/1"
+                }))
+                .unwrap(),
+            ),
         )];
         let error = GhCliFetcher::new(runner)
             .fetch(&issue_request())
@@ -857,6 +976,13 @@ mod tests {
         );
         assert!(complete_leading_array_elements(b"[12").is_empty());
         assert!(complete_leading_array_elements(b"{}").is_empty());
+    }
+
+    #[test]
+    fn a_joined_timeline_array_keeps_complete_events_if_cut() {
+        let events = parse_timeline_pages(br#"[{"event":"closed"},{"event":"reop"#, true).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "closed");
     }
 
     fn pr_request() -> GithubFetchRequest {
@@ -898,18 +1024,28 @@ mod tests {
 
     fn pr_outputs(review_pages: Vec<Vec<u8>>) -> FixtureRunner {
         let runner = FixtureRunner::default();
-        let mut outputs = vec![ok_output(
-            serde_json::to_vec(&json!({
-                "number": 1,
-                "title": "fixture",
-                "url": "https://github.com/owner/repo/pull/1"
-            }))
-            .unwrap(),
+        let mut outputs = vec![(
+            "--json",
+            ok_output(
+                serde_json::to_vec(&json!({
+                    "number": 1,
+                    "title": "fixture",
+                    "url": "https://github.com/owner/repo/pull/1"
+                }))
+                .unwrap(),
+            ),
         )];
-        outputs.extend(review_pages.into_iter().map(ok_output));
+        outputs.extend(
+            review_pages
+                .into_iter()
+                .map(|page| ("AftReadPullRequestReviewComments", ok_output(page))),
+        );
         // Thread state is optional; a failed lookup is ignored.
-        outputs.push(Err(GhCommandError::Other("no thread state".to_string())));
-        outputs.push(ok_output(b"[]".to_vec()));
+        outputs.push((
+            "AftReadReviewThreads",
+            Err(GhCommandError::Other("no thread state".to_string())),
+        ));
+        outputs.push(("/timeline?", ok_output(b"[]".to_vec())));
         *runner.output.lock().unwrap() = outputs;
         runner
     }
@@ -931,10 +1067,82 @@ mod tests {
         assert_eq!(document.review_pages_cut_after, None);
         assert!(!document.has_fetch_gap());
         let calls = fetcher.runner.calls.lock().unwrap();
-        assert!(calls[2]
-            .1
+        assert_eq!(calls.len(), 5);
+        assert!(calls.iter().any(|(_, arguments)| arguments
             .iter()
-            .any(|argument| argument == "cursor=cursor-1"));
+            .any(|argument| argument == "cursor=cursor-1")));
+    }
+
+    #[test]
+    fn failed_reviews_are_reported_before_a_failed_timeline() {
+        let runner = pr_outputs(Vec::new());
+        {
+            let mut outputs = runner.output.lock().unwrap();
+            outputs.retain(|(key, _)| *key != "/timeline?");
+            for (key, message) in [
+                ("AftReadPullRequestReviewComments", "reviews denied"),
+                ("/timeline?", "timeline denied"),
+            ] {
+                outputs.push((key, Err(GhCommandError::Other(message.to_string()))));
+            }
+        }
+        let error = GhCliFetcher::new(runner).fetch(&pr_request()).unwrap_err();
+        assert!(error.to_string().contains("reviews denied"), "{error}");
+    }
+
+    #[test]
+    fn a_pull_request_read_waits_for_its_independent_commands_together() {
+        /// Holds each branch's command until all three are running, or until
+        /// it is clear that they never will be.
+        struct TogetherRunner {
+            inner: FixtureRunner,
+            running: Mutex<usize>,
+            changed: std::sync::Condvar,
+        }
+        impl GhCommandRunner for TogetherRunner {
+            fn run(
+                &self,
+                working_directory: &std::path::Path,
+                args: &[String],
+            ) -> Result<GhCommandOutput, GhCommandError> {
+                self.inner.run(working_directory, args)
+            }
+
+            fn run_bounded(
+                &self,
+                working_directory: &std::path::Path,
+                args: &[String],
+                byte_cap: usize,
+            ) -> Result<(GhCommandOutput, bool), GhCommandError> {
+                if args[0] == "api" {
+                    let mut running = self.running.lock().unwrap();
+                    *running += 1;
+                    self.changed.notify_all();
+                    let (running, waited) = self
+                        .changed
+                        .wait_timeout_while(
+                            running,
+                            std::time::Duration::from_secs(20),
+                            |running| *running < 3,
+                        )
+                        .unwrap();
+                    drop(running);
+                    assert!(!waited.timed_out(), "a command waited for another one");
+                }
+                self.inner.run_bounded(working_directory, args, byte_cap)
+            }
+        }
+
+        let fetcher = GhCliFetcher::new(TogetherRunner {
+            inner: pr_outputs(vec![review_page("reviewer", "a comment", None)]),
+            running: Mutex::new(0),
+            changed: std::sync::Condvar::new(),
+        });
+        let document = fetcher.fetch(&pr_request()).unwrap();
+        assert_eq!(document.review_comment_sections.len(), 1);
+        assert!(document.review_threads.is_none());
+        assert_eq!(fetcher.runner.inner.calls.lock().unwrap().len(), 4);
+        assert!(fetcher.runner.inner.output.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -963,21 +1171,18 @@ mod tests {
     fn fetcher_uses_structured_json_and_redacts_failures() {
         let runner = FixtureRunner::default();
         *runner.output.lock().unwrap() = vec![
-            Ok(GhCommandOutput {
-                success: true,
-                stdout: serde_json::to_vec(&json!({
-                    "number": 1,
-                    "title": "fixture",
-                    "url": "https://github.com/owner/repo/issues/1"
-                }))
-                .unwrap(),
-                stderr: Vec::new(),
-            }),
-            Ok(GhCommandOutput {
-                success: true,
-                stdout: b"[]".to_vec(),
-                stderr: Vec::new(),
-            }),
+            (
+                "--json",
+                ok_output(
+                    serde_json::to_vec(&json!({
+                        "number": 1,
+                        "title": "fixture",
+                        "url": "https://github.com/owner/repo/issues/1"
+                    }))
+                    .unwrap(),
+                ),
+            ),
+            ("/timeline?", ok_output(b"[]".to_vec())),
         ];
         let fetcher = GhCliFetcher::new(runner);
         let request = GithubFetchRequest {

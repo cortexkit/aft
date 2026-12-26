@@ -1136,6 +1136,22 @@ mod catalog_preset_tests {
     }
 
     #[test]
+    fn a_program_is_offered_bash_watch() {
+        for attributes in [
+            json!({"agent_id":"head-a", "run_id":"run-1"}),
+            json!({"on_behalf_of_agent":"head-a", "run_id":"run-1"}),
+        ] {
+            let f = fixture(Some("ephemeral"), attributes, true);
+            let answer = catalog(json!({}), &f.route, &f.ctx).unwrap();
+            let watch = tool(&answer, "bash_watch").expect("a program can wait for a command");
+            assert_eq!(watch["modes"], json!(["classic", "codemode"]));
+        }
+        let head = fixture(None, json!({}), false);
+        let answer = catalog(json!({}), &head.route, &head.ctx).unwrap();
+        assert!(tool(&answer, "bash_watch").is_none());
+    }
+
+    #[test]
     fn presetless_worker_runon_requires_user_switch_and_its_frozen_policy() {
         for head_enabled in [false, true] {
             for worker_enabled in [None, Some(false), Some(true)] {
@@ -1201,14 +1217,26 @@ mod catalog_preset_tests {
     }
 
     #[test]
-    fn presetless_head_owned_codemode_run_keeps_head_tools() {
+    fn presetless_head_owned_codemode_run_adds_only_bash_watch_to_head_tools() {
         let f = fixture(
             Some("ephemeral"),
             json!({"agent_id":"head-a", "run_id":"run-1"}),
             true,
         );
         let answer = check_default(&f, "head");
-        assert!(tool(&answer, "bash_watch").is_none());
+        let names = |answer: &Value| -> Vec<String> {
+            let tools = answer["tools"].as_array().unwrap();
+            let names = tools.iter().map(|tool| tool["name"].as_str().unwrap());
+            names.map(str::to_owned).collect()
+        };
+        let classic = fixture(Some("head"), json!({"agent_id":"head-a"}), false);
+        let mut expected = names(&check_default(&classic, "head"));
+        assert!(!expected.contains(&"bash_watch".to_owned()));
+        expected.push("bash_watch".into());
+        expected.sort();
+        let mut served = names(&answer);
+        served.sort();
+        assert_eq!(served, expected);
     }
 
     #[test]
@@ -1252,7 +1280,8 @@ mod catalog_preset_tests {
             let f = fixture(Some(kind), attributes, codemode);
             let head = catalog(json!({"preset":"head"}), &f.route, &f.ctx).unwrap();
             assert!(tool(&head, "bash").is_some());
-            assert!(tool(&head, "bash_watch").is_none());
+            // A code program can wait for a command under every preset with bash.
+            assert_eq!(tool(&head, "bash_watch").is_some(), codemode);
             let reader = catalog(json!({"preset":"reader"}), &f.route, &f.ctx).unwrap();
             assert!(tool(&reader, "read").is_some());
             assert!(tool(&reader, "bash").is_none());

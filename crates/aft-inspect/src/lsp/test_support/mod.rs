@@ -1,3 +1,4 @@
+pub mod binary_cache;
 pub mod fake_lsp;
 pub use super::manager::idle_fixture;
 

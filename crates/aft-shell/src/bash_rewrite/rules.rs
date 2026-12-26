@@ -23,6 +23,19 @@ pub struct CatAppendRule;
 pub struct SedRule;
 pub struct LsRule;
 
+/// Dispatch order and stable rule names used by the differential inventory.
+pub static PRODUCTION_RULES: &[&dyn ParsedRewriteRule] = &[
+    &GrepRule,
+    &RgRule,
+    &FindRule,
+    &CatRule,
+    &HeadRule,
+    &TailRule,
+    &CatAppendRule,
+    &SedRule,
+    &LsRule,
+];
+
 // Dispatch shares one immutable parse across built-in rules. The public
 // RewriteRule interface still parses standalone decisions for library callers.
 #[doc(hidden)]

@@ -618,7 +618,7 @@ pub(super) fn dispatch_delete_with_history(
                 force_restrict,
             );
             if matches!(&outcome, DispatchOutcome::Immediate(_)) {
-                deferred_ctx.backup().lock().record_post_mutation_states();
+                deferred_ctx.backup().lock().finish_undo_steps();
             }
             outcome
         },
@@ -967,6 +967,10 @@ pub(super) async fn handle_tool_call_with_capabilities(
             Err(error) => return send_provider_error(tx, metrics, frame, error).await,
         };
         let mut arguments = call.arguments;
+        let ignored_arguments = match tool_provider::settle_arguments(&call.name, &mut arguments) {
+            Ok(ignored) => ignored,
+            Err(error) => return send_provider_error(tx, metrics, frame, error).await,
+        };
         if let Some(grants) = plugin_grants {
             arguments
                 .as_object_mut()
@@ -993,6 +997,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             v1_role: Some(role),
             call_key: call.call_key,
             schema_pin: tool_provider::versions::record_pin(sent_pin, call.schema_pin),
+            ignored_arguments,
         })
     } else {
         match decode_legacy_route_request(envelope) {
@@ -1204,6 +1209,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
     );
     format_context.reply_tool_names =
         tool_provider::reply_tool_names(identity.role, call.preset.as_deref());
+    format_context.argument_notes.ignored = call.ignored_arguments;
     format_context.worker_session = role.is_worker();
     format_context.bash_hint_names =
         crate::bash_background::BashHintNames::for_harness_label(&identity.harness);
@@ -1574,7 +1580,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         };
 
         let _grant_scope =
-            crate::access_policy::scope_guard(Some(access_grants::policy_scope_key(&identity)));
+            crate::access_policy::scope_guard(Some(access_grants::call_scope(&identity)));
         let _grants =
             crate::access_policy::scope_grants_guard(access_grants::scope_grants_denial(&identity));
         let _secret_identity = secret_consent::SecretIdentityGuard::install(identity.clone());
@@ -1734,13 +1740,17 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let _deferred_wake_scope = completion_wake.install();
             let _secret_scope = secret_consent::SecretScopeGuard::install(secret_scopes.clone());
             let _identity = installed_routes::ToolIdentity::enter(&identity_for_run);
-            let _grant_scope = crate::access_policy::scope_guard(Some(
-                access_grants::policy_scope_key(&identity_for_run),
-            ));
+            let _grant_scope = crate::access_policy::scope_guard(Some(access_grants::call_scope(
+                &identity_for_run,
+            )));
             let _grants = crate::access_policy::scope_grants_guard(
                 access_grants::scope_grants_denial(&identity_for_run),
             );
             let _head = call_policy::head_scope_guard(&identity_for_run, bind_trust);
+            let _server_caller =
+                call_policy::server_caller_guard(ctx, &identity_for_run, bind_trust);
+            let _settings_notes =
+                settings::record_settings_edits(ctx, &identity_for_run, bind_trust);
             let _ask_route = crate::access_policy::ask_route_guard(Some(fork_call::ask_route(
                 fork_tool.as_deref(),
                 access_grants::ask_route_for_call(
@@ -1771,6 +1781,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let _read_deny = ctx.read_deny_guard();
             let _shares = ctx.network_share_guard(&request_id_for_force);
             let _own_workspace = ctx.own_workspace_guard();
+            let _judged = ctx.judged_call_guard(matches!(bind_trust, BindTrust::Untrusted));
             // A search is the only call of a confined session that is deferred.
             // It gets the same path checks as a call that is not.
             let admission = if bare_name_for_run == "search" {

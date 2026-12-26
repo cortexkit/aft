@@ -130,7 +130,7 @@ pub const RETIRED_IDLE_CHECKOUT_HOURS: (&str, &str) =
 pub const DATA_LAYER_KEYS_REFUSED_FROM: (u64, u64) = (0, 65);
 
 pub const CALLGRAPH_CHUNK_KEY: &str = "callgraph_chunk_size";
-/// Read and ignored without a notice. Only `doctor --fix` deletes it.
+/// Kept for older files but not applied. Only `doctor --fix` deletes it.
 pub const CARD_CHECK_KEY: &str = "approvals.card_check";
 pub const CALLGRAPH_CHUNK_REFUSED_FROM: (u64, u64) = (0, 67);
 pub const CALLGRAPH_CHUNK_NOTE: &str = "callgraph_chunk_size never had an effect, so the setting can be removed. From 0.67.0 AFT refuses a user config file that still sets it; run npx @cortexkit/aft doctor --fix.";

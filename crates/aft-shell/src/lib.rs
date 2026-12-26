@@ -81,9 +81,10 @@ use aft_github::gh_shim_worker_endpoints;
 #[cfg(unix)]
 use aft_github::worker_jail_canary;
 use aft_github::{gh_shim, gh_shim_relay, gh_shim_speech};
-use aft_index::list_surfaces;
+#[cfg(test)]
 use aft_index::{watcher_backend, watcher_filter};
-use aft_inspect::{inspect, lsp};
+#[cfg(all(test, unix))]
+use aft_inspect::lsp;
 use aft_net::secret;
 
 use bash_background::gh_ticket as gh_shim_ticket;

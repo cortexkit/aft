@@ -475,11 +475,9 @@ async fn assert_new_remote_changed_files(fallback: bool) {
     ensure_git_fixture(project.path());
     let tasks = registry();
     let journal = Arc::new(crate::bash_changed_files::Journal::default());
-    let capture = crate::bash_changed_files::Capture::begin(
+    let capture = crate::bash_changed_files::test_fixture::unwatched_capture(
         project.path().real_path().unwrap(),
-        journal.clone(),
-        crate::config::BashChangedFiles::List,
-        false,
+        &journal,
     );
     let mut launch = launch(daemon.connection.clone());
     launch.explicit_runon = !fallback;
@@ -1358,7 +1356,7 @@ async fn large_queued_runon_recovers_after_the_small_queue_deadline() {
         run["params"]
             .get("queue_wait_limit_s")
             .and_then(serde_json::Value::as_u64),
-        Some(14_400),
+        Some(43_200),
         "a job with a timeout waits as long in the queue as one without"
     );
 
@@ -4822,8 +4820,8 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
             .as_secs_f64()
             / 60.0
     };
-    // No saved queue limit: four hours for the queue plus 30 minutes of run.
-    let full_window = 270.0;
+    // No saved queue limit: twelve hours for the queue plus 30 minutes of run.
+    let full_window = 750.0;
 
     let mut budget = ReattachBudget::new(dir.path(), &metadata);
     let before = minutes_left(&budget);
@@ -6052,116 +6050,6 @@ fn runon_cd_snapshot_fixture() -> (tempfile::TempDir, RunRequest) {
     (dir, request)
 }
 
-#[test]
-fn runon_write_shapes_respect_snapshot_membership() {
-    let (_dir, request) = runon_cd_snapshot_fixture();
-    let root = Path::new(&request.workspace_key);
-    fs::write(root.join(".gitignore"), "ignored/\ntracked.rs\n").unwrap();
-    fs::write(root.join("tracked.rs"), "source\n").unwrap();
-    hermetic_git(root, &["add", "-f", "tracked.rs"]);
-    fs::create_dir_all(root.join("sub")).unwrap();
-    fs::write(root.join("sub/file.rs"), "source\n").unwrap();
-    let shapes = [
-        "echo text > PATH",
-        "echo text >> PATH",
-        "echo text &> PATH",
-        "echo text >| PATH",
-        "cat > PATH <<'EOF'\nsource\nEOF",
-        "tee PATH",
-        "tee -a PATH",
-        "sed -i 's/a/b/' PATH",
-        "sed -i '' 's/a/b/' PATH",
-        "perl -i -pe 's/a/b/' PATH",
-        "ruby -i -pe 'gsub(/a/, \"b\")' PATH",
-        "cp input PATH",
-        "mv input PATH",
-        "install input PATH",
-        "ln input PATH",
-        "rm PATH",
-        "rm -rf PATH",
-        "unlink PATH",
-        "truncate -s 0 PATH",
-        "touch PATH",
-        "patch -p0 <<'EOF'\n--- PATH\n+++ PATH\n@@ -1 +1 @@\n-a\n+b\nEOF",
-        "git apply -p0 --unsafe-paths <<'EOF'\n--- PATH\n+++ PATH\n@@ -1 +1 @@\n-a\n+b\nEOF",
-        "git checkout -- PATH",
-        "git restore PATH",
-        "rustfmt PATH",
-        "prettier --write PATH",
-        "biome format --write PATH",
-        "biome check --write PATH",
-        "gofmt -w PATH",
-        "black PATH",
-        "ruff format PATH",
-        "python -c 'open(\"PATH\", \"w\").write(\"source\")'",
-        "python3 -c 'open(\"PATH\", \"a\").write(\"source\")'",
-        "python3 - <<'PY'\nfrom pathlib import Path\nPath(\"PATH\").write_text(\"source\")\nPY",
-        "node -e 'require(\"fs\").writeFileSync(\"PATH\", \"source\")'",
-    ];
-    for shape in shapes {
-        for path in [
-            "tracked.rs",
-            "new.rs",
-            "target/out.rs",
-            "ignored/out.rs",
-            "/tmp/aft-runon-write-proof.rs",
-            "/dev/null",
-            "$FILE",
-        ] {
-            // touch only changes timestamps on an existing file; no source edit
-            // can be lost unless it creates a new snapshot member.
-            let expected = matches!(path, "tracked.rs" | "new.rs")
-                && !(shape == "touch PATH" && path == "tracked.rs");
-            let command = shape.replace("PATH", path);
-            assert_eq!(
-                runon_write_refusal(&command, &request).is_some(),
-                expected,
-                "{command}"
-            );
-        }
-    }
-    assert!(
-        runon_write_refusal("cd sub && sed -i 's/a/b/' file.rs", &request)
-            .unwrap()
-            .contains(&native(Path::new("sub/file.rs")))
-    );
-    assert!(runon_write_refusal("cargo fmt", &request).is_some());
-    assert!(runon_write_refusal("cp $SOURCE tracked.rs", &request).is_some());
-    assert!(runon_write_refusal("cp input $DESTINATION", &request).is_none());
-    assert!(runon_write_refusal("black $UNKNOWN tracked.rs", &request).is_some());
-    assert!(runon_write_refusal(
-        "git apply <<'EOF'\n--- a/tracked.rs\n+++ b/tracked.rs\n@@ -1 +1 @@\n-a\n+b\nEOF",
-        &request
-    )
-    .is_some());
-    for command in [
-        "cargo fmt --check",
-        "cargo fmt -- --check",
-        "ruff format --check tracked.rs",
-        "black --check tracked.rs",
-        "rustfmt --check tracked.rs",
-        "cargo fmt --help",
-        "rustfmt --emit stdout tracked.rs",
-        "black --diff tracked.rs",
-        "black --code 'print(1)'",
-        "ruff format --diff tracked.rs",
-        "cat tracked.rs",
-        "python3 -c 'open(\"tracked.rs\", \"r\").read()'",
-        "python3 -c 'print(\"open(\\\"tracked.rs\\\", \\\"w\\\")\")'",
-        "python3 -c 'open(path, \"w\").write(\"source\")'",
-    ] {
-        assert!(
-            runon_write_refusal(command, &request).is_none(),
-            "{command}"
-        );
-    }
-    let expected = format!("runon refused: this command writes {} (and 1 more), and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely. For files the job needs only while it runs, use a temporary folder ($TMPDIR) instead.", root.join("tracked.rs").display());
-    assert_eq!(
-        runon_write_refusal("tee tracked.rs new.rs", &request).unwrap(),
-        expected
-    );
-}
-
 include!("remote_write_guard_tests.rs");
 
 #[test]
@@ -6896,6 +6784,8 @@ fn submission_runs(daemon: &crate::exec_remote::wire_fixture::Daemon) -> Vec<ser
         .collect()
 }
 
+#[path = "remote_tests/lost_fresh_reply.rs"]
+mod lost_fresh_reply;
 #[path = "remote_tests/preaccepted.rs"]
 mod preaccepted;
 
@@ -7287,22 +7177,6 @@ async fn submission_key_queue_wait_does_not_consume_execution_timeout() {
     assert_eq!(attach.1["params"]["from_seq"], 0);
 }
 
-struct LostSubmissionReplies(PathBuf);
-
-impl LostSubmissionReplies {
-    fn new(root: &Path) -> Self {
-        let root = test_clock_key(root);
-        assert!(lost_submission_roots().lock().unwrap().insert(root.clone()));
-        Self(root)
-    }
-}
-
-impl Drop for LostSubmissionReplies {
-    fn drop(&mut self) {
-        lost_submission_roots().lock().unwrap().remove(&self.0);
-    }
-}
-
 async fn review_daemon(script: Script, clients: usize) -> crate::exec_remote::wire_fixture::Daemon {
     crate::exec_remote::wire_fixture::daemon_with_capabilities(
         script,
@@ -7310,94 +7184,6 @@ async fn review_daemon(script: Script, clients: usize) -> crate::exec_remote::wi
         clients,
     )
     .await
-}
-
-async fn fresh_reply_loss_never_runs_locally(restored: bool) {
-    let daemon = review_daemon(
-        Script::SubmissionFreshReplyLost,
-        if restored { 2 } else { 1 },
-    )
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    ensure_git_fixture(dir.path());
-    let _loss = LostSubmissionReplies::new(dir.path());
-    if restored {
-        stopped_draining_roots()
-            .lock()
-            .unwrap()
-            .insert(dir.path().into());
-    }
-    let old = registry();
-    let counter = dir.path().join("local-spawn-counter");
-    let task_id = old
-        .spawn_remote(
-            launch(daemon.connection.clone()),
-            SpawnPlan::Unsandboxed,
-            "printf x >> \"$LOCAL_SPAWN_COUNTER\"",
-            resolve_posix_shell(),
-            "session".into(),
-            dir.path().into(),
-            HashMap::from([("LOCAL_SPAWN_COUNTER".into(), counter.display().to_string())]),
-            crate::bash_background::HardKill::After(Duration::from_secs(30)),
-            None,
-            dir.path().into(),
-            crate::bash_background::TaskSlot::Background { max: 10 },
-            true,
-            false,
-            Some(dir.path().into()),
-        )
-        .unwrap();
-    let registry = if restored {
-        remote_worker_exited(&task_id).await;
-        drop(old);
-        let restarted = registry();
-        restarted.replay_session(dir.path(), "session").unwrap();
-        restarted
-    } else {
-        old
-    };
-    let done = terminal(&registry, &task_id).await;
-    let local_spawns = match fs::read(&counter) {
-        Ok(bytes) => bytes.len(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-        Err(error) => panic!("read local spawn counter: {error}"),
-    };
-    assert_eq!(
-        local_spawns, 0,
-        "an uncertain fresh submission must not also run locally"
-    );
-    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
-    let runs = submission_runs(&daemon);
-    assert!(
-        runs.len() >= 2,
-        "fresh dispatch must reach the fake executor"
-    );
-    assert_ne!(runs[0]["submission_key"], runs[1]["submission_key"]);
-    for request in &runs[1..] {
-        assert_eq!(request["submission_key"], runs[1]["submission_key"]);
-    }
-    let task = registry.task(&task_id).unwrap();
-    let durable = read_task(&task.paths.json).unwrap();
-    assert!(!durable.local_fallback_started);
-    assert!(durable.child_pid.is_none());
-    let remote = durable.remote.as_ref().unwrap();
-    assert_eq!(
-        serde_json::to_value(remote).unwrap()["submission"]["key"],
-        runs[1]["submission_key"]
-    );
-    assert!(remote.terminal.is_none());
-    assert!(remote.submission.as_ref().unwrap().refusal.is_none());
-    assert!(remote.submission.as_ref().unwrap().fresh_key_used);
-}
-
-#[tokio::test]
-async fn submission_review_fresh_reply_loss_never_runs_locally() {
-    fresh_reply_loss_never_runs_locally(false).await;
-}
-
-#[tokio::test]
-async fn submission_review_restored_fresh_reply_loss_never_runs_locally() {
-    fresh_reply_loss_never_runs_locally(true).await;
 }
 
 async fn expired_gap_keeps_confirmed_exit(restored: bool) {
@@ -7463,16 +7249,16 @@ fn copied_back_files_leave_the_changed_list_on_linux_and_windows_runners() {
     terminal.workspace_changes = Some(vec!["dist/hello.txt".into(), "other.txt".into()]);
     let mut remote: RemoteTask = serde_json::from_value(serde_json::json!({
         "harness": "broca", "session": "session", "stdout_len": 0,
-        "stderr_len": 0, "cancel_requested": false,
+        "stderr_len": 0, "cancel_requested": false, "accepted": true,
     }))
     .unwrap();
-    remote.accepted = true;
     remote.terminal = Some(terminal);
     remote.return_paths = vec!["dist/hello.txt".into()];
     remote.returned_files = Some(vec![ReturnedPath {
         path: "dist/hello.txt".into(),
         checkout_path: Some("dist/hello.txt".into()),
         outcome: ReturnOutcome::returned(5),
+        beside: None,
     }]);
     let mut metadata = PersistedTask::starting(
         "task".into(),
@@ -8045,6 +7831,9 @@ mod scope_tests;
 
 #[path = "remote_tests/copy_warning.rs"]
 mod copy_warning;
+
+#[path = "remote_tests/stopped_returns.rs"]
+mod stopped_returns;
 
 #[path = "remote_tests/output_pace.rs"]
 mod output_pace;

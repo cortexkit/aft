@@ -9,6 +9,9 @@
 //! function here does nothing, and none of them returns anything the scanner
 //! decides on, so the scan before `bash` and the scan of a report are the same.
 //!
+//! [`places_of`] and [`unreadable_part_of`] listen to a scan that does ask a
+//! person, for the places or the unreadable part alone.
+//!
 //! The one way a report acts on the scan is its time limit: [`checkpoint`]
 //! ends the scan by unwinding, and [`scan`] catches that.
 
@@ -141,6 +144,116 @@ struct Collector {
 thread_local! {
     static COLLECTOR: RefCell<Option<Collector>> = const { RefCell::new(None) };
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PLACES: RefCell<Option<Vec<PathBuf>>> = const { RefCell::new(None) };
+    /// The outer `Option` is empty when nobody listens.
+    static UNREADABLE_PART: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+}
+
+/// Run `scan`, a scan that asks a person, and also return the places that it
+/// checks, with their links followed. For a word with a wildcard these include
+/// the folder whose names it matches.
+pub fn places_of<T>(scan: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
+    struct Restore(Option<Vec<PathBuf>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLACES.set(self.0.take());
+        }
+    }
+    let _restore = Restore(PLACES.replace(Some(Vec::new())));
+    let result = scan();
+    (result, PLACES.take().unwrap_or_default())
+}
+
+fn note_place(path: &Path) {
+    PLACES.with_borrow_mut(|places| {
+        if let Some(places) = places.as_mut().filter(|places| places.len() < MAX_INSIDE) {
+            places.push(path.to_owned());
+        }
+    });
+}
+
+/// Run `scan`, a scan that asks a person, and also return the first part of
+/// the line that it can't read. `None` when it read the whole line, or can't
+/// say which part is to blame.
+pub fn unreadable_part_of<T>(scan: impl FnOnce() -> T) -> (T, Option<String>) {
+    let _restore = RestorePart(UNREADABLE_PART.replace(Some(None)));
+    let result = scan();
+    (result, UNREADABLE_PART.take().flatten())
+}
+
+struct RestorePart(Option<Option<String>>);
+
+impl Drop for RestorePart {
+    fn drop(&mut self) {
+        UNREADABLE_PART.set(self.0.take());
+    }
+}
+
+/// Whether the scanner's own permission scan says it couldn't read every
+/// part of `command` (`shell` names the shell, or `None` for the tool's own
+/// shell): the report has an unreadable part, a scan limit or the time ended
+/// the scan, or an ask is unreadable (other than a copy-link budget-only ask)
+/// or carries a reason. Runs its own scan and changes no permission asks and
+/// no `shell.scan` report.
+pub fn partly_read_of(
+    command: &str,
+    project: &Path,
+    cwd: &Path,
+    shell: Option<Shell>,
+    time: Duration,
+) -> bool {
+    let Some(syntax) = launch_syntax(shell) else {
+        return true;
+    };
+    let _shares = network_share_scope(project);
+    let project = scan::resolve_on_disk(project);
+    let cwd = scan::resolve_on_disk(cwd);
+    let active = Active::start(project.clone(), Instant::now() + time);
+    let asks = catch_unwind(AssertUnwindSafe(|| {
+        if matches!(syntax, LaunchSyntax::Posix(_))
+            && !crate::agent_child_env::bash_launch_locale_is_safe(None)
+        {
+            return vec![scan::parse_failed_ask(true)];
+        }
+        scan::scan_in_launch_shell(
+            command,
+            &project,
+            &cwd,
+            None,
+            Some(syntax),
+            ExecutableNames::HOST,
+            None,
+            scan::inherited_cdpath(None),
+        )
+    }));
+    DEADLINE.set(None);
+    let asks = match asks {
+        Ok(asks) => asks,
+        Err(payload) if payload.is::<Stopped>() => return true,
+        Err(payload) => resume_unwind(payload),
+    };
+    let Some(collector) = active.finish() else {
+        return true;
+    };
+    let ask_unread = asks
+        .iter()
+        .any(|ask| (ask.unreadable && !ask.copy_budget_only) || ask.reason.is_some());
+    collector.limited || !collector.unreadable.is_empty() || ask_unread
+}
+
+fn note_unreadable_part(text: &str) {
+    UNREADABLE_PART.with_borrow_mut(|part| {
+        if let Some(part @ None) = part {
+            *part = text_of_line(text).map(str::to_owned);
+        }
+    });
+}
+
+/// `text` without the word that stands for a launcher's input, which isn't in
+/// the line. `None` when nothing else is left.
+fn text_of_line(text: &str) -> Option<&str> {
+    Some(indirect::without_input_word(text.trim()))
+        .filter(|text| !text.is_empty() && !indirect::is_input_word(text))
 }
 
 /// The payload that unwinds a scan which a report ends.
@@ -313,6 +426,9 @@ fn stop() -> ! {
 
 /// Note why the scan can't read `text`, or some part of the line.
 pub(super) fn note(reason: Reason, text: Option<&str>) {
+    if let Some(text) = text {
+        note_unreadable_part(text);
+    }
     with(|report| report.note(reason, text));
 }
 
@@ -327,6 +443,7 @@ pub(super) fn quietly<T>(read: impl FnOnce() -> T) -> T {
     }
     with(|report| report.quiet = true);
     let _restore = Restore;
+    let _part = RestorePart(UNREADABLE_PART.take());
     read()
 }
 
@@ -375,9 +492,10 @@ pub(super) fn begin_check() {
 /// first problem and passes that on through the enclosing nodes, so only the
 /// first, innermost call counts. Always returns `None`, the check's answer.
 pub(super) fn cannot_read<T>(node: Node<'_>, source: &str) -> Option<T> {
+    let text = &source[node.byte_range()];
+    note_unreadable_part(text);
     with(|report| {
         if !report.explained {
-            let text = &source[node.byte_range()];
             report.note(reason_at(node, source), Some(text));
         }
     });
@@ -576,6 +694,7 @@ pub(super) fn leads_to(path: &Path, resolved: &Path) {
 /// The scan listed `folder` for a word with a wildcard, and will check
 /// `paths`: the fixed start of the word, and matches that a link leads away.
 pub(super) fn pattern(folder: &Path, paths: &[PathBuf]) {
+    note_place(folder);
     with(|report| {
         for path in paths {
             if path.starts_with(folder) {
@@ -601,6 +720,7 @@ pub(super) fn links_below(root: &Path, links: &[PathBuf]) {
 /// reads or writes it.
 pub(super) fn place(path: &Path, operation: AccessOperation, kind: GrantKind) {
     checkpoint();
+    note_place(path);
     if !active() {
         return;
     }
@@ -617,6 +737,7 @@ fn is_folder(path: &Path) -> bool {
 /// The scan knows that an unreadable line names `path`, but not what for.
 pub(super) fn unknown_use(path: &Path) {
     checkpoint();
+    note_place(path);
     with(|report| {
         if report.unknown_uses.len() <= MAX_ENTRIES {
             report.unknown_uses.push(path.to_owned());
@@ -666,11 +787,7 @@ impl Collector {
             return;
         }
         self.explained = true;
-        // The word that stands for a launcher's input isn't in the line.
-        let text = text
-            .map(|text| indirect::without_input_word(text.trim()))
-            .filter(|text| !text.is_empty() && !indirect::is_input_word(text))
-            .map(str::to_owned);
+        let text = text.and_then(text_of_line).map(str::to_owned);
         let entry = Unreadable { reason, text };
         if self.unreadable.contains(&entry) {
             return;

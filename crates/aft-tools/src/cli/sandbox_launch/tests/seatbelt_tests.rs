@@ -1242,6 +1242,7 @@ mod tests {
             temp_dir: task_temp,
             linux_mounts: None,
             worker_gh_fence: None,
+            saved_grants: Vec::new(),
         };
         let source = render_profile(&profile).expect("render profile");
         let allow = source.find("(allow file-write*").expect("write allow");
@@ -1289,6 +1290,7 @@ mod tests {
             worker_gh_fence: Some(aft::sandbox_profile::WorkerGhFence::Canary {
                 paths: paths.to_vec(),
             }),
+            saved_grants: Vec::new(),
         };
         for mode in [
             aft::config::SandboxMode::Strict,

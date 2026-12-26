@@ -14,7 +14,6 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -25,6 +24,8 @@ use ignore::{WalkBuilder, WalkState};
 use crate::checkout::{CheckoutState, LinkTarget, PathKind, PathRecord, StatEvidence, StateError};
 use crate::ids::{ContentKey, Digest128};
 use crate::language::LanguageName;
+use crate::member_file;
+pub use crate::member_file::CheckOpened;
 use crate::stat::observe;
 
 /// What a scan admits and how much of a file it indexes.
@@ -54,6 +55,12 @@ pub struct ScanPolicy {
     /// File names that are never members, chosen by a rule rather than from
     /// a list: files a running AFT creates and removes for itself.
     pub skip_file: Option<fn(&Path) -> bool>,
+    /// Folder names that are never entered, chosen by a rule rather than from
+    /// a list: marker folders a running AFT creates and removes for itself.
+    pub skip_dir: Option<fn(&Path) -> bool>,
+    /// Judges each member that was opened, before it is read. A refused one
+    /// counts as unreadable.
+    pub check_opened: Option<CheckOpened>,
     /// Tells a folder in which the walk must not open ignore files, also when
     /// that holds only for a folder directly in it: the walker opens them as
     /// soon as it finds a folder. The walk stays out of such a folder. When the
@@ -89,6 +96,8 @@ impl Default for ScanPolicy {
             .map(String::from)
             .to_vec(),
             skip_file: None,
+            skip_dir: None,
+            check_opened: None,
             leaves_ignore_files: None,
             threads: 0,
         }
@@ -400,6 +409,11 @@ fn walk_records(
             source,
         });
     }
+    // Every member is opened under the root's resolved name, and has to be there.
+    let real_root = std::fs::canonicalize(root).map_err(|source| ScanError::Walk {
+        path: root.to_path_buf(),
+        source,
+    })?;
     let common_dir = git_common_dir(root);
     let leaves_ignore_files = policy.leaves_ignore_files;
     let reads_ignore_files = !leaves_ignore_files.is_some_and(|leaves| leaves(root, true));
@@ -426,6 +440,7 @@ fn walk_records(
     let skip_names = policy.skip_names.clone();
     let skip_dirs = policy.skip_dirs.clone();
     let skip_file = policy.skip_file;
+    let skip_dir = policy.skip_dir;
     let nested_root = root.to_path_buf();
     builder.filter_entry(move |entry| {
         let name = entry.file_name();
@@ -439,6 +454,9 @@ fn walk_records(
             return false;
         }
         if !is_dir && skip_file.is_some_and(|skip| skip(entry.path())) {
+            return false;
+        }
+        if is_dir && entry.depth() > 0 && skip_dir.is_some_and(|skip| skip(entry.path())) {
             return false;
         }
         if is_dir && entry.depth() > 0 && skip_dirs.iter().any(|skip| OsStr::new(skip) == name) {
@@ -524,7 +542,18 @@ fn walk_records(
             let record = if is_link {
                 record_symlink(entry.path(), relative)
             } else {
-                record_file(entry.path(), relative, previous, policy, sink, &counters)
+                {
+                    let member = entry.path().strip_prefix(root).unwrap_or(entry.path());
+                    let real = real_root.join(member);
+                    record_file(
+                        (entry.path(), &real),
+                        relative,
+                        previous,
+                        policy,
+                        sink,
+                        &counters,
+                    )
+                }
             };
             if let Some(record) = record {
                 records
@@ -570,9 +599,10 @@ impl Counters {
     }
 }
 
-/// The record of one file, or `None` when it vanished during the scan.
+/// The record of one file, or `None` when it vanished during the scan. `real`
+/// is where the file is unless a folder on the way was replaced.
 fn record_file(
-    path: &Path,
+    (path, real): (&Path, &Path),
     relative: Vec<u8>,
     previous: Option<&PathRecord>,
     policy: &ScanPolicy,
@@ -619,7 +649,7 @@ fn record_file(
         SizeClass::Indexed | SizeClass::Unread => policy.max_indexed_len,
     }
     .min(policy.file_limit(&relative));
-    let Ok(bytes) = read_bounded(path, limit) else {
+    let Ok(bytes) = read_bounded(real, limit, policy.check_opened) else {
         return Some(unreadable(relative, stat, counters));
     };
     counters.read.fetch_add(1, Ordering::Relaxed);
@@ -719,8 +749,12 @@ fn unreadable(relative: Vec<u8>, stat: StatEvidence, counters: &Counters) -> Pat
 }
 
 /// Reads at most `limit` bytes; `None` when the file holds more.
-fn read_bounded(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
-    let file = File::open(path)?;
+fn read_bounded(
+    real: &Path,
+    limit: u64,
+    check: Option<CheckOpened>,
+) -> io::Result<Option<Vec<u8>>> {
+    let file = member_file::open(real, check)?;
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
@@ -946,6 +980,62 @@ mod tests {
     /// One step of a path-scan test: what it changes on disk, the paths a
     /// watcher would report, and the paths whose record must change.
     type Step<'a> = (Box<dyn Fn() + 'a>, Vec<&'a str>, Vec<&'a str>);
+
+    #[test]
+    fn walk_skips_marker_folders_named_by_policy_without_entering_them() {
+        fn is_test_marker(path: &Path) -> bool {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".aft-marker-"))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let marker = root.join(".aft-marker-1");
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::write(marker.join("trap.txt"), b"not a member").unwrap();
+        let ordinary = root.join("src");
+        std::fs::create_dir(&ordinary).unwrap();
+        std::fs::write(ordinary.join("kept.txt"), b"member").unwrap();
+
+        let policy = ScanPolicy {
+            skip_dir: Some(is_test_marker),
+            ..ScanPolicy::default()
+        };
+        let sink = Collect::default();
+        let state = scan(root, &policy, None, &sink).unwrap().state;
+        assert_eq!(paths(&state), vec!["src/kept.txt".to_string()]);
+        assert_eq!(sink.calls.load(Ordering::Relaxed), 1);
+        assert!(state.skipped_directories().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_replaced_after_the_walk_found_its_file_adds_no_outside_content() {
+        // The walk asks about each file before the scan opens it.
+        fn replace_folder(file: &Path) -> bool {
+            let folder = file.parent().unwrap();
+            let base = folder.parent().unwrap().parent().unwrap();
+            if file.ends_with("folder/file.txt") {
+                std::fs::rename(folder, base.join("kept")).unwrap();
+                std::os::unix::fs::symlink(base.join("outside"), folder).unwrap();
+            }
+            false
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        for (folder, text) in [("root/folder", "inside"), ("outside", "outside")] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+            std::fs::write(dir.path().join(folder).join("file.txt"), text).unwrap();
+        }
+        let sink = Collect::default();
+        let policy = ScanPolicy {
+            skip_file: Some(replace_folder),
+            ..ScanPolicy::default()
+        };
+        let state = scan(&root, &policy, None, &sink).unwrap().state;
+        assert!(root.join("folder").is_symlink());
+        assert_eq!(state.paths()[0].kind, PathKind::Unreadable);
+        assert_eq!(sink.calls.load(Ordering::Relaxed), 0);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

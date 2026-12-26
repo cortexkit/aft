@@ -1,6 +1,6 @@
 {
   "source": "crates/aft/tests/fixtures/config_parity/*/expected.json",
-  "gate": "cargo test -p agent-file-tools --test integration config_resolver_matches_typescript_golden_fixtures",
+  "gate": "cargo test --features test-hooks -p agent-file-tools --test integration config_parity",
   "count": 81,
   "fixture_ids": [
     "pi_active_harness_ignored_auto_update_hardening",

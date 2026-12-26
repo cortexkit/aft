@@ -161,6 +161,36 @@ pub fn path_names_memory() -> MemoryEstimate {
     memory.count("entries", names.names)
 }
 
+/// The parts of the checkouts' per-file lists that equal lists share: where
+/// each file's stored graph is, its chunks with a vector, and its symbols. The
+/// checkouts' own rows count only where those parts are. The members that
+/// meaning searches prepared last are counted here too.
+pub fn file_lists_memory() -> MemoryEstimate {
+    let graph = super::graph_store::file_lists_memory();
+    let vectors = super::vectors::member_lists_memory();
+    let symbols = crate::parser::settled_symbols::memory();
+    let busy = [graph.is_none(), vectors.is_none(), symbols.is_none()];
+    let (members, prepared) = vectors.unwrap_or_default();
+    let lists = [
+        graph.unwrap_or_default(),
+        members,
+        symbols.unwrap_or_default(),
+    ];
+    let bytes = lists.iter().map(|list| list.bytes).sum::<usize>() + prepared;
+    let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+    let memory = if busy.contains(&true) {
+        MemoryEstimate::partial(bytes).gap("lists_busy")
+    } else {
+        MemoryEstimate::estimated(bytes)
+    };
+    memory
+        .count("entries", lists.iter().map(|list| list.blocks).sum())
+        .count("graph_bytes", lists[0].bytes)
+        .count("vector_bytes", lists[1].bytes)
+        .count("symbol_bytes", lists[2].bytes)
+        .count("prepared_member_bytes", prepared)
+}
+
 /// What meaning search finds a repository's vectors by, shared by every
 /// checkout that reads the same segments. The checkouts' own rows leave it
 /// out.

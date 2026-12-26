@@ -278,7 +278,8 @@ impl Probe {
             return None;
         }
         self.charge_metadata_op()?;
-        let file = crate::project_content::open(config).ok()?;
+        let file =
+            aft_base::call_places::for_itself(|| crate::project_content::open(config)).ok()?;
         let mut source = Vec::new();
         // A file can grow between metadata collection and the read.
         file.take(limit as u64 + 1).read_to_end(&mut source).ok()?;

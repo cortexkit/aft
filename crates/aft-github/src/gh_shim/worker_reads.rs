@@ -28,8 +28,6 @@ pub(super) const TUPLES: &[&str] = &[
     "search issues",
 ];
 
-const REPLY_BYTES: usize = 1024 * 1024;
-
 #[derive(Clone, Debug, PartialEq)]
 enum ReadRequest {
     Get {

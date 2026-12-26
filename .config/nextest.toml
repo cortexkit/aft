@@ -110,6 +110,15 @@ threads-required = 'num-test-threads'
 # start of a run every thread is free, so nothing waits.
 priority = 100
 
+# A source guard parses AFT's own source files and finds the same on every
+# platform, so only Linux runs it. A guard joins by its name: put
+# `source_guard` into the name of the test or its module. Leave the words out
+# if what the test finds depends on the platform it runs on.
+# `--ignore-default-filter` runs the guards anywhere.
+[[profile.default.overrides]]
+platform = 'cfg(not(target_os = "linux"))'
+default-filter = 'not test(/source_guard/)'
+
 # One test (about 250 s on macOS and 280 s on Windows CI runners) is longer
 # than every other test in its hash shard combined. Started late, it runs on
 # alone after the rest finish, so its shard ends minutes after the others.

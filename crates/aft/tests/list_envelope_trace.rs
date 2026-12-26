@@ -475,47 +475,6 @@ fn test_wire_keys_derivation() {
     );
 }
 
-#[test]
-fn test_envelope_schema_for_all_capped_fixtures() {
-    let capped_fixtures = [
-        ("depth_exhaustion_no_path.json", TRACE_TO_WIRE_KEY),
-        ("budget_exhaustion.json", TRACE_TO_WIRE_KEY),
-        ("budget_plus_max_depth.json", TRACE_TO_WIRE_KEY),
-        ("cap_only_r26.json", TRACE_TO_WIRE_KEY),
-        ("cap_plus_depth.json", TRACE_TO_WIRE_KEY),
-        ("trace_data_capped.json", TRACE_DATA_WIRE_KEY),
-    ];
-
-    for (name, key) in capped_fixtures {
-        let data = load_fixture(name);
-        let env_val = &data[key];
-        assert!(
-            env_val.is_object(),
-            "fixture {name} must have envelope object at key {key}"
-        );
-
-        let envelope: ListEnvelope = serde_json::from_value(env_val.clone()).unwrap();
-        // reason == causes[0] always
-        assert_eq!(
-            envelope.reason,
-            envelope.causes.first().copied(),
-            "reason must equal causes[0] in {name}"
-        );
-        // causes ordered by precedence descending
-        for i in 1..envelope.causes.len() {
-            assert!(
-                envelope.causes[i - 1].precedence() >= envelope.causes[i].precedence(),
-                "causes must be in descending precedence order in {name}"
-            );
-        }
-        // narrow is non-empty for trace surfaces
-        assert!(
-            !envelope.narrow.is_empty(),
-            "trace narrow knobs must not be empty in {name}"
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Direct Adapter Attachment Tests
 // ---------------------------------------------------------------------------

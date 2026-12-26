@@ -3,8 +3,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -318,6 +320,48 @@ describe("startLiveConfigReload", () => {
 
     expect(h.config().bash).toMatchObject({ watch_sync_max_ms: 120_000 });
     expect(h.errors).toEqual([]);
+  });
+
+  test("a tier that reads its config from another path has not lost it", () => {
+    const user = "/cfg/user/aft.jsonc";
+    const oldUser = "/cfg/old-user/aft.jsonc";
+    const current = "/project/.cortexkit/aft.jsonc";
+    const legacy = "/project/.pi/aft.jsonc";
+    let config: TestConfig = { bash: { watch_sync_max_ms: 1_000 } };
+    let sources = [oldUser, legacy];
+    const errors: string[] = [];
+    const reload = startLiveConfigReload<TestConfig>({
+      paths: [user, current],
+      projectPath: current,
+      projectReadPaths: [current, legacy],
+      load: () => ({
+        ok: true,
+        config: { bash: { watch_sync_max_ms: 2_000 } },
+        sources,
+        projectText: sources.some((path) => path !== user && path !== oldUser) ? "{}" : null,
+      }),
+      initialSources: sources,
+      initialProjectText: "{}",
+      keys: KEYS,
+      getConfig: () => config,
+      setConfig: (next) => {
+        config = next;
+      },
+      log: () => {},
+      reportError: (message) => errors.push(message),
+      watch: false,
+    });
+
+    sources = [user, current];
+    expect(reload.reload()?.applied).toEqual(["bash.watch_sync_max_ms"]);
+    expect(errors).toEqual([]);
+
+    // The project config never stands in for a deleted user config.
+    sources = [current];
+    expect(reload.reload()).toBeNull();
+    expect(errors).toEqual([`AFT config at ${user} was deleted. ${CONFIG_LIVE_KEEP_NOTE}`]);
+    sources = [user];
+    expect(reload.reload()).not.toBeNull();
   });
 
   test("a file absent at startup may appear later", () => {
@@ -818,6 +862,97 @@ describe("startLiveConfigReload accepted texts", () => {
       stop();
     }
   });
+
+  test("a watched file that the load did not read is not loaded for again", async () => {
+    const dir = tempDir();
+    const read = join(dir, "read.jsonc");
+    const unread = join(dir, "unread.jsonc");
+    writeFileSync(read, "{}");
+    writeFileSync(unread, "{}");
+    let emit!: () => void;
+    let calls = 0;
+    const stop = watchAftConfigFiles({
+      paths: [read, unread],
+      debounceMs: 1,
+      checkAtStart: true,
+      initialTexts: { [read]: "{}" },
+      watchImpl: ((_path: string, _options: unknown, callback: () => void) => {
+        emit = callback;
+        return { close() {}, on() {} };
+      }) as unknown as typeof import("node:fs").watch,
+      onChange: () => {
+        calls += 1;
+        return new Map([[read, "{}"]]);
+      },
+    });
+    try {
+      expect(calls).toBe(1);
+      emit();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(calls).toBe(1);
+      writeFileSync(unread, '{ "format_on_edit": true }');
+      emit();
+      await waitUntil(() => calls === 2, "the edit of the unread file");
+    } finally {
+      stop();
+    }
+  });
+});
+
+describe("startLiveConfigReload with a project file at an older place", () => {
+  test("a file that disappears there and comes back is followed", async () => {
+    const project = tempDir();
+    const shared = join(project, ".cortexkit", "aft.jsonc");
+    const folder = join(project, ".opencode");
+    const old = join(folder, "aft.jsonc");
+    const write = (watchMs: number) => {
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(old, JSON.stringify({ bash: { watch_sync_max_ms: watchMs } }));
+    };
+    const load = () => {
+      const path = [shared, old].find((path) => existsSync(path));
+      const text = path === undefined ? null : readFileSync(path, "utf8");
+      const texts: Record<string, string> = {};
+      if (path !== undefined && text !== null) texts[path] = text;
+      return {
+        ok: true as const,
+        config: JSON.parse(text ?? "{}") as TestConfig,
+        sources: path === undefined ? [] : [path],
+        projectText: text,
+        texts,
+      };
+    };
+    write(5_000);
+    const initial = load();
+    let config: TestConfig = initial.config;
+    const reload = startLiveConfigReload<TestConfig>({
+      paths: [shared],
+      projectPath: shared,
+      projectReadPaths: [shared, old],
+      load,
+      initialSources: initial.sources,
+      initialProjectText: initial.projectText,
+      initialTexts: initial.texts,
+      keys: KEYS,
+      getConfig: () => config,
+      setConfig: (next) => {
+        config = next;
+      },
+      log: () => {},
+      reportError: () => {},
+      debounceMs: 20,
+    });
+    const watchMs = () => resolveBash(config).watch_sync_max_ms;
+    try {
+      // As when switching to a branch without the file, and back.
+      rmSync(folder, { recursive: true });
+      await waitUntil(() => watchMs() === 120_000, "the removal was applied");
+      write(7_000);
+      await waitUntil(() => watchMs() === 7_000, "the returned file was applied");
+    } finally {
+      reload.stop();
+    }
+  }, 15_000);
 });
 
 describe("watchAftConfigFiles registration and retries", () => {

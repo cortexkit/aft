@@ -2101,7 +2101,7 @@ fn restricted_checkpoint_creation_preserves_in_root_final_symlink() {
     assert_eq!(paths["success"], true, "checkpoint paths: {paths:?}");
     assert_eq!(
         paths["paths"],
-        serde_json::json!([link.display().to_string()])
+        serde_json::json!([link.display().to_string(), target.display().to_string()])
     );
 
     fs::remove_file(&link).unwrap();
@@ -2120,7 +2120,7 @@ fn restricted_checkpoint_creation_preserves_in_root_final_symlink() {
         fs::read_link(&link).unwrap(),
         std::path::Path::new("target.txt")
     );
-    assert_eq!(fs::read_to_string(&target).unwrap(), "modified-target");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "checkpoint-target");
 
     let status = aft.shutdown();
     assert!(status.success());
@@ -2215,7 +2215,7 @@ fn checkpoint_regular_file_keys_and_restores_identically_when_restricted() {
 
 #[cfg(unix)]
 #[test]
-fn restricted_checkpoint_creation_preserves_external_target_symlink() {
+fn restricted_checkpoint_creation_refuses_a_link_to_an_external_file() {
     let container = tempfile::tempdir().unwrap();
     let root = container.path().join("project");
     let outside = container.path().join("external.txt");
@@ -2236,32 +2236,16 @@ fn restricted_checkpoint_creation_preserves_external_target_symlink() {
         }))
         .unwrap(),
     );
-    assert_eq!(create["success"], true, "checkpoint: {create:?}");
+    assert_eq!(create["success"], false, "checkpoint: {create:?}");
+    assert_eq!(create["code"], "path_outside_root");
     assert_eq!(fs::read_to_string(&outside).unwrap(), "external-original");
 
+    // The link alone would not bring back the text, so nothing is saved.
     let paths = aft.send(
         r#"{"id":"paths-external-link","command":"checkpoint_paths","name":"external-link"}"#,
     );
-    assert_eq!(paths["success"], true, "checkpoint paths: {paths:?}");
-    assert_eq!(
-        paths["paths"],
-        serde_json::json!([link.display().to_string()])
-    );
-
-    fs::remove_file(&link).unwrap();
-    fs::write(&link, "replacement-file").unwrap();
-    fs::write(&outside, "external-modified").unwrap();
-
-    let restore = aft.send(
-        r#"{"id":"restore-external-link","command":"restore_checkpoint","name":"external-link"}"#,
-    );
-    assert_eq!(restore["success"], true, "restore: {restore:?}");
-    assert!(fs::symlink_metadata(&link)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    assert_eq!(fs::read_link(&link).unwrap(), outside);
-    assert_eq!(fs::read_to_string(&outside).unwrap(), "external-modified");
+    assert_eq!(paths["success"], false, "checkpoint paths: {paths:?}");
+    assert_eq!(paths["code"], "checkpoint_not_found");
 
     let status = aft.shutdown();
     assert!(status.success());

@@ -159,7 +159,7 @@ fn bash_admission_maps_legacy_pins_to_their_old_major_and_refuses_them() {
 fn bash_admission_only_relaxes_the_advertised_description_requirement() {
     let served = head_tool("bash");
     for tool in [&served.catalog, served.with_runon.as_ref().unwrap()] {
-        assert_eq!(tool.version, Some(ToolVersion::new(3, 1, 0)));
+        assert_eq!(tool.version, Some(ToolVersion::new(3, 1, 1)));
         assert_eq!(
             tool.input_schema["required"],
             json!(["command", "description"])
@@ -270,6 +270,15 @@ fn tp2_same_major_uses_the_current_schema_and_existing_argument_refusals() {
         .message
         .starts_with("Argument \"futureArgument\" is not in the served schema."));
     assert_eq!(error.detail, Some(json!({"field":"futureArgument"})));
+
+    // This version's own catalog doesn't have it either, so a call made from
+    // that one sent it by mistake.
+    call.schema_pin = Some(
+        ToolMajorPin::new("read", &current.schema_digest, 1)
+            .encode()
+            .unwrap(),
+    );
+    assert_eq!(admit(&call).unwrap(), CallerRole::Head);
 }
 
 #[test]
@@ -394,7 +403,7 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
         }
     }
     assert_eq!(names, VERSIONS.iter().map(|(name, _)| *name).collect());
-    for pin in crate::subc::tool_views::SHIPPED.keys() {
+    for pin in crate::subc::tool_views::legacy_pins() {
         assert!(legacy_admission_major(pin).is_some(), "{pin}");
     }
     for digest in [BASH_V2_LOCAL, BASH_V2_REMOTE] {

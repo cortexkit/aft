@@ -636,11 +636,10 @@ fn placeholder_tool_call(aft: &mut AftProcess, id: &str, name: &str, arguments: 
 }
 
 // Replays a `read` call recorded from a model that fills every property:
-// the line range is inverted, and offset/limit carry their own values. It
-// used to come back as an empty SUCCESS, and a reader concluded code "was not
-// there" that sat in exactly those lines. It must now be refused by name.
+// the line range is inverted, and offset/limit carry their own values. The end
+// line is a count then. An empty success would read as "those lines are empty".
 #[test]
-fn tool_call_read_refuses_recorded_inverted_range() {
+fn tool_call_read_takes_a_recorded_inverted_range_as_a_count() {
     let dir = tempfile::tempdir().expect("temp project");
     let root = dir.path();
     let content = (1..=300).map(|n| format!("line {n}\n")).collect::<String>();
@@ -662,15 +661,17 @@ fn tool_call_read_refuses_recorded_inverted_range() {
             "limit": 70
         }),
     );
-    assert_eq!(response["success"], false, "{response:#}");
-    assert_eq!(response["code"], "invalid_range", "{response:#}");
-    let message = response["message"].as_str().unwrap_or_default();
+    assert_eq!(response["success"], true, "{response:#}");
+    let text = response["text"].as_str().unwrap_or_default();
     assert!(
-        message.contains("startLine 245 is after endLine 145"),
+        text.starts_with(
+            "endLine 145 is before startLine 245, so these are 145 lines from line 245.\n"
+        ) && text.contains("245: line 245")
+            && text.contains("300: line 300"),
         "{response:#}"
     );
 
-    // A start past the last line is refused the same way.
+    // A start past the last line stays refused.
     let response = placeholder_tool_call(
         &mut aft,
         "read-past-end",

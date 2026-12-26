@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::context::AppContext;
+use crate::edit::mutation::set_before_last_look;
 use crate::executor::Lane;
 use crate::parser::TreeSitterProvider;
 use crate::path_identity::ProjectRootId;
@@ -347,6 +348,97 @@ fn stale_write_binary_original_is_also_observed() {
     assert_eq!(reply.data["code"], "file_changed_since_read", "{reply:?}");
     assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xaa]);
     assert!(ctx.backup().lock().history(req.session(), &path).is_empty());
+}
+
+/// Saves `text` at `path` when the new content is ready in a temporary file and
+/// is about to take the file's place.
+struct SaveAtLastLook(std::path::PathBuf);
+
+impl SaveAtLastLook {
+    fn new(path: &Path, text: &'static str) -> Self {
+        let saved = path.to_path_buf();
+        set_before_last_look(
+            path,
+            Some(Arc::new(move || std::fs::write(&saved, text).unwrap())),
+        );
+        Self(path.to_path_buf())
+    }
+}
+
+impl Drop for SaveAtLastLook {
+    fn drop(&mut self) {
+        set_before_last_look(&self.0, None);
+    }
+}
+
+#[test]
+fn stale_write_keeps_a_save_made_right_before_the_replacement() {
+    const SAVED: &str = "// external winner\n";
+    for tool in [Tool::Edit, Tool::Write, Tool::Batch, Tool::Symbol] {
+        for existed in [true, false] {
+            if !existed && !matches!(tool, Tool::Write) {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let path = root.join("last-look.ts");
+            if existed {
+                std::fs::write(&path, ORIGINAL).unwrap();
+            }
+            let ctx = context(&root);
+            let _save = SaveAtLastLook::new(&path, SAVED);
+            let req = request(tool, &path, 2);
+            let reply = run(&req, &ctx);
+            assert_eq!(
+                reply.data["code"], "file_changed_since_read",
+                "{tool:?}: {reply:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), SAVED, "{tool:?}");
+            assert!(ctx.backup().lock().history(req.session(), &path).is_empty());
+        }
+    }
+}
+
+/// The hunks of the other files still apply, and the reply says why this one
+/// didn't.
+#[test]
+fn stale_write_patch_keeps_a_save_made_right_before_the_replacement() {
+    const SAVED: &str = "// external winner\n";
+    for add in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let first = root.join("a.ts");
+        let saved = root.join("b.ts");
+        std::fs::write(&first, ORIGINAL).unwrap();
+        let change = "@@\n-export const value = 1;\n+export const value = 2;\n";
+        let second = if add {
+            format!("*** Add File: {}\n+// mine\n", saved.display())
+        } else {
+            std::fs::write(&saved, ORIGINAL).unwrap();
+            format!("*** Update File: {}\n{change}", saved.display())
+        };
+        let ctx = context(&root);
+        let _save = SaveAtLastLook::new(&saved, SAVED);
+        let req: RawRequest = serde_json::from_value(json!({
+            "id": "patch-last-look", "command": "apply_patch", "session_id": "patch-last-look",
+            "patch_text": format!("*** Begin Patch\n*** Update File: {}\n{change}{second}*** End Patch", first.display()),
+        }))
+        .unwrap();
+        let reply = run(&req, &ctx);
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), SAVED, "{reply:?}");
+        assert_ne!(std::fs::read_to_string(&first).unwrap(), ORIGINAL);
+        assert_eq!(reply.data["partial"], true, "{reply:?}");
+        let error = reply.data["failures"][0]["error"].as_str().unwrap();
+        assert!(
+            error.ends_with("b.ts changed on disk after this call read it; nothing was written. Read the file again and retry."),
+            "{reply:?}"
+        );
+        assert!(ctx
+            .backup()
+            .lock()
+            .history(req.session(), &saved)
+            .is_empty());
+    }
 }
 
 fn replace_at_check(path: &Path, text: &'static str) -> Hook {

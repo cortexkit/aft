@@ -811,6 +811,7 @@ impl<'s> EdgeView<'s> {
 #[cfg(test)]
 thread_local! {
     pub(super) static EDGE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static NODE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl FileSlice {
@@ -828,6 +829,8 @@ impl FileSlice {
 
     /// The surviving symbols, in the order they were inserted.
     pub(crate) fn nodes(&self) -> impl ExactSizeIterator<Item = NodeView<'_>> + '_ {
+        #[cfg(test)]
+        NODE_WALKS.with(|walks| walks.set(walks.get() + 1));
         (0..self.nodes.name.len()).map(|index| NodeView { slice: self, index })
     }
 

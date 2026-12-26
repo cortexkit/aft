@@ -6,12 +6,17 @@
 // server, and fall back to discovery as soon as it is not.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { __resetRpcRedirectsForTest, AftRpcClient } from "../shared/rpc-client.js";
+import {
+  __recordRpcRedirectForTest,
+  __resetRpcRedirectsForTest,
+  AftRpcClient,
+} from "../shared/rpc-client.js";
 import { __resetRpcNotificationsForTest } from "../shared/rpc-notifications.js";
 import { AftRpcServer } from "../shared/rpc-server.js";
+import { rpcPortFileDir } from "../shared/rpc-utils.js";
 
 const tempRoots = new Set<string>();
 const servers = new Set<AftRpcServer>();
@@ -119,5 +124,91 @@ describe("AftRpcClient endpoint reuse", () => {
     await startServer(storageDir, projectDir, () => ({ success: true, cache_role: "second" }));
 
     expect((await client.call<Record<string, unknown>>("status", {})).cache_role).toBe("second");
+  });
+});
+
+describe("AftRpcClient.resolveEndpoint", () => {
+  /** Port files of live servers, newest first, and the health answer of each. */
+  function project(
+    root: string,
+    name: string,
+    health: ("healthy" | "silent" | "other-process")[],
+    firstPort: number,
+  ): string {
+    const directory = join(root, name);
+    const ports = rpcPortFileDir(join(root, "storage"), directory);
+    mkdirSync(ports, { recursive: true });
+    health.forEach((answer, index) => {
+      const port = firstPort + index;
+      answers.set(port, answer);
+      writeFileSync(
+        join(ports, `${port}.json`),
+        JSON.stringify({
+          port,
+          token: `token-${port}`,
+          pid: process.pid,
+          started_at: 1_000 - index,
+        }),
+      );
+    });
+    return directory;
+  }
+
+  const answers = new Map<number, string>();
+  let asked: number[] = [];
+
+  function setup(): { root: string; storageDir: string } {
+    const root = mkdtempSync(join(tmpdir(), "aft-rpc-endpoint-"));
+    tempRoots.add(root);
+    answers.clear();
+    asked = [];
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const port = Number(new URL(String(input)).port);
+      asked.push(port);
+      if (answers.get(port) === "silent") {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+      }
+      const pid = answers.get(port) === "healthy" ? process.pid : process.pid + 1;
+      return new Response(JSON.stringify({ pid }));
+    }) as typeof fetch;
+    return { root, storageDir: join(root, "storage") };
+  }
+
+  test("a healthy newest server is used without asking the older ones", async () => {
+    const { root, storageDir } = setup();
+    const directory = project(root, "project", ["healthy", "silent", "silent"], 41_001);
+    const endpoint = await new AftRpcClient(storageDir, directory).resolveEndpoint();
+    expect(endpoint).toEqual({ port: 41_001, token: "token-41001" });
+    expect(asked).toEqual([41_001]);
+  });
+
+  test("a newest port that another process answers falls through to the next server", async () => {
+    const { root, storageDir } = setup();
+    const directory = project(root, "project", ["other-process", "healthy", "silent"], 41_011);
+    const endpoint = await new AftRpcClient(storageDir, directory).resolveEndpoint();
+    expect(endpoint?.port).toBe(41_012);
+    expect(asked).toEqual([41_011, 41_012]);
+  });
+
+  test("a redirect asks only the newest server of the target", async () => {
+    const { root, storageDir } = setup();
+    const directory = project(root, "project", ["healthy"], 41_021);
+    const target = project(root, "target", ["healthy", "silent"], 41_031);
+    __recordRpcRedirectForTest(directory, target);
+    const endpoint = await new AftRpcClient(storageDir, directory).resolveEndpoint();
+    expect(endpoint?.port).toBe(41_031);
+    expect(asked).toEqual([41_031]);
+  });
+
+  test("an abort ends the wait for a server that does not answer", async () => {
+    const { root, storageDir } = setup();
+    const directory = project(root, "project", ["silent", "healthy"], 41_041);
+    const controller = new AbortController();
+    const resolving = new AftRpcClient(storageDir, directory).resolveEndpoint(controller.signal);
+    controller.abort(new Error("closed"));
+    await expect(resolving).rejects.toThrow("closed");
+    expect(asked).toEqual([41_041]);
   });
 });

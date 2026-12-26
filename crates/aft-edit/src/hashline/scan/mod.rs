@@ -10,12 +10,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{File, Metadata};
+use std::fs::Metadata;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub use crate::hashline::oracle::{normalize_for_tag, tag_for};
+
+mod line_set;
+mod line_slices;
+pub use line_set::LineSet;
+pub(crate) use line_slices::{LineSlice, LineSlices};
 
 /// The maximum size of a read for which callers may choose to publish a
 /// taggable snapshot.  The scanner itself does not enforce this policy: the
@@ -69,6 +74,8 @@ pub type RawLine = RawLineRecord;
 
 impl RawLineRecord {
     pub fn new(content: Vec<u8>, terminator: TerminatorKind) -> Self {
+        #[cfg(test)]
+        RECORDS_BUILT.with(|count| count.set(count.get() + 1));
         Self {
             content,
             terminator,
@@ -122,7 +129,7 @@ impl RetainedLine {
 pub struct CoverageInput {
     /// Requested absolute 1-based rows.  Rows outside the file remain
     /// requested but are not seen or eligible.
-    pub requested_lines: BTreeSet<usize>,
+    pub requested_lines: LineSet,
     /// Retain every complete record encountered by the scan.
     pub retain_all: bool,
 }
@@ -136,14 +143,14 @@ impl Default for CoverageInput {
 impl CoverageInput {
     pub fn none() -> Self {
         Self {
-            requested_lines: BTreeSet::new(),
+            requested_lines: LineSet::default(),
             retain_all: false,
         }
     }
 
     pub fn whole_file() -> Self {
         Self {
-            requested_lines: BTreeSet::new(),
+            requested_lines: LineSet::default(),
             retain_all: true,
         }
     }
@@ -163,17 +170,14 @@ impl CoverageInput {
     }
 
     pub fn range(first: usize, last: usize) -> Self {
-        if first > last {
-            return Self::none();
-        }
         Self {
-            requested_lines: (first..=last).collect(),
+            requested_lines: LineSet::range(first, last),
             retain_all: false,
         }
     }
 
     pub fn retains(&self, line_number: usize) -> bool {
-        self.retain_all || self.requested_lines.contains(&line_number)
+        self.retain_all || self.requested_lines.contains(line_number)
     }
 
     pub fn is_whole_file(&self) -> bool {
@@ -328,7 +332,7 @@ impl ScanRequest {
 /// retained; `scanned_line_count` alone never grants eligibility.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScanCoverage {
-    pub requested_lines: BTreeSet<usize>,
+    pub requested_lines: LineSet,
     pub retain_all: bool,
     pub retained_lines: BTreeSet<usize>,
     pub seen_lines: BTreeSet<usize>,
@@ -405,6 +409,31 @@ impl Snapshot {
 
     pub fn verify_record(&self, line_number: usize, expected: &RawLineRecord) -> bool {
         self.raw_record(line_number) == Some(expected)
+    }
+
+    /// Keep records of `lines`, which must come in order from the bytes this
+    /// snapshot was made of. They become its only seen lines.
+    pub(crate) fn see_only<'a>(&mut self, lines: impl Iterator<Item = LineSlice<'a>>) {
+        self.records.clear();
+        self.retained_lines.clear();
+        for line in lines {
+            let record = RawLineRecord::new(line.content.to_vec(), line.terminator);
+            self.records.insert(line.line_number, record.clone());
+            self.retained_lines.insert(
+                line.line_number,
+                RetainedLine {
+                    line_number: line.line_number,
+                    record,
+                    byte_start: line.byte_start,
+                    byte_end: line.byte_end,
+                },
+            );
+        }
+        let seen: BTreeSet<usize> = self.records.keys().copied().collect();
+        self.boundary.first_seen = seen.first().copied();
+        self.boundary.last_seen = seen.last().copied();
+        self.coverage.retained_lines = seen.clone();
+        self.coverage.seen_lines = seen;
     }
 }
 
@@ -516,6 +545,15 @@ impl ForwardScanner {
         for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
             consumed += segment.len() as u64;
             if segment.ends_with(b"\n") {
+                self.scanned_line_count += 1;
+                let line_number = self.next_line_number;
+                self.next_line_number += 1;
+                let byte_end = chunk_start + consumed;
+                if !self.request.coverage.retains(line_number) {
+                    self.current_line.clear();
+                    self.current_line_start = byte_end;
+                    continue;
+                }
                 self.current_line
                     .extend_from_slice(&segment[..segment.len() - 1]);
                 let mut content = std::mem::take(&mut self.current_line);
@@ -525,10 +563,6 @@ impl ForwardScanner {
                 } else {
                     TerminatorKind::Lf
                 };
-                self.scanned_line_count += 1;
-                let line_number = self.next_line_number;
-                self.next_line_number += 1;
-                let byte_end = chunk_start + consumed;
                 self.retain_line_if_requested(
                     line_number,
                     RawLineRecord::new(content, terminator),
@@ -552,8 +586,16 @@ impl ForwardScanner {
         self.finished
     }
 
-    /// Finish the one forward scan and publish its complete snapshot.
+    /// Finish the one forward scan and publish its complete snapshot. The
+    /// scanner keeps a copy of it for [`Self::published_snapshot`].
     pub fn finish(&mut self) -> Result<ScanResult, ScanError> {
+        let result = self.finish_scan()?;
+        self.published = result.snapshot.clone();
+        Ok(result)
+    }
+
+    /// [`Self::finish`] for a scanner that is dropped afterwards.
+    fn finish_scan(&mut self) -> Result<ScanResult, ScanError> {
         if self.finished {
             return Err(ScanError::AlreadyFinished);
         }
@@ -563,12 +605,14 @@ impl ForwardScanner {
             let line_number = self.next_line_number;
             let byte_end = self.raw_bytes.len() as u64;
             let content = std::mem::take(&mut self.current_line);
-            self.retain_line_if_requested(
-                line_number,
-                RawLineRecord::new(content, TerminatorKind::None),
-                self.current_line_start,
-                byte_end,
-            );
+            if self.request.coverage.retains(line_number) {
+                self.retain_line_if_requested(
+                    line_number,
+                    RawLineRecord::new(content, TerminatorKind::None),
+                    self.current_line_start,
+                    byte_end,
+                );
+            }
         }
 
         self.finished = true;
@@ -598,11 +642,7 @@ impl ForwardScanner {
             .iter()
             .map(|(&line_number, retained)| (line_number, retained.record.clone()))
             .collect();
-        let normalized_bytes = normalize_for_tag(&self.raw_bytes);
-        let tag = format!(
-            "{:04X}",
-            crate::hashline::oracle::xxhash32_seed_zero(&normalized_bytes) & 0xFFFF
-        );
+        let (normalized_bytes, tag) = normalize_and_tag(&self.raw_bytes);
         let mut capture_provenance = self.capture_provenance.clone();
         capture_provenance.byte_len = Some(self.raw_bytes.len() as u64);
         let snapshot = Snapshot {
@@ -620,7 +660,6 @@ impl ForwardScanner {
         // A finished scanner never consumes its buffers again. Release the raw
         // copy before retaining the API's published snapshot and returned value.
         self.raw_bytes = Vec::new();
-        self.published = Some(snapshot.clone());
         Ok(ScanResult {
             snapshot: Some(snapshot),
             coverage,
@@ -653,6 +692,8 @@ impl ForwardScanner {
 #[cfg(test)]
 thread_local! {
     static SCANNER_BYTE_PUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Line records made from scanned bytes on this thread.
+    pub(super) static RECORDS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Scan a reader once, to EOF, while retaining only the requested coverage.
@@ -677,7 +718,61 @@ pub fn scan_reader_with_provenance<R: Read>(
         }
         scanner.push(&buffer[..read])?;
     }
-    scanner.finish()
+    scanner.finish_scan()
+}
+
+/// How many lines a scan of `bytes` finds.
+pub fn count_lines(bytes: &[u8]) -> usize {
+    let terminated = bytes.iter().filter(|byte| **byte == b'\n').count();
+    terminated + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
+}
+
+fn normalize_and_tag(bytes: &[u8]) -> (Vec<u8>, String) {
+    let normalized_bytes = normalize_for_tag(bytes);
+    let tag = format!(
+        "{:04X}",
+        crate::hashline::oracle::xxhash32_seed_zero(&normalized_bytes) & 0xFFFF
+    );
+    (normalized_bytes, tag)
+}
+
+/// The snapshot a scan of `bytes` gives, but with no line seen yet.
+///
+/// Which of the requested lines a reply can show depends on its size limit,
+/// and rendering them needs the tag first. A reader therefore renders from
+/// [`LineSlices`] and adds the shown lines with [`Snapshot::see_only`], so a
+/// request for a million lines makes no record of those the reply leaves out.
+pub(crate) fn scan_bytes_without_lines(bytes: &[u8], request: ScanRequest) -> Snapshot {
+    let (normalized_bytes, tag) = normalize_and_tag(bytes);
+    let total_lines = count_lines(bytes);
+    let byte_count = bytes.len() as u64;
+    Snapshot {
+        tag,
+        normalized_bytes,
+        records: BTreeMap::new(),
+        retained_lines: BTreeMap::new(),
+        coverage: ScanCoverage {
+            requested_lines: request.coverage.requested_lines,
+            retain_all: request.coverage.retain_all,
+            retained_lines: BTreeSet::new(),
+            seen_lines: BTreeSet::new(),
+            scanned_line_count: total_lines,
+            total_lines,
+            byte_count,
+            eof_observed: true,
+        },
+        boundary: BoundaryEvidence {
+            empty_file: bytes.is_empty(),
+            bof_observed: true,
+            eof_observed: true,
+            first_seen: None,
+            last_seen: None,
+        },
+        total_lines,
+        byte_count,
+        capture_provenance: request.provenance.clone().with_byte_len(byte_count),
+        provenance: request.provenance,
+    }
 }
 
 /// Convenience whole-file scan for in-memory bytes.
@@ -695,7 +790,7 @@ pub fn scan_bytes_with_request(bytes: &[u8], request: ScanRequest) -> ScanResult
         .push(bytes)
         .expect("a new scanner cannot be finished");
     scanner
-        .finish()
+        .finish_scan()
         .expect("a byte slice scan can finish exactly once")
 }
 
@@ -829,7 +924,7 @@ impl From<ScanError> for CaptureError {
 }
 
 fn capture_path_once(path: &Path, request: &ScanRequest) -> Result<Snapshot, CaptureError> {
-    let mut file = File::open(path)?;
+    let mut file = aft_base::call_places::open(path)?;
     let before = CaptureProvenance::from_metadata(path.to_path_buf(), &file.metadata()?);
     let result = scan_reader_with_provenance(&mut file, request.clone(), before.clone())?;
     let after_descriptor = CaptureProvenance::from_metadata(path.to_path_buf(), &file.metadata()?);
@@ -950,6 +1045,33 @@ mod tests {
                 scanner.current_line.push(byte);
             }
         }
+    }
+
+    #[test]
+    fn lines_are_counted_as_the_scan_finds_them() {
+        for bytes in [&b""[..], b"\n", b"a", b"a\n", b"a\r\nb", b"a\n\n", b"\r"] {
+            assert_eq!(
+                count_lines(bytes),
+                scan_bytes(bytes).total_lines,
+                "{bytes:?}"
+            );
+        }
+    }
+
+    /// Lines that aren't kept can still span chunks before one that is.
+    #[test]
+    fn a_kept_line_does_not_take_text_from_the_lines_before_it() {
+        let request = ScanRequest::for_lines([3]);
+        let mut scanner = ForwardScanner::new(request);
+        for chunk in ["fir", "st\nsec", "ond\r\nth", "ird\r", "\nlast"] {
+            scanner.push(chunk.as_bytes()).unwrap();
+        }
+        let snapshot = scanner.finish().unwrap().snapshot.unwrap();
+        let record = RawLineRecord::new(b"third".to_vec(), TerminatorKind::CrLf);
+        assert_eq!(snapshot.raw_record(3), Some(&record));
+        assert_eq!(snapshot.retained_line(3).unwrap().byte_start, 14);
+        assert_eq!(snapshot.retained_line(3).unwrap().byte_end, 21);
+        assert_eq!(snapshot.records.len(), 1);
     }
 
     #[test]

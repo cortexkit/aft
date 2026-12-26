@@ -12,6 +12,8 @@ use crate::context::AppContext;
 use crate::edit;
 use crate::protocol::{RawRequest, Response};
 
+use super::content_target::{language_link, validate_content_path};
+
 /// A validated edit ready to apply, carrying byte offsets into the original content.
 struct ResolvedEdit {
     byte_start: usize,
@@ -63,7 +65,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     }
 
-    let path = match ctx.validate_path(&req.id, Path::new(file)) {
+    let path = match validate_content_path(ctx, &req.id, Path::new(file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
@@ -74,6 +76,8 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
             format!("file not found: {}", file),
         );
     }
+    let link = language_link(ctx, Path::new(file), &path);
+    let language_path = link.as_deref().unwrap_or(&path);
 
     let (source, observation) = match edit::read_edit_source(&path) {
         Ok(s) => s,
@@ -95,10 +99,22 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
             edit_val,
             i,
             &req.id,
-            Some(path.as_path()),
+            Some(language_path),
         ) {
             Ok(item_edits) => resolved.extend(item_edits),
             Err(resp) => return resp,
+        }
+    }
+
+    // At EOF only the first append needs a separator from the original last
+    // line. Every append already ends in a newline; keep any leading newlines
+    // the caller actually supplied.
+    if !source.is_empty() && !source.ends_with('\n') {
+        if let Some(first_append) = resolved.iter_mut().find(|r| r.byte_start == source.len()) {
+            let separator = line_ending.as_str();
+            if !first_append.replacement.starts_with(separator) {
+                first_append.replacement.insert_str(0, separator);
+            }
         }
     }
 
@@ -111,8 +127,13 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     // changes to the same range. Compare after matching and reindentation.
     resolved.retain(|r| source.get(r.byte_start..r.byte_end) != Some(r.replacement.as_str()));
 
-    // Phase 2: Sort edits by byte_start descending (bottom-to-top) to prevent drift
-    resolved.sort_by(|a, b| b.byte_start.cmp(&a.byte_start));
+    // Phase 2: Sort edits by byte_start descending. The output is built from the
+    // other end, so sort ascending first: text inserted at one place then keeps
+    // the order of the list. An insert before a line goes in front of a
+    // replacement of that line, also if the list names it second. The two don't
+    // overlap.
+    resolved.sort_by_key(|r| (r.byte_start, r.byte_start != r.byte_end));
+    resolved.reverse();
 
     // Phase 3.5: Detect overlapping byte ranges after sort (sorted descending by byte_start)
     for i in 0..resolved.len().saturating_sub(1) {
@@ -155,7 +176,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     if source == content {
-        return edit::no_change_response(&req.id);
+        return edit::unchanged_edit_response(&req.id, file);
     }
 
     // Phase 5: Auto-backup once before applying
@@ -183,7 +204,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
         tool_policy,
         &path,
         &content,
-        edit::WriteConfig::for_target(&ctx.config()),
+        edit::WriteConfig::for_target(&ctx.config()).with_language_of(link.as_deref()),
         &req.params,
         &source,
         &observation,
@@ -205,7 +226,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     if let Some(final_content) = write_result.final_content(&path) {
-        write_result.lsp_outcome = ctx.lsp_post_write(&path, final_content, &req.params);
+        write_result.lsp_outcome = ctx.lsp_post_write(language_path, final_content, &req.params);
     }
 
     log::debug!("batch: {} edits in {}", edits.len(), file);
@@ -372,8 +393,7 @@ fn build_batch_output(
     BATCH_OUTPUT_ALLOCATIONS.with(|count| count.set(count.get() + 1));
     let mut output = String::with_capacity(output_len);
     let mut cursor = 0;
-    // Reverse the stable descending sort, including ties: the last insertion
-    // applied at an offset appears first in the old bottom-to-top result.
+    // From the last entry to the first, also among insertions at one place.
     for r in resolved.iter().rev() {
         output.push_str(&source[cursor..r.byte_start]);
         output.push_str(&r.replacement);
@@ -798,17 +818,8 @@ fn resolve_edit_with_offsets(
         if line_start == total_lines {
             let byte_pos = source.len();
             let mut replacement_str = line_ending.normalize(content).into_owned();
-            let separator = line_ending.as_str();
-            // An empty file has no preceding line to separate from the append.
-            // Only add a leading newline when existing content needs separation.
-            if !source.is_empty()
-                && !source.ends_with('\n')
-                && !replacement_str.starts_with(separator)
-            {
-                replacement_str.insert_str(0, separator);
-            }
             if !replacement_str.ends_with('\n') {
-                replacement_str.push_str(separator);
+                replacement_str.push_str(line_ending.as_str());
             }
             return Ok(vec![ResolvedEdit {
                 byte_start: byte_pos,
@@ -962,6 +973,77 @@ mod a03_tests {
             message.starts_with("batch: edit[0] match '    let absent_0 = 0;…' (400 lines, 9490 bytes) not found in "),
             "{message}"
         );
+    }
+
+    /// Text for one place comes out in the order of the list, and an insert
+    /// before a line works beside a replacement of it, whichever comes first.
+    #[test]
+    fn edits_at_one_place_keep_the_order_of_the_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lines.txt");
+        let ctx = crate::test_context(Box::new(StubProvider), Config::default());
+        let edit = |start: usize, end: usize, content: &str| serde_json::json!({"line_start": start, "line_end": end, "content": content});
+        for (edits, expected) in [
+            (
+                vec![edit(4, 4, "A"), edit(4, 4, "B"), edit(4, 4, "C")],
+                "one\ntwo\nthree\nA\nB\nC\n",
+            ),
+            (
+                vec![edit(2, 1, "A"), edit(2, 1, "B"), edit(2, 1, "C")],
+                "one\nA\nB\nC\ntwo\nthree\n",
+            ),
+            (
+                vec![edit(2, 1, "A"), edit(2, 2, "TWO")],
+                "one\nA\nTWO\nthree\n",
+            ),
+            (
+                vec![edit(2, 2, "TWO"), edit(2, 1, "A")],
+                "one\nA\nTWO\nthree\n",
+            ),
+            (
+                vec![edit(2, 1, "A"), edit(2, 3, "REST"), edit(2, 1, "B")],
+                "one\nA\nB\nREST\n",
+            ),
+        ] {
+            std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+            let edits = serde_json::json!(edits);
+            let response = handle_batch(&request(&path, edits.clone(), false), &ctx);
+            assert!(response.success, "{edits}: {response:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{edits}");
+        }
+        // Two replacements of one line still contradict each other.
+        let edits = serde_json::json!([edit(2, 2, "A"), edit(2, 2, "B")]);
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let response = handle_batch(&request(&path, edits, false), &ctx);
+        assert_eq!(response.data["code"], "overlapping_edits", "{response:?}");
+    }
+
+    #[test]
+    fn batch_eof_insertions_match_separate_calls_without_a_final_newline() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lines.txt");
+        let ctx = crate::test_context(Box::new(StubProvider), Config::default());
+        for separator in ["\n", "\r\n"] {
+            for end_offset in [0, 1] {
+                for second in ["B", "\nB"] {
+                    let source = format!("one{separator}two");
+                    let edit = |line: usize, content: &str| serde_json::json!({"line_start": line, "line_end": line - end_offset, "content": content});
+                    let run = |edits| {
+                        let response = handle_batch(&request(&path, edits, false), &ctx);
+                        assert!(response.success, "{response:?}");
+                    };
+
+                    std::fs::write(&path, &source).unwrap();
+                    run(serde_json::json!([edit(3, "A")]));
+                    run(serde_json::json!([edit(4, second)]));
+                    let sequential = std::fs::read_to_string(&path).unwrap();
+
+                    std::fs::write(&path, &source).unwrap();
+                    run(serde_json::json!([edit(3, "A"), edit(3, second)]));
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), sequential);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1230,10 +1312,10 @@ mod a03_tests {
         let response = handle_batch(&req, &ctx);
         assert!(response.success, "{:?}", response);
         assert_eq!(response.data["diff"]["after"], "é after\r\n");
-        // Finalization must fingerprint the live path, not the cached reply text.
+        // A save that lands before the request ends is not what the batch left.
         std::fs::write(&path, "external post-state\n").unwrap();
         let mut store = ctx.backup().lock();
-        store.record_post_mutation_states();
+        store.finish_undo_steps();
         let hashes = aft_engine::test_bridge::search_misc::backup::A03_FINGERPRINT_HASHES
             .with(|count| count.get());
         let live_reads = aft_engine::test_bridge::search_misc::backup::A03_LIVE_FINGERPRINT_READS
@@ -1242,9 +1324,9 @@ mod a03_tests {
             + aft_engine::test_bridge::search_misc::backup::capture_read_count(&path)
             + live_reads;
         eprintln!("A03 handler + finalizer reads={reads}, hashes={hashes}, live fingerprint reads={live_reads}");
-        assert_eq!(live_reads, 1);
-        assert_eq!(reads, 3);
-        // The backup, the content announced for the write, and the live path.
+        assert_eq!(live_reads, 0);
+        assert_eq!(reads, 2);
+        // The backup, the content announced for the write, and what it wrote.
         assert_eq!(hashes, 3);
         let history = store.history(req.session(), &path);
         assert_eq!(history.len(), 1);
@@ -1255,9 +1337,12 @@ mod a03_tests {
         assert_eq!(
             history[0].post_state,
             Some(crate::backup::PathFingerprint::Content(
-                blake3::hash(b"external post-state\n").to_hex().to_string()
+                blake3::hash("é after\r\n".as_bytes()).to_hex().to_string()
             ))
         );
+        assert!(store.restore_last_operation(req.session()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"external post-state\n");
+        std::fs::write(&path, "é after\r\n").unwrap();
         store.restore_last_operation(req.session()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), "é before\r\n".as_bytes());
     }
@@ -1294,85 +1379,6 @@ mod a03_tests {
                 if preview { 1 } else { 2 },
                 "handler-wide content reads"
             );
-        }
-    }
-}
-
-#[cfg(test)]
-mod a03_measurements {
-    use super::*;
-    use crate::{config::Config, language::StubProvider};
-
-    #[test]
-    #[ignore = "release-only component and handler timing probe"]
-    fn a03_release_measurements() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("large.txt");
-        let ctx = crate::test_context(Box::new(StubProvider), Config::default());
-        for bytes in [10 * 1024, 1024 * 1024, 10 * 1024 * 1024] {
-            let source = "x".repeat(bytes) + "TARGET\n";
-            std::fs::write(&path, &source).unwrap();
-            let req: RawRequest = serde_json::from_value(serde_json::json!({"id": "measure", "command": "batch", "file": path, "edits": [{"match": "TARGET", "replacement": "DONE"}], "include_diff_content": true})).unwrap();
-            let start = std::time::Instant::now();
-            let response = handle_batch(&req, &ctx);
-            assert!(response.success, "{:?}", response);
-            assert_eq!(
-                std::fs::read_to_string(&path).unwrap(),
-                "x".repeat(bytes) + "DONE\n"
-            );
-            eprintln!("A03 handler bytes={bytes} elapsed={:?}", start.elapsed());
-        }
-        for count in [1, 100, 2_000] {
-            let source = "x".repeat(1024 * 1024);
-            let edits: Vec<_> = (0..count)
-                .map(|i| ResolvedEdit {
-                    byte_start: i * 2,
-                    byte_end: i * 2 + 1,
-                    replacement: "y".into(),
-                    fuzzy_match: None,
-                })
-                .rev()
-                .collect();
-            let start = std::time::Instant::now();
-            let content = build_batch_output(&source, &edits).unwrap();
-            assert_eq!(&content[..count * 2], "yx".repeat(count));
-            eprintln!(
-                "A03 batch builder matches={count} elapsed={:?}",
-                start.elapsed()
-            );
-        }
-        for reversed in [false, true] {
-            let before: String = (0..20_000)
-                .map(|i| format!("before-{i:05}-{}\n", "x".repeat(49)))
-                .collect();
-            let after: String = if reversed {
-                (0..20_000)
-                    .rev()
-                    .map(|i| format!("before-{i:05}-{}\n", "x".repeat(49)))
-                    .collect()
-            } else {
-                (0..20_000)
-                    .map(|i| format!("after--{i:05}-{}\n", "y".repeat(49)))
-                    .collect()
-            };
-            let baseline = similar::TextDiff::from_lines(&before, &after);
-            let expected_patch = format!("Index: large.ts\n===================================================================\n{}", baseline.unified_diff().header("large.ts", "large.ts"));
-            let expected_count = if reversed { 19_999 } else { 20_000 };
-            let start = std::time::Instant::now();
-            let mut actual = serde_json::json!({});
-            edit::attach_preview_diff(
-                &mut actual,
-                &serde_json::json!({}),
-                "large.ts",
-                &before,
-                &after,
-            );
-            let elapsed = start.elapsed();
-            assert_eq!(
-                actual,
-                serde_json::json!({"metadata": {"diff": expected_patch}, "preview": true, "preview_diff": expected_patch, "diff": {"additions": expected_count, "deletions": expected_count}})
-            );
-            eprintln!("A03 diff reversed={reversed} elapsed={elapsed:?}");
         }
     }
 }

@@ -139,6 +139,28 @@ pub(crate) struct TreeEntry {
     /// no portable identity here and binds children through handles instead.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) identity: Option<(u64, u64)>,
+    /// A link can hide a database even when its own name and inode don't.
+    #[cfg(target_os = "linux")]
+    pub(crate) possible_db_alias: bool,
+}
+
+impl TreeEntry {
+    pub(crate) fn record(
+        path: PathBuf,
+        kind: NodeKind,
+        metadata: Option<&std::fs::Metadata>,
+    ) -> Self {
+        Self {
+            path,
+            kind,
+            identity: metadata.and_then(recorded_identity),
+            #[cfg(target_os = "linux")]
+            possible_db_alias: metadata.is_some_and(|metadata| {
+                use std::os::unix::fs::MetadataExt;
+                metadata.is_symlink() || metadata.is_file() && metadata.nlink() > 1
+            }),
+        }
+    }
 }
 
 /// The identity a recursive delete records for an entry, from metadata read
@@ -198,12 +220,12 @@ pub(crate) fn walk_tree(
         seen_files: HashSet::new(),
     };
     walk.count_entry()?;
-    let identity = recorded_identity(&std::fs::symlink_metadata(root)?);
-    walk.manifest.entries.push(TreeEntry {
-        path: root.to_path_buf(),
-        kind: NodeKind::Directory,
-        identity,
-    });
+    let metadata = std::fs::symlink_metadata(root)?;
+    walk.manifest.entries.push(TreeEntry::record(
+        root.to_path_buf(),
+        NodeKind::Directory,
+        Some(&metadata),
+    ));
     walk.walk_dir(root)?;
     Ok(walk.manifest)
 }
@@ -261,15 +283,15 @@ impl Walk<'_> {
             // symlinks, so a link is recorded as a link and never entered.
             let file_type = entry.file_type()?;
             // `DirEntry::metadata` does not follow a symlink either.
-            let identity = recorded_identity(&entry.metadata()?);
+            let metadata = entry.metadata()?;
             crate::tool_progress::report();
             if file_type.is_dir() {
                 if self.boundary.should_descend(&path)? {
-                    self.manifest.entries.push(TreeEntry {
-                        path: path.clone(),
-                        kind: NodeKind::Directory,
-                        identity,
-                    });
+                    self.manifest.entries.push(TreeEntry::record(
+                        path.clone(),
+                        NodeKind::Directory,
+                        Some(&metadata),
+                    ));
                     self.walk_dir(&path)?;
                 } else {
                     self.manifest
@@ -278,31 +300,30 @@ impl Walk<'_> {
                 }
             } else if file_type.is_symlink() {
                 match symlink_support(&path)? {
-                    None => self.manifest.entries.push(TreeEntry {
+                    None => self.manifest.entries.push(TreeEntry::record(
                         path,
-                        kind: NodeKind::Symlink,
-                        identity,
-                    }),
+                        NodeKind::Symlink,
+                        Some(&metadata),
+                    )),
                     Some(kind) => self.manifest.unsupported.push((path, kind)),
                 }
             } else if file_type.is_file() {
-                let metadata = entry.metadata()?;
                 let (dev, ino, nlink) = file_identity(&metadata);
                 if self.seen_files.insert((dev, ino)) || nlink <= 1 {
                     self.count_bytes(metadata.len())?;
                 }
-                self.manifest.entries.push(TreeEntry {
+                self.manifest.entries.push(TreeEntry::record(
                     path,
-                    kind: NodeKind::File { dev, ino, nlink },
-                    identity,
-                });
+                    NodeKind::File { dev, ino, nlink },
+                    Some(&metadata),
+                ));
             } else {
                 match special_file_kind(&file_type) {
-                    None => self.manifest.entries.push(TreeEntry {
+                    None => self.manifest.entries.push(TreeEntry::record(
                         path,
-                        kind: NodeKind::Socket,
-                        identity,
-                    }),
+                        NodeKind::Socket,
+                        Some(&metadata),
+                    )),
                     Some(kind) => self.manifest.unsupported.push((path, kind)),
                 }
             }
@@ -417,6 +438,19 @@ pub(crate) struct DeleteStopped {
 /// policy judged (the canonical parent plus the root's own name).
 pub(crate) type AuthorizeRoot<'a> =
     &'a mut dyn FnMut(&Path) -> Result<PathBuf, crate::protocol::Response>;
+
+/// The system can't tell where the open folder is.
+#[cfg(any(unix, windows))]
+fn location_unknown(req_id: &str, root: &Path) -> DeleteStopped {
+    refused(
+        root,
+        crate::protocol::Response::error(
+            req_id,
+            "path_changed",
+            aft_base::opened_floor::LOCATION_UNKNOWN,
+        ),
+    )
+}
 
 /// The tree root's location changed between finding it and authorizing it.
 #[cfg(any(unix, windows))]
@@ -557,8 +591,8 @@ fn replaced(path: &Path) -> DeleteStopped {
 #[cfg(unix)]
 mod platform {
     use super::{
-        refused, root_changed, stopped, AuthorizeRoot, DeleteProgress, DeleteStopped, NodeKind,
-        TreeEntry,
+        location_unknown, refused, root_changed, stopped, AuthorizeRoot, DeleteProgress,
+        DeleteStopped, NodeKind, TreeEntry,
     };
     #[cfg(test)]
     use crate::commands::delete_file::UnlinkStage;
@@ -658,7 +692,7 @@ mod platform {
         req_id: &str,
         authorize: AuthorizeRoot<'_>,
     ) -> Result<(), DeleteStopped> {
-        use std::os::unix::fs::MetadataExt;
+        use aft_base::call_places::{held_folder, plain};
         let root = root_entry.path.as_path();
         progress.checkpoint(root)?;
         let (Some(parent), Some(root_name)) = (root.parent(), root.file_name()) else {
@@ -677,27 +711,24 @@ mod platform {
         // tree itself, from its root down, is never entered through one.
         let parent_fd =
             open_dir(libc::AT_FDCWD, &parent_name, false).map_err(|e| stopped(parent, e))?;
+        #[cfg(test)]
+        crate::commands::delete_file::unlink_seam(UnlinkStage::Pinned);
         // Bind the held parent to an authorized location, as a single-entry
-        // delete does: find where it is, authorize the root there, then check
-        // that the policy judged that directory and that it is still the one
-        // held open.
-        let pinned = fstat(&parent_fd).map_err(|e| stopped(parent, e))?;
-        let held = |path: &Path| {
-            std::fs::metadata(path).is_ok_and(|current| {
-                current.dev() == pinned.st_dev as u64 && current.ino() == pinned.st_ino as u64
-            })
-        };
-        let located = std::fs::canonicalize(parent).map_err(|_| root_changed(req_id, root))?;
-        if !held(&located) {
-            return Err(root_changed(req_id, root));
-        }
+        // delete does: ask it where it is, authorize the root there, then
+        // check that the policy judged that directory and that the held one is
+        // still there.
+        let parent_folder =
+            std::fs::File::from(parent_fd.try_clone().map_err(|e| stopped(parent, e))?);
+        let locate =
+            || held_folder(&parent_folder, parent).map_err(|_| location_unknown(req_id, root));
+        let located = locate()?;
         #[cfg(test)]
         crate::commands::delete_file::unlink_seam(UnlinkStage::BeforeAuthorize);
         let judged =
             authorize(&located.join(root_name)).map_err(|response| refused(root, response))?;
         #[cfg(test)]
         crate::commands::delete_file::unlink_seam(UnlinkStage::AfterAuthorize);
-        if judged.parent() != Some(located.as_path()) || !held(&located) {
+        if judged.parent().map(plain).as_ref() != Some(&located) || locate()? != located {
             return Err(root_changed(req_id, root));
         }
         #[cfg(test)]
@@ -809,8 +840,14 @@ mod platform {
                 // AT_REMOVEDIR refuses a directory swapped in since the check.
                 crate::edit::remote_links::check_at(dir_fd.as_raw_fd(), &name, &entry.path)
                     .map_err(|e| stopped(&entry.path, e))?;
+                let watched = aft_base::settings_notes::watch(&entry.path);
                 match unlink(dir_fd, &name, false) {
-                    Ok(()) => progress.removed(false),
+                    Ok(()) => {
+                        if let Some(watched) = watched {
+                            watched.removed();
+                        }
+                        progress.removed(false);
+                    }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(stopped(&entry.path, e)),
                 }
@@ -934,8 +971,8 @@ pub(crate) mod win {
 mod platform {
     use super::win::{dispose, location, open_child, open_entry};
     use super::{
-        refused, replaced, root_changed, stopped, AuthorizeRoot, DeleteProgress, DeleteStopped,
-        NodeKind, TreeEntry,
+        location_unknown, refused, replaced, root_changed, stopped, AuthorizeRoot, DeleteProgress,
+        DeleteStopped, NodeKind, TreeEntry,
     };
     #[cfg(test)]
     use crate::commands::delete_file::UnlinkStage;
@@ -963,14 +1000,14 @@ mod platform {
         if !metadata.is_dir() {
             return Err(root_changed(req_id, root));
         }
-        let located = location(&root_handle).map_err(|_| root_changed(req_id, root))?;
+        let located = location(&root_handle, root).map_err(|_| location_unknown(req_id, root))?;
         #[cfg(test)]
         crate::commands::delete_file::unlink_seam(UnlinkStage::BeforeAuthorize);
         let judged = authorize(&located).map_err(|response| refused(root, response))?;
         #[cfg(test)]
         crate::commands::delete_file::unlink_seam(UnlinkStage::AfterAuthorize);
         if crate::path_identity::normalize_path(&judged) != located
-            || location(&root_handle).ok().as_deref() != Some(located.as_path())
+            || location(&root_handle, root).ok().as_deref() != Some(located.as_path())
         {
             return Err(root_changed(req_id, root));
         }
@@ -1033,7 +1070,11 @@ mod platform {
                         .map_err(|e| stopped(&entry.path, e))?;
                     #[cfg(test)]
                     crate::commands::delete_file::count_unlink_for_test();
+                    let watched = aft_base::settings_notes::watch(&entry.path);
                     dispose(&handle).map_err(|e| stopped(&entry.path, e))?;
+                    if let Some(watched) = watched {
+                        watched.removed();
+                    }
                     progress.removed(false);
                 }
             }
@@ -1285,5 +1326,19 @@ mod tests {
             std::fs::read_to_string(outside.path().join("keep.txt")).unwrap(),
             "outside"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_watcher_marker_does_not_keep_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        std::fs::create_dir_all(root.join(".aft-cookie-123-nonce")).unwrap();
+        std::fs::write(root.join(".aft-flush-123-1"), b"").unwrap();
+
+        // Left out of the manifest, a marker would stop the removal of its
+        // folder as an entry without a backup.
+        let manifest = walk(&root, BackupPolicy::default(), 100, 10_000).unwrap();
+        assert_eq!(manifest.entries.len(), 3);
     }
 }

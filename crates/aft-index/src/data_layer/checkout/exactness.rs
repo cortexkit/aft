@@ -101,6 +101,53 @@ fn checked_failures(view: &CheckoutView) -> GateResult<()> {
     Ok(())
 }
 
+/// Writes one line per call or other reference with a target: path, line,
+/// kind, name, target file and target symbol. Two builders' lists can be
+/// diffed, unlike their stored bytes, which also change when only the files
+/// that resolution looked at change.
+fn write_call_targets(
+    out: &mut impl Write,
+    path: &str,
+    parse: &crate::callgraph_store::join::ParseBlob,
+    resolution: &FileResolution,
+) -> GateResult<()> {
+    let references = parse
+        .reference_keys()
+        .into_iter()
+        .zip(&parse.refs)
+        .collect::<BTreeMap<_, _>>();
+    for row in &resolution.rows {
+        let Some(target) = &row.target_path else {
+            continue;
+        };
+        let reference = references
+            .get(&row.ref_ordinal)
+            .ok_or_else(|| format!("{path}: row without a reference"))?;
+        writeln!(
+            out,
+            "{path}\t{}\t{:?}\t{:?}\t{}\t{}",
+            reference.line,
+            row.kind,
+            reference.full_ref.as_deref().unwrap_or_default(),
+            String::from_utf8_lossy(target),
+            row.target_symbol.as_deref().unwrap_or_default(),
+        )?;
+    }
+    for site in &resolution.sites {
+        for target in &site.resolution.targets {
+            writeln!(
+                out,
+                "{path}\t{}\tMethodCall\t{:?}\t{}\t{}",
+                site.site.line,
+                site.site.member.as_deref().unwrap_or_default(),
+                target.file,
+                target.symbol,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn export(
     checkout: &Checkout,
     out: &Path,
@@ -129,6 +176,9 @@ pub(super) fn export(
             .collect::<BTreeMap<_, _>>()
     });
     let mut blob = std::fs::File::create(out.join("resolutions.bin"))?;
+    let mut call_targets = std::env::var_os("AFT_EXACTNESS_CALL_TARGETS")
+        .map(|_| std::fs::File::create(out.join("call-targets.tsv")).map(std::io::BufWriter::new))
+        .transpose()?;
     let mut files = Vec::new();
     let mut count = 0;
     let mut offset = 0;
@@ -145,6 +195,13 @@ pub(super) fn export(
                 .resolution_of(&path)
                 .ok_or_else(|| format!("{path}: missing stored resolution"))?;
             bytes = super::super::fragment::encode(&resolution);
+            if let Some(call_targets) = &mut call_targets {
+                let (_, parse) = published
+                    .graph
+                    .parse_of(&path)
+                    .ok_or_else(|| format!("{path}: missing stored parse"))?;
+                write_call_targets(call_targets, &path, &parse, &resolution)?;
+            }
             if let (Some(expected), Some(blob)) = (&expected, &mut expected_blob) {
                 let file = expected
                     .get(&path)
@@ -171,6 +228,9 @@ pub(super) fn export(
     }
     if count == 0 {
         return Err("compared zero FileResolutions".into());
+    }
+    if let Some(call_targets) = &mut call_targets {
+        call_targets.flush()?;
     }
     if let Some(expected) = &expected {
         let paths = files

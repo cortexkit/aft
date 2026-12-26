@@ -569,6 +569,7 @@ pub(crate) fn append_ending_notices(
         &mut snapshot.output_preview,
         snapshot.app_launch_blocked,
         snapshot.missed_login,
+        snapshot.saved_key_write_refused,
         trailer.as_deref(),
     );
 }
@@ -672,10 +673,15 @@ fn read_status_artifact_page(
     let registry = ctx.bash_background();
     let read = |offset| {
         if let Some(paths) = pages.disk_paths {
-            crate::bash_background::capture_cut::read_page_with(paths, artifact, offset, || {})
-                .map_err(|error| format!("artifact_refused: {error}"))
+            crate::bash_background::capture_cut::read_page_context_with(
+                paths,
+                artifact,
+                offset,
+                || {},
+            )
+            .map_err(|error| format!("artifact_refused: {error}"))
         } else {
-            registry.read_artifact_page(pages.task, pages.session, artifact, offset)
+            registry.read_artifact_page_context(pages.task, pages.session, artifact, offset)
         }
     };
     let mut page = read(offset)?;
@@ -723,7 +729,7 @@ fn status_page_endpoint(bytes: &[u8], limit: usize) -> usize {
             return start;
         }
     }
-    end
+    aft_base::text_boundary::preserve_token_boundaries(bytes, 0..end, limit).end
 }
 
 #[cfg(test)]
@@ -1103,6 +1109,69 @@ mod tests {
     }
 
     #[test]
+    fn token_boundaries_move_saved_page_cursors_without_losing_bytes() {
+        use crate::bash_background::capture_cut::{read_page_with, ARTIFACT_PAGE_BYTES};
+        use crate::bash_background::persistence::TaskArtifact;
+        use base64::Engine as _;
+
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let key = "Az-012345_6789+/=BCDef";
+        for (limit, rendered) in [
+            (super::STATUS_PAGE_TEXT_BYTES, true),
+            (ARTIFACT_PAGE_BYTES, false),
+        ] {
+            let prefix_len = limit - 10;
+            let row = format!("{}\n", " ".repeat(1023));
+            let prefix = format!(
+                "{}{}",
+                row.repeat(prefix_len / row.len()),
+                " ".repeat(prefix_len % row.len())
+            );
+            let text = format!("{prefix}{key} tail");
+            fs::write(&fixture.running.stdout, &text).unwrap();
+            let page = |offset| {
+                if rendered {
+                    let request = serde_json::from_value(serde_json::json!({
+                        "id": "key-page", "command": "bash_status", "session_id": SESSION,
+                        "params": { "task_id": RUNNING_TASK, "output_offset": offset },
+                    }))
+                    .unwrap();
+                    let response = super::handle(&request, &fixture.ctx);
+                    assert!(response.success, "{response:?}");
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(response.data["output_chunk_base64"].as_str().unwrap())
+                        .unwrap();
+                    assert_eq!(
+                        response.data["output_page_text"],
+                        std::str::from_utf8(&bytes).unwrap()
+                    );
+                    (
+                        bytes,
+                        response.data["output_next_offset"].as_u64().unwrap(),
+                        response.data["output_has_more"].as_bool().unwrap(),
+                    )
+                } else {
+                    let page =
+                        read_page_with(&fixture.running, TaskArtifact::Stdout, offset, || {})
+                            .unwrap();
+                    (page.bytes, page.next_offset, page.has_more)
+                }
+            };
+            let (mut first, next, has_more) = page(0);
+            assert_eq!(first, prefix.as_bytes());
+            assert_eq!(next, prefix.len() as u64);
+            assert!(has_more);
+            let (second, next, has_more) = page(next);
+            assert_eq!(second, format!("{key} tail").as_bytes());
+            assert_eq!(next, text.len() as u64);
+            assert!(!has_more);
+            first.extend(second);
+            assert_eq!(first, text.as_bytes());
+            assert_eq!(page(limit as u64).0, &text.as_bytes()[limit..]);
+        }
+    }
+
+    #[test]
     fn finished_status_byte_page_excludes_compressed_snapshot() {
         use crate::bash_background::persistence::{read_task_at, resolve_task};
         use crate::compress::{compress_with_registry_exit_code, toml_filter::FilterRegistry};
@@ -1376,12 +1445,20 @@ mod tests {
 
     #[test]
     fn bash_status_renders_timeout_cleanup_warning_from_persisted_task() {
+        const STOPPED: &str =
+            "AFT could not confirm that all child processes stopped; some may still be running.";
         const WARNING: &str = "The command timed out. AFT could not confirm that all child processes stopped; some may still be running.";
         let fixture = RestoreFixture::new(Harness::Pi);
         let project = fixture.root.path().join("project");
-        for (task_id, survivors, expected_warning) in [
-            ("bash-0000000000000006", 1, Some(WARNING)),
-            ("bash-0000000000000007", 0, None),
+        use BgTaskStatus::{Completed, Failed, FateUnknown, Killed, TimedOut};
+        for (task_id, status, exit, survivors, expected_warning) in [
+            ("bash-0000000000000006", TimedOut, 124, 1, Some(WARNING)),
+            ("bash-0000000000000007", TimedOut, 124, 0, None),
+            ("bash-0000000000000008", Killed, 137, 1, Some(STOPPED)),
+            ("bash-0000000000000009", Killed, 137, 0, None),
+            ("bash-000000000000000a", Failed, 137, 1, Some(STOPPED)),
+            ("bash-000000000000000b", FateUnknown, 137, 1, None),
+            ("bash-000000000000000c", Completed, 0, 1, None),
         ] {
             let layout = create_task_layout(&fixture.task_storage(), SESSION, task_id).unwrap();
             let mut metadata = PersistedTask::starting(
@@ -1395,7 +1472,7 @@ mod tests {
                 false,
             );
             metadata.harness = Some(Harness::Pi.storage_segment());
-            metadata.mark_terminal(BgTaskStatus::TimedOut, Some(124), None);
+            metadata.mark_terminal(status.clone(), Some(exit), None);
             let mut metadata = serde_json::to_value(metadata).unwrap();
             metadata["timeout_cleanup"] = serde_json::json!({
                 "incomplete": false,
@@ -1406,8 +1483,11 @@ mod tests {
 
             let response = fixture.status(task_id, SESSION);
             assert!(response.success, "{:?}", response.data);
-            assert_eq!(response.data["status"], "timed_out");
-            assert_eq!(response.data["exit_code"], 124);
+            assert_eq!(
+                response.data["status"],
+                serde_json::to_value(&status).unwrap()
+            );
+            assert_eq!(response.data["exit_code"], exit);
             assert_eq!(
                 response
                     .data
@@ -1417,13 +1497,15 @@ mod tests {
             );
             let preview = response.data["output_preview"].as_str().unwrap();
             assert!(
-                preview.contains("output") && !preview.contains(WARNING),
+                preview.contains("output") && !preview.contains(STOPPED),
                 "{preview}"
             );
             let text = crate::subc_format::format_response("bash_status", &response, false);
             assert_eq!(
-                text.lines().filter(|line| *line == WARNING).count(),
-                usize::from(expected_warning.is_some()),
+                text.lines()
+                    .filter(|line| line.contains(STOPPED))
+                    .collect::<Vec<_>>(),
+                expected_warning.into_iter().collect::<Vec<_>>(),
                 "{text}"
             );
         }

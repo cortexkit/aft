@@ -31,6 +31,15 @@ impl Fixture {
             root,
             storage,
         };
+        // Clean-ups have run here before. In a new storage folder, the first
+        // one waits a day before it removes an index.
+        let hour_ago = SystemTime::now() - Duration::from_secs(60 * 60);
+        let hour_ago = hour_ago.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        std::fs::write(
+            fixture.storage.join(".aft-index_storage-clock"),
+            format!("{} 0\n", hour_ago.as_millis()),
+        )
+        .unwrap();
         let mut folders = vec![fixture.storage.join("data")];
         while let Some(folder) = folders.pop() {
             for entry in std::fs::read_dir(folder).unwrap() {

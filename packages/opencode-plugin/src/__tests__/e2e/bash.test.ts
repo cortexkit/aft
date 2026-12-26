@@ -1076,13 +1076,16 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
         .join(delimiter);
       const { h, bash, pool, ctx, bridgeCalls } = await pluginHarness(
         {},
-        { childEnv: { PATH: pathWithoutGit, SHELL: undefined } },
+        { childEnv: { PATH: pathWithoutGit, SHELL: undefined, AFT_TEST_RAW_PATH: "1" } },
       );
       const agents = mock(async () => ({
         data: [
           {
             name: "e2e-agent",
-            permission: [{ permission: "bash", pattern: "git push*", action: "deny" }],
+            permission: [
+              { permission: "*", pattern: "*", action: "allow" },
+              { permission: "bash", pattern: "git push*", action: "deny" },
+            ],
           },
         ],
       }));
@@ -1104,7 +1107,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
         expect.objectContaining({ kind: "bash", patterns: ["*"], always: [], unreadable: true }),
       ]);
 
-      // The OpenCode 1 adapter must not let an unreadable wildcard bypass the deny rule.
+      // The general "allow" would answer OpenCode 1's question, so the adapter refuses.
       const ask = mockAsk();
       const adapterStart = bridgeCalls.length;
       const diagnostics = setTimeout(
@@ -1138,7 +1141,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
         clearTimeout(diagnostics);
       }
       expect(denied).toBeInstanceOf(Error);
-      expect((denied as Error).message).toContain("permission_denied: bash");
+      expect((denied as Error).message).toContain("AFT can't read this");
       expect(ask).not.toHaveBeenCalled();
 
       const gitCommand = "git --git-dir=missing-repository status";

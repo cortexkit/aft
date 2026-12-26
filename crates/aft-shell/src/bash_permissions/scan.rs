@@ -77,11 +77,14 @@ pub use escape_arguments::{
 };
 #[cfg(unix)]
 pub use list_arguments::capture_list_argument_targets;
-pub use written_paths::{assigned_credential_env_name, written_path_targets};
+pub use written_paths::{
+    assigned_credential_env_name, relative_written_paths, written_path_targets,
+};
 mod named_directories;
 pub(super) mod recursive_operands;
 mod unpacked_links;
 mod unreadable_paths;
+pub use crate::windows_shell::same_shell_for_call;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use launch_shell::mock_windows_old_git_with_pwsh;

@@ -17,6 +17,7 @@
  * payload (`path`, `pattern`) already aligns with Pi's built-in arg shape.
  */
 
+import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
@@ -24,15 +25,21 @@ import {
   decodeFileUrl,
   formatEditSummary,
   formatReadFooter as formatSharedReadFooter,
+  hashlineTagSourceSentence,
   isFindReplaceOnlyEdit,
+  needsTools,
   REVISION_REF_DESCRIPTION,
   REVISION_REF_TOOL_NOTE,
   reachesNetworkShare,
   relativePathEscapesRoot,
+  renderDescription,
   revisionReadsOffered,
   revisionRefArg,
   shortenHomePath as shortenPath,
+  splitSearchPaths,
   toolErrorFromResponse,
+  toolName,
+  writeBackupParts,
 } from "@cortexkit/aft-bridge";
 import type {
   AgentToolResult,
@@ -45,7 +52,6 @@ import { Text } from "@earendil-works/pi-tui/dist/components/text.js";
 import { type Component, Container } from "@earendil-works/pi-tui/dist/tui.js";
 import { type Static, type TObject, Type } from "typebox";
 import { resolveBashConfig, resolveGithubConfig, toolEnabled } from "../config.js";
-import { hashlineTagSourceSentence } from "../hashline-tag-sources.js";
 import { hashlinePatchSections } from "../omp-approval.js";
 import { OMP_FILESYSTEM_GREP, type OmpFilesystemGrepOptions } from "../omp-internal-urls.js";
 import type { PluginContext } from "../types.js";
@@ -69,7 +75,9 @@ import {
   asString,
   collapsibleResult,
   formatUnifiedDiffForPi,
+  numberedDiffsExceedCollapseLimit,
   type RenderResultOptionsLike,
+  renderCollapsedSummary,
   renderNumberedDiff,
 } from "./render-helpers.js";
 import {
@@ -221,41 +229,10 @@ function absoluteSearchPath(cwd: string, target: string): string {
   return isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
 }
 
-async function searchPathExists(cwd: string, target: string): Promise<boolean> {
+function searchPathExists(cwd: string, target: string): boolean {
   const absolute = absoluteSearchPath(cwd, target);
   // The engine asks for a network folder before anything looks at it.
-  if (reachesNetworkShare(absolute, cwd)) return true;
-  try {
-    await stat(absolute);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function splitSearchPathArg(cwd: string, raw: string): Promise<string[]> {
-  if ((await searchPathExists(cwd, raw)) || !/\s/.test(raw)) {
-    return [raw];
-  }
-
-  const fragments = raw.trim().split(/\s+/).filter(Boolean);
-  if (fragments.length < 2) {
-    return [raw];
-  }
-
-  for (const fragment of fragments) {
-    if (await searchPathExists(cwd, fragment)) {
-      return fragments;
-    }
-  }
-  return [raw];
-}
-
-async function bridgeSearchPathArg(cwd: string, paths: string[]): Promise<string[]> {
-  if (paths.length === 1) {
-    return [await resolvePathArg(cwd, paths[0])];
-  }
-  return paths.map((target) => absoluteSearchPath(cwd, target));
+  return reachesNetworkShare(absolute, cwd) || existsSync(absolute);
 }
 
 /**
@@ -812,10 +789,6 @@ export function registerHoistedTools(
   }
 
   if (surface.hoistWrite) {
-    const writeBackupText =
-      ctx.config.backup?.enabled === false
-        ? "Backup capture is disabled by user config."
-        : "Existing files are backed up before overwriting (undo via aft_safety).";
     const githubWriteDescription = resolveGithubConfig(ctx.config).write
       ? ' When enabled, `write("issue://N", content)` or `write("pr://N", content)` publishes a new comment.'
       : "";
@@ -823,7 +796,19 @@ export function registerHoistedTools(
       withPathAliasPreparation({
         name: writeName,
         label: writeName,
-        description: `Write content to a file, creating it and parent directories automatically. ${writeBackupText} Auto-formats when the project has a formatter configured. Uses \`path\`. For partial edits, use the \`${editName}\` tool. Write very large new files in parts: a single call can exceed the model's output limit and is then aborted with empty arguments.${githubWriteDescription}`,
+        description: renderDescription(
+          [
+            "Write content to a file, creating it and parent directories automatically. ",
+            ...writeBackupParts(ctx.config.backup?.enabled !== false),
+            " Auto-formats when the project has a formatter configured. Uses `path`.",
+            needsTools("edit", [" For partial edits, use the `", toolName("edit"), "` tool."]),
+            ` Write very large new files in parts: a single call can exceed the model's output limit and is then aborted with empty arguments.${githubWriteDescription}`,
+          ],
+          (name) => {
+            if (name === "edit") return editName;
+            return toolEnabled(ctx.config, "aft_safety") ? "aft_safety" : undefined;
+          },
+        ),
         promptSnippet: "Create or overwrite files (uses path; auto-formats)",
         promptGuidelines: [`Use ${writeName} only for new files or complete rewrites.`],
         parameters: WriteParams,
@@ -1051,18 +1036,29 @@ export function registerHoistedTools(
           const omp = params[OMP_FILESYSTEM_GREP];
           const path = omp?.path ?? params.path;
           if (path) {
-            const targets = Array.isArray(path) ? path : await splitSearchPathArg(extCtx.cwd, path);
-            for (const target of targets) {
+            const targets = Array.isArray(path)
+              ? undefined
+              : splitSearchPaths(path, {
+                  resolve: (target) => absoluteSearchPath(extCtx.cwd, target),
+                  exists: (target) => searchPathExists(extCtx.cwd, target),
+                });
+            const folders =
+              targets?.map((target) => target.folder) ??
+              (path as string[]).map((target) => absoluteSearchPath(extCtx.cwd, target));
+            for (const folder of folders) {
               await assertExternalReadPermission(
                 ctx,
                 extCtx,
-                absoluteSearchPath(extCtx.cwd, target),
+                folder,
                 surface.restrictToProjectRoot,
               );
             }
-            req.path = Array.isArray(path)
-              ? await Promise.all(path.map((target) => resolvePathArg(extCtx.cwd, target)))
-              : await bridgeSearchPathArg(extCtx.cwd, targets);
+            req.path =
+              targets && targets.length > 1
+                ? targets.map((target) => target.path)
+                : await Promise.all(
+                    [path].flat().map((target) => resolvePathArg(extCtx.cwd, target)),
+                  );
           }
           if (omp?.case !== undefined) req.case_sensitive = omp.case;
           if (params.include) req.include = params.include;
@@ -1500,12 +1496,32 @@ export function renderMutationResult(
     });
   }
 
-  // Separate numbered diff rows from the call with a blank line.
+  const files = details?.files ?? [];
+  const rawPath =
+    context.args &&
+    typeof context.args === "object" &&
+    typeof (context.args as { path?: unknown }).path === "string"
+      ? (context.args as { path: string }).path
+      : undefined;
+  // Hashline calls carry no `path` argument; their result names the files.
+  const summaryLabel = rawPath ? shortenPath(rawPath) : mutationFilesLabel(details?.files);
+  const summaryPath = summaryLabel ? ` ${summaryLabel}` : "";
+  const summary = partialSummary || `edited${summaryPath} (${counts})`;
+
+  // The spacer and numbered rows can prove collapse without styling any body
+  // text. Shorter diffs still need the width probe because they can wrap.
+  const spacerRows = 1;
+  if (
+    options.expanded !== true &&
+    numberedDiffsExceedCollapseLimit(files.length > 1 ? files : [{ diff }], spacerRows)
+  ) {
+    return renderCollapsedSummary(summary, context);
+  }
+
   const container = reuseContainer(context.lastComponent);
   container.clear();
-  container.addChild(new Spacer(1));
+  container.addChild(new Spacer(spacerRows));
   if (partialSummary) container.addChild(new Text(partialSummary, 0, 0));
-  const files = details?.files ?? [];
   if (files.length > 1) {
     // A multi-file hashline patch: each file's diff restarts its line
     // numbers, so name every file above its diff.
@@ -1518,16 +1534,6 @@ export function renderMutationResult(
   } else {
     container.addChild(new Text(renderNumberedDiff(diff, theme), 1, 0));
   }
-  const rawPath =
-    context.args &&
-    typeof context.args === "object" &&
-    typeof (context.args as { path?: unknown }).path === "string"
-      ? (context.args as { path: string }).path
-      : undefined;
-  // Hashline calls carry no `path` argument; their result names the files.
-  const summaryLabel = rawPath ? shortenPath(rawPath) : mutationFilesLabel(details?.files);
-  const summaryPath = summaryLabel ? ` ${summaryLabel}` : "";
-  const summary = partialSummary || `edited${summaryPath} (${counts})`;
   return collapsibleResult({
     summary,
     full: container,

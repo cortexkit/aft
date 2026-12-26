@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::super::{dependency, typescript, Resolution, Resolver, Target};
+use super::super::{dependency, typescript, Protected, Resolution, Resolver, Target};
 use super::extract::join;
 use super::{csharp_projects::ProjectId, relative_module, Declaration, Scope, StaticFacts};
 
@@ -437,6 +437,7 @@ impl<'a> Resolver<'a> {
             });
         }
         let mut answer = Resolution::default();
+        let mut protected = BTreeSet::new();
         let mut seen = BTreeSet::new();
         while let Some(ty) = pending.pop() {
             if !seen.insert((ty.file.clone(), ty.declaration.name.clone())) {
@@ -444,7 +445,7 @@ impl<'a> Resolver<'a> {
             }
             for (name, symbol) in &ty.declaration.methods {
                 if name == member {
-                    answer.protected.insert((ty.file.clone(), symbol.clone()));
+                    protected.insert((ty.file.clone(), symbol.clone()));
                     answer.targets.insert(Target {
                         file: ty.file.clone(),
                         symbol: symbol.clone(),
@@ -472,7 +473,11 @@ impl<'a> Resolver<'a> {
                 });
             }
         }
-        (!answer.targets.is_empty()).then_some(answer)
+        if answer.targets.is_empty() {
+            return None;
+        }
+        answer.protected = Protected::Inline(protected);
+        Some(answer)
     }
 }
 

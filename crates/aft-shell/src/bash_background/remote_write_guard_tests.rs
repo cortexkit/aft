@@ -1,4 +1,124 @@
 #[test]
+fn runon_write_shapes_respect_snapshot_membership() {
+    let (_dir, request) = runon_cd_snapshot_fixture();
+    let root = Path::new(&request.workspace_key);
+    fs::write(root.join(".gitignore"), "ignored/\ntracked.rs\n").unwrap();
+    fs::write(root.join("tracked.rs"), "source\n").unwrap();
+    hermetic_git(root, &["add", "-f", "tracked.rs"]);
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/file.rs"), "source\n").unwrap();
+    let shapes = [
+        "echo text > PATH",
+        "echo text >> PATH",
+        "echo text &> PATH",
+        "echo text >| PATH",
+        "cat > PATH <<'EOF'\nsource\nEOF",
+        "tee PATH",
+        "tee -a PATH",
+        "sed -i 's/a/b/' PATH",
+        "sed -i '' 's/a/b/' PATH",
+        "perl -i -pe 's/a/b/' PATH",
+        "ruby -i -pe 'gsub(/a/, \"b\")' PATH",
+        "cp input PATH",
+        "mv input PATH",
+        "install input PATH",
+        "ln input PATH",
+        "rm PATH",
+        "rm -rf PATH",
+        "unlink PATH",
+        "truncate -s 0 PATH",
+        "touch PATH",
+        "patch -p0 <<'EOF'\n--- PATH\n+++ PATH\n@@ -1 +1 @@\n-a\n+b\nEOF",
+        "git apply -p0 --unsafe-paths <<'EOF'\n--- PATH\n+++ PATH\n@@ -1 +1 @@\n-a\n+b\nEOF",
+        "git checkout -- PATH",
+        "git restore PATH",
+        "rustfmt PATH",
+        "prettier --write PATH",
+        "biome format --write PATH",
+        "biome check --write PATH",
+        "gofmt -w PATH",
+        "black PATH",
+        "ruff format PATH",
+        "python -c 'open(\"PATH\", \"w\").write(\"source\")'",
+        "python3 -c 'open(\"PATH\", \"a\").write(\"source\")'",
+        "python3 - <<'PY'\nfrom pathlib import Path\nPath(\"PATH\").write_text(\"source\")\nPY",
+        "node -e 'require(\"fs\").writeFileSync(\"PATH\", \"source\")'",
+    ];
+    for shape in shapes {
+        for path in [
+            "tracked.rs",
+            "new.rs",
+            "target/out.rs",
+            "ignored/out.rs",
+            "/tmp/aft-runon-write-proof.rs",
+            "/dev/null",
+            "$FILE",
+        ] {
+            // touch only changes timestamps on an existing file; no source edit
+            // can be lost unless it creates a new snapshot member.
+            // A file that is new here and to Git may be created. Commands
+            // that change, move or remove a file need one that exists.
+            let creates = ["echo ", "cat ", "tee ", "cp ", "touch ", "python", "node "]
+                .iter()
+                .any(|command| shape.starts_with(command));
+            let expected =
+                (path == "tracked.rs" && shape != "touch PATH") || (path == "new.rs" && !creates);
+            let command = shape.replace("PATH", path);
+            assert_eq!(
+                runon_write_refusal(&command, &request).is_some(),
+                expected,
+                "{command}"
+            );
+        }
+    }
+    assert!(
+        runon_write_refusal("cd sub && sed -i 's/a/b/' file.rs", &request)
+            .unwrap()
+            .contains(&native(Path::new("sub/file.rs")))
+    );
+    assert!(runon_write_refusal("cargo fmt", &request).is_some());
+    assert!(runon_write_refusal("cp $SOURCE tracked.rs", &request).is_some());
+    assert!(runon_write_refusal("cp input $DESTINATION", &request).is_none());
+    assert!(runon_write_refusal("black $UNKNOWN tracked.rs", &request).is_some());
+    assert!(runon_write_refusal(
+        "git apply <<'EOF'\n--- a/tracked.rs\n+++ b/tracked.rs\n@@ -1 +1 @@\n-a\n+b\nEOF",
+        &request
+    )
+    .is_some());
+    for command in [
+        "cargo fmt --check",
+        "cargo fmt -- --check",
+        "ruff format --check tracked.rs",
+        "black --check tracked.rs",
+        "rustfmt --check tracked.rs",
+        "cargo fmt --help",
+        "rustfmt --emit stdout tracked.rs",
+        "black --diff tracked.rs",
+        "black --code 'print(1)'",
+        "ruff format --diff tracked.rs",
+        "cat tracked.rs",
+        "python3 -c 'open(\"tracked.rs\", \"r\").read()'",
+        "python3 -c 'print(\"open(\\\"tracked.rs\\\", \\\"w\\\")\")'",
+        "python3 -c 'open(path, \"w\").write(\"source\")'",
+    ] {
+        assert!(
+            runon_write_refusal(command, &request).is_none(),
+            "{command}"
+        );
+    }
+    let expected = format!("runon refused: this command writes {} (and 1 more), and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely. For files the job needs only while it runs, use a temporary folder ($TMPDIR) instead.", root.join("tracked.rs").display());
+    assert_eq!(
+        runon_write_refusal("sed -i 's/a/b/' tracked.rs new.rs", &request).unwrap(),
+        expected
+    );
+    assert_eq!(
+        runon_write_refusal("tee tracked.rs new.rs", &request).unwrap(),
+        expected.replace(" (and 1 more)", ""),
+        "only the file that the project has is refused"
+    );
+}
+
+#[test]
 fn runon_write_allows_reported_copy_to_dynamic_scratch_directory() {
     let (_dir, request) = runon_cd_snapshot_fixture();
     let command = "R=$TMPDIR/red; J=crates/.../claude_code/journal; cp $J.rs $R/$J.rs";
@@ -58,7 +178,8 @@ fn runon_write_return_paths_exempt_only_the_resolved_requested_file() {
     let root = Path::new(&request.workspace_key);
     fs::create_dir_all(root.join("sub")).unwrap();
     fs::write(root.join("sub/golden.rs"), "golden\n").unwrap();
-    hermetic_git(root, &["add", "sub/golden.rs"]);
+    fs::write(root.join("other.rs"), "other\n").unwrap();
+    hermetic_git(root, &["add", "sub/golden.rs", "other.rs"]);
     request.cwd = root.join("sub").to_string_lossy().into_owned();
     request.return_paths = vec!["./golden.rs".into()];
     assert!(runon_write_refusal(
@@ -133,6 +254,7 @@ fn runon_write_guard_checks_exact_files_when_copy_directory_exists() {
     let (_dir, mut request) = runon_cd_snapshot_fixture();
     let root = Path::new(&request.workspace_key);
     fs::create_dir(root.join("return-v2")).unwrap();
+    fs::write(root.join("return-v2/other.json"), "{}\n").unwrap();
     request.return_paths = vec!["return-v2/tools.json".into()];
 
     assert_eq!(runon_write_refusal("mv tools.json return-v2", &request), None);
@@ -319,4 +441,113 @@ fn runon_write_checks_unresolved_cd_against_the_last_folder_and_checkout_root() 
         runon_write_refusal("cd \"$X\"; sed -i 's/a/b/' y.rs", &request),
         runon_write_refusal_for(&root, "y.rs")
     );
+}
+
+/// Files that a command creates on the build server, as `return_paths` names
+/// them, when all of its writes are allowed.
+fn new_files(command: &str, request: &RunRequest) -> Result<Vec<String>, String> {
+    runon_new_files(command, request)
+        .map(|files| files.into_iter().map(|file| file.path).collect())
+}
+
+#[test]
+fn runon_write_allows_and_names_new_files() {
+    let (_dir, mut request, root) = runon_write_cd_fixture();
+    for (command, expected) in [
+        ("make > test.log 2>&1", &["test.log"][..]),
+        ("make 2> err.log >> out.log", &["err.log", "out.log"]),
+        ("make | tee workers/build.log", &["workers/build.log"]),
+        ("cd workers && make > ../test.log", &["test.log"]),
+        ("{ make; make check; } > test.log", &["test.log"]),
+        ("cp y.rs copy.rs; touch stamp", &["copy.rs", "stamp"]),
+        // Nothing to say about a file that stays outside the checkout's copy.
+        ("make > $TMPDIR/test.log", &[]),
+        // The check can't read these names, so the job runs and names no file.
+        ("make > \"$LOG\"", &[]),
+        ("make > new-*.log", &[]),
+    ] {
+        let mut names = new_files(command, &request).unwrap();
+        names.sort();
+        assert_eq!(names, expected, "{command}");
+    }
+    request.cwd = native(&root.join("workers"));
+    assert_eq!(
+        new_files("make > ../test.log; make check > check.log", &request).unwrap(),
+        ["../test.log", "check.log"]
+    );
+}
+
+#[test]
+fn runon_write_refuses_what_is_not_surely_a_new_file() {
+    let (_dir, mut request, root) = runon_write_cd_fixture();
+    // Tracked but deleted here: it is still a file of the project.
+    fs::remove_file(root.join("y.rs")).unwrap();
+    // Exists here without being tracked.
+    fs::write(root.join("notes.txt"), "mine\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("nowhere", root.join("dangling")).unwrap();
+    for command in [
+        "make > y.rs",
+        "make > Y.RS",
+        "make > notes.txt",
+        #[cfg(unix)]
+        "make > dangling",
+        "make > notes.txt/x",
+        "make > workers",
+        "make > test.log; sed -i 's/a/b/' workers/account/src/usage.ts",
+        "sed -i 's/a/b/' new.rs",
+        "cp -r workers copied",
+        "cp y.rs new-folder/",
+        "mv workers/account/src/usage.ts moved.ts",
+    ] {
+        assert!(new_files(command, &request).is_err(), "{command}");
+    }
+    // The returned file below it says that `out` is a folder.
+    request.return_paths = vec!["out/a.json".into()];
+    assert!(new_files("make > out", &request).is_err());
+}
+
+/// Without an answer from Git nobody knows whether the project has the file.
+#[test]
+fn runon_write_takes_no_file_for_new_without_an_answer_from_git() {
+    let (_dir, _request, root) = runon_write_cd_fixture();
+    let path = root.join("test.log");
+    let later = Instant::now() + Duration::from_secs(30);
+    assert!(new_server_file(&root, &root, &path, later).is_some());
+    assert!(new_server_file(&root, &root, &path, Instant::now()).is_none());
+    fs::remove_dir_all(root.join(".git")).unwrap();
+    assert!(new_server_file(&root, &root, &path, later).is_none());
+}
+
+/// The reply names the new file once, although the build server also lists it
+/// among the files that changed there. Without that list nothing says that the
+/// command wrote the file, for example when a copy failed.
+#[test]
+fn runon_report_names_a_new_file_that_stayed_on_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task_id, _) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "make");
+    let task = registry.task(&task_id).unwrap();
+    let mut metadata = task.state.lock().unwrap().metadata.clone();
+    let remote = metadata.remote.as_mut().unwrap();
+    remote.capture_notes.new_files = vec![crate::bash_background::persistence::NewServerFile {
+        path: "../test.log".into(),
+        checkout_path: "test.log".into(),
+    }];
+    let mut terminal = TerminalRecord::new(id(), Outcome::Exit { code: 1 }, 1, 0, 0);
+    terminal.ran = Some(Ran::Remote);
+    for changes in [None, Some(vec![]), Some(vec!["other.log".to_string()])] {
+        let mut terminal = terminal.clone();
+        terminal.workspace_changes = changes;
+        let mut metadata = metadata.clone();
+        metadata.remote.as_mut().unwrap().terminal = Some(terminal);
+        let report = remote_report(&metadata).unwrap_or_default();
+        assert!(!report.contains("test.log"), "{report}");
+    }
+    let remote = metadata.remote.as_mut().unwrap();
+    remote.terminal = Some(terminal.with_workspace_changes(vec!["test.log".into()]));
+    let report = remote_report(&metadata).unwrap();
+    let line = "../test.log was written on the build server only. Name it in return_paths if you need it here.";
+    assert!(report.lines().any(|found| found == line), "{report}");
+    assert_eq!(report.matches("test.log").count(), 1, "{report}");
 }

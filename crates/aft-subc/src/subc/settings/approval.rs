@@ -1,16 +1,25 @@
-//! Whether settings approval is on, as the service tells it on AFT's own
-//! connection: a `config.watch` stream announces every change, and
-//! `config.modules` answers right before a file is written which files wait
-//! for the person's approval.
+//! Whether settings approval is on, as the service tells it: a `config.watch`
+//! stream announces every change, and `config.modules` answers right before a
+//! file is written which files wait for the person's approval. [`line`] says
+//! over which connection AFT asks.
 
 use super::*;
 use aft_base::settings_approval::{self, SettingsApproval};
 use subc_control::config::{ConfigWatchEvent, ConfigWatchResponse};
 
+mod line;
+pub(in crate::subc) use line::ApprovalLine;
+
 /// The service capability that serves `config.watch`.
 pub(super) const WATCH_CAPABILITY: &str = subc_control::config::CONFIG_SETTINGS_CAPABILITY;
 /// Longest wait for the answer to one question. A file tool waits for it.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
+/// Usual wait for the answer about a settings file that the service refuses.
+const FILE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest wait for it while AFT starts. A busy computer can need more than the
+/// usual time, and without an answer AFT runs with its strict standard settings
+/// until the file changes. The service waits much longer for AFT to be ready.
+pub(super) const START_TIMEOUT: Duration = Duration::from_secs(10);
 const REOPEN_MIN: Duration = Duration::from_secs(1);
 const REOPEN_MAX: Duration = Duration::from_secs(60);
 const WATCH: &str = "config.watch";
@@ -45,6 +54,10 @@ struct ModuleRow {
 }
 
 impl ModulesReply {
+    fn state(&self) -> Option<bool> {
+        (self.op == MODULES).then_some(self.stamped).flatten()
+    }
+
     fn holds_back(&self, file: &str) -> bool {
         self.op == MODULES
             && self.stamped == Some(true)
@@ -58,10 +71,142 @@ impl ModulesReply {
     }
 }
 
+impl From<subc_client_rs::ConfigModulesResponse> for ModulesReply {
+    fn from(reply: subc_client_rs::ConfigModulesResponse) -> Self {
+        Self {
+            op: MODULES.into(),
+            stamped: Some(reply.stamped),
+            modules: reply
+                .modules
+                .into_iter()
+                .map(|row| ModuleRow {
+                    module_id: row.module_id,
+                    gated: row.gated,
+                    project_id: row.project_id,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Ask on AFT's own connection, and on a client connection when the service
+/// serves the question only there. The caller limits the time.
+async fn modules(control: &readiness::DaemonControl) -> Option<ModulesReply> {
+    let line = &control.approval_line;
+    if !line.own_refused() {
+        match control.config_request(&json!({"op": MODULES})).await {
+            Err(readiness::ControlError::Refused { code, .. })
+                if line.refused_as_stranger(&code) => {}
+            reply => return reply.ok(),
+        }
+    }
+    let reply = line.client().await?.config_modules().await;
+    reply.ok().map(ModulesReply::from)
+}
+
 /// Whether settings approval is on, or `None` when the service doesn't say.
 pub(super) async fn is_on(control: &readiness::DaemonControl) -> Option<bool> {
-    let reply: ModulesReply = request_reply(control, &json!({"op": MODULES})).await.ok()?;
-    (reply.op == MODULES).then_some(reply.stamped).flatten()
+    tokio::time::timeout(FILE_TIMEOUT, modules(control))
+        .await
+        .ok()??
+        .state()
+}
+
+/// Like [`is_on`], but when the answer doesn't come in the usual time, wait
+/// until `deadline` for it or for the first event of a watch.
+pub(super) async fn is_on_at_start(
+    control: &readiness::DaemonControl,
+    deadline: tokio::time::Instant,
+) -> Option<bool> {
+    let answer = async { modules(control).await.and_then(|reply| reply.state()) };
+    tokio::pin!(answer);
+    let usual = deadline.min(tokio::time::Instant::now() + FILE_TIMEOUT);
+    if let Ok(state) = tokio::time::timeout_at(usual, &mut answer).await {
+        return state;
+    }
+    let first_event = async {
+        let mut state = None;
+        watch(control, |on| {
+            state = Some(on);
+            false
+        })
+        .await;
+        state
+    };
+    tokio::pin!(first_event);
+    let whichever = async {
+        tokio::select! {
+            state = &mut answer => match state {
+                Some(on) => Some(on),
+                None => first_event.await,
+            },
+            state = &mut first_event => match state {
+                Some(on) => Some(on),
+                None => answer.await,
+            },
+        }
+    };
+    tokio::time::timeout_at(deadline, whichever).await.ok()?
+}
+
+/// Follow one `config.watch` stream until it ends or `tell` returns false.
+/// `tell` gets the state each time that the service says it.
+async fn watch(control: &readiness::DaemonControl, mut tell: impl FnMut(bool) -> bool) {
+    let line = &control.approval_line;
+    if !line.own_refused() {
+        watch_own(control, &mut tell).await;
+        if !line.own_refused() {
+            return;
+        }
+    }
+    watch_as_client(line, &mut tell).await;
+}
+
+fn state_in(event: &ConfigWatchEvent) -> Option<bool> {
+    match event {
+        ConfigWatchEvent::Resync { stamped, .. } => Some(*stamped),
+        _ => None,
+    }
+}
+
+async fn watch_own(control: &readiness::DaemonControl, tell: &mut impl FnMut(bool) -> bool) {
+    let request = subc_control::config::ConfigControlRequest::Watch {
+        modules: Some(vec!["aft".into()]),
+        projects: None,
+    };
+    let Ok(mut stream) = control.standing_stream(&request, WATCH).await else {
+        return;
+    };
+    while let Some(frame) = stream.frames.recv().await {
+        if frame.header.ty == FrameType::Error {
+            if let Ok(refusal) = serde_json::from_slice::<ErrorBody>(&frame.body) {
+                control.approval_line.refused_as_stranger(&refusal.code);
+            }
+        }
+        if frame.header.ty != FrameType::StreamData {
+            return;
+        }
+        let Ok(event) = serde_json::from_slice::<ConfigWatchResponse>(&frame.body) else {
+            return;
+        };
+        if state_in(&event.event).is_some_and(|on| !tell(on)) {
+            return;
+        }
+    }
+}
+
+async fn watch_as_client(line: &ApprovalLine, tell: &mut impl FnMut(bool) -> bool) {
+    let Some(client) = line.client().await else {
+        return;
+    };
+    let Ok(mut stream) = client.config_watch(Some(vec!["aft".into()])).await else {
+        return;
+    };
+    while let Ok(Some(event)) = stream.next().await {
+        if state_in(&event).is_some_and(|on| !tell(on)) {
+            return;
+        }
+    }
 }
 
 impl SettingsApproval for ServiceApproval {
@@ -76,13 +221,8 @@ impl SettingsApproval for ServiceApproval {
         let file = file.to_owned();
         let (answer, answered) = std::sync::mpsc::sync_channel(1);
         self.runtime.spawn(async move {
-            let question = json!({"op": MODULES});
-            let reply = tokio::time::timeout(
-                ANSWER_TIMEOUT,
-                control.config_request::<_, ModulesReply>(&question),
-            )
-            .await;
-            let held = matches!(reply, Ok(Ok(reply)) if reply.holds_back(&file));
+            let reply = tokio::time::timeout(ANSWER_TIMEOUT, modules(&control)).await;
+            let held = matches!(reply, Ok(Some(reply)) if reply.holds_back(&file));
             let _ = answer.send(held);
         });
         // A tool runs on a thread of its own, so waiting here holds up neither
@@ -99,30 +239,17 @@ impl ServiceApproval {
 
     /// Follow one stream until it ends. Returns whether it told the state.
     async fn follow(&self, control: &readiness::DaemonControl) -> bool {
-        let request = subc_control::config::ConfigControlRequest::Watch {
-            modules: Some(vec!["aft".into()]),
-            projects: None,
-        };
-        let Ok(mut stream) = control.standing_stream(&request, WATCH).await else {
-            return false;
-        };
         let mut told = false;
-        while let Some(frame) = stream.frames.recv().await {
-            if frame.header.ty != FrameType::StreamData {
-                break;
+        watch(control, |on| {
+            if !told || self.announced_on() != on {
+                let state = if on { "on" } else { "off" };
+                crate::slog_info!("settings approval is {state}");
             }
-            let Ok(event) = serde_json::from_slice::<ConfigWatchResponse>(&frame.body) else {
-                break;
-            };
-            if let ConfigWatchEvent::Resync { stamped, .. } = event.event {
-                if !told || self.announced_on() != stamped {
-                    let state = if stamped { "on" } else { "off" };
-                    crate::slog_info!("settings approval is {state}");
-                }
-                told = true;
-                self.announce(Some(stamped));
-            }
-        }
+            told = true;
+            self.announce(Some(on));
+            true
+        })
+        .await;
         self.announce(None);
         told
     }
@@ -132,6 +259,7 @@ impl ServiceApproval {
 /// state, so every settings file needs the usual permission again.
 pub(in crate::subc) struct ApprovalWatch {
     app: Arc<App>,
+    control: std::sync::Weak<readiness::DaemonControl>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -145,6 +273,7 @@ impl ApprovalWatch {
     ) -> Self {
         let mut watch = Self {
             app: app.clone(),
+            control: Arc::downgrade(control),
             task: None,
         };
         if !exists {
@@ -179,9 +308,14 @@ impl Drop for ApprovalWatch {
             task.abort();
             self.app.set_settings_approval(None);
         }
+        if let Some(control) = self.control.upgrade() {
+            control.approval_line.end();
+        }
         settings_approval::note_service_state(None);
     }
 }
 
+#[cfg(test)]
+pub(super) mod stand_in;
 #[cfg(test)]
 mod tests;

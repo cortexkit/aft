@@ -10,6 +10,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+use aft_base::clock::age_of_secs;
 use serde::{Deserialize, Serialize};
 
 use super::live_owners::OwnerView;
@@ -61,14 +62,15 @@ impl RungRecordProvenance {
 
 impl RungRecord {
     pub(super) fn fresh_at(&self, now: u64) -> bool {
-        now.saturating_sub(self.as_of_unix_secs) < DISCOVERY_CACHE_TTL.as_secs()
+        age_of_secs(self.as_of_unix_secs, now)
+            .is_some_and(|age| age < DISCOVERY_CACHE_TTL.as_secs())
     }
 
     pub(super) fn recently_reachable(&self, now: u64) -> bool {
         let reachable_at = self
             .last_reachable_unix_secs
             .unwrap_or(self.as_of_unix_secs);
-        now.saturating_sub(reachable_at) < RECENTLY_REACHABLE_WINDOW.as_secs()
+        age_of_secs(reachable_at, now).is_some_and(|age| age < RECENTLY_REACHABLE_WINDOW.as_secs())
     }
 }
 
@@ -81,7 +83,9 @@ impl RungDetermination {
     }
 }
 
-/// The recorded route for this target, if its owners are still in force.
+/// The recorded route for this target, if its owners are still in force and
+/// its timestamp can be aged. A record saved more than a minute ahead of `now`
+/// has an unknown age and is deleted rather than kept until that clock arrives.
 ///
 /// The state directory is shared by every repository for this user. A rung
 /// determined for another target (including a missing binding) says nothing
@@ -91,14 +95,19 @@ pub(super) fn for_target(
     paths: &StatePaths,
     provenance: &RungRecordProvenance,
     owners: &OwnerView,
+    now: u64,
 ) -> Option<RungRecord> {
-    load_rung_record(paths).filter(|record| {
-        canonical_repository_key(&provenance.repo_key).is_some()
-            && record.recorded_by_repo_key.as_deref() == Some(provenance.repo_key.as_str())
-            // Without a list nobody knows whether the owner is still the same.
-            && !matches!(owners, OwnerView::Live(None))
-            && record.owners == owners.fingerprint()
-    })
+    let record = load_rung_record(paths)?;
+    if age_of_secs(record.as_of_unix_secs, now).is_none() {
+        let _ = fs::remove_file(&paths.rung);
+        return None;
+    }
+    (canonical_repository_key(&provenance.repo_key).is_some()
+        && record.recorded_by_repo_key.as_deref() == Some(provenance.repo_key.as_str())
+        // Without a list nobody knows whether the owner is still the same.
+        && !matches!(owners, OwnerView::Live(None))
+        && record.owners == owners.fingerprint())
+    .then_some(record)
 }
 
 pub(super) fn load_rung_record(paths: &StatePaths) -> Option<RungRecord> {
@@ -147,5 +156,73 @@ impl ExpiredDiscovery {
 impl Drop for ExpiredDiscovery {
     fn drop(&mut self) {
         EXPIRED_DISCOVERY.set(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_700_000_000;
+
+    fn provenance() -> RungRecordProvenance {
+        RungRecordProvenance {
+            image_path: "/bin/aft".to_string(),
+            version: "0.0.0".to_string(),
+            repo_key: "acme/widgets".to_string(),
+        }
+    }
+
+    fn record(as_of_unix_secs: u64, owners: &OwnerView) -> RungRecord {
+        RungRecord {
+            rung: Rung::R2,
+            as_of_unix_secs,
+            inputs: BTreeMap::new(),
+            manifest_version: Some(1),
+            recorded_by_image_path: None,
+            recorded_by_version: None,
+            recorded_by_repo_key: Some("acme/widgets".to_string()),
+            last_reachable_unix_secs: None,
+            owners: owners.fingerprint(),
+        }
+    }
+
+    #[test]
+    fn rung_record_from_unknown_future_is_not_fresh_and_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::from_root(dir.path().join("state"));
+        fs::create_dir_all(&paths.root).unwrap();
+        let provenance = provenance();
+        let owners = OwnerView::Undecided;
+
+        // A minute of forward jitter still counts as just saved (age 0).
+        let jittered = record(NOW + 60, &owners);
+        assert!(jittered.fresh_at(NOW));
+        write_rung_record_silently(&paths, &jittered);
+        assert!(for_target(&paths, &provenance, &owners, NOW).is_some());
+        assert!(paths.rung.exists());
+
+        // More than a minute ahead: age unknown, so neither fresh nor kept.
+        let future = record(NOW + 61, &owners);
+        assert!(!future.fresh_at(NOW));
+        assert!(!future.recently_reachable(NOW));
+        write_rung_record_silently(&paths, &future);
+        assert!(for_target(&paths, &provenance, &owners, NOW).is_none());
+        assert!(
+            !paths.rung.exists(),
+            "future rung cache file must be deleted"
+        );
+
+        // A future last-reachable time is not evidence of a recent route.
+        let mut future_reach = record(NOW - 5, &owners);
+        future_reach.last_reachable_unix_secs = Some(NOW + 120);
+        assert!(!future_reach.recently_reachable(NOW));
+
+        // Ordinary age-based staleness still keeps the record for fallbacks.
+        let expired = record(NOW - DISCOVERY_CACHE_TTL.as_secs() - 1, &owners);
+        assert!(!expired.fresh_at(NOW));
+        write_rung_record_silently(&paths, &expired);
+        assert!(for_target(&paths, &provenance, &owners, NOW).is_some());
+        assert!(paths.rung.exists());
     }
 }

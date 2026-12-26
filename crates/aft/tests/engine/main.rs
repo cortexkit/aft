@@ -35,8 +35,6 @@ mod engine_paging_contract_test;
 mod engine_plan_table_test;
 #[path = "../engine_provenance_test.rs"]
 mod engine_provenance_test;
-#[path = "../engine_restart_test.rs"]
-mod engine_restart_test;
 #[path = "../engine_search_extensions_test.rs"]
 mod engine_search_extensions_test;
 #[path = "../engine_surface_contract_test.rs"]

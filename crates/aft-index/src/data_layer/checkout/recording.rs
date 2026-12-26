@@ -1,5 +1,6 @@
 //! Adopting publications and applying a filesystem scan to the checkout it observed.
 
+use super::other_version::Met;
 use super::*;
 use crate::data_layer::content::language_for;
 
@@ -304,6 +305,18 @@ impl Checkout {
             self.serve_folded(snapshot, &current)?;
             self.notify_readiness_change();
             return Ok(false);
+        }
+        match self.meet_publication(&snapshot)? {
+            Met::Adopt => {}
+            Met::Known => return Ok(false),
+            Met::New => {
+                // What it tells about the files is taken from the disk, as
+                // when it is adopted.
+                drop(recording);
+                self.rescan()?;
+                self.notify_readiness_change();
+                return Ok(false);
+            }
         }
         let Some(published) = self.open_published(snapshot)? else {
             return Ok(false);

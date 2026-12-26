@@ -21,12 +21,14 @@ struct Daemon {
 struct State {
     modules: Vec<Value>,
     generation: u64,
-    lists: usize,
+    /// The module that each `catalog.list` request named.
+    lists: Vec<Option<String>>,
+    /// Answer with every module, whichever one a request names.
+    old_daemon: bool,
     opens: Vec<String>,
     describes: usize,
     writes: Vec<(u16, String)>,
     close_on_write: bool,
-    end_watch: bool,
 }
 
 impl Daemon {
@@ -53,46 +55,12 @@ impl Daemon {
     }
 
     async fn connection(&self, stream: &mut TcpStream) {
-        let mut watch: Option<Frame> = None;
-        let mut sent_generation = None;
         while let Some(frame) = subc_transport::read_frame(stream).await.unwrap() {
             match frame.header.ty {
                 FrameType::Goodbye if frame.header.channel == 0 => return,
                 FrameType::Goodbye => continue,
                 FrameType::Ping => reply(stream, &frame, FrameType::Pong, vec![]).await,
-                FrameType::Cancel => watch = None,
                 FrameType::Request => {
-                    let body: Value = serde_json::from_slice(&frame.body).unwrap();
-                    let opening_watch = body["op"] == "catalog.watch";
-                    if opening_watch {
-                        watch = Some(frame.clone());
-                        sent_generation = None;
-                    }
-                    // Send the update before the next request's reply so a test
-                    // can use server.describe as a barrier on this connection.
-                    if let Some(active) = &watch {
-                        let (generation, end_watch) = {
-                            let state = self.state.lock();
-                            (state.generation, state.end_watch)
-                        };
-                        if end_watch {
-                            reply(stream, active, FrameType::StreamEnd, vec![]).await;
-                            watch = None;
-                        } else if sent_generation != Some(generation) {
-                            let event = json!({"op":"catalog.watch", "generation":generation});
-                            reply(
-                                stream,
-                                active,
-                                FrameType::StreamData,
-                                event.to_string().into_bytes(),
-                            )
-                            .await;
-                            sent_generation = Some(generation);
-                        }
-                    }
-                    if opening_watch {
-                        continue;
-                    }
                     if let Some(response) = crate::subc::subc_fake::server_describe_reply(&frame) {
                         subc_transport::write_frame(stream, &response)
                             .await
@@ -113,9 +81,15 @@ impl Daemon {
         let mut state = self.state.lock();
         let response = match body["op"].as_str().or(body["name"].as_str()) {
             Some("catalog.list") => {
-                state.lists += 1;
-                json!({"op":"catalog.list", "generation":state.generation, "modules":state.modules,
-                    "subc_ops":["catalog.list","catalog.watch","route.open"]})
+                state
+                    .lists
+                    .push(body["module_id"].as_str().map(str::to_owned));
+                let modules = Value::from(state.modules.clone());
+                if state.old_daemon {
+                    aft_base::subc_fake::old_catalog_reply(state.generation, &modules)
+                } else {
+                    aft_base::subc_fake::catalog_reply(&body, state.generation, &modules)
+                }
             }
             Some("route.open") => {
                 let module = body["target"]["module_id"].as_str().unwrap();
@@ -161,13 +135,18 @@ async fn reply(stream: &mut TcpStream, request: &Frame, kind: FrameType, body: V
     subc_transport::write_frame(stream, &frame).await.unwrap();
 }
 
+fn other_module() -> Value {
+    json!({"module_id":"o","state":"running","roles":[],"control_ops":[]})
+}
+
 fn provider(id: &str) -> Value {
     json!({"module_id":id,"ready":true,"state":"running","roles":[],"control_ops":[],
         "capabilities":{"provides":["tool-display/v1"],"requires":[],"must_never_reach":[]}})
 }
 
 struct Fixture {
-    client: SubcConsumer,
+    client: Arc<SubcConsumer>,
+    list: Arc<ModuleList>,
     daemon: Arc<Daemon>,
     task: tokio::task::JoinHandle<()>,
     _dir: tempfile::TempDir,
@@ -202,12 +181,14 @@ impl Fixture {
         let client = SubcConsumer::connect(&path, ConsumerOptions::default())
             .await
             .unwrap();
+        let list = Arc::new(ModuleList::default());
         Self {
-            client,
+            client: Arc::new(client),
+            provider: DisplayProvider::new(Arc::clone(&list)),
+            list,
             daemon,
             task,
             _dir: dir,
-            provider: DisplayProvider::default(),
             limits: parking_lot::Mutex::new(outbox::ceilings()),
         }
     }
@@ -220,18 +201,21 @@ impl Fixture {
         let previous = self.client.current_epoch();
         self.daemon.disconnect.notify_one();
         self.daemon.disconnected.notified().await;
-        // Drive the consumer's reconnect without listing the catalog.
+        // Drive the consumer's reconnect without listing the modules.
         self.client.server_describe().await.unwrap();
         assert_ne!(self.client.current_epoch(), previous);
     }
 
-    async fn publish_catalog(&self, modules: Vec<Value>) {
-        {
-            let mut state = self.daemon.state.lock();
-            state.modules = modules;
-            state.generation += 1;
-        }
-        self.client.server_describe().await.unwrap();
+    fn publish_catalog(&self, modules: Vec<Value>) {
+        let mut state = self.daemon.state.lock();
+        state.modules = modules;
+        state.generation += 1;
+    }
+
+    /// How often the whole module list was read.
+    fn whole_lists(&self) -> usize {
+        let state = self.daemon.state.lock();
+        state.lists.iter().filter(|named| named.is_none()).count()
     }
 }
 
@@ -269,8 +253,8 @@ async fn queued_entries_share_one_catalog_list_and_described_route() {
     while let Some(entry) = outbox.pop_due(now) {
         assert!(!fixture.send(&entry).await);
     }
+    assert_eq!(fixture.whole_lists(), 1, "whole lists for three writes");
     let state = fixture.daemon.state.lock();
-    assert_eq!(state.lists, 1, "catalog.list requests for three writes");
     assert_eq!(state.opens, ["display"]);
     assert_eq!(state.describes, 1);
     assert_eq!(
@@ -291,27 +275,25 @@ async fn second_claimant_blocks_writes_without_a_reconnect() {
     let mut outbox = queue(&["first", "waiting", "after"], now);
     assert!(!fixture.send(&outbox.pop_due(now).unwrap()).await);
 
-    fixture
-        .publish_catalog(vec![provider("display-a"), provider("display-b")])
-        .await;
+    fixture.publish_catalog(vec![provider("display-a"), provider("display-b")]);
     assert_eq!(fixture.client.current_epoch(), epoch);
     let waiting = outbox.pop_due(now).unwrap();
     assert!(fixture.send(&waiting).await, "ambiguous write must wait");
     outbox.retry(waiting, now);
+    assert_eq!(fixture.whole_lists(), 2);
     {
         let state = fixture.daemon.state.lock();
-        assert_eq!(state.lists, 2);
         assert_eq!(state.opens, ["display-a"]);
         assert_eq!(state.writes, [(1, "first".into())]);
     }
 
-    fixture.publish_catalog(vec![provider("display-b")]).await;
+    fixture.publish_catalog(vec![provider("display-b")]);
     let then = now + Duration::from_secs(1);
     while let Some(entry) = outbox.pop_due(then) {
         assert!(!fixture.send(&entry).await);
     }
+    assert_eq!(fixture.whole_lists(), 3);
     let state = fixture.daemon.state.lock();
-    assert_eq!(state.lists, 3);
     assert_eq!(state.opens, ["display-a", "display-b"]);
     assert_eq!(
         state.writes,
@@ -324,28 +306,54 @@ async fn second_claimant_blocks_writes_without_a_reconnect() {
 }
 
 #[tokio::test]
-async fn ended_catalog_watch_disables_reuse_but_not_writes() {
+async fn a_running_catalog_watch_spares_every_request_for_the_list() {
     let mut fixture = Fixture::new(vec![provider("display")]).await;
     let now = Instant::now();
     let mut outbox = queue(&["first", "second", "third"], now);
     assert!(!fixture.send(&outbox.pop_due(now).unwrap()).await);
 
-    fixture.daemon.state.lock().end_watch = true;
-    fixture.client.server_describe().await.unwrap();
+    let watch = fixture.list.watch(0);
+    assert!(!fixture.send(&outbox.pop_due(now).unwrap()).await);
+    assert_eq!(fixture.daemon.state.lock().lists, [None]);
+
+    // Without the watch the route stays, but the daemon is asked before each
+    // write whether the list is still the same.
+    drop(watch);
+    assert!(!fixture.send(&outbox.pop_due(now).unwrap()).await);
+    let state = fixture.daemon.state.lock();
+    assert_eq!(state.lists.len(), 2);
+    assert_eq!(state.opens, ["display"]);
+}
+
+#[tokio::test]
+async fn a_display_server_that_just_started_is_found_before_the_watch_reports_it() {
+    let mut fixture = Fixture::new(vec![]).await;
+    let now = Instant::now();
+    let mut outbox = queue(&["waiting"], now);
+    fixture.list.current(&fixture.client).await.unwrap();
+    let _watch = fixture.list.watch(0);
+    assert!(fixture.list.watched().is_some());
+
+    fixture.publish_catalog(vec![provider("display")]);
+    // The kept list, which the watch still calls current, has no display server.
+    // The writer asks the daemon before it holds the record back.
+    let waiting = outbox.pop_due(now).unwrap();
+    assert!(!fixture.send(&waiting).await);
+    assert_eq!(fixture.daemon.state.lock().opens, ["display"]);
+}
+
+#[tokio::test]
+async fn an_older_daemon_without_narrowed_lists_still_gets_the_records() {
+    let mut fixture = Fixture::new(vec![provider("display"), other_module()]).await;
+    fixture.daemon.state.lock().old_daemon = true;
+    let now = Instant::now();
+    let mut outbox = queue(&["first", "second"], now);
     while let Some(entry) = outbox.pop_due(now) {
         assert!(!fixture.send(&entry).await);
     }
     let state = fixture.daemon.state.lock();
-    assert_eq!(state.lists, 3);
-    assert_eq!(state.opens, ["display", "display", "display"]);
-    assert_eq!(
-        state.writes,
-        [
-            (1, "first".into()),
-            (2, "second".into()),
-            (3, "third".into())
-        ]
-    );
+    assert_eq!(state.opens, ["display"]);
+    assert_eq!(state.writes.len(), 2);
 }
 
 #[tokio::test]
@@ -363,8 +371,8 @@ async fn reconnect_lists_the_new_catalog_before_the_next_write() {
     ];
     fixture.reconnect().await;
     assert!(!fixture.send(&outbox.pop_due(now).unwrap()).await);
+    assert_eq!(fixture.whole_lists(), 2);
     let state = fixture.daemon.state.lock();
-    assert_eq!(state.lists, 2);
     assert_eq!(state.opens, ["old-display", "new-display"]);
     assert_eq!(state.writes, [(1, "first".into()), (2, "second".into())]);
 }
@@ -387,8 +395,8 @@ async fn a_closed_route_forces_resolution_before_the_next_pending_entry() {
     assert!(!fixture.send(&entry).await);
 
     assert_eq!(fixture.client.current_epoch(), epoch);
+    assert_eq!(fixture.whole_lists(), 1, "the modules are the same");
     let state = fixture.daemon.state.lock();
-    assert_eq!(state.lists, 2);
     assert_eq!(state.opens, ["display", "display"]);
     assert_eq!(state.describes, 2);
     assert_eq!(
@@ -409,17 +417,19 @@ async fn unresolved_provider_is_listed_again_when_the_entry_retries() {
     let mut outbox = queue(&["waiting"], now);
     let waiting = outbox.pop_due(now).unwrap();
     assert!(fixture.send(&waiting).await);
+    assert!(fixture.send(&waiting).await);
+    assert_eq!(fixture.whole_lists(), 1, "a retry asks for one module");
     outbox.retry(waiting, now);
 
-    fixture.daemon.state.lock().modules = vec![provider("display")];
+    fixture.publish_catalog(vec![provider("display")]);
     assert!(
         !fixture
             .send(&outbox.pop_due(now + Duration::from_secs(1)).unwrap())
             .await
     );
     assert_eq!(fixture.client.current_epoch(), epoch);
+    assert_eq!(fixture.whole_lists(), 2);
     let state = fixture.daemon.state.lock();
-    assert_eq!(state.lists, 2);
     assert_eq!(state.opens, ["display"]);
     assert_eq!(state.writes, [(1, "waiting".into())]);
 }

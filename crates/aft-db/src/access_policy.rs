@@ -5,6 +5,7 @@ pub mod directory_scope;
 pub use directory_scope::directory_scope;
 pub mod environment;
 pub mod project_controls;
+mod relative_tail;
 
 use aft_base::cortexkit_data::{self, AgentWorkspace, Floor as DataFloor};
 
@@ -16,7 +17,7 @@ use crate::login_files::{closed_to_escapes, LoginFloor};
 use crate::sandbox_profile::{SandboxDataPolicy, SandboxProfile, SandboxProfileError};
 
 thread_local! {
-    static REQUEST_SCOPE: std::cell::RefCell<Option<crate::db::access_grants::ScopeKey>> = const { std::cell::RefCell::new(None) };
+    static REQUEST_SCOPE: std::cell::RefCell<Option<CallScope>> = const { std::cell::RefCell::new(None) };
     static SCOPE_GRANTS_DENIAL: std::cell::Cell<Option<ScopeGrantsDenial>> = const { std::cell::Cell::new(None) };
 }
 
@@ -44,18 +45,51 @@ pub fn scope_grants_denial() -> Option<ScopeGrantsDenial> {
     SCOPE_GRANTS_DENIAL.with(std::cell::Cell::get)
 }
 
-pub fn with_scope<R>(
-    scope: Option<crate::db::access_grants::ScopeKey>,
-    run: impl FnOnce() -> R,
-) -> R {
-    let _restore = scope_guard(scope);
-    run()
+/// The scope whose saved permissions a call uses, and whether its caller is a
+/// worker. The daemon sends a stamp with every call that names the session
+/// behind it and what kind of session that is. It authenticates the stamp, so
+/// no caller can choose what it says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallScope {
+    key: crate::db::access_grants::ScopeKey,
+    worker: bool,
 }
 
-pub struct ScopeGuard(
-    Option<crate::db::access_grants::ScopeKey>,
-    std::marker::PhantomData<*const ()>,
-);
+impl CallScope {
+    /// `worker` has to come from the call's stamp, not from the database: the
+    /// row that names a worker can be missing, and a worker's limits must hold
+    /// without it.
+    pub fn attested(key: crate::db::access_grants::ScopeKey, worker: bool) -> Self {
+        Self { key, worker }
+    }
+
+    pub fn is_attested_worker(&self) -> bool {
+        self.worker
+    }
+
+    pub fn into_key(self) -> crate::db::access_grants::ScopeKey {
+        self.key
+    }
+}
+
+impl std::ops::Deref for CallScope {
+    type Target = crate::db::access_grants::ScopeKey;
+
+    fn deref(&self) -> &Self::Target {
+        &self.key
+    }
+}
+
+/// A scope without a stamp, as many tests use it. Only its database row can
+/// then say that it is a worker's.
+#[cfg(any(test, feature = "test-support"))]
+impl From<crate::db::access_grants::ScopeKey> for CallScope {
+    fn from(key: crate::db::access_grants::ScopeKey) -> Self {
+        Self::attested(key, false)
+    }
+}
+
+pub struct ScopeGuard(Option<CallScope>, std::marker::PhantomData<*const ()>);
 
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
@@ -65,18 +99,33 @@ impl Drop for ScopeGuard {
     }
 }
 
-pub fn scope_guard(scope: Option<crate::db::access_grants::ScopeKey>) -> ScopeGuard {
+pub fn with_scope<R>(scope: Option<impl Into<CallScope>>, run: impl FnOnce() -> R) -> R {
+    let _restore = scope_guard(scope);
+    run()
+}
+
+pub fn scope_guard(scope: Option<impl Into<CallScope>>) -> ScopeGuard {
     ScopeGuard(
-        REQUEST_SCOPE.with(|slot| slot.replace(scope)),
+        REQUEST_SCOPE.with(|slot| slot.replace(scope.map(Into::into))),
         std::marker::PhantomData,
     )
 }
 
-pub fn current_scope() -> Option<crate::db::access_grants::ScopeKey> {
+pub fn current_scope() -> Option<CallScope> {
     REQUEST_SCOPE.with(|slot| slot.borrow().clone())
 }
 
-pub fn scope_matches(scope: &Option<crate::db::access_grants::ScopeKey>) -> bool {
+/// Whether the call on this thread is a worker's by its stamp, see
+/// [`CallScope`].
+pub fn called_by_attested_worker() -> bool {
+    REQUEST_SCOPE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(CallScope::is_attested_worker)
+    })
+}
+
+pub fn scope_matches(scope: &Option<CallScope>) -> bool {
     REQUEST_SCOPE.with(|slot| *slot.borrow() == *scope)
 }
 
@@ -180,12 +229,37 @@ fn no_symlink_below(root: &Path, path: &Path) -> bool {
     true
 }
 
+/// What a call without a route of its own means in this process. The two
+/// kinds of process differ, so whoever creates the shared `App` names one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallHost {
+    /// The standalone process, a CLI command or a library caller. The host
+    /// that sends a request applies its own rules, so AFT asks nobody.
+    /// Requests of OpenCode and Pi still get an explicit route.
+    Standalone,
+    /// The daemon's module. Every call arrives on an authenticated connection
+    /// that names its route. A call without one lost it on the way, so nothing
+    /// may be allowed in the person's name.
+    Daemon,
+}
+
+impl CallHost {
+    /// The route that counts for a call with `route` installed.
+    pub fn effective_route(self, route: AskRoute) -> AskRoute {
+        match (self, route) {
+            (Self::Standalone, AskRoute::Missing) => AskRoute::Lowered,
+            (_, route) => route,
+        }
+    }
+}
+
 /// Who answers an `ask` decision for the call running on this thread.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AskRoute {
+    /// Nothing named a route on this thread. [`CallHost::effective_route`]
+    /// says what that means in this process.
+    Missing,
     /// CLI/library callers without a host retain their configured legacy access.
-    /// Subc and native OpenCode/Pi entry points install an explicit route.
-    #[default]
     Lowered,
     /// A trusted plugin presents engine-generated asks and echoes approved IDs.
     Plugin {
@@ -395,7 +469,7 @@ pub fn ask_route_generation() -> u64 {
 pub fn current_ask_route() -> AskRoute {
     ASK_ROUTE
         .with(|slot| slot.borrow().clone())
-        .unwrap_or_default()
+        .unwrap_or(AskRoute::Missing)
 }
 
 /// Whether the call comes from a trusted plugin over its own connection. Only
@@ -458,6 +532,8 @@ pub enum AccessDenial {
     Floor,
     ProjectControl,
     ProjectControlUnverified(std::io::ErrorKind, Option<i32>),
+    /// This control folder has too many entries to look for links in it.
+    ProjectControlTooLarge(PathBuf),
     OutsideRoots,
     ReadOnly,
     UnsafeTemp(temp::TempDenial),
@@ -701,7 +777,7 @@ pub struct AccessPolicy {
     /// Built-in library reads are ordinary policy, not saved approvals.
     library_read_grants: Vec<AccessGrant>,
     worker: bool,
-    worker_project_controls: bool,
+    protects_project_controls: bool,
     pub scope_grants_denial: Option<ScopeGrantsDenial>,
     /// Shell-only configured write exceptions; they do not grant access to private stores.
     pub shell_write_allow: Vec<PathBuf>,
@@ -725,6 +801,9 @@ pub struct AccessPolicy {
     /// judge only what no other rule opens: the agent's project, or a file it
     /// has a permission for, can be in the temporary folder too.
     head_temp: bool,
+    /// Admit SQLite files in the temp guards. Only `delete_file` sets this: it
+    /// must then find that no process uses the files before it deletes one.
+    pub delete_checks_open_files: bool,
     /// Native host compatibility roots, not additional shell write roots.
     pub standalone_main_roots: Vec<PathBuf>,
     linked_worktrees: Option<linked_worktree::Project>,
@@ -738,9 +817,10 @@ pub struct AccessPolicy {
 
 /// The rule for paths outside a worker's checkout, given the person's
 /// setting. `allow` counts for main agents only: a worker still asks, and its
-/// head answers. Every worker's policy takes its rule from here, for file
-/// tools and for the folder questions of shell commands, so no other place
-/// decides it.
+/// head answers. Every worker's policy takes its rule from here through
+/// [`AccessPolicy::limit_to_worker`], for file tools, for the files that a call
+/// opens later and for the folder questions of shell commands, so no other
+/// place decides it.
 fn worker_outside(setting: AccessDecision) -> AccessDecision {
     match setting {
         AccessDecision::Allow => AccessDecision::Ask,
@@ -928,6 +1008,7 @@ impl AccessPolicy {
             standalone_managed_temp_roots: Vec::new(),
             standalone_owned_scratch: false,
             head_temp: false,
+            delete_checks_open_files: false,
             standalone_main_roots: Vec::new(),
             linked_worktrees: None,
             project_folders: Vec::new(),
@@ -950,7 +1031,7 @@ impl AccessPolicy {
             grants: Vec::new(),
             library_read_grants: Vec::new(),
             worker: false,
-            worker_project_controls: false,
+            protects_project_controls: false,
             scope_grants_denial: scope_grants_denial(),
             shell_write_allow: config
                 .sandbox
@@ -980,6 +1061,13 @@ impl AccessPolicy {
         self.install_scope_grants_from(stored, role, WorkerRustSources::daemon());
     }
 
+    /// Apply the limits of a worker. They don't depend on its database row,
+    /// which only decides about saved permissions and library reads.
+    pub fn limit_to_worker(&mut self) {
+        self.worker = true;
+        self.outside = worker_outside(self.outside.clone());
+    }
+
     fn install_scope_grants_from(
         &mut self,
         stored: Vec<AccessGrant>,
@@ -987,7 +1075,9 @@ impl AccessPolicy {
         rust_sources: &WorkerRustSources,
     ) {
         use crate::db::access_grants::ScopeRole;
-        self.worker = role == ScopeRole::Worker;
+        if role == ScopeRole::Worker {
+            self.limit_to_worker();
+        }
         self.scope_grants_denial = self.scope_grants_denial.or(scope_grants_denial());
         let reads_libraries = match role {
             ScopeRole::Worker => true,
@@ -1004,9 +1094,6 @@ impl AccessPolicy {
         } else {
             Vec::new()
         };
-        if self.worker {
-            self.outside = worker_outside(self.outside.clone());
-        }
         // Policies captured by a handler's off-thread work must also carry no
         // agent grants; a thread-local decision check alone would not do that.
         if self.scope_grants_denial.is_some() {
@@ -1234,10 +1321,11 @@ impl AccessPolicy {
                     PATH_ONLY.with(|state| state.set(PathOnly::NeedsFile));
                     return AccessDecision::Deny(AccessDenial::Floor);
                 }
-                let checked = crate::bounded_io::run(path, None, |path| Ok(temp::safe_file(&path)))
-                    .unwrap_or_else(|_| {
-                        Err(temp::TempDenial::new(path, temp::TempReason::Unreadable))
-                    });
+                let admit_sqlite = self.delete_checks_open_files;
+                let checked = crate::bounded_io::run(path, None, move |path| {
+                    Ok(temp::safe_file(&path, admit_sqlite))
+                })
+                .unwrap_or_else(|_| Err(temp::TempDenial::new(path, temp::TempReason::Unreadable)));
                 if let Err(denial) = checked {
                     return AccessDecision::Deny(AccessDenial::UnsafeTemp(denial));
                 }
@@ -1679,12 +1767,14 @@ impl AccessPolicy {
         self.decide_tree_write_using(path, FloorView::FileTools)
     }
 
-    pub fn set_worker_project_control_mode(&mut self, mode: Option<crate::config::SandboxMode>) {
-        self.worker_project_controls = mode.is_some_and(project_controls::enabled);
+    /// Close the files that Git, editors and shells run later to this
+    /// policy's writes, if `mode` is one that protects them.
+    pub fn set_project_control_mode(&mut self, mode: Option<crate::config::SandboxMode>) {
+        self.protects_project_controls = mode.is_some_and(project_controls::enabled);
     }
 
     /// Check a file tool's spelling as well as the resolved identity it will
-    /// touch. The worker restriction never participates in shell grant admission.
+    /// touch. The protection of project controls never participates in shell grant admission.
     pub fn decide_file_write(&self, spelled: &Path, identity: &Path, tree: bool) -> AccessDecision {
         self.decide_file_write_using(spelled, identity, tree, FloorView::FileTools)
     }
@@ -1706,7 +1796,7 @@ impl AccessPolicy {
         } else {
             self.decide(AccessOperation::Write, identity, false)
         };
-        if self.worker_project_controls && !matches!(decision, AccessDecision::Deny(_)) {
+        if self.protects_project_controls && !matches!(decision, AccessDecision::Deny(_)) {
             let grants = self.grants.iter().filter(|grant| {
                 grant.operation == AccessOperation::Write && grant.kind == GrantKind::Subtree
             });
@@ -1727,7 +1817,10 @@ impl AccessPolicy {
                 tree,
             ) {
                 Ok(true) => return AccessDecision::Deny(AccessDenial::ProjectControl),
-                Err(error) => {
+                Err(project_controls::Unverified::TooLarge(folder)) => {
+                    return AccessDecision::Deny(AccessDenial::ProjectControlTooLarge(folder))
+                }
+                Err(project_controls::Unverified::Io(error)) => {
                     return AccessDecision::Deny(AccessDenial::ProjectControlUnverified(
                         error.kind(),
                         error.raw_os_error(),
@@ -1790,8 +1883,9 @@ impl AccessPolicy {
             {
                 let managed = self.standalone_managed_temp_roots.clone();
                 let owned = self.standalone_owned_scratch;
+                let admit_sqlite = self.delete_checks_open_files;
                 let checked = crate::bounded_io::run(path, None, move |path| {
-                    Ok(temp::safe_tree(&path, &managed, owned))
+                    Ok(temp::safe_tree(&path, &managed, owned, admit_sqlite))
                 })
                 .unwrap_or_else(|_| Err(temp::TempDenial::new(path, temp::TempReason::Unreadable)));
                 if let Err(denial) = checked {
@@ -1949,6 +2043,7 @@ impl AccessPolicy {
             .extend(self.shell_grants(AccessOperation::Read));
         profile.data_policy.read_allow.push(temp_dir.clone());
         profile.data_policy.write_allow.push(temp_dir);
+        profile.saved_grants = self.grants.clone();
         Ok(profile)
     }
 }
@@ -1965,7 +2060,7 @@ fn cortexkit_data_denial_message(rule: FloorRule, path: &Path) -> Option<String>
     Some(match rule {
         FloorRule::CortexkitModuleData => format!("AFT's file tools never open files in the CortexKit data folder (~/.local/share/cortexkit/), because modules keep live databases there. Ask the owner of the CortexKit daemon about '{path}'."),
         FloorRule::CortexkitBusDataWrite => format!("path '{path}' is in a CortexKit message-bus data folder. AFT's file tools never write there, because the module rewrites these files while it runs."),
-        FloorRule::CortexkitDatabase => format!("path '{path}' is a CortexKit database file. AFT's file tools never open it, because modules manage their own databases. Use the owning module's own commands."),
+        FloorRule::CortexkitDatabase => format!("path '{path}' belongs to a CortexKit database. AFT's file tools never open it, because modules manage their own databases. Use the owning module's own commands."),
         FloorRule::SavedOutputs => format!("path '{path}' is in the folder for saved tool outputs. Only `read`, `grep` and shell commands open a file there, and only for the session it was saved for. Nothing can change it."),
         FloorRule::CortexkitCredential => format!("path '{path}' is a CortexKit credential file. AFT's file tools never open it, because it may contain passwords, tokens or keys."),
         _ => return None,
@@ -2540,7 +2635,7 @@ mod tests {
         let policy = AccessPolicy::from_config(&config, &storage, vec![], &home);
         let data_denial = "AFT's file tools never open files in the CortexKit data folder (~/.local/share/cortexkit/), because modules keep live databases there. Ask the owner of the CortexKit daemon about '<path>'.";
         for (relative, expected) in [
-            (".local/share/cortexkit/synapse/memory.db", "path '<path>' is a CortexKit database file. AFT's file tools never open it, because modules manage their own databases. Use the owning module's own commands."),
+            (".local/share/cortexkit/synapse/memory.db", "path '<path>' belongs to a CortexKit database. AFT's file tools never open it, because modules manage their own databases. Use the owning module's own commands."),
             (".local/share/cortexkit/synapse/api-ToKeN", "path '<path>' is a CortexKit credential file. AFT's file tools never open it, because it may contain passwords, tokens or keys."),
             (".local/share/cortexkit/run/probe.json", data_denial),
             (".local/share/cortexkit/signing/probe.json", data_denial),
@@ -2787,7 +2882,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let target = base.join("missing.json");
         let mut policy = policy(&root, &base.join("store"));
-        policy.set_worker_project_control_mode(Some(crate::config::SandboxMode::Strict));
+        policy.set_project_control_mode(Some(crate::config::SandboxMode::Strict));
         policy.grants.push(AccessGrant {
             path: target.clone(),
             kind: GrantKind::File,

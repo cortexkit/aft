@@ -39,12 +39,12 @@ pub fn open_entry(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Where the open entry is now, in the form the access policy uses for
+/// Where the entry opened as `path` is now, in the form the access policy uses for
 /// its identities (no `\\?\` prefix). With the link itself opened, this
 /// names the link entry, not what it points at.
 #[doc(hidden)]
-pub fn location(entry: &File) -> io::Result<PathBuf> {
-    crate::file_read_exact::opened_location(entry)
+pub fn location(entry: &File, path: &Path) -> io::Result<PathBuf> {
+    crate::file_read_exact::opened_location_as(entry, path)
         .map(|path| crate::path_identity::normalize_path(&path))
 }
 

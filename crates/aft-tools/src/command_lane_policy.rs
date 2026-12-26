@@ -9,6 +9,31 @@ pub(crate) fn is_read_only_command(command: &str) -> bool {
     )
 }
 
+/// Native commands that write through the edit pipeline and can run a project checker.
+pub fn command_may_run_checker(command: &str) -> bool {
+    matches!(
+        command,
+        "write"
+            | "edit_match"
+            | "edit_symbol"
+            | "batch"
+            | "apply_patch"
+            | "inline_symbol"
+            | "extract_function"
+            | "move_symbol"
+    )
+}
+
+/// Agent tools that translate into checker-capable commands, or fall back to one
+/// by its native command name. This does not change the spelling used in replies.
+pub fn tool_may_run_checker(name: &str) -> bool {
+    match crate::tool_gate::canonical_tool_name(name) {
+        Some("edit") => command_may_run_checker("edit_match"),
+        Some(canonical @ ("write" | "apply_patch")) => command_may_run_checker(canonical),
+        _ => command_may_run_checker(name.strip_prefix("aft_").unwrap_or(name)),
+    }
+}
+
 pub fn command_lane_explicit(command: &str) -> Option<Lane> {
     match command {
         "ping"
@@ -21,6 +46,7 @@ pub fn command_lane_explicit(command: &str) -> Option<Lane> {
         | "bash_owned_tasks"
         | "bash_wake_sessions"
         | "bash_wait_detach"
+        | "release_edit_registration"
         | "db_get_state"
         | "db_get_host_state"
         | "read"

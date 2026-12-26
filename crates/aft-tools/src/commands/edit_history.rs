@@ -73,6 +73,7 @@ pub fn handle_edit_history(req: &RawRequest, ctx: &AppContext) -> Response {
     let resolved = ctx.resolve_relative_path(Path::new(file));
 
     let backup = ctx.backup().lock();
+    let resolved = backup.newest_step_path(req.session(), &resolved);
     let history = backup.history(req.session(), &resolved);
     let generations = file_generations(&history);
     let current_generation = generations.last().copied().unwrap_or(0);

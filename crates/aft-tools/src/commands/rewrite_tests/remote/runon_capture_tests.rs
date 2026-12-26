@@ -348,9 +348,9 @@ async fn runon_capture_does_not_warn_for_read_only_overlap_that_refreshes_the_in
 }
 
 #[tokio::test]
-async fn runon_capture_warns_for_git_status_without_watcher_evidence() {
-    let done = run_with_overlaps(&[("git status --porcelain", None, true)]).await;
-    assert_warning(&done, Some("Copied while another command in this checkout was still running (`git status --porcelain`); its changes may be missing from the job."));
+async fn runon_capture_does_not_warn_for_git_status_without_watcher_evidence() {
+    let done = run_with_overlaps(&[("git status --porcelain", None, false)]).await;
+    assert_warning(&done, None);
 }
 
 #[tokio::test]
@@ -468,6 +468,7 @@ fn watcher_capture(root: &Path, path: &str) -> Arc<Capture> {
         journal.clone(),
         crate::config::BashChangedFiles::List,
         true,
+        Arc::new(test_fixture::FlushAnswer(true)),
     );
     test_fixture::event(
         &journal,

@@ -12,12 +12,23 @@ use ast_grep_core::Pattern;
 
 pub mod systemverilog;
 
-/// Supported languages for AST pattern matching via ast-grep.
-///
-/// TOML remains outside this enum, like YAML: its data-oriented grammar does
-/// not accept ast-grep's identifier metavariable sentinels as keys.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AstGrepLang {
+macro_rules! linked_languages {
+    ($($lang:ident),+ $(,)?) => {
+        /// Supported languages for AST pattern matching via ast-grep.
+        ///
+        /// TOML remains outside this enum, like YAML: its data-oriented grammar does
+        /// not accept ast-grep's identifier metavariable sentinels as keys.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum AstGrepLang { $($lang),+ }
+
+        impl AstGrepLang {
+            /// All linked grammars, including any new variant added to the enum.
+            pub const ALL: &'static [Self] = &[$(Self::$lang),+];
+        }
+    };
+}
+
+linked_languages! {
     TypeScript,
     Tsx,
     JavaScript,
@@ -710,48 +721,18 @@ mod tests {
 
     #[test]
     fn a_meta_variable_binds_in_every_language() {
-        for name in [
-            "typescript",
-            "tsx",
-            "javascript",
-            "python",
-            "rust",
-            "go",
-            "c",
-            "cpp",
-            "cuda",
-            "metal",
-            "zig",
-            "csharp",
-            "solidity",
-            "scss",
-            "vue",
-            "json",
-            "java",
-            "ruby",
-            "kotlin",
-            "swift",
-            "php",
-            "lua",
-            "perl",
-            "pascal",
-            "r",
-            "groovy",
-            "objc",
-            "nix",
-        ] {
-            let lang = AstGrepLang::from_str(name).unwrap();
-            let (source, pattern, expected) = meta_variable_sample(&lang);
+        for lang in AstGrepLang::ALL {
+            let (source, pattern, expected) = meta_variable_sample(lang);
             let compiled = lang
                 .compile_pattern(pattern)
-                .unwrap_or_else(|error| panic!("{name}: {pattern} must compile: {error}"));
+                .unwrap_or_else(|error| panic!("{lang:?}: {pattern} must compile: {error}"));
             let grep = lang.ast_grep(source);
             let captured: Vec<String> = grep
                 .root()
                 .find_all(&compiled)
                 .filter_map(|found| Some(found.get_env().get_match("X")?.text().to_string()))
                 .collect();
-            assert_eq!(captured, [expected], "{name}: {pattern}");
+            assert_eq!(captured, [expected], "{lang:?}: {pattern}");
         }
     }
 

@@ -22,6 +22,7 @@ import {
 
 import {
   type AftConfig,
+  deliverConfigLoadNotices,
   getConfigLoadNotices,
   getConfigValidationErrors,
   loadAftConfig,
@@ -80,10 +81,12 @@ beforeEach(() => {
   savedEnv = {
     HOME: process.env.HOME,
     XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    XDG_STATE_HOME: process.env.XDG_STATE_HOME,
     OPENCODE_CONFIG_DIR: process.env.OPENCODE_CONFIG_DIR,
   };
   process.env.HOME = join(root, "home");
   process.env.XDG_CONFIG_HOME = join(root, "xdg");
+  process.env.XDG_STATE_HOME = join(root, "state");
   delete process.env.OPENCODE_CONFIG_DIR;
 });
 
@@ -105,6 +108,24 @@ function loadWithUserConfig(user: unknown): AftConfig {
   }
   return loadAftConfig(project);
 }
+
+test("the moved card check notice is delivered only once for tap_and_check", () => {
+  const messages: string[] = [];
+  const deliver = (message: string) => messages.push(message);
+  const indexes = { semantic: false };
+  loadWithUserConfig({ indexes, approvals: { card_check: "tap" } });
+  deliverConfigLoadNotices(deliver);
+  expect(messages).toEqual([]);
+
+  const approvals = { card_check: "tap_and_check" };
+  expect(loadWithUserConfig({ indexes, approvals }).approvals).toBeUndefined();
+  deliverConfigLoadNotices(deliver);
+  loadWithUserConfig({ indexes, approvals, format_on_edit: true });
+  deliverConfigLoadNotices(deliver);
+  expect(messages).toEqual([
+    "The check that it's you before an approval is a setting of Approvals now. AFT no longer reads approvals.card_check.",
+  ]);
+});
 
 function stubContext(config: AftConfig): PluginContext {
   const pool = {

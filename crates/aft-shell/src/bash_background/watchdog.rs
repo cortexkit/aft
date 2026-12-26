@@ -673,7 +673,7 @@ pub(super) fn run_pass(
             continue;
         }
         if !timeout_check_stalled_for_test(registry)
-            && check_and_schedule_timeout_kill(registry, &task, BgTask::elapsed_for_metadata)
+            && check_and_schedule_timeout_kill(registry, &task, BgTask::time_used)
         {
             continue;
         }

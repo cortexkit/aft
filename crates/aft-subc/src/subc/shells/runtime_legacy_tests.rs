@@ -24,7 +24,7 @@ pub(super) fn collect_legacy(
     let key = FactsKey {
         revision,
         roots: bound_roots.clone(),
-        db_identity: db.map(|db| std::ptr::from_ref(db) as usize),
+        db_identity: db.map(|db| db.identity()),
     };
     let dirty = previous.key.as_ref() != Some(&key);
     let mut facts = previous;
@@ -34,7 +34,7 @@ pub(super) fn collect_legacy(
             if let Some(saved) = with_db_read(db, |conn| {
                 crate::db::bash_tasks::operator_shell_rows(conn, now().saturating_sub(RETENTION_MS))
             }) {
-                facts.saved = saved;
+                facts.saved = (0..).zip(saved).collect();
             } else {
                 db_available = false;
             }
@@ -58,7 +58,7 @@ pub(super) fn collect_legacy(
         }
     }
     if observe {
-        for saved in facts.saved.iter().cloned() {
+        for saved in facts.saved.values().cloned() {
             if sources.contains_key(&saved.task_id) {
                 continue;
             }

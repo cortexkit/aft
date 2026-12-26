@@ -3,9 +3,16 @@
  * Both go through Rust so backups and checkpoint rollback work the same way.
  */
 
-import { coerceBoolean, coerceStringArray, toolErrorFromResponse } from "@cortexkit/aft-bridge";
+import {
+  coerceBoolean,
+  coerceStringArray,
+  deleteBackupParts,
+  renderDescription,
+  toolErrorFromResponse,
+} from "@cortexkit/aft-bridge";
 import type { AgentToolResult, ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
+import { toolEnabled } from "../config.js";
 import type { PluginContext } from "../types.js";
 import { bridgeFor, callToolCall, textResult, withPathAliasPreparation } from "./_shared.js";
 import { assertExternalDirectoryPermission, resolvePathArg } from "./hoisted.js";
@@ -157,13 +164,17 @@ export function registerFsTools(pi: ExtensionAPI, ctx: PluginContext, surface: F
       withPathAliasPreparation({
         name: "aft_delete",
         label: "delete",
-        description:
-          "Delete one or more files (or directories). " +
-          (backupsDisabled
-            ? "Backup capture is disabled by user config, so this tool does not create undo snapshots. A directory tree containing a mount point of another filesystem is still refused. "
-            : "Each file is backed up before deletion — use `aft_safety undo` to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. ") +
-          "Directory deletion requires recursive: true. " +
-          "Returns { success, complete, deleted, skipped_files }: partial success is allowed; files that fail are reported in skipped_files.",
+        description: renderDescription(
+          [
+            "Delete one or more files (or directories). ",
+            ...deleteBackupParts(!backupsDisabled, true),
+            "Directory deletion requires recursive: true. Returns { success, complete, deleted, skipped_files }: partial success is allowed; files that fail are reported in skipped_files.",
+          ],
+          (name) => {
+            const spelling = name === "safety" ? "aft_safety" : name;
+            return toolEnabled(ctx.config, spelling) ? spelling : undefined;
+          },
+        ),
         parameters: DeleteParams,
         async execute(
           _toolCallId: string,

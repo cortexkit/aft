@@ -4715,12 +4715,6 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn atos_symbolication_integration_uses_own_debug_binary_when_available() {
-        eprintln!("SKIP: atos symbolication integration requires macOS");
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn atos_symbolication_integration_uses_own_debug_binary_when_available() {

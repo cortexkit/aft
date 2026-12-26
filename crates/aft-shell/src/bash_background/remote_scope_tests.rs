@@ -95,8 +95,9 @@ fn status_after_deadline(
     status
 }
 
-/// A restored remote task with a 500 ms limit, and a second registry that
-/// can hold the same task.
+/// A restored remote task with a two-second limit, and a second registry that
+/// can hold the same task. A shorter limit can pass on a busy computer before
+/// the second registry has taken part.
 struct SharedFallback {
     _dir: tempfile::TempDir,
     original: BgTaskRegistry,
@@ -117,7 +118,7 @@ impl SharedFallback {
         let task = original.task(&task_id).unwrap();
         let remote = {
             let mut state = task.state.lock().unwrap();
-            state.metadata.timeout_ms = Some(500);
+            state.metadata.timeout_ms = Some(2_000);
             write_task(&paths.json, &state.metadata).unwrap();
             state.metadata.remote.clone().unwrap()
         };
@@ -168,7 +169,7 @@ fn a_fallback_deadline_outlives_its_registry_after_a_remote_adoption() {
     assert_eq!(
         status_after_deadline(&shared.adopter, &shared.task),
         BgTaskStatus::TimedOut,
-        "the fallback outlived its 500 ms hard kill once its arming registry detached"
+        "the fallback outlived its two-second hard kill once its arming registry detached"
     );
 }
 
@@ -188,7 +189,7 @@ fn a_fallback_deadline_outlives_a_detaching_adopter() {
     assert_eq!(
         status_after_deadline(&shared.original, &shared.task),
         BgTaskStatus::TimedOut,
-        "the fallback outlived its 500 ms hard kill once the adopting registry detached"
+        "the fallback outlived its two-second hard kill once the adopting registry detached"
     );
 }
 

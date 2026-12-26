@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
   BashOutputPageDecoder,
+  OUTPUT_DROPPED_SCAN_INCOMPLETE_TEXT,
   REGEX_WINDOW_SCAN_INCOMPLETE_TEXT,
   TERMINAL_SCAN_INCOMPLETE_TEXT,
 } from "../bash-output-page.js";
@@ -54,6 +55,11 @@ describe("watch sentences shared with the engine", () => {
   test("the window-drop sentence is the engine's REGEX_WINDOW_SCAN_INCOMPLETE", () => {
     const found = /const REGEX_WINDOW_SCAN_INCOMPLETE: &str = "([^"]*)";/.exec(engineWatch);
     expect(found?.[1]).toBe(REGEX_WINDOW_SCAN_INCOMPLETE_TEXT);
+  });
+
+  test("the dropped-output sentence is the engine's OUTPUT_DROPPED_SCAN_INCOMPLETE", () => {
+    const found = /const OUTPUT_DROPPED_SCAN_INCOMPLETE: &str = "([^"]*)";/.exec(engineWatch);
+    expect(found?.[1]).toBe(OUTPUT_DROPPED_SCAN_INCOMPLETE_TEXT);
   });
 
   test("the mid-drain timeout sentence is the engine's", () => {

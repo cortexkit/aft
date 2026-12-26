@@ -55,6 +55,7 @@ use crate::parser::{
     parse_source_with_cached_parser, FileParser, LangId,
 };
 
+use guarded::ReplaceError;
 use ports::{BackupSnapshots, SnapshotRequest};
 
 mod c_preprocessor;
@@ -72,13 +73,17 @@ pub mod test_support;
 
 mod moved_access;
 
+#[doc(hidden)]
+pub mod guarded;
+
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod finished_file;
 #[cfg(windows)]
 mod windows_replace;
 
-use aft_base::settings_approval;
+use aft_base::held_entry::HeldEntry;
+use aft_base::{settings_approval, settings_notes};
 
 /// How [`atomic_write_source`] stored the new bytes.
 
@@ -183,12 +188,37 @@ fn atomic_write_source_with(
     )
 }
 
+#[derive(Clone, Copy)]
 enum SourceWriteTarget<'a> {
     ReplaceOrCreate,
-    CreateNew { moved_from: &'a Path },
+    /// Replace the file only if this check passes. It runs as the last thing
+    /// before the new content takes effect.
+    ReplaceIf(&'a dyn Fn() -> std::io::Result<()>),
+    CreateNew {
+        moved_from: &'a Path,
+    },
 }
 
+/// Write `bytes`, and note them for the path's undo step, and the change if
+/// `path` is a CortexKit settings file. A write that fails gives no note: the
+/// old content is still there or back, or nobody can tell what the file holds.
 fn atomic_write_source_to(
+    path: &Path,
+    bytes: &[u8],
+    restore_mode: Option<u32>,
+    target: SourceWriteTarget<'_>,
+    writer: impl FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<SourceWriteOutcome> {
+    let watched = settings_notes::watch(path);
+    let written = replace_or_rewrite(path, bytes, restore_mode, target, writer)?;
+    crate::backup::installed::wrote(path, bytes);
+    if let Some(watched) = watched {
+        watched.wrote(bytes);
+    }
+    Ok(written)
+}
+
+fn replace_or_rewrite(
     path: &Path,
     bytes: &[u8],
     mut restore_mode: Option<u32>,
@@ -196,39 +226,40 @@ fn atomic_write_source_to(
     mut writer: impl FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<SourceWriteOutcome> {
     use crate::durability::{sync_immediately, EventKind};
-    use std::fs::{self, OpenOptions};
+    use std::fs;
     use std::io;
-    // Follow an existing symlink just as an in-place write would, rather than
-    // replacing the link itself with a regular file.
+    let still_expected: &dyn Fn() -> io::Result<()> = match target {
+        SourceWriteTarget::ReplaceIf(still_expected) => still_expected,
+        _ => &expects_nothing,
+    };
     let moved_from = match target {
-        SourceWriteTarget::ReplaceOrCreate => None,
         SourceWriteTarget::CreateNew { moved_from } => Some(moved_from),
+        _ => None,
     };
     let create_only = moved_from.is_some();
-    let destination = match fs::symlink_metadata(path) {
-        Ok(_) if create_only => return Err(io::ErrorKind::AlreadyExists.into()),
-        Ok(metadata) if metadata.file_type().is_symlink() => fs::canonicalize(path)?,
-        Ok(_) => path.to_path_buf(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
-        Err(error) => return Err(error),
-    };
-    let original = if create_only {
-        // Never open a competing create as an existing file for an in-place write.
-        None
+    // The folder stays open from here on, and every step below works in it, so
+    // the write lands in the place that was checked or fails. A link that the
+    // check followed is written through, as an in-place write would, rather
+    // than replaced with a regular file.
+    let destination = if create_only {
+        HeldEntry::of(path)?
     } else {
-        match fs::metadata(&destination) {
-            Ok(metadata) => Some(metadata),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
+        HeldEntry::for_content(path)?
+    };
+    // Preserve the existing file's write-access checks even when its parent
+    // directory would permit replacing a read-only file by rename.
+    let original = match destination.kind()? {
+        // Never open a competing create as an existing file for an in-place write.
+        Some(_) if create_only => return Err(io::ErrorKind::AlreadyExists.into()),
+        Some(_) => {
+            let file = destination.open(false, true)?;
+            remote_links::check_open(&file, destination.shown())?;
+            Some(file.metadata()?)
         }
+        None => None,
     };
     let mut warnings = Vec::new();
     if let Some(metadata) = original.as_ref() {
-        // Preserve the existing file's write-access checks even when its parent
-        // directory would permit replacing a read-only file by rename.
-        let file = OpenOptions::new().write(true).open(&destination)?;
-        remote_links::check_open(&file, &destination)?;
-        drop(file);
         warnings.extend(source_recovery::leftover_copy_warnings(&destination));
         if !source_replacement::may_keep_access(&destination, metadata) {
             return write_source_in_place(
@@ -238,30 +269,27 @@ fn atomic_write_source_to(
                 &mut writer,
                 warnings,
                 restore_mode,
+                still_expected,
             );
         }
     }
-    let parent = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
     let write_temp = crate::backup::latency::time(crate::backup::latency::Part::WriteTemp);
-    let temporary = parent.join(format!(".aft-source-{}.tmp", random_suffix()?));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    let temporary = destination.sibling(format!(".aft-source-{}.tmp", random_suffix()?));
+    let moved_from = moved_from.map(HeldEntry::for_content).transpose()?;
     #[cfg(unix)]
-    if let Some(metadata) = original.as_ref() {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(metadata.permissions().mode() & 0o777);
-    }
-    #[cfg(unix)]
-    if let Some(source) = moved_from {
-        use std::os::unix::fs::OpenOptionsExt;
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
         // Restrict the file from the start: someone who opened it while it was
         // still empty could read a private file's content later.
-        options.mode(moved_access::mode(source)?);
-    }
-    let file = match options.open(&temporary) {
+        match (&moved_from, &original) {
+            (Some(source), _) => Some(moved_access::mode(&moved_access::open(source)?)?),
+            (None, Some(metadata)) => Some(metadata.permissions().mode() & 0o777),
+            (None, None) => None,
+        }
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    let file = match temporary.create_new(mode) {
         Ok(file) => file,
         // A writable file in a directory that refuses new entries can still be
         // rewritten in place, as it could before replacement writes existed.
@@ -276,22 +304,23 @@ fn atomic_write_source_to(
                 &mut writer,
                 warnings,
                 restore_mode,
+                still_expected,
             );
         }
         Err(error) => return Err(error),
     };
     struct RemoveTemporary {
-        path: std::path::PathBuf,
+        entry: HeldEntry,
         file: Option<fs::File>,
     }
     impl Drop for RemoveTemporary {
         fn drop(&mut self) {
             self.file.take();
-            let _ = fs::remove_file(&self.path);
+            let _ = self.entry.remove_file();
         }
     }
     let mut cleanup = RemoveTemporary {
-        path: temporary.clone(),
+        entry: temporary.clone(),
         file: Some(file),
     };
     let file = cleanup.file.as_mut().expect("temporary file is open");
@@ -307,11 +336,12 @@ fn atomic_write_source_to(
                 &mut writer,
                 warnings,
                 restore_mode,
+                still_expected,
             );
         }
     }
-    remote_links::check_open(file, &temporary)?;
-    if let Some(source) = moved_from {
+    remote_links::check_open(file, temporary.shown())?;
+    if let Some(source) = &moved_from {
         restore_mode = moved_access::copy(source, &destination, &temporary, file, &mut warnings)?;
     }
     #[cfg(unix)]
@@ -334,16 +364,18 @@ fn atomic_write_source_to(
     }
     drop(write_temp);
     let write_sync = crate::backup::latency::time(crate::backup::latency::Part::WriteSync);
-    sync_immediately(file, &temporary, EventKind::FileSync)
+    sync_immediately(file, temporary.shown(), EventKind::FileSync)
         .map_err(|error| io::Error::new(error.kind(), format!("durability: {error}")))?;
     drop(write_sync);
     cleanup.file.take();
     if !create_only {
-        remote_links::check_path(&destination)?;
+        remote_links::check_entry(&destination)?;
     }
-    // Last, so that as little as possible happens between this check and the
-    // rename that puts the new content in place.
+    // Last, so that as little as possible happens between these checks and the
+    // rename that puts the new content in place. The first can wait for an
+    // answer, and the file can change meanwhile.
     settings_approval::before_write(path)?;
+    still_expected()?;
     #[cfg(windows)]
     if let Some(metadata) = original.as_ref() {
         if source_replacement::replace_keeping_identity(&destination, &temporary)? {
@@ -361,6 +393,7 @@ fn atomic_write_source_to(
             &mut writer,
             warnings,
             restore_mode,
+            still_expected,
         );
     }
     {
@@ -368,21 +401,23 @@ fn atomic_write_source_to(
         if create_only {
             // The temporary guard retries removal if hard-link publication
             // succeeded without removing the temporary name.
-            let _ = aft_base::cross_volume::publish_no_replace(&temporary, &destination)?;
+            let _ = temporary.publish_new(&destination)?;
         } else {
-            crate::fs_lock::rename_over(&temporary, &destination)?;
+            temporary.rename_over(&destination)?;
         }
     }
     // The replacement has already committed; a directory sync failure cannot
     // be reported as a failed edit without implying the original still exists.
     let _dir_sync = crate::backup::latency::time(crate::backup::latency::Part::WriteDirSync);
-    if let Ok(directory) = fs::File::open(parent) {
-        let _ = sync_immediately(&directory, parent, EventKind::DirectorySync);
-    }
+    destination.sync_folder();
     Ok(SourceWriteOutcome {
         mode: SourceWriteMode::Replaced,
         warnings,
     })
+}
+
+fn expects_nothing() -> std::io::Result<()> {
+    Ok(())
 }
 
 /// 32 random hex digits for sibling temporary and recovery file names.
@@ -402,38 +437,38 @@ fn random_suffix() -> std::io::Result<String> {
 /// that also fails, the error names the copy. On Unix a write by a non-owner
 /// clears set-user-ID and set-group-ID bits, so the original mode is put back
 /// and a `mode_not_restored` warning reports when that is refused.
+///
+/// Nothing is written if `still_expected`, the last check before the file is
+/// truncated, fails.
 
 fn write_source_in_place(
-    destination: &Path,
+    destination: &HeldEntry,
     original: &std::fs::Metadata,
     bytes: &[u8],
     writer: &mut impl FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
     mut warnings: Vec<String>,
     restore_mode: Option<u32>,
+    still_expected: &dyn Fn() -> std::io::Result<()>,
 ) -> std::io::Result<SourceWriteOutcome> {
     use std::io::{self, Read, Seek, SeekFrom, Write};
     #[cfg(windows)]
     crate::slog_debug!("source_replace method=InPlace reason=replacement cannot preserve metadata");
-    let (mut file, saved) = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(destination)
-    {
+    let (mut file, saved) = match destination.open(true, true) {
         Ok(mut file) => {
-            remote_links::check_open(&file, destination)?;
+            remote_links::check_open(&file, destination.shown())?;
             let mut saved = Vec::new();
             file.read_to_end(&mut saved)?;
             (file, Some(saved))
         }
         // A write-only file cannot be read back for a recovery copy.
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => (
-            std::fs::OpenOptions::new().write(true).open(destination)?,
-            None,
-        ),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            (destination.open(false, true)?, None)
+        }
         Err(error) => return Err(error),
     };
+    let shown = destination.shown();
     if saved.is_none() {
-        remote_links::check_open(&file, destination)?;
+        remote_links::check_open(&file, shown)?;
     }
     let copy = match saved.as_deref() {
         Some(saved) => match source_recovery::save(destination, saved) {
@@ -441,7 +476,7 @@ fn write_source_in_place(
             Err(error) => {
                 warnings.push(format!(
                     "no_recovery_copy: {} was rewritten in place without a recovery copy ({error}); a crash during the write could have left it partly written",
-                    destination.display()
+                    shown.display()
                 ));
                 None
             }
@@ -449,12 +484,18 @@ fn write_source_in_place(
         None => {
             warnings.push(format!(
                 "no_recovery_copy: {} is not readable, so it was rewritten in place without a recovery copy; a crash during the write could have left it partly written",
-                destination.display()
+                shown.display()
             ));
             None
         }
     };
-    settings_approval::before_write(destination)?;
+    if let Err(error) = settings_approval::before_write(shown).and_then(|()| still_expected()) {
+        // The file is untouched, so the copy has nothing to recover.
+        if let Some(copy) = &copy {
+            source_recovery::discard(copy);
+        }
+        return Err(error);
+    }
     fn rewrite(
         file: &mut std::fs::File,
         destination: &Path,
@@ -475,7 +516,7 @@ fn write_source_in_place(
         aft_store::sync::sync_all(file, destination)
             .map_err(|error| io::Error::new(error.kind(), format!("durability: {error}")))
     }
-    if let Err(error) = rewrite(&mut file, destination, bytes, writer, restore_mode) {
+    if let Err(error) = rewrite(&mut file, shown, bytes, writer, restore_mode) {
         let Some(saved) = saved.as_deref() else {
             return Err(error);
         };
@@ -488,7 +529,7 @@ fn write_source_in_place(
         let rollback_mode = None;
         let restored = rewrite(
             &mut file,
-            destination,
+            shown,
             saved,
             &mut |file, content| file.write_all(content),
             rollback_mode,
@@ -496,7 +537,7 @@ fn write_source_in_place(
         return match (restored, copy) {
             (Ok(()), copy) => {
                 if let Some(copy) = copy {
-                    let _ = std::fs::remove_file(copy);
+                    let _ = copy.remove_file();
                 }
                 Err(error)
             }
@@ -504,15 +545,15 @@ fn write_source_in_place(
                 error.kind(),
                 format!(
                     "{error}; restoring the original bytes of {} also failed ({restore_error}); they are saved in {}",
-                    destination.display(),
-                    copy.display()
+                    shown.display(),
+                    copy.shown().display()
                 ),
             )),
             (Err(restore_error), None) => Err(io::Error::new(
                 error.kind(),
                 format!(
                     "{error}; restoring the original bytes of {} also failed ({restore_error})",
-                    destination.display()
+                    shown.display()
                 ),
             )),
         };
@@ -537,7 +578,7 @@ fn write_source_in_place(
             if !restored {
                 warnings.push(format!(
                     "mode_not_restored: writing {} changed its mode from {wanted:o} to {now:o} (the system clears set-user-ID and set-group-ID bits on write), and it could not be set back",
-                    destination.display()
+                    shown.display()
                 ));
             }
         }
@@ -558,13 +599,14 @@ fn write_source_in_place(
 
 mod source_replacement {
     use std::fs::{File, Metadata};
-    use std::path::Path;
+
+    use aft_base::held_entry::HeldEntry;
 
     /// Cheap checks that rule out a replacement before a temporary exists: a
     /// rename would split a hard link, and only the owner can give a new file
     /// the original's owner.
     #[cfg(unix)]
-    pub(super) fn may_keep_access(_destination: &Path, metadata: &Metadata) -> bool {
+    pub(super) fn may_keep_access(_destination: &HeldEntry, metadata: &Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid has no preconditions and cannot fail.
         let euid = unsafe { libc::geteuid() };
@@ -574,14 +616,14 @@ mod source_replacement {
     /// A replacement changes only one name, so a file with more than one hard
     /// link must be written in place to retain its other names.
     #[cfg(windows)]
-    pub(super) fn may_keep_access(destination: &Path, metadata: &Metadata) -> bool {
-        metadata.is_file() && super::windows_replace::link_count(destination) == Some(1)
+    pub(super) fn may_keep_access(destination: &HeldEntry, metadata: &Metadata) -> bool {
+        metadata.is_file() && super::windows_replace::link_count(&destination.location()) == Some(1)
     }
 
     /// Other platforms offer no checked way to copy ACLs, so a replacement
     /// could widen access; their existing files are rewritten in place.
     #[cfg(not(any(unix, windows)))]
-    pub(super) fn may_keep_access(_destination: &Path, _metadata: &Metadata) -> bool {
+    pub(super) fn may_keep_access(_destination: &HeldEntry, _metadata: &Metadata) -> bool {
         false
     }
 
@@ -589,13 +631,13 @@ mod source_replacement {
     /// then read them back. Returns false when any of them cannot be matched.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn copy_access(
-        destination: &Path,
-        _replacement_path: &Path,
+        destination: &HeldEntry,
+        _replacement_entry: &HeldEntry,
         replacement: &File,
         original: &Metadata,
     ) -> bool {
         use std::os::unix::fs::MetadataExt;
-        let Ok(source) = File::open(destination) else {
+        let Ok(source) = destination.open(true, false) else {
             return false;
         };
         // The original may have changed since it was first inspected; decide
@@ -639,20 +681,21 @@ mod source_replacement {
     /// written. The folder's inherited ACL can admit users the file does not.
     #[cfg(windows)]
     pub(super) fn copy_access(
-        destination: &Path,
-        replacement_path: &Path,
+        destination: &HeldEntry,
+        replacement: &HeldEntry,
         _replacement: &File,
         _original: &Metadata,
     ) -> bool {
-        super::windows_dacl::copy_protected(destination, replacement_path).is_ok()
+        super::windows_dacl::copy_protected(&destination.location(), &replacement.location())
+            .is_ok()
     }
 
     /// Other systems offer no checked way to copy ACLs, so a replacement
     /// could widen access; their existing files are rewritten in place.
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub(super) fn copy_access(
-        _destination: &Path,
-        _replacement_path: &Path,
+        _destination: &HeldEntry,
+        _replacement_entry: &HeldEntry,
         _replacement: &File,
         _original: &Metadata,
     ) -> bool {
@@ -665,10 +708,10 @@ mod source_replacement {
     /// loss of atomicity and rewrite the file in place instead.
     #[cfg(windows)]
     pub(super) fn replace_keeping_identity(
-        destination: &Path,
-        replacement: &Path,
+        destination: &HeldEntry,
+        replacement: &HeldEntry,
     ) -> std::io::Result<bool> {
-        super::windows_replace::replace(destination, replacement)
+        super::windows_replace::replace(&destination.location(), &replacement.location())
     }
 
     /// Extended attributes read and written through open file descriptors.
@@ -1089,9 +1132,11 @@ mod windows_dacl {
 /// the file, so the next write to that file reports where the bytes are.
 
 mod source_recovery {
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::File;
     use std::io::{self, Write};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+
+    use aft_base::held_entry::HeldEntry;
 
     const PREFIX: &str = ".aft-source-";
     const SUFFIX: &str = ".orig";
@@ -1099,13 +1144,6 @@ mod source_recovery {
     const RANDOM_LEN: usize = 32;
     /// Keep recovery names within common 255-byte file name limits.
     const MAX_NAMED_LEN: usize = 200;
-
-    fn parent_of(destination: &Path) -> &Path {
-        destination
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-    }
 
     /// The raw bytes of a file name: Unix bytes as stored, Windows UTF-16
     /// code units in little-endian order.
@@ -1149,20 +1187,16 @@ mod source_recovery {
 
     /// Warnings for recovery copies an interrupted earlier write of this file
     /// left behind; the new write does not touch them.
-    pub(super) fn leftover_copy_warnings(destination: &Path) -> Vec<String> {
-        let Some(identifier) = file_identifier(destination) else {
+    pub(super) fn leftover_copy_warnings(destination: &HeldEntry) -> Vec<String> {
+        let Some(identifier) = file_identifier(destination.shown()) else {
             return Vec::new();
         };
         let tail = format!("-{identifier}{SUFFIX}");
-        let Ok(entries) = fs::read_dir(parent_of(destination)) else {
-            return Vec::new();
-        };
-        entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|entry| entry.to_str())
+        destination
+            .sibling_names()
+            .into_iter()
+            .filter(|name| {
+                name.to_str()
                     .and_then(|entry| entry.strip_prefix(PREFIX))
                     .and_then(|entry| entry.strip_suffix(&tail))
                     .is_some_and(|random| {
@@ -1173,8 +1207,8 @@ mod source_recovery {
             .map(|copy| {
                 format!(
                     "recovery_copy_found: {} holds the bytes {} had before an earlier write was interrupted; this write did not use or remove it",
-                    copy.display(),
-                    destination.display()
+                    destination.shown().with_file_name(copy).display(),
+                    destination.shown().display()
                 )
             })
             .collect()
@@ -1183,60 +1217,50 @@ mod source_recovery {
     /// Create the copy readable only by its owner (Unix mode 0600, no
     /// inherited macOS ACL entries; on Windows the original file's DACL,
     /// protected from inheritance), then write and sync it and its directory.
-    pub(super) fn save(destination: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
-        let parent = parent_of(destination);
-        let copy = parent.join(copy_name(destination, &super::random_suffix()?));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&copy)?;
+    pub(super) fn save(destination: &HeldEntry, bytes: &[u8]) -> io::Result<HeldEntry> {
+        let copy = destination.sibling(copy_name(destination.shown(), &super::random_suffix()?));
+        let mut file = copy.create_new(Some(0o600))?;
         let prepared = (|| {
             make_private(destination, &copy, &file)?;
             file.write_all(bytes)?;
-            aft_store::sync::sync_all(&file, &copy)?;
-            if let Ok(directory) = File::open(parent) {
-                let _ = aft_store::sync::sync_all(&directory, parent);
-            }
+            aft_store::sync::sync_all(&file, copy.shown())?;
+            copy.sync_folder();
             Ok(())
         })();
         if let Err(error) = prepared {
             drop(file);
-            let _ = fs::remove_file(&copy);
+            let _ = copy.remove_file();
             return Err(error);
         }
         Ok(copy)
     }
 
     /// Remove a copy once the new bytes are safely written.
-    pub(super) fn discard(copy: &Path) {
-        let _ = fs::remove_file(copy);
+    pub(super) fn discard(copy: &HeldEntry) {
+        let _ = copy.remove_file();
     }
 
     #[cfg(target_os = "macos")]
-    fn make_private(_destination: &Path, _copy: &Path, file: &File) -> io::Result<()> {
+    fn make_private(_destination: &HeldEntry, _copy: &HeldEntry, file: &File) -> io::Result<()> {
         super::source_replacement::xattrs::clear_extended_acl(file)
     }
 
     /// Mode 0600 already limits a Linux default ACL to the owner, because a
     /// new file's ACL mask comes from the requested group bits.
     #[cfg(all(unix, not(target_os = "macos")))]
-    fn make_private(_destination: &Path, _copy: &Path, _file: &File) -> io::Result<()> {
+    fn make_private(_destination: &HeldEntry, _copy: &HeldEntry, _file: &File) -> io::Result<()> {
         Ok(())
     }
 
     /// Give the copy the original's DACL, protected so the directory's
     /// inheritable entries cannot widen it.
     #[cfg(windows)]
-    fn make_private(destination: &Path, copy: &Path, _file: &File) -> io::Result<()> {
-        super::windows_dacl::copy_protected(destination, copy)
+    fn make_private(destination: &HeldEntry, copy: &HeldEntry, _file: &File) -> io::Result<()> {
+        super::windows_dacl::copy_protected(&destination.location(), &copy.location())
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn make_private(_destination: &Path, _copy: &Path, _file: &File) -> io::Result<()> {
+    fn make_private(_destination: &HeldEntry, _copy: &HeldEntry, _file: &File) -> io::Result<()> {
         Err(io::Error::other(
             "no private file permissions on this platform",
         ))
@@ -1591,6 +1615,11 @@ impl EditObservation {
     pub fn check(&self, path: &Path) -> Result<(), AftError> {
         self.expected.check(path)
     }
+    /// The version of the file that was read.
+    #[doc(hidden)]
+    pub fn seen(&self) -> &mutation::Version {
+        &self.expected
+    }
     #[doc(hidden)]
     pub fn missing(path: &Path) -> Self {
         Self {
@@ -1744,8 +1773,17 @@ pub fn build_unbounded_unified_diff(file: &str, before: &str, after: &str) -> St
     )
 }
 
-/// Reject an identity edit before writing or recording undo state.
+/// The answer to an `edit` whose new text equals the text it matched: done,
+/// with nothing written and no undo state recorded.
+pub fn unchanged_edit_response(id: &str, file: &str) -> crate::protocol::Response {
+    crate::protocol::Response::success(
+        id,
+        serde_json::json!({ "file": file, "no_op": true, "nothing_written": true }),
+    )
+}
 
+/// Reject an identical `write` or an empty append before writing or recording
+/// undo state.
 pub fn no_change_response(id: &str) -> crate::protocol::Response {
     crate::protocol::Response::error(
         id,
@@ -2315,6 +2353,8 @@ pub struct WriteResult {
     pub lsp_outcome: Option<std::sync::Arc<dyn ports::PostWriteDiagnostics + Send + Sync>>,
     /// Post-format excerpt when the formatter reflowed the applied edit.
     pub reformatted_excerpt: Option<ReformattedExcerpt>,
+    /// What the formatter made of the written text, if that was put in.
+    formatted_text: Option<String>,
     pub final_text: Option<ObservedFinalText>,
     /// Warnings from writing the file itself (see [`SourceWriteOutcome`]),
     /// added to the reply's `warnings` array.
@@ -2357,6 +2397,7 @@ impl WriteResult {
             rolled_back: false,
             rollback_skipped_reason: None,
             lsp_outcome,
+            formatted_text: None,
             final_text: None,
             write_warnings: Vec::new(),
             reformatted_excerpt,
@@ -2380,6 +2421,13 @@ impl WriteResult {
     #[doc(hidden)]
     pub fn deleted_before_format(&self) -> bool {
         self.format_skipped_reason.as_deref() == Some("file_deleted")
+    }
+
+    /// The text that AFT itself left in the file, which `written` was written
+    /// to: the formatter's result, if it was put in.
+    #[doc(hidden)]
+    pub fn text_left<'a>(&'a self, written: &'a str) -> &'a str {
+        self.formatted_text.as_deref().unwrap_or(written)
     }
 
     /// What the reply's diff ends in when the file can't be read: nothing if
@@ -2616,6 +2664,7 @@ pub fn validate_written_files(
 pub struct WriteConfig<'a> {
     session: &'a Config,
     target_formatting: bool,
+    language_link: Option<&'a Path>,
 }
 
 impl<'a> WriteConfig<'a> {
@@ -2623,7 +2672,16 @@ impl<'a> WriteConfig<'a> {
         Self {
             session,
             target_formatting: true,
+            language_link: None,
         }
+    }
+
+    /// Take the language from the name of `link`, which leads to the written
+    /// file. For a file whose own name tells none, such as `store/3f2a` behind
+    /// `app.ts`.
+    pub fn with_language_of(mut self, link: Option<&'a Path>) -> Self {
+        self.language_link = link;
+        self
     }
 }
 
@@ -2632,6 +2690,7 @@ impl<'a> From<&'a Config> for WriteConfig<'a> {
         Self {
             session,
             target_formatting: false,
+            language_link: None,
         }
     }
 }
@@ -2674,11 +2733,12 @@ pub fn write_format_validate(
         false,
         None,
         None,
-        None,
+        Expected::Anything,
     )
 }
 
 /// Reuse the captured original only while its strong file identity still matches.
+/// The file is replaced only if it is still the version in `observation`.
 
 #[doc(hidden)]
 pub fn write_format_validate_observed<'a>(
@@ -2731,7 +2791,7 @@ pub fn write_format_validate_bytes_observed<'a>(
         false,
         Some(locks),
         None,
-        None,
+        Expected::Version(observation.seen()),
     )
 }
 
@@ -2739,12 +2799,16 @@ pub fn write_format_validate_bytes_observed<'a>(
 /// verdict. Hard-link aliases can share a lock key, so releasing and reacquiring
 /// one while holding another would deadlock. Release the completed file before
 /// any later checks or language-server work.
+///
+/// The locks only hold back other AFT calls, so the file is replaced only if it
+/// is still the version `seen`, which `content` was made from.
 
 #[doc(hidden)]
 pub fn write_format_validate_admitted<'a>(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
     path: &Path,
     content: &str,
+    seen: &mutation::Version,
     config: impl Into<WriteConfig<'a>>,
     params: &serde_json::Value,
     created: bool,
@@ -2761,7 +2825,7 @@ pub fn write_format_validate_admitted<'a>(
         created,
         None,
         Some(after_syntax),
-        None,
+        Expected::Version(seen),
     )
 }
 
@@ -2790,7 +2854,7 @@ pub fn create_format_validate_admitted<'a>(
         created,
         None,
         Some(after_syntax),
-        Some(moved_from),
+        Expected::MovedFrom(moved_from),
     )
 }
 
@@ -2801,6 +2865,16 @@ mod python_indent;
 pub(crate) mod swift;
 
 pub mod tool_launcher;
+
+/// What the shared write pipeline must find at the path to write there.
+#[derive(Clone, Copy)]
+enum Expected<'a> {
+    Anything,
+    /// This version, which can also say that there is no file.
+    Version(&'a mutation::Version),
+    /// No file, because the content is moved here from this path.
+    MovedFrom(&'a Path),
+}
 
 fn write_format_validate_impl(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
@@ -2813,14 +2887,15 @@ fn write_format_validate_impl(
     syntax_checked_by_caller: bool,
     file_locks: Option<Vec<mutation::FileLock>>,
     after_syntax: Option<&dyn Fn()>,
-    moved_from: Option<&Path>,
+    expected: Expected<'_>,
 ) -> Result<WriteResult, AftError> {
+    let language_path = config.language_link.unwrap_or(path);
     // A file this call creates has no prior content: it cannot be rolled back
     // to anything, so an invalid result is kept and reported through
     // `syntax_error_line` instead. With `syntax_checked_by_caller`, the file
     // was created earlier in the caller's own multi-step operation: it also
     // has no prior content to protect, and the caller checks its syntax.
-    let existed = moved_from.is_none()
+    let existed = !matches!(expected, Expected::MovedFrom(_))
         && !syntax_checked_by_caller
         && (captured_original.is_some() || path.exists());
     let pre_write_content = if let Some(source) = captured_original {
@@ -2837,7 +2912,7 @@ fn write_format_validate_impl(
     // and invalid syntax is reported without rollback.
     let mut was_syntax_valid = pre_write_content
         .as_deref()
-        .and_then(|source| check_edited_source_syntax(path, source).valid);
+        .and_then(|source| check_edited_source_syntax(language_path, source).valid);
     #[cfg(all(test, unix))]
     swift::rollback_diagnostics::record(
         path,
@@ -2848,20 +2923,29 @@ fn write_format_validate_impl(
     let _view_intent = crate::write_intent::record_paths([path]);
     // Step 1: Write
     let write_phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Write);
-    let write = if let Some(source) = moved_from {
-        atomic_create_source(path, content.as_bytes(), source)
-    } else {
-        atomic_write_source(path, content.as_bytes())
+    let content_bytes = content.as_bytes();
+    let write = match expected {
+        Expected::Anything => {
+            atomic_write_source(path, content_bytes).map_err(ReplaceError::Failed)
+        }
+        // Compared once more here: parsing the old text, syncing the new one
+        // and asking about a settings file take time, in which an editor can
+        // save the file.
+        Expected::Version(seen) => guarded::replace_seen(path, content_bytes, seen),
+        Expected::MovedFrom(source) => {
+            atomic_create_source(path, content_bytes, source).map_err(ReplaceError::Failed)
+        }
     };
     let mut write_warnings = write
-        .map_err(|e| AftError::InvalidRequest {
-            message: format!("failed to write file: {}", e),
+        .map_err(|error| match error {
+            ReplaceError::Changed(error) => error,
+            ReplaceError::Failed(error) => AftError::InvalidRequest {
+                message: format!("failed to write file: {error}"),
+            },
         })?
         .warnings;
     drop(file_locks);
     crate::tool_progress::report();
-    #[cfg(any(test, feature = "test-support"))]
-    let admission_extended = after_syntax.map(|_| std::time::Instant::now());
     drop(write_phase);
 
     // Step 2: Format (before validate so we validate the formatted content)
@@ -2869,6 +2953,7 @@ fn write_format_validate_impl(
     let written = format::WrittenFile {
         bytes: content.as_bytes(),
         lock_held: after_syntax.is_some(),
+        language_link: config.language_link,
     };
     let format::FormatOutcome {
         formatted,
@@ -2905,17 +2990,17 @@ fn write_format_validate_impl(
         .filter(|_| !syntax_checked_by_caller)
         .and_then(|source| {
             if !existed {
-                let check = check_created_file_syntax(tool_policy, path, source);
+                let check = check_created_file_syntax(tool_policy, language_path, source);
                 syntax_error_line = check.first_error_line;
                 syntax_skipped_reason = check.skipped_reason;
                 return check.valid;
             }
-            let check = check_edited_source_syntax(path, source);
+            let check = check_edited_source_syntax(language_path, source);
             syntax_skipped_reason = check.skipped_reason;
             let syntax_valid = check.valid;
             #[cfg(all(test, unix))]
             swift::rollback_diagnostics::record(path, "edited tree-sitter validity", syntax_valid);
-            if bash::applies(path) {
+            if bash::applies(language_path) {
                 bash::confirm_if_needed(
                     tool_policy,
                     source,
@@ -2926,7 +3011,7 @@ fn write_format_validate_impl(
             } else {
                 swift::confirm_if_needed(
                     tool_policy,
-                    path,
+                    language_path,
                     source,
                     pre_write_content.as_deref(),
                     &mut was_syntax_valid,
@@ -2953,6 +3038,8 @@ fn write_format_validate_impl(
             let _rollback_admission = after_syntax
                 .is_none()
                 .then(|| mutation::lock_files(&[path]));
+            // Taken before the comparison, so that a save after it is noticed too.
+            let seen = mutation::Version::without_content(path);
             let current = ObservedFinalText::read(path);
             if !final_text
                 .as_ref()
@@ -2968,17 +3055,26 @@ fn write_format_validate_impl(
                 false
             } else {
                 let _phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Write);
-                let rollback = atomic_write_source(path, original.as_bytes()).map_err(|e| {
-                    AftError::InvalidRequest {
-                        message: format!("failed to roll back invalid edit: {}", e),
+                match guarded::replace_seen(path, original.as_bytes(), &seen) {
+                    Ok(rollback) => {
+                        for warning in rollback.warnings {
+                            if !write_warnings.contains(&warning) {
+                                write_warnings.push(warning);
+                            }
+                        }
+                        true
                     }
-                })?;
-                for warning in rollback.warnings {
-                    if !write_warnings.contains(&warning) {
-                        write_warnings.push(warning);
+                    Err(ReplaceError::Changed(_)) => {
+                        final_text = ObservedFinalText::read(path);
+                        rollback_skipped_reason = Some("file_changed");
+                        false
+                    }
+                    Err(ReplaceError::Failed(error)) => {
+                        return Err(AftError::InvalidRequest {
+                            message: format!("failed to roll back invalid edit: {error}"),
+                        });
                     }
                 }
-                true
             }
         } else {
             false
@@ -2987,12 +3083,6 @@ fn write_format_validate_impl(
         false
     };
     if let Some(after_syntax) = after_syntax {
-        #[cfg(any(test, feature = "test-support"))]
-        BATCH_SYNTAX_HOLD_TIMES.with(|times| {
-            if let Some(times) = times.borrow_mut().as_mut() {
-                times.push(admission_extended.unwrap().elapsed());
-            }
-        });
         after_syntax();
     }
 
@@ -3002,7 +3092,7 @@ fn write_format_validate_impl(
     let (validation_errors, validate_skipped_reason) = if validate_requested {
         notify_full_validation_start();
         let _phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Validate);
-        format::validate_full(tool_policy, path, config)
+        format::validate_full(tool_policy, language_path, config)
     } else {
         (Vec::new(), None)
     };
@@ -3032,7 +3122,7 @@ fn write_format_validate_impl(
     Ok(WriteResult {
         markdown_table_advisory: final_text
             .as_ref()
-            .and_then(|observed| markdown_table_advisory(path, &observed.text)),
+            .and_then(|observed| markdown_table_advisory(language_path, &observed.text)),
         syntax_valid,
         syntax_skipped_reason,
         syntax_error_line,
@@ -3045,6 +3135,7 @@ fn write_format_validate_impl(
         rollback_skipped_reason,
         lsp_outcome: None,
         reformatted_excerpt,
+        formatted_text,
         final_text,
         write_warnings,
     })
@@ -3342,9 +3433,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) static BEFORE_SYNTAX_ROLLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) static BATCH_SYNTAX_HOLD_TIMES: std::cell::RefCell<Option<Vec<std::time::Duration>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -4677,7 +4765,8 @@ mod in_place_write_tests {
     #[cfg(unix)]
     fn assert_leftover_copy_is_reported(path: &Path) {
         std::fs::write(path, "old\n").unwrap();
-        let copy = source_recovery::save(path, b"old\n").unwrap();
+        let copy = source_recovery::save(&HeldEntry::of(path).unwrap(), b"old\n").unwrap();
+        let copy = copy.shown();
         let outcome = atomic_write_source(path, b"new\n").unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"new\n");
         assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
@@ -4687,7 +4776,7 @@ mod in_place_write_tests {
             "{:?}",
             outcome.warnings
         );
-        assert_eq!(std::fs::read(&copy).unwrap(), b"old\n");
+        assert_eq!(std::fs::read(copy).unwrap(), b"old\n");
     }
 
     #[cfg(unix)]
@@ -5023,8 +5112,23 @@ pub(crate) fn atomic_write_source_with_mode(
     bytes: &[u8],
     restore_mode: Option<u32>,
 ) -> std::io::Result<SourceWriteOutcome> {
+    write_source_and_log(
+        path,
+        bytes,
+        restore_mode,
+        SourceWriteTarget::ReplaceOrCreate,
+    )
+}
+
+/// Write a source file, and log where the time went if it was slow.
+fn write_source_and_log(
+    path: &Path,
+    bytes: &[u8],
+    restore_mode: Option<u32>,
+    target: SourceWriteTarget<'_>,
+) -> std::io::Result<SourceWriteOutcome> {
     let started = std::time::Instant::now();
-    let result = atomic_write_source_with(path, bytes, restore_mode, |file, bytes| {
+    let result = atomic_write_source_to(path, bytes, restore_mode, target, |file, bytes| {
         use std::io::Write;
         file.write_all(bytes)
     });

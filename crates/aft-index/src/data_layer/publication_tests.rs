@@ -31,6 +31,7 @@ use super::incremental::LiveCheckout;
 use crate::callgraph_store::join::CallgraphBlob;
 
 mod golden_segment;
+mod shared_slices;
 
 /// Every parsed file's content record, by the parse key its parse carries.
 type Records = HashMap<String, (RecordKey, Arc<ContentRecord>)>;

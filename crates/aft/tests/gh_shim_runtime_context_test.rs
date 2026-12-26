@@ -1108,7 +1108,7 @@ fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
                 assert_eq!(output.status.code(), Some(86), "{tuple}");
                 assert!(output.stdout.is_empty(), "{tuple}");
                 let refusal = String::from_utf8_lossy(&output.stderr);
-                assert_eq!(refusal, "gh-shim: gh_shim_seam_refusal: task_gh_policy_denied: this GitHub write is not allowed for bots, or wasn't when the shell started (not_governed). Nothing was sent. Start the command again in a new shell. This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use.\n", "{tuple}");
+                assert_eq!(refusal, "gh-shim: This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use. gh_shim_seam_refusal: task_gh_policy_denied: this GitHub write is not allowed for bots, or wasn't when the shell started (not_governed). Nothing was sent. Start the command again in a new shell.\n", "{tuple}");
                 assert!(!recorder.exists());
                 assert!(!audit_path.exists());
             }
@@ -1853,23 +1853,19 @@ impl SlowTestDaemon {
                                                 if offer_write_relay {
                                                     operations.push(json!({ "name": "gh_shim.bot_request", "kind": "mutate" }));
                                                 }
-                                                let response_body = json!({
-                                                    "op": "catalog.list",
-                                                    "generation": 1,
-                                                    "modules": [{
-                                                        "module_id": "aft",
-                                                        "module_version": "0.1.0",
-                                                        "roles": [{
-                                                            "role": "management_surface",
-                                                            "operations": operations,
-                                                            "config_schema": {},
-                                                            "observability": [],
-                                                            "identity_scope": ["project"]
-                                                        }],
-                                                        "control_ops": []
+                                                let asked: Value = serde_json::from_slice(&frame.body).expect("catalog request");
+                                                let response_body = crate::subc_fake::catalog_reply(&asked, 1, &json!([{
+                                                    "module_id": "aft",
+                                                    "module_version": "0.1.0",
+                                                    "roles": [{
+                                                        "role": "management_surface",
+                                                        "operations": operations,
+                                                        "config_schema": {},
+                                                        "observability": [],
+                                                        "identity_scope": ["project"]
                                                     }],
-                                                    "subc_ops": ["catalog.list", "route.open"]
-                                                });
+                                                    "control_ops": []
+                                                }]));
                                                 let resp = Frame::build_with_version(
                                                     frame.header.ver,
                                                     FrameType::Response,

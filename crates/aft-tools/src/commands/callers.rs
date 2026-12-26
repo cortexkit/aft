@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use super::include_tests_param;
 use crate::commands::callgraph_store_adapter::{
     callers_result, disclose_macro_gaps, macro_gap_paths, note_callgraph_served,
     store_error_response,
@@ -98,12 +99,4 @@ fn answer_callers(req: &RawRequest, ctx: &AppContext) -> Response {
             }
         }
     })
-}
-
-fn include_tests_param(req: &RawRequest) -> bool {
-    req.params
-        .get("includeTests")
-        .or_else(|| req.params.get("include_tests"))
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
 }

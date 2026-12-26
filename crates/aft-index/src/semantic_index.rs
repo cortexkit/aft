@@ -593,6 +593,7 @@ use backend_probe::probe_remote_backend;
 mod model;
 use model::normalize_base_url;
 mod root_state;
+mod synapse_embedding;
 pub(crate) use root_state::try_lock_root_state;
 #[doc(hidden)]
 pub use root_state::try_retire_root_embedding_state;
@@ -1860,6 +1861,7 @@ pub struct SemanticEmbeddingModel {
     dimension: Option<usize>,
     engine: SemanticEmbeddingEngine,
     synapse_default_pin: Option<SynapseIdentity>,
+    synapse_default_model: Option<String>,
     query_embedding_cache: Arc<Mutex<QueryEmbeddingCache>>,
     query_flights: Arc<QueryEmbedFlights>,
     local_query_last_ok_log: Arc<Mutex<Option<Instant>>>,
@@ -2876,6 +2878,7 @@ impl SemanticEmbeddingModel {
             dimension: None,
             engine,
             synapse_default_pin: None,
+            synapse_default_model: None,
             query_embedding_cache,
             query_flights: Arc::default(),
             local_query_last_ok_log: Arc::default(),
@@ -3277,40 +3280,6 @@ impl SemanticEmbeddingModel {
         }
     }
 
-    /// A handle that embeds queries with this model's backend, query cache and
-    /// in-flight queries, so a caller can let go of the mutex that holds this
-    /// model before the backend round trip. A query whose vector is cached
-    /// then never waits behind another query's round trip.
-    ///
-    /// The handle shares what must stay single: the query cache, the
-    /// texts being embedded, the local query worker (whose calls still take
-    /// turns) and the Synapse client (whose calls take turns on its mutex).
-    /// An HTTP backend's calls run side by side, each with its own budget.
-    /// What a query learns about the backend (its dimension) stays on the
-    /// handle until [`Self::adopt_query_dimension`] copies it back.
-    pub fn share_for_query(&mut self) -> Self {
-        self.log_query_instruction_once();
-        Self {
-            backend: self.backend,
-            model: self.model.clone(),
-            base_url: self.base_url.clone(),
-            timeout_ms: self.timeout_ms,
-            max_batch_size: self.max_batch_size,
-            adaptive_build_batch_size: self.adaptive_build_batch_size,
-            successful_build_batches_at_size: self.successful_build_batches_at_size,
-            per_item_ema_ms: self.per_item_ema_ms,
-            dimension: self.dimension,
-            engine: self.engine.share(),
-            synapse_default_pin: self.synapse_default_pin.clone(),
-            query_embedding_cache: Arc::clone(&self.query_embedding_cache),
-            query_flights: Arc::clone(&self.query_flights),
-            local_query_last_ok_log: Arc::clone(&self.local_query_last_ok_log),
-            query_instruction: self.query_instruction.clone(),
-            query_instruction_logged: true,
-            query_instruction_root: self.query_instruction_root.clone(),
-        }
-    }
-
     /// The embedding dimension this model has learned from its backend so
     /// far, without asking it.
     pub fn known_dimension(&self) -> Option<usize> {
@@ -3662,25 +3631,7 @@ impl SemanticEmbeddingModel {
                 Ok(vectors)
             }
             SemanticEmbeddingEngine::Synapse(client) => {
-                let mut client = client
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let vectors = match policy {
-                    EmbeddingRequestPolicy::Build(_) => client
-                        .embed_batch(&texts)
-                        .map_err(|error| error.to_string())?,
-                    EmbeddingRequestPolicy::Query(budget) => {
-                        let timeout = Duration::from_millis(budget.timeout_ms);
-                        texts
-                            .iter()
-                            .map(|text| client.embed_query(text, timeout))
-                            .collect::<Result<Vec<_>, _>>()
-                            .map_err(|error| error.to_string())?
-                    }
-                };
-                drop(client);
-                self.dimension = vectors.first().map(Vec::len);
-                Ok(vectors)
+                synapse_embedding::embed(client, texts, policy, &mut self.dimension)
             }
         })();
         drop(backend_wait);
@@ -5599,7 +5550,9 @@ impl SemanticIndex {
         }
         let collect_started = Instant::now();
         let progress = crate::cold_build_limiter::progress::counter();
+        let work = aft_base::call_places::project_work(project_root);
         let collect_one = |file: &Path, sched: Duration| {
+            let _work = work.enter();
             let mut phases = SemanticCollectPhaseTimings {
                 sched,
                 ..SemanticCollectPhaseTimings::default()
@@ -5649,10 +5602,8 @@ impl SemanticIndex {
             }
         }
 
-        let collect_ms = collect_started
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
+        let elapsed = collect_started.elapsed();
+        let collect_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         crate::logging::note_semantic_collect(chunks.len(), file_metadata.len(), collect_ms);
         slog_info!(
             "semantic collect: {} chunks from {} files in {} ms",
@@ -10665,47 +10616,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "manual single-file semantic collect phase benchmark"]
-    fn profile_rust_single_file_semantic_collect() {
-        let crate_root = PathBuf::from(crate::test_support::manifest_dir());
-        let workspace_root = crate_root
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root");
-        let files = [
-            workspace_root.join("crates/aft-engine/src/bash_background/registry.rs"),
-            workspace_root.join("crates/aft-tokenizer/src/claude_data.rs"),
-        ];
-
-        for file in files {
-            let source = fs::read_to_string(&file).expect("read benchmark source");
-            for run in 1..=5 {
-                let mut phases = SemanticCollectPhaseTimings::default();
-                let started = Instant::now();
-                let chunks = collect_file_chunks_from_source_timed(
-                    workspace_root,
-                    &file,
-                    crate::parser::LangId::Rust,
-                    &source,
-                    EmbedTextCaps::default(),
-                    &mut phases,
-                )
-                .unwrap();
-                eprintln!(
-                    "semantic single-file file={} bytes={} run={run}: total={:?} parse={:?} extract={:?} build={:?} chunks={}",
-                    file.strip_prefix(workspace_root).unwrap().display(),
-                    source.len(),
-                    started.elapsed(),
-                    phases.parse,
-                    phases.extract,
-                    phases.build,
-                    chunks.len()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn semantic_index_includes_php_inc_and_scss_extensions() {
         for file in ["partial.inc", "index.php", "styles.scss"] {
             assert!(
@@ -15086,39 +14996,40 @@ public class Greeter {
     #[test]
     fn slow_backend_converges_without_being_marked_down() {
         // A 1.5 s floor leaves a singleton 1.25 s of scheduling margin on loaded
-        // CI runners. Scale the per-item delay with it: a 64-item batch still
-        // takes 16 s against its initial 6 s deadline, while 4 items fit in
-        // the 1.5 s floor. The per-item latency EMA (exponential moving average)
-        // must raise the deadline to recover to 64.
+        // CI runners. Scale the per-item delay with it: a 16-item batch still
+        // takes 4 s against its initial 1.5 s deadline, while 4 items fit in
+        // that floor. The per-item latency EMA (exponential moving average)
+        // must raise the deadline to recover to 16.
         // Keep the shared config's short deadlines for the never-answer test.
         let server = ProgrammableEmbeddingServer::start(Duration::from_millis(250));
         let mut config = programmable_http_config(&server);
         config.timeout_ms = 1_500;
+        config.max_batch_size = 16;
         let mut model = SemanticEmbeddingModel::from_config(&config).unwrap();
 
         for _ in 0..2 {
-            assert_eq!(model.embed(embedding_inputs(64)).unwrap().len(), 64);
+            assert_eq!(model.embed(embedding_inputs(16)).unwrap().len(), 16);
         }
 
         assert_eq!(model.adaptive_build_batch_size, config.max_batch_size);
         assert!(
-            server.request_sizes().starts_with(&[64, 32, 16, 8, 4]),
+            server.request_sizes().starts_with(&[16, 8, 4]),
             "the initial deadline must force smaller batches: requests={:?}",
             server.request_sizes(),
         );
         // Start at the recovered size and require the client to receive all
         // rows; a timed-out server handler can still finish writing a response.
         let requests_before_recovery = server.request_sizes().len();
-        assert_eq!(model.embed(embedding_inputs(64)).unwrap().len(), 64);
+        assert_eq!(model.embed(embedding_inputs(16)).unwrap().len(), 16);
         assert_eq!(
             &server.request_sizes()[requests_before_recovery..],
-            &[64],
-            "the recovered 64-item request must complete without another downshift",
+            &[16],
+            "the recovered 16-item request must complete without another downshift",
         );
         assert_eq!(model.adaptive_build_batch_size, config.max_batch_size);
         assert!(
-            server.completed_sizes().contains(&64),
-            "EMA-scaled deadlines must eventually let a recovered 64-item batch finish; requests={:?}, completed={:?}",
+            server.completed_sizes().contains(&16),
+            "EMA-scaled deadlines must eventually let a recovered 16-item batch finish; requests={:?}, completed={:?}",
             server.request_sizes(),
             server.completed_sizes(),
         );

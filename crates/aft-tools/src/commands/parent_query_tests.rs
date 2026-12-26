@@ -16,7 +16,9 @@ use crate::parent_search::Plane;
 use crate::protocol::{RawRequest, Response};
 
 mod coverage;
+mod held_answers;
 mod meaning_off;
+mod query_settings;
 
 const DEADLINE: Duration = Duration::from_secs(180);
 /// A line each committed crate holds twice.

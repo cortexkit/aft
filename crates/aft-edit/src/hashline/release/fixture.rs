@@ -1,8 +1,8 @@
 //! Committed 1 MiB A13 fixture recipe and pinned checksum.
 //!
 //! The bytes are generated deterministically at test time so the repository
-//! does not carry a binary blob, while the SHA-256 digest is pinned in
-//! `noise_policy.json` and asserted here. Any generator drift fails loudly.
+//! does not carry a binary blob. The speed tests assert the pinned length and
+//! SHA-256 digest before they measure, so a changed generator fails there.
 
 use sha2::{Digest, Sha256};
 
@@ -78,57 +78,4 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
-}
-
-/// Normalize a path spelling the way Windows agents commonly emit it, then
-/// re-express it with forward slashes for canonical comparison helpers used by
-/// release path tests. This does not replace production path validation; it
-/// only locks the release-gate expectations for separator tolerance.
-pub fn normalize_agent_path_spelling(path: &str) -> String {
-    path.replace('\\', "/")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fixture_is_exactly_one_mib_with_pinned_checksum() {
-        let bytes = build_a13_fixture();
-        assert_eq!(bytes.len(), FIXTURE_SIZE_BYTES);
-        assert_eq!(sha256_hex(&bytes), FIXTURE_SHA256_HEX);
-    }
-
-    #[test]
-    fn crlf_twin_preserves_logical_line_contents() {
-        let lf = build_a13_fixture();
-        let crlf = build_a13_fixture_crlf();
-        assert!(crlf.len() > lf.len(), "CRLF twin must be larger");
-        assert!(
-            crlf.windows(2).any(|pair| pair == b"\r\n"),
-            "CRLF twin must contain CRLF terminators"
-        );
-        // Exact 1 MiB / 64-byte LF records leaves no padding tail, so both
-        // forms end on a terminator. When a padding tail exists it stays
-        // terminator-free in both twins.
-        let lf_has_padding_tail = !lf.ends_with(b"\n");
-        if lf_has_padding_tail {
-            assert!(!crlf.ends_with(b"\n"));
-            assert!(!crlf.ends_with(b"\r\n"));
-        } else {
-            assert!(crlf.ends_with(b"\r\n"));
-        }
-    }
-
-    #[test]
-    fn agent_path_spelling_normalizes_windows_separators() {
-        assert_eq!(
-            normalize_agent_path_spelling(r"src\hashline\release\mod.rs"),
-            "src/hashline/release/mod.rs"
-        );
-        assert_eq!(
-            normalize_agent_path_spelling("src/hashline/release/mod.rs"),
-            "src/hashline/release/mod.rs"
-        );
-    }
 }

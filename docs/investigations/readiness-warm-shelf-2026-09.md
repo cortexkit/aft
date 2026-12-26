@@ -6,7 +6,10 @@ Measured 2026-09-23 on an Apple M5 Max (18 cores), release build, with
 (`AFT_STORAGE_DIR=/tmp/aft-warm-bench/storage`); no daemon was involved.
 
 **Result: no. Warm-then-flip is later than flip-then-lazy at both p50 and p99,
-so production keeps `NoWarmer`.**
+so production kept flip-then-lazy.** The unused warmer and live-root query
+path have since been removed. See AFT revision
+`16966bd669618a9f041ead72271b48ddca10bf4b` for the removed module code, or the
+benchmark tag above to reproduce the experiment.
 
 ## What was compared
 

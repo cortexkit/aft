@@ -109,6 +109,7 @@ pub(crate) use aft_engine::db;
 pub mod data_layer;
 pub(crate) use aft_base::developer_tools;
 pub(crate) use aft_base::durability;
+pub mod edit_registration;
 #[cfg(test)]
 pub(crate) use aft_base::effective_path;
 pub(crate) use aft_base::environment;
@@ -275,9 +276,6 @@ pub(crate) use aft_engine::test_bridge::test_env;
 pub mod tools_test_support;
 #[cfg(any(test, feature = "test-support"))]
 mod upper_test_context;
-// The shared fake LSP builder uses the facade integration helper's module name.
-#[cfg(test)]
-use test_support as test_helpers;
 #[cfg(test)]
 pub(crate) use tools_test_support::{test_app, test_context};
 

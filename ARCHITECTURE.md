@@ -47,19 +47,25 @@ Below the engine, six area crates own the implementations:
 | Area crate | Owns | Allowed dependencies on other areas |
 |---|---|---|
 | `aft-edit` | File edits, formatting, patches, hashline, backups and checkpoints | None |
-| `aft-index` | Search and query classification (`query_shape`), index maintenance, embeddings and ONNX Runtime pinning (`ort_pin`), list-envelope surfaces and file watchers | `aft-edit` |
-| `aft-inspect` | Inspection, language servers, alert state and process-group supervision (`process`) | `aft-index`, `aft-edit` |
+| `aft-index` | Search and query classification (`query_shape`), index maintenance, embeddings and ONNX Runtime pinning (`ort_pin`), the list-envelope surface registry and file watchers | `aft-edit` |
+| `aft-inspect` | Inspection, language servers and alert state | `aft-index`, `aft-edit` |
 | `aft-lsp-install` | Managed language server installation and cache verification | None |
 | `aft-github` | GitHub reads, the `gh` shim, worker-jail canary (`worker_jail_canary`) and the worker broker client and protocol | `aft-edit` |
-| `aft-shell` | Shell execution, sandbox spawning, task tracking and worker broker provisioning | `aft-github`, `aft-inspect`, `aft-index`, `aft-edit` |
+| `aft-shell` | Shell execution, sandbox spawning, task tracking and worker broker provisioning | `aft-github`, `aft-edit`; its tests also use `aft-inspect` and `aft-index` |
 
 Areas can use shared foundation, database, parsing and index-format code from
 `aft-base`, `aft-compress`, `aft-db`, `aft-net`, `aft-parse` and `aft-store`, and the standalone
 `aft-tokenizer` and `aft-secret-rules` libraries. `aft-compress` sits above
-`aft-base` and below the area crates, and owns bash output compression and
-the filter registry. `aft-net` also sits below the area crates, above `aft-base`;
+`aft-base` and below the area crates, and owns bash output compression,
+the filter registry and the list envelope of bash output
+(`bash_list_surface`). `aft-net` also sits below the area crates, above `aft-base`;
 it owns URL fetching, secret consent, the secret proxy and local-secret policy.
-Areas do not import
+`aft-base` owns process-group supervision (`process`), which the shell and
+language servers share.
+
+`aft-shell` compiles beside `aft-index` and `aft-inspect`, so its library must
+not depend on either; it reaches the file watcher through an interface that the
+engine implements. Areas do not import
 `AppContext`; the engine supplies the narrow interfaces they need. The
 [engine boundary table](crates/aft-engine/BOUNDARY.md) records the owners and
 reasons for these interfaces, compatibility paths and other cross-crate items.
@@ -282,10 +288,10 @@ in `aft.db` under `~/.local/share/cortexkit/aft/` by default; set
 | Remote execution, secrets | `crates/aft-shell/src/` (`exec_remote/`, `bash_background/remote.rs`), `crates/aft-net/src/` (`secret/`, `secret_proxy/`), `crates/aft-subc/src/subc/secret_consent.rs` |
 | Local secrets | `local_secret/` under `crates/aft-shell/src/`, `crates/aft-net/src/`, `crates/aft-subc/src/` and `crates/aft-db/src/` |
 | URL fetching | `crates/aft-net/src/url_fetch.rs` |
-| Output compression | `crates/aft-compress/src/compress/` |
+| Output compression | `crates/aft-compress/src/` (`compress/`, `bash_list_surface.rs`) |
 | Inspect | `crates/aft-inspect/src/inspect/`, `crates/aft-tools/src/commands/inspect.rs` |
 | LSP | `crates/aft-inspect/src/` (`lsp/`, `lsp_hints.rs`) |
-| Process-group supervision | `crates/aft-inspect/src/process.rs`, `crates/aft-inspect/src/process/macos_ancestry.rs` |
+| Process-group supervision | `crates/aft-base/src/process.rs`, `crates/aft-base/src/process/macos_ancestry.rs` |
 | LSP installation | `crates/aft-lsp-install/src/`, `crates/aft-engine/src/lsp_install/` (coordinator), `crates/aft-base/src/lsp_install_state.rs` (shared state) |
 | Config | `crates/aft-base/src/` (`config.rs`, `config_resolve.rs`, `feature_config.rs`, `config_fix.rs`, `subc_config.rs`), `crates/aft-engine/src/config_live/` (reloads) |
 | GitHub | `crates/aft-github/src/` (`gh_shim.rs`, `gh_shim_relay/`, `gh_shim_speech/`, `github_read/`, `gh_shim_worker_broker.rs`, `worker_jail_canary.rs`), `crates/aft-shell/src/gh_shim_worker_broker.rs` (provisioning), `crates/aft-db/src/db/github_read_cache.rs` |
@@ -325,6 +331,10 @@ The canonical field list is the `Response` doc comment in
   own bash output files). Restriction is on with `restrict_to_project_root`
   and always forced for untrusted binds; symlinks are resolved so they cannot
   escape the root.
+- **Check a Windows network path by its text first.** Opening or resolving one
+  signs in to the server (`crates/aft-base/src/network_share.rs`).
+- **Internet connections use `aft_base::outbound_proxy`.** A failed proxy never
+  falls back to a direct attempt.
 - **Never open a second file descriptor on a live SQLite file set.** Closing
   any descriptor to a file releases every POSIX advisory lock the process holds
   on it, so another process can reset the shared-memory file under a live

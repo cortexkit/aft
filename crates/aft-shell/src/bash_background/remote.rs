@@ -3,6 +3,8 @@
 mod admission;
 #[cfg(test)]
 use admission::{admission_progress_detail, admission_progress_line};
+#[path = "remote/crash.rs"]
+mod crash;
 #[path = "remote/disclosures.rs"]
 mod disclosures;
 #[path = "remote/output_progress.rs"]
@@ -40,8 +42,8 @@ use crate::exec_remote::types::*;
 use crate::exec_remote::{
     self as exec, ExecRemoteClient, OutputSink, ResumePoint, StreamProgress, Verdict,
 };
-use crate::inspect::thousands;
 pub use crate::protocol::RemoteOomKill;
+use crate::shell_format::thousands;
 use crate::windows_path::display_path_text;
 use disclosures::{append_environment_disclosure, append_executor_environment_disclosure};
 use refusal_text::remote_refusal_message;
@@ -60,7 +62,10 @@ pub(super) use source_cancel::unknown_remote_cancel_job;
 mod remote_scrub_tests;
 #[path = "remote_snapshot_paths.rs"]
 mod snapshot_paths;
-use snapshot_paths::{runon_snapshot_directory_known, runon_snapshot_write_target};
+use super::super::persistence::NewServerFile;
+#[cfg(test)]
+use snapshot_paths::{new_server_file, runon_write_refusal};
+use snapshot_paths::{runon_new_files, runon_snapshot_directory_known};
 use std::ffi::OsStr;
 use std::io;
 #[cfg(test)]
@@ -492,7 +497,7 @@ impl ReattachBudget {
         let (until_job_end, recorded_timeout, run_timeout) = Self::until_job_end(metadata);
         self.limit_note = format!(
             "a queue wait allowance of {} and its {}run timeout of {} have passed since AFT submitted it, plus {} of grace",
-            retry_duration(admission::JobLimits::of(metadata, run_timeout).queue_wait_ms()),
+            retry_duration(admission::JobLimits::of(metadata).queue_wait_ms()),
             if recorded_timeout.is_some() { "" } else { "assumed " },
             retry_duration(duration_ms(run_timeout)),
             retry_duration(duration_ms(self.grace)),
@@ -545,7 +550,7 @@ impl ReattachBudget {
         // default, the most AFT has sent for an untimed call.
         let recorded_timeout = metadata.timeout_ms.map(Duration::from_millis);
         let run_timeout = recorded_timeout.unwrap_or(DEFAULT_BG_TIMEOUT);
-        let job_end_ms = admission::JobLimits::of(metadata, run_timeout)
+        let job_end_ms = admission::JobLimits::of(metadata)
             .latest_start_ms
             .saturating_add(duration_ms(run_timeout));
         (job_end_ms, recorded_timeout, run_timeout)
@@ -1066,7 +1071,7 @@ impl TaskSink {
     }
 
     pub(crate) fn new(registry: &BgTaskRegistry, task: Arc<BgTask>) -> io::Result<Self> {
-        let (remote, workdir, project_root) = {
+        let (remote, workdir, project_root, started_at_ms) = {
             let state = task
                 .state
                 .lock()
@@ -1079,6 +1084,7 @@ impl TaskSink {
                     .ok_or_else(|| io::Error::other("remote record absent"))?,
                 state.metadata.workdir.clone(),
                 state.metadata.project_root.clone(),
+                state.metadata.started_at,
             )
         };
         // Staged bytes do not survive a restart: remove the files an earlier
@@ -1100,8 +1106,10 @@ impl TaskSink {
                     .clone(),
                 &task.task_id,
             )?;
-            let submitted = remote.capture_notes.return_files_submitted.clone();
-            Some(receiver.keep_local_edits(registry.local_edits(&task, submitted)))
+            Some(receiver.keep_local_edits(super::local_edits::LocalEdits {
+                submitted: remote.capture_notes.return_files_submitted.clone(),
+                started_at_ms,
+            }))
         } else {
             None
         };
@@ -1168,6 +1176,7 @@ impl TaskSink {
             before_checkpoint_write: None,
             returns,
             unsaved_return_report: None,
+            held_manifest: None,
         };
         let losses: Vec<_> = [
             (RemoteOutputStream::Stdout, stdout_len, remote.stdout_len),
@@ -1511,6 +1520,7 @@ impl OutputSink for TaskSink {
             .map(|sent_at| sent_at.elapsed().as_millis().to_string())
             .unwrap_or_else(|| "unknown".into());
         // A resubmitted job returns its files afresh.
+        self.held_manifest = None;
         if let Some(returns) = self.returns.as_mut() {
             returns.reset();
         }
@@ -1650,6 +1660,10 @@ impl OutputSink for TaskSink {
         let Some(mut returns) = self.returns.take() else {
             return self.unknown_output(chunk.seq, &[]);
         };
+        if self.held_manifest.take().is_some() {
+            // The runner sends the files again after a lost connection.
+            returns.reset();
+        }
         if !returns.received_chunk() {
             // Saved before the cursor can pass the chunk, so a restart knows
             // where to attach to receive the files again.
@@ -1669,29 +1683,20 @@ impl OutputSink for TaskSink {
         manifest: &ReturnManifest,
         expired_replay: Option<u64>,
     ) -> io::Result<()> {
-        let report = match self.unsaved_return_report.take() {
-            Some(report) => report,
-            None => match self.returns.take() {
-                Some(mut returns) => returns.manifest(manifest, expired_replay, &mut |staging| {
-                    self.record_staging(staging)
-                }),
-                None => return self.unknown_output(manifest.seq, &[]),
-            },
-        };
-        let seq = manifest.seq;
-        let saved = report.clone();
-        let result = self.commit(|r| {
-            r.returned_files = Some(report);
-            // Every staging file was placed or removed with the report.
-            r.return_staging = Default::default();
-            r.last_seq = Some(seq);
-        });
-        if result.is_err() {
-            // The files are already placed. The consumer delivers this
-            // manifest again, and the same report is saved then.
-            self.unsaved_return_report = Some(saved);
+        if self.returns.is_none() {
+            return self.unknown_output(manifest.seq, &[]);
         }
-        result
+        // Only the terminal record, which comes next, says whether the command
+        // ended by itself, and only then may a file replace a local one. A
+        // restart before it receives the files again from here or from their
+        // first chunk.
+        let seq = manifest.seq;
+        self.commit(|r| {
+            r.return_first_seq.get_or_insert(seq);
+            r.last_seq = Some(seq);
+        })?;
+        self.held_manifest = Some((manifest.clone(), expired_replay));
+        Ok(())
     }
     fn terminal(&mut self, record: &TerminalRecord, verdict: &Verdict) -> io::Result<()> {
         match verdict {
@@ -1702,21 +1707,22 @@ impl OutputSink for TaskSink {
         #[cfg(any(test, feature = "test-support"))]
         let clock = seams::task_draining_clock(&self.task);
         let jitter = retry_jitter_for_task(&self.task);
-        // A job that ran but sent no manifest returned nothing. A refusal
-        // before start may be retried, so it leaves the request open.
-        let unreported = (!matches!(verdict, Verdict::RunLocally { .. }))
-            .then(|| {
-                self.returns
-                    .take()
-                    .map(|mut returns| returns.without_manifest())
-            })
-            .flatten();
+        // A refusal before start may be retried, so it leaves the request for
+        // files open.
+        let returned = if matches!(verdict, Verdict::RunLocally { .. }) {
+            None
+        } else {
+            self.unsaved_return_report
+                .take()
+                .or_else(|| self.settle_returns(record, verdict))
+        };
+        let saved_report = returned.clone();
         let task = Arc::clone(&self.task);
         let awaiting_proof = task
             .state
             .lock()
             .is_ok_and(|state| terminal_proof::awaiting_proof(&state.metadata));
-        self.commit(|r| {
+        let saved = self.commit(|r| {
             runon_capture::store_warning(&task, r);
             let resubmit_refusal = r.submission.as_ref().is_some_and(|s| s.resuming)
                 && matches!(verdict, Verdict::RunLocally { .. });
@@ -1741,8 +1747,9 @@ impl OutputSink for TaskSink {
                 }
                 return;
             }
-            if let Some(report) = unreported {
+            if let Some(report) = returned {
                 r.returned_files = Some(report);
+                // Every staging file was placed or removed with the report.
                 r.return_staging = Default::default();
             }
             r.job_id = Some(record.job_id);
@@ -1773,7 +1780,13 @@ impl OutputSink for TaskSink {
                     )));
                 }
             }
-        })?;
+        });
+        if saved.is_err() {
+            // The files are already placed. The consumer delivers this record
+            // again, and the same report is saved then.
+            self.unsaved_return_report = saved_report;
+        }
+        saved?;
         if self.task.state.lock().is_ok_and(|state| {
             state
                 .metadata
@@ -1788,6 +1801,37 @@ impl OutputSink for TaskSink {
 }
 
 impl TaskSink {
+    /// Place the job's returned files, now that its end is known, and report
+    /// each requested path. A command that was stopped, crashed or ran out of
+    /// time can leave half a file, so that one never replaces a file that
+    /// exists here.
+    fn settle_returns(
+        &mut self,
+        record: &TerminalRecord,
+        verdict: &Verdict,
+    ) -> Option<Vec<super::return_files::ReturnedPath>> {
+        let mut returns = self.returns.take()?;
+        let Some((manifest, expired_replay)) = self.held_manifest.take() else {
+            // A job that ran but sent no manifest returned nothing.
+            return Some(returns.without_manifest());
+        };
+        // Some signal numbers mean a crash on one system only.
+        let platform = self.task.state.lock().ok().and_then(|state| {
+            let remote = state.metadata.remote.as_ref()?;
+            let accepted = remote.accepted_platform.as_ref();
+            accepted.or(remote.requested_platform.as_ref()).cloned()
+        });
+        let ended_by_itself = matches!(verdict, Verdict::Exited { .. })
+            && record.oom_kill().is_none()
+            && !crash::crashed(record, platform.as_ref());
+        if !ended_by_itself {
+            returns.keep_existing_files();
+        }
+        Some(returns.manifest(&manifest, expired_replay, &mut |staging| {
+            self.record_staging(staging)
+        }))
+    }
+
     /// Save staging files and directories in the task record before the
     /// receiver creates them.
     fn record_staging(&mut self, staging: &super::return_files::StagingRecord) -> io::Result<()> {
@@ -1936,55 +1980,6 @@ pub(super) fn compared_path(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     let path = crate::windows_path::normalize_windows_path(&path);
     path
-}
-
-/// How long the write check of one remote command may ask Git which files the
-/// build server copies. A file that Git doesn't tell about in time isn't refused
-/// here; the server keeps its copy of the tracked files read-only anyway.
-#[cfg(not(any(test, feature = "test-support")))]
-const SNAPSHOT_LOOK_LIMIT: Duration = Duration::from_secs(2);
-// Tests check the refusal itself, also where starting Git takes seconds.
-#[cfg(any(test, feature = "test-support"))]
-const SNAPSHOT_LOOK_LIMIT: Duration = Duration::from_secs(30);
-
-fn runon_write_refusal(command: &str, request: &RunRequest) -> Option<String> {
-    let deadline = Instant::now() + SNAPSHOT_LOOK_LIMIT;
-    let checkout = compared_path(canonicalized_path(Path::new(&request.workspace_key)));
-    let checkout = checkout.as_path();
-    let cwd = compared_path(PathBuf::from(&request.cwd));
-    let cwd = cwd.as_path();
-    let returned: Vec<_> = request
-        .return_paths
-        .iter()
-        .map(|path| crate::system_temp::resolve_as_bash(&cwd.join(path)))
-        .collect();
-    let paths = crate::bash_permissions::writes::runon_targets(command, cwd, checkout, &|path| {
-        runon_snapshot_directory_known(checkout, path, Path::new("git"), deadline)
-    });
-    let paths: Vec<_> = paths
-        .into_iter()
-        .filter(|target| {
-            if returned.contains(&target.path) {
-                return false;
-            }
-            // Other directory outputs remain protected by the server's read-only checkout.
-            if target.allows_returned_descendants
-                && returned
-                    .iter()
-                    .any(|path| path != &target.path && path.starts_with(&target.path))
-            {
-                return false;
-            }
-            runon_snapshot_write_target(checkout, &target.path, deadline)
-        })
-        .map(|target| target.path)
-        .collect();
-    let first = paths.first()?;
-    let mut display = display_path_text(first).into_owned();
-    if paths.len() > 1 {
-        display.push_str(&format!(" (and {} more)", paths.len() - 1));
-    }
-    Some(RUNON_EDITS_CHECKOUT_MESSAGE.replace("<path>", &display))
 }
 
 fn runon_cd_refusal(command: &str, request: &RunRequest) -> Result<Option<String>, exec::Error> {
@@ -2395,6 +2390,7 @@ impl BgTaskRegistry {
             .collect::<Result<BTreeMap<_, _>, exec::Error>>();
         let explicit_runon = launch.explicit_runon;
         timings.enter("workdir_repository_git");
+        let mut new_files = Vec::new();
         let mut request = match environment {
             Err(error) => preflight::Request::Ready(Err(RemoteRequestError::Build(error))),
             Ok(environment) => {
@@ -2413,10 +2409,7 @@ impl BgTaskRegistry {
                         siblings: launch.params.siblings,
                         weight_hint: requested_vcpus,
                         memory_mib: launch.requested_memory_mib,
-                        queue_wait_limit_s: Some(admission::request_queue_wait_limit_s(
-                            hard_kill,
-                            timeout_seconds,
-                        )),
+                        queue_wait_limit_s: Some(admission::QUEUE_WAIT_S),
                         network: launch.requested_network.then_some(Network::Outbound),
                         return_paths: launch.return_paths,
                         ..Default::default()
@@ -2428,6 +2421,7 @@ impl BgTaskRegistry {
                     &launch.approved_workdir_folders,
                     launch.refresh_workdir_folders,
                     &mut timings,
+                    &mut new_files,
                 )
             }
         };
@@ -2435,7 +2429,7 @@ impl BgTaskRegistry {
             preflight::Request::Ready(request) => Some(request),
             preflight::Request::Refresh(_) => None,
         };
-        if let Err(error) = preflight::persist(self, &task, Some(stripped), ready) {
+        if let Err(error) = preflight::persist(self, &task, Some(stripped), ready, new_files) {
             return Ok(self.refuse_registered(&task, &error)?);
         }
         #[cfg(windows)]
@@ -2632,13 +2626,13 @@ impl BgTaskRegistry {
         let mut initial = match initial {
             Some((preflight::Request::Ready(request), fallback)) => Some((request, fallback)),
             Some((preflight::Request::Refresh(pending), fallback)) => {
-                let (mut request, updated_timings) = pending.resolve(timings).await?;
+                let (mut request, updated_timings, new_files) = pending.resolve(timings).await?;
                 timings = updated_timings;
                 if self.remote_worker_should_stop(&task)? {
                     return Ok(());
                 }
                 if request.is_ok() {
-                    preflight::persist(self, &task, None, Some(&mut request))?;
+                    preflight::persist(self, &task, None, Some(&mut request), new_files)?;
                 }
                 Some((request, fallback))
             }

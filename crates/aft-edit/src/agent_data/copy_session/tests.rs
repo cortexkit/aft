@@ -372,6 +372,34 @@ fn copy_keyless_root_restores_history_after_same_key_was_refused() {
 }
 
 #[test]
+fn copy_restores_a_checkpoint_from_the_automatic_checkpoint_folder() {
+    let f = Fixture::new();
+    let path = f.root.join("edit.txt");
+    let name = "external-change-edit.txt-1700000000000000000";
+    fs::write(&path, "saved bytes").unwrap();
+    let created = f
+        .checkpoints(Harness::Pi)
+        .create_before_undo("source", name, vec![path.clone()])
+        .unwrap();
+    assert!(created
+        .storage_path
+        .unwrap()
+        .starts_with(f.stores.storage_root.join("pi/automatic-checkpoints")));
+    fs::write(&path, "cut-time bytes").unwrap();
+
+    assert_eq!(f.copy(&f.root).unwrap().checkpoints, 1);
+    let restored = f
+        .checkpoints(Harness::Runner)
+        .restore("target", name)
+        .unwrap();
+    assert!(restored
+        .storage_path
+        .unwrap()
+        .starts_with(f.stores.storage_root.join("runner/automatic-checkpoints")));
+    assert_eq!(fs::read_to_string(path).unwrap(), "saved bytes");
+}
+
+#[test]
 fn agent_history_needs_no_copy_unless_another_agent_or_other_history_is_involved() {
     use crate::backup::namespace::{Access, AgentHistory, HeadRoute, Namespace};
 

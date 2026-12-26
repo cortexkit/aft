@@ -297,11 +297,45 @@ fn glob_rollback_keeps_a_later_save_and_names_the_file() {
     assert_eq!(text(&formatted), "export const c = 'oldName';\n");
     assert_eq!(response.data["rollback_succeeded"], false);
     let message = response.data["message"].as_str().unwrap();
+    let checkpoint = response.data["recovery_checkpoint"].as_str().unwrap();
     assert!(
         message.ends_with(&format!(
-            "Affected: {}. Not rolled back, because they no longer hold what the edit wrote: {}",
+            "Affected: {}. Not rolled back, because they no longer hold what the edit wrote: {}; recovery checkpoint: {checkpoint}",
             breaks.display(),
             saved.display()
+        )),
+        "{message}"
+    );
+}
+
+/// When every file was saved meanwhile, none is rolled back, and the reply
+/// doesn't say so first.
+#[cfg(unix)]
+#[test]
+fn glob_edit_does_not_claim_a_rollback_that_changed_no_file() {
+    let (_dir, root) = project();
+    let first = put(&root, "a.ts", "export const oldName = 1;\n");
+    let last = put(&root, "b.ts", "export const oldName = 2;\n");
+    let later = "export const later = 3;\n";
+    let ctx = formatting_context(
+        &root,
+        &format!(
+            "case \"$2\" in *a.ts) printf '%s' \"{later}\" > '{}';; *b.ts) printf '%s' \"{later}\" > '{}';; esac\ncat",
+            last.display(),
+            first.display()
+        ),
+    );
+    let response = glob_edit(&ctx, "*.ts", "oldName", "new Name");
+    assert_eq!(response.data["code"], "syntax_invalid", "{}", response.data);
+    assert_eq!(text(&first), later);
+    assert_eq!(text(&last), later);
+    let message = response.data["message"].as_str().unwrap();
+    assert!(!message.contains("; rolled back"), "{message}");
+    assert!(
+        message.contains(&format!(
+            "Not rolled back, because they no longer hold what the edit wrote: {}, {}",
+            first.display(),
+            last.display()
         )),
         "{message}"
     );

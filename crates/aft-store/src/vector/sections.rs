@@ -34,7 +34,7 @@ use super::model::{ChunkMapKey, ModelIdentity, TextDigest};
 use super::score::{ScanParams, mean, quantize};
 use crate::content::DecodeError;
 use crate::content::codec::{Decoder, Encoder};
-use crate::ids::{ContentKey, Digest128};
+use crate::ids::{ContentKey, Digest128, SegmentId};
 use crate::le::u32_at;
 use crate::packed::{self, INDEX_ENTRY_LEN, PackedBuilder};
 use crate::segment::{
@@ -661,6 +661,12 @@ impl<'s> VectorSegment<'s> {
         &self.center
     }
 
+    /// The id of the segment the sections are in.
+    #[must_use]
+    pub fn id(&self) -> SegmentId {
+        self.segment.id()
+    }
+
     /// How many vectors the segment holds.
     #[must_use]
     pub fn len(&self) -> u32 {
@@ -1010,7 +1016,7 @@ mod tests {
 
     use super::*;
     use crate::cache::BlockCache;
-    use crate::ids::{FamilyId, SegmentId, WriterIncarnation};
+    use crate::ids::{FamilyId, WriterIncarnation};
     use crate::segment::SegmentMeta;
 
     const DIMENSIONS: u32 = 4;

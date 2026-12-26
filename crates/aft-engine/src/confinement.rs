@@ -22,6 +22,8 @@ pub fn with_root<R>(
                     crate::path_identity::normalize_path(&ctx.resolved_path_restriction_root(root))
                 })
                 .ok_or_else(|| refusal(id, Path::new(".")))?;
+            let _judged =
+                confined_judged_call_guard(crate::access_policy::AccessPolicy::clone(&policy));
             let decision_root = root.clone();
             let gate = ReadGate::new(
                 root,

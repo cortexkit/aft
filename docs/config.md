@@ -50,6 +50,10 @@ objects override the catalog. `system_text` accepts `code`, `commands`, and
 paths use dots for properties and `[]` for array items (e.g. `edits[].oldString`).
 In `tools.<tool>.parameters`, a string replaces the description and `null` hides
 an optional parameter from the catalog; hiding a required parameter is refused.
+Replacement text is not shortened or renamed to match the offered tools. AFT
+logs a warning if it finds an explicit reference to a tool that is not offered.
+Confined sessions still filter web advice from capability guides and system
+text, including replacements.
 The reply's `schema_digest` still hashes the original admission schema, not the
 narrowed catalog schema. Call pins stay unchanged and hidden arguments still work.
 Files reload when changed; `aft.status` shows loaded and invalid overrides.
@@ -81,9 +85,9 @@ The list covers a time window, so changes made by other processes in that window
 
 Per-call `env` entries and the command's own `export` both override configured values, and config changes apply to future commands without a restart. The first bash reply in each session lists the applied names with their tier, never their values, and says when a project map was ignored as untrusted or shadowed by a user value. When a command starts while the same trimmed command is already running in the same project and canonical working directory, AFT adds a warning with its task ID, age, and whether it belongs to this session; the command still runs.
 
-On Linux, daemon mode puts non-PTY bash tasks in systemd user scopes by default (`bash.linux_scope: true`). Tasks can continue to run through an AFT module restart while the same systemd user manager is active.
+On Linux, daemon mode puts bash tasks, sandboxed or not, in systemd user scopes by default (`bash.linux_scope: true`). Tasks can continue to run through an AFT module restart while the same systemd user manager is active.
 
-Use user config to set `bash.linux_scope: false` and disable these scopes. Projects cannot change this option or its ceiling. Changes apply to future tasks only. Standalone mode, PTY tasks, and native-sandbox launches do not use these scopes. If `systemd-run`, the user manager, or the unified cgroup view is unavailable, AFT uses its usual process-group launch path.
+Use user config to set `bash.linux_scope: false` and disable these scopes. Projects cannot change this option or its ceiling. Changes apply to future tasks only. Standalone mode and sandboxed PTY tasks do not use these scopes. A PTY task ends with AFT, with or without a scope. If `systemd-run`, the user manager, or the unified cgroup view is unavailable, AFT uses its usual process-group launch path.
 
 `bash.linux_scope_max_runtime_secs` is a user-only integer from `1` through `4294967295`. Its default is `86400` (24 hours). With no explicit `timeout`, a new worker wait does not extend the scope ceiling. With an explicit `timeout`, the scope limit is that timeout plus 60 seconds, or the smaller of this setting and 24 hours if that is longer, so that a running task's timeout can still be extended. AFT itself ends the command at its timeout; the scope limit matters only if AFT stops and doesn't come back. AFT's per-call timeout and default background-task deadline still apply.
 
@@ -841,9 +845,22 @@ The removed `opencode.server_url` and `opencode.server_password_env` settings no
 
 ### Shell commands AFT cannot read
 
-Some shell commands contain a part that AFT cannot read, for example a variable or a command substitution. If your rules restrict the shell, AFT asks you about each of these commands, also when your rules allow all other commands. It asks because a denied command can hide in the part that it cannot read.
+Some shell commands contain a part that AFT cannot read, for example a variable or a command substitution. If you have a `deny` or `ask` rule for shell commands, AFT asks you about each of these commands, also when your rules allow all other commands. It asks because a denied command can hide in the part that it cannot read. Commands for a build server (`runon`) follow the same rules.
 
-An agent that works alone can stop on many of these questions. `bash.match_unreadable_text: true` makes AFT compare the text of the command with your rules instead:
+With only `allow` rules, AFT asks in two cases:
+
+- **OpenCode 2 before 2.4.4:** AFT asks about each of these commands, whatever your rules are. A managed policy of your organization can deny shell commands, these versions do not check it for a command that AFT cannot read, and AFT cannot find out if there is such a policy. Update OpenCode to stop these questions.
+- **AFT cannot get your rules from OpenCode 2:** it then asks to be safe.
+
+OpenCode 1 also asks if you have a `deny` or `ask` rule for shell commands, but it cannot ask when another rule, such as `"*": "allow"`, allows the command first. AFT then does not run the command, and tells the agent which part it cannot read. To get the question, add a rule for `unreadable` as the last one. With `"allow"` in place of `"ask"`, these commands run without a question:
+
+```jsonc
+"permission": {
+  "bash": { "*": "allow", "git stash *": "deny", "unreadable *": "ask" }
+}
+```
+
+An agent that works alone can stop on many of these questions. In OpenCode 2, `bash.match_unreadable_text: true` makes AFT compare the text of the command with your rules instead:
 
 - A rule is compared with each line of the command and with the text from each position where a program can start: after a separator such as `;` or `&&`, in a substitution, after a wrapper such as `env`, `timeout` or `sudo`, and in a quoted script such as the text of `bash -c`. AFT also compares forms without the folder of a program, without Git options before the subcommand, and without redirects.
 - For each text, the last rule that matches decides, as for all commands. Of these results, the strictest counts: `deny` refuses the command, and `ask` gives the question. A text that no rule matches also gives the question.
@@ -871,7 +888,7 @@ A rule that starts with `*` applies to all text that AFT leaves out.
 
 The comparison can also refuse a command that only contains the text of a denied command, for example in a quoted string.
 
-The setting is off by default. Only your user config can turn it on; AFT ignores it in a project config and reports that. It applies to OpenCode 2 and to commands on this machine. Commands that use `runon` keep the question. The setting has no effect when the shell is PowerShell or CMD. AFT reads a change of the config file without a restart.
+The setting is off by default. Only your user config can turn it on; AFT ignores it in a project config and reports that. It applies to OpenCode 2 and to commands on this machine. For commands that use `runon`, AFT asks as without the setting. The setting has no effect when the shell is PowerShell or CMD. AFT reads a change of the config file without a restart.
 
 A managed policy of your organization can deny some shell commands (rules that start with `shell:`). From OpenCode 2.4.4, OpenCode then still asks about a command that AFT cannot read. OpenCode before 2.4.4 does not do this. On these versions, the setting also applies when a managed policy denies some shell commands. A denied command that the text shows is still refused.
 
@@ -929,7 +946,7 @@ The setting is honored only in user config; a project config can't select a prov
 
 `remote_exec.enabled` is the single user switch for whole-line `runon` and defaults to false. The retired `bash.runon_enabled` key is translated with a notice: an explicit false keeps remote runs off by setting `remote_exec.enabled: false`, and true leaves that setting unchanged; then the old key is removed. An absent old key already uses the current one-switch configuration. AFT rewrites the user file with its existing comment-preserving migration and backup, including each first-level harness block independently. Project files are not rewritten; their retired key is dropped with a notice.
 
-`remote_exec.enabled: true` in your user config offers bash's `runon` argument to OpenCode and Pi sessions running in subc mode on macOS or Linux: a call with `runon: "linux"` runs its whole command line on the remote Linux build server instead of this machine; `windows` and `macos` name the other build machines (see [bash](tools.md#bash)). Standalone NDJSON sessions never register the parameter, even with this setting enabled. Remote-build guidance is shown only alongside an available parameter; default catalogs show neither. Provider availability is checked at call time, and a missing provider is refused by name without a local run. Nothing runs remotely unless a call asks for it. `remote_exec.default_demand` names the runner demand a `runon` call without specifics runs under; it never makes a call remote by itself.
+When OpenCode and Pi use AFT through the CortexKit service on macOS, Linux, or Windows, `remote_exec.enabled: true` in your user config adds the `runon` argument to Bash. A call with `runon: "linux"` runs its whole command line on the remote Linux build server instead of this machine; `windows` and `macos` name the other build machines (see [bash](tools.md#bash)). Standalone NDJSON sessions never register the parameter, even with this setting enabled. Remote-build guidance is shown only alongside an available parameter; default catalogs show neither. Provider availability is checked at call time, and a missing provider is refused by name without a local run. Nothing runs remotely unless a call asks for it. `remote_exec.default_demand` names the runner demand a `runon` call without specifics runs under; it never makes a call remote by itself.
 
 `remote_exec.enabled` and `remote_exec.default_demand` are user-only. A project config may set `remote_exec.enabled: false` to turn remote runs off for that project, and then a `runon` call there is refused with `remote runs are off for this project`; a project value of `true`, or any `default_demand`, is ignored with a warning. The enabled switch is live; plugins refresh their tool registration when it changes. Broca workers additionally need their persisted plan's `remote_exec.enabled` to be true. Turning whole-line `runon` off does not stop deployed worker plans' enabled `commands` prefix routing.
 
@@ -1036,7 +1053,7 @@ On macOS these pathname denies also cover direct creation of missing controls an
 
 - A new entry in a folder whose read grant was split stays unreadable to the running command until the next command recomputes the grants.
 - A command can still list names in a denied folder, even when it cannot read the contents of the files inside it.
-- Landlock does not control Unix-socket connections. A command may be able to ask a service outside the sandbox to read a denied path for it.
+- On Linux without bubblewrap, the launcher makes a command's local connections itself, and only to sockets in the project's folder, in the task's temporary folder, and to AFT's own. At `credentials` and `standard`, a command can still link another program's socket into the project and reach it there. If `kernel.yama.ptrace_scope` is 2 or 3, no local connection works.
 - The launch report (`sandbox-launch: profile=… backend=… unenforced=[...]`) lists only restrictions that are not enforced. It goes to AFT's log, once for each different text, and never into the command's output, unless the launch is refused. If AFT cannot list a folder at launch, `credentials` and `standard` leave reads allowed there and report the denies below it as unenforced.
 
 Linux `strict` retains the allowlist and requires Landlock (Linux 5.13 or newer). On Landlock ABI 1 and 2 (before Linux 6.2) a system call filter refuses what those versions can't stop, truncating a file by name; `truncate(2)`, `openat2` and `io_uring` are then unavailable to the command, and on ABI 1 a move between two folders answers `EXDEV`. Invalid profiles, unavailable kernels and writable grants that overlap mandatory credential/private-store denies fail closed with `sandbox_unavailable`: Landlock cannot subtract those secrets from a writable parent. Its direct-Landlock guarantee applies to canonical paths without pre-existing aliases into a granted tree:
@@ -1291,7 +1308,7 @@ use the ids:
 
 | Id | Server | Languages | Binary |
 |---|---|---|---|
-| `typescript` | TypeScript Language Server | `.ts .tsx .js .jsx .mjs .cjs` | `typescript-language-server` |
+| `typescript` | TypeScript Language Server | `.ts .tsx .js .jsx .mjs .cjs .mts .cts` | `typescript-language-server` |
 | `typescript-native` | TypeScript 7 and later (see below) | the same as `typescript` | `tsc --lsp --stdio` |
 | `python` | Pyright | `.py .pyi` | `pyright-langserver` |
 | `rust` | rust-analyzer | `.rs` | `rust-analyzer` |
@@ -1357,8 +1374,21 @@ nested workspace's `.venv` or `venv`, then its `node_modules/.bin`, the configur
 which binaries happen to be installed.
 For Pyright, AFT also returns the selected virtualenv interpreter through Pyright's
 `workspace/configuration` request so imports resolve against that environment.
-Project-local language-server binaries and the interpreter selected for Pyright can execute with
-the user's privileges; enable LSPs only for projects and virtual environments you trust.
+
+**Whose rights a server has:** a server runs code from the project, so it gets the rights of the
+session that caused its start.
+
+- For your own agent sessions, project-local server binaries and the interpreter selected for
+  Pyright run with your rights. Enable language servers only for projects and virtual environments
+  you trust.
+- For a worker, a server on macOS and Linux runs inside the worker's
+  [command sandbox](#native-command-sandbox), at the level of the worker's shell. If it can't start
+  there, `inspect` names it as a gap. At the level `off` it runs with your rights.
+- On Windows, a worker's server runs outside the sandbox. AFT then doesn't start a program that lies
+  inside the worker's checkout. A server can still load plugins from the project by itself on
+  Windows, and these run with your rights.
+- Connected apps and other computers never start a server. `inspect` gives them the results that are
+  already there, and names the rest as a gap.
 
 **Registering a custom server:** add it under `lsp.servers` in your config. The example
 configuration above shows registering `tinymist` for Typst files. Required fields per server:
@@ -1407,7 +1437,8 @@ updates — dedupe is per-warning-content, persisted in `<storage_dir>/warned_to
 AFT auto-installs language servers your project actually needs. npm-distributed servers are
 installed with `npm install --no-save --ignore-scripts` into AFT's cache (works under Node-only
 hosts, no Bun required); standalone binaries (clangd, lua-ls, zls, tinymist, texlab) download from
-GitHub releases. The cache lives at `~/.cache/aft/lsp-packages/` and `~/.cache/aft/lsp-binaries/`
+GitHub releases. If one of these standalone servers is already on your PATH, AFT uses yours and
+downloads nothing, unless you pin a version of it in `lsp.versions`. The cache lives at `~/.cache/aft/lsp-packages/` and `~/.cache/aft/lsp-binaries/`
 (Windows: `%LOCALAPPDATA%/aft/...`).
 
 AFT writes failed or skipped language-server installs to its log, with the server, project root,

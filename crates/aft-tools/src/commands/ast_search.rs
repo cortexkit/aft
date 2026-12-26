@@ -10,8 +10,8 @@ use crate::ast_grep_hints::{detect_compile_error_hint, detect_pattern_hint};
 use crate::ast_grep_lang::AstGrepLang;
 use crate::commands::ast_scope::collect_ast_files;
 use crate::commands::ast_scope::language::{
-    hdl_gap, hdl_timeout_gap, hdl_timeout_response, io_error, within_deadline, AstDocument,
-    AstLanguage,
+    hdl_gap, hdl_timeout_gap, hdl_timeout_response, io_error, unsupported_language,
+    within_deadline, AstDocument, AstLanguage,
 };
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
@@ -20,7 +20,7 @@ use crate::protocol::{RawRequest, Response};
 ///
 /// Params:
 ///   - `pattern` (string, required) — ast-grep pattern (e.g. `console.log($MSG)`)
-///   - `lang` (string, required) — selects which language parser ast-grep should use for matching; accepted values are typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, perl, pascal, r, groovy, objc, nix
+///   - `lang` (string, required) — selects which language parser ast-grep should use for matching
 ///   - `paths` (string[], optional) — directories/files to search (default: project root)
 ///   - `globs` (string[], optional) — include/exclude glob filters; prefix `!` to exclude
 ///   - `context` (integer, optional) — lines of context around each match (default: 0)
@@ -53,15 +53,7 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let lang = match AstLanguage::from_str(lang_str) {
         Some(l) => l,
-        None => {
-            return Response::error(
-                &req.id,
-                "invalid_request",
-                format!(
-                    "ast_search: unsupported language '{lang_str}'. Supported: typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, perl, pascal, r, groovy, objc, nix, systemverilog"
-                ),
-            );
-        }
+        None => return unsupported_language(&req.id, "ast_search", lang_str),
     };
 
     let paths: Vec<String> = req
@@ -219,19 +211,37 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
         }
         (1usize, total, matches, None)
     };
-    // A single producer owns the opted-in byte budget, retaining a deterministic
-    // prefix while still counting every match. Legacy searches keep their parallel path.
-    let per_file: Vec<_> = if bounded || lang.is_hdl() {
+    let judged = crate::context::confinement::judged_call();
+    let per_file: Vec<FileMatches> = if lang.is_hdl() {
         scope
             .files
             .iter()
             .map(|path| search(path, &mut budget))
             .collect()
+    } else if bounded {
+        // Rayon's threads know nothing about the call they work for.
+        let io_budget = crate::bounded_io::capture();
+        let alloc_label = crate::alloc_trace::carry();
+        let fence = crate::context::confinement::capture();
+        let group = 2 * rayon::current_num_threads().max(1);
+        search_in_groups(&scope.files, &mut budget, group, |path, budget| {
+            let _alloc_label = alloc_label.enter();
+            let _judged = crate::context::confinement::carry_judged_call(judged.clone());
+            let _cancellation = progress
+                .clone()
+                .map(crate::executor::install_job_cancellation);
+            crate::bounded_io::with_budget(io_budget.clone(), || {
+                crate::context::confinement::inherit(fence.clone(), || search(path, budget))
+            })
+        })
     } else {
         scope
             .files
             .par_iter()
-            .map(|path| search(path, &mut MatchBudget::default()))
+            .map_init(
+                || crate::context::confinement::carry_judged_call(judged.clone()),
+                |_judged, path| search(path, &mut MatchBudget::default()),
+            )
             .collect()
     };
 
@@ -240,13 +250,13 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut files_searched: usize = 0;
     let mut files_with_matches: usize = 0;
     let mut total_matches = 0;
-    for (counted, total, matches, skipped) in per_file {
+    for (counted, total, rows, skipped) in per_file {
         files_searched += counted;
         total_matches += total;
         if total > 0 {
             files_with_matches += 1;
         }
-        all_matches.extend(matches);
+        all_matches.extend(rows.into_iter().map(|row| row.value));
         if let Some(skipped) = skipped {
             skipped_files.push(skipped);
         }
@@ -263,7 +273,7 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
     let no_files_matched_scope = scope.no_files_matched_scope
         || (lang.is_hdl() && files_searched == 0 && skipped_files.is_empty());
     let mut payload = serde_json::json!({
-        "matches": all_matches,
+        "matches": [],
         "total_matches": total_matches,
         "files_with_matches": files_with_matches,
         "files_searched": files_searched,
@@ -272,6 +282,9 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
         "complete": complete,
         "skipped_files": skipped_files,
     });
+    // Set outside `json!`, which copies the values it is given: a caller
+    // without a budget can get a very long list.
+    payload["matches"] = serde_json::Value::Array(all_matches);
 
     if budget.cut {
         payload["truncated"] = serde_json::json!(true);
@@ -310,6 +323,86 @@ struct MatchBudget {
     cut: bool,
 }
 
+impl MatchBudget {
+    /// Take one row from the budget. The first row that does not fit closes it
+    /// for every later one, so the rows kept are always the first ones.
+    fn charge(&mut self, bytes: usize, lines: usize) -> bool {
+        let Some(remaining) = &mut self.remaining else {
+            return true;
+        };
+        if bytes > *remaining || lines > self.remaining_lines {
+            *remaining = 0;
+            self.cut = true;
+            return false;
+        }
+        *remaining -= bytes;
+        self.remaining_lines -= lines;
+        true
+    }
+}
+
+/// One match, with what it takes from the budget (nothing without one).
+struct MatchRow {
+    value: serde_json::Value,
+    bytes: usize,
+    lines: usize,
+}
+
+/// Files searched (0 or 1), matches counted, rows kept, and why the file was
+/// skipped.
+type FileMatches = (usize, usize, Vec<MatchRow>, Option<serde_json::Value>);
+
+/// Search `files` in parallel and answer as one search after the other would,
+/// with all of them drawing on one `budget`.
+///
+/// A file in a group is searched with all the budget left before the group,
+/// and its rows are charged afterwards in the order of the files. That search
+/// can only keep too many rows, never too few, so a group is kept small. Once
+/// the budget is closed, the files left are only counted, all at once.
+fn search_in_groups(
+    files: &[std::path::PathBuf],
+    budget: &mut MatchBudget,
+    group: usize,
+    search: impl Fn(&std::path::PathBuf, &mut MatchBudget) -> FileMatches + Sync,
+) -> Vec<FileMatches> {
+    use rayon::prelude::*;
+
+    let mut per_file = Vec::with_capacity(files.len());
+    let mut rest = files;
+    while !rest.is_empty() {
+        let size = if budget.remaining == Some(0) {
+            rest.len()
+        } else {
+            group.min(rest.len())
+        };
+        let (now, later) = rest.split_at(size);
+        rest = later;
+        let before = *budget;
+        let found: Vec<(FileMatches, bool)> = now
+            .par_iter()
+            .map(|path| {
+                let mut own = before;
+                let found = search(path, &mut own);
+                (found, own.cut)
+            })
+            .collect();
+        for ((searched, total, mut rows, skipped), cut) in found {
+            let kept = rows
+                .iter()
+                .take_while(|row| budget.charge(row.bytes, row.lines))
+                .count();
+            rows.truncate(kept);
+            if cut {
+                // A row too large for more than what is left now does not fit.
+                budget.remaining = Some(0);
+                budget.cut = true;
+            }
+            per_file.push((searched, total, rows, skipped));
+        }
+    }
+    per_file
+}
+
 fn search_file_compiled(
     source: &str,
     file_path: &Path,
@@ -317,7 +410,7 @@ fn search_file_compiled(
     lang: &AstGrepLang,
     context_lines: usize,
     budget: &mut MatchBudget,
-) -> (usize, Vec<serde_json::Value>) {
+) -> (usize, Vec<MatchRow>) {
     let ast_grep = lang.ast_grep(source);
     let root = ast_grep.root();
     collect_matches(
@@ -335,8 +428,9 @@ fn collect_matches<'a, D: Doc + 'a>(
     node_matches: impl Iterator<Item = NodeMatch<'a, D>>,
     context_lines: usize,
     budget: &mut MatchBudget,
-) -> (usize, Vec<serde_json::Value>) {
-    let source_lines: Vec<&str> = source.lines().collect();
+) -> (usize, Vec<MatchRow>) {
+    // Most files are only counted or have no match at all.
+    let source_lines = std::cell::OnceCell::<Vec<&str>>::new();
     let file_str = file_path.display().to_string();
 
     let mut total = 0;
@@ -402,6 +496,11 @@ fn collect_matches<'a, D: Doc + 'a>(
             }
 
             if context_lines > 0 {
+                let source_lines = source_lines.get_or_init(|| {
+                    #[cfg(test)]
+                    LINE_TABLES.with(|count| count.set(count.get() + 1));
+                    source.lines().collect()
+                });
                 let match_line_0 = start_pos.line();
                 let end_line_0 = node_match.end_pos().line();
                 let ctx_start = match_line_0.saturating_sub(context_lines);
@@ -418,24 +517,25 @@ fn collect_matches<'a, D: Doc + 'a>(
                 result["context"] = serde_json::Value::Array(context);
             }
 
-            if let Some(remaining) = &mut budget.remaining {
+            let (mut bytes, mut lines) = (0, 0);
+            if budget.remaining.is_some() {
                 // The native result and its rendered row share this budget.
                 // Escaping and capture previews can make either form larger.
                 let rendered = crate::subc_format::format_ast_search_match(&result);
-                let bytes = serde_json::to_vec(&result)
+                bytes = serde_json::to_vec(&result)
                     .expect("match is JSON")
                     .len()
                     .max(rendered.len());
-                let lines = crate::tool_output::line_count(&rendered);
-                if bytes > *remaining || lines > budget.remaining_lines {
-                    *remaining = 0;
-                    budget.cut = true;
+                lines = crate::tool_output::line_count(&rendered);
+                if !budget.charge(bytes, lines) {
                     return None;
                 }
-                *remaining -= bytes;
-                budget.remaining_lines -= lines;
             }
-            Some(result)
+            Some(MatchRow {
+                value: result,
+                bytes,
+                lines,
+            })
         })
         .collect();
     (total, matches)
@@ -445,6 +545,8 @@ fn collect_matches<'a, D: Doc + 'a>(
 thread_local! {
     /// Pattern compilations `handle_ast_search` did on this thread.
     static PATTERN_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Files `collect_matches` split into lines on this thread.
+    static LINE_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -474,6 +576,151 @@ mod tests {
         let response = serde_json::to_value(handle_ast_search(&request, &ctx)).unwrap();
         assert_eq!(PATTERN_COMPILES.with(|count| count.get()) - before, 1);
         assert_eq!(response["total_matches"], 2, "{response}");
+    }
+
+    fn budget(bytes: usize, lines: usize) -> MatchBudget {
+        MatchBudget {
+            remaining: Some(bytes),
+            remaining_lines: lines,
+            cut: false,
+        }
+    }
+
+    #[test]
+    fn a_search_in_groups_answers_as_one_file_after_the_other() {
+        let lang = AstLanguage::from_str("javascript").unwrap();
+        let linked = lang.linked().unwrap();
+        let pattern = linked.compile_pattern("log($$$ARGS)").unwrap();
+        // Files without a match, with short rows, with rows over several
+        // lines, and one row larger than most of the budgets below.
+        let sources: HashMap<std::path::PathBuf, String> = (0..60)
+            .map(|index| {
+                let source = match index % 5 {
+                    0 => "let quiet = 1;\n".to_string(),
+                    4 if index == 34 => format!("log('{}');\n", "x".repeat(6_000)),
+                    kind => format!("log({index}, a,\n  b);\nrun();\n").repeat(kind),
+                };
+                (format!("{index:03}.js").into(), source)
+            })
+            .collect();
+        let mut files: Vec<_> = sources.keys().cloned().collect();
+        files.sort();
+        let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+        let search = |path: &std::path::PathBuf, budget: &mut MatchBudget| -> FileMatches {
+            threads.lock().unwrap().insert(std::thread::current().id());
+            let (total, rows) =
+                search_file_compiled(&sources[path], path, &pattern, linked, 1, budget);
+            let skipped = path
+                .ends_with("007.js")
+                .then(|| serde_json::json!({"file": "007.js"}));
+            (1, total, rows, skipped)
+        };
+        let plain = |found: Vec<FileMatches>| {
+            found
+                .into_iter()
+                .map(|(searched, total, rows, skipped)| {
+                    let rows: Vec<_> = rows.into_iter().map(|row| row.value).collect();
+                    (searched, total, rows, skipped)
+                })
+                .collect::<Vec<_>>()
+        };
+        for (bytes, lines) in [
+            (0, 100),
+            (1, 100),
+            (500, 100),
+            (4_000, 100),
+            (4_000, 11),
+            (20_000, 10_000),
+            (1_000_000, 10_000),
+        ] {
+            let mut expected_budget = budget(bytes, lines);
+            let expected = plain(
+                files
+                    .iter()
+                    .map(|path| search(path, &mut expected_budget))
+                    .collect(),
+            );
+            for group in [1, 2, 7, 60, 100] {
+                let mut group_budget = budget(bytes, lines);
+                let found = plain(search_in_groups(&files, &mut group_budget, group, search));
+                assert_eq!(found, expected, "{bytes} bytes, {lines} lines, {group}");
+                assert_eq!(group_budget.cut, expected_budget.cut);
+                assert_eq!(group_budget.remaining, expected_budget.remaining);
+            }
+        }
+        let own_thread = std::thread::current().id();
+        assert!(
+            threads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|thread| *thread != own_thread),
+            "the groups are searched by the thread pool"
+        );
+    }
+
+    #[test]
+    fn a_file_is_split_into_lines_only_for_the_context_of_a_kept_row() {
+        let lang = AstLanguage::from_str("javascript").unwrap();
+        let linked = lang.linked().unwrap();
+        let pattern = linked.compile_pattern("log($X)").unwrap();
+        let tables = |source: &str, context, mut budget: MatchBudget| {
+            let before = LINE_TABLES.with(|count| count.get());
+            let (total, _) = search_file_compiled(
+                source,
+                Path::new("a.js"),
+                &pattern,
+                linked,
+                context,
+                &mut budget,
+            );
+            (total, LINE_TABLES.with(|count| count.get()) - before)
+        };
+        let source = "log(1);\nlog(2);\n";
+        assert_eq!(tables(source, 0, MatchBudget::default()), (2, 0));
+        assert_eq!(tables("let a = 1;\n", 5, MatchBudget::default()), (0, 0));
+        assert_eq!(tables(source, 5, budget(0, 10)), (2, 0));
+        assert_eq!(tables(source, 5, MatchBudget::default()), (2, 1));
+    }
+
+    /// Without a budget every match is returned. The reply is put together on
+    /// the calling thread, which must hand the rows on instead of copying them.
+    #[test]
+    fn a_reply_without_a_budget_does_not_copy_its_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let text = "x".repeat(8 * 1024);
+        for index in 0..20 {
+            std::fs::write(
+                root.join(format!("{index}.js")),
+                format!("console.log('{text}');\n").repeat(20),
+            )
+            .unwrap();
+        }
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root),
+                storage_dir: Some(temp.path().join("storage")),
+                ..Default::default()
+            },
+        );
+        let req: RawRequest = serde_json::from_value(serde_json::json!({
+            "id":"all", "command":"ast_search", "pattern":"console.log($X)", "lang":"javascript"
+        }))
+        .unwrap();
+        let (response, bytes) =
+            crate::test_allocations::count_bytes(|| handle_ast_search(&req, &ctx));
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["total_matches"], 400);
+        let matches = response.data["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 400);
+        let row_bytes: usize = matches
+            .iter()
+            .map(|row| row["text"].as_str().unwrap().len())
+            .sum();
+        assert!(row_bytes > 3_000_000);
+        assert!(bytes < row_bytes, "{bytes} bytes for {row_bytes} of rows");
     }
 
     #[test]

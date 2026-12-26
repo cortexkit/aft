@@ -44,6 +44,7 @@ mod disabled_tools;
 mod management_surface;
 mod readiness;
 mod repeat_breaker;
+mod worker_wait_limit;
 use readiness::{ack_catalog_update, empty_hello_ack, read_ready_catalog_update};
 
 static BRIDGE_STATE: OnceLock<Mutex<Option<Arc<BridgeState>>>> = OnceLock::new();
@@ -2081,17 +2082,6 @@ fn subc_initial_attach_rereads_rewritten_connection_file() {
 }
 
 #[test]
-#[ignore = "manual subc idle round-trip microbenchmark"]
-fn subc_bridge_idle_echo_round_trip_benchmark() {
-    run_subc_bridge_test(
-        "subc_bridge_idle_echo_round_trip_benchmark",
-        Duration::from_secs(60),
-        drive_idle_echo_benchmark_daemon,
-        |_, _, _| {},
-    );
-}
-
-#[test]
 #[ignore = "manual subc configure bind benchmark"]
 fn subc_bridge_configure_bind_benchmark() {
     run_subc_bridge_production_test_with_dispatch(
@@ -3368,12 +3358,6 @@ fn subc_bridge_bash_hand_off_text_follows_the_worker_role() {
     );
 }
 
-// Startup admission ends at the earlier of 15 seconds and the worker wait
-// limit, so the limit is also the budget for building the command's
-// environment. On a loaded macOS runner that alone took over 1.5 s, and the
-// call was refused before the test could see the detach. Windows needs more.
-const WORKER_BASH_WAIT_LIMIT_MS: u64 = if cfg!(windows) { 30_000 } else { 6_000 };
-
 /// A delegated worker's blocking bash call over subc (`wait: true`, and a
 /// `block_to_completion` call) returns at the worker wait limit with the
 /// command still running in the background, as on the standalone path.
@@ -3381,14 +3365,14 @@ const WORKER_BASH_WAIT_LIMIT_MS: u64 = if cfg!(windows) { 30_000 } else { 6_000 
 fn subc_bridge_worker_blocking_bash_detaches_at_the_worker_wait_limit() {
     run_subc_bridge_test_with_env(
         "subc_bridge_worker_blocking_bash_detaches_at_the_worker_wait_limit",
-        Duration::from_millis(2 * WORKER_BASH_WAIT_LIMIT_MS) + Duration::from_secs(60),
+        Duration::from_millis(2 * worker_wait_limit::WAIT_LIMIT_MS) + Duration::from_secs(60),
         || {
             vec![set_test_env(
                 "AFT_TEST_WORKER_WAIT_MAX_MS",
-                &WORKER_BASH_WAIT_LIMIT_MS.to_string(),
+                &worker_wait_limit::WAIT_LIMIT_MS.to_string(),
             )]
         },
-        drive_bash_worker_wait_limit_daemon,
+        worker_wait_limit::drive_daemon,
         |_, _, _| {},
     );
 }
@@ -3936,11 +3920,11 @@ async fn drive_s1_rejection_daemon(
     drop(stream);
 }
 
-/// The no-op production warmer flips ready without a live-root round trip.
+/// AFT flips ready without a live-root round trip.
 /// The fake daemon advertises the query but refuses the first ready flip, so
 /// the retry and subsequent route bind must still work normally.
 #[test]
-fn subc_registers_not_ready_and_noop_warmer_flips_ready_without_live_roots_query() {
+fn subc_registers_not_ready_and_flips_ready_without_live_roots_query() {
     let root = tempfile::tempdir().expect("root tempdir");
     let storage = tempfile::tempdir().expect("storage tempdir");
     let conn_dir = tempfile::tempdir().expect("connection tempdir");
@@ -4071,8 +4055,8 @@ async fn drive_readiness_daemon(
     // including `delete` and `move`, which plugin routes disable by default.
     let expected_roles = hello_body.manifest.provides;
 
-    // There are no live-root artifacts to warm in this test, so the first
-    // request must be the ready flip. Refuse it once to exercise the retry.
+    // The first request must be the ready flip, not a live-root query.
+    // Refuse the flip once to exercise the retry.
     let mut flip_corrs = Vec::new();
     for attempt in 0..2 {
         let (corr, provides) = read_ready_catalog_update(&mut stream).await;
@@ -4800,6 +4784,7 @@ async fn drive_repeat_breaker_daemon(input: FakeDaemonInput) {
     std::fs::write(root1.join("stable.repeat-fixture"), "stable")
         .expect("write subc repeat fixture");
     bind_route1(&mut stream, &root1).await;
+    super::repeat_breaker_test::shorten_repeat_span(&executor, &root1);
     let mut texts = Vec::new();
 
     for (index, description) in super::repeat_breaker_test::DESCRIPTIONS
@@ -4831,7 +4816,7 @@ async fn drive_repeat_breaker_daemon(input: FakeDaemonInput) {
         )
         .await;
         if index < 2 {
-            tokio::time::sleep(Duration::from_secs(16)).await;
+            tokio::time::sleep(super::repeat_breaker_test::REPEAT_PAUSE).await;
         }
     }
 
@@ -5072,143 +5057,6 @@ async fn drive_bash_worker_role_daemon(input: FakeDaemonInput) {
         )
         .await;
         let _ = read_frame_timeout(&mut stream, "worker role bash kill").await;
-    }
-    send_connection_goodbye(&mut stream).await;
-}
-
-async fn drive_bash_worker_wait_limit_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
-    bind_route1(&mut stream, &root1).await;
-    let wait_limit = Duration::from_millis(WORKER_BASH_WAIT_LIMIT_MS);
-    let reply_budget = if cfg!(windows) {
-        wait_limit + Duration::from_secs(30)
-    } else {
-        Duration::from_secs(15)
-    };
-    for (corr, mode) in [(140_u64, "wait"), (141_u64, "block_to_completion")] {
-        let marker = root1.join(format!("worker-{mode}-started"));
-        let release = root1.join(format!("worker-{mode}-release"));
-        let _release_guard = ReleaseOnDrop::new(release.clone());
-        let mut arguments = json!({
-            "command": format!("{}; {}", print_line_command("started"), hold_bash_until_release_command(&marker, &release, "worker-done")),
-            "foreground_orchestrate": true,
-            "compressed": false,
-        });
-        arguments[mode] = json!(true);
-        let body = json!({ "name": "bash", "arguments": arguments, "worker_session": true });
-        let started = Instant::now();
-        send_frame(
-            &mut stream,
-            Frame::build(
-                FrameType::Request,
-                Flags::new(false, Priority::Interactive, false),
-                1,
-                1,
-                corr,
-                serde_json::to_vec(&body).expect("worker limit tool call body"),
-            )
-            .expect("worker limit tool call frame"),
-        )
-        .await;
-        let frame = read_frame_within(&mut stream, reply_budget, "worker limit bash")
-            .await
-            .expect("worker limit bash reply");
-        let elapsed = started.elapsed();
-        assert_eq!(frame.header.corr, corr);
-        let text = tool_result_text(&frame);
-        assert!(!tool_result_is_error(&frame), "{mode}: {text}");
-        assert!(
-            elapsed >= wait_limit - Duration::from_millis(100) && elapsed < reply_budget,
-            "{mode}: the call must return at the {wait_limit:?} limit, took {elapsed:?}"
-        );
-        assert!(
-            text.contains(&format!(
-                "still running after {}s",
-                wait_limit.as_secs_f64()
-            )),
-            "{mode}: {text:?}"
-        );
-        assert!(text.contains("it was not killed"), "{mode}: {text:?}");
-        assert!(text.contains("AFT kills this task at "), "{mode}: {text:?}");
-        // The wait cap starts at request receipt, not at shell startup. A slow
-        // shell can legitimately hand back before producing its first output.
-        // Check that output causally via status below, without moving the cap.
-        // When the reply watchdog wins, the reply was prepared without reading
-        // output and says so instead of claiming there is none.
-        assert!(
-            text.contains("Recent output:\nstarted")
-                || text.contains("No output yet.")
-                || text.contains("Its output was not read for this reply"),
-            "{mode}: {text:?}"
-        );
-        let task_id = extract_bash_task_id(&text);
-        let status_deadline = if cfg!(windows) {
-            Instant::now() + Duration::from_secs(30)
-        } else {
-            started + Duration::from_secs(15)
-        };
-        let status = loop {
-            assert!(
-                Instant::now() < status_deadline,
-                "{mode}: command never started"
-            );
-            send_tool_call(
-                &mut stream,
-                1,
-                corr + 100,
-                "bash_status",
-                json!({ "params": { "task_id": task_id } }),
-            )
-            .await;
-            let frame = read_frame_timeout(&mut stream, "worker limit status").await;
-            assert_eq!(frame.header.corr, corr + 100);
-            assert!(
-                !tool_result_is_error(&frame),
-                "{mode}: {}",
-                tool_result_text(&frame)
-            );
-            let status = tool_response_json(&frame);
-            assert_eq!(
-                status["status"], "running",
-                "{mode}: the command keeps running: {status:?}"
-            );
-            if marker.exists()
-                && status["output_preview"]
-                    .as_str()
-                    .is_some_and(|output| output.contains("started"))
-            {
-                break status;
-            }
-        };
-        // The handoff has no structured deadline; bash_status reports its source.
-        let expected_deadline = match status["hard_kill"]["source"].as_str() {
-            Some("scoped_default") => "(its default background limit; worker waits can extend this deadline, but cannot extend the fixed Linux task scope limit)",
-            Some("default") => "(its current deadline). Keep watching to extend it, or set a longer `timeout` when launching a future command.",
-            source => panic!("{mode}: unexpected default deadline source {source:?}: {status}"),
-        };
-        assert!(text.contains(expected_deadline), "{mode}: {text:?}");
-        let child = WorkerBashChild::observe(
-            status["child_pid"].as_u64().expect("worker bash child pid") as u32,
-        );
-        send_tool_call(
-            &mut stream,
-            1,
-            corr + 200,
-            "bash_kill",
-            json!({ "params": { "task_id": task_id } }),
-        )
-        .await;
-        let killed = read_frame_timeout(&mut stream, "worker limit bash kill").await;
-        assert_eq!(killed.header.corr, corr + 200);
-        assert!(
-            !tool_result_is_error(&killed),
-            "{mode}: {}",
-            tool_result_text(&killed)
-        );
-        assert_eq!(tool_response_json(&killed)["status"], "killed", "{mode}");
-        child.assert_reaped();
     }
     send_connection_goodbye(&mut stream).await;
 }
@@ -6342,61 +6190,6 @@ async fn drive_configure_bind_benchmark_daemon(input: FakeDaemonInput) {
         median(&mut legacy).as_micros(),
         median(&mut optimized).as_micros(),
     );
-    send_connection_goodbye(&mut stream).await;
-}
-
-async fn drive_idle_echo_benchmark_daemon(input: FakeDaemonInput) {
-    const WARMUP_CALLS: u64 = 20;
-    const MEASURED_CALLS: u64 = 200;
-
-    let FakeDaemonSession {
-        mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
-    stream.set_nodelay(true).expect("set benchmark TCP_NODELAY");
-    bind_route1(&mut stream, &root1).await;
-
-    for corr in 1..=WARMUP_CALLS {
-        send_tool_call(
-            &mut stream,
-            1,
-            1_000 + corr,
-            "echo",
-            json!({ "case": "fast" }),
-        )
-        .await;
-        let _ = read_frame_timeout(&mut stream, "warmup echo response").await;
-    }
-
-    // Manual benchmark sample only; elapsed time does not gate correctness.
-    let started = Instant::now();
-    let mut round_trips = Vec::with_capacity(MEASURED_CALLS as usize);
-    for corr in 1..=MEASURED_CALLS {
-        let call_started = Instant::now();
-        send_tool_call(
-            &mut stream,
-            1,
-            2_000 + corr,
-            "echo",
-            json!({ "case": "fast" }),
-        )
-        .await;
-        let response = read_frame_timeout(&mut stream, "measured echo response").await;
-        assert_eq!(response.header.corr, 2_000 + corr);
-        round_trips.push(call_started.elapsed());
-    }
-    let elapsed = started.elapsed();
-    round_trips.sort_unstable();
-    let percentile = |percent: usize| {
-        let index = (round_trips.len() - 1) * percent / 100;
-        round_trips[index].as_micros()
-    };
-    eprintln!(
-        "subc idle echo: calls={MEASURED_CALLS} total_us={} p50_us={} p95_us={}",
-        elapsed.as_micros(),
-        percentile(50),
-        percentile(95),
-    );
-
     send_connection_goodbye(&mut stream).await;
 }
 

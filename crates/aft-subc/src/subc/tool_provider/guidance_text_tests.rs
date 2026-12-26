@@ -149,7 +149,7 @@ fn sentences_require_every_named_tool() {
             let serves = |bare: &str| {
                 reply["tools"].as_array().unwrap().iter().any(|tool| {
                     let name = tool["name"].as_str().unwrap();
-                    name == bare || super::same_tool(name, bare)
+                    name == bare || super::legacy_head_tool_alias(bare) == Some(name)
                 })
             };
             let polling = match preset {

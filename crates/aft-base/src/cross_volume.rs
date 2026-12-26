@@ -75,34 +75,142 @@ pub fn publish_no_replace(from: &Path, to: &Path) -> io::Result<Option<io::Error
     native_publish_no_replace(from, to)
 }
 
+/// One end of a move for the calls that take a folder's descriptor and a name
+/// in it. A plain path uses `AT_FDCWD` and the whole path as the name.
+#[cfg(unix)]
+pub(crate) struct Place<'a> {
+    folder: std::os::fd::RawFd,
+    name: std::ffi::CString,
+    /// The full path, for messages.
+    path: &'a Path,
+}
+
+#[cfg(unix)]
+impl<'a> Place<'a> {
+    fn of_path(path: &'a Path) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(Self {
+            folder: libc::AT_FDCWD,
+            name: std::ffi::CString::new(path.as_os_str().as_bytes())?,
+            path,
+        })
+    }
+
+    /// `name` in the open folder `folder`, which the caller keeps open for as
+    /// long as this value lives.
+    pub(crate) fn in_folder(
+        folder: std::os::fd::RawFd,
+        name: std::ffi::CString,
+        path: &'a Path,
+    ) -> Self {
+        Self { folder, name, path }
+    }
+
+    /// The entry's own status, without following a final symlink.
+    pub(crate) fn stat(&self) -> io::Result<libc::stat> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the folder is open, the name is NUL-terminated and `stat`
+        // is writable.
+        if unsafe {
+            libc::fstatat(
+                self.folder,
+                self.name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a successful fstatat initialized the structure.
+        Ok(unsafe { stat.assume_init() })
+    }
+
+    /// Give this entry the name `to` too.
+    pub(crate) fn hard_link(&self, to: &Place<'_>) -> io::Result<()> {
+        // SAFETY: both folders are open and both names are NUL-terminated.
+        done(unsafe {
+            libc::linkat(
+                self.folder,
+                self.name.as_ptr(),
+                to.folder,
+                to.name.as_ptr(),
+                0,
+            )
+        })
+    }
+
+    /// Move this entry to `to`, replacing a file there.
+    pub(crate) fn rename_over(&self, to: &Place<'_>) -> io::Result<()> {
+        // SAFETY: both folders are open and both names are NUL-terminated.
+        done(unsafe {
+            libc::renameat(self.folder, self.name.as_ptr(), to.folder, to.name.as_ptr())
+        })
+    }
+
+    /// Remove this entry: a folder with `libc::AT_REMOVEDIR`, anything else
+    /// with zero flags.
+    pub(crate) fn unlink(&self, flags: libc::c_int) -> io::Result<()> {
+        // SAFETY: the folder is open and the name is NUL-terminated.
+        done(unsafe { libc::unlinkat(self.folder, self.name.as_ptr(), flags) })
+    }
+}
+
+#[cfg(unix)]
+fn done(status: libc::c_int) -> io::Result<()> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn native_publish_no_replace(from: &Path, to: &Path) -> io::Result<Option<io::Error>> {
+    publish_place(&Place::of_path(from)?, &Place::of_path(to)?)
+}
+
+/// [`publish_no_replace`] between names in folders that the caller holds open.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn publish_place(from: &Place<'_>, to: &Place<'_>) -> io::Result<Option<io::Error>> {
     let result = flagged_rename(from, to);
     rename_or_fallback(from, to, result)
 }
 
+/// Rename without replacing `to`, in one step or not at all.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn flagged_rename(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn flagged_rename(from: &Place<'_>, to: &Place<'_>) -> io::Result<()> {
     #[cfg(any(test, feature = "test-support"))]
-    if let Some(errno) = UNSUPPORTED_RENAME.with(|slot| slot.take()) {
-        return Err(io::Error::from_raw_os_error(errno));
+    {
+        if let Some(errno) = UNSUPPORTED_RENAME.with(|slot| slot.take()) {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        if NO_EXCLUSIVE_RENAME.with(std::cell::Cell::get) {
+            return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+        }
     }
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let source = CString::new(from.as_os_str().as_bytes())?;
-    let destination = CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both paths are NUL-terminated and live through the syscall.
+    // SAFETY: both folders are open, and both names are NUL-terminated and
+    // live through the call.
     #[cfg(target_os = "macos")]
-    let result =
-        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+    let result = unsafe {
+        libc::renameatx_np(
+            from.folder,
+            from.name.as_ptr(),
+            to.folder,
+            to.name.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    // The raw syscall also works when the release binary links against a glibc
+    // older than 2.28.
     #[cfg(target_os = "linux")]
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
+            from.folder,
+            from.name.as_ptr(),
+            to.folder,
+            to.name.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
     };
@@ -115,20 +223,20 @@ fn flagged_rename(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rename_or_fallback(
-    from: &Path,
-    to: &Path,
+    from: &Place<'_>,
+    to: &Place<'_>,
     result: io::Result<()>,
 ) -> io::Result<Option<io::Error>> {
     match result {
         Ok(()) => Ok(None),
         Err(error) if no_replace_unsupported(&error) => {
-            let metadata = fs::symlink_metadata(from)?;
-            if metadata.is_dir() {
+            let kind = from.stat()?.st_mode & libc::S_IFMT;
+            if kind == libc::S_IFDIR {
                 return checked_rename(from, to, CheckedRenameReason::DirectoryWithoutNoReplace);
             }
             // Hard links still publish regular files atomically when native
             // no-replace flags are unavailable. Other entry types are refused.
-            if !metadata.is_file() {
+            if kind != libc::S_IFREG {
                 return Err(error);
             }
             match hard_link_for_publication(from, to) {
@@ -138,12 +246,12 @@ fn rename_or_fallback(
                 }
                 Err(error) => return Err(error),
             }
-            Ok(fs::remove_file(from).err().map(|error| {
+            Ok(from.unlink(0).err().map(|error| {
                 io::Error::new(
                     error.kind(),
                     format!(
                         "could not unlink published source {}: {error}",
-                        from.display()
+                        from.path.display()
                     ),
                 )
             }))
@@ -160,8 +268,8 @@ enum CheckedRenameReason {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn checked_rename(
-    from: &Path,
-    to: &Path,
+    from: &Place<'_>,
+    to: &Place<'_>,
     reason: CheckedRenameReason,
 ) -> io::Result<Option<io::Error>> {
     // Some external/network filesystems support neither native no-replace nor
@@ -184,15 +292,15 @@ fn checked_rename(
     warning.call_once(|| {
         crate::slog_warn!(
             "{reason} at {}; using a non-atomic existence check before rename, which can race with destination creation",
-            to.display()
+            to.path.display()
         );
     });
-    match fs::symlink_metadata(to) {
+    match to.stat() {
         Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    fs::rename(from, to).map(|()| None)
+    from.rename_over(to).map(|()| None)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -209,12 +317,12 @@ fn hard_link_unsupported(error: &io::Error) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn hard_link_for_publication(from: &Path, to: &Path) -> io::Result<()> {
+fn hard_link_for_publication(from: &Place<'_>, to: &Place<'_>) -> io::Result<()> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(errno) = UNSUPPORTED_LINK.with(|slot| slot.take()) {
         return Err(io::Error::from_raw_os_error(errno));
     }
-    fs::hard_link(from, to)
+    from.hard_link(to)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -233,6 +341,17 @@ fn native_publish_no_replace(from: &Path, to: &Path) -> io::Result<Option<io::Er
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        // Windows takes longer paths only with the prefix `\\?\`. Shorter ones
+        // go without it, because it also changes what a space or a dot at the
+        // end of a name means.
+        const LONGEST_USUAL: usize = 247;
+        let absolute = std::path::absolute(path)?;
+        let exact = crate::held_entry::exact(&absolute, true);
+        let path = if absolute.as_os_str().encode_wide().count() > LONGEST_USUAL {
+            &exact
+        } else {
+            path
+        };
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
@@ -544,6 +663,9 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 thread_local! {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     static UNSUPPORTED_RENAME: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    /// Stands in for a file system that has no rename that refuses to replace.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub static NO_EXCLUSIVE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     static UNSUPPORTED_LINK: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     pub static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce() -> io::Result<()>>>> = const {

@@ -124,6 +124,9 @@ pub fn prewarm(
             }
         }
     }
+    if let Ok(mut cache) = cache.write() {
+        cache.settle_for_generation(generation);
+    }
     Ok(report)
 }
 

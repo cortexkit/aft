@@ -328,6 +328,10 @@ impl BgTaskRegistry {
                 shell,
             ))
         };
+        let settings_watch = aft_base::settings_notes::take_command();
+        if let Some(watch) = &settings_watch {
+            watch.starts();
+        }
         let mut child = match spawn_detached_child(
             &spawn_plan,
             command,
@@ -383,6 +387,9 @@ impl BgTaskRegistry {
         // tied to, so tie it before the command may start.
         let release = |metadata: &PersistedTask, child: &mut _| {
             crate::gh_shim_ticket::seal_spawn(metadata);
+            if let Some(watch) = settings_watch.as_ref().filter(|_| suspended) {
+                watch.starts();
+            }
             release_piped_child(child, &spawn_plan, &paths, &env, suspended)
         };
         let released = if windows_job.is_some() {
@@ -411,6 +418,7 @@ impl BgTaskRegistry {
                         // Replay may adopt the root only after the payload is released.
                         // Keep kill-on-close armed until that state is durable.
                         metadata.status = BgTaskStatus::Running;
+                        metadata.restart_time_used();
                         self.persist_task(&paths, &metadata)
                             .map_err(|error| error.to_string())?;
                         #[cfg(test)]
@@ -456,6 +464,7 @@ impl BgTaskRegistry {
         log_bash_spawn(&task_id, child_pid, &session_id, &spawn_log_root, command);
         if metadata.status == BgTaskStatus::Starting {
             metadata.status = BgTaskStatus::Running;
+            metadata.restart_time_used();
             if let Err(error) = self.persist_task(&paths, &metadata) {
                 crate::slog_warn!(
                     "running bash task {task_id} persistence failed; retaining live task: {error}"
@@ -470,6 +479,7 @@ impl BgTaskRegistry {
             windows_job,
             start_view: Mutex::new(None),
             changed_files: crate::bash_changed_files::current(),
+            settings_watch,
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             shell_output: Default::default(),
@@ -525,6 +535,7 @@ impl BgTaskRegistry {
                 child_exit_observed: false,
                 descendant_sampling_started: false,
                 descendant_sample_pending: false,
+                launcher_stays: false,
                 launch_failure_written: false,
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,

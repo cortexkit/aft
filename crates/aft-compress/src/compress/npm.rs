@@ -116,7 +116,7 @@ fn compress_install(output: &str) -> String {
         if is_npm_progress(line) {
             continue;
         }
-        if line.trim_start().starts_with("npm WARN deprecated ") {
+        if is_npm_deprecation(line) {
             deprecated_seen += 1;
             if deprecated_seen <= 5 {
                 result.push((*line).to_string());
@@ -129,6 +129,7 @@ fn compress_install(output: &str) -> String {
             continue;
         }
         if index >= tail_start
+            || npm_warning(line).is_some()
             || line.trim_start().starts_with("npm ERR!")
             || is_final_summary(line)
         {
@@ -153,6 +154,17 @@ fn is_npm_progress(line: &str) -> bool {
         || trimmed.starts_with("npm verb")
 }
 
+/// The text of an npm warning. npm 10 and later write `npm warn`, older ones
+/// `npm WARN`.
+fn npm_warning(line: &str) -> Option<&str> {
+    let (prefix, text) = line.trim_start().split_at_checked("npm warn".len())?;
+    (prefix.eq_ignore_ascii_case("npm warn") && text.starts_with(' ')).then(|| text.trim_start())
+}
+
+fn is_npm_deprecation(line: &str) -> bool {
+    npm_warning(line).is_some_and(|text| text.starts_with("deprecated "))
+}
+
 fn is_final_summary(line: &str) -> bool {
     let trimmed = line.trim_start();
     trimmed.starts_with("audited ")
@@ -166,7 +178,7 @@ fn is_final_summary(line: &str) -> bool {
 fn insert_after_deprecations(result: &mut Vec<String>, summary: String) {
     let position = result
         .iter()
-        .rposition(|line| line.trim_start().starts_with("npm WARN deprecated "))
+        .rposition(|line| is_npm_deprecation(line))
         .map_or(0, |index| index + 1);
     result.insert(position, summary);
 }
@@ -216,4 +228,40 @@ fn trim_trailing_lines(input: &str) -> String {
         .map(str::trim_end)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_keeps_every_warning_and_caps_deprecations_in_either_case() {
+        // `npm install` of npm 11.13.0. The package names and texts of the two
+        // deprecation notices are shortened.
+        let output = "npm warn EBADENGINE Unsupported engine {\nnpm warn EBADENGINE   package: 'demo@1.0.0',\nnpm warn EBADENGINE   required: { node: '>=99' },\nnpm warn EBADENGINE   current: { node: 'v24.16.0', npm: '11.13.0' }\nnpm warn EBADENGINE }\nnpm warn deprecated glob@7.2.3: Old versions of glob are not supported\nnpm warn deprecated inflight@1.0.6: This module is not supported, and leaks memory.\n\nadded 13 packages, and audited 14 packages in 6s\n\n1 package is looking for funding\n  run `npm fund` for details\n\nfound 0 vulnerabilities\n";
+        let warnings = &output[..output.find("\n\nadded").unwrap()];
+
+        let compressed = NpmCompressor.compress("npm install", output);
+        assert!(compressed.starts_with(warnings), "{compressed}");
+
+        // The same warnings as npm 9 wrote them.
+        let older = output.replace("npm warn", "npm WARN");
+        let compressed = NpmCompressor.compress("npm install", &older);
+        assert!(
+            compressed.starts_with(&warnings.replace("npm warn", "npm WARN")),
+            "{compressed}"
+        );
+
+        let many: String = (0..8)
+            .map(|index| format!("npm warn deprecated package-{index}@1.0.0: use another\n"))
+            .collect();
+        let compressed = NpmCompressor.compress("npm install", &format!("{many}{output}"));
+        assert!(
+            compressed.contains(
+                "package-4@1.0.0: use another\n... and 5 more deprecation warnings\nnpm warn EBADENGINE"
+            ),
+            "{compressed}"
+        );
+        assert!(!compressed.contains("package-5@1.0.0"), "{compressed}");
+    }
 }

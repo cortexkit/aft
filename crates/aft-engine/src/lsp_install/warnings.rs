@@ -74,7 +74,7 @@ mod tests {
             r#"WARN [lsp] install skipped server=vue root="/project/a" reason="npm not found""#,
             r#"WARN [lsp] install failed server=svelte root="/project/a" reason="could not confirm npm process termination""#,
             r#"WARN [lsp] install skipped server=astro root="/project/a" reason="install lock contended""#,
-            r#"WARN [lsp] install skipped server=biome root="/project/a" reason="install lock held by another process for 10 minutes""#,
+            r#"WARN [lsp] install skipped server=biome root="/project/a" reason="install lock held by another process for 20 minutes""#,
             r#"WARN [lsp] install skipped server=clangd root="/project/a" reason="all releases are within the 7-day grace window""#,
             r#"WARN [lsp] install failed server=clangd root="/project/a" reason="download failed: HTTP 502""#,
             r#"WARN [lsp] install failed server=clangd root="/project/a" reason="download failed: HTTP 502""#,

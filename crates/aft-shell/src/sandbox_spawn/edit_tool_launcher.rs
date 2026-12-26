@@ -87,6 +87,13 @@ impl<'ctx> ToolLaunchPolicy<'ctx> {
             command.args(args);
             command
         };
+        // AFT's own standard input can be a socket, and without bubblewrap the
+        // launcher refuses to hand most of them on. A tool that needs input gets a
+        // pipe of its own from its caller.
+        #[cfg(unix)]
+        if launch.plan.is_native_launcher() {
+            command.stdin(std::process::Stdio::null());
+        }
         if clean {
             command.env_clear();
             if let Some(path) = crate::effective_path::search_path() {
@@ -105,8 +112,8 @@ impl<'ctx> ToolLaunchPolicy<'ctx> {
     }
 
     /// Direct tools carry only their formatter-and-checker launch policy across
-    /// dispatch. General sandbox scopes must not cover dispatch: it can start
-    /// shared LSP servers.
+    /// dispatch. A language server that dispatch starts outlives the call, so it
+    /// gets the same policy on its own way (see `server_command`).
     #[doc(hidden)]
     pub fn with_current<R>(
         policy: Option<std::rc::Rc<RequestToolLaunch>>,

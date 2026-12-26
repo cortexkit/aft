@@ -25,11 +25,6 @@ export {
   semanticIndexStatusKind,
 };
 
-/** Inline code, unless the text already marks a command inside it. */
-function inlineCode(text: string): string {
-  return text.includes("`") ? text : `\`${text}\``;
-}
-
 /**
  * The status label for a snapshot's semantic index, including the backend URL
  * and reason when the embedding backend is unavailable. Every surface that
@@ -374,7 +369,7 @@ export function formatStatusDialogMessage(status: AftStatusSnapshot): string {
     `Canonical root: ${status.canonical_root ?? "(not configured)"}`,
     `Cache role: ${formatCacheRoleLabel(status.cache_role)}`,
   ];
-  appendDegradedStatus(lines, status, false);
+  appendDegradedStatus(lines, status);
   lines.push(
     "",
     "Enabled features",
@@ -480,10 +475,9 @@ export function degradedHeading(reasons: readonly string[]): string {
     : "Degraded mode";
 }
 
-function appendDegradedStatus(lines: string[], status: AftStatusSnapshot, markdown: boolean): void {
+function appendDegradedStatus(lines: string[], status: AftStatusSnapshot): void {
   if (!status.degraded || status.degraded_reasons.length === 0) return;
-  const heading = degradedHeading(status.degraded_reasons);
-  lines.push("", markdown ? `### ${heading}` : heading);
+  lines.push("", degradedHeading(status.degraded_reasons));
   for (const reason of status.degraded_reasons) {
     const detail =
       reason === "home_root"
@@ -491,98 +485,4 @@ function appendDegradedStatus(lines: string[], status: AftStatusSnapshot, markdo
         : reason;
     lines.push(`- ${detail}`);
   }
-}
-
-export function formatStatusMarkdown(status: AftStatusSnapshot): string {
-  const lines = [
-    "## AFT Status",
-    "",
-    `- **Version:** \`${status.version}\``,
-    `- **Project root:** \`${status.project_root ?? "(not configured)"}\``,
-    `- **Canonical root:** \`${status.canonical_root ?? "(not configured)"}\``,
-    `- **Cache role:** \`${formatCacheRoleLabel(status.cache_role)}\``,
-  ];
-  appendDegradedStatus(lines, status, true);
-  lines.push(
-    "",
-    "### Enabled features",
-    `- \`format_on_edit\`: ${formatFlag(status.features.format_on_edit)}`,
-    `- \`search_index\`: ${formatFlag(status.features.search_index)}`,
-    `- \`semantic_search\`: ${formatFlag(status.features.semantic_search)}`,
-    `- \`callgraph_store\`: ${formatFlag(status.features.callgraph_store)}`,
-    "",
-    "### Search index",
-    `- **Status:** \`${formatSearchIndexLabel(status.search_index)}\``,
-    `- **Files:** ${formatCount(status.search_index.files)}`,
-    `- **Trigrams:** ${formatCount(status.search_index.trigrams)}`,
-    "",
-    "### Semantic index",
-    `- **Status:** ${inlineCode(formatSemanticIndexLabel(status.semantic_index))}`,
-  );
-  const refreshing = formatSemanticRefreshing(status.semantic_index.refreshing_count);
-  if (refreshing) {
-    lines.push(`- **Refresh:** ${refreshing}`);
-  }
-  lines.push(`- **Entries:** ${formatCount(status.semantic_index.entries)}`);
-  if (status.semantic_index.backend) {
-    lines.push(`- **Backend:** ${status.semantic_index.backend}`);
-  }
-  if (status.semantic_index.model) {
-    lines.push(`- **Model:** ${status.semantic_index.model}`);
-  }
-
-  if (status.semantic_index.dimension != null) {
-    lines.push(`- **Dimension:** ${formatCount(status.semantic_index.dimension)}`);
-  }
-  if (status.semantic_index.stage) {
-    lines.push(`- **Stage:** ${status.semantic_index.stage}`);
-  }
-  if (status.semantic_index.files != null) {
-    lines.push(`- **Files:** ${formatCount(status.semantic_index.files)}`);
-  }
-  if (status.semantic_index.entries_done != null || status.semantic_index.entries_total != null) {
-    lines.push(
-      `- **Progress:** ${formatCount(status.semantic_index.entries_done ?? null)} / ${formatCount(status.semantic_index.entries_total ?? null)}`,
-    );
-  }
-
-  if (
-    status.semantic_index.error &&
-    !diskPausedIndexLabel(status.semantic_index.status, status.semantic_index.reason)
-  ) {
-    lines.push(`- **Error:** ${status.semantic_index.error}`);
-  }
-
-  lines.push(
-    "",
-    "### Disk usage",
-    `- **Trigram index:** ${formatBytes(status.disk.trigram_disk_bytes)}`,
-    `- **Semantic index:** ${formatBytes(status.disk.semantic_disk_bytes)}`,
-    ...(status.index_store_pause ? [`⚠ ${status.index_store_pause}`] : []),
-    "",
-    "### Runtime",
-    `- **LSP servers:** ${formatCount(status.lsp_servers)}`,
-    `- **Symbol cache:** ${formatCount(status.symbol_cache.local_entries)} local / ${formatCount(status.symbol_cache.warm_entries)} warm`,
-  );
-
-  if (status.storage_dir ?? status.disk.storage_dir) {
-    lines.push(`- **Storage dir:** \`${status.storage_dir ?? status.disk.storage_dir}\``);
-  }
-
-  if (status.status_bar) {
-    const sb = status.status_bar;
-    for (const key of sb.disabled_categories ?? [])
-      lines.push(`- **${key.replaceAll("_", " ")}:** ○ off`);
-    const rows = [
-      ["Errors", sb.errors],
-      ["Warnings", sb.warnings],
-      ["TODOs", sb.todos],
-    ].filter((row): row is [string, number] => typeof row[1] === "number");
-    if (rows.length > 0) {
-      lines.push("", "### Code Health");
-      for (const [label, value] of rows) lines.push(`- **${label}:** ${formatCount(value)}`);
-    }
-  }
-
-  return lines.join("\n");
 }

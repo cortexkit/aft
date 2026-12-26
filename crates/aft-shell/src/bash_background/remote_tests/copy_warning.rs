@@ -146,7 +146,10 @@ fn runon_capture_keeps_its_warning_on_success_without_a_memory_cap_line() {
 
 #[test]
 fn runon_capture_requires_a_complete_quiet_report_for_the_checkout() {
-    use crate::bash_changed_files::{test_fixture::event, Capture, Journal};
+    use crate::bash_changed_files::{
+        test_fixture::{event, FlushAnswer},
+        Capture, Journal,
+    };
     use crate::config::BashChangedFiles;
 
     let dir = tempfile::tempdir().unwrap();
@@ -158,6 +161,7 @@ fn runon_capture_requires_a_complete_quiet_report_for_the_checkout() {
             journal.clone(),
             BashChangedFiles::List,
             active,
+            Arc::new(FlushAnswer(true)),
         )
     };
     let clean = begin(true);

@@ -2,7 +2,7 @@
 //!
 //! Prefer a POSIX shell so bash syntax is interpreted as bash:
 //!   1. `$SHELL`, if it resolves to a recognized POSIX shell.
-//!   2. Git-for-Windows `bash.exe` discovered next to `git` on PATH.
+//!   2. Git for Windows' bundled `bash.exe`.
 //!   3. `pwsh.exe` (PowerShell 7+).
 //!   4. `powershell.exe` (Windows PowerShell 5.1).
 //!   5. `cmd.exe` (universal floor — always reachable on every Windows SKU).
@@ -16,9 +16,10 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(windows)]
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
 /// POSIX shells that can be invoked as `<shell> -c <command>`. Matches
 /// OpenCode's `POSIX` set in `packages/opencode/src/shell/shell.ts`.
@@ -28,6 +29,9 @@ const POSIX_NAMES: &[&str] = &["bash", "sh", "zsh", "ksh", "dash"];
 /// user command; see [`WindowsShell::wrapper_script`].
 pub(crate) const CMD_WRAPPER_COMMAND_ENV: &str = "AFT_CMD_WRAPPER_COMMAND";
 
+mod chosen;
+mod git_bash;
+pub use chosen::{same_shell_for_call, SameShell};
 #[path = "windows_shell/testable_types.rs"]
 pub(crate) mod testable_types;
 pub(crate) use testable_types::{CandidateFailure, PipedAttemptError, WindowsShell};
@@ -45,6 +49,21 @@ impl WindowsShell {
             WindowsShell::Cmd => std::borrow::Cow::Borrowed("cmd.exe"),
             WindowsShell::Posix(path) => std::borrow::Cow::Owned(path.display().to_string()),
         }
+    }
+
+    /// What to start for this shell. A PowerShell that was installed after AFT
+    /// started may not be on AFT's own `PATH`, so it is named by its place.
+    #[cfg(windows)]
+    pub(crate) fn launch_program(&self) -> OsString {
+        let name = self.binary();
+        if matches!(self, WindowsShell::Pwsh | WindowsShell::Powershell)
+            && which::which(name.as_ref()).is_err()
+        {
+            if let Ok(path) = crate::effective_path::which_installed(&name) {
+                return path.into_os_string();
+            }
+        }
+        name.into_owned().into()
     }
 
     /// Argument vector to pass alongside the user's command string.
@@ -354,35 +373,47 @@ pub(crate) fn bash_tool_candidates_with(
 /// floor. Order:
 ///
 ///   1. `$SHELL`, if it resolves to a recognized POSIX shell.
-///   2. Git-for-Windows `bash.exe` discovered next to `git` on PATH.
+///   2. Git for Windows' bundled `bash.exe`.
 ///   3. `pwsh.exe`.
 ///   4. `powershell.exe`.
 ///   5. `cmd.exe`.
 ///
-/// Cached after the first resolution so scanning and launching see the same
-/// preference, even if an executable disappears in between.
+/// Remembered until the search path changes, also when Git Bash was not found,
+/// so a slow or broken Git is not run for each command. Within one call
+/// ([`same_shell_for_call`]) scanning and launching see the same preference.
 pub(crate) fn shell_candidates() -> Vec<WindowsShell> {
-    static CACHED: OnceLock<Vec<WindowsShell>> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            shell_candidates_with(
-                |binary| which::which(binary).ok(),
-                || std::env::var_os("SHELL").map(PathBuf::from),
-            )
-        })
-        .clone()
+    static FOUND: chosen::Remembered<Vec<WindowsShell>> = chosen::Remembered::new();
+    let find = || {
+        Ok::<_, std::convert::Infallible>(shell_candidates_with(
+            |binary| crate::effective_path::which_installed(binary).ok(),
+            || std::env::var_os("SHELL").map(PathBuf::from),
+        ))
+    };
+    let Ok(shells) = chosen::for_call(|call| &mut call.usual, || FOUND.get(find));
+    shells
 }
 
-/// Test seam for [`shell_candidates`]. The two closures let unit tests inject
-/// a fake `which`-like resolver and a fake `$SHELL` env value.
-///
-/// `which_for(binary)` should return `Some(absolute_path)` if the binary is
-/// reachable, `None` otherwise — matching the contract of `which::which`.
 pub(crate) fn shell_candidates_with<W, S>(which_for: W, shell_env: S) -> Vec<WindowsShell>
 where
     W: Fn(&str) -> Option<PathBuf>,
     S: FnOnce() -> Option<PathBuf>,
 {
+    shell_candidates_with_git(
+        which_for,
+        shell_env,
+        || std::env::var_os("GIT_INSTALL_ROOT").map(PathBuf::from),
+        git_bash::exec_path,
+    )
+}
+
+/// Keep the executable, environment, and Git probe inputs injectable so shell
+/// precedence can be tested without depending on the machine's installed shells.
+fn shell_candidates_with_git(
+    which_for: impl Fn(&str) -> Option<PathBuf>,
+    shell_env: impl FnOnce() -> Option<PathBuf>,
+    git_install_root: impl FnOnce() -> Option<PathBuf>,
+    git_exec_path: impl FnOnce(&Path) -> Result<PathBuf, &'static str>,
+) -> Vec<WindowsShell> {
     let mut candidates: Vec<WindowsShell> = Vec::with_capacity(5);
 
     // 1. $SHELL env var — typically points at git-bash on Windows dev
@@ -401,14 +432,22 @@ where
         }
     }
 
-    // 2. Look for Git Bash when $SHELL did not resolve to a POSIX shell.
+    // 2. Look for Git Bash when $SHELL did not resolve to a POSIX shell. Do not
+    // search PATH for bash.exe: it can resolve to the Windows Subsystem for
+    // Linux launcher instead.
+    let mut git_without_bash = None;
     if candidates.is_empty() {
-        if let Some(git_bash) = locate_git_bash(&which_for) {
-            crate::slog_info!(
-                "bash candidate: auto-detected Git Bash at {} (POSIX, invoked as -c)",
-                git_bash.display()
-            );
-            candidates.push(WindowsShell::Posix(git_bash));
+        let git = which_for("git.exe").or_else(|| which_for("git"));
+        match git_bash::locate(git.as_deref(), git_install_root, git_exec_path) {
+            Ok(Some(bash)) => {
+                crate::slog_info!(
+                    "bash candidate: auto-detected Git Bash at {} (POSIX, invoked as -c)",
+                    bash.display()
+                );
+                candidates.push(WindowsShell::Posix(bash));
+            }
+            Ok(None) => {}
+            Err(reason) => git_without_bash = git.map(|git| (git, reason)),
         }
     }
 
@@ -430,8 +469,14 @@ where
     // remove. This gives the resolver a default when it finds no other shell.
     candidates.push(WindowsShell::Cmd);
 
-    let only_cmd = candidates.len() == 1;
-    if only_cmd {
+    if let Some((git, reason)) = git_without_bash {
+        crate::slog_warn!(
+            "Git was found at {}, but AFT could not locate Git Bash beside Git, under GIT_INSTALL_ROOT, or via git --exec-path ({}). Bash commands will use {}.",
+            git.display(),
+            reason,
+            candidates[0].binary()
+        );
+    } else if candidates.len() == 1 {
         crate::slog_warn!(
             "No bash, PowerShell, or git-bash is reachable from this \
          aft process — using cmd.exe only. This can occur even when \
@@ -480,45 +525,6 @@ where
             "Ignoring $SHELL at {}: not a recognized POSIX shell. Checking for Git Bash next.",
             candidate.display()
         );
-        return None;
-    }
-    Some(candidate)
-}
-
-/// Find Git for Windows' bundled Bash relative to `git` on PATH. Do not
-/// search PATH for `bash.exe`, which could resolve to the WSL launcher.
-fn locate_git_bash<W>(which_for: &W) -> Option<PathBuf>
-where
-    W: Fn(&str) -> Option<PathBuf>,
-{
-    let git = which_for("git.exe").or_else(|| which_for("git"))?;
-    let git_dir = git.parent()?;
-    let parent = git_dir.parent()?;
-    // Outside Git Bash, PATH typically reaches <install>/cmd/git.exe.
-    // Inside Git Bash, PATH can reach the runtime's bin directory first,
-    // such as <install>/clangarm64/bin/git.exe on Windows arm64.
-    let install = if git_dir
-        .file_name()?
-        .eq_ignore_ascii_case(std::ffi::OsStr::new("bin"))
-        && parent.file_name()?.to_str().is_some_and(|name| {
-            [
-                "mingw64",
-                "ucrt64",
-                "clang64",
-                "clangarm64",
-                "mingw32",
-                "usr",
-            ]
-            .iter()
-            .any(|layout| name.eq_ignore_ascii_case(layout))
-        }) {
-        parent.parent()?
-    } else {
-        parent
-    };
-    let candidate = install.join("bin").join("bash.exe");
-    let metadata = std::fs::metadata(&candidate).ok()?;
-    if !metadata.is_file() || metadata.len() == 0 {
         return None;
     }
     Some(candidate)
@@ -1560,9 +1566,8 @@ mod tests {
     /// listed binaries (mapping each to a synthetic absolute path) and
     /// None for everything else. The synthetic path layout matches a
     /// realistic Git for Windows install when `git.exe` is present,
-    /// so [`locate_git_bash`] can synthesize a sibling bash.exe path —
-    /// but the returned path won't exist on disk, so `locate_git_bash`
-    /// will bail at the metadata check, which is what the no-Posix-via-
+    /// so [`git_bash::locate`] looks for bash.exe in that install. It isn't
+    /// on disk, so none is found there, which is what the no-Posix-via-
     /// auto-detect tests actually want.
     fn fake_which(binaries: Vec<&'static str>) -> impl Fn(&str) -> Option<PathBuf> {
         move |query| {
@@ -1649,7 +1654,12 @@ mod tests {
         let cmd = tmp.path().join("cmd.exe");
         std::fs::write(&cmd, b"").unwrap();
 
-        let candidates = shell_candidates_with(fake_which(vec!["pwsh.exe"]), || Some(cmd));
+        let candidates = shell_candidates_with_git(
+            fake_which(vec!["pwsh.exe"]),
+            || Some(cmd),
+            || None,
+            |_| unreachable!(),
+        );
 
         // No Posix candidate; pwsh wins.
         assert!(!candidates
@@ -1721,8 +1731,12 @@ mod tests {
 
     #[test]
     fn no_user_shell_and_no_git_falls_back_to_pwsh_powershell_cmd() {
-        let candidates =
-            shell_candidates_with(fake_which(vec!["pwsh.exe", "powershell.exe"]), || None);
+        let candidates = shell_candidates_with_git(
+            fake_which(vec!["pwsh.exe", "powershell.exe"]),
+            || None,
+            || None,
+            |_| unreachable!(),
+        );
         assert_eq!(candidates.len(), 3);
         assert_eq!(candidates[0], WindowsShell::Pwsh);
         assert_eq!(candidates[1], WindowsShell::Powershell);
@@ -1732,7 +1746,7 @@ mod tests {
     #[test]
     fn cmd_is_always_the_floor() {
         // Nothing reachable, no $SHELL — only cmd.exe should be in the list.
-        let candidates = shell_candidates_with(|_| None, || None);
+        let candidates = shell_candidates_with_git(|_| None, || None, || None, |_| unreachable!());
         assert_eq!(candidates, vec![WindowsShell::Cmd]);
     }
 
@@ -1817,18 +1831,90 @@ mod tests {
     }
 
     #[test]
+    fn git_bash_uses_install_root_when_git_is_a_shim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shim_dir = tmp.path().join("scoop/shims");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let git = shim_dir.join("git.exe");
+        std::fs::write(&git, b"shim").unwrap();
+        let install = tmp.path().join("scoop/apps/git/current");
+        let (_, bash) = fake_git_for_windows(&install);
+        for git_on_path in [true, false] {
+            let candidates = shell_candidates_with_git(
+                |name| match name {
+                    "git.exe" if git_on_path => Some(git.clone()),
+                    "pwsh.exe" => Some(tmp.path().join(name)),
+                    "bash" | "bash.exe" => panic!("searched PATH for Bash"),
+                    _ => None,
+                },
+                || None,
+                || Some(install.clone()),
+                |_| panic!("probed Git despite finding Bash under GIT_INSTALL_ROOT"),
+            );
+            assert_eq!(
+                candidates,
+                vec![
+                    WindowsShell::Posix(bash.clone()),
+                    WindowsShell::Pwsh,
+                    WindowsShell::Cmd
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn git_bash_asks_the_git_shim_only_after_both_install_locations_miss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shim_dir = tmp.path().join("scoop/shims");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let shim = shim_dir.join("git.exe");
+        std::fs::write(&shim, b"shim").unwrap();
+        let install = tmp.path().join("elsewhere/Git");
+        let (_, bash) = fake_git_for_windows(&install);
+        let helpers = install.join("mingw64/libexec/git-core");
+        std::fs::create_dir_all(&helpers).unwrap();
+        let candidates = shell_candidates_with_git(
+            |name| (name == "git.exe").then(|| shim.clone()),
+            || None,
+            || Some(tmp.path().join("stale-install")),
+            |git| {
+                assert_eq!(git, shim.as_path());
+                Ok(helpers)
+            },
+        );
+        assert_eq!(
+            candidates,
+            vec![WindowsShell::Posix(bash), WindowsShell::Cmd]
+        );
+
+        let (git, bash) = fake_git_for_windows(&tmp.path().join("scoop"));
+        let candidates = shell_candidates_with_git(
+            |name| (name == "git.exe").then(|| git.clone()),
+            || None,
+            || panic!("checked GIT_INSTALL_ROOT despite finding Bash beside Git"),
+            |_| panic!("probed Git despite finding Bash beside Git"),
+        );
+        assert_eq!(
+            candidates,
+            vec![WindowsShell::Posix(bash), WindowsShell::Cmd]
+        );
+    }
+
+    #[test]
     fn git_bash_auto_detect_does_not_use_bash_exe_on_path_without_bundled_bash() {
         let tmp = tempfile::tempdir().unwrap();
         let (git, bash) = fake_git_for_windows(tmp.path());
         std::fs::remove_file(bash).unwrap();
-        let candidates = shell_candidates_with(
+        let candidates = shell_candidates_with_git(
             |name| match name {
                 "git.exe" => Some(git.clone()),
-                "bash.exe" | "bash" => Some(PathBuf::from(r"C:\Windows\System32\bash.exe")),
+                "bash.exe" | "bash" => panic!("searched PATH for Bash"),
                 "pwsh.exe" => Some(tmp.path().join(name)),
                 _ => None,
             },
             || None,
+            || None,
+            |_| Err("git --exec-path timed out"),
         );
         assert_eq!(candidates, vec![WindowsShell::Pwsh, WindowsShell::Cmd]);
     }

@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -161,13 +161,24 @@ describe("auto-update-checker/index", () => {
   });
 
   test("on-disk timestamp dedupes concurrent plugin instances", async () => {
-    checkerMocks.getLocalDevVersion.mockImplementation(() => "0.17.2-dev");
+    // A server-reaching check records the timestamp that the next instance
+    // dedupes on (local development never reaches npm and saves no timestamp).
+    checkerMocks.findPluginEntry.mockImplementation(() => ({
+      entry: "@cortexkit/aft-opencode@latest",
+      pinnedVersion: null,
+      isPinned: false,
+      configPath: "/config/opencode.jsonc",
+    }));
+    checkerMocks.getCachedVersion.mockImplementation(() => "0.17.1");
+    checkerMocks.getLatestVersion.mockImplementation(async () => "0.17.2");
     const { createAutoUpdateCheckerHook } = await freshIndexImport();
     const { ctx: ctx1, showToast: showToast1 } = createCtx();
     const { ctx: ctx2, showToast: showToast2 } = createCtx();
 
     // First instance claims the slot and runs the check.
     createAutoUpdateCheckerHook(ctx1 as Parameters<typeof createAutoUpdateCheckerHook>[0], {
+      showStartupToast: false,
+      autoUpdate: false,
       storageDir: testStorageDir,
       initDelayMs: 0,
     });
@@ -177,16 +188,26 @@ describe("auto-update-checker/index", () => {
     // Second instance, same storageDir, fired immediately afterwards
     // sees the recent timestamp and skips its check entirely.
     createAutoUpdateCheckerHook(ctx2 as Parameters<typeof createAutoUpdateCheckerHook>[0], {
+      showStartupToast: false,
+      autoUpdate: false,
       storageDir: testStorageDir,
       initDelayMs: 0,
     });
     await new Promise((resolve) => setTimeout(resolve, 30));
 
     expect(showToast2).not.toHaveBeenCalled();
+    expect(checkerMocks.getLatestVersion).toHaveBeenCalledTimes(1);
   });
 
   test("expired timestamp allows a new check to run", async () => {
-    checkerMocks.getLocalDevVersion.mockImplementation(() => "0.17.2-dev");
+    checkerMocks.findPluginEntry.mockImplementation(() => ({
+      entry: "@cortexkit/aft-opencode@latest",
+      pinnedVersion: null,
+      isPinned: false,
+      configPath: "/config/opencode.jsonc",
+    }));
+    checkerMocks.getCachedVersion.mockImplementation(() => "0.17.1");
+    checkerMocks.getLatestVersion.mockImplementation(async () => "0.17.2");
     const { createAutoUpdateCheckerHook } = await freshIndexImport();
     const { ctx, showToast } = createCtx();
 
@@ -199,6 +220,8 @@ describe("auto-update-checker/index", () => {
     );
 
     createAutoUpdateCheckerHook(ctx as Parameters<typeof createAutoUpdateCheckerHook>[0], {
+      showStartupToast: false,
+      autoUpdate: false,
       storageDir: testStorageDir,
       checkIntervalMs: 60 * 60 * 1000, // 1h interval
       initDelayMs: 0,
@@ -457,5 +480,212 @@ describe("auto-update-checker/index", () => {
         duration: 8000,
       },
     });
+  });
+
+  // Each attempt downloads everything again, so one that ran out of time must
+  // not start over an hour later. Any other failure keeps the usual interval.
+  for (const timedOut of [true, false]) {
+    test(`${timedOut ? "waits a day" : "does not wait longer"} after an install that ${timedOut ? "ran out of time" : "npm refused"}`, async () => {
+      checkerMocks.findPluginEntry.mockImplementation(() => ({
+        entry: "@cortexkit/aft-opencode@latest",
+        pinnedVersion: null,
+        isPinned: false,
+        configPath: "/config/opencode.jsonc",
+      }));
+      checkerMocks.getCachedVersion.mockImplementation(() => "0.17.1");
+      checkerMocks.getLatestVersion.mockImplementation(async () => "0.17.2");
+      cacheMocks.runNpmInstallSafe.mockImplementation(async () =>
+        timedOut
+          ? { ok: false, reason: "timeout", timedOut }
+          : { ok: false, reason: "npm install exited with code 1" },
+      );
+      const { createAutoUpdateCheckerHook, __test__ } = await freshIndexImport();
+      const { ctx, showToast } = createCtx();
+      createAutoUpdateCheckerHook(ctx as Parameters<typeof createAutoUpdateCheckerHook>[0], {
+        showStartupToast: false,
+        storageDir: testStorageDir,
+        initDelayMs: 0,
+      });
+      await waitForCalls(showToast);
+      const lock = join(testStorageDir, "opencode", "last-update-check.json.lock");
+      const released = Date.now() + 1000;
+      while (existsSync(lock) && Date.now() < released) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      const message = JSON.stringify(showToast.mock.calls);
+      expect(message.includes("AFT tries again in a day")).toBe(timedOut);
+
+      const hour = 60 * 60 * 1000;
+      const now = Date.now();
+      const clock = spyOn(Date, "now");
+      const claimAfter = (ms: number) => {
+        clock.mockReturnValue(now + ms);
+        const slot = __test__.claimCheckSlot(testStorageDir, hour);
+        slot?.release();
+        return slot !== null;
+      };
+      try {
+        expect(claimAfter(23 * hour)).toBe(!timedOut);
+        expect(claimAfter(25 * hour)).toBe(true);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+  }
+
+  // Waits by iteration count rather than a Date.now() deadline so a test that
+  // sets Date.now() to a fixed value cannot hang its polling loop.
+  async function waitForCondition(condition: () => boolean): Promise<void> {
+    for (let attempt = 0; attempt < 400; attempt++) {
+      if (condition()) return;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error("Timed out waiting for condition");
+  }
+
+  test("claimCheckSlot ignores future check times and far-future wait deadlines", async () => {
+    const now = 1_700_000_000_000;
+    const hour = 60 * 60 * 1000;
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    const file = join(testStorageDir, "opencode", "last-update-check.json");
+    mkdirSync(dirname(file), { recursive: true });
+    const writeStamp = (value: Record<string, unknown>) =>
+      writeFileSync(file, JSON.stringify(value), "utf-8");
+
+    try {
+      const { __test__ } = await freshIndexImport();
+      const claim = () => {
+        const slot = __test__.claimCheckSlot(testStorageDir, hour);
+        slot?.release();
+        return slot !== null;
+      };
+
+      // Exactly one minute ahead is jitter (age 0); one millisecond past is unknown.
+      writeStamp({ lastCheckedMs: now + 60_000 });
+      expect(claim()).toBe(false);
+      writeStamp({ lastCheckedMs: now + 60_001 });
+      expect(claim()).toBe(true);
+      writeStamp({ lastCheckedMs: now + 2 * hour });
+      expect(claim()).toBe(true);
+
+      // A normal 24h install-timeout wait is still honoured, but a wait deadline
+      // years ahead from a clock that was wrong is ignored.
+      writeStamp({ lastCheckedMs: now - 2 * hour, waitUntilMs: now + 23 * hour });
+      expect(claim()).toBe(false);
+      writeStamp({ lastCheckedMs: now - 2 * hour, waitUntilMs: now + 365 * 24 * hour });
+      expect(claim()).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("future lastCheckedMs does not block check and is replaced after npm answers", async () => {
+    const now = 1_700_000_000_000;
+    const hour = 60 * 60 * 1000;
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      checkerMocks.findPluginEntry.mockImplementation(() => ({
+        entry: "@cortexkit/aft-opencode@latest",
+        pinnedVersion: null,
+        isPinned: false,
+        configPath: "/config/opencode.jsonc",
+      }));
+      checkerMocks.getCachedVersion.mockImplementation(() => "0.17.1");
+      // Already on latest: no update toast, but the server was reached.
+      checkerMocks.getLatestVersion.mockImplementation(async () => "0.17.1");
+      const file = join(testStorageDir, "opencode", "last-update-check.json");
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ lastCheckedMs: now + 24 * hour }), "utf-8");
+
+      const { createAutoUpdateCheckerHook } = await freshIndexImport();
+      const { ctx } = createCtx();
+      createAutoUpdateCheckerHook(ctx as Parameters<typeof createAutoUpdateCheckerHook>[0], {
+        showStartupToast: false,
+        storageDir: testStorageDir,
+        initDelayMs: 0,
+      });
+
+      await waitForCondition(() => {
+        if (!existsSync(file)) return false;
+        const saved = JSON.parse(readFileSync(file, "utf-8")) as { lastCheckedMs?: number };
+        return saved.lastCheckedMs === now;
+      });
+      expect(checkerMocks.getLatestVersion).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("check time is saved only after npm answers and failed checks retry at once", async () => {
+    const now = 1_700_000_000_000;
+    const hour = 60 * 60 * 1000;
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    const file = join(testStorageDir, "opencode", "last-update-check.json");
+    const lockPath = `${file}.lock`;
+    const timestampSaved = () =>
+      existsSync(file) &&
+      typeof (JSON.parse(readFileSync(file, "utf-8")) as { lastCheckedMs?: unknown })
+        .lastCheckedMs === "number";
+
+    try {
+      // Early exit before npm (no plugin entry in config) saves nothing.
+      checkerMocks.findPluginEntry.mockImplementation(() => null);
+      const { createAutoUpdateCheckerHook } = await freshIndexImport();
+      const { ctx: ctx0 } = createCtx();
+      createAutoUpdateCheckerHook(ctx0 as Parameters<typeof createAutoUpdateCheckerHook>[0], {
+        showStartupToast: false,
+        storageDir: testStorageDir,
+        initDelayMs: 0,
+      });
+      await waitForCondition(() => checkerMocks.findPluginEntry.mock.calls.length > 0);
+      await waitForCondition(() => !existsSync(lockPath));
+      expect(timestampSaved()).toBe(false);
+
+      // Plugin found, npm unreachable: fails the fetch and saves no check time.
+      checkerMocks.findPluginEntry.mockImplementation(() => ({
+        entry: "@cortexkit/aft-opencode@latest",
+        pinnedVersion: null,
+        isPinned: false,
+        configPath: "/config/opencode.jsonc",
+      }));
+      checkerMocks.getCachedVersion.mockImplementation(() => "0.17.1");
+      checkerMocks.getLatestVersion.mockImplementation(async () => null);
+      const { ctx: ctx1 } = createCtx();
+      createAutoUpdateCheckerHook(ctx1 as Parameters<typeof createAutoUpdateCheckerHook>[0], {
+        showStartupToast: false,
+        storageDir: testStorageDir,
+        initDelayMs: 0,
+      });
+      await waitForCondition(() => checkerMocks.getLatestVersion.mock.calls.length === 1);
+      await waitForCondition(() => !existsSync(lockPath));
+      expect(timestampSaved()).toBe(false);
+
+      // Clock has not moved at all, but npm is reachable now: next start retries.
+      checkerMocks.getLatestVersion.mockImplementation(async () => "0.17.1");
+      const { ctx: ctx2 } = createCtx();
+      createAutoUpdateCheckerHook(ctx2 as Parameters<typeof createAutoUpdateCheckerHook>[0], {
+        showStartupToast: false,
+        storageDir: testStorageDir,
+        checkIntervalMs: hour,
+        initDelayMs: 0,
+      });
+      await waitForCondition(() => timestampSaved());
+      expect(checkerMocks.getLatestVersion).toHaveBeenCalledTimes(2);
+      const saved = JSON.parse(readFileSync(file, "utf-8")) as { lastCheckedMs: number };
+      expect(saved.lastCheckedMs).toBe(now);
+
+      // And once saved, the interval dedupes another start at the same clock.
+      const { ctx: ctx3 } = createCtx();
+      createAutoUpdateCheckerHook(ctx3 as Parameters<typeof createAutoUpdateCheckerHook>[0], {
+        showStartupToast: false,
+        storageDir: testStorageDir,
+        checkIntervalMs: hour,
+        initDelayMs: 0,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(checkerMocks.getLatestVersion).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

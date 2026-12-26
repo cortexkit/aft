@@ -7,7 +7,12 @@
 // The oracle below is the untrimmed algorithm, kept verbatim.
 
 import { describe, expect, test } from "bun:test";
-import { _diffLinesForTest, _diffTableCellsForTest } from "../tools/hoisted.js";
+import {
+  _buildUnifiedDiffForTest,
+  _diffLinesForTest,
+  _diffTableBytesForTest,
+  _diffTableCellsForTest,
+} from "../tools/hoisted.js";
 
 type DiffOp =
   | { tag: "eq"; beforeIdx: number; afterIdx: number; line: string }
@@ -121,5 +126,58 @@ describe("diffLines prefix/suffix trimming", () => {
     const ops = _diffLinesForTest(before, after);
     expect(_diffTableCellsForTest() - cellsBefore).toBe(4);
     expect(ops).toEqual(untrimmedDiffLines(before, after));
+  });
+
+  test.each([4999, 5000])("distant edits across %i lines pack LCS steps", (lineCount: number) => {
+    const before = Array.from({ length: lineCount }, (_, i) => `line ${i + 1}`);
+    const after = ["new first", ...before.slice(1, -1), "new last"];
+    const bytesBefore = _diffTableBytesForTest();
+    const diff = _buildUnifiedDiffForTest(
+      "file",
+      `${before.join("\n")}\n`,
+      `${after.join("\n")}\n`,
+    );
+
+    // Measure both score rows and the direction buffer, not logical table cells.
+    // The old table used two bytes per cell instead of four cells per byte.
+    expect(_diffTableBytesForTest() - bytesBefore).toBe(
+      Math.ceil((lineCount * lineCount) / 4) + 4 * (lineCount + 1),
+    );
+    expect(diff).toBe(
+      [
+        "Index: file",
+        "===================================================================",
+        "--- file",
+        "+++ file",
+        "@@ -1,4 +1,4 @@",
+        "+new first",
+        "-line 1",
+        " line 2",
+        " line 3",
+        " line 4",
+        `@@ -${lineCount - 3},5 +${lineCount - 3},5 @@`,
+        ` line ${lineCount - 3}`,
+        ` line ${lineCount - 2}`,
+        ` line ${lineCount - 1}`,
+        "+new last",
+        `-line ${lineCount}`,
+        " ",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  test("distant edits across 5001 lines still bypass the LCS cell budget", () => {
+    const before = Array.from({ length: 5001 }, (_, i) => `line ${i + 1}`);
+    const after = ["new first", ...before.slice(1, -1), "new last"];
+    const cellsBefore = _diffTableCellsForTest();
+    const ops = _diffLinesForTest(before, after);
+    expect(_diffTableCellsForTest() - cellsBefore).toBe(0);
+    expect(ops?.filter((op) => op.tag !== "eq")).toEqual([
+      { tag: "del", beforeIdx: 0, line: "line 1" },
+      { tag: "ins", afterIdx: 0, line: "new first" },
+      { tag: "del", beforeIdx: 5000, line: "line 5001" },
+      { tag: "ins", afterIdx: 5000, line: "new last" },
+    ]);
   });
 });

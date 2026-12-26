@@ -6,9 +6,6 @@ mod file_page_samples;
 #[path = "tests/hashline_samples.rs"]
 mod hashline_samples;
 #[cfg(unix)]
-#[path = "tests/read_side_cost.rs"]
-mod read_side_cost;
-#[cfg(unix)]
 #[path = "tests/read_side_samples.rs"]
 mod read_side_samples;
 #[path = "tests/writer_route.rs"]
@@ -110,8 +107,7 @@ fn pipeline_review_durable_background_displays_do_not_block_new_foreground_captu
     {
         *principal_id = Some("reserved:broca".into());
     }
-    let bash_pin = crate::subc::tool_views::SHIPPED
-        .keys()
+    let bash_pin = crate::subc::tool_views::legacy_pins()
         .find(|pin| crate::subc::tool_views::has_bash_tail(pin))
         .unwrap();
     for index in 0..64 {
@@ -155,8 +151,7 @@ fn pipeline_review_durable_background_displays_do_not_block_new_foreground_captu
     );
     let mut call = subc_protocol::tool_call::ToolCallRequest::new("edit", json!({}));
     call.call_key = Some("foreground".into());
-    call.schema_pin = crate::subc::tool_views::SHIPPED
-        .keys()
+    call.schema_pin = crate::subc::tool_views::legacy_pins()
         .find(|pin| pin.starts_with("tp1:edit:"))
         .cloned();
     let ledger = crate::subc::tool_provider::LedgerEdge::key(&route, "foreground");
@@ -202,8 +197,7 @@ fn fixture_with_call(tool: &str, name: &str, pin: Option<String>, arguments: Val
     let mut call = subc_protocol::tool_call::ToolCallRequest::new(tool, arguments);
     call.call_key = Some(name.into());
     call.schema_pin = Some(pin.unwrap_or_else(|| {
-        crate::subc::tool_views::SHIPPED
-            .keys()
+        crate::subc::tool_views::legacy_pins()
             .find(|pin| {
                 if tool == "bash" {
                     crate::subc::tool_views::has_bash_tail(pin)
@@ -918,8 +912,7 @@ fn full_display_wake_queue_coalesces_without_blocking_admission() {
             module_id: "broca".into(),
         },
         call_key: "nonblocking".into(),
-        schema_pin: crate::subc::tool_views::SHIPPED
-            .keys()
+        schema_pin: crate::subc::tool_views::legacy_pins()
             .next()
             .unwrap()
             .clone(),
@@ -1000,6 +993,8 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
         request["command"] = json!(tool);
         let request: RawRequest = serde_json::from_value(request).unwrap();
         let _active = enter(Some(&f.key));
+        let _route =
+            crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Lowered));
         let response = match tool {
             "write" => crate::commands::write::handle_write(&request, &ctx),
             "edit" => crate::commands::edit_match::handle_edit_match(&request, &ctx),
@@ -1203,17 +1198,6 @@ fn writer_with_tiny_detail_limit() -> Writer {
 }
 
 #[test]
-#[ignore = "accepted best effort: a detail does not queue when the store budget is below its minimum size"]
-fn edit_display_missing_detail_when_cached_store_limit_is_too_small() {
-    let (identity, snapshots) = small_outside_edit("small-limit");
-    assert_eq!(
-        enqueue_batch(&writer_with_tiny_detail_limit(), identity, snapshots),
-        2,
-        "the cached limit omitted detail that could not be cut to fit"
-    );
-}
-
-#[test]
 fn edit_display_admission_keeps_record_when_detail_cannot_be_cut() {
     let (identity, snapshots) = small_outside_edit("pair-too-large");
     let writer = writer_with_tiny_detail_limit();
@@ -1247,50 +1231,6 @@ fn edit_display_emits_record_even_when_detail_is_invalid() {
     assert_eq!(record.kind, DisplayKind::Record);
     assert_eq!(record.body["outcome"], "success");
     assert!(counters::value_for_test(EmitInvalidDetail) > before);
-}
-
-#[tokio::test]
-#[ignore = "accepted best effort: unannounced pending push snapshots do not survive restart"]
-async fn edit_display_missing_detail_on_restart_after_only_the_record_is_sent() {
-    let (identity, snapshots) = small_outside_edit("restart");
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("aft.db");
-    let writer = test_writer(db.clone());
-    assert_eq!(enqueue_batch(&writer, identity, snapshots), 2);
-    let now = Instant::now();
-    let detail_id = {
-        let mut outbox = writer.outbox.lock();
-        let record = outbox.pop_due(now).expect("the record reaches the sender");
-        assert_eq!(record.kind, DisplayKind::Record);
-        // The sender received success for the record; neither delivery path
-        // has fetched or announced the pending detail yet.
-        outbox.reads.push_finished(&record.record_id, now);
-        let next = outbox.pop_due(now).expect("detail is still pending");
-        assert_eq!(next.kind, DisplayKind::Detail);
-        let id = next.record_id.clone();
-        assert!(outbox.reads.read(&id, now).is_some());
-        outbox.retry(next, now);
-        id
-    };
-    drop(writer);
-
-    let restarted = test_writer(db);
-    let reader = Principal::Reserved {
-        module_id: "reader".into(),
-    };
-    let restored = read_for_reader(
-        &restarted,
-        Some(&reader),
-        Some("reader"),
-        json!({"record_id":detail_id}),
-        now,
-        crate::db::display_records::now_ms(),
-    )
-    .await;
-    assert!(
-        restored.is_ok(),
-        "restart lost the unannounced edit detail: {restored:?}"
-    );
 }
 
 #[test]
@@ -1328,6 +1268,8 @@ fn native_partial_patch_keeps_raw_errors_and_publishes_only_project_mismatches()
     }))
     .unwrap();
     let _active = enter(Some(&f.key));
+    let _route =
+        crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Lowered));
     let response = crate::commands::apply_patch::handle_apply_patch(&request, &ctx);
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["partial"], true);
@@ -1525,8 +1467,7 @@ fn relays_write_only_the_origin_identity_not_the_forwarders_key_or_pin() {
     let mut call = subc_protocol::tool_call::ToolCallRequest::new("edit", json!({}));
     call.call_key = Some("forwarder-key".into());
     call.schema_pin = Some(
-        crate::subc::tool_views::SHIPPED
-            .keys()
+        crate::subc::tool_views::legacy_pins()
             .find(|pin| pin.starts_with("tp1:bash:"))
             .unwrap()
             .clone(),

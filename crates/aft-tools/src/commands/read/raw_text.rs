@@ -36,12 +36,20 @@ pub(super) fn attach(req: &RawRequest, path: &Path, response: &mut Response) {
     });
 }
 
-/// [`attach`] for a read answered from bytes already in memory, such as a
-/// task's output file.
+/// [`attach`] for a read that passed its file through `lines`, such as the
+/// read of a task's output file.
+pub(super) fn attach_lines(req: &RawRequest, lines: LineSelector, response: &mut Response) {
+    attach_with(req, response, |_, _| Ok(lines.finish()));
+}
+
+/// [`attach`] for the whole text of a file.
+#[cfg(test)]
 pub(super) fn attach_bytes(req: &RawRequest, bytes: &[u8], response: &mut Response) {
-    attach_with(req, response, |start, last_requested| {
-        select_bytes(bytes, start, last_requested)
-    });
+    let mut lines = LineSelector::for_request(req).expect("the request asks for raw text");
+    for chunk in bytes.chunks(CHUNK_BYTES) {
+        lines.push(chunk).unwrap();
+    }
+    attach_lines(req, lines, response);
 }
 
 pub(super) fn wants_hashline_text(req: &RawRequest) -> bool {
@@ -91,17 +99,9 @@ pub(super) fn from_hashline_capture(
     text
 }
 
-fn select_bytes(bytes: &[u8], start: usize, last_requested: usize) -> std::io::Result<Selection> {
-    let mut chunks = bytes.chunks(CHUNK_BYTES);
-    select_lines(
-        |mut buffer| {
-            buffer.clear();
-            buffer.extend_from_slice(chunks.next().unwrap_or_default());
-            Ok(buffer)
-        },
-        start,
-        last_requested,
-    )
+fn wants_raw_text(req: &RawRequest) -> bool {
+    req.params.get("raw_text").and_then(Value::as_bool) == Some(true)
+        && req.params.get("_hashline_bash_read_kind").is_none()
 }
 
 fn attach_with(
@@ -109,10 +109,7 @@ fn attach_with(
     response: &mut Response,
     select: impl FnOnce(usize, usize) -> std::io::Result<Selection>,
 ) {
-    if req.params.get("raw_text").and_then(Value::as_bool) != Some(true)
-        || req.params.get("_hashline_bash_read_kind").is_some()
-        || !response.success
-    {
+    if !wants_raw_text(req) || !response.success {
         return;
     }
     let data = &response.data;
@@ -144,13 +141,7 @@ fn selected_text(
     known_total: Option<usize>,
     select: impl FnOnce(usize, usize) -> std::io::Result<Selection>,
 ) -> Option<String> {
-    let window = read_window(req).ok()?;
-    let start = window.start as usize;
-    let last_requested = window.end.map(|end| end as usize).unwrap_or_else(|| {
-        start
-            .saturating_add(window.limit as usize)
-            .saturating_sub(1)
-    });
+    let (start, last_requested) = requested_lines(req)?;
     let selection = select(start, last_requested).ok()?;
     Some(render(
         &selection,
@@ -159,6 +150,18 @@ fn selected_text(
         known_total,
         has_explicit_range(req),
     ))
+}
+
+/// The first and the last line that the request asks for.
+fn requested_lines(req: &RawRequest) -> Option<(usize, usize)> {
+    let window = read_window(req).ok()?;
+    let start = window.start as usize;
+    let last_requested = window.end.map(|end| end as usize).unwrap_or_else(|| {
+        start
+            .saturating_add(window.limit as usize)
+            .saturating_sub(1)
+    });
+    Some((start, last_requested))
 }
 
 fn has_explicit_range(req: &RawRequest) -> bool {
@@ -191,68 +194,118 @@ fn select_lines(
     start: usize,
     last_requested: usize,
 ) -> std::io::Result<Selection> {
-    let mut selection = Selection {
-        bytes: Vec::new(),
-        last_line: start.saturating_sub(1),
-        cut_line: false,
-        total_lines: None,
-        examined_lines: 0,
-        scanned_bytes: 0,
-    };
-    // 1-based number of the line the next byte belongs to.
-    let mut line = 1usize;
-    let mut line_bytes: Vec<u8> = Vec::new();
-    let mut line_has_bytes = false;
+    let mut lines = LineSelector::new(start, last_requested);
     let mut buffer = Vec::new();
     loop {
         buffer = next_chunk(buffer)?;
-        if buffer.is_empty() {
-            break;
+        if buffer.is_empty() || !lines.push(&buffer)? {
+            return Ok(lines.finish());
         }
-        let mut rest = &buffer[..];
+    }
+}
+
+/// Collects whole lines `start..=last_requested` within the byte budget from
+/// the chunks of a file.
+pub(super) struct LineSelector {
+    selection: Selection,
+    start: usize,
+    last_requested: usize,
+    /// 1-based number of the line the next byte belongs to.
+    line: usize,
+    line_bytes: Vec<u8>,
+    line_has_bytes: bool,
+    /// The window or the budget has ended.
+    done: bool,
+}
+
+impl LineSelector {
+    /// `None` when the request does not ask for raw text.
+    pub(super) fn for_request(req: &RawRequest) -> Option<Self> {
+        if !wants_raw_text(req) {
+            return None;
+        }
+        let (start, last_requested) = requested_lines(req)?;
+        Some(Self::new(start, last_requested))
+    }
+
+    fn new(start: usize, last_requested: usize) -> Self {
+        Self {
+            selection: Selection {
+                bytes: Vec::new(),
+                last_line: start.saturating_sub(1),
+                cut_line: false,
+                total_lines: None,
+                examined_lines: 0,
+                scanned_bytes: 0,
+            },
+            start,
+            last_requested,
+            line: 1,
+            line_bytes: Vec::new(),
+            line_has_bytes: false,
+            done: false,
+        }
+    }
+
+    /// Take the next bytes of the file. Returns whether more are wanted.
+    pub(super) fn push(&mut self, chunk: &[u8]) -> std::io::Result<bool> {
+        if self.done {
+            return Ok(false);
+        }
+        let mut rest = chunk;
         while !rest.is_empty() {
             let newline = memchr::memchr(b'\n', rest);
             let end = newline.map_or(rest.len(), |index| index + 1);
             let (part, tail) = rest.split_at(end);
             rest = tail;
-            line_has_bytes = true;
-            selection.scanned_bytes += part.len();
-            if selection.scanned_bytes as u64 > MAX_FILE_READ_BYTES {
+            self.line_has_bytes = true;
+            self.selection.scanned_bytes += part.len();
+            if self.selection.scanned_bytes as u64 > MAX_FILE_READ_BYTES {
                 return Err(std::io::Error::other(
                     "raw text scan passed the read ceiling",
                 ));
             }
-            if line >= start {
-                line_bytes.extend_from_slice(part);
+            if self.line >= self.start {
+                self.line_bytes.extend_from_slice(part);
                 // A line longer than the whole budget cannot fit; decide now
                 // rather than read the rest of it.
-                if newline.is_some() || line_bytes.len() > MAX_BYTES {
-                    selection.examined_lines = line;
-                    if !take_line(&mut selection, &mut line_bytes, line) {
-                        return Ok(selection);
+                if newline.is_some() || self.line_bytes.len() > MAX_BYTES {
+                    self.selection.examined_lines = self.line;
+                    if !take_line(&mut self.selection, &mut self.line_bytes, self.line) {
+                        self.done = true;
+                        return Ok(false);
                     }
                 }
             }
             if newline.is_none() {
                 continue;
             }
-            line += 1;
-            line_has_bytes = false;
-            if line > last_requested {
-                return Ok(selection);
+            self.line += 1;
+            self.line_has_bytes = false;
+            if self.line > self.last_requested {
+                self.done = true;
+                return Ok(false);
             }
         }
+        Ok(true)
     }
-    // A final line without a newline still counts as a line.
-    if line_has_bytes {
-        if line >= start {
-            selection.examined_lines = line;
-            take_line(&mut selection, &mut line_bytes, line);
+
+    /// The selection, once the file has ended or no more bytes are wanted.
+    fn finish(mut self) -> Selection {
+        if self.done {
+            return self.selection;
         }
-        line += 1;
+        // A final line without a newline still counts as a line.
+        if self.line_has_bytes {
+            if self.line >= self.start {
+                self.selection.examined_lines = self.line;
+                take_line(&mut self.selection, &mut self.line_bytes, self.line);
+            }
+            self.line += 1;
+        }
+        self.selection.total_lines = Some(self.line - 1);
+        self.selection
     }
-    selection.total_lines = Some(line - 1);
-    Ok(selection)
 }
 
 /// Move one finished line into the selection. Returns whether to keep

@@ -970,7 +970,13 @@ impl WatcherExclusionPaths {
             ) {
                 continue;
             }
-            paths.extend(event.paths.iter().cloned());
+            paths.extend(
+                event
+                    .paths
+                    .iter()
+                    .filter(|path| !crate::watcher_markers::is_marker_path(path))
+                    .cloned(),
+            );
         }
         if paths.is_empty() && !rescan {
             return Vec::new();
@@ -1011,6 +1017,9 @@ impl WatcherExclusionPaths {
         });
         let mut seen = BTreeSet::new();
         for path in paths {
+            if crate::watcher_markers::is_marker_path(path) {
+                continue;
+            }
             // Discovery need not spend more exclusion slots below an installed
             // lasting exclusion. Probe through that boundary in case it became
             // a link, not through every build artifact. This only shortens the
@@ -3138,7 +3147,7 @@ impl WatcherFilterThread {
                 return true;
             }
             // Only cookies in the root, or in the folder the backend confirmed
-            // for markers, are controls. Do not unlink a similarly named file
+            // for markers, are controls. Do not remove a similarly named path
             // in an auxiliary watch or a nested directory.
             let markers = crate::watcher_backend::cookie::folder(
                 &self.config.counters,
@@ -3148,13 +3157,7 @@ impl WatcherFilterThread {
                 .parent()
                 .is_some_and(|parent| parent == self.config.project_root || parent == markers)
             {
-                let removed = std::fs::remove_file(path).or_else(|error| {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        Ok(())
-                    } else {
-                        Err(error)
-                    }
-                });
+                let removed = crate::watcher_markers::remove_marker(path);
                 if acknowledge && removed.is_ok() {
                     cookies.push(path.clone());
                 }
@@ -3435,14 +3438,15 @@ impl WatcherFilterThread {
             // discard them later pegged this single watcher thread. The full
             // filter still drops these (watcher_path_is_infra_skip), so this is a
             // pure perf short-circuit with no behavior change.
-            // Operating-system metadata files are dropped here too: the check is
-            // a pure name comparison, and dropping them before they enter the
-            // batch keeps a lone `.DS_Store` write from arming a flush.
+            // Operating-system metadata files and watcher markers are dropped
+            // here too: the check is a pure name comparison, and dropping them
+            // before they enter the batch keeps a lone `.DS_Store` write or
+            // marker folder from arming a flush.
             if self
                 .intake
                 .skip_inside_high_churn(&self.config.project_root, &path)
                 || crate::os_metadata::is_os_metadata_path(&path)
-                || crate::watcher_backend::cookie::is_cookie_path(&path)
+                || crate::watcher_markers::is_marker_path(&path)
             {
                 continue;
             }
@@ -4153,6 +4157,44 @@ mod tests {
                 .add_path(nested.clone());
         assert!(filter.take_cookie_paths(&mut event).is_empty());
         assert!(nested.exists());
+    }
+
+    #[test]
+    fn watcher_cookie_removes_folders_and_leftover_files_without_ack_on_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (filter, _rx, _shutdown) = filter_with_full_dispatch_channel(&root);
+
+        let folder_cookie = root.join(".aft-cookie-123-folder");
+        std::fs::create_dir(&folder_cookie).unwrap();
+        let mut create =
+            notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::Folder))
+                .add_path(folder_cookie.clone());
+        assert_eq!(
+            filter.take_cookie_paths(&mut create),
+            vec![folder_cookie.clone()]
+        );
+        assert!(create.paths.is_empty());
+        assert!(!folder_cookie.exists());
+
+        // A removal of a leftover cookie folder or file cleans up without acking.
+        let leftover_folder = root.join(".aft-cookie-123-leftover");
+        std::fs::create_dir(&leftover_folder).unwrap();
+        let mut remove_folder =
+            notify::Event::new(notify::EventKind::Remove(notify::event::RemoveKind::Folder))
+                .add_path(leftover_folder.clone());
+        assert!(filter.take_cookie_paths(&mut remove_folder).is_empty());
+        assert!(remove_folder.paths.is_empty());
+        assert!(!leftover_folder.exists());
+
+        let leftover_file = root.join(".aft-cookie-123-old");
+        std::fs::write(&leftover_file, b"").unwrap();
+        let mut remove_file =
+            notify::Event::new(notify::EventKind::Remove(notify::event::RemoveKind::File))
+                .add_path(leftover_file.clone());
+        assert!(filter.take_cookie_paths(&mut remove_file).is_empty());
+        assert!(remove_file.paths.is_empty());
+        assert!(!leftover_file.exists());
     }
 
     #[test]
@@ -8128,35 +8170,6 @@ mod tests {
             timeout > ROOT_DELETED_CHECK_INTERVAL / 2,
             "an idle filter wakes after {timeout:?}"
         );
-    }
-
-    /// Counts an idle filter thread's wakeups over two seconds. A measurement
-    /// for reports, not a gate: run it with `--ignored --nocapture`.
-    #[test]
-    #[ignore = "idle wakeup measurement"]
-    fn measure_idle_filter_wakeups() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let (tx, _rx) = watcher_dispatch_channel();
-        let (raw_tx, raw_rx) = raw_event_channel();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut filter = WatcherFilterThread::new(
-            WatcherFilterConfig::new(root, None),
-            Arc::new(RwLock::new(None)),
-            Arc::new(AtomicU64::new(0)),
-            tx,
-            Arc::clone(&shutdown),
-        );
-        let wakeups = Arc::clone(&filter.idle_wakeups_for_test);
-        let handle = thread::spawn(move || filter.run(raw_rx));
-        thread::sleep(Duration::from_secs(2));
-        eprintln!(
-            "idle filter wakeups in 2 s: {}",
-            wakeups.load(Ordering::Relaxed)
-        );
-        shutdown.store(true, Ordering::SeqCst);
-        drop(raw_tx);
-        handle.join().unwrap();
     }
 
     /// A shutdown request wakes the filter thread through its inbox, without

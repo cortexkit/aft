@@ -6,43 +6,52 @@
 import {
   BASH_RETURN_PATHS_DESCRIPTION,
   BASH_RUNON_DESCRIPTION,
+  BASH_WRITE_DESCRIPTION_PARTS,
   type BridgePool,
-  bashToolDescription,
+  bashDescriptionName,
+  bashDescriptionParts,
+  bashWatchDescriptionParts,
+  type DescriptionParts,
+  INSPECT_DESCRIPTION_PARTS,
+  renderDescription,
   type WatchCallerRole,
 } from "@cortexkit/aft-bridge";
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
 import { resolveBashConfig } from "./config.js";
-import { astTools } from "./tools/ast.js";
+import { AST_REPLACE_DESCRIPTION_PARTS, astTools } from "./tools/ast.js";
 import {
+  BASH_KILL_DESCRIPTION_PARTS,
   BASH_LOCAL_SECRET_DESCRIPTION,
-  bashCompanionRegistered,
+  BASH_STATUS_DESCRIPTION_PARTS,
   createBashKillTool,
   createBashStatusTool,
   createBashTool,
 } from "./tools/bash.js";
-import {
-  bashWatchDescription,
-  createBashWatchTool,
-  WATCH_PATTERN_MODES_SENTENCE,
-} from "./tools/bash_watch.js";
+import { createBashWatchTool, WATCH_PATTERN_MODES_SENTENCE } from "./tools/bash_watch.js";
 import { createBashWriteTool } from "./tools/bash_write.js";
 import { conflictTools } from "./tools/conflicts.js";
-import { createReadTool, hoistedTools } from "./tools/hoisted.js";
+import {
+  createReadTool,
+  deleteDescriptionParts,
+  editDescriptionParts,
+  hoistedTools,
+  patchDescriptionParts,
+  writeDescriptionParts,
+} from "./tools/hoisted.js";
 import { inspectTools } from "./tools/inspect.js";
-import { navigationTools } from "./tools/navigation.js";
-import { readingTools } from "./tools/reading.js";
+import { callgraphDescriptionParts, navigationTools } from "./tools/navigation.js";
+import { openCodeOutlineParts, readingTools } from "./tools/reading.js";
 import { safetyTools } from "./tools/safety.js";
-import { searchTools } from "./tools/search.js";
+import { GREP_DESCRIPTION_PARTS, searchTools } from "./tools/search.js";
 import { semanticTools } from "./tools/semantic.js";
 import type { PluginContext } from "./types.js";
 
 const z = tool.schema;
 
 /**
- * Catalog wording for `bash_status`. The OpenCode description ends with "To
- * wait, use bash_watch", but the module catalog cannot offer `bash_watch`: its
- * waiting loop is implemented in the OpenCode and Pi plugins, not the module.
+ * Base catalog wording for `bash_status`. Unlike the worker preset, the base
+ * catalog does not assume a `bash_watch` tool will be offered.
  */
 const BASH_STATUS_CATALOG_DESCRIPTION =
   "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.";
@@ -159,30 +168,29 @@ function argsToJsonSchema(def: ToolDefinition): Record<string, unknown> {
   return jsonSchema;
 }
 
-function catalogBashDescription(
+function catalogBashParts(
   ctx: PluginContext,
   remoteRuns: boolean,
   role: WatchCallerRole,
-): string {
+): DescriptionParts {
   const { compress, background } = resolveBashConfig(ctx.config);
-  // The catalog renderer drops names from this text after it knows the tool set.
-  const description = bashToolDescription({
-    compress,
-    background,
-    role,
-    remoteRuns,
-    search: true,
-    grep: true,
-    read: true,
-    outline: true,
-    zoom: true,
-    watch: true,
-    status: true,
-    write: true,
-  });
-  if (!ctx.config.secrets?.local?.enabled) return description;
-  const beforeSearch = description.lastIndexOf("\n\n");
-  return `${description.slice(0, beforeSearch)}\n\n${BASH_LOCAL_SECRET_DESCRIPTION}${description.slice(beforeSearch)}`;
+  return bashDescriptionParts(
+    { compress, background, role, remoteRuns },
+    ctx.config.secrets?.local?.enabled ? BASH_LOCAL_SECRET_DESCRIPTION : undefined,
+  );
+}
+
+const flatNames = (name: string) =>
+  ["search", "outline", "zoom", "inspect", "callgraph", "safety"].includes(name)
+    ? `aft_${name}`
+    : name;
+
+function describe(
+  schema: Record<string, unknown>,
+  parts: DescriptionParts = [String(schema.description)],
+  nameOf = flatNames,
+): Record<string, unknown> {
+  return { ...schema, description: renderDescription(parts, nameOf), description_parts: parts };
 }
 
 /**
@@ -240,8 +248,11 @@ export function buildSubcToolSchemas(
     throw new Error("all subc manifest tools must expose an agent tool schema");
   }
 
-  const bashSchema = argsToJsonSchema(bash);
-  bashSchema.description = catalogBashDescription(ctx, remoteRuns, "primary");
+  const bashSchema = describe(
+    argsToJsonSchema(bash),
+    catalogBashParts(ctx, remoteRuns, "primary"),
+    bashDescriptionName,
+  );
   const bashProperties = (bashSchema.properties ??= {}) as Record<string, unknown>;
   bashProperties.foreground_orchestrate = consumerOnly({
     type: "boolean",
@@ -292,36 +303,33 @@ export function buildSubcToolSchemas(
 
   return {
     bash: bashSchema,
-    powershell: powershellSchema,
-    read: canonicalFileSchema(read),
-    write: canonicalFileSchema(write),
-    edit: canonicalFileSchema(edit),
-    patch: argsToJsonSchema({
-      ...applyPatch,
-      description: applyPatch.description.replaceAll("`apply_patch`", "`patch`"),
-    }),
-    grep: argsToJsonSchema(grepTool),
-    glob: argsToJsonSchema(globTool),
-    search: argsToJsonSchema(search),
-    outline: argsToJsonSchema(outline),
-    zoom: argsToJsonSchema(zoom),
-    inspect: argsToJsonSchema(inspect),
-    callgraph: argsToJsonSchema(callgraph),
-    conflicts: argsToJsonSchema(conflicts),
-    ast_search: argsToJsonSchema(astSearch),
-    ast_replace: argsToJsonSchema(astReplace),
-    delete: argsToJsonSchema(deleteTool),
-    move: argsToJsonSchema(moveTool),
-    safety: argsToJsonSchema(safety),
+    powershell: describe(powershellSchema),
+    read: describe(canonicalFileSchema(read)),
+    write: describe(canonicalFileSchema(write), writeDescriptionParts(ctx)),
+    edit: describe(canonicalFileSchema(edit), editDescriptionParts(ctx)),
+    patch: describe(argsToJsonSchema(applyPatch), patchDescriptionParts(ctx)),
+    grep: describe(argsToJsonSchema(grepTool), GREP_DESCRIPTION_PARTS),
+    glob: describe(argsToJsonSchema(globTool)),
+    search: describe(argsToJsonSchema(search)),
+    outline: describe(argsToJsonSchema(outline), openCodeOutlineParts(ctx, true)),
+    zoom: describe(argsToJsonSchema(zoom)),
+    inspect: describe(argsToJsonSchema(inspect), INSPECT_DESCRIPTION_PARTS),
+    callgraph: describe(argsToJsonSchema(callgraph), callgraphDescriptionParts(true)),
+    conflicts: describe(argsToJsonSchema(conflicts)),
+    ast_search: describe(argsToJsonSchema(astSearch)),
+    ast_replace: describe(argsToJsonSchema(astReplace), AST_REPLACE_DESCRIPTION_PARTS),
+    delete: describe(argsToJsonSchema(deleteTool), deleteDescriptionParts(ctx)),
+    move: describe(argsToJsonSchema(moveTool)),
+    safety: describe(argsToJsonSchema(safety)),
     // Companions for the task ids `bash` hands back: its reply text tells the
     // model to call them, so a consumer that builds its surface from the catalog
     // must be offered them. Arguments match the OpenCode tools exactly.
-    bash_status: {
+    bash_status: describe({
       ...argsToJsonSchema(createBashStatusTool(ctx)),
       description: BASH_STATUS_CATALOG_DESCRIPTION,
-    },
-    bash_kill: argsToJsonSchema(createBashKillTool(ctx)),
-    bash_write: argsToJsonSchema(createBashWriteTool(ctx)),
+    }),
+    bash_kill: describe(argsToJsonSchema(createBashKillTool(ctx)), BASH_KILL_DESCRIPTION_PARTS),
+    bash_write: describe(argsToJsonSchema(createBashWriteTool(ctx)), BASH_WRITE_DESCRIPTION_PARTS),
   };
 }
 
@@ -367,21 +375,31 @@ export function buildSubcToolPresets(
 ): Record<string, Record<string, Record<string, unknown>>> {
   const ctx = makeSubcSchemaStubCtx(false, localSecrets);
   const base = buildSubcToolSchemas(remoteRuns, false, localSecrets);
-  const statusRegistered = bashCompanionRegistered(ctx.config, "bash_status");
+  const headWatch = bashWatchDescriptionParts("primary", false);
+  const workerWatch = bashWatchDescriptionParts("worker");
   return {
     head: {
-      bash_watch: headBashWatchSchema(
-        argsToJsonSchema(createBashWatchTool(ctx)),
-        bashWatchDescription("primary", statusRegistered, false),
+      bash_watch: describe(
+        headBashWatchSchema(
+          argsToJsonSchema(createBashWatchTool(ctx)),
+          renderDescription(headWatch, flatNames),
+        ),
+        headWatch,
       ),
     },
     worker: {
-      bash: { ...base.bash, description: catalogBashDescription(ctx, remoteRuns, "worker") },
+      bash: describe(base.bash, catalogBashParts(ctx, remoteRuns, "worker"), bashDescriptionName),
       powershell: base.powershell,
-      bash_status: argsToJsonSchema(createBashStatusTool(ctx)),
-      bash_watch: workerBashWatchSchema(
-        argsToJsonSchema(createBashWatchTool(ctx)),
-        bashWatchDescription("worker", statusRegistered),
+      bash_status: describe(
+        argsToJsonSchema(createBashStatusTool(ctx)),
+        BASH_STATUS_DESCRIPTION_PARTS,
+      ),
+      bash_watch: describe(
+        workerBashWatchSchema(
+          argsToJsonSchema(createBashWatchTool(ctx)),
+          renderDescription(workerWatch, flatNames),
+        ),
+        workerWatch,
       ),
     },
   };

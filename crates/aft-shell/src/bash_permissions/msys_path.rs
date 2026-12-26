@@ -58,13 +58,10 @@ fn msys_root() -> Option<std::path::PathBuf> {
     if let Some(root) = LAUNCH_ROOT.with_borrow(Clone::clone) {
         return root;
     }
-    static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| {
-        let candidates =
-            crate::windows_shell::bash_tool_candidates(crate::bash_background::BashShell::Bash);
-        root_for_shell(candidates.first())
-    })
-    .clone()
+    // Not remembered here: Git can be installed while AFT runs.
+    let candidates =
+        crate::windows_shell::bash_tool_candidates(crate::bash_background::BashShell::Bash);
+    root_for_shell(candidates.first())
 }
 
 #[cfg(windows)]
