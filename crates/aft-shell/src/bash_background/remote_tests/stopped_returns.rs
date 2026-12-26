@@ -86,6 +86,16 @@ fn runon_stopped_job_keeps_existing_files_and_returns_new_ones() {
         // An access violation, and a program that Windows stopped itself.
         ended(Outcome::WindowsExit { code: 0xc000_0005 }, None),
         ended(Outcome::WindowsExit { code: 0xc000_0409 }, None),
+        // Unhandled exceptions in .NET and in C++.
+        ended(Outcome::WindowsExit { code: 0xe043_4352 }, None),
+        ended(Outcome::WindowsExit { code: 0xe06d_7363 }, None),
+        // The shell that ran the command reports a program ended by SIGSEGV or
+        // SIGABRT, on Linux and in Git Bash.
+        ended(Outcome::Exit { code: 139 }, None),
+        ended(Outcome::Exit { code: 134 }, None),
+        ended(Outcome::WindowsExit { code: 139 }, None),
+        // `crashing-program | tee log`: only the part of the pipeline tells.
+        ended(Outcome::Exit { code: 0 }, None).with_pipestatus(vec![139, 0]),
     ] {
         let label = format!("{record:?}");
         let (existing, new, saved) = returned_by(record);
@@ -105,6 +115,8 @@ fn runon_stopped_job_keeps_existing_files_and_returns_new_ones() {
         Outcome::WindowsExit { code: 1 },
         // `exit(-1)` in a program.
         Outcome::WindowsExit { code: u32::MAX },
+        // A script that stopped its own server and waited for it.
+        Outcome::Exit { code: 143 },
     ] {
         let label = format!("{outcome:?}");
         let (existing, new, saved) = returned_by(ended(outcome, None));

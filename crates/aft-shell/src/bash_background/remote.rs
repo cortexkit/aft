@@ -3,6 +3,8 @@
 mod admission;
 #[cfg(test)]
 use admission::{admission_progress_detail, admission_progress_line};
+#[path = "remote/crash.rs"]
+mod crash;
 #[path = "remote/disclosures.rs"]
 mod disclosures;
 #[path = "remote/output_progress.rs"]
@@ -1813,9 +1815,15 @@ impl TaskSink {
             // A job that ran but sent no manifest returned nothing.
             return Some(returns.without_manifest());
         };
+        // Some signal numbers mean a crash on one system only.
+        let platform = self.task.state.lock().ok().and_then(|state| {
+            let remote = state.metadata.remote.as_ref()?;
+            let accepted = remote.accepted_platform.as_ref();
+            accepted.or(remote.requested_platform.as_ref()).cloned()
+        });
         let ended_by_itself = matches!(verdict, Verdict::Exited { .. })
             && record.oom_kill().is_none()
-            && !windows_crash(&record.outcome);
+            && !crash::crashed(record, platform.as_ref());
         if !ended_by_itself {
             returns.keep_existing_files();
         }
@@ -1883,15 +1891,6 @@ impl TaskSink {
         }
         result
     }
-}
-
-/// Whether Windows ended the process because of an error, such as an access
-/// violation (`0xc0000005`). Windows reports that as an exit code, namely an
-/// `NTSTATUS` value of the severity "error", whose first hexadecimal digit is
-/// `c`. A program's own codes, also negative ones like `-1` (`0xffffffff`),
-/// don't start with it.
-fn windows_crash(outcome: &Outcome) -> bool {
-    matches!(outcome, Outcome::WindowsExit { code } if code >> 28 == 0xc)
 }
 
 fn save_retry_request(task: &BgTask, request: &RunRequest) -> Result<String, String> {

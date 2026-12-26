@@ -228,6 +228,67 @@ test("a refused bash_notify for a guessed task does not pin the session after th
   }
 });
 
+const TASK_COMMANDS = [
+  "bash_kill",
+  "bash_write",
+  "bash_promote",
+  "bash_watch",
+  "bash_notify",
+  "bash_wait_detach",
+];
+
+test.each(
+  ["task_not_found", "task_erased"].flatMap((code) =>
+    TASK_COMMANDS.map((command): [string, string] => [command, code]),
+  ),
+)("%s answered with %s neither notes a guessed task nor forgets a running one", async (command, code) => {
+  const { pool, call, counts, replies, task_id } = finishedTaskSession();
+  replies[command] = { success: false, code };
+  try {
+    await call(command, { task_id: "task-guessed" });
+    expect(await counts()).toEqual(RELEASED);
+
+    observeFreshSessionStart(pool, TEST_PROJECT_ROOT, "fresh", "new");
+    await call("bash", { command: "echo ready", background: true });
+    await call(command, { task_id });
+    expect((await counts()).sessions).toBe(1);
+  } finally {
+    await pool.shutdown();
+  }
+});
+
+test.each([
+  ["invalid_request", "bash_notify: invalid regex: unclosed group"],
+  ["too_many_watches", "Too many active watches on task task-read-again (max 8)"],
+  ["task_not_adopted", "Another AFT process still owns this task."],
+])("a watch refused with %s does not hold the session for a delivered task", async (code, message) => {
+  const { pool, call, counts, replies, task_id } = finishedTaskSession();
+  replies.bash_notify = { success: false, code, message };
+  try {
+    await call("bash", { command: "echo ready", background: true });
+    await call("bash_notify", { task_id, regex: "(" });
+    expect((await counts()).sessions).toBe(1);
+
+    await call("bash_drain_completions", {});
+    await call("bash_ack_completions", {});
+    await call("bash_notify", { task_id, regex: "(" });
+    expect(await counts()).toEqual(RELEASED);
+  } finally {
+    await pool.shutdown();
+  }
+});
+
+test("an unknown failure of bash_notify conservatively retains the task", async () => {
+  const { pool, call, counts, replies } = finishedTaskSession();
+  replies.bash_notify = { success: false, code: "internal_error" };
+  try {
+    await call("bash_notify", { task_id: "task-unconfirmed", pattern: "ready" });
+    expect((await counts()).sessions).toBe(1);
+  } finally {
+    await pool.shutdown();
+  }
+});
+
 test("bash_notify without a daemon reply conservatively retains the task", async () => {
   const { pool, call, counts, replies } = finishedTaskSession();
   replies.bash_notify = new Error("connection failed before a reply arrived");

@@ -10,13 +10,30 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
+/// Larger files get no checksum, so that submitting a job doesn't wait for
+/// reading them.
+const CHECKSUM_MAX_BYTES: u64 = 1024 * 1024;
+
 /// What tells one version of a file from another without reading it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct FileStamp {
+struct Version {
     size: u64,
     modified_s: i64,
     modified_ns: i64,
     inode: u64,
+}
+
+/// A file as it was when its job was submitted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FileStamp {
+    #[serde(flatten)]
+    version: Version,
+    /// Of its content. A branch switch and back, or a build, can write the same
+    /// text again, which gives the file a new time and number. Absent for a file
+    /// over [`CHECKSUM_MAX_BYTES`], one that can't be read, and in records of an
+    /// older AFT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checksum: Option<String>,
 }
 
 /// What a returned file did to a newer local version. Only read: AFT 0.75.0 and
@@ -35,15 +52,46 @@ pub enum ReplacedVersion {
 pub(crate) fn stamp_paths(workdir: &Path, paths: &[String]) -> Vec<Option<FileStamp>> {
     paths
         .iter()
-        .map(|path| stamp(&workdir.join(path)))
+        .map(|path| {
+            let path = workdir.join(path);
+            version(&path).map(|version| FileStamp {
+                version,
+                checksum: checksum(&path),
+            })
+        })
         .collect()
 }
 
+/// The checksum of a regular file of at most [`CHECKSUM_MAX_BYTES`].
+fn checksum(path: &Path) -> Option<String> {
+    let small_file = |metadata: fs::Metadata| {
+        (metadata.is_file() && metadata.len() <= CHECKSUM_MAX_BYTES).then_some(())
+    };
+    small_file(fs::symlink_metadata(path).ok()?)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // Another program can put a link or a pipe at this path after the check
+    // above. Don't follow the one, and don't wait for a writer of the other.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    );
+    let file = options.open(path).ok()?;
+    small_file(file.metadata().ok()?)?;
+    let mut bytes = Vec::new();
+    // The file can grow while it is read.
+    file.take(CHECKSUM_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= CHECKSUM_MAX_BYTES).then(|| blake3::hash(&bytes).to_hex().to_string())
+}
+
 #[cfg(unix)]
-fn stamp(path: &Path) -> Option<FileStamp> {
+fn version(path: &Path) -> Option<Version> {
     use std::os::unix::fs::MetadataExt;
     let metadata = fs::symlink_metadata(path).ok()?;
-    Some(FileStamp {
+    Some(Version {
         size: metadata.size(),
         modified_s: metadata.mtime(),
         modified_ns: metadata.mtime_nsec(),
@@ -52,14 +100,14 @@ fn stamp(path: &Path) -> Option<FileStamp> {
 }
 
 #[cfg(windows)]
-fn stamp(path: &Path) -> Option<FileStamp> {
+fn version(path: &Path) -> Option<Version> {
     use crate::file_identity::{symlink_metadata, FileIdentity};
     use std::os::windows::fs::MetadataExt;
     /// Windows counts file times in steps of 100 ns.
     const STEPS_PER_SECOND: u64 = 10_000_000;
     let (metadata, identity) = symlink_metadata(path).ok()?;
     let written = metadata.last_write_time();
-    Some(FileStamp {
+    Some(Version {
         size: metadata.file_size(),
         modified_s: (written / STEPS_PER_SECOND) as i64,
         modified_ns: (written % STEPS_PER_SECOND * 100) as i64,
@@ -90,11 +138,28 @@ impl LocalEdits {
             Ok(metadata) => metadata,
         };
         match self.submitted.get(index) {
-            Some(submitted) => stamp(path) != *submitted,
+            Some(submitted) => !submitted
+                .as_ref()
+                .is_some_and(|submitted| submitted.is_still_at(path)),
             None => metadata.modified().map_or(true, |modified| {
                 modified > UNIX_EPOCH + Duration::from_millis(self.started_at_ms)
             }),
         }
+    }
+}
+
+impl FileStamp {
+    /// Whether the file at `path` still has the submitted content.
+    fn is_still_at(&self, path: &Path) -> bool {
+        let Some(now) = version(path) else {
+            return false;
+        };
+        now == self.version
+            || (now.size == self.version.size
+                && self.checksum.is_some()
+                && checksum(path) == self.checksum
+                // A save during the reading isn't in the checksum.
+                && version(path) == Some(now))
     }
 }
 

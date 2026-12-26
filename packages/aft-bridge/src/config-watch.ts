@@ -15,6 +15,7 @@
 import { createHash } from "node:crypto";
 import {
   closeSync,
+  existsSync,
   type FSWatcher,
   fstatSync,
   openSync,
@@ -247,7 +248,8 @@ export interface WatchAftConfigFilesOptions {
    * again shortly even if no further event arrives. Returning a map records
    * the texts the callback actually accepted (path to text, `null` for an
    * absent file) instead of the texts this check read, which may differ if a
-   * file changed in between.
+   * file changed in between. For a watched path that the map leaves out, the
+   * text this check read is recorded.
    */
   onChange: () => unknown;
   debounceMs?: number;
@@ -423,7 +425,10 @@ export function watchAftConfigFiles(options: WatchAftConfigFilesOptions): () => 
     rejectedRetries = 0;
     const accepted = currentPaths();
     if (outcome instanceof Map) {
-      for (const path of accepted) lastSeen.set(path, outcome.get(path) ?? null);
+      for (const path of accepted) {
+        if (outcome.has(path)) lastSeen.set(path, outcome.get(path));
+        else if (seen.has(path)) lastSeen.set(path, seen.get(path));
+      }
     } else {
       for (const [path, text] of seen) lastSeen.set(path, text);
     }
@@ -717,7 +722,10 @@ export interface LiveConfigReloadOptions<C> {
   paths: readonly string[];
   /** The project config file path, whose confirmed absence removes that tier. */
   projectPath: string;
-  /** Every path a project config may be read from; only `projectPath` when omitted. */
+  /**
+   * Every path a project config may be read from; only `projectPath` when
+   * omitted. All of them are watched while `projectPath` doesn't exist.
+   */
   projectReadPaths?: readonly string[];
   /** Load and resolve both files. Anything but a clean load is `ok: false`. */
   load(): LiveConfigLoad<C>;
@@ -775,7 +783,15 @@ export function startLiveConfigReload<C>(options: LiveConfigReloadOptions<C>): L
   let acceptedSources = new Set(options.initialSources);
   const projectPaths = new Set([options.projectPath, ...(options.projectReadPaths ?? [])]);
   const isProjectPath = (path: string): boolean => projectPaths.has(path);
-  const watchedPaths = (): string[] => [...new Set([...options.paths, ...acceptedSources])];
+  // Without the shared project file, a load falls back to the older places
+  // (`.opencode`, `.pi`), so a file that appears there has to be noticed too.
+  const watchedPaths = (): string[] => [
+    ...new Set([
+      ...options.paths,
+      ...acceptedSources,
+      ...(existsSync(options.projectPath) ? [] : (options.projectReadPaths ?? [])),
+    ]),
+  ];
   // The accepted project text is the reference for the security keys listed
   // in `aftLiveSecurityKeys`. Edits or deletion that weaken them wait for restart.
   let acceptedProjectText = options.initialProjectText ?? null;
@@ -839,7 +855,19 @@ export function startLiveConfigReload<C>(options: LiveConfigReloadOptions<C>): L
       if (reload() === null) return false;
       const texts = acceptedTexts;
       if (!texts) return true;
-      return new Map(watchedPaths().map((path) => [path, texts[path] ?? null]));
+      // A load reads one project file at most. When it read one, it doesn't tell
+      // whether the others are absent, so they are left out of the map.
+      const readProject = Object.keys(texts).some(isProjectPath);
+      return new Map(
+        watchedPaths()
+          .filter(
+            (path) =>
+              Object.hasOwn(texts, path) ||
+              options.paths.includes(path) ||
+              !(readProject && isProjectPath(path)),
+          )
+          .map((path) => [path, texts[path] ?? null]),
+      );
     } catch (err) {
       options.reportError(
         `AFT config reload failed: ${err instanceof Error ? err.message : String(err)}`,

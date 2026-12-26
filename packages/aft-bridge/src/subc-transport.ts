@@ -512,6 +512,17 @@ const DEFAULT_SESSION_ID = "__default__";
 const MAX_DELIVERED_TASKS = 256;
 
 /**
+ * The codes with which `bash_notify` refuses to make a watch
+ * (`crates/aft-tools/src/commands/bash_notify.rs`). It never sends them once a
+ * watch exists. Any other failure leaves that open.
+ */
+const NOTIFY_REFUSALS: ReadonlySet<string> = new Set([
+  "invalid_request",
+  "too_many_watches",
+  "task_not_adopted",
+]);
+
+/**
  * Commands the plugin issues via `send()` that have NO meaning over subc and must
  * never hit the wire. `configure` is the prime case: under subc the RouteBind IS
  * the configure (AFT reads local `.cortexkit` config and ignores wire tiers — see
@@ -2187,24 +2198,17 @@ export class SubcTransportPool implements AftTransportPool {
         "bash_ack_completions",
       ].includes(name);
     if (!data || data.success !== true) {
-      // A definitive miss from a read-only poll establishes no new ownership.
-      // Leave existing work alone; a missed poll does not acknowledge its result.
+      // No such task in this session, so there is nothing to wait for. A task that
+      // an earlier reply reported stays noted: this reply doesn't deliver its result.
       if (
-        name === "bash_status" &&
-        (data?.code === "task_not_found" || data?.code === "task_erased")
+        (data?.code === "task_not_found" || data?.code === "task_erased") &&
+        (name === "bash_status" || typeof args.task_id === "string")
       ) {
         return;
       }
       // The daemon refused registration before making a watch. A transport failure
       // does not tell us whether registration happened.
-      if (
-        name === "bash_notify" &&
-        data?.success === false &&
-        data.code === "invalid_request" &&
-        data.message === "task_not_found"
-      ) {
-        return;
-      }
+      if (name === "bash_notify" && NOTIFY_REFUSALS.has(String(data?.code))) return;
       if (affectsBackground) {
         // This invalid_request refusal occurs before bash or powershell launches work.
         if (data?.code === "invalid_request" && launchesShell && typeof args.task_id !== "string")
