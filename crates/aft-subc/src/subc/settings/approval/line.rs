@@ -51,7 +51,7 @@ impl ApprovalLine {
         }
         if !self.own_refused.swap(true, Ordering::AcqRel) {
             crate::slog_info!(
-                "the service says on a client connection only whether settings approval is on"
+                "the service answers questions about settings approval only on a client connection; AFT opens one"
             );
         }
         true
