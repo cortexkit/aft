@@ -1,4 +1,4 @@
-use super::replace_folders;
+use super::{fill_in_profile, replace_folders};
 use std::path::PathBuf;
 
 /// `path` after the registry changed from `before` to `now`, with `:` between
@@ -204,4 +204,23 @@ mod start_files {
         assert!(started.elapsed() < Duration::from_secs(30));
         assert!(!source.cache_path.exists());
     }
+}
+
+#[test]
+fn the_profile_folder_is_filled_in_when_no_variable_names_it() {
+    let fill = |path: &str, profile: Option<&str>| {
+        fill_in_profile(path.into(), || profile.map(Into::into))
+            .into_string()
+            .unwrap()
+    };
+    let apps = r"\AppData\Local\Microsoft\WindowsApps";
+    let path = format!(r"C:\Tools;%USERPROFILE%{apps};%UserProfile%\bin");
+    let person = Some(r"C:\Users\Ayşe");
+    assert_eq!(
+        fill(&path, person),
+        format!(r"C:\Tools;C:\Users\Ayşe{apps};C:\Users\Ayşe\bin")
+    );
+    assert_eq!(fill(&path, None), path);
+    let other = r"C:\Tools;%SystemRoot%\system32";
+    assert_eq!(fill(other, person), other);
 }
