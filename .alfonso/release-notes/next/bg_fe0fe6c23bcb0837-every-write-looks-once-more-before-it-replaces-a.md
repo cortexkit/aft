@@ -1,0 +1,1 @@
+- An `edit`, `write` or patch no longer replaces a file that you save in the very moment in which it finishes. The call says that the file changed, and your version stays.

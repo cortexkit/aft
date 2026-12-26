@@ -1,4 +1,4 @@
-//! Replacing several files that another program may save at any moment.
+//! Replacing files that another program may save at any moment.
 //!
 //! AFT reads a file, works out its new text and replaces the file later. Its
 //! locks only hold back other AFT calls: an editor can save the file at any
@@ -44,6 +44,41 @@ impl fmt::Display for ReplaceError {
             }
             Self::Failed(error) => error.fmt(f),
         }
+    }
+}
+
+/// Replace or create the file at `path` if it is still the version `seen`. The
+/// caller holds the file's lock.
+pub(crate) fn replace_seen(
+    path: &Path,
+    content: &[u8],
+    seen: &mutation::Version,
+) -> Result<SourceWriteOutcome, ReplaceError> {
+    write_if(path, content, || {
+        mutation::before_last_look(path);
+        seen.check_without_reading(path)
+    })
+}
+
+/// Write `content` to `path` if `look`, the last thing before the new content
+/// takes effect, finds the expected file.
+fn write_if(
+    path: &Path,
+    content: &[u8],
+    look: impl Fn() -> Result<(), AftError>,
+) -> Result<SourceWriteOutcome, ReplaceError> {
+    let changed = Cell::new(None);
+    let still_expected = || {
+        look().map_err(|error| {
+            changed.set(Some(error));
+            io::Error::other("the file changed")
+        })
+    };
+    let target = SourceWriteTarget::ReplaceIf(&still_expected);
+    let written = write_source_and_log(path, content, None, target);
+    match changed.take() {
+        Some(error) => Err(ReplaceError::Changed(error)),
+        None => written.map_err(ReplaceError::Failed),
     }
 }
 
@@ -100,22 +135,18 @@ impl<'a> ReplacedFiles<'a> {
         content: &[u8],
         seen: &mutation::Version,
     ) -> Result<SourceWriteOutcome, ReplaceError> {
-        let changed = Cell::new(None);
-        let unchanged = || {
+        let written = write_if(path, content, || {
             mutation::before_check(path);
-            let Err(error) = seen.check(path) else {
-                return Ok(());
-            };
-            if self.wrote_through_another_name(path) {
-                return Ok(());
-            }
-            changed.set(Some(error));
-            Err(io::Error::other("the file changed"))
-        };
-        let target = SourceWriteTarget::ReplaceIf(&unchanged);
-        let written = write_source_and_log(path, content, None, target);
-        if let Some(error) = changed.take() {
-            return Err(ReplaceError::Changed(error));
+            seen.check(path).or_else(|error| {
+                if self.wrote_through_another_name(path) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })
+        });
+        if matches!(written, Err(ReplaceError::Changed(_))) {
+            return written;
         }
         // A write that failed can have left the new content there as well.
         self.0.push(Replaced {
@@ -123,7 +154,7 @@ impl<'a> ReplacedFiles<'a> {
             original: original.into(),
             installed: PathFingerprint::of_bytes(content),
         });
-        written.map_err(ReplaceError::Failed)
+        written
     }
 
     /// Whether `path` changed only because this operation wrote the same file
@@ -205,6 +236,33 @@ mod tests {
         }
         // No temporary file and no recovery copy stay behind.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_single_write_keeps_a_save_made_right_before_it() {
+        let (dir, paths) = files(&["a.txt", "b.txt"]);
+        // With a second link the file is rewritten in place.
+        fs::hard_link(&paths[1], dir.path().join("b-link.txt")).unwrap();
+        let created = dir.path().join("created.txt");
+        let absent = mutation::Version::missing(&created);
+        let versions = [
+            (&paths[0], seen(&paths[0])),
+            (&paths[1], seen(&paths[1])),
+            (&created, absent),
+        ];
+        for (path, version) in versions {
+            let saved = path.to_path_buf();
+            let save = std::sync::Arc::new(move || fs::write(&saved, "saved elsewhere").unwrap());
+            mutation::set_before_last_look(path, Some(save));
+            let result = replace_seen(path, b"new", &version);
+            mutation::set_before_last_look(path, None);
+            assert!(matches!(result, Err(ReplaceError::Changed(_))));
+            assert_eq!(fs::read_to_string(path).unwrap(), "saved elsewhere");
+            replace_seen(path, b"new", &seen(path)).unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), "new");
+        }
+        // No temporary file and no recovery copy stay behind.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 
     #[test]

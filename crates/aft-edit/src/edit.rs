@@ -55,6 +55,7 @@ use crate::parser::{
     parse_source_with_cached_parser, FileParser, LangId,
 };
 
+use guarded::ReplaceError;
 use ports::{BackupSnapshots, SnapshotRequest};
 
 mod c_preprocessor;
@@ -2711,11 +2712,12 @@ pub fn write_format_validate(
         false,
         None,
         None,
-        None,
+        Expected::Anything,
     )
 }
 
 /// Reuse the captured original only while its strong file identity still matches.
+/// The file is replaced only if it is still the version in `observation`.
 
 #[doc(hidden)]
 pub fn write_format_validate_observed<'a>(
@@ -2768,7 +2770,7 @@ pub fn write_format_validate_bytes_observed<'a>(
         false,
         Some(locks),
         None,
-        None,
+        Expected::Version(observation.seen()),
     )
 }
 
@@ -2776,12 +2778,16 @@ pub fn write_format_validate_bytes_observed<'a>(
 /// verdict. Hard-link aliases can share a lock key, so releasing and reacquiring
 /// one while holding another would deadlock. Release the completed file before
 /// any later checks or language-server work.
+///
+/// The locks only hold back other AFT calls, so the file is replaced only if it
+/// is still the version `seen`, which `content` was made from.
 
 #[doc(hidden)]
 pub fn write_format_validate_admitted<'a>(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
     path: &Path,
     content: &str,
+    seen: &mutation::Version,
     config: impl Into<WriteConfig<'a>>,
     params: &serde_json::Value,
     created: bool,
@@ -2798,7 +2804,7 @@ pub fn write_format_validate_admitted<'a>(
         created,
         None,
         Some(after_syntax),
-        None,
+        Expected::Version(seen),
     )
 }
 
@@ -2827,7 +2833,7 @@ pub fn create_format_validate_admitted<'a>(
         created,
         None,
         Some(after_syntax),
-        Some(moved_from),
+        Expected::MovedFrom(moved_from),
     )
 }
 
@@ -2838,6 +2844,16 @@ mod python_indent;
 pub(crate) mod swift;
 
 pub mod tool_launcher;
+
+/// What the shared write pipeline must find at the path to write there.
+#[derive(Clone, Copy)]
+enum Expected<'a> {
+    Anything,
+    /// This version, which can also say that there is no file.
+    Version(&'a mutation::Version),
+    /// No file, because the content is moved here from this path.
+    MovedFrom(&'a Path),
+}
 
 fn write_format_validate_impl(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
@@ -2850,14 +2866,14 @@ fn write_format_validate_impl(
     syntax_checked_by_caller: bool,
     file_locks: Option<Vec<mutation::FileLock>>,
     after_syntax: Option<&dyn Fn()>,
-    moved_from: Option<&Path>,
+    expected: Expected<'_>,
 ) -> Result<WriteResult, AftError> {
     // A file this call creates has no prior content: it cannot be rolled back
     // to anything, so an invalid result is kept and reported through
     // `syntax_error_line` instead. With `syntax_checked_by_caller`, the file
     // was created earlier in the caller's own multi-step operation: it also
     // has no prior content to protect, and the caller checks its syntax.
-    let existed = moved_from.is_none()
+    let existed = !matches!(expected, Expected::MovedFrom(_))
         && !syntax_checked_by_caller
         && (captured_original.is_some() || path.exists());
     let pre_write_content = if let Some(source) = captured_original {
@@ -2885,14 +2901,25 @@ fn write_format_validate_impl(
     let _view_intent = crate::write_intent::record_paths([path]);
     // Step 1: Write
     let write_phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Write);
-    let write = if let Some(source) = moved_from {
-        atomic_create_source(path, content.as_bytes(), source)
-    } else {
-        atomic_write_source(path, content.as_bytes())
+    let content_bytes = content.as_bytes();
+    let write = match expected {
+        Expected::Anything => {
+            atomic_write_source(path, content_bytes).map_err(ReplaceError::Failed)
+        }
+        // Compared once more here: parsing the old text, syncing the new one
+        // and asking about a settings file take time, in which an editor can
+        // save the file.
+        Expected::Version(seen) => guarded::replace_seen(path, content_bytes, seen),
+        Expected::MovedFrom(source) => {
+            atomic_create_source(path, content_bytes, source).map_err(ReplaceError::Failed)
+        }
     };
     let mut write_warnings = write
-        .map_err(|e| AftError::InvalidRequest {
-            message: format!("failed to write file: {}", e),
+        .map_err(|error| match error {
+            ReplaceError::Changed(error) => error,
+            ReplaceError::Failed(error) => AftError::InvalidRequest {
+                message: format!("failed to write file: {error}"),
+            },
         })?
         .warnings;
     drop(file_locks);

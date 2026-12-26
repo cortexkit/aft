@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use crate::context::AppContext;
 use crate::edit;
 use crate::edit::ports::PostWriteDiagnostics;
+use crate::error::AftError;
 use crate::lsp::manager::PostEditWaitOutcome;
 use crate::patch::apply::{apply_update_chunks, apply_update_chunks_reporting};
 use crate::patch::parser::{parse_patch, Hunk};
@@ -39,7 +40,7 @@ struct PatchAdmission {
 }
 
 impl PatchAdmission {
-    fn acquire(resolved: &[ResolvedHunk]) -> Result<Self, crate::error::AftError> {
+    fn acquire(resolved: &[ResolvedHunk]) -> Result<Self, AftError> {
         let mut last = HashMap::new();
         let mut last_removal = HashMap::new();
         for (index, hunk) in resolved.iter().enumerate() {
@@ -503,6 +504,17 @@ fn restore_pre_write_state(path: &Path, existed: bool, original: Option<&str>) {
     }
 }
 
+/// What a patched text is written over.
+#[derive(Clone, Copy)]
+enum PatchTarget<'a> {
+    /// Nothing: the patch adds the file.
+    Absent,
+    /// The file whose text the patch was applied to, as it was read.
+    Read(&'a str, &'a edit::EditObservation),
+    /// Nothing: the patch moves the file here from this path.
+    MovedFrom(&'a Path),
+}
+
 fn write_patched_file(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
     req: &RawRequest,
@@ -515,17 +527,14 @@ fn write_patched_file(
     created_in_call: bool,
     write_warnings: &mut Vec<String>,
     admission: &PatchAdmission,
-    moved_from: Option<&Path>,
+    target: PatchTarget<'_>,
 ) -> Result<PatchedFile, String> {
-    let existed = moved_from.is_none() && path.exists();
-    let original = if existed {
-        Some(
-            edit::mutation::read_regular_text(path)
-                .map_err(|error| format!("failed to read pre-write content: {error}"))?,
-        )
-    } else {
-        None
+    let (original, moved_from) = match target {
+        PatchTarget::Absent => (None, None),
+        PatchTarget::Read(original, _) => (Some(original), None),
+        PatchTarget::MovedFrom(source) => (None, Some(source)),
     };
+    let existed = original.is_some();
 
     let snapshot_taken = crate::backup::with_expected_content(content.as_bytes(), || {
         snapshot_for_write_once(
@@ -558,8 +567,20 @@ fn write_patched_file(
     // it is never rolled back, and its final content is syntax-checked once
     // after every hunk has run (see `created_file_syntax_checks`).
     let config = ctx.config();
-    let written = match moved_from {
-        Some(source) => edit::create_format_validate_admitted(
+    let write_over = |seen: &edit::mutation::Version| {
+        edit::write_format_validate_admitted(
+            tool_policy,
+            path,
+            content,
+            seen,
+            edit::WriteConfig::for_target(&config),
+            params,
+            created_in_call,
+            &|| admission.written(path),
+        )
+    };
+    let written = match target {
+        PatchTarget::MovedFrom(source) => edit::create_format_validate_admitted(
             tool_policy,
             path,
             content,
@@ -569,21 +590,17 @@ fn write_patched_file(
             source,
             &|| admission.written(path),
         ),
-        None => edit::write_format_validate_admitted(
-            tool_policy,
-            path,
-            content,
-            edit::WriteConfig::for_target(&config),
-            params,
-            created_in_call,
-            &|| admission.written(path),
-        ),
+        PatchTarget::Read(_, observation) => write_over(observation.seen()),
+        PatchTarget::Absent => write_over(&edit::mutation::Version::missing(path)),
     };
     let mut write_result = match written {
         Ok(result) => result,
         Err(error) => {
-            if moved_from.is_none() {
-                restore_pre_write_state(path, existed, original.as_deref());
+            // A file that was not written because someone else saved it has
+            // nothing to put back.
+            let refused = matches!(error, AftError::FileChangedSinceRead { .. });
+            if moved_from.is_none() && !refused {
+                restore_pre_write_state(path, existed, original);
             }
             if snapshot_taken {
                 discard_latest_backup(ctx, req, op_id, path);
@@ -934,7 +951,7 @@ fn apply_add(
         true,
         write_warnings,
         admission,
-        None,
+        PatchTarget::Absent,
     )?;
     Ok(AppliedHunkResult {
         index: 0,
@@ -1003,7 +1020,7 @@ fn apply_update(
     admission: &PatchAdmission,
     failure_index: usize,
 ) -> Result<AppliedHunkResult, UpdateFailure> {
-    let original = edit::mutation::read_regular_text(&resolved.source.abs)
+    let (original, observation) = edit::read_edit_source(&resolved.source.abs)
         .map_err(|error| format!("failed to read file: {error}"))?;
     let patched = apply_update_chunks_reporting(
         &original,
@@ -1047,7 +1064,7 @@ fn apply_update(
             target_created_in_call,
             write_warnings,
             admission,
-            None,
+            PatchTarget::Read(&original, &observation),
         )?;
         Ok(AppliedHunkResult {
             index: 0,
@@ -1118,20 +1135,37 @@ fn apply_move_update(
     };
     let case_dest_marked = case_only && backed_paths.insert(dest.abs.clone());
 
-    let written = match write_patched_file(
-        tool_policy,
-        req,
-        ctx,
-        &dest.abs,
-        &new_content,
-        op_id,
-        &format!("{}: move destination backup", req.host_tool_names().patch()),
-        backed_paths,
-        dest_created_in_call,
-        write_warnings,
-        admission,
-        (!case_only).then_some(source.as_path()),
-    ) {
+    let mut write = |target: PatchTarget<'_>| {
+        write_patched_file(
+            tool_policy,
+            req,
+            ctx,
+            &dest.abs,
+            &new_content,
+            op_id,
+            &format!("{}: move destination backup", req.host_tool_names().patch()),
+            backed_paths,
+            dest_created_in_call,
+            write_warnings,
+            admission,
+            target,
+        )
+    };
+    let written = if case_only {
+        // The rename changed the file's name and change time, so its version is
+        // taken again, and a save from before that is noticed by its text.
+        match edit::read_edit_source(&dest.abs) {
+            Ok((text, renamed)) if text == original => write(PatchTarget::Read(&text, &renamed)),
+            Ok(_) => Err(AftError::FileChangedSinceRead {
+                path: path_string(source),
+            }
+            .to_string()),
+            Err(error) => Err(format!("failed to read file: {error}")),
+        }
+    } else {
+        write(PatchTarget::MovedFrom(source))
+    };
+    let written = match written {
         Ok(outcome) => outcome,
         Err(error) => {
             if case_only {
