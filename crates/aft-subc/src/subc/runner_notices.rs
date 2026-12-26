@@ -18,6 +18,7 @@ use aft_engine::test_bridge::bash_remote::QUEUE_CAPACITY;
 use cortexkit_role_llm_runner::{
     delivery_order::{render, template_digest, DeliveryOrder, Mode, TemplateUse},
     errors::{MODEL_UNKNOWN, PROVIDER_NOT_SIGNED_IN, SPEND_LIMIT_REACHED},
+    run::{RunStatus, RunStatusRequest},
     send::{states, DeliveredAs, SendReply, SendRequest, REASON_START_REFUSED},
     send_status::SendStatusRequest,
 };
@@ -35,6 +36,24 @@ const MAX_GENERATIONS: u8 = 5;
 const ROUTING_REFUSED: &str = "routing_refused";
 /// A model account can be out of quota for days, so keep those retries slow.
 const ROUTING_REFUSED_MAX_DELAY_SECS: u64 = 10 * 60;
+
+/// A new send can succeed once an account is free or a spending limit is raised,
+/// which can take days, so AFT keeps offering the notice at a slow pace.
+fn waits_for_the_person(reason: &str) -> bool {
+    matches!(reason, ROUTING_REFUSED | SPEND_LIMIT_REACHED)
+}
+
+/// Another try to start a run would fail the same way until the person signs in
+/// or picks another model, and could leave a failed run in the chat. The notice
+/// then goes out once more, without the right to start a run: it waits in the
+/// runner's queue for the next request that the chat makes anyway.
+fn no_run_can_start(reason: &str) -> bool {
+    matches!(reason, MODEL_UNKNOWN | PROVIDER_NOT_SIGNED_IN)
+}
+
+/// AFT's own word for a refused start whose run says that the cause passes.
+const START_REFUSED_FOR_NOW: &str = "start_refused_for_now";
+
 const RUNNER_CARRIERS: &[&str] = &["reserved:thalamus-harness", "reserved:broca"];
 // The send must be accepted before the result returns to ride that result,
 // rather than the next. Two seconds caps how long a slow runner delays a tool call.
@@ -1137,6 +1156,7 @@ pub(super) mod test_endpoint {
         send_status: AtomicBool,
         retract: AtomicBool,
         retract_replies: std::sync::Mutex<std::collections::VecDeque<Option<&'static str>>>,
+        run_statuses: std::sync::Mutex<std::collections::VecDeque<Value>>,
         replies: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
         states: std::sync::Mutex<HashMap<String, Vec<u8>>>,
         lose_response: AtomicBool,
@@ -1206,6 +1226,13 @@ pub(super) mod test_endpoint {
                 .unwrap()
                 .push_back(reply);
         }
+        pub(super) fn run_status(&self, status: Value) {
+            self.endpoint
+                .run_statuses
+                .lock()
+                .unwrap()
+                .push_back(json!({"result": status}));
+        }
         pub(super) fn reply(&self, reply: SendReply) {
             self.endpoint
                 .replies
@@ -1271,6 +1298,7 @@ pub(super) mod test_endpoint {
             send_status: AtomicBool::new(false),
             retract: AtomicBool::new(false),
             retract_replies: Default::default(),
+            run_statuses: Default::default(),
             replies: Default::default(),
             states: Default::default(),
             lose_response: AtomicBool::new(lose_response),
@@ -1428,6 +1456,15 @@ pub(super) mod test_endpoint {
                     .map_err(|error| retry(FailureClass::TestEndpoint, error)),
                 None => Err(retry(FailureClass::TestEndpoint, "retract failed")),
             });
+        }
+        if body["method"] == cortexkit_role_llm_runner::ops::RUN_STATUS {
+            let _: RunStatusRequest = serde_json::from_value(body["params"].clone()).unwrap();
+            let status = endpoint.run_statuses.lock().unwrap().pop_front();
+            return Some(
+                status
+                    .map(|status| serde_json::to_vec(&status).unwrap())
+                    .ok_or_else(|| refusal("invalid_params")),
+            );
         }
         if body["method"] != "session.send"
             && body["method"] != cortexkit_role_llm_runner::ops::SESSION_SEND_STATUS
@@ -1588,10 +1625,11 @@ fn refusal(code: &str) -> Outcome {
         | "session_held_elsewhere"
         | "send_id_reuse"
         | "delivery_unsupported"
-        | MODEL_UNKNOWN
-        | PROVIDER_NOT_SIGNED_IN
-        | SPEND_LIMIT_REACHED
         | "invalid_params" => Outcome::Final(Failure::coded(FailureClass::PeerRefusal, code, code)),
+        // The runner took nothing, and the refusal holds until the person acts.
+        code if waits_for_the_person(code) || no_run_can_start(code) => {
+            Outcome::NotDelivered(code.into())
+        }
         _ => Outcome::Retry(Failure::coded(FailureClass::PeerRefusal, code, code)),
     }
 }
@@ -1674,6 +1712,7 @@ async fn send_if_current(
                 tracks_delivery_receipt(request, delivery_order),
             );
             let outcome = if completion {
+                let outcome = name_refused_start(path, address, outcome, &bytes).await;
                 completion_reply(outcome, ack.as_ref())
             } else {
                 outcome
@@ -1714,6 +1753,47 @@ async fn send_if_current(
     outcome
 }
 
+/// `start_refused` alone doesn't say whether another send can help; the run that
+/// was refused does. Its cause replaces the general reason.
+async fn name_refused_start(
+    path: &Path,
+    address: &Address,
+    outcome: Outcome,
+    reply: &[u8],
+) -> Outcome {
+    if !matches!(&outcome, Outcome::NotDelivered(reason) if reason == REASON_START_REFUSED) {
+        return outcome;
+    }
+    let Some(run_id) = cortexkit_role_llm_runner::wire::read_reply::<SendReply>(reply)
+        .ok()
+        .and_then(|reply| reply.run_id)
+    else {
+        return outcome;
+    };
+    let ask = json!({
+        "method": cortexkit_role_llm_runner::ops::RUN_STATUS,
+        "params": RunStatusRequest::new().with_run_id(run_id),
+    });
+    let status = match call(path, address, serde_json::to_vec(&ask).unwrap()).await {
+        Ok(bytes) => cortexkit_role_llm_runner::wire::read_reply::<RunStatus>(&bytes).ok(),
+        // Nothing was sent, so the next look at this send asks once more.
+        Err(Outcome::Retry(failure)) if failure.class != FailureClass::PeerRefusal => {
+            return Outcome::Pending;
+        }
+        Err(_) => None,
+    };
+    let Some(error) = status.and_then(|status| status.error) else {
+        return outcome;
+    };
+    if error.class == "transient" {
+        return Outcome::NotDelivered(START_REFUSED_FOR_NOW.into());
+    }
+    match error.provider_code.as_str() {
+        code if no_run_can_start(code) => Outcome::NotDelivered(code.into()),
+        _ => outcome,
+    }
+}
+
 async fn check_send(
     path: &Path,
     address: &Address,
@@ -1736,6 +1816,7 @@ async fn check_send(
             if let Some(ack) = &ack {
                 log::info!("runner notice {} settled: {ack:?}", request.send_id);
             }
+            let outcome = name_refused_start(path, address, outcome, &bytes).await;
             completion_reply(outcome, ack.as_ref())
         }
         Err(outcome) => completion_reply(outcome, None),
@@ -1791,8 +1872,7 @@ fn completion_reply(outcome: Outcome, ack: Option<&SendAck>) -> Outcome {
 fn ends_notice_followup(outcome: &Outcome) -> bool {
     matches!(outcome, Outcome::Final(failure) if failure.class == FailureClass::Expired
         || matches!(failure.code.as_deref(), Some("scope_ended" | "scope_owner_mismatch"
-            | "session_released" | "unknown_session" | "session_unconverted" | "session_held_elsewhere"
-            | MODEL_UNKNOWN | PROVIDER_NOT_SIGNED_IN | SPEND_LIMIT_REACHED)))
+            | "session_released" | "unknown_session" | "session_unconverted" | "session_held_elsewhere")))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1813,7 +1893,9 @@ impl CompletionWindow {
     /// An outage or a change of state leaves that span uncounted.
     fn observe(&mut self, awake: Duration, outcome: &Outcome) -> Option<Duration> {
         let current = match outcome {
-            Outcome::NotDelivered(reason) if reason == ROUTING_REFUSED => Reachable::AccountRefused,
+            Outcome::NotDelivered(reason) if waits_for_the_person(reason) => {
+                Reachable::AccountRefused
+            }
             Outcome::NotDelivered(_) | Outcome::Pending => Reachable::Ordinary,
             Outcome::Retry(failure) if failure.class == FailureClass::PeerRefusal => {
                 Reachable::Ordinary
@@ -1954,6 +2036,11 @@ fn idle_start_fallback(request: &SendRequest, outcome: &Outcome) -> Option<SendR
     {
         return None;
     }
+    without_idle_start(request)
+}
+
+/// The same request without the right to start a run, or `None` when it has none.
+fn without_idle_start(request: &SendRequest) -> Option<SendRequest> {
     let mut order = request.delivery_order().ok()??;
     if !order.modes.contains(&Mode::IdleStart) {
         return None;
@@ -2620,26 +2707,28 @@ fn offer_with_clock(
                 NOT_DELIVERED.fetch_add(1, Ordering::Relaxed);
                 if completion {
                     let request = current_request.expect("send reply has a frozen request");
-                    let routing_refused = reason == ROUTING_REFUSED;
-                    // Waiting for an account can use up more tries than the cap. A later
+                    let waits = waits_for_the_person(reason);
+                    // Waiting for the person can use up more tries than the cap. A later
                     // refusal for another reason then goes on at the slow pace, instead
                     // of losing the notice at its first failure.
                     let beyond_cap = generation > MAX_GENERATIONS;
-                    let delay = if routing_refused || beyond_cap {
+                    let delay = if waits || beyond_cap {
                         routing_refused_delay(generation)
                     } else {
                         retry_delay(*attempt)
                     };
-                    // A host refusal is permanent. A start refusal needs a run error
-                    // proving it was transient, which notice delivery does not read.
-                    // A spend limit is not an account wait and needs a later send,
-                    // not another automatic attempt for this completion.
-                    let (request, next_generation, phase) = if matches!(reason.as_str(), "host_refused" | REASON_START_REFUSED | SPEND_LIMIT_REACHED) {
+                    let queued_only = no_run_can_start(reason)
+                        .then(|| without_idle_start(&request))
+                        .flatten();
+                    // These refusals are permanent: sending the same request again cannot help.
+                    let refused_for_good = matches!(reason.as_str(), "host_refused" | REASON_START_REFUSED)
+                        || no_run_can_start(reason) && queued_only.is_none();
+                    let (request, next_generation, phase) = if refused_for_good {
                         crate::slog_info!("runner notice task={task_id} session={} not_delivered reason={reason}; retired", owner.session);
                         (request, generation, RunnerCompletionPhase::Retired)
-                    } else if generation < MAX_GENERATIONS || routing_refused || beyond_cap || reason == "expired" {
+                    } else if generation < MAX_GENERATIONS || waits || queued_only.is_some() || beyond_cap || reason == "expired" {
                         let next_generation = generation.saturating_add(1);
-                        let request = next_notice_send(request, &id, generation, timestamp);
+                        let request = next_notice_send(queued_only.unwrap_or(request), &id, generation, timestamp);
                         let delay = cap_delay(delay);
                         crate::slog_info!("runner notice task={task_id} session={} not_delivered reason={reason}; retrying generation={next_generation}", owner.session);
                         (request, next_generation, RunnerCompletionPhase::Ready { due_ms: timestamp.saturating_add(delay.as_millis() as u64) })

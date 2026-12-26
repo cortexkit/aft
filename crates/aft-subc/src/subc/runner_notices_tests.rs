@@ -2057,7 +2057,7 @@ fn runner_vector(name: &str) -> Value {
 }
 
 #[test]
-fn runner_notices_new_send_refusals_end_followup_and_keep_detail() {
+fn runner_notices_refusals_that_the_person_can_end_count_as_not_delivered() {
     let errors = runner_vector("errors.json");
     let spending = runner_vector("on-spend-limit.json");
     let sample = |code: &str| {
@@ -2074,14 +2074,13 @@ fn runner_notices_new_send_refusals_end_followup_and_keep_detail() {
         ("spend_limit_reached", &spending["refusal"]),
     ] {
         let body = serde_json::to_vec(&json!({"error": refusal})).unwrap();
-        let outcome = decode_send_reply(&body, true);
-        assert!(ends_notice_followup(&outcome), "{code}");
-        let Outcome::Final(failure) = outcome else {
-            panic!("expected a final refusal for {code}");
-        };
-        assert_eq!(failure.code.as_deref(), Some(code));
-        let kept: Value = serde_json::from_str(&failure.detail).unwrap();
-        assert_eq!(kept["detail"], refusal["detail"]);
+        assert!(
+            matches!(
+                decode_send_reply(&body, true),
+                Outcome::NotDelivered(reason) if reason == code
+            ),
+            "{code}"
+        );
     }
 
     let mut switched_off = sample("harness_broken").clone();
@@ -2094,20 +2093,62 @@ fn runner_notices_new_send_refusals_end_followup_and_keep_detail() {
     assert_eq!(kept["detail"]["cause"], "switched_off");
 }
 
+/// What follows when a queued notice's own run was refused before its first step.
 #[test]
-fn runner_notices_start_and_spend_limit_refusals_do_not_resend() {
+fn runner_notices_refused_start_follows_its_cause() {
+    #[derive(Debug, PartialEq)]
+    enum Then {
+        Retired,
+        SentAgain,
+        QueuedOnce,
+    }
     let held = runner_vector("session-hold.json");
     let spending = runner_vector("on-spend-limit.json");
     let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
-    for (index, refused) in [&held["start_refused"], &spending["send_status"]]
-        .into_iter()
-        .enumerate()
+    let run_error = |class: &str, code: &str| {
+        Some(json!({"state": "error", "error": {
+            "class": class, "message": "no run", "provider_code": code,
+        }}))
+    };
+    let start = &held["start_refused"];
+    let signed_out = "provider_not_signed_in";
+    for (index, (refused, run, then)) in [
+        (start, run_error("permanent", signed_out), Then::QueuedOnce),
+        (
+            start,
+            run_error("permanent", "model_unknown"),
+            Then::QueuedOnce,
+        ),
+        (
+            start,
+            run_error("transient", "provider_error"),
+            Then::SentAgain,
+        ),
+        (
+            start,
+            run_error("permanent", "provider_error"),
+            Then::Retired,
+        ),
+        (start, None, Then::Retired),
+        (&spending["send_status"], None, Then::SentAgain),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let task = Completion::new(&format!("bash-00000000000f008{index}"), 0);
+        // Only a main agent's notice may start a run.
+        let task = Completion::new_runner(
+            &format!("bash-00000000000f008{index}"),
+            0,
+            "reserved:thalamus-harness",
+            "opencode2",
+        );
         let capture = test_endpoint::capture(&task.task, false);
         capture.send_status(true);
         capture.reply(serde_json::from_value(held["hold_wait"].clone()).unwrap());
         capture.reply(serde_json::from_value(refused.clone()).unwrap());
+        if let Some(run) = &run {
+            capture.run_status(run.clone());
+        }
         let scheduler = Scheduler::default();
         let clock = Arc::new(AtomicU64::new(task.finished));
         task.offer(&scheduler, clock.clone());
@@ -2115,21 +2156,42 @@ fn runner_notices_start_and_spend_limit_refusals_do_not_resend() {
         let Next::Retry(delay) = step(&scheduler, due) else {
             panic!("waiting for the person is not delivery");
         };
-        let send = capture.receiver.try_recv().unwrap();
-        assert_eq!(send.request["method"], "session.send");
-        assert!(send.request["params"].get("on_spend_limit").is_none());
-        assert!(matches!(
-            advance_notice(&scheduler, &clock, &mut due, delay),
-            Next::Done
-        ));
-        let status = capture.receiver.try_recv().unwrap();
-        assert_eq!(status.request["method"], "session.send_status");
-        assert_eq!(
-            status.request["params"]["send_id"],
-            send.request["params"]["send_id"]
-        );
-        assert!(scheduler.entries.lock().unwrap().is_empty());
-        assert!(capture.receiver.try_recv().is_err());
+        let sends = || {
+            capture
+                .receiver
+                .try_iter()
+                .filter(|received| received.request["method"] == "session.send")
+                .map(|received| received.request["params"].clone())
+                .collect::<Vec<_>>()
+        };
+        let starts_a_run = |params: &Value| {
+            let modes = params["delivery"].as_array().unwrap();
+            modes.contains(&json!("idle_start"))
+        };
+        let first = sends();
+        assert_eq!(first.len(), 1);
+        assert!(starts_a_run(&first[0]));
+        assert!(first[0].get("on_spend_limit").is_none());
+
+        let next = advance_notice(&scheduler, &clock, &mut due, delay);
+        assert!(sends().is_empty());
+        let Next::Retry(delay) = next else {
+            assert_eq!(then, Then::Retired, "{run:?}");
+            continue;
+        };
+        assert_ne!(then, Then::Retired, "{run:?}");
+        if let (Then::QueuedOnce, Some(run)) = (&then, &run) {
+            capture.reply(serde_json::from_value(refused.clone()).unwrap());
+            capture.run_status(run.clone());
+        }
+        let next = advance_notice(&scheduler, &clock, &mut due, delay);
+        let again = sends();
+        assert_eq!(again.len(), 1);
+        assert_ne!(again[0]["send_id"], first[0]["send_id"]);
+        assert_eq!(starts_a_run(&again[0]), then == Then::SentAgain, "{run:?}");
+        if then == Then::QueuedOnce {
+            assert!(matches!(next, Next::Done), "a second refusal ends it");
+        }
     }
 }
 
