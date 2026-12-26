@@ -1,0 +1,1 @@
+- The shell tool's description now gives agents a memory size that works for build jobs. The old example for Windows was always refused, because every Windows build gets the same machine.

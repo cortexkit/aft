@@ -130,10 +130,12 @@ fn earlier_bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
         .iter()
         .filter(|(_, entry)| entry.tool.name == "bash")
     {
-        let (_, history) = entry
-            .history
-            .split_last()
-            .expect("shortened-output revision");
+        let mut history = entry.history.as_slice();
+        if current_bash_pins.contains_key(pin) && offers_runon(&entry.tool.input_schema) {
+            // The help of `runon` has its own revision too.
+            history = history.split_last().unwrap().1;
+        }
+        let (_, history) = history.split_last().expect("shortened-output revision");
         let history = if current_bash_pins.contains_key(pin) {
             // Argument help has its own revision but leaves the page unchanged.
             history.split_last().unwrap().1
