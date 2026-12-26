@@ -257,7 +257,7 @@ On Linux without bubblewrap:
 
 - A command can't open your saved keys itself. But it can start a program outside its limits, and that program can open them.
 - At `credentials` and `standard`, nothing stops a command from changing files, not even in the folders in `/sandbox/write_deny`.
-- Agent sockets and CortexKit's own files aren't protected.
+- CortexKit's own files aren't protected.
 - `strict` still limits where a command can write, but doesn't protect settings files inside the project.
 
 So install bubblewrap. `ck doctor` tells you when it is missing or can't start. On Ubuntu 24.04, bubblewrap alone isn't enough, because the system blocks it. Run:
