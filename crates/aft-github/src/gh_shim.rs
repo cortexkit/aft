@@ -77,6 +77,7 @@ pub mod read_contract;
 mod real_gh;
 mod rename_guard;
 mod repo_scope;
+mod route_census;
 mod rung_cache;
 mod secret_list;
 mod security_advisories;
@@ -114,6 +115,9 @@ use real_gh::{executing_image, executing_image_path_positions, resolve_real_gh};
 use repo_scope::{
     attached_repo_value, canonical_repository_key, explicit_repo, valid_repository_component,
 };
+#[cfg(test)]
+use route_census::record_unexpected_gh_route_advertisers;
+use route_census::unexpected_gh_route_advertisers;
 use rung_cache::{load_rung_record, write_rung_record_silently, RungRecord, RungRecordProvenance};
 pub(crate) use speech_policy::{
     capture_speech_policy, speech_start_classification, validate_speech_policy,
@@ -775,6 +779,10 @@ fn run_with_native(
     };
     let args = entered.args(args);
     if is_reserved_self_report(args) {
+        // AFT itself asks for `--shim-version` before each shell.
+        if args[0] == "--status" {
+            route_census::update(&paths);
+        }
         print_self_report(&paths, status_audit_requested(args));
         return 0;
     }
@@ -2642,7 +2650,6 @@ fn probe_governance(
         };
     }
     let connection_file = connection_file.to_path_buf();
-    let record_paths = paths.clone();
     let agent_id = agent_id.to_string();
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -2676,17 +2683,17 @@ fn probe_governance(
                 .map_err(|_| ProbeResult::Unreachable)?;
 
             *stage_handle.lock().unwrap() = ProbeStage::CatalogList;
-            let catalog = consumer
-                .catalog_list()
-                .await
-                .map_err(|_| ProbeResult::Unreachable)?;
-            let holder = route_holder(&catalog.modules);
-            record_unexpected_gh_route_advertisers(&record_paths, &holder.unexpected_advertisers);
+            let listed = aft_base::protocol::module_list::listed_module(
+                &consumer,
+                relay_client::RELAY_MODULE_ID,
+            )
+            .await
+            .map_err(|_| ProbeResult::Unreachable)?;
             // Governed writes now travel through the AFT daemon's relay, so
             // discovery asks whether `aft` serves it rather than who holds
             // `gh.route`. The management route opened below is the one each
             // governed write uses.
-            let Some(module_id) = relay_client::relay_holder(&catalog.modules) else {
+            let Some(module_id) = relay_client::relay_holder(listed.as_slice()) else {
                 return Err(ProbeResult::NoRoute);
             };
 
@@ -5950,31 +5957,6 @@ fn visit_bypass_audit(paths: &StatePaths, mut visit: impl FnMut(Value)) -> Resul
         visit(record);
     }
     Ok(())
-}
-
-fn unexpected_gh_route_advertisers(paths: &StatePaths) -> Option<Vec<String>> {
-    serde_json::from_slice(&read_plain(&paths.unexpected_gh_route_advertisers).ok()?)
-        .ok()
-        .filter(|advertisers: &Vec<String>| !advertisers.is_empty())
-}
-
-fn record_unexpected_gh_route_advertisers(paths: &StatePaths, advertisers: &[String]) {
-    if advertisers.is_empty() {
-        return;
-    }
-    let mut recorded = unexpected_gh_route_advertisers(paths)
-        .unwrap_or_default()
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    recorded.extend(advertisers.iter().cloned());
-    let Ok(bytes) = serde_json::to_vec(&recorded.into_iter().collect::<Vec<_>>()) else {
-        return;
-    };
-    let _ = crate::private_storage::open_root(&paths.root);
-    let temporary = paths.unexpected_gh_route_advertisers.with_extension("tmp");
-    if write_plain(&temporary, &bytes).is_ok() {
-        let _ = fs::rename(temporary, &paths.unexpected_gh_route_advertisers);
-    }
 }
 
 fn self_report_executing_image() -> Result<PathBuf, String> {
@@ -12547,10 +12529,8 @@ INHERITED FLAGS
                                                     // Governed writes are relayed by the AFT
                                                     // daemon, so discovery looks for `aft`
                                                     // serving the relay operation.
-                                                    let response_body = json!({
-                                                        "op": "catalog.list",
-                                                        "generation": 1,
-                                                        "modules": [{
+                                                    let asked: Value = serde_json::from_slice(&frame.body).expect("catalog request");
+                                                    let response_body = crate::subc_fake::catalog_reply(&asked, 1, &json!([{
                                                             "module_id": "aft",
                                                             "module_version": "0.1.0",
                                                             "roles": [{
@@ -12561,9 +12541,7 @@ INHERITED FLAGS
                                                                 "identity_scope": ["project"]
                                                             }],
                                                             "control_ops": []
-                                                        }],
-                                                        "subc_ops": ["catalog.list", "route.open"]
-                                                    });
+                                                        }]));
                                                     let resp = Frame::build_with_version(
                                                         frame.header.ver,
                                                         FrameType::Response,

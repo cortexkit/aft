@@ -38,6 +38,9 @@ pub(super) struct DaemonScript {
     /// modules)`. A change is pushed to the watch with the next frame the
     /// client sends, because this loop writes only after it read one.
     pub(super) catalog: Option<Arc<Mutex<(u64, Value)>>>,
+    /// Answer `catalog.list` with every module, whichever one the client names,
+    /// as an older daemon does.
+    pub(super) whole_lists_only: bool,
 }
 
 #[derive(Default)]
@@ -102,6 +105,8 @@ pub(super) struct DaemonLog {
     pub(super) requests: Vec<Value>,
     pub(super) request_channels: Vec<u16>,
     pub(super) connections_closed: usize,
+    /// The body of every `catalog.list` request.
+    pub(super) catalog_lists: Vec<Value>,
 }
 
 struct DaemonConnection(Arc<Mutex<DaemonLog>>);
@@ -382,12 +387,16 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                                     Some("catalog.list") if script.catalog.is_some() => {
                                         let catalog = script.catalog.as_ref().unwrap();
                                         let (generation, modules) = catalog.lock().unwrap().clone();
-                                        replies.push(respond(json!({
-                                            "op": "catalog.list",
-                                            "generation": generation,
-                                            "modules": modules,
-                                            "subc_ops": [],
-                                        })));
+                                        log.lock().unwrap().catalog_lists.push(body.clone());
+                                        replies.push(respond(if script.whole_lists_only {
+                                            crate::subc_fake::old_catalog_reply(
+                                                generation, &modules,
+                                            )
+                                        } else {
+                                            crate::subc_fake::catalog_reply(
+                                                &body, generation, &modules,
+                                            )
+                                        }));
                                     }
                                     Some("catalog.watch") if script.catalog.is_some() => {
                                         watch = Some((header.corr, 0));

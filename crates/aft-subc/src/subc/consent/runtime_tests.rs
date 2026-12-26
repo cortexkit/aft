@@ -648,3 +648,43 @@ fn six_git_commands_in_a_row_each_get_their_own_answer() {
     }
     assert_eq!(installed.daemon.seen.lock().unwrap().served, 1);
 }
+
+/// Every everyday card and every sandbox escape asks what Cingulate can do.
+/// Only Unix offers to always allow a sandbox escape.
+#[cfg(unix)]
+#[tokio::test]
+async fn cingulates_capabilities_are_read_without_the_whole_module_list() {
+    let entry = |id: &str| {
+        json!({"module_id":id, "state":"running", "roles":[], "control_ops":[], "capabilities":{
+            "provides":[presence::CAPABILITY, sandbox_escape::ALWAYS_CAPABILITY], "requires":[]}})
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("connection.json");
+    let modules = vec![entry("other"), entry(CINGULATE_MODULE_ID)];
+    let daemon = aft_base::subc_fake::ListDaemon::start(&path, modules).await;
+    let consumer = subc_client_rs::SubcConsumer::connect(&path, Default::default())
+        .await
+        .unwrap();
+    let transport = Arc::new(SubcConsentTransport::new(path));
+    *transport.consumer.lock().await = Some(Arc::new(consumer));
+    let consent = SharedSubcConsent(transport);
+    for older_daemon in [false, true] {
+        if older_daemon {
+            daemon.ignore_the_named_module();
+        }
+        assert!(consent.supports_card_presence(UNARY_TIMEOUT).await);
+        assert!(consent.sandbox_escape_always().await);
+        let asked = daemon.requests();
+        assert!(!asked.is_empty());
+        assert!(
+            asked
+                .iter()
+                .all(|module| module.as_deref() == Some(CINGULATE_MODULE_ID)),
+            "{asked:?}"
+        );
+    }
+
+    // Another module's capability doesn't count.
+    daemon.publish(vec![entry("other")]);
+    assert!(!consent.supports_card_presence(UNARY_TIMEOUT).await);
+}

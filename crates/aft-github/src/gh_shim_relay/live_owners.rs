@@ -144,13 +144,11 @@ async fn follow_catalog(
         let Some(client) = consumer.upgrade() else {
             return;
         };
-        let Ok(catalog) = client.catalog_list().await else {
+        let Ok(entry) =
+            aft_base::protocol::module_list::listed_module(&client, PLEXUS_MODULE_ID).await
+        else {
             continue;
         };
-        let entry = catalog
-            .modules
-            .into_iter()
-            .find(|entry| entry.module_id == PLEXUS_MODULE_ID);
         let running = entry.as_ref().is_some_and(|entry| entry.is_running());
         // The first event only reports the current catalog.
         let changed = last

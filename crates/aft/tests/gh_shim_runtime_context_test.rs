@@ -1853,23 +1853,19 @@ impl SlowTestDaemon {
                                                 if offer_write_relay {
                                                     operations.push(json!({ "name": "gh_shim.bot_request", "kind": "mutate" }));
                                                 }
-                                                let response_body = json!({
-                                                    "op": "catalog.list",
-                                                    "generation": 1,
-                                                    "modules": [{
-                                                        "module_id": "aft",
-                                                        "module_version": "0.1.0",
-                                                        "roles": [{
-                                                            "role": "management_surface",
-                                                            "operations": operations,
-                                                            "config_schema": {},
-                                                            "observability": [],
-                                                            "identity_scope": ["project"]
-                                                        }],
-                                                        "control_ops": []
+                                                let asked: Value = serde_json::from_slice(&frame.body).expect("catalog request");
+                                                let response_body = crate::subc_fake::catalog_reply(&asked, 1, &json!([{
+                                                    "module_id": "aft",
+                                                    "module_version": "0.1.0",
+                                                    "roles": [{
+                                                        "role": "management_surface",
+                                                        "operations": operations,
+                                                        "config_schema": {},
+                                                        "observability": [],
+                                                        "identity_scope": ["project"]
                                                     }],
-                                                    "subc_ops": ["catalog.list", "route.open"]
-                                                });
+                                                    "control_ops": []
+                                                }]));
                                                 let resp = Frame::build_with_version(
                                                     frame.header.ver,
                                                     FrameType::Response,

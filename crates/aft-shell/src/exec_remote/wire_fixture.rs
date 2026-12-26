@@ -454,7 +454,28 @@ pub(super) async fn daemon_with_route_restart(
     clients: usize,
     restart: Option<RouteRestart>,
 ) -> Daemon {
-    daemon_with_options(script, claims, clients, restart, |_| None).await
+    daemon_with_options(script, claims, clients, restart, |_| Catalog::default()).await
+}
+
+/// What the fake daemon lists at one moment.
+#[derive(Clone, Copy)]
+pub(super) struct Catalog {
+    /// The executor's state.
+    pub(super) state: Option<&'static str>,
+    /// The daemon raises this with every change of its list.
+    pub(super) generation: u64,
+    /// Answer like a daemon that ignores the module a request names.
+    pub(super) old_daemon: bool,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            state: None,
+            generation: 1,
+            old_daemon: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -466,20 +487,23 @@ pub(super) async fn daemon_with_catalog_states(
         &[super::client::CAPABILITY, SUBMISSION_KEY_CAPABILITY],
         1,
         None,
-        move |route_epoch| if route_epoch == 0 { states.0 } else { states.1 },
+        move |route_epoch| Catalog {
+            state: if route_epoch == 0 { states.0 } else { states.1 },
+            generation: 1 + u64::from(route_epoch > 0),
+            ..Catalog::default()
+        },
     )
     .await
 }
 
 #[cfg(test)]
-pub(super) async fn daemon_with_catalog_sequence(states: &[&'static str]) -> Daemon {
-    let mut states = states.to_vec().into_iter();
+pub(super) async fn daemon_with_catalog(catalog: Arc<Mutex<Catalog>>) -> Daemon {
     daemon_with_options(
         Script::Utf8,
         &[super::client::CAPABILITY, SUBMISSION_KEY_CAPABILITY],
         1,
         Some(RouteRestart::AfterAccepted),
-        move |_| Some(states.next().expect("unexpected catalog read")),
+        move |_| *catalog.lock().unwrap(),
     )
     .await
 }
@@ -490,7 +514,7 @@ async fn daemon_with_options(
     claims: &[&str],
     clients: usize,
     restart: Option<RouteRestart>,
-    mut catalog_state: impl FnMut(u32) -> Option<&'static str> + Send + 'static,
+    mut catalog_now: impl FnMut(u32) -> Catalog + Send + 'static,
 ) -> Daemon {
     use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -585,11 +609,17 @@ async fn daemon_with_options(
                          }
                            let provided = claims.iter().filter(|claim| !unkeyed_retry || claim.as_str() != SUBMISSION_KEY_CAPABILITY).collect::<Vec<_>>();
                            let mut module = json!({"module_id":"executor-picked-by-capability", "roles":[], "control_ops":[], "capabilities":{"provides":provided, "requires":[]}});
-                           if let Some(state) = catalog_state(route_epoch) {
+                           let now = catalog_now(route_epoch);
+                           if let Some(state) = now.state {
                                module["state"] = json!(state);
                                module["ready"] = json!(state == "running");
                           }
-                          replies.push(reply(FrameType::Response, json!({"op":"catalog.list", "generation":1, "subc_ops":["catalog.list"], "modules":[module]})));
+                          let modules = json!([{"module_id":"neighbour", "roles":[], "control_ops":[]}, module]);
+                          replies.push(reply(FrameType::Response, if now.old_daemon {
+                              aft_base::subc_fake::old_catalog_reply(now.generation, &modules)
+                          } else {
+                              aft_base::subc_fake::catalog_reply(&body, now.generation, &modules)
+                          }));
                      },
                     Some("route.open") if matches!(script, Script::GatedRoute) => {
                         let frame = reply(FrameType::Response, json!({"op":"route.open", "route_channel":40, "route_epoch":1}));
@@ -1862,6 +1892,7 @@ async fn outage_daemon_with(
     let interrupt_submission = Arc::new(tokio::sync::Notify::new());
     let server_interrupt_submission = interrupt_submission.clone();
     let submission = Arc::new(Mutex::new((None::<Value>, false, 0)));
+    let away_listed = Arc::new(AtomicBool::new(false));
     let server_finish_job = finish_job.clone();
     let (server_log, server_refused, server_up, server_key) = (
         log.clone(),
@@ -1896,6 +1927,7 @@ async fn outage_daemon_with(
             let finish_job = server_finish_job.clone();
             let interrupt_submission = server_interrupt_submission.clone();
             let submission = submission.clone();
+            let away_listed = away_listed.clone();
             connections.spawn(async move {
                 if subc_transport::authenticate_server(
                     &mut socket,
@@ -1961,17 +1993,26 @@ async fn outage_daemon_with(
                                     held.send_modify(|count| *count -= 1);
                                 }
                                 // A provider that is restarting is absent from the catalog.
-                                let modules = if up.load(Ordering::SeqCst) {
+                                let listed = up.load(Ordering::SeqCst);
+                                let modules = if listed {
+                                    away_listed.store(false, Ordering::SeqCst);
                                     let mut claims = vec!["exec-remote/v1", "exec-remote-submission-key/v1"];
                                     if matches!(submission_answer, Some(SubmissionOutage::Early(_))) {
                                         claims.push(PROGRESS_CAPABILITY);
                                     }
                                     json!([{"module_id":"executor-picked-by-capability", "roles":[], "control_ops":[], "capabilities":{"provides":claims, "requires":[]}}])
                                 } else {
-                                    refused.send_modify(|count| *count += 1);
+                                    // The first attempt after the change asks for one
+                                    // module and then for the whole list. Later ones
+                                    // ask for one module only. Count each attempt once.
+                                    let whole = body.get("module_id").is_none();
+                                    if whole || away_listed.load(Ordering::SeqCst) {
+                                        refused.send_modify(|count| *count += 1);
+                                    }
+                                    away_listed.fetch_or(whole, Ordering::SeqCst);
                                     json!([])
                                 };
-                                replies.push(reply(FrameType::Response, json!({"op":"catalog.list", "generation":1, "subc_ops":["catalog.list"], "modules":modules})));
+                                replies.push(reply(FrameType::Response, aft_base::subc_fake::catalog_reply(&body, 1 + u64::from(!listed), &modules)));
                             }
                             Some("route.open") => replies.push(reply(
                                 FrameType::Response,

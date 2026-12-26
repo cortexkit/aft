@@ -33,7 +33,7 @@ use crate::gh_shim_relay::{
 
 /// Refusal text when the running daemon does not serve the relay yet.
 pub(super) const RELAY_UNSERVED_TEXT: &str = "the running AFT daemon does not serve the gh shim relay (gh_shim.bot_request); restart the AFT daemon on this aft version - this repository's actions are identity-governed, so the command was not run";
-const RELAY_MODULE_ID: &str = "aft";
+pub(super) const RELAY_MODULE_ID: &str = "aft";
 /// Budget for connecting, listing the catalog and opening the route.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Budget for the whole governed exchange, including preflight and cleanup
@@ -1580,11 +1580,10 @@ pub(super) fn route(
                 .await
                 .map_err(|_| RouteOutcome::GovernanceUnavailable)?;
             *lock_probe_stage(&setup_stage) = ProbeStage::CatalogList;
-            let catalog = consumer
-                .catalog_list()
+            let listed = aft_base::protocol::module_list::listed_module(&consumer, RELAY_MODULE_ID)
                 .await
                 .map_err(|_| RouteOutcome::GovernanceUnavailable)?;
-            let module_id = relay_holder(&catalog.modules)
+            let module_id = relay_holder(listed.as_slice())
                 .ok_or_else(|| RouteOutcome::Unavailable(RELAY_UNSERVED_TEXT.to_string()))?;
             *lock_probe_stage(&setup_stage) = ProbeStage::OpenRoute;
             let route = consumer
