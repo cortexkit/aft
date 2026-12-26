@@ -36,7 +36,7 @@ describe("local-secret bash tool text", () => {
         "utf8",
       ),
     );
-    expect(digest(bytes)).toBe("a68b465cd95b9fc68540dbf0557add40b0c29ea98fbbacab56d876e67ecfdea0");
+    expect(digest(bytes)).toBe("4b18ed5b7162fd86775e39827b96d1524e0a095fc8f75c3f8d7eea1d26557007");
     const variants = JSON.parse(bytes);
     for (const [mode, presets] of Object.entries(variants)) {
       for (const schema of Object.values(
