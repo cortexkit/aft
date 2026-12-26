@@ -425,8 +425,9 @@ mod tests {
         assert_eq!(rule_count(&conn), 0);
 
         // Session rules have no hour length and are untouched by this bound.
-        grant(&conn, &scope, &ssh, RuleDuration::Session, now).unwrap();
-        assert!(matches(&conn, &scope, &ssh, i64::MAX, |_| true).unwrap());
+        let fetch = git(GitOperation::Fetch);
+        grant(&conn, &scope, &fetch, RuleDuration::Session, now).unwrap();
+        assert!(matches(&conn, &scope, &fetch, i64::MAX, |_| true).unwrap());
 
         // Startup pruning removes the same over-long rules and keeps valid ones.
         let mut conn = conn;
