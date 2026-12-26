@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -458,4 +458,55 @@ describe("auto-update-checker/index", () => {
       },
     });
   });
+
+  // Each attempt downloads everything again, so one that ran out of time must
+  // not start over an hour later. Any other failure keeps the usual interval.
+  for (const timedOut of [true, false]) {
+    test(`${timedOut ? "waits a day" : "does not wait longer"} after an install that ${timedOut ? "ran out of time" : "npm refused"}`, async () => {
+      checkerMocks.findPluginEntry.mockImplementation(() => ({
+        entry: "@cortexkit/aft-opencode@latest",
+        pinnedVersion: null,
+        isPinned: false,
+        configPath: "/config/opencode.jsonc",
+      }));
+      checkerMocks.getCachedVersion.mockImplementation(() => "0.17.1");
+      checkerMocks.getLatestVersion.mockImplementation(async () => "0.17.2");
+      cacheMocks.runNpmInstallSafe.mockImplementation(async () =>
+        timedOut
+          ? { ok: false, reason: "timeout", timedOut }
+          : { ok: false, reason: "npm install exited with code 1" },
+      );
+      const { createAutoUpdateCheckerHook, __test__ } = await freshIndexImport();
+      const { ctx, showToast } = createCtx();
+      createAutoUpdateCheckerHook(ctx as Parameters<typeof createAutoUpdateCheckerHook>[0], {
+        showStartupToast: false,
+        storageDir: testStorageDir,
+        initDelayMs: 0,
+      });
+      await waitForCalls(showToast);
+      const lock = join(testStorageDir, "opencode", "last-update-check.json.lock");
+      const released = Date.now() + 1000;
+      while (existsSync(lock) && Date.now() < released) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      const message = JSON.stringify(showToast.mock.calls);
+      expect(message.includes("AFT tries again in a day")).toBe(timedOut);
+
+      const hour = 60 * 60 * 1000;
+      const now = Date.now();
+      const clock = spyOn(Date, "now");
+      const claimAfter = (ms: number) => {
+        clock.mockReturnValue(now + ms);
+        const slot = __test__.claimCheckSlot(testStorageDir, hour);
+        slot?.release();
+        return slot !== null;
+      };
+      try {
+        expect(claimAfter(23 * hour)).toBe(!timedOut);
+        expect(claimAfter(25 * hour)).toBe(true);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+  }
 });

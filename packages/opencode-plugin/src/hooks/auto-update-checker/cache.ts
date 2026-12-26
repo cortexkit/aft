@@ -2,6 +2,7 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
+  NPM_INSTALL_TIMEOUT_MS,
   npmInvocation,
   npmSpawnEnv,
   resolveNpm,
@@ -265,16 +266,16 @@ export function preparePackageUpdate(
  * `--no-audit --no-fund --no-progress` keeps the output minimal and avoids
  * noisy network calls during background auto-updates.
  *
- * The default timeout is 60s — long enough for a typical reinstall over a
- * mediocre network, short enough that a stuck install doesn't pin the plugin
- * process. Caller can override.
+ * The install runs in the background, so the long default limit makes nobody
+ * wait. Caller can override it. `timedOut` tells an install that ran out of
+ * time from one that npm gave up on.
  */
 const STDERR_TAIL_BYTES = 16 * 1024;
 
 export async function runNpmInstallSafe(
   installDir: string,
   options: { timeoutMs?: number; signal?: AbortSignal } = {},
-): Promise<{ ok: boolean; reason?: string; stderrTail?: string }> {
+): Promise<{ ok: boolean; reason?: string; stderrTail?: string; timedOut?: true }> {
   let timeout: ReturnType<typeof setTimeout> | null = null;
   let stderrTail = "";
 
@@ -334,7 +335,10 @@ export async function runNpmInstallSafe(
       );
     });
     const timeoutPromise = new Promise<"timeout">((resolveTimeout) => {
-      timeout = setTimeout(() => resolveTimeout("timeout"), options.timeoutMs ?? 60_000);
+      timeout = setTimeout(
+        () => resolveTimeout("timeout"),
+        options.timeoutMs ?? NPM_INSTALL_TIMEOUT_MS,
+      );
     });
     let resolveAbort!: (result: "abort") => void;
     const abortPromise = new Promise<"abort">((resolve) => {
@@ -349,6 +353,7 @@ export async function runNpmInstallSafe(
     options.signal?.removeEventListener("abort", onAbort);
 
     if (result === "timeout" || result === "abort") {
+      const timedOut = result === "timeout" ? { timedOut: true as const } : {};
       try {
         await abortProcess();
       } catch (error) {
@@ -362,12 +367,12 @@ export async function runNpmInstallSafe(
           : "; auto-update quarantined for this session";
         const reason = `termination outcome unknown: ${String(error)}${recoveryDetail}`;
         warnNpmInstallFailure(reason, stderrTail);
-        return { ok: false, reason, stderrTail: stderrTail || undefined };
+        return { ok: false, reason, stderrTail: stderrTail || undefined, ...timedOut };
       }
       restorePendingSnapshot(installDir);
       const reason = result === "abort" ? "aborted" : "timeout";
       warnNpmInstallFailure(reason, stderrTail);
-      return { ok: false, reason, stderrTail: stderrTail || undefined };
+      return { ok: false, reason, stderrTail: stderrTail || undefined, ...timedOut };
     }
     const snapshot = pendingSnapshots.get(installDir);
     pendingSnapshots.delete(installDir);

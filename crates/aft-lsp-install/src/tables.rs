@@ -199,7 +199,9 @@ impl GithubSpec {
         })
     }
 
-    /// `version` is the release tag after removing a leading `v`.
+    /// Where the program is after unpacking. If an archive has one more folder
+    /// around everything, the installer removes that folder, so it isn't
+    /// listed here. `version` is the release tag after removing a leading `v`.
     pub fn binary_in_archive(self, platform: Platform, binary: &str, version: &str) -> PathBuf {
         let executable = platform.executable_name(binary);
         match self.asset {
@@ -490,15 +492,31 @@ mod tests {
     #[test]
     fn github_asset_rules_cover_supported_hosts() {
         use ArchiveType::*;
+        // The last column is the program's path as the published archive lists it.
         let fixtures = [
-            ("clangd", "macos", "aarch64", "clangd-mac-21.1.0.zip", Zip),
-            ("clangd", "linux", "x86_64", "clangd-linux-21.1.0.zip", Zip),
+            (
+                "clangd",
+                "macos",
+                "aarch64",
+                "clangd-mac-21.1.0.zip",
+                Zip,
+                "clangd_21.1.0/bin/clangd",
+            ),
+            (
+                "clangd",
+                "linux",
+                "x86_64",
+                "clangd-linux-21.1.0.zip",
+                Zip,
+                "clangd_21.1.0/bin/clangd",
+            ),
             (
                 "clangd",
                 "windows",
                 "x86_64",
                 "clangd-windows-21.1.0.zip",
                 Zip,
+                "clangd_21.1.0/bin/clangd.exe",
             ),
             (
                 "lua-ls",
@@ -506,6 +524,7 @@ mod tests {
                 "aarch64",
                 "lua-language-server-21.1.0-darwin-arm64.tar.gz",
                 TarGz,
+                "bin/lua-language-server",
             ),
             (
                 "lua-ls",
@@ -513,15 +532,31 @@ mod tests {
                 "x86_64",
                 "lua-language-server-21.1.0-win32-x64.zip",
                 Zip,
+                "bin/lua-language-server.exe",
             ),
-            ("zls", "linux", "aarch64", "zls-aarch64-linux.tar.xz", TarXz),
-            ("zls", "windows", "x86_64", "zls-x86_64-windows.zip", Zip),
+            (
+                "zls",
+                "linux",
+                "aarch64",
+                "zls-aarch64-linux.tar.xz",
+                TarXz,
+                "zls",
+            ),
+            (
+                "zls",
+                "windows",
+                "x86_64",
+                "zls-x86_64-windows.zip",
+                Zip,
+                "zls.exe",
+            ),
             (
                 "tinymist",
                 "windows",
                 "aarch64",
                 "tinymist-aarch64-pc-windows-msvc.zip",
                 Zip,
+                "tinymist.exe",
             ),
             (
                 "tinymist",
@@ -529,6 +564,15 @@ mod tests {
                 "x86_64",
                 "tinymist-x86_64-unknown-linux-gnu.tar.gz",
                 TarGz,
+                "tinymist-x86_64-unknown-linux-gnu/tinymist",
+            ),
+            (
+                "tinymist",
+                "macos",
+                "aarch64",
+                "tinymist-aarch64-apple-darwin.tar.gz",
+                TarGz,
+                "tinymist-aarch64-apple-darwin/tinymist",
             ),
             (
                 "texlab",
@@ -536,6 +580,7 @@ mod tests {
                 "aarch64",
                 "texlab-aarch64-macos.tar.gz",
                 TarGz,
+                "texlab",
             ),
             (
                 "texlab",
@@ -543,9 +588,10 @@ mod tests {
                 "x86_64",
                 "texlab-x86_64-windows.zip",
                 Zip,
+                "texlab.exe",
             ),
         ];
-        for (id, os, arch, name, archive) in fixtures {
+        for (id, os, arch, name, archive, member) in fixtures {
             let host = Host::from_os_arch(os, arch).unwrap();
             assert_eq!(
                 github(id).asset(host, "21.1.0"),
@@ -553,6 +599,21 @@ mod tests {
                     name: name.into(),
                     archive
                 })
+            );
+            let temp = tempfile::tempdir().unwrap();
+            let extracted = temp.path().join("extracted");
+            let listed = extracted.join(member);
+            std::fs::create_dir_all(listed.parent().unwrap()).unwrap();
+            std::fs::write(&listed, member).unwrap();
+            let program =
+                github(id).binary_in_archive(host.platform, server(id).unwrap().binary, "21.1.0");
+            crate::extract::unwrap_single_folder(&extracted, &program).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(extracted.join(&program))
+                    .ok()
+                    .as_deref(),
+                Some(member),
+                "{name}"
             );
         }
         let arm_linux = Host::from_os_arch("linux", "aarch64").unwrap();

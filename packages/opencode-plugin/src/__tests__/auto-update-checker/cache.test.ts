@@ -258,11 +258,41 @@ describe("auto-update-checker/cache", () => {
         ok: false,
         reason: "timeout",
         stderrTail: undefined,
+        timedOut: true,
       });
       expect(killMock).toHaveBeenCalled();
       expect(terminateNpmProcessTreeMock).toHaveBeenCalled();
 
       spawnMock.mockRestore();
+    });
+
+    test("a download that needs 90 seconds ends in an update", async () => {
+      const proc = new EventEmitter() as childProcess.ChildProcess;
+      proc.stdout = new EventEmitter() as childProcess.ChildProcess["stdout"];
+      proc.stderr = new EventEmitter() as childProcess.ChildProcess["stderr"];
+      proc.kill = mock(() => true);
+      const spawnMock = spyOn(childProcess, "spawn").mockReturnValue(proc);
+      const { runNpmInstallSafe } = await freshCacheImport();
+      const timers: Array<{ run: () => void; ms: number }> = [];
+      const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
+        run: () => void,
+        ms = 0,
+      ) => {
+        timers.push({ run, ms });
+        return 0;
+      }) as unknown as typeof setTimeout);
+      try {
+        const install = runNpmInstallSafe("/tmp/opencode");
+        // 90 seconds pass: every shorter limit ends now, before npm does.
+        for (const timer of timers) if (timer.ms <= 90_000) timer.run();
+        proc.emit("exit", 0);
+
+        expect(await install).toEqual({ ok: true, stderrTail: undefined });
+        expect(timers.map((timer) => timer.ms)).toEqual([15 * 60 * 1000]);
+      } finally {
+        timerSpy.mockRestore();
+        spawnMock.mockRestore();
+      }
     });
 
     test("awaits termination immediately when an in-flight install is aborted", async () => {
@@ -383,6 +413,7 @@ describe("auto-update-checker/cache", () => {
       const result = await runNpmInstallSafe(root, { timeoutMs: 1 });
 
       expect(result.ok).toBe(false);
+      expect(result.timedOut).toBe(true);
       expect(result.reason).toBeDefined();
       const reason = String(result.reason);
       expect(reason).toContain("auto-update quarantined for this session");

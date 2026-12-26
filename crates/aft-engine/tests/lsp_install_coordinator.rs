@@ -428,6 +428,7 @@ mod unix {
     use aft_lsp_install::validate::GithubFailureMarker;
     use github_fixture::{Fixture, Reply, ASSET};
     use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::oneshot;
 
     fn npm(root: &Path, body: &str) -> NpmInstaller {
@@ -461,7 +462,7 @@ mod unix {
             Some(cache.to_owned()),
             move || Installers {
                 npm: Some(npm),
-                github: None,
+                ..Installers::default()
             },
             PASS_WINDOW,
             clock,
@@ -500,7 +501,7 @@ mod unix {
                         chmod +x node_modules/.bin/pyright-langserver
                     "#,
                 )),
-                github: None,
+                ..Installers::default()
             },
             PASS_WINDOW,
             clock,
@@ -630,8 +631,8 @@ mod unix {
             let coordinator = InstallCoordinator::start(
                 Some(cache.path().into()),
                 move || Installers {
-                    npm: None,
                     github: Some(github),
+                    ..Installers::default()
                 },
                 PASS_WINDOW,
                 Arc::new(now),
@@ -786,6 +787,62 @@ mod unix {
         wait_finished(&state).await;
         install.assert_no_payload();
         install.fixture.assert_no_request();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_installer_uses_a_server_on_path_and_downloads_once_it_is_gone() {
+        let cache = tempfile::tempdir().unwrap();
+        let (_project, root) = project("main.tex");
+        let mut fixture = Fixture::new().await;
+        let github = GithubInstaller::new(fixture.client.clone(), None).unwrap();
+        let present = Arc::new(AtomicBool::new(true));
+        let seen = Arc::clone(&present);
+        let coordinator = InstallCoordinator::start(
+            Some(cache.path().into()),
+            move || Installers {
+                github: Some(github),
+                on_path: Arc::new(move |binary: &str| {
+                    binary == TEXLAB && seen.load(Ordering::Relaxed)
+                }),
+                ..Installers::default()
+            },
+            PASS_WINDOW,
+            Arc::new(now),
+        );
+        coordinator.settings(1, &Config::default());
+        let state = coordinator.handle();
+        let found = snapshot(&state, &coordinator.bind(root.clone()).unwrap());
+        assert!(found.inflight_by_root.is_empty(), "nothing to download");
+        assert!(found.folders.is_empty());
+        fixture.assert_no_request();
+
+        present.store(false, Ordering::Relaxed);
+        coordinator.bind(root.clone()).unwrap();
+        fixture.next(TEXLAB_LIST).await.respond(Reply::ok(
+            serde_json::json!([texlab_release("1")]).to_string(),
+        ));
+        fixture
+            .next("/download")
+            .await
+            .respond(Reply::ok(texlab_archive()));
+        let published = || {
+            let current = state.snapshot();
+            current.folders.len() == 1 && current.inflight_by_root.is_empty()
+        };
+        wait_for(Duration::from_secs(15), published);
+
+        // Readers try the published folders before PATH, so AFT's copy must not
+        // be among them while the person has their own.
+        present.store(true, Ordering::Relaxed);
+        let back = snapshot(&state, &coordinator.bind(root.clone()).unwrap());
+        assert!(back.folders.is_empty(), "{:?}", back.folders);
+
+        coordinator.settings(2, &config(&[(REPO, "v1")]));
+        fixture
+            .next(TEXLAB_V1)
+            .await
+            .respond(Reply::ok(texlab_release("1").to_string()));
+        wait_for(Duration::from_secs(15), published);
     }
 
     #[test]
@@ -1005,7 +1062,7 @@ mod unix {
         let busy = snapshot(&state, &reloaded.bind(root.clone()).unwrap());
         assert!(busy.inflight_by_root[&root].contains(NPM_BIN));
         assert!(busy.folders.is_empty());
-        *time.lock() += TimeDelta::minutes(10);
+        *time.lock() += TimeDelta::minutes(20);
         wait_for(Duration::from_secs(5), || {
             state.snapshot().inflight_by_root.is_empty()
         });

@@ -27,8 +27,10 @@ use crate::version::{
     grace_cutoff, npm_target, pick_npm_version, validate_pin, NpmTarget, VersionCheck,
 };
 
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
-const INSTALL_TIMEOUT_REASON: &str = "npm install exceeded its 120-second deadline";
+// npm doesn't tell its parent how far it is, so a slow download and a stuck one
+// look the same from here. Only a total is possible, long enough for a slow line.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const INSTALL_TIMEOUT_REASON: &str = "npm install exceeded its 15-minute deadline";
 const GROUP_DRAIN_GRACE: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_OUTPUT_LIMIT: usize = 1024 * 1024;

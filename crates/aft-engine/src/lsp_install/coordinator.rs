@@ -28,7 +28,8 @@ use super::{Clock, Installers, Request};
 mod coordinator_tests;
 
 const LOCK_POLL: TimeDelta = TimeDelta::seconds(1);
-const LOCK_WAIT: TimeDelta = TimeDelta::minutes(10);
+// Longer than the 15 minutes that the process with the lock may download for.
+const LOCK_WAIT: TimeDelta = TimeDelta::minutes(20);
 // Cover bursts of short-lived routes. A new language can be missed until the
 // first bind after expiry; rebinding does not extend the freshness deadline.
 const DISCOVERY_TTL: Duration = Duration::from_secs(10 * 60);
@@ -161,6 +162,8 @@ struct LeaseRetry {
 
 enum Event {
     Validated(&'static ServerSpec, u64, io::Result<CacheStatus>),
+    // The person's own copy is on the search path, so AFT's isn't needed.
+    OnPath(&'static ServerSpec, u64),
     Installed(&'static ServerSpec, Outcome),
 }
 
@@ -194,6 +197,10 @@ struct Coordinator {
     installing: HashMap<Server, Installing>,
     finishing: HashMap<Server, Finishing>,
     quarantined: HashSet<Server>,
+    // GitHub servers that the person installed. AFT neither downloads these nor
+    // publishes its own copy, which readers would otherwise try before PATH.
+    // Every bind looks again, so a server that was removed is downloaded then.
+    on_path: HashSet<Server>,
     attempts: Attempts,
     // Do not loop on a due result, a lock timeout, or a cache that disappears
     // just as an attempt completes. The next bind or generation can retry.
@@ -234,6 +241,7 @@ impl Coordinator {
             installing: HashMap::new(),
             finishing: HashMap::new(),
             quarantined: HashSet::new(),
+            on_path: HashSet::new(),
             attempts: Attempts::default(),
             attempted: HashSet::new(),
         }
@@ -393,6 +401,9 @@ impl Coordinator {
             return;
         };
         let pin = self.settings.pin(spec).map(str::to_owned);
+        // A pin asks for that exact version, which only AFT's own copy has for sure.
+        let on_path = (pin.is_none() && matches!(spec.source, InstallSource::Github(_)))
+            .then(|| Arc::clone(&self.installers.on_path));
         let generation = *self.generation.lock();
         let now = (self.clock)();
         let cancel = Cancel::default();
@@ -407,6 +418,12 @@ impl Coordinator {
         self.tasks.spawn(async move {
             #[cfg(debug_assertions)]
             pause_cache_validation_for_test(&cancel).await;
+            if let Some(on_path) = on_path {
+                let found = tokio::task::spawn_blocking(move || on_path(spec.binary)).await;
+                if matches!(found, Ok(true)) {
+                    return Event::OnPath(spec, generation);
+                }
+            }
             let status = validator
                 .validate(spec, host, pin.as_deref(), now, move || cancel.requested())
                 .await;
@@ -456,16 +473,20 @@ impl Coordinator {
 
     fn complete(&mut self, event: Event) {
         match event {
-            Event::Validated(spec, generation, status) => self.validated(spec, generation, status),
+            Event::Validated(spec, generation, status) => {
+                self.validated(spec, generation, Some(status))
+            }
+            Event::OnPath(spec, generation) => self.validated(spec, generation, None),
             Event::Installed(spec, outcome) => self.installed(spec, outcome),
         }
     }
 
+    /// `status` is `None` when the person's own copy makes AFT's unnecessary.
     fn validated(
         &mut self,
         spec: &'static ServerSpec,
         generation: u64,
-        status: io::Result<CacheStatus>,
+        status: Option<io::Result<CacheStatus>>,
     ) {
         let probe = self
             .probes
@@ -481,6 +502,18 @@ impl Coordinator {
         if matches!(self.finishing.get(spec.id), Some(Finishing::Validate)) {
             self.finishing.remove(spec.id);
         }
+        let status = if let Some(status) = status {
+            self.on_path.remove(spec.id);
+            status
+        } else {
+            if self.on_path.insert(spec.id) {
+                log::info!(
+                    "[lsp] {} on PATH is used; AFT doesn't download its own",
+                    spec.binary
+                );
+            }
+            Ok(CacheStatus::Miss)
+        };
         let is_busy = matches!(status, Ok(CacheStatus::Busy));
         let hit = match status {
             Ok(CacheStatus::Hit(install)) => Some(install),
@@ -586,6 +619,7 @@ impl Coordinator {
         self.installers.available(spec)
             && self.needed(spec)
             && !self.quarantined.contains(spec.id)
+            && !self.on_path.contains(spec.id)
             && !self.attempted.contains(spec.id)
             && self.attempts.due(spec.id, now)
     }

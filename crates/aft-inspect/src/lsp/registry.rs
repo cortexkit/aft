@@ -16,9 +16,10 @@ use crate::lsp::typescript_project::{typescript_for_server, NATIVE_SERVER_ARGS};
 ///
 /// Resolution order (mirrors `format::resolve_tool` for formatters/checkers):
 /// 1. `<project_root>/node_modules/.bin/<binary>` — project devDependency
-/// 2. Each path in `extra_paths` joined with `<binary>` — plugin-supplied
-///    auto-install cache locations such as
-///    `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`
+/// 2. Each path in `extra_paths` joined with `<binary>` — the folders of the
+///    servers AFT installed, such as
+///    `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`. The installer leaves
+///    out a server from GitHub that step 3 finds, unless `lsp.versions` pins it.
 /// 3. The search path via `effective_path::which`
 ///
 /// On Windows, candidate directories are also probed with `.cmd`, `.exe`,
@@ -37,7 +38,7 @@ pub fn resolve_lsp_binary(
         }
     }
 
-    // 2. Plugin-supplied extra paths (auto-install cache, etc.)
+    // 2. Servers AFT installed
     for dir in extra_paths {
         if let Some(found) = probe_dir(dir, binary) {
             return Some(found);
@@ -233,7 +234,7 @@ pub enum ServerKind {
     CSharp,
     Razor,
     SlangServer,
-    // --- v0.17.0: Pattern C (PATH-first, GitHub-release auto-download in plugin) ---
+    // --- v0.17.0: Pattern C (PATH first, then AFT's download from GitHub if there is one) ---
     Clangd,
     LuaLs,
     Zls,
@@ -242,7 +243,7 @@ pub enum ServerKind {
     Texlab,
     Oxlint,
     TerraformLs,
-    // --- v0.17.0: Pattern B/D (npm auto-installable in plugin) ---
+    // --- v0.17.0: Pattern B/D (project's own, then AFT's npm install, then PATH) ---
     Vue,
     Astro,
     Prisma, // resolves the project's `prisma` CLI from node_modules; not auto-installed by AFT
@@ -815,7 +816,11 @@ pub fn builtin_servers() -> Vec<ServerDef> {
             &[".git"],
             &[".slang/server.json"],
         ),
-        // ===== Pattern C: PATH-first; plugin auto-downloads from GitHub releases =====
+        // ===== Pattern C: PATH first =====
+        // clangd, lua-language-server, zls, tinymist and texlab: AFT downloads its
+        // own copy from GitHub only while PATH has none that may be run, or when
+        // `lsp.versions` pins a version, which always means AFT's copy. The other
+        // servers of this group have to be installed by the person.
         builtin_server(
             ServerKind::Clangd,
             "clangd",
@@ -889,7 +894,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
             &["serve"],
             &[".terraform.lock.hcl", "terraform.tfstate"],
         ),
-        // ===== Pattern B/D: PATH-first; plugin auto-installs from npm =====
+        // ===== Pattern B/D: project's node_modules, then AFT's npm install, then PATH =====
         // Order matters slightly: vue/svelte/astro use TypeScript-family
         // extensions when paired with their primary file extension. Each
         // server only runs against its own primary extension here; agents
