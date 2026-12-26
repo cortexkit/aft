@@ -60,12 +60,24 @@ pub enum NotReturned {
     /// A symlink or something other than a regular file is at the local
     /// path. It is never followed or replaced.
     NotRegular,
-    /// The command didn't end by itself, so its file can be half finished, and
-    /// a file exists here.
+    /// The meaning of [`NotReturned::stopped`]. Only read: builds between
+    /// 0.75.0 and the next release saved it, but 0.75.0 can't read it.
     Stopped,
 }
 
+/// Why a stopped job's file didn't replace the one here.
+const STOPPED: &str = "the command was stopped before it finished, so the local file was kept";
+
 impl NotReturned {
+    /// The command didn't end by itself, so its file can be half finished, and
+    /// a file exists here. A saved reason with a name that an older AFT doesn't
+    /// know makes it lose the whole task. This one has a name that all know.
+    pub(crate) fn stopped() -> Self {
+        Self::LocalWrite {
+            error: STOPPED.into(),
+        }
+    }
+
     fn describe(&self, cap_bytes: u64) -> String {
         match self {
             Self::Runner { cause } => match cause.as_str() {
@@ -94,13 +106,12 @@ impl NotReturned {
             ),
             Self::NoReport => "the server sent no report for it".into(),
             Self::OutsideProject => "the local path resolves outside the project".into(),
+            Self::Stopped => STOPPED.into(),
+            Self::LocalWrite { error } if error == STOPPED => STOPPED.into(),
             Self::LocalWrite { error } => format!("could not write it here: {error}"),
             Self::NotRegular => {
                 "a symlink or other non-regular file is already at this path; AFT left it unchanged"
                     .into()
-            }
-            Self::Stopped => {
-                "the command was stopped before it finished, so the local file was kept".into()
             }
         }
     }
@@ -875,7 +886,7 @@ mod receiver {
                 return Err(NotReturned::NotRegular);
             }
             if self.keep_existing && existing.is_some() {
-                return Err(NotReturned::Stopped);
+                return Err(NotReturned::stopped());
             }
             let destination = directory_path.join(&name);
             // Windows keeps no executable flag; there the name decides.
@@ -916,7 +927,7 @@ mod receiver {
             .map_err(|error| {
                 if self.keep_existing && error.kind() == io::ErrorKind::AlreadyExists {
                     // Created since the look above.
-                    NotReturned::Stopped
+                    NotReturned::stopped()
                 } else {
                     local(error)
                 }
@@ -1245,6 +1256,9 @@ mod receiver {
     }
 }
 
+#[cfg(test)]
+#[path = "return_files/release_0_75.rs"]
+pub(crate) mod release_0_75;
 #[cfg(test)]
 #[path = "return_files_tests.rs"]
 mod tests;
