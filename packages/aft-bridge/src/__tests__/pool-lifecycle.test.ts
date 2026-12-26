@@ -140,6 +140,50 @@ describe("BridgePool lifecycle", () => {
     }
   });
 
+  test("looking a project up does not keep it alive", async () => {
+    const pool = new BridgePool("/fake/aft", { idleTimeoutMs: 1000 });
+    try {
+      const bridge = pool.getBridge("/project/only-looked-at");
+      const internals = bridge as unknown as {
+        isAlive(): boolean;
+        shutdown(): Promise<void>;
+      };
+      internals.isAlive = () => true;
+      internals.shutdown = async () => {};
+      const { bridges } = pool as unknown as { bridges: Map<string, { lastUsed: number }> };
+      for (const entry of bridges.values()) entry.lastUsed = 0;
+
+      expect(pool.getActiveBridgeForRoot("/project/only-looked-at")).toBe(bridge);
+      (pool as unknown as { cleanup(): void }).cleanup();
+
+      expect(pool.size).toBe(0);
+    } finally {
+      await pool.shutdown();
+    }
+  });
+
+  test("the idle time starts when the work ends", async () => {
+    const pool = new BridgePool("/fake/aft", { idleTimeoutMs: 60_000 });
+    try {
+      const bridge = pool.getBridge("/project/long-command");
+      const { pending } = bridge as unknown as { pending: Map<string, unknown> };
+      const internals = pool as unknown as {
+        bridges: Map<string, { lastUsed: number }>;
+        cleanup(): void;
+      };
+      pending.set("1", {});
+      for (const entry of internals.bridges.values()) entry.lastUsed = 0;
+      internals.cleanup();
+
+      pending.clear();
+      internals.cleanup();
+
+      expect(pool.size).toBe(1);
+    } finally {
+      await pool.shutdown();
+    }
+  });
+
   test("cleanup skips outstanding background tasks until completion and idle timeout", async () => {
     const pool = new BridgePool("/fake/aft", { idleTimeoutMs: 10 });
     try {
@@ -207,6 +251,7 @@ describe("BridgePool lifecycle", () => {
           reason: "task_exit",
         }),
       );
+      for (const entry of internals.bridges.values()) entry.lastUsed = 0;
       internals.cleanup();
       expect(pool.size).toBe(0);
     } finally {
