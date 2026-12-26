@@ -116,6 +116,7 @@ test-vectors/** -text
 # App view templates are served as-is and their canonical bytes are pinned by
 # sha256 in tests and in Occipital's checker, so they must stay LF on every
 # platform (Windows autocrlf would otherwise serve and hash CRLF bytes).
+# The served.json generator also compares its output byte for byte.
 crates/aft-subc/src/subc/tool_views/*.ui text eol=lf
 crates/aft-subc/src/subc/tool_views/*.json text eol=lf
 crates/aft-subc/src/subc/tool_views/read_side/*.ui text eol=lf

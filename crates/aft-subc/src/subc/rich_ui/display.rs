@@ -705,7 +705,6 @@ fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bo
         .read_side
         .as_ref()
         .map(capture::ReadSideRecord::schema);
-    let shipped_view;
     let schema = if let Some(schema) = read_side_schema.as_ref() {
         schema
     } else {
@@ -713,8 +712,7 @@ fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bo
             count(EmitUnknownView);
             return false;
         };
-        shipped_view = view;
-        &shipped_view.record_schema
+        &view.record_schema
     };
     snapshots.retain(|(kind, body)| {
         let Some(map) = body.as_object() else {

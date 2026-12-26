@@ -187,7 +187,7 @@ async fn assert_publications(storage: &Path) {
     // The fixture admits directly without waking the sender. Wait for its
     // startup scan so the real publisher below controls the only outbox use.
     rich_ui::display::wait_for_empty_outbox_scan_for_test().await;
-    let pin = tool_views::SHIPPED.first_key_value().unwrap().0;
+    let pin = tool_views::legacy_pins().next().unwrap();
     let (id, expected) = rich_ui::display::with_outbox(|outbox| {
         let now = Instant::now();
         assert!(outbox.admit(

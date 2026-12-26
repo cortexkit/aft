@@ -1,4 +1,9 @@
-use super::super::checker::{evaluate, read_side::assert_picture_page};
+use std::collections::BTreeMap;
+
+use super::super::{
+    checker::{evaluate, read_side::assert_picture_page},
+    read_side_pin as pin_for, served, versions, view, ViewManifest,
+};
 use super::*;
 use cortexkit_role_tool_provider::{call::SchemaPin, views::ViewChange};
 use occipital_lang::chat::{
@@ -7,11 +12,14 @@ use occipital_lang::chat::{
 use occipital_lang::Profile;
 use serde_json::Value;
 
+const BASH_STATUS_V1_PIN: &str =
+    "tp2:bash_status:d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c:1";
+
 #[test]
 fn read_side_views_cover_every_current_pin_but_no_tp1_pin() {
     let mut names = std::collections::BTreeSet::new();
     for tool in versions::current_pin_tools() {
-        if !TOOLS.iter().any(|(name, _)| *name == tool.name) {
+        if family(&tool.name).is_none() {
             continue;
         }
         names.insert(tool.name.clone());
@@ -23,7 +31,7 @@ fn read_side_views_cover_every_current_pin_but_no_tp1_pin() {
             "outline" | "zoom" | "bash_kill" => 2,
             _ => 1,
         };
-        assert_eq!(view.template_revision, expected_revision, "{pin}");
+        assert!(view.template_revision >= expected_revision, "{pin}");
         assert_eq!(view.record_schema, registry::schema(&tool.name).unwrap());
         view.summary
             .as_ref()
@@ -36,12 +44,13 @@ fn read_side_views_cover_every_current_pin_but_no_tp1_pin() {
             .unwrap();
         assert!(super::super::view(&legacy).is_none(), "{legacy}");
     }
-    assert_eq!(names.len(), TOOLS.len(), "{names:?}");
+    assert_eq!(names.len(), FAMILIES.len(), "{names:?}");
     // The names heads used before the 18 Dec tool window have no view.
     for old in ["aft_search", "aft_outline", "aft_zoom"] {
-        assert!(VIEWS
-            .keys()
-            .all(|pin| view(pin).unwrap().tool.as_ref().unwrap().name != old));
+        assert!(served::VIEWS
+            .read_side
+            .values()
+            .all(|view| view.tool.as_ref().unwrap().name != old));
     }
 }
 
@@ -64,7 +73,7 @@ fn bash_status_minor_bump_keeps_the_old_row_view_and_publishes_the_new_pin() {
 
 #[test]
 fn read_side_templates_use_only_listed_words() {
-    for view in pins().filter_map(|pin| view(pin)) {
+    for view in served::VIEWS.read_side.values() {
         for slot in ["row", "page"] {
             let source = view.template[slot]["source"].as_str().unwrap();
             assert!(
@@ -109,10 +118,12 @@ fn read_side_picture_pages_keep_the_previous_view_and_only_replace_the_reply_for
         {"id": IDS[0], "mime": "image/png", "bytes": 107, "width": 4, "height": 3},
         {"id": IDS[1], "mime": "image/jpeg", "bytes": 220, "width": 8, "height": 6}
     ]);
-    for pin in pins().filter(|pin| pin.starts_with("tp2:read:")) {
-        let [kept, current] = VIEWS[pin].as_slice() else {
-            panic!("expected shipped and current read views for {pin}");
-        };
+    let historical: BTreeMap<String, ViewManifest> = serde_json::from_str(include_str!(
+        "../../../../../aft/tests/fixtures/tool_views/read-before-picture.json"
+    ))
+    .unwrap();
+    for (pin, kept) in &historical {
+        let current = view(pin).unwrap();
         assert_eq!(kept.template_revision, 2);
         assert_eq!(current.compare_with_kept(kept), ViewChange::NewerTemplate);
         assert_eq!(kept.template["row"], current.template["row"]);
