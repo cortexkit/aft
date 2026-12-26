@@ -26,17 +26,17 @@ use aft_index::list_surfaces::grep::{
 use aft_index::list_surfaces::inspect::build_inspect_envelope;
 use aft_index::list_surfaces::outline::build_outline_files_envelope;
 use aft_index::list_surfaces::search::attach_projected_search_envelope;
-use aft_index::list_surfaces::{ExclusionEntry, ReasonKind, EXCLUSIONS, LIST_SURFACES};
+use aft_index::list_surfaces::{ReasonKind, LIST_SURFACES};
 
-#[path = "../list_envelope/test_source_exclusions.rs"]
-mod test_source_exclusions;
 use aft::ndjson_text::build_ndjson_text;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext, OutlineMode};
 use aft_base::list_envelope::skipped_files_envelope;
 use serde_json::{json, Map, Value};
 
-use crate::list_cut_item::{contains_cut_primitive, extract_item_name};
+pub use crate::list_cut_guard::{
+    discover_list_cutting_sites, resolve_cut, validate_discovered_cuts, DiscoveredCut,
+};
 
 fn fixture_search_envelope(
     shown: usize,
@@ -2724,202 +2724,6 @@ pub fn validate_renderer_call_sites(
         ));
     }
     errors
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiscoveredCut {
-    pub file: String,
-    pub line: usize,
-    pub enclosing_item: String,
-    pub primitive: &'static str,
-    pub snippet: String,
-}
-
-pub(super) fn enclosing_item(lines: &[&str], target: usize) -> String {
-    (0..=target)
-        .rev()
-        .find_map(|index| extract_item_name(lines[index]))
-        .unwrap_or_else(|| "<file_root>".to_string())
-}
-
-pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
-    let tools_dir = manifest_path("../aft-tools/src");
-    let engine_dir = manifest_path("../aft-engine/src");
-    let subc_dir = manifest_path("../aft-subc/src");
-    let parse_dir = manifest_path("../aft-parse/src");
-    let compress_dir = manifest_path("../aft-compress/src");
-    let shell_dir = manifest_path("../aft-shell/src");
-    let index_dir = manifest_path("../aft-index/src");
-    let edit_dir = manifest_path("../aft-edit/src");
-    let inspect_dir = manifest_path("../aft-inspect/src");
-    let mut paths = collect_rs_files(&tools_dir.join("commands"));
-    paths.extend(collect_rs_files(&index_dir.join("search_state")));
-    paths.extend(collect_rs_files(&index_dir.join("search_index")));
-    paths.push(index_dir.join("data_layer/callgraph_store_adapter.rs"));
-    paths.push(shell_dir.join("bash_background/scoped_tasks.rs"));
-    paths.push(shell_dir.join("bash_changed_files.rs"));
-    paths.push(tools_dir.join("run_tool_call.rs"));
-    paths.push(tools_dir.join("subc_format.rs"));
-    paths.push(tools_dir.join("tool_output.rs"));
-    paths.push(shell_dir.join("output_store.rs"));
-    paths.push(edit_dir.join("file_read_exact.rs"));
-    paths.push(inspect_dir.join("inspect/scoped_diagnostics_sweep.rs"));
-    paths.push(subc_dir.join("subc/bind_log.rs"));
-    paths.push(subc_dir.join("subc/diagnostics_findings.rs"));
-    paths.push(engine_dir.join("runtime_drain.rs"));
-    paths.push(parse_dir.join("parser/todo_markers.rs"));
-    paths.push(parse_dir.join("parser/dead_code_facts.rs"));
-    paths.push(shell_dir.join("bash_permissions/scan.rs"));
-    paths.extend(collect_rs_files(&compress_dir.join("compress")));
-    let primitives = [
-        "budget.exhausted()",
-        ".take(",
-        "truncate(",
-        "size >= BODY_LIMIT",
-        "DEFAULT_MAX_RESULTS",
-        "HUB_SUMMARY_LIMIT",
-        "TRACE_TO_EXPANSION_BUDGET",
-        "IMPACT_EXPANSION_BUDGET",
-        "TRACE_TO_RETAINED_PATH_LIMIT",
-        "walk_truncated",
-        "skipped_foreign_mounts",
-        "collection_truncated",
-        "MAX_DISPLAY_",
-        "MAX_CWD_PATHS",
-    ];
-    let mut discovered = Vec::new();
-    for path in paths {
-        let source =
-            fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-        let file = registry_file_key(
-            path.strip_prefix(&tools_dir)
-                .or_else(|_| path.strip_prefix(&engine_dir))
-                .or_else(|_| path.strip_prefix(&subc_dir))
-                .or_else(|_| path.strip_prefix(&parse_dir))
-                .or_else(|_| path.strip_prefix(&shell_dir))
-                .or_else(|_| path.strip_prefix(&index_dir))
-                .or_else(|_| path.strip_prefix(&edit_dir))
-                .or_else(|_| path.strip_prefix(&inspect_dir))
-                .or_else(|_| path.strip_prefix(&compress_dir))
-                .unwrap_or(&path),
-        );
-        let lines = source.lines().collect::<Vec<_>>();
-        for (index, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
-            // These limits defer index maintenance rather than shorten a reply.
-            // Scan their explicit budget checks; this file's other maintenance
-            // limits do not govern lists returned to callers.
-            if file == "runtime_drain.rs" && !trimmed.contains("budget.exhausted()") {
-                continue;
-            }
-            if trimmed.starts_with("//") || trimmed.starts_with('*') {
-                continue;
-            }
-            if let Some(primitive) = primitives
-                .iter()
-                .find(|primitive| contains_cut_primitive(trimmed, primitive))
-            {
-                discovered.push(DiscoveredCut {
-                    file: file.clone(),
-                    line: index + 1,
-                    enclosing_item: enclosing_item(&lines, index),
-                    primitive,
-                    snippet: trimmed.to_string(),
-                });
-            }
-        }
-    }
-    discovered
-}
-
-fn surface_matches_file(command: &str, file: &str) -> bool {
-    match command {
-        "grep" => file == "commands/grep.rs" || file == "subc_format.rs",
-        "glob" => file == "commands/glob.rs" || file == "subc_format.rs",
-        "conflicts" => file == "commands/conflicts/render.rs",
-        "callgraph" => file == "data_layer/callgraph_store_adapter.rs" || file == "subc_format.rs",
-        "search" => {
-            file == "commands/semantic_search/mod.rs"
-                || file == "commands/semantic_search/exact_lane.rs"
-                || file == "commands/semantic_search/exact_lane/fallback_files.rs"
-                || file == "search_state/request_files.rs"
-                || file == "commands/semantic_search/external_exact.rs"
-                || file == "commands/semantic_search/paging.rs"
-                || file == "commands/semantic_search/regex_route.rs"
-                || file == "commands/parent_query/engine.rs"
-                || file == "subc_format.rs"
-        }
-        "read" => file == "commands/read.rs" || file == "subc_format.rs",
-        "outline" => file == "commands/outline.rs" || file == "subc_format.rs",
-        "inspect" => {
-            file == "commands/inspect.rs"
-                || file.starts_with("commands/inspect/")
-                || file == "subc_format.rs"
-        }
-        "bash" => {
-            file == "bash_changed_files.rs"
-                || file.starts_with("compress/")
-                || file == "commands/bash.rs"
-                || file == "subc_format.rs"
-        }
-        _ => false,
-    }
-}
-
-pub fn resolve_cut(site: &DiscoveredCut) -> Result<&'static str, String> {
-    for surface in LIST_SURFACES {
-        if surface_matches_file(surface.command, &site.file)
-            && surface.reasons.iter().any(|reason| {
-                reason
-                    .predicate_name
-                    .split(',')
-                    .map(str::trim)
-                    .any(|predicate| predicate == site.enclosing_item)
-            })
-        {
-            return Ok(surface.list_id);
-        }
-    }
-    for exclusion in EXCLUSIONS.iter().chain(test_source_exclusions::TEST_ONLY) {
-        if (site.file == exclusion.file || site.file.ends_with(exclusion.file))
-            && exclusion
-                .enclosing_item
-                .split(',')
-                .map(str::trim)
-                .any(|item| item == site.enclosing_item)
-        {
-            if exclusion.reason.trim().is_empty() {
-                return Err(format!(
-                    "exclusion for '{}:{}' has an empty reason",
-                    exclusion.file, exclusion.enclosing_item
-                ));
-            }
-            return Ok(exclusion.location_or_primitive);
-        }
-    }
-    Err(format!(
-        "unregistered list-cutting site at {}:{}: primitive '{}' in item '{}'",
-        site.file, site.line, site.primitive, site.enclosing_item
-    ))
-}
-
-pub fn validate_discovered_cuts(cuts: &[DiscoveredCut]) -> Vec<String> {
-    cuts.iter()
-        .filter_map(|cut| resolve_cut(cut).err())
-        .collect()
-}
-
-pub fn validate_exclusion_reasons(exclusions: &[ExclusionEntry]) -> Vec<String> {
-    exclusions
-        .iter()
-        .filter(|entry| entry.reason.trim().is_empty())
-        .map(|entry| {
-            format!(
-                "exclusion for '{}:{}' has an empty reason",
-                entry.file, entry.enclosing_item
-            )
-        })
-        .collect()
 }
 
 pub fn canonical_hub_trigger(count: usize) -> bool {

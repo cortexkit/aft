@@ -121,6 +121,7 @@ pub mod log_ctx;
 pub mod log_redact;
 pub mod logging;
 pub mod lsp_install_state;
+pub mod managed_lsp;
 pub mod memory;
 pub mod memory_profile;
 pub mod registration;

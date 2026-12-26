@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use aft_base::managed_lsp as managed;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Platform {
     Linux,
@@ -267,7 +269,7 @@ impl ServerSpec {
 }
 
 macro_rules! npm {
-    ($id:literal, $package:literal, $bin:literal, $exts:expr, $markers:expr, $deps:expr, $major:expr) => {
+    ($id:expr, $package:literal, $bin:literal, $exts:expr, $markers:expr, $deps:expr, $major:expr) => {
         ServerSpec {
             id: $id,
             binary: $bin,
@@ -283,7 +285,7 @@ macro_rules! npm {
 }
 
 macro_rules! github {
-    ($id:literal, $repo:literal, $bin:literal, $exts:expr, $markers:expr, $layout:ident, $rule:ident) => {
+    ($id:expr, $repo:literal, $bin:literal, $exts:expr, $markers:expr, $layout:ident, $rule:ident) => {
         ServerSpec {
             id: $id,
             binary: $bin,
@@ -300,72 +302,71 @@ macro_rules! github {
     };
 }
 
-const JS_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
 const JS_MARKERS: &[&str] = &["tsconfig.json", "jsconfig.json", "package.json"];
 
 /// Discovery order: npm, then GitHub. Publication moves the SDK to the front
 /// so the SDK lookup doesn't find a server package's private copy first.
 pub static SERVERS: &[ServerSpec] = &[
     npm!(
-        "typescript",
+        managed::TYPESCRIPT.id,
         "typescript-language-server",
         "typescript-language-server",
-        JS_EXTENSIONS,
+        managed::TYPESCRIPT.extensions,
         JS_MARKERS,
         &[],
         None
     ),
     // The fallback supplies lib/tsserver.js, which TypeScript 7 no longer ships.
     npm!(
-        "typescript-sdk",
+        managed::TYPESCRIPT_SDK_ID,
         "typescript",
         "tsserver",
-        JS_EXTENSIONS,
+        managed::TYPESCRIPT.extensions,
         JS_MARKERS,
         &[],
         Some(5)
     ),
     npm!(
-        "python",
+        managed::PYTHON.id,
         "pyright",
         "pyright-langserver",
-        &["py", "pyi"],
+        managed::PYTHON.extensions,
         &["pyproject.toml", "pyrightconfig.json", "requirements.txt"],
         &[],
         None
     ),
     npm!(
-        "yaml",
+        managed::YAML.id,
         "yaml-language-server",
         "yaml-language-server",
-        &["yaml", "yml"],
+        managed::YAML.extensions,
         &[],
         &[],
         None
     ),
     npm!(
-        "bash",
+        managed::BASH.id,
         "bash-language-server",
         "bash-language-server",
-        &["sh", "bash", "zsh"],
+        managed::BASH.extensions,
         &[],
         &[],
         None
     ),
     npm!(
-        "dockerfile",
+        managed::DOCKERFILE.id,
         "dockerfile-language-server-nodejs",
         "docker-langserver",
-        &["dockerfile"],
+        managed::DOCKERFILE.extensions,
         &["Dockerfile", "dockerfile"],
         &[],
         None
     ),
     npm!(
-        "vue",
+        managed::VUE.id,
         "@vue/language-server",
         "vue-language-server",
-        &["vue"],
+        managed::VUE.extensions,
         &[
             "vue.config.js",
             "vue.config.mjs",
@@ -379,10 +380,10 @@ pub static SERVERS: &[ServerSpec] = &[
         None
     ),
     npm!(
-        "astro",
+        managed::ASTRO.id,
         "@astrojs/language-server",
         "astro-ls",
-        &["astro"],
+        managed::ASTRO.extensions,
         &[
             "astro.config.js",
             "astro.config.mjs",
@@ -393,10 +394,10 @@ pub static SERVERS: &[ServerSpec] = &[
         None
     ),
     npm!(
-        "svelte",
+        managed::SVELTE.id,
         "svelte-language-server",
         "svelteserver",
-        &["svelte"],
+        managed::SVELTE.extensions,
         &[
             "svelte.config.js",
             "svelte.config.mjs",
@@ -407,64 +408,64 @@ pub static SERVERS: &[ServerSpec] = &[
         None
     ),
     npm!(
-        "php-intelephense",
+        managed::PHP.id,
         "intelephense",
         "intelephense",
-        &["php"],
+        managed::PHP.extensions,
         &[],
         &[],
         None
     ),
     npm!(
-        "biome",
+        managed::BIOME.id,
         "@biomejs/biome",
         "biome",
-        &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json", "jsonc"],
+        managed::BIOME.extensions,
         &["biome.json", "biome.jsonc"],
         &[],
         None
     ),
     github!(
-        "clangd",
+        managed::CLANGD.id,
         "clangd/clangd",
         "clangd",
-        &["c", "c++", "cc", "cpp", "cxx", "h", "h++", "hpp", "hh", "hxx"],
+        managed::CLANGD.extensions,
         &["compile_commands.json", "compile_flags.txt", ".clangd"],
         Distribution,
         Clangd
     ),
     github!(
-        "lua-ls",
+        managed::LUA.id,
         "LuaLS/lua-language-server",
         "lua-language-server",
-        &["lua"],
+        managed::LUA.extensions,
         &[".luarc.json", ".luarc.jsonc", ".stylua.toml", "stylua.toml"],
         Distribution,
         LuaLs
     ),
     github!(
-        "zls",
+        managed::ZLS.id,
         "zigtools/zls",
         "zls",
-        &["zig", "zon"],
+        managed::ZLS.extensions,
         &["build.zig"],
         Standalone,
         Zls
     ),
     github!(
-        "tinymist",
+        managed::TINYMIST.id,
         "Myriad-Dreamin/tinymist",
         "tinymist",
-        &["typ", "typc"],
+        managed::TINYMIST.extensions,
         &["typst.toml"],
         Standalone,
         Tinymist
     ),
     github!(
-        "texlab",
+        managed::TEXLAB.id,
         "latex-lsp/texlab",
         "texlab",
-        &["tex", "bib"],
+        managed::TEXLAB.extensions,
         &[".latexmkrc", "latexmkrc", ".texlabroot", "texlabroot"],
         Standalone,
         Texlab

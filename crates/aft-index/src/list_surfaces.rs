@@ -471,7 +471,8 @@ pub struct ExclusionEntry {
     pub reason: &'static str,
 }
 
-/// Exclusions from the registry-free discovery scan with non-empty written reasons.
+/// Historical inventory of internal bounds and exemptions. The source guards
+/// use their own exact counted sites; no entry in this inventory exempts a cut.
 pub static EXCLUSIONS: &[ExclusionEntry] = &[
     ExclusionEntry {
         file: "inspect/scoped_diagnostics_sweep.rs",

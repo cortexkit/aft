@@ -50,6 +50,11 @@ pub struct CorpusRow {
     pub manifest: Vec<ManifestEntrySpec>,
     #[serde(default)]
     pub workdir: String,
+    /// Omitted for ordinary Bash fixtures. Setting this requests tagged reads;
+    /// true registers the session's edit slot and false leaves it unavailable.
+    pub hashline: Option<bool>,
+    #[serde(default)]
+    pub tagged_lines: Vec<usize>,
 }
 
 fn default_characterization_mode() -> String {
@@ -381,6 +386,12 @@ pub fn validate_corpus(corpus: &Corpus) -> Result<(), String> {
         }
         if row.workdir.starts_with('/') || row.workdir.contains("..") {
             return Err(format!("row {} workdir must be root-relative", row.id));
+        }
+        if (row.hashline == Some(true)) != !row.tagged_lines.is_empty() {
+            return Err(format!(
+                "row {} must declare tagged lines exactly when Hashline is registered",
+                row.id
+            ));
         }
     }
 

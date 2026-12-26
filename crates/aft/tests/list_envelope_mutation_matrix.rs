@@ -177,6 +177,7 @@ fn emitting_a_top_level_list_envelope_fails_the_recursive_key_assertion() {
 fn adding_an_unregistered_capped_array_fails_registry_free_discovery() {
     let mut discovered = discover_list_cutting_sites();
     discovered.push(DiscoveredCut {
+        crate_name: "aft-tools",
         file: "commands/extract.rs".to_string(),
         line: 123,
         enclosing_item: "unregistered_capped_array".to_string(),

@@ -14,8 +14,8 @@ use aft_engine::config_live::{self, ConfigSources, ReloadOutcome};
 use aft_engine::config_resolve::{resolve_config_onto_with_diagnostics_for_mode, ConfigMode};
 use aft_engine::context::{App, AppContext};
 use aft_engine::harness::Harness;
-use aft_engine::lsp::manager::{ensure_file_open_unlocked, LspManager};
-use aft_engine::lsp::registry::resolve_lsp_binary;
+use aft_engine::lsp::manager::{ensure_file_open_unlocked, language_id_for_path, LspManager};
+use aft_engine::lsp::registry::{resolve_lsp_binary, servers_for_file};
 use aft_engine::test_bridge::test_storage::with_isolated_context;
 use aft_engine::{LspInstallerInputs, NpmCandidate};
 use aft_lsp_install::cache_paths::CachePaths;
@@ -277,6 +277,61 @@ fn installer_acceptance_auto_install_off_resolves_only_valid_caches() {
     assert!(!fixture.paths.package("bash-language-server").exists());
     assert!(!fixture.cache.join("last-lsp-autoinstall.json").exists());
     assert!(!fixture.paths.package(TLS).join("install-args").exists());
+}
+
+#[test]
+fn installer_acceptance_typescript_module_extensions_match_direct_selection() {
+    let fixture = Fixture::new();
+    let capture = fixture
+        .root
+        .with_file_name("tool")
+        .join("capture-initialize.py");
+    write_executable(&capture, CAPTURE_INITIALIZE.as_bytes()).unwrap();
+    let mts = fixture.root.join("app.mts");
+    put(&mts, "export const answer = 42;\n");
+    let (ctx, ticket) = fixture.bind(json!({
+        "disabled": ["biome", "oxlint"],
+        "versions": { "typescript-language-server": "4.3.4", "typescript": "5.9.3" },
+    }));
+    let state = fixture.app.installer_state();
+    let snapshot = await_bind(&state, &ticket);
+    assert!(snapshot.folders.contains(&fixture.paths.npm_bin(TLS)));
+    assert!(snapshot.folders.contains(&fixture.paths.npm_bin(SDK)));
+
+    let config = ctx.config();
+    assert!(servers_for_file(&mts, &config)
+        .iter()
+        .any(|server| server.kind.id_str() == "typescript"));
+
+    put(&fixture.root.join("tsconfig.json"), "{}");
+    let native = fixture.root.join("next");
+    put(
+        &native.join("node_modules/typescript/package.json"),
+        r#"{"version":"7.0.2"}"#,
+    );
+    for (root, id) in [
+        (&fixture.root, "typescript"),
+        (&native, "typescript-native"),
+    ] {
+        for ext in ["ts", "mts", "cts"] {
+            let file = root.join(format!("module.{ext}"));
+            put(&file, "export {};\n");
+            let servers = servers_for_file(&file, &config);
+            let server = servers
+                .iter()
+                .find(|server| server.kind.id_str() == id)
+                .unwrap_or_else(|| panic!("{} did not select {id}: {servers:?}", file.display()));
+            assert_eq!(
+                server.workspace_root_for_file_with_project_root(&file, Some(&fixture.root)),
+                Some(fixture.root.clone())
+            );
+            assert_eq!(
+                language_id_for_path(&file, None),
+                "typescript",
+                "{id} .{ext}"
+            );
+        }
+    }
 }
 
 #[test]

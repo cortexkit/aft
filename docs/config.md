@@ -1291,7 +1291,7 @@ use the ids:
 
 | Id | Server | Languages | Binary |
 |---|---|---|---|
-| `typescript` | TypeScript Language Server | `.ts .tsx .js .jsx .mjs .cjs` | `typescript-language-server` |
+| `typescript` | TypeScript Language Server | `.ts .tsx .js .jsx .mjs .cjs .mts .cts` | `typescript-language-server` |
 | `typescript-native` | TypeScript 7 and later (see below) | the same as `typescript` | `tsc --lsp --stdio` |
 | `python` | Pyright | `.py .pyi` | `pyright-langserver` |
 | `rust` | rust-analyzer | `.rs` | `rust-analyzer` |

@@ -337,6 +337,39 @@ mod tests {
     }
 
     #[test]
+    fn managed_lsp_discovery_extensions_match_builtin_registry() {
+        use aft_base::managed_lsp::{TYPESCRIPT, TYPESCRIPT_SDK_ID};
+        use aft_lsp_install::tables::SERVERS;
+        use std::collections::BTreeSet;
+
+        let builtins = crate::lsp::registry::builtin_servers();
+        for managed in SERVERS {
+            let id = if managed.id == TYPESCRIPT_SDK_ID {
+                assert!(builtins
+                    .iter()
+                    .all(|server| server.kind.id_str() != TYPESCRIPT_SDK_ID));
+                TYPESCRIPT.id
+            } else {
+                managed.id
+            };
+            let server = builtins
+                .iter()
+                .find(|server| server.kind.id_str() == id)
+                .unwrap_or_else(|| panic!("{} has no built-in server", managed.id));
+            assert_eq!(
+                managed.extensions.iter().copied().collect::<BTreeSet<_>>(),
+                server
+                    .extensions
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>(),
+                "{}",
+                managed.id,
+            );
+        }
+    }
+
+    #[test]
     fn app_installer_retries_peer_stamp_and_exempts_own_followup() {
         let cache = tempfile::tempdir().unwrap();
         let ts = tempfile::tempdir().unwrap();
