@@ -85,6 +85,7 @@ crates/aft/tests/fixtures/ssh-version/** -text
 crates/aft-net/tests/fixtures/sealed-text-v1.1/** -text
 crates/aft-net/tests/fixtures/secret/secret-use-fleet-v1-pretag/** -text
 crates/aft-net/tests/fixtures/secret/secret-use-reason-v1.1/** -text
+crates/aft-net/tests/fixtures/secret/secret-card-day-v1/** -text
 crates/aft-net/tests/fixtures/secret_rule_port_v1/** -text
 # Store-diet parity compares raw golden bytes and hashes source-derived facts.
 # Preserve fixture/oracle blobs verbatim even with Windows core.autocrlf=true;
