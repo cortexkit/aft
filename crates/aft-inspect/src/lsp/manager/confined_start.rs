@@ -35,6 +35,15 @@ pub(super) fn outside(
     }
 }
 
+/// The error of a server that ended or gave no answer during its start.
+/// Under a sandbox, the sandbox may be the cause, so the reason names it.
+pub(super) fn not_ready(confined: Option<&Confined>, name: &str, reason: String) -> LspError {
+    LspError::ServerNotReady(match confined {
+        Some(confined) if confined.excluded.is_none() => sandbox_reason(name, &reason),
+        _ => reason,
+    })
+}
+
 impl Confined {
     pub(super) fn new(caller: ServerStart, folders: &[PathBuf]) -> Option<Self> {
         let ServerStart::Confined(sandbox) = caller else {
@@ -107,15 +116,6 @@ impl Confined {
                 isolate_rust_build_dir(env, root, options, Some(self.sandbox.as_ref()));
             }
         }
-    }
-
-    /// The error of a server that ended or gave no answer during its start.
-    /// Under a sandbox, the sandbox may be the cause, so the reason names it.
-    pub(super) fn not_ready(confined: Option<&Self>, name: &str, reason: String) -> LspError {
-        LspError::ServerNotReady(match confined {
-            Some(confined) if confined.excluded.is_none() => sandbox_reason(name, &reason),
-            _ => reason,
-        })
     }
 
     /// Put the server into the sandbox. An error stops the start; there is no
