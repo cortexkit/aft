@@ -3499,6 +3499,9 @@ pub mod tests {
         }
     }
 
+    // The test-support module is visible to the manifest scanner, but its
+    // synthetic probe sentences must not appear in the shipped allowlist.
+    #[cfg(test)]
     #[test]
     fn shared_format_child_probe() {
         if std::env::var_os("AFT_TEST_SHARED_LOG_CHILD").is_none() {
@@ -3584,6 +3587,7 @@ pub mod tests {
         assert!(!log.contains("unmistakable-test-password"), "{log}");
     }
 
+    #[cfg(test)]
     #[test]
     fn shared_format_capture_retains_the_sentence_and_fields() {
         let ((), lines) = capture_log_lines(|| {

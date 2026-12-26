@@ -2256,7 +2256,8 @@ async function runIssueFlow(argv: string[]): Promise<number> {
   const logResults = adapters.flatMap((adapter) => {
     const path = adapter.getLogFile();
     const { logText, errors, notice } = collectIssueLog(path, selectedSession);
-    const issuer = adapter.kind === "opencode" || adapter.kind === "pi" ? adapter.kind : undefined;
+    // OMP uses the Pi plugin, which binds native routes as `pi`.
+    const issuer = adapter.kind === "omp" ? "pi" : adapter.kind;
     const engine = collectIssueEngineLog(path, selectedSession, issuer);
     return [
       {

@@ -10881,7 +10881,7 @@ pub(in crate::subc) mod route_tests {
         let completed = trace
             .finish(now, now, now, reply.frame.body.len(), None)
             .expect("tool.catalog trace must have executor and writer timings");
-        assert_eq!(completed.session, "catalog-session");
+        assert_eq!(completed.session.id(), "catalog-session");
         assert!(warmup_still_pending);
         assert_eq!(executor.heavy_permits(), 1);
     }
