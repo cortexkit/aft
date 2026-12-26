@@ -547,3 +547,69 @@ fn grant_sources_schema28_preserves_rows_and_refuses_schema27_reader() {
         .execute("UPDATE access_grants SET source='invented'", [])
         .is_err());
 }
+
+/// Asked together, every scope has the holder it has when asked alone, in as
+/// many statements as the scopes need and without reading other scopes.
+#[test]
+fn holders_asked_together_match_the_ones_asked_alone() {
+    use crate::db::bash_tasks::query_plan_tests::{explain, record};
+    let (_dir, mut conn) = fixture();
+    let config = Config::default();
+    let scope = |name: &str, epoch, parent: Option<&ScopeKey>| {
+        register_scope(&conn, &key(name, epoch), parent, &config).unwrap();
+        key(name, epoch)
+    };
+    let mut asked = vec![key("head", 7), key("worker", 3)];
+    // Revived twice. As text, epoch 9 would come after epoch 10.
+    for (epoch, agent) in [(9, "agent-ninth"), (10, "agent-tenth")] {
+        let head = scope("head", epoch, None);
+        register_agent(&conn, &head, agent, true).unwrap();
+        asked.push(head);
+    }
+    // One parent as it registered, one whose own registration is missing, so
+    // that its newest one counts, and one that never registered.
+    for (name, parent) in [
+        ("exact", Some(key("head", 9))),
+        ("revived", Some(key("head", 8))),
+        ("orphan", Some(key("nobody", 1))),
+        ("parentless", None),
+    ] {
+        let worker = scope(name, 1, parent.as_ref());
+        register_worker(&conn, &worker).unwrap();
+        asked.push(worker);
+    }
+    let run = scope("run", 1, None);
+    register_agent(&conn, &run, "agent-run", false).unwrap();
+    let nameless = scope("nameless", 1, None);
+    register_agent(&conn, &nameless, "", true).unwrap();
+    asked.extend([run, nameless, scope("silent", 1, None), key("unknown", 1)]);
+    // Enough others to need a second statement.
+    for index in 0..SCOPES_PER_STATEMENT {
+        let head = scope(&format!("other-{index}"), 1, None);
+        register_agent(&conn, &head, &format!("agent-{index}"), true).unwrap();
+        asked.push(head);
+    }
+
+    let mut alone = HashMap::new();
+    for scope in &asked {
+        if let Some(holder) = holder_for_scope(&conn, scope).unwrap() {
+            alone.insert(scope.clone(), holder);
+        }
+    }
+    let (together, statements) = record(&mut conn, |conn| holders_for_scopes(conn, &asked));
+    let together = together.unwrap();
+    assert_eq!(together, alone);
+    assert_eq!(together.len(), asked.len() - 3);
+    let worker = |name: &str| together[&key(name, 1)].agent_id();
+    assert_eq!(worker("exact"), Some("agent-ninth"));
+    assert_eq!(worker("revived"), Some("agent-tenth"));
+    assert_eq!(worker("orphan"), None);
+    assert_eq!(statements.len(), 2);
+    for statement in &statements {
+        let plan = explain(&conn, &statement.sql);
+        for table in ["SEARCH a ", "SEARCH s ", "SEARCH h "] {
+            assert!(plan.contains(table), "{plan}");
+        }
+    }
+    assert!(holders_for_scopes(&conn, &[]).unwrap().is_empty());
+}

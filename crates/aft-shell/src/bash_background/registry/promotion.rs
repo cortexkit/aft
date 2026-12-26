@@ -35,14 +35,17 @@ impl BgTaskRegistry {
                     let conn = pool.lock().map_err(|_| "db mutex poisoned".to_owned())?;
                     let released =
                         ledger::release_held(&conn, key, scope, target, frame, source, |tx| {
-                            let changed = crate::db::bash_tasks::record_store_write(tx.execute(
-                                "UPDATE bash_tasks SET completion_delivered = 0,
+                            let changed = crate::db::bash_tasks::record_task_write(
+                                tx.execute(
+                                    "UPDATE bash_tasks SET completion_delivered = 0,
                                     metadata = json_set(metadata,
                                         '$.notify_on_completion', json('true'),
                                         '$.completion_delivered', json('false'))
                                  WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3",
-                                rusqlite::params![harness, session_id, task_id],
-                            ))?;
+                                    rusqlite::params![harness, session_id, task_id],
+                                ),
+                                task_id,
+                            )?;
                             if changed == 1 {
                                 Ok(())
                             } else {
@@ -139,11 +142,14 @@ impl BgTaskRegistry {
                     .flatten();
                 if let Some((harness, pool)) = row {
                     let conn = pool.lock().map_err(|_| "db mutex poisoned".to_string())?;
-                    crate::db::bash_tasks::record_store_write(conn.execute(
-                        "UPDATE bash_tasks SET completion_delivered = 0
+                    crate::db::bash_tasks::record_task_write(
+                        conn.execute(
+                            "UPDATE bash_tasks SET completion_delivered = 0
                          WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3",
-                        rusqlite::params![harness, session_id, task_id],
-                    ))
+                            rusqlite::params![harness, session_id, task_id],
+                        ),
+                        task_id,
+                    )
                     .map_err(|e| format!("failed to reset promoted task delivery: {e}"))?;
                 }
                 // SQLite is unlocked before taking task state. Keep the fence

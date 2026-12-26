@@ -110,7 +110,11 @@ fn operator_inventory_matches_the_whole_table_query() {
     let ids = operator_shell_row_ids(&conn, CUTOFF_MS as u64).unwrap();
     conn.execute("DELETE FROM bash_tasks WHERE rowid = ?1", [ids[1]])
         .unwrap();
-    let batch = bash_task_rows_by_rowid(&conn, &ids[..3]).unwrap();
+    let (rowids, batch): (Vec<_>, Vec<_>) = bash_task_rows_by_rowid(&conn, &ids[..3])
+        .unwrap()
+        .into_iter()
+        .unzip();
+    assert_eq!(rowids, [ids[0], ids[2]]);
     let mut survivors = task_ids(&expected)[..3].to_vec();
     survivors.remove(1);
     assert_eq!(task_ids(&batch), survivors);

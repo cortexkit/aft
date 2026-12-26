@@ -33,6 +33,8 @@ const SQL_EXCERPT_CHARS: usize = 160;
 /// `get_mut`), so swapping it in changes no locking behaviour.
 pub struct DbMutex {
     inner: Mutex<TrackedConnection>,
+    /// See [`DbMutex::identity`].
+    identity: u64,
     /// Uses of saved policies that storage maintenance still has to write.
     /// They sit beside the connection so that noting one never waits for it.
     policy_uses: super::remote_exec::PendingPolicyUses,
@@ -42,11 +44,19 @@ pub struct DbMutex {
 
 impl DbMutex {
     pub fn new(connection: TrackedConnection) -> Self {
+        static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
             inner: Mutex::new(connection),
+            identity: OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             policy_uses: Default::default(),
             ledger_swept: Default::default(),
         }
+    }
+
+    /// A number no other connection of this process has or gets. An address
+    /// can't tell two connections apart once the first one is closed.
+    pub fn identity(&self) -> u64 {
+        self.identity
     }
 
     pub(super) fn ledger_swept(&self) -> &super::call_ledger::SweptThrough {

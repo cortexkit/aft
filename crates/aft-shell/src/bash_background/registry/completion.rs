@@ -1113,12 +1113,15 @@ impl BgTaskRegistry {
             let Ok(conn) = pool.lock() else {
                 return;
             };
-            let _ = crate::db::bash_tasks::record_store_write(conn.execute(
-                "UPDATE bash_tasks SET completion_delivered = 1
+            let _ = crate::db::bash_tasks::record_task_write(
+                conn.execute(
+                    "UPDATE bash_tasks SET completion_delivered = 1
                  WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3
                    AND status IN ('completed', 'failed', 'killed', 'timed_out', 'fate_unknown')",
-                rusqlite::params![harness, session_id, task_id],
-            ));
+                    rusqlite::params![harness, session_id, task_id],
+                ),
+                task_id,
+            );
         });
     }
 
