@@ -504,6 +504,46 @@ fn audit2_temp_hard_links_cannot_bypass_outside_authorization() {
     assert_eq!(std::fs::read_to_string(source).unwrap(), "shared inode");
 }
 
+/// A read changes nothing, so its refusal names the way to read the file. The
+/// refusal of a write or a delete keeps its text.
+#[test]
+fn audit2_temp_refusal_of_a_read_does_not_speak_of_a_change() {
+    let f = Fixture::new();
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.txt");
+    let link = temp.path().join("alias.txt");
+    std::fs::write(&source, "shared inode").unwrap();
+    std::fs::hard_link(&source, &link).unwrap();
+    let database = temp.path().join("a.sqlite");
+    std::fs::write(&database, "").unwrap();
+    let _route = f.plugin();
+    let text = |response: crate::protocol::Response| {
+        assert_eq!(response.data["code"], "unsafe_temp_path");
+        response.data["message"].as_str().unwrap().to_owned()
+    };
+    let read = |path: &std::path::Path| {
+        text(
+            f.ctx
+                .validate_read_path("audit2", "audit-session", path)
+                .unwrap_err(),
+        )
+    };
+    let write = |path: &std::path::Path| text(f.ctx.validate_path("audit2", path).unwrap_err());
+
+    let refusal = read(&link);
+    assert!(
+        refusal.contains("does not open a file with more than one hard link"),
+        "{refusal}"
+    );
+    assert!(
+        refusal.ends_with("Make a copy in your scratch folder with cp, and read the copy."),
+        "{refusal}"
+    );
+    assert!(read(&database).contains("does not open SQLite files"));
+    assert!(write(&link).contains("does not change hard-linked files"));
+    assert!(write(&database).contains("does not change SQLite files"));
+}
+
 #[test]
 fn audit2_temp_roots_cannot_be_recursively_deleted() {
     let f = Fixture::new();

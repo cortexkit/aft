@@ -820,7 +820,7 @@ pub(super) fn denial_response(
         AccessDenial::UnsafeTemp(denial) => Response::error(
             req_id,
             "unsafe_temp_path",
-            denial.message(original, identity),
+            denial.message(original, identity, operation),
         ),
         AccessDenial::Floor => Response::error(
             req_id,

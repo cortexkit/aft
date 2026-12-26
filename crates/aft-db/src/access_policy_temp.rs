@@ -190,7 +190,15 @@ pub(crate) fn new(entry: &Path, reason: TempReason) -> Self {
     }
 }
 
-    pub fn message(&self, requested: &Path, canonical_requested: &Path) -> String {
+    /// The refusal of a read says how to go on, and it does not speak of a
+    /// change.
+    pub fn message(
+        &self,
+        requested: &Path,
+        canonical_requested: &Path,
+        operation: super::AccessOperation,
+    ) -> String {
+        let read = operation == super::AccessOperation::Read;
         let folder = requested.display();
         // Checks use canonical paths; render descendants under the caller's spelling.
         let rendered_entry = match self.entry.strip_prefix(canonical_requested) {
@@ -201,6 +209,8 @@ pub(crate) fn new(entry: &Path, reason: TempReason) -> Self {
         };
         let entry = rendered_entry.display();
         match self.reason {
+            TempReason::SqliteFile if read => format!("temporary path '{folder}' contains a SQLite file ('{entry}'); AFT does not open SQLite files under the temporary directory, because they can be another program's live database"),
+            TempReason::HardLink if read => format!("temporary path '{folder}' contains a file with more than one hard link ('{entry}'); AFT does not open a file with more than one hard link under the temporary directory, because another link can be outside it. Make a copy in your scratch folder with cp, and read the copy."),
             TempReason::SqliteFile => format!("temporary path '{folder}' contains a SQLite file ('{entry}'); AFT does not change SQLite files under the temporary directory, because they can be another program's live database"),
             TempReason::HardLink => format!("temporary path '{folder}' contains a file with more than one hard link ('{entry}'); AFT does not change hard-linked files under the temporary directory, because another link can be outside it"),
             TempReason::OtherSessionScratch => format!("temporary path '{folder}' is another session's scratch folder; AFT changes only this session's scratch folders"),
@@ -400,7 +410,11 @@ mod tests {
     fn temp_denial_message_keeps_entry_outside_canonical_request() {
         let denial = TempDenial::new(Path::new("outside/file.sqlite"), TempReason::SqliteFile);
         assert_eq!(
-            denial.message(Path::new("caller/folder"), Path::new("canonical/folder")),
+            denial.message(
+                Path::new("caller/folder"),
+                Path::new("canonical/folder"),
+                super::super::AccessOperation::Write,
+            ),
             "temporary path 'caller/folder' contains a SQLite file ('outside/file.sqlite'); AFT does not change SQLite files under the temporary directory, because they can be another program's live database"
         );
     }
