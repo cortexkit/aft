@@ -969,9 +969,15 @@ fn execute_mv(
         }
     };
 
-    if source_backup_id.is_none() && dest_backup_id.take().is_some() {
-        // The moved file is about to be the only copy. Undo must not remove it.
-        discard_mv_undo_entry(ctx, op_id, &mv.dest_canonical);
+    if source_backup_id.is_none() {
+        // The moved file is about to be the only copy. Undo must not remove it,
+        // nor put back a file that an earlier step removed there over it.
+        if dest_backup_id.take().is_some() {
+            discard_mv_undo_entry(ctx, op_id, &mv.dest_canonical);
+        } else if mv.dest_kind == MvDestinationKind::RemovedEarlier {
+            ctx.backups
+                .preserve_before_undo(ctx.session, op_id, &mv.dest_canonical);
+        }
     }
 
     // Recheck the source and destination while holding the file locks.

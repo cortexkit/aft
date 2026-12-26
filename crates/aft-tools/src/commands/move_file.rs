@@ -120,8 +120,11 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
 
     // Without a backup of the source (too large, or in the system's temporary
     // folder), the moved file is the only copy. Undo must not remove it, so
-    // the operation doesn't record its destination as created.
-    let destination_recorded = if backup_id.is_some() {
+    // the operation doesn't record its destination as created. Nor when only
+    // the case of the name changes: there, both names are the same file, and
+    // undo would delete it instead of restoring it.
+    let case_only = is_case_only_alias(&src_path, &dst_path);
+    let destination_recorded = if backup_id.is_some() && !case_only {
         ctx.backup().lock().snapshot_op_tombstone(
             req.session(),
             &op_id,
@@ -155,7 +158,7 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     // Move the file
-    let move_outcome = match if is_case_only_alias(&src_path, &dst_path) {
+    let move_outcome = match if case_only {
         rename_case_only(&src_path, &dst_path)
     } else {
         move_file_on_disk(&src_path, &dst_path)
