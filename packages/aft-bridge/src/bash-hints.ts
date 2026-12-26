@@ -61,7 +61,8 @@ export function bashDescriptionParts(
   const foreground: DescriptionPart[] = ["Commands run in the foreground and return inline."];
   if (options.background) {
     const worker = options.role === "worker";
-    const workerHandoff = " One that runs long moves to the background as a task that never wakes you.";
+    const workerHandoff =
+      " One that runs long moves to the background as a task that never wakes you.";
     foreground.push(
       worker
         ? options.catalogAwaitedWork

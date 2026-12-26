@@ -152,7 +152,9 @@ describe("Pi background notifications", () => {
     ]);
     const note = "Waiting in line doesn't use up the job's time limit.";
     expect(text.split("\n")).toContain(note);
-    expect(formatLongRunningReminder([{ ...local, remote_timing: { phase: "queued" } }])).not.toContain(note);
+    expect(
+      formatLongRunningReminder([{ ...local, remote_timing: { phase: "queued" } }]),
+    ).not.toContain(note);
   });
 
   test("a Shells stop names the person on the completion line", () => {

@@ -100,7 +100,9 @@ test("the long-running reminder shows remote time without changing local bullets
   ]);
   const note = "Waiting in line doesn't use up the job's time limit.";
   expect(text.split("\n")).toContain(note);
-  expect(formatLongRunningReminder([{ ...local, remote_timing: { phase: "queued" } }])).not.toContain(note);
+  expect(
+    formatLongRunningReminder([{ ...local, remote_timing: { phase: "queued" } }]),
+  ).not.toContain(note);
 });
 
 beforeEach(() => {
