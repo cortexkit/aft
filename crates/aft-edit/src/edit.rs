@@ -3015,6 +3015,8 @@ fn write_format_validate_impl(
             let _rollback_admission = after_syntax
                 .is_none()
                 .then(|| mutation::lock_files(&[path]));
+            // Taken before the comparison, so that a save after it is noticed too.
+            let seen = mutation::Version::without_content(path);
             let current = ObservedFinalText::read(path);
             if !final_text
                 .as_ref()
@@ -3030,17 +3032,26 @@ fn write_format_validate_impl(
                 false
             } else {
                 let _phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Write);
-                let rollback = atomic_write_source(path, original.as_bytes()).map_err(|e| {
-                    AftError::InvalidRequest {
-                        message: format!("failed to roll back invalid edit: {}", e),
+                match guarded::replace_seen(path, original.as_bytes(), &seen) {
+                    Ok(rollback) => {
+                        for warning in rollback.warnings {
+                            if !write_warnings.contains(&warning) {
+                                write_warnings.push(warning);
+                            }
+                        }
+                        true
                     }
-                })?;
-                for warning in rollback.warnings {
-                    if !write_warnings.contains(&warning) {
-                        write_warnings.push(warning);
+                    Err(ReplaceError::Changed(_)) => {
+                        final_text = ObservedFinalText::read(path);
+                        rollback_skipped_reason = Some("file_changed");
+                        false
+                    }
+                    Err(ReplaceError::Failed(error)) => {
+                        return Err(AftError::InvalidRequest {
+                            message: format!("failed to roll back invalid edit: {error}"),
+                        });
                     }
                 }
-                true
             }
         } else {
             false
