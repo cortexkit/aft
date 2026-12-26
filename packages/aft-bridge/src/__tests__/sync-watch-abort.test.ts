@@ -11,7 +11,8 @@ describe("sync-watch-abort", () => {
   });
 
   test("clearSyncWatchAbort clears the abort flag", () => {
-    const { clearSyncWatchAbort, isSyncWatchAborted, signalSyncWatchAbort } = createSyncWatchAbortStore();
+    const { clearSyncWatchAbort, isSyncWatchAborted, signalSyncWatchAbort } =
+      createSyncWatchAbortStore();
     signalSyncWatchAbort("session-1");
     expect(isSyncWatchAborted("session-1")).toBe(true);
     clearSyncWatchAbort("session-1");
