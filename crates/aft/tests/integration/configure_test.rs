@@ -427,7 +427,8 @@ fn configure_delivers_only_held_missing_lsp_warning_after_install_fails() {
     assert_eq!(failures.len(), 1, "{failures:#?}");
     let root = aft_base::path_identity::canonicalize_normalized(project.path());
     assert!(
-        failures[0].contains(&format!("root={:?}", root.to_string_lossy())),
+        // The log format escapes a backslash in a message once more.
+        failures[0].contains(&format!("root={:?}", root.to_string_lossy()).replace('\\', r"\\")),
         "{failures:#?}"
     );
     assert!(

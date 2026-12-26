@@ -572,13 +572,13 @@ fn cortexkit_data_walks_skip_protected_entries() {
             hits[0].to_string().contains("open.rs"),
             "{command}: {reply}"
         );
-        let skipped = reply["skipped_files"].as_array().unwrap();
+        // The request names neither, so the reply counts them without their names.
+        assert_eq!(
+            reply["closed_paths_left_out"]["count"], 2,
+            "{command}: {reply}"
+        );
         for name in ["caps.db", "token.rs"] {
-            assert!(
-                skipped.iter().any(|skip| skip["reason"] == "denied_floor"
-                    && skip["file"].as_str().unwrap().ends_with(name)),
-                "{command}: {reply}"
-            );
+            assert!(!reply.to_string().contains(name), "{command}: {reply}");
         }
     }
     let reply = f.send(json!({"command":"outline", "directory":module}));
