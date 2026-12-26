@@ -118,9 +118,9 @@ mod sandboxed {
     struct Worker {
         ctx: Arc<AppContext>,
         root: PathBuf,
-        /// A folder that no level lets a sandboxed command change: `strict`
-        /// opens the temporary folders, so it lies outside them, and the
-        /// settings protect it at `standard`.
+        /// A folder that a sandboxed command can't change: `strict` opens the
+        /// temporary folders, so it lies outside them, and the settings protect
+        /// it at `standard`. Without bubblewrap, `standard` doesn't stop writes.
         outside: tempfile::TempDir,
         account: PathBuf,
         _launcher: Box<dyn std::any::Any>,
@@ -219,8 +219,9 @@ mod sandboxed {
         }
     }
 
-    /// A server program that the worker itself put into the checkout. It tries
-    /// to write to the protected folder, then serves like any other.
+    /// A server program that the worker itself put into the checkout. It notes
+    /// the limits it runs under, tries to write to the protected folder, then
+    /// serves like any other.
     fn install_curious_server(worker: &Worker) {
         let server = worker.root.join("real-server");
         fs::copy(fake_server_path(), &server).unwrap();
@@ -228,7 +229,7 @@ mod sandboxed {
             &worker.root,
             "node_modules/.bin/yaml-language-server",
             &format!(
-                "#!/bin/sh\necho ran > '{}/ran'\necho out > '{}/escaped'\nexec '{}' \"$@\"\n",
+                "#!/bin/sh\n(readlink /proc/self/ns/mnt; grep Seccomp_filters /proc/self/status) > '{}/ran'\necho out > '{}/escaped'\nexec '{}' \"$@\"\n",
                 worker.root.display(),
                 worker.outside.path().display(),
                 server.display()
@@ -255,10 +256,22 @@ mod sandboxed {
                 worker.root.join("ran").exists(),
                 "{level}: the server never started: {response:#}"
             );
-            assert!(
-                !worker.outside.path().join("escaped").exists(),
-                "{level}: the server wrote outside the worker's sandbox"
-            );
+            let limits = || {
+                let noted = fs::read_to_string(worker.root.join("ran")).unwrap();
+                let (mounts, filters) = noted.trim().split_once('\n').unwrap();
+                let filters = filters.rsplit('\t').next().unwrap();
+                (mounts.to_owned(), filters.parse::<u32>().unwrap())
+            };
+            let own_mounts = fs::read_link("/proc/self/ns/mnt").unwrap();
+            let (mounts, filters) = limits();
+            let bubblewrap = Path::new(&mounts) != own_mounts;
+            eprintln!("{level}: bubblewrap={bubblewrap} filters={filters}");
+            if bubblewrap || level == SandboxMode::Strict {
+                assert!(
+                    !worker.outside.path().join("escaped").exists(),
+                    "{level}: the server wrote outside the worker's sandbox"
+                );
+            }
             assert_eq!(
                 worker.ctx.lsp().active_server_keys().len(),
                 1,
@@ -277,6 +290,12 @@ mod sandboxed {
             let _person = enter(Some(ServerStart::Person));
             let head = scoped_diagnostics_inspect(&worker.ctx, "head", "settings.yaml");
             assert!(worker.outside.path().join("escaped").exists(), "{head:#}");
+            let (mounts, person_filters) = limits();
+            assert_eq!(Path::new(&mounts), own_mounts);
+            assert!(
+                bubblewrap || filters > person_filters,
+                "{level}: the worker's server ran without a sandbox"
+            );
         }
     }
 
