@@ -1,2 +1,1 @@
 - New automatic checkpoints no longer count against named ones if you go back to AFT 0.75.0. That version does not show the new automatic checkpoints, but switching versions does not delete them.
-- The release script refuses to tag a commit that does not include the latest published version below the one being released. It shows up to ten missing commits. A repair release on an older line does not have to include later versions.
