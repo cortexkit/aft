@@ -283,7 +283,13 @@ mod linux {
             Err(_) => entry.clone(),
         };
         let name = std::fs::read(format!("/proc/{pid}/comm")).unwrap_or_default();
-        let name = String::from_utf8_lossy(name.trim_ascii()).into_owned();
+        let name = String::from_utf8_lossy(name.trim_ascii());
+        // Linux can hide the name of another program (`hidepid`).
+        let process = if name.is_empty() {
+            format!("process {pid}")
+        } else {
+            format!("process {pid} ({name})")
+        };
         let usage = match usage {
             Use::Open => format!("has '{}' open", entry.display()),
             Use::WorkingFolder => format!("has its working folder in '{}'", entry.display()),
@@ -291,7 +297,7 @@ mod linux {
         };
         Ok((examined, Some((
             requested.clone(),
-            format!("temporary path '{requested}' contains a SQLite file, and process {pid} ({name}) {usage}; AFT did not delete it. Stop this program, then call {delete_tool} again"),
+            format!("temporary path '{requested}' contains a SQLite file, and {process} {usage}; AFT did not delete it. Stop this program, then call {delete_tool} again"),
         ))))
     }
 

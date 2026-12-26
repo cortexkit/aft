@@ -92,7 +92,11 @@ fn assert_held(response: &Response, entry: &Path, pid: u32, name: &str) {
     let message = response.data["message"].as_str().unwrap();
     for part in [
         format!("'{}'", entry.display()),
-        format!("process {pid} ({name})"),
+        if name.is_empty() {
+            format!("process {pid} has")
+        } else {
+            format!("process {pid} ({name})")
+        },
         "Stop this program, then call aft_delete again".to_string(),
     ] {
         assert!(message.contains(&part), "{part:?} is not in {message:?}");
@@ -186,7 +190,7 @@ fn delete_open_database_folder_of_a_running_program_is_refused() {
 
 fn process_name(pid: u32) -> String {
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .unwrap()
+        .unwrap_or_default()
         .trim_end()
         .to_string()
 }
