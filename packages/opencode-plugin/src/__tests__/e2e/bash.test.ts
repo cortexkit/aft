@@ -1076,7 +1076,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
         .join(delimiter);
       const { h, bash, pool, ctx, bridgeCalls } = await pluginHarness(
         {},
-        { childEnv: { PATH: pathWithoutGit, SHELL: undefined } },
+        { childEnv: { PATH: pathWithoutGit, SHELL: undefined, AFT_TEST_RAW_PATH: "1" } },
       );
       const agents = mock(async () => ({
         data: [

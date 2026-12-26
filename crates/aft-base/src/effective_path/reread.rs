@@ -58,6 +58,11 @@ pub(super) fn start_from_registry(path: &std::ffi::OsStr) {
 /// The search path as the registry holds it now, without AFT's own additions.
 #[cfg(windows)]
 pub(super) fn registry_path() -> Option<OsString> {
+    // The test seam of `effective_path`: only the given PATH counts.
+    if std::env::var_os("AFT_TEST_RAW_PATH").is_some_and(|value| value != "0" && !value.is_empty())
+    {
+        return None;
+    }
     std::env::join_paths(windows::RegistryPath::read()?.folders()).ok()
 }
 
