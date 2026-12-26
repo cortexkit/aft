@@ -461,6 +461,7 @@ fn mxc_payload_names_a_capability_only_for_a_local_secret_call() {
             &payload(
                 &profile,
                 "guest.exe".into(),
+                false,
                 true,
                 None,
                 temp.path(),
