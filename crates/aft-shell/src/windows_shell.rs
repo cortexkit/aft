@@ -1548,9 +1548,8 @@ mod tests {
     /// listed binaries (mapping each to a synthetic absolute path) and
     /// None for everything else. The synthetic path layout matches a
     /// realistic Git for Windows install when `git.exe` is present,
-    /// so [`locate_git_bash`] can synthesize a sibling bash.exe path —
-    /// but the returned path won't exist on disk, so `locate_git_bash`
-    /// will bail at the metadata check, which is what the no-Posix-via-
+    /// so [`git_bash::locate`] looks for bash.exe in that install. It isn't
+    /// on disk, so none is found there, which is what the no-Posix-via-
     /// auto-detect tests actually want.
     fn fake_which(binaries: Vec<&'static str>) -> impl Fn(&str) -> Option<PathBuf> {
         move |query| {
