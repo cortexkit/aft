@@ -90,7 +90,7 @@ fn worker_file_tools_ask_outside_their_checkout_under_allow() {
     }
 }
 
-/// A worker's limits come from its authenticated stamp. When the registration
+/// A worker's limits come from the daemon's stamp on its calls. When the registration
 /// that writes its database rows failed, in whole or in part, it still asks
 /// outside its checkout and can't change files that run later.
 #[test]

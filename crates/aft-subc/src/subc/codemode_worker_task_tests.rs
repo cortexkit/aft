@@ -196,6 +196,7 @@ fn request(route: &RouteIdentity, command: &str, params: Value) -> RawRequest {
 
 fn with_route<T>(route: &RouteIdentity, run: impl FnOnce() -> T) -> T {
     let _identity = crate::bash_background::task_identity_scope(Some(route.task_identity()));
+    let _route = crate::access_policy::ask_route_guard(Some(access_grants::ask_route(route)));
     crate::sandbox_spawn::with_authenticated_principal(route.spawn_principal.clone(), run)
 }
 

@@ -44,8 +44,10 @@ pub fn scope_grants_denial() -> Option<ScopeGrantsDenial> {
     SCOPE_GRANTS_DENIAL.with(std::cell::Cell::get)
 }
 
-/// The scope whose saved permissions a call uses, and what the call's
-/// authenticated stamp says about its caller.
+/// The scope whose saved permissions a call uses, and whether its caller is a
+/// worker. The daemon sends a stamp with every call that names the session
+/// behind it and what kind of session that is. It authenticates the stamp, so
+/// no caller can choose what it says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallScope {
     key: crate::db::access_grants::ScopeKey,
@@ -53,9 +55,9 @@ pub struct CallScope {
 }
 
 impl CallScope {
-    /// `worker` has to come from the authenticated stamp, not from the
-    /// database: the row that names a worker can be missing, and a worker's
-    /// limits must hold without it.
+    /// `worker` has to come from the call's stamp, not from the database: the
+    /// row that names a worker can be missing, and a worker's limits must hold
+    /// without it.
     pub fn attested(key: crate::db::access_grants::ScopeKey, worker: bool) -> Self {
         Self { key, worker }
     }
@@ -112,7 +114,8 @@ pub fn current_scope() -> Option<CallScope> {
     REQUEST_SCOPE.with(|slot| slot.borrow().clone())
 }
 
-/// Whether the authenticated stamp of the call on this thread is a worker's.
+/// Whether the call on this thread is a worker's by its stamp, see
+/// [`CallScope`].
 pub fn called_by_attested_worker() -> bool {
     REQUEST_SCOPE.with(|slot| {
         slot.borrow()
@@ -528,6 +531,8 @@ pub enum AccessDenial {
     Floor,
     ProjectControl,
     ProjectControlUnverified(std::io::ErrorKind, Option<i32>),
+    /// This control folder has too many entries to look for links in it.
+    ProjectControlTooLarge(PathBuf),
     OutsideRoots,
     ReadOnly,
     UnsafeTemp(temp::TempDenial),
@@ -1811,7 +1816,10 @@ impl AccessPolicy {
                 tree,
             ) {
                 Ok(true) => return AccessDecision::Deny(AccessDenial::ProjectControl),
-                Err(error) => {
+                Err(project_controls::Unverified::TooLarge(folder)) => {
+                    return AccessDecision::Deny(AccessDenial::ProjectControlTooLarge(folder))
+                }
+                Err(project_controls::Unverified::Io(error)) => {
                     return AccessDecision::Deny(AccessDenial::ProjectControlUnverified(
                         error.kind(),
                         error.raw_os_error(),

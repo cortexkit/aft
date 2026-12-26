@@ -599,3 +599,59 @@ fn project_control_files_are_closed_to_every_write_of_a_confined_request() {
     assert!(undone.success, "{undone:?}");
     assert_eq!(read(control), "old(1);\n");
 }
+
+/// A write must not get slow, or impossible, beside large agent settings.
+#[test]
+fn a_confined_write_beside_too_many_settings_names_the_large_folder() {
+    let (_dir, root, ctx) = fixture();
+    let packages = root.join(".pi/node_modules");
+    let write = |id: &str| {
+        let _confined = ctx.force_restrict_guard(id);
+        super::write::handle_write(
+            &RawRequest {
+                id: id.into(),
+                command: "write".into(),
+                params: json!({"file": "ordinary.txt", "content": format!("{id}\n")}),
+                lsp_hints: None,
+                session_id: None,
+            },
+            &ctx,
+        )
+    };
+    // About as many files per folder as installed packages have.
+    let fill = |files: std::ops::Range<usize>| {
+        for index in files {
+            let folder = packages.join((index / 10).to_string());
+            if index % 10 == 0 {
+                fs::create_dir_all(&folder).unwrap();
+            }
+            fs::write(folder.join((index % 10).to_string()), []).unwrap();
+        }
+    };
+    let mut from = 0;
+    for files in [7_000, 54_000] {
+        fill(from..files);
+        from = files;
+        let mut times: Vec<_> = (0..5)
+            .map(|round| {
+                let started = std::time::Instant::now();
+                let reply = write(&format!("{files}-{round}"));
+                assert!(reply.success, "{reply:?}");
+                started.elapsed()
+            })
+            .collect();
+        times.sort_unstable();
+        eprintln!(
+            "one write beside {} entries: median {:?}",
+            files + files / 10,
+            times[2]
+        );
+    }
+    fill(from..60_000);
+    let refused = write("too-many");
+    assert_eq!(refused.data["code"], "path_access_denied", "{refused:?}");
+    assert_eq!(
+        refused.data["message"],
+        format!("ordinary.txt can't be changed: {} has more than 65536 entries, too many to check whether one of them is a link to this file. Ask the person to make that folder smaller.", root.join(".pi").display())
+    );
+}

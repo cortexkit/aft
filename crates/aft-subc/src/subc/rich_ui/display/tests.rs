@@ -997,6 +997,8 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
         request["command"] = json!(tool);
         let request: RawRequest = serde_json::from_value(request).unwrap();
         let _active = enter(Some(&f.key));
+        let _route =
+            crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Lowered));
         let response = match tool {
             "write" => crate::commands::write::handle_write(&request, &ctx),
             "edit" => crate::commands::edit_match::handle_edit_match(&request, &ctx),
@@ -1270,6 +1272,8 @@ fn native_partial_patch_keeps_raw_errors_and_publishes_only_project_mismatches()
     }))
     .unwrap();
     let _active = enter(Some(&f.key));
+    let _route =
+        crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Lowered));
     let response = crate::commands::apply_patch::handle_apply_patch(&request, &ctx);
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["partial"], true);

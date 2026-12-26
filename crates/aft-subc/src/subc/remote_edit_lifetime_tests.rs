@@ -364,17 +364,22 @@ async fn refuses_checkout_control_edits(peer: &mut Peer, root: &Path) {
     }
     std::os::unix::fs::symlink(".git", root.join("git-alias")).unwrap();
     std::os::unix::fs::symlink(".cortexkit/aft.jsonc", root.join("aft-alias")).unwrap();
+    // The files that every project has are closed by name. What only this
+    // checkout's Git settings or links make a control file has its own check.
+    let (named, found) = ("access_project_control", "denied_floor");
     let paths = [
-        ".git/config",
-        ".git/hooks/pre-commit",
-        ".cortexkit/aft.jsonc",
-        ".cortexkit/aft/filters/custom",
-        "tools/git-hooks/config",
-        "git-alias/config",
-        "aft-alias",
+        (".git/config", named),
+        (".git/hooks/pre-commit", named),
+        (".cortexkit/aft.jsonc", named),
+        (".cortexkit/aft/filters/custom", named),
+        (".vscode/tasks.json", named),
+        (".envrc", named),
+        ("git-alias/config", named),
+        ("tools/git-hooks/config", found),
+        ("aft-alias", found),
     ];
     let mut corr = 1500;
-    for path in paths {
+    for (path, code) in paths {
         for (name, args) in [
             ("write", json!({"path":path,"content":"changed"})),
             (
@@ -386,15 +391,14 @@ async fn refuses_checkout_control_edits(peer: &mut Peer, root: &Path) {
                 json!({"patchText":format!("*** Begin Patch\n*** Add File: {path}\n+changed\n*** End Patch")}),
             ),
         ] {
-            refusal(
-                peer.call(3, corr, tool(name, args, corr)).await,
-                "denied_floor",
-            );
+            refusal(peer.call(3, corr, tool(name, args, corr)).await, code);
             corr += 1;
         }
     }
     assert_eq!(std::fs::read(root.join(".git/config")).unwrap(), config);
-    assert!(!root.join(".git/hooks/pre-commit").exists());
+    for path in [".git/hooks/pre-commit", ".vscode/tasks.json", ".envrc"] {
+        assert!(!root.join(path).exists(), "{path}");
+    }
     assert_eq!(
         std::fs::read_to_string(root.join(".cortexkit/aft.jsonc")).unwrap(),
         "original\n"

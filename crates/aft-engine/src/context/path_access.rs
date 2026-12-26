@@ -588,6 +588,9 @@ impl super::AppContext {
                     AccessDecision::Deny(AccessDenial::ProjectControl) => {
                         return Err(project_control_refusal(self, req_id, path));
                     }
+                    AccessDecision::Deny(AccessDenial::ProjectControlTooLarge(folder)) => {
+                        return Err(control_too_large(req_id, path, &folder));
+                    }
                     AccessDecision::Deny(reason @ AccessDenial::ProjectControlUnverified(..)) => {
                         return Err(Response::error(
                             req_id,
@@ -891,7 +894,9 @@ pub(super) fn refusal_reason(denial: &AccessDenial) -> &'static str {
     match denial {
         AccessDenial::Floor => "denied_floor",
         AccessDenial::ProjectControl => PROJECT_CONTROL_CODE,
-        AccessDenial::ProjectControlUnverified(..) => "path_access_denied",
+        AccessDenial::ProjectControlUnverified(..) | AccessDenial::ProjectControlTooLarge(_) => {
+            "path_access_denied"
+        }
         AccessDenial::OutsideRoots => "outside_roots_denied",
         AccessDenial::ReadOnly => "access_read_only",
         AccessDenial::UnsafeTemp(_) => "unsafe_temp_path",
@@ -949,6 +954,9 @@ pub(super) fn denial_response(
             original,
             raw.map_or_else(|| kind.into(), std::io::Error::from_raw_os_error),
         ),
+        AccessDenial::ProjectControlTooLarge(folder) => {
+            control_too_large(req_id, original, &folder)
+        }
         AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_) => {
             let root = ctx
                 .config()
@@ -961,9 +969,9 @@ pub(super) fn denial_response(
     }
 }
 
-/// Whether the call is a worker's. Its authenticated stamp says so. The
-/// database row can be missing after a failed registration, so it never makes
-/// a worker anything else.
+/// Whether the call is a worker's. The daemon's stamp on the call says so (see
+/// [`access_policy::CallScope`]). The database row can be missing after a
+/// failed registration, so it never makes a worker anything else.
 pub(super) fn current_call_is_worker(ctx: &super::AppContext) -> bool {
     let Some(scope) = access_policy::current_scope() else {
         return false;
@@ -1058,6 +1066,19 @@ pub(super) fn project_control_refusal(
         req_id,
         PROJECT_CONTROL_CODE,
         format!("{path} is a project control file (editor, agent, shell or Git settings). {who}"),
+    )
+}
+
+fn control_too_large(req_id: &str, path: &Path, folder: &Path) -> Response {
+    let limit = access_policy::project_controls::MAX_CHECKED_ENTRIES;
+    Response::error(
+        req_id,
+        "path_access_denied",
+        format!(
+            "{} can't be changed: {} has more than {limit} entries, too many to check whether one of them is a link to this file. Ask the person to make that folder smaller.",
+            path.display(),
+            folder.display()
+        ),
     )
 }
 

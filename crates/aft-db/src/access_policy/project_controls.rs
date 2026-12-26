@@ -42,7 +42,13 @@ pub const EXECUTION_CONTROLS: &[&str] = &[
     ".ripgreprc",
 ];
 
+/// How many entries of these folders a sandbox launch takes in. It has to
+/// close or save each one, so it stops far below the file tools' limit.
 pub const MAX_CONTROL_ENTRIES: usize = 4096;
+/// How many entries a file tool's check for links may visit in one checkout.
+/// Folders of agent settings can hold installed packages with many thousand
+/// files, and ordinary files beside them must stay writable.
+pub const MAX_CHECKED_ENTRIES: usize = 65_536;
 pub const MAX_CONTROL_DEPTH: usize = 32;
 
 pub fn enabled(mode: SandboxMode) -> bool {
@@ -94,6 +100,21 @@ fn overlaps(path: &Path, control: &Path, tree: bool) -> bool {
     starts_with(path, control) || (tree && starts_with(control, path))
 }
 
+/// Why the check for links could not tell whether a write is safe.
+#[derive(Debug)]
+pub(super) enum Unverified {
+    /// The controls hold more than [`MAX_CHECKED_ENTRIES`] entries, and this
+    /// one holds the most of those that were visited.
+    TooLarge(PathBuf),
+    Io(io::Error),
+}
+
+impl From<io::Error> for Unverified {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 /// A control can be reached through a link, or be a link itself.
 /// An exact file grant makes the write a candidate for the link check without
 /// adding another root to scan for controls.
@@ -103,7 +124,7 @@ pub(super) fn protects_write(
     spelled: &Path,
     identity: &Path,
     tree: bool,
-) -> io::Result<bool> {
+) -> Result<bool, Unverified> {
     // A catalog subtree grant can name an existing file. It can still be a
     // control's link target, but it does not contain its own control paths.
     let checkouts = roots
@@ -126,15 +147,28 @@ pub(super) fn protects_write(
             identity,
             tree,
             visited: HashSet::new(),
-            remaining: MAX_CONTROL_ENTRIES,
+            remaining: Some(MAX_CHECKED_ENTRIES),
         };
+        let mut before = MAX_CHECKED_ENTRIES;
+        let mut largest = (0, PathBuf::new());
         for control in listed_paths(root) {
-            if walk.inspect(
+            let found = walk.inspect(
                 root,
                 control.strip_prefix(root).expect("control under root"),
                 0,
-            )? {
-                return Ok(true);
+            );
+            let left = walk.remaining.unwrap_or(0);
+            if before - left > largest.0 {
+                largest = (before - left, control);
+            }
+            before = left;
+            match found {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(_) if walk.remaining.is_none() => {
+                    return Err(Unverified::TooLarge(largest.1));
+                }
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -145,16 +179,17 @@ struct LinkWalk<'a> {
     identity: &'a Path,
     tree: bool,
     visited: HashSet<PathBuf>,
-    remaining: usize,
+    /// How many more entries the walk may visit. `None` after it went over.
+    remaining: Option<usize>,
 }
 
 impl LinkWalk<'_> {
     fn spend_entries(&mut self, count: usize) -> io::Result<()> {
-        self.remaining = self
-            .remaining
-            .checked_sub(count)
-            .ok_or(io::ErrorKind::ArgumentListTooLong)?;
-        Ok(())
+        self.remaining = self.remaining.and_then(|left| left.checked_sub(count));
+        match self.remaining {
+            Some(_) => Ok(()),
+            None => Err(io::ErrorKind::ArgumentListTooLong.into()),
+        }
     }
 
     fn inspect(&mut self, parent: &Path, relative: &Path, depth: usize) -> io::Result<bool> {
@@ -223,7 +258,17 @@ impl LinkWalk<'_> {
             return Ok(false);
         }
         for entry in fs::read_dir(path)? {
-            if self.inspect(path, Path::new(&entry?.file_name()), depth + 1)? {
+            let entry = entry?;
+            // The listing already tells what is neither a link nor a folder.
+            // Most entries are plain files, so this saves most of the work.
+            if entry
+                .file_type()
+                .is_ok_and(|kind| !kind.is_symlink() && !kind.is_dir())
+            {
+                self.spend_entries(1)?;
+                continue;
+            }
+            if self.inspect(path, Path::new(&entry.file_name()), depth + 1)? {
                 return Ok(true);
             }
         }
@@ -325,7 +370,8 @@ mod tests {
         fs::create_dir_all(deep).unwrap();
         let ordinary = root.join("ordinary.txt");
         let error = protects_write(&[root], false, &ordinary, &ordinary, false).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::ArgumentListTooLong);
+        assert!(matches!(error, Unverified::Io(error)
+            if error.kind() == io::ErrorKind::ArgumentListTooLong));
     }
 
     #[cfg(unix)]
@@ -341,20 +387,34 @@ mod tests {
         fs::create_dir(&external).unwrap();
         symlink(&external, root.join(".vscode")).unwrap();
         let ordinary = root.join("ordinary.txt");
-        let write_error = || {
-            protects_write(&[&root], false, &ordinary, &ordinary, false)
-                .unwrap_err()
-                .kind()
-        };
+        let write = || protects_write(&[&root], false, &ordinary, &ordinary, false);
 
         let cycle = external.join("cycle");
         symlink(".", &cycle).unwrap();
-        assert_eq!(write_error(), io::ErrorKind::ArgumentListTooLong);
+        assert!(matches!(write(), Err(Unverified::Io(error))
+            if error.kind() == io::ErrorKind::ArgumentListTooLong));
         fs::remove_file(cycle).unwrap();
 
-        for index in 0..=MAX_CONTROL_ENTRIES {
+        // Agent settings with installed packages, far above what a sandbox
+        // launch takes in, don't stop writes to other files.
+        for index in 0..=MAX_CONTROL_ENTRIES * 2 {
             fs::write(external.join(index.to_string()), []).unwrap();
         }
-        assert_eq!(write_error(), io::ErrorKind::ArgumentListTooLong);
+        assert!(!write().unwrap());
+
+        let spare = 100;
+        for index in 0..MAX_CHECKED_ENTRIES - spare {
+            fs::write(external.join(index.to_string()), []).unwrap();
+        }
+        assert!(!write().unwrap());
+        // The refusal names the large folder, not the small one that goes
+        // over the limit after it.
+        let small = root.join(".zed");
+        fs::create_dir(&small).unwrap();
+        for index in 0..spare {
+            fs::write(small.join(index.to_string()), []).unwrap();
+        }
+        assert!(matches!(write(), Err(Unverified::TooLarge(folder))
+            if folder == root.join(".vscode")));
     }
 }

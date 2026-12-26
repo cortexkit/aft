@@ -118,7 +118,7 @@ pub fn policy_scope_key(identity: &RouteIdentity) -> ScopeKey {
 }
 
 /// What the path checks of this route's calls know about their caller: whose
-/// saved permissions count, and whether its stamp is a worker's.
+/// saved permissions count, and whether the daemon's stamp calls it a worker.
 pub fn call_scope(identity: &RouteIdentity) -> crate::access_policy::CallScope {
     crate::access_policy::CallScope::attested(policy_scope_key(identity), alfonso_worker(identity))
 }
