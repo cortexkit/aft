@@ -476,6 +476,19 @@ jobs:
           path: target/ci-storm/aft
           if-no-files-found: error
           retention-days: 1
+      # Upload first so a compatibility failure does not make the search gate
+      # rebuild an executable that this job already built.
+      - name: Check standalone upgrade from the previous public release
+        if: github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        id: step-from-release
+        run: |
+          tag="v$(node -p 'require("./packages/aft-bridge/package.json").version')"
+          python3 scripts/lib/previous_public_release.py --candidate "$tag" --target linux-x64 "$RUNNER_TEMP/aft-previous"
+      - name: Verify compatibility with the search-quality binary
+        if: steps.step-from-release.outcome == 'success' && steps.step-from-release.outputs.program != ''
+        env:
+          OLD_PROGRAM: ${{ steps.step-from-release.outputs.program }}
+        run: python3 scripts/step-from-release.py "$OLD_PROGRAM" target/ci-storm/aft target/step-from-public-release
 
   search-quality-gate:
     name: search-quality-gate
