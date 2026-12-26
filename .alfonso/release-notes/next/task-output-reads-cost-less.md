@@ -1,0 +1,1 @@
+- Reading a few lines of a long command log no longer loads the whole log into memory, and reading any file stays quick when a project has thousands of finished shell commands.

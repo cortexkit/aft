@@ -302,6 +302,27 @@ fn output_lookup_keeps_the_launching_identity_and_link_checks() {
     assert!(refused.starts_with("artifact_refused: "), "{refused}");
 }
 
+/// Reading an open artifact goes on with the checked file when another one takes
+/// its path.
+#[cfg(unix)]
+#[test]
+fn open_artifact_keeps_the_checked_file_after_a_replacement() {
+    use std::io::Read as _;
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, task) = insert_terminal_piped_task(&registry, &dir, "true", "first\n", "", false);
+    let open = |session: &str| registry.open_artifact_path(session, &task.paths.stdout);
+
+    let mut file = open("session").unwrap().unwrap();
+    let replacement = dir.path().join("replacement");
+    fs::write(&replacement, "second\n").unwrap();
+    fs::rename(&replacement, &task.paths.stdout).unwrap();
+    let mut output = String::new();
+    file.read_to_string(&mut output).unwrap();
+    assert_eq!(output, "first\n");
+    assert!(open("other").is_none());
+}
+
 /// A task whose output folder was a link when it was registered owns the files
 /// where the link led, so their path does not name the task.
 #[cfg(unix)]
