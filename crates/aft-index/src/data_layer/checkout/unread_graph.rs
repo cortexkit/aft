@@ -7,6 +7,11 @@
 //! after a restart do, until a reader asks for the call graph or a session
 //! other than a worker's joins. They need no record in the store: the next
 //! bind finds them again by comparing the folder with its published state.
+//!
+//! The same goes for a known checkout whose published call graph was made by
+//! another version of AFT from records this build can read, as after an
+//! update: its text, outlines and TODO markers are complete, and the graph is
+//! built again for the first reader.
 
 use super::refresh::RefreshEnd;
 use super::*;
@@ -33,6 +38,28 @@ impl Checkout {
     /// Whether a reader has asked for this checkout's exact call graph.
     pub(in crate::data_layer) fn graph_was_read(&self) -> bool {
         self.graph_read.load(Ordering::SeqCst)
+    }
+
+    /// Whether the call graph is missing only because another version of AFT
+    /// made the published one, so that a build can wait for a reader. As for a
+    /// new checkout, a change in a language whose grammar is downloaded can't
+    /// wait (see [`Self::settle_differing`]).
+    pub(in crate::data_layer) fn graph_build_can_wait(&self) -> bool {
+        let only_graph_differs = {
+            let live = self.live.read().expect("no panics while holding it");
+            live.published
+                .as_ref()
+                .is_some_and(|published| published.only_graph_differs)
+        };
+        only_graph_differs && !self.has_unpublished_grammar_changes()
+    }
+
+    /// Whether that build waits, for `view`, a view of this checkout. Nothing
+    /// is being built then, and a reader that asks for the graph gets it.
+    pub(super) fn graph_waits_for_reader(&self, view: &CheckoutView) -> bool {
+        view.published.only_graph_differs
+            && self.only_workers.load(Ordering::SeqCst)
+            && !self.graph_was_read()
     }
 
     /// Resolves and publishes the call graph for the files that differ from

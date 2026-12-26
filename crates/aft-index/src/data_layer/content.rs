@@ -148,7 +148,41 @@ pub fn record_key(
 
 /// Graph version of a checkout whose languages have no revision of their own.
 pub(super) fn base_graph_version() -> String {
-    format!("{EXTRACTOR_VERSION}+graph-{RESOLUTION_VERSION}")
+    format!("{EXTRACTOR_VERSION}{GRAPH_PART}{RESOLUTION_VERSION}")
+}
+
+/// Stands before [`RESOLUTION_VERSION`] in a graph's version.
+const GRAPH_PART: &str = "+graph-";
+
+/// The version of the records that a graph of `version` was made from. A
+/// version without [`GRAPH_PART`] is from an AFT that had none yet.
+fn record_version(version: &str) -> String {
+    let Some((before, rest)) = version.split_once(GRAPH_PART) else {
+        return version.to_string();
+    };
+    let after = rest.find('+').map_or("", |at| &rest[at..]);
+    format!("{before}{after}")
+}
+
+/// The call graph a checkout's published state names, as this build sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StateGraph {
+    /// Made by this build's version, which is named.
+    Current(String),
+    /// Made by another version of AFT. This build cannot read it.
+    Other { theirs: String, ours: String },
+    /// None, or one that does not say what made it.
+    None,
+}
+
+impl StateGraph {
+    /// Whether the graph is of another version while the records it was made
+    /// from are the ones this build reads. Then outlines and TODO markers can
+    /// be read, and only the call graph has to be built.
+    pub(super) fn only_graph_differs(&self) -> bool {
+        matches!(self, Self::Other { theirs, ours }
+            if record_version(theirs) == record_version(ours))
+    }
 }
 
 /// Extractor dependencies gathered while processing the checkout's paths.
@@ -181,6 +215,18 @@ impl GraphDependencies {
     pub(super) fn validate(self, state: &aft_store::checkout::CheckoutState) -> Option<String> {
         let version = self.version();
         state.has_fragments_for(&version).then_some(version)
+    }
+
+    pub(super) fn graph_of(self, state: &aft_store::checkout::CheckoutState) -> StateGraph {
+        let ours = self.version();
+        match state.graph_extractor() {
+            Some(theirs) if theirs == ours => StateGraph::Current(ours),
+            Some(theirs) => StateGraph::Other {
+                theirs: theirs.to_string(),
+                ours,
+            },
+            None => StateGraph::None,
+        }
     }
 }
 

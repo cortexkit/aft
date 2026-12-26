@@ -14,7 +14,9 @@
 //! On a root that only worker routes bind, a bind refreshes a published call
 //! graph only after the first such reader, and the first build of a folder that
 //! starts from another checkout leaves the files that differ pending too: many
-//! of those folders are opened and never asked for their call graph.
+//! of those folders are opened and never asked for their call graph. For the
+//! same reason such a folder's graph isn't built again before that reader when
+//! only its version changed, as after an update of AFT.
 //! A refresh resolves every change recorded since the last one in one pass,
 //! so a burst of edits costs one update.
 //!
@@ -371,6 +373,21 @@ impl Runner {
         self.submit(request_id, pool, work, true);
     }
 
+    fn turn(&self, request_id: &'static str, pool: Pool) -> Turn {
+        match pool {
+            Pool::Refresh if request_id == rebind::AFTER_WATCHER_START => Turn::AfterWatcherStart,
+            Pool::Refresh => Turn::Checkout {
+                waiters: Arc::clone(&self.waiters),
+                refresh: request_id == REFRESH_REQUEST,
+            },
+            // No call waits for a fold.
+            Pool::Build if request_id == BUILD_REQUEST => Turn::Build {
+                waiters: Arc::clone(&self.waiters),
+            },
+            Pool::Build | Pool::Fill | Pool::Symbols => Turn::InOrder,
+        }
+    }
+
     fn submit(
         &self,
         request_id: &'static str,
@@ -378,14 +395,7 @@ impl Runner {
         work: impl FnOnce() + Send + 'static,
         defer_admission: bool,
     ) {
-        let turn = match pool {
-            Pool::Refresh if request_id == rebind::AFTER_WATCHER_START => Turn::AfterWatcherStart,
-            Pool::Refresh => Turn::Checkout {
-                waiters: Arc::clone(&self.waiters),
-                refresh: request_id == REFRESH_REQUEST,
-            },
-            Pool::Build | Pool::Fill | Pool::Symbols => Turn::InOrder,
-        };
+        let turn = self.turn(request_id, pool);
         let executor = self.executor.lock().clone();
         let Some(executor) = executor else {
             pool.submit(turn, Box::new(work));
@@ -597,6 +607,9 @@ struct Work {
     /// When a checkout only workers use publishes what its queries resolved
     /// (see [`resolved_publication`]).
     resolved_publication: parking_lot::Mutex<BuildRetry>,
+    /// When the checkout publishes over another version's publication (see
+    /// [`own_turn`]).
+    own_turn: parking_lot::Mutex<Option<crate::shared_timer::Timer>>,
     many_since: parking_lot::Mutex<Option<Instant>>,
     #[cfg(test)]
     publication_delay: parking_lot::Mutex<Duration>,
@@ -900,7 +913,8 @@ impl Work {
         } else {
             publish
         };
-        let unpublished = publish != Publish::WhenMany && self.checkout.changed_paths() > 0;
+        let unpublished = publish != Publish::WhenMany
+            && (self.checkout.changed_paths() > 0 || self.checkout.own_turn_due());
         if !(pending(&self.checkout) || unpublished) {
             return;
         }
@@ -1050,7 +1064,8 @@ impl Work {
                 false
             }
         };
-        if changed == 0 {
+        self.arm_own_turn();
+        if changed == 0 && !self.checkout.own_turn_due() {
             return true;
         }
         if publish != Publish::Always && !many {
@@ -1122,6 +1137,7 @@ impl Work {
                 self.publish_waiting_for_space
                     .store(false, Ordering::Release);
                 self.resolved_publication.lock().in_a_row = 0;
+                self.arm_own_turn();
                 // Adoption can send edits back through graph resolution.
                 // Keep this attempt's publish policy for when they are ready.
                 if pending(&self.checkout) {
@@ -1323,6 +1339,7 @@ impl Work {
                     work.start_refresh(Publish::WhenMany, false);
                 }
                 Ok(Folded::Superseded) => {
+                    work.arm_own_turn();
                     work.notify_status_change();
                     work.start_refresh(Publish::WhenMany, false);
                 }
@@ -1454,13 +1471,15 @@ impl Work {
 
     /// Whether a bind may bring the call graph up to date. A root that only
     /// workers bind keeps its changes pending until somebody uses its call
-    /// graph; one without a published index, or without a call graph, catches
-    /// up at every bind. A refresh left out here runs once a session other
-    /// than a worker's joins.
+    /// graph, and so does one whose call graph only has another version, as
+    /// after an update of AFT; one without a published index, or without a call
+    /// graph, catches up at every bind. What is left out here runs once a
+    /// session other than a worker's joins.
     fn bind_refreshes(&self) -> bool {
         let refreshes =
             || self.background_refresh.load(Ordering::SeqCst) || self.checkout.graph_was_read();
-        if refreshes() || !self.checkout.planes().callgraph || self.checkout.needs_build() {
+        let must_build = self.checkout.needs_build() && !self.checkout.graph_build_can_wait();
+        if refreshes() || !self.checkout.planes().callgraph || must_build {
             return true;
         }
         // Looked at again after the note, so a session that joins meanwhile
@@ -1909,6 +1928,7 @@ impl Drop for DataCheckout {
         self.work.fold_retry.lock().timer.take();
         self.work.busy_retry.lock().clear();
         self.work.resolved_publication.lock().timer.take();
+        self.work.own_turn.lock().take();
         if let Some(quiet) = &self.quiet {
             quiet.stop();
         }
@@ -2138,6 +2158,7 @@ impl DataCheckout {
             }),
             quiet_period: timers.map(|(quiet_period, _)| quiet_period),
             resolved_publication: parking_lot::Mutex::default(),
+            own_turn: parking_lot::Mutex::default(),
             many_since: parking_lot::Mutex::new(None),
             #[cfg(test)]
             publication_delay: parking_lot::Mutex::new(Duration::ZERO),
@@ -3012,7 +3033,7 @@ impl DataCheckout {
     }
 
     /// Whether the checkout's TODO markers became readable since the last
-    /// call: its call graph is published now and no build or rescan is
+    /// call: its content records are published now and no build or rescan is
     /// running, where at the last call that was not so. The status listener
     /// asks this on every status change, so a TODO count that came back
     /// pending while the store built is taken again once the store has
@@ -3022,7 +3043,7 @@ impl DataCheckout {
         let readable = !self.work.checkout.status().building
             && self
                 .view()
-                .is_some_and(|view| view.status().callgraph_published && !view.rescanning());
+                .is_some_and(|view| view.status().records_published && !view.rescanning());
         let was_readable = self.todos_readable.swap(readable, Ordering::AcqRel);
         readable && !was_readable
     }
@@ -3331,6 +3352,7 @@ pub mod publication_fixture;
 
 mod busy_retry;
 mod gap_retry;
+mod own_turn;
 pub(in crate::data_layer) mod pool;
 mod rebind;
 mod resolved_publication;

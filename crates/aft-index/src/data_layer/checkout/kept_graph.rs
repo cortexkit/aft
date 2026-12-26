@@ -369,6 +369,10 @@ impl Checkout {
         guard: &'a RefreshMemory,
         building: Option<&mut DiskWrite<'_>>,
     ) -> Result<Restore<'a>, DataError> {
+        // A kept graph is published at once.
+        if self.own_turn_at().is_some() {
+            return Ok(Restore::Skipped);
+        }
         let parent = keep_root(&self.family);
         let name = self.checkout.to_string();
         if !parent.join(&name).is_dir() {
@@ -455,7 +459,7 @@ impl Checkout {
             let base = Arc::new(Published::open(
                 self.root.clone(),
                 served.identity.clone(),
-                Some(graph_version),
+                content::StateGraph::Current(graph_version),
                 kept,
                 vec![segment],
                 snapshot,

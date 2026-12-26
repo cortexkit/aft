@@ -585,6 +585,15 @@ impl CheckoutState {
         self.has_fragments() && self.graph_extractor.as_deref() == Some(extractor)
     }
 
+    /// What built the graph the state names: `None` when it names no graph,
+    /// or does not say what built it.
+    #[must_use]
+    pub fn graph_extractor(&self) -> Option<&str> {
+        self.graph_extractor
+            .as_deref()
+            .filter(|_| self.has_fragments())
+    }
+
     /// Whether the state names each path's call-graph fragment: a state
     /// published before the call graph was built names none.
     #[must_use]
