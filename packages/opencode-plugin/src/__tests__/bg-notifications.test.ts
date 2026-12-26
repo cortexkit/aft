@@ -85,6 +85,7 @@ test("the long-running reminder shows remote time without changing local bullets
       task_id: "bash-queued",
       elapsed_ms: 3_002_000,
       remote_timing: { phase: "queued", position: 3 },
+      waiting_for_server: true,
     },
     {
       ...local,
@@ -97,6 +98,9 @@ test("the long-running reminder shows remote time without changing local bullets
     "- bash-queued still running after 50m 2s (queued the whole time): cargo test",
     "- bash-remote still running after 60m 2s (queued 58m 45s, then running 1m 17s): cargo test",
   ]);
+  const note = "Waiting in line doesn't use up the job's time limit.";
+  expect(text.split("\n")).toContain(note);
+  expect(formatLongRunningReminder([{ ...local, remote_timing: { phase: "queued" } }])).not.toContain(note);
 });
 
 beforeEach(() => {

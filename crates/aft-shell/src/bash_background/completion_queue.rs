@@ -542,7 +542,7 @@ impl BgTaskRegistry {
         if now.duration_since(since) < interval {
             return;
         }
-        let (command, remote_timing, elapsed_ms) = task
+        let (command, remote_timing, elapsed_ms, waiting_for_server) = task
             .lock_state()
             .map(|state| {
                 let now_ms = super::remote::admission_now_ms(Some(&task.project_root));
@@ -552,13 +552,36 @@ impl BgTaskRegistry {
                 } else {
                     task.started.elapsed().as_millis() as u64
                 };
-                (state.metadata.command.clone(), timing, elapsed_ms)
+                // The timing also calls early submission and setup "queued".
+                // Only a runner report or saved queue position proves a wait.
+                let waiting_for_server = matches!(
+                    timing,
+                    Some(crate::protocol::BashRemoteTiming::Queued { .. })
+                ) && state.remote_admission_progress.as_ref().map_or_else(
+                    || {
+                        state.metadata.remote.as_ref().is_some_and(|remote| {
+                            matches!(
+                                super::remote::RemotePhase::of(remote),
+                                super::remote::RemotePhase::Queued { .. }
+                                    | super::remote::RemotePhase::QueueWait { .. }
+                            )
+                        })
+                    },
+                    |progress| progress.is_waiting_for_placement(),
+                );
+                (
+                    state.metadata.command.clone(),
+                    timing,
+                    elapsed_ms,
+                    waiting_for_server,
+                )
             })
             .unwrap_or_else(|_| {
                 (
                     String::new(),
                     None,
                     task.started.elapsed().as_millis() as u64,
+                    false,
                 )
             });
         *last_reminder_at = Some(now);
@@ -569,6 +592,7 @@ impl BgTaskRegistry {
             elapsed_ms,
         );
         frame.remote_timing = remote_timing;
+        frame.waiting_for_server = waiting_for_server;
         self.emit_bash_long_running(task, frame);
     }
 

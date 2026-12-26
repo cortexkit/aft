@@ -144,6 +144,8 @@ pub struct BashLongRunningFrame {
     pub elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_timing: Option<BashRemoteTiming>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub waiting_for_server: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -467,6 +469,7 @@ impl BashLongRunningFrame {
             command: command.into(),
             elapsed_ms,
             remote_timing: None,
+            waiting_for_server: false,
         }
     }
 }

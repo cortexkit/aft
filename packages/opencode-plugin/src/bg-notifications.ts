@@ -1733,7 +1733,10 @@ export function formatLongRunningReminder(reminders: readonly BgLongRunningRemin
         `- ${reminder.task_id} still running after ${formatDurationMs(reminder.elapsed_ms)}${formatBashRemoteTiming(reminder.remote_timing, formatDurationMs)}: ${shorten(reminder.command, 120)}`,
     )
     .join("\n");
-  return `<system-reminder>\n[BACKGROUND BASH STILL RUNNING]\n${bullets}\nUse bash_status({ taskId: "..." }) to inspect output or bash_kill({ taskId: "..." }) to terminate.\n</system-reminder>`;
+  const wait = reminders.some((reminder) => reminder.waiting_for_server)
+    ? "\nWaiting in line doesn't use up the job's time limit."
+    : "";
+  return `<system-reminder>\n[BACKGROUND BASH STILL RUNNING]\n${bullets}\nUse bash_status({ taskId: "..." }) to inspect output or bash_kill({ taskId: "..." }) to terminate.${wait}\n</system-reminder>`;
 }
 
 export function formatPatternMatchReminder(matches: readonly PatternMatchEntry[]): string {

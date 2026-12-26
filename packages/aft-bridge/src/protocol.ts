@@ -118,6 +118,7 @@ export interface BashLongRunningFrame {
   command: string;
   elapsed_ms: number;
   remote_timing?: BashRemoteTiming;
+  waiting_for_server?: true;
 }
 
 export type BashRemoteTiming =
