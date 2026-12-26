@@ -1,0 +1,2 @@
+- In Pi and OMP, Escape now stops the shell command that is running, also one that runs on a build server. Before, the session stayed busy, the command went on in the background, and its end woke the agent again. Commands that were started in the background keep running.
+- In OpenCode 2, GPT models keep `edit` and `write` when no patch tool is available. Before, with AFT's `apply_patch` switched off and OpenCode's own patch tool removed by setup, they could only change files through the shell.

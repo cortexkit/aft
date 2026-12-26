@@ -8,6 +8,7 @@ mock.module("../logger.js", () => ({
   sessionLog: sessionLogSpy,
   sessionWarn: sessionWarnSpy,
   sessionError: () => {},
+  flushLogs: async () => {},
   log: () => {},
   warn: () => {},
   error: () => {},

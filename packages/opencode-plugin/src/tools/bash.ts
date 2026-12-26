@@ -23,11 +23,11 @@ import {
   isLiveBackgroundTaskReply,
   isTerminalStatus,
   LONGEST_TIMER_DELAY_MS,
+  listenForForegroundAbort,
   maybeAppendGrepSearchHint,
   refuseAftModuleOptionWithoutFallback,
   runBashHostFallback,
   runningTaskStatusHint,
-  sleep,
   type WatchCallerRole,
   withBashPermissionLoop,
   withWokenWorkerNote,
@@ -91,9 +91,11 @@ const DEFAULT_HARD_TIMEOUT_MS = 30 * 60 * 1000;
 const BASH_TRANSPORT_MARGIN_MS = 10_000;
 // Mirrors Rust's REMOTE_INPUT_CAPTURE_WAIT: runon launch replies may wait for capture.
 const REMOTE_INPUT_CAPTURE_WAIT_MS = 60_000;
-const ABORT_REGISTRATION_WAIT_MS = 5_000;
-const ABORT_REGISTRATION_POLL_MS = 25;
-const ABORT_ATTEMPT_TIMEOUT_MS = 1_000;
+// OpenCode lets the session go on while a cancelled call is still being
+// answered. An abort request names the session, not the command, so asking for
+// longer could kill a command that was started after the cancelled one.
+const ABORT_GIVE_UP_MS = 5_000;
+
 // Test-only override for the foreground wait window. Production resolves the
 // window from config (floored at 5000ms), but bun caps each test at 5000ms, so
 // promotion tests need a sub-floor window to exercise the promote path
@@ -134,110 +136,6 @@ function orchestratedTransportTimeoutMs(
   }
   // A configured limit can exceed what a JavaScript timer accepts.
   return Math.min(waitBudget + BASH_TRANSPORT_MARGIN_MS, LONGEST_TIMER_DELAY_MS);
-}
-
-type ForegroundAbortOutcome = "killed" | "call_settled" | "timed_out";
-
-async function abortForegroundWhenRegistered(
-  ctx: PluginContext,
-  runtime: ToolContext,
-  disposed: () => boolean,
-): Promise<void> {
-  const startedAt = Date.now();
-  const deadline = startedAt + ABORT_REGISTRATION_WAIT_MS;
-  // One entry per bash_abort_inflight attempt, in order: `killed=<n>` for an
-  // answer and `error=<message>` for a failed send. Only the first few are
-  // kept so a five-second registration wait cannot flood the log.
-  const results: string[] = [];
-  let attempts = 0;
-  let lastResponse: Record<string, unknown> | undefined;
-  let lastError: string | undefined;
-  let outcome: ForegroundAbortOutcome = "timed_out";
-
-  while (Date.now() < deadline) {
-    if (disposed()) {
-      outcome = "call_settled";
-      break;
-    }
-    attempts += 1;
-    try {
-      lastResponse = await callBashBridge(
-        ctx,
-        runtime,
-        "bash_abort_inflight",
-        {},
-        {
-          transportTimeoutMs: Math.max(
-            1,
-            Math.min(ABORT_ATTEMPT_TIMEOUT_MS, deadline - Date.now()),
-          ),
-        },
-      );
-      lastError = undefined;
-      recordAbortAttempt(results, `killed=${String(lastResponse.killed)}`);
-      if (typeof lastResponse.killed === "number" && lastResponse.killed > 0) {
-        outcome = "killed";
-        break;
-      }
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error);
-      recordAbortAttempt(results, `error=${lastError}`);
-    }
-
-    if (disposed()) {
-      outcome = "call_settled";
-      break;
-    }
-    if (Date.now() >= deadline) break;
-    await sleep(Math.min(ABORT_REGISTRATION_POLL_MS, deadline - Date.now()));
-  }
-
-  // Every outcome is logged, not only the timeout. An interrupted call whose
-  // task row later lacks `call_aborted` can then be read back as "the abort
-  // never ran", "it ran and Rust found nothing to kill", or "the call ended on
-  // its own first". The line is flushed and awaited because a host often shuts
-  // down right after an interruption, before a buffered line would be written.
-  sessionLog(runtime.sessionID, `[bash] foreground abort ${outcome}`, {
-    attempts,
-    elapsed_ms: Date.now() - startedAt,
-    results,
-    ...(results.length < attempts ? { results_omitted: attempts - results.length } : {}),
-    last_response: lastResponse,
-    last_error: lastError,
-  });
-  await flushLog();
-}
-
-const ABORT_ATTEMPT_RESULTS_KEPT = 20;
-
-function recordAbortAttempt(results: string[], result: string): void {
-  if (results.length < ABORT_ATTEMPT_RESULTS_KEPT) results.push(result);
-}
-
-function listenForForegroundAbort(
-  ctx: PluginContext,
-  runtime: ToolContext,
-  enabled: boolean,
-): () => void {
-  if (!enabled) return () => {};
-
-  let fired = false;
-  let disposed = false;
-  const onAbort = () => {
-    if (fired) return;
-    fired = true;
-    // The host can interrupt this tool before Rust has registered the foreground
-    // task. Wait on the abort result instead of losing that early interruption.
-    // Pi exposes a different abort surface, so this parity hook is OpenCode-only.
-    void abortForegroundWhenRegistered(ctx, runtime, () => disposed);
-  };
-
-  runtime.abort.addEventListener("abort", onAbort, { once: true });
-  if (runtime.abort.aborted) onAbort();
-  return () => {
-    disposed = true;
-    runtime.abort.removeEventListener("abort", onAbort);
-  };
 }
 
 /**
@@ -611,11 +509,21 @@ export function createBashTool(
         { env: {} },
       );
 
-      const removeAbortListener = listenForForegroundAbort(
-        ctx,
-        context,
-        !effectiveBackground && !requestedPty,
-      );
+      const removeAbortListener =
+        effectiveBackground || requestedPty
+          ? () => {}
+          : listenForForegroundAbort({
+              signal: context.abort,
+              giveUpAfterMs: ABORT_GIVE_UP_MS,
+              requestAbort: (transportTimeoutMs) =>
+                callBashBridge(ctx, context, "bash_abort_inflight", {}, { transportTimeoutMs }),
+              // A host often shuts down right after an interruption, before a
+              // buffered log line would be written.
+              report: async (message, data) => {
+                sessionLog(context.sessionID, message, data);
+                await flushLog();
+              },
+            });
       let data: Awaited<ReturnType<typeof withPermissionLoop>>;
       let usedHostFallback = false;
       try {
