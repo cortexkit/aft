@@ -19,14 +19,13 @@ fn returned_by(record: TerminalRecord) -> (String, String, PersistedTask) {
     let (registry, task_id, paths) =
         persist_accepted_with_snapshot(&root, root.join("unused"), "make");
     let task = registry.task(&task_id).unwrap();
-    task.state
-        .lock()
-        .unwrap()
-        .metadata
-        .remote
-        .as_mut()
-        .unwrap()
-        .return_paths = vec!["src/a.rs".into(), "test.log".into()];
+    {
+        let mut state = task.state.lock().unwrap();
+        let remote = state.metadata.remote.as_mut().unwrap();
+        remote.return_paths = vec!["src/a.rs".into(), "test.log".into()];
+        // Nobody changes the local file while the job runs.
+        remote.capture_notes = runon_capture::capture_notes(&root, &remote.return_paths);
+    }
     let mut sink = TaskSink::new(&registry, task.clone()).unwrap();
     let entries = ["src/a.rs", "test.log"].map(|path| {
         let mut entry = ReturnManifestEntry::returned(

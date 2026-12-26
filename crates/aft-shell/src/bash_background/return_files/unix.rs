@@ -60,6 +60,7 @@ pub(super) fn publish(file: &Publication<'_>, record: &mut Recorder<'_>) -> io::
     if stat_file_dev(file.directory.as_raw_fd())? == staged.0.st_dev {
         file.staged
             .set_permissions(fs::Permissions::from_mode(file.mode))?;
+        file.check_local_file()?;
         match put_at(
             file.only_new,
             file.private.as_raw_fd(),
@@ -106,6 +107,7 @@ fn copy_and_publish(file: &Publication<'_>, record: &mut Recorder<'_>) -> io::Re
         out.set_permissions(fs::Permissions::from_mode(file.mode))?;
         aft_store::sync::sync_all(&out, &temp_path)?;
         before_publish_for_test(&temp_path)?;
+        file.check_local_file()?;
         put_at(file.only_new, directory, temp, directory, file.name)
     })();
     if let Err(error) = published {

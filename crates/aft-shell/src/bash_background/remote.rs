@@ -1069,7 +1069,7 @@ impl TaskSink {
     }
 
     pub(crate) fn new(registry: &BgTaskRegistry, task: Arc<BgTask>) -> io::Result<Self> {
-        let (remote, workdir, project_root) = {
+        let (remote, workdir, project_root, started_at_ms) = {
             let state = task
                 .state
                 .lock()
@@ -1082,6 +1082,7 @@ impl TaskSink {
                     .ok_or_else(|| io::Error::other("remote record absent"))?,
                 state.metadata.workdir.clone(),
                 state.metadata.project_root.clone(),
+                state.metadata.started_at,
             )
         };
         // Staged bytes do not survive a restart: remove the files an earlier
@@ -1103,8 +1104,10 @@ impl TaskSink {
                     .clone(),
                 &task.task_id,
             )?;
-            let submitted = remote.capture_notes.return_files_submitted.clone();
-            Some(receiver.keep_local_edits(registry.local_edits(&task, submitted)))
+            Some(receiver.keep_local_edits(super::local_edits::LocalEdits {
+                submitted: remote.capture_notes.return_files_submitted.clone(),
+                started_at_ms,
+            }))
         } else {
             None
         };

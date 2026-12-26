@@ -72,16 +72,19 @@ fn report_lists_each_path_once_with_its_size_or_reason() {
     let report = render_report(&[
         ReturnedPath {
             checkout_path: None,
+            beside: None,
             path: "dist/app.bin".into(),
             outcome: ReturnOutcome::returned(430_112),
         },
         ReturnedPath {
             checkout_path: None,
+            beside: None,
             path: "dist/one.txt".into(),
             outcome: ReturnOutcome::returned(1),
         },
         ReturnedPath {
             checkout_path: None,
+            beside: None,
             path: "dist/absent.txt".into(),
             outcome: ReturnOutcome::NotReturned {
                 reason: NotReturned::Runner {
@@ -91,6 +94,7 @@ fn report_lists_each_path_once_with_its_size_or_reason() {
         },
         ReturnedPath {
             checkout_path: None,
+            beside: None,
             path: "dist/large.bin".into(),
             outcome: ReturnOutcome::NotReturned {
                 reason: NotReturned::Runner {
@@ -113,6 +117,7 @@ fn report_lists_each_path_once_with_its_size_or_reason() {
 fn a_local_non_regular_path_is_reported_in_the_approved_words() {
     let report = render_report(&[ReturnedPath {
         checkout_path: None,
+        beside: None,
         path: "dist/app.bin".into(),
         outcome: ReturnOutcome::NotReturned {
             reason: NotReturned::NotRegular,
@@ -283,149 +288,209 @@ mod receiving {
         }
     }
 
-    /// The returned copy was built from the submitted files. It replaces a
-    /// version written since then, which must stay reachable through undo.
-    #[test]
-    fn a_local_file_changed_while_the_job_ran_is_saved_for_undo_before_it_is_replaced() {
-        use crate::backup::BackupStore;
-        use crate::bash_background::registry::local_edits::{stamp_paths, FileStamp, LocalEdits};
+    use crate::bash_background::registry::local_edits::{stamp_paths, FileStamp, LocalEdits};
 
-        let vector = "failed-missing";
-        let requested = &return_vector_paths(vector)[0];
-        let saved =
-            "returned (5 bytes), replacing a newer local version; undo restores that version";
-        let unsaved =
-            "returned (5 bytes), replacing a newer local version that was not saved for undo";
-        for (submitted, now, with_undo, expected) in [
-            (
-                Some("as submitted"),
-                Some("edited while it ran"),
-                true,
-                saved,
-            ),
-            (None, Some("created while it ran"), true, saved),
-            (
-                Some("as submitted"),
-                Some("edited while it ran"),
-                false,
-                unsaved,
-            ),
-            // Nothing is lost in these: the submitted version, no version, and
-            // the very bytes the job returned.
-            (
-                Some("as submitted"),
-                Some("as submitted"),
-                true,
-                "returned (5 bytes)",
-            ),
-            (Some("as submitted"), None, true, "returned (5 bytes)"),
-            (
-                Some("as submitted"),
-                Some("hello"),
-                true,
-                "returned (5 bytes)",
-            ),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let root = fs::canonicalize(dir.path()).unwrap();
-            let storage = tempfile::tempdir().unwrap();
-            let local = root.join(requested);
-            fs::create_dir_all(local.parent().unwrap()).unwrap();
-            if let Some(text) = submitted {
-                fs::write(&local, text).unwrap();
-            }
-            let stamps = stamp_paths(&root, &return_vector_paths(vector));
-            // A restarted AFT reads them back from the task record.
-            let stamps: Vec<Option<FileStamp>> =
-                serde_json::from_str(&serde_json::to_string(&stamps).unwrap()).unwrap();
-            match now {
-                None => fs::remove_file(&local).unwrap(),
-                Some(text) if now != submitted => fs::write(&local, text).unwrap(),
-                Some(_) => {}
-            }
-            let store = Arc::new(parking_lot::Mutex::new(BackupStore::new_for_unit_test()));
-            store.lock().set_storage_dir(storage.path().to_path_buf());
-            let (_dir, private) = private_folder();
-            let mut receiver = receiver(vector, &root, &private).keep_local_edits(LocalEdits {
-                submitted: stamps,
-                store: with_undo.then(|| Arc::clone(&store)),
-                session: "session".into(),
-                harness: "opencode".into(),
-                operation: crate::backup::new_op_id(),
-                scope: None,
-                history: Default::default(),
-            });
-            let (report, _) = feed(&mut receiver, vector);
-            let report = render_report(&report);
-            assert_eq!(
-                report.lines().nth(1).unwrap(),
-                format!("  {requested}: {expected}"),
-                "{submitted:?} {now:?}"
-            );
-            assert_eq!(fs::read(&local).unwrap(), b"hello");
-            let mut store = store.lock();
-            crate::backup::with_request_harness("opencode", || {
-                if expected == saved {
-                    store.restore_last_operation("session").unwrap();
-                    assert_eq!(fs::read_to_string(&local).unwrap(), now.unwrap());
-                } else {
-                    assert!(store.history("session", &local).is_empty(), "{now:?}");
-                }
-            });
+    /// `dist/hello.txt` comes back as `hello`, and `dist/absent.txt` doesn't.
+    const ONE_FILE: &str = "failed-missing";
+    /// Its job's number ends with `00000001`.
+    const BESIDE: &str = "dist/hello.txt.returned-00000001";
+    const RETURNED: &str = "  dist/hello.txt: returned (5 bytes)";
+    const RETURNED_BESIDE: &str = "  dist/hello.txt: returned (5 bytes) as dist/hello.txt.returned-00000001; the local file changed after the job's copy was taken, so it was kept";
+
+    /// Receive the file of [`ONE_FILE`] and return its line of the report.
+    fn receive_one(root: &Path, local_edits: LocalEdits) -> (String, Vec<ReturnedPath>) {
+        let (_dir, private) = private_folder();
+        let mut receiver = receiver(ONE_FILE, root, &private).keep_local_edits(local_edits);
+        let (report, _) = feed(&mut receiver, ONE_FILE);
+        let line = render_report(&report).lines().nth(1).unwrap().to_owned();
+        (line, report)
+    }
+
+    fn submitted(root: &Path) -> LocalEdits {
+        LocalEdits {
+            submitted: stamp_paths(root, &return_vector_paths(ONE_FILE)),
+            started_at_ms: 0,
         }
     }
 
-    /// A newer version that can't be saved is not replaced: the server's copy
-    /// can be made again, the local one can't.
+    /// The returned file was built from the files as they were submitted. A
+    /// local file written since then can hold work that is nowhere else.
     #[test]
-    fn a_newer_local_file_that_cannot_be_saved_for_undo_is_kept() {
-        use crate::backup::BackupStore;
-        use crate::bash_background::registry::local_edits::{stamp_paths, LocalEdits};
+    fn a_local_file_changed_while_the_job_ran_stays_and_the_returned_one_goes_beside_it() {
+        for (before, now, expected) in [
+            (
+                Some("as submitted"),
+                Some("edited while it ran"),
+                RETURNED_BESIDE,
+            ),
+            (None, Some("created while it ran"), RETURNED_BESIDE),
+            // Nothing is lost in these: the submitted file, no file, and the
+            // very bytes the job returned.
+            (Some("as submitted"), Some("as submitted"), RETURNED),
+            (Some("as submitted"), None, RETURNED),
+            (Some("as submitted"), Some("hello"), RETURNED),
+        ] {
+            let label = format!("{before:?} {now:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            let local = root.join("dist/hello.txt");
+            fs::create_dir(root.join("dist")).unwrap();
+            if let Some(text) = before {
+                fs::write(&local, text).unwrap();
+            }
+            let mut edits = submitted(&root);
+            // A restarted AFT reads them back from the task record.
+            let stamps: Vec<Option<FileStamp>> =
+                serde_json::from_str(&serde_json::to_string(&edits.submitted).unwrap()).unwrap();
+            edits.submitted = stamps;
+            match now {
+                None => fs::remove_file(&local).unwrap(),
+                Some(text) if now != before => fs::write(&local, text).unwrap(),
+                Some(_) => {}
+            }
+            let (line, _) = receive_one(&root, edits);
+            assert_eq!(line, expected, "{label}");
+            if expected == RETURNED {
+                assert_eq!(fs::read(&local).unwrap(), b"hello", "{label}");
+                assert_eq!(files_under(&root), ["dist/hello.txt"], "{label}");
+            } else {
+                assert_eq!(fs::read_to_string(&local).unwrap(), now.unwrap(), "{label}");
+                assert_eq!(fs::read(root.join(BESIDE)).unwrap(), b"hello", "{label}");
+                assert_eq!(files_under(&root), ["dist/hello.txt", BESIDE], "{label}");
+            }
+        }
+    }
 
-        let vector = "failed-missing";
-        let requested = &return_vector_paths(vector)[0];
-        let head: subc_protocol::scope::ScopeStamp = serde_json::from_value(serde_json::json!({
-            "owner":{"kind":"reserved", "module_id":"prefrontal"}, "ref":"scope",
-            "scope_epoch":1, "kind":"head", "owner_authorized":true,
-            "attributes":{"agent_id":"agent"}
-        }))
-        .unwrap();
-        // A file where the undo folder belongs makes every save fail. Without
-        // aft.db nothing tells whether the chat still belongs to its agent.
-        for (scope, undo_folder, reason) in [
-            (None, "blocked", ""),
-            (Some(head), "free", "undo history is unavailable)"),
+    /// AFT 0.75.0 doesn't know that the file is beside the local one. It must
+    /// still read the saved report, and must not call the local file returned.
+    #[test]
+    fn a_report_of_a_file_beside_a_newer_local_one_is_readable_by_0_75_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let edits = submitted(&root);
+        fs::create_dir(root.join("dist")).unwrap();
+        fs::write(root.join("dist/hello.txt"), "created while it ran").unwrap();
+        let (_, report) = receive_one(&root, edits);
+        assert_eq!(
+            release_0_75::read(&report)[0].outcome,
+            release_0_75::ReturnOutcome::NotReturned {
+                reason: release_0_75::NotReturned::LocalWrite {
+                    error: format!("the local file changed after the job's copy was taken, so it was kept; the returned file is {BESIDE}"),
+                }
+            }
+        );
+        // The current AFT reads its own report back unchanged.
+        let saved = serde_json::to_string(&report).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<ReturnedPath>>(&saved).unwrap(),
+            report
+        );
+    }
+
+    /// A restart can receive the files of a job again. Nobody else writes a
+    /// file with the job's number in its name.
+    #[test]
+    fn an_earlier_file_beside_the_local_one_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let edits = submitted(&root);
+        fs::create_dir(root.join("dist")).unwrap();
+        fs::write(root.join("dist/hello.txt"), "created while it ran").unwrap();
+        fs::write(root.join(BESIDE), "an earlier copy").unwrap();
+        let (line, _) = receive_one(&root, edits);
+        assert_eq!(line, RETURNED_BESIDE);
+        assert_eq!(fs::read(root.join(BESIDE)).unwrap(), b"hello");
+        assert_eq!(files_under(&root), ["dist/hello.txt", BESIDE]);
+    }
+
+    /// A job that an older AFT started has no record of the submitted files.
+    /// Only the time of the last change tells there whether a file is newer.
+    #[test]
+    fn without_a_record_of_the_submitted_files_the_time_of_the_change_decides() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        const HOUR_MS: u64 = 3_600_000;
+        for (started_at_ms, expected, content) in [
+            (now - HOUR_MS, RETURNED_BESIDE, "local"),
+            (now + HOUR_MS, RETURNED, "hello"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let root = fs::canonicalize(dir.path()).unwrap();
-            let local = root.join(requested);
-            fs::create_dir_all(local.parent().unwrap()).unwrap();
-            let submitted = stamp_paths(&root, &return_vector_paths(vector));
-            fs::write(&local, "created while it ran").unwrap();
-            let storage = tempfile::tempdir().unwrap();
-            fs::write(storage.path().join("blocked"), "").unwrap();
-            let mut store = BackupStore::new_for_unit_test();
-            store.set_storage_dir(storage.path().join(undo_folder));
-            let (_dir, private) = private_folder();
-            let mut receiver = receiver(vector, &root, &private).keep_local_edits(LocalEdits {
-                submitted,
-                store: Some(Arc::new(parking_lot::Mutex::new(store))),
-                session: "session".into(),
-                harness: "opencode".into(),
-                operation: crate::backup::new_op_id(),
-                scope,
-                history: Default::default(),
-            });
-            let (report, _) = feed(&mut receiver, vector);
-            let report = render_report(&report);
-            assert!(
-                report.contains(&format!(
-                    "{requested}: not returned (could not write it here: a newer local version could not be saved for undo: {reason}"
-                )),
-                "{report}"
-            );
-            assert_eq!(fs::read_to_string(&local).unwrap(), "created while it ran");
+            let local = root.join("dist/hello.txt");
+            fs::create_dir(root.join("dist")).unwrap();
+            fs::write(&local, "local").unwrap();
+            let edits = LocalEdits {
+                submitted: Vec::new(),
+                started_at_ms,
+            };
+            let (line, _) = receive_one(&root, edits);
+            assert_eq!(line, expected);
+            assert_eq!(fs::read_to_string(&local).unwrap(), content);
         }
+    }
+
+    /// Copying a large file to another disk takes time, in which an editor can
+    /// save the local one.
+    #[test]
+    fn a_local_file_saved_while_the_returned_one_is_copied_stays() {
+        for before in [None, Some("as submitted")] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            let local = root.join("dist/hello.txt");
+            fs::create_dir(root.join("dist")).unwrap();
+            if let Some(text) = before {
+                fs::write(&local, text).unwrap();
+            }
+            let edits = submitted(&root);
+            let saved = local.clone();
+            let (line, _) = with_copy_for_test(|| {
+                with_before_publish_for_test(
+                    move |_| fs::write(&saved, "saved during the copy"),
+                    || receive_one(&root, edits),
+                )
+            });
+            assert_eq!(line, RETURNED_BESIDE, "{before:?}");
+            assert_eq!(fs::read(&local).unwrap(), b"saved during the copy");
+            assert_eq!(fs::read(root.join(BESIDE)).unwrap(), b"hello");
+            assert_eq!(files_under(&root), ["dist/hello.txt", BESIDE]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_newer_local_file_with_the_returned_bytes_only_becomes_executable() {
+        let vector = "two-files-executable-and-non-executable";
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        // The same job already placed both files, so their bytes are equal.
+        receive(vector, &root);
+        let (tool, other) = (root.join("dist/tool"), root.join("dist/empty.txt"));
+        set_mode(&tool, 0o644);
+        set_mode(&other, 0o755);
+        let version = |path: &Path| {
+            let metadata = fs::metadata(path).unwrap();
+            (metadata.ino(), metadata.mtime(), metadata.mtime_nsec())
+        };
+        let before = (version(&tool), version(&other));
+        let (_dir, private) = private_folder();
+        let mut receiver = receiver(vector, &root, &private).keep_local_edits(LocalEdits {
+            submitted: vec![None, None],
+            started_at_ms: 0,
+        });
+        let (report, _) = feed(&mut receiver, vector);
+        assert_eq!(report[0].outcome, ReturnOutcome::returned(5));
+        assert_eq!(report[1].outcome, ReturnOutcome::returned(0));
+        assert_eq!((version(&tool), version(&other)), before, "not written");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(
+            mode(&tool) & 0o700,
+            0o700,
+            "the server's file is executable"
+        );
+        assert_eq!(mode(&other) & 0o777, 0o755, "nobody asked to change it");
+        assert_eq!(files_under(&root), ["dist/empty.txt", "dist/tool"]);
     }
 
     #[test]

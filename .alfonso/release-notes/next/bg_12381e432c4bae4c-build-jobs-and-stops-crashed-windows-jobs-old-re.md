@@ -1,0 +1,2 @@
+- **A file that a build server returns never replaces newer work.** When the local file changed after the job's copy was taken, it now stays as it is, and the returned file is written beside it, for example as `result.json.returned-1a2b3c4d`. Before, the returned file replaced it, and a local file that undo doesn't keep was lost.
+- **A command that crashed on a Windows build server doesn't replace a local file.** A crash, for example an access violation, can leave half a file. The local file stays, as it does for a job that was stopped.

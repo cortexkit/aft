@@ -2591,7 +2591,7 @@ impl AppContext {
         let context = AppContext {
             app: Arc::clone(&app),
             provider,
-            backup: runtime_handles::shared_backups(&bash_background, backup),
+            backup: Arc::new(parking_lot::Mutex::new(backup)),
             checkpoint: parking_lot::Mutex::new(checkpoint_store),
             checkpoint_namespace_request,
             config,

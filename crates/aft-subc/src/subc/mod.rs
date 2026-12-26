@@ -102,8 +102,6 @@ pub(crate) use consent::{ConsentCall, ConsentError, ConsentFuture, ConsentTransp
 mod consent_fixtures;
 mod deferred_reply;
 #[cfg(test)]
-mod return_undo_tests;
-#[cfg(test)]
 use deferred_reply::deliver_resolved_subc_response;
 #[cfg(all(test, unix))]
 mod deleted_root_reclaim_tests;
