@@ -37,15 +37,33 @@ fn names(request: &HashMap<String, String>) -> impl Iterator<Item = &'static str
 
 /// What a sandbox leaves open of the local network.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LocalNetwork {
+enum LocalNetwork {
     Open,
     /// The Windows sandbox closes it, except for this computer itself.
     Closed,
 }
 
+/// [`add_in`] for a command without a system sandbox around it.
+pub(crate) fn add(environment: &mut ChildEnvironment, request: &HashMap<String, String>) {
+    add_in(environment, request, LocalNetwork::Open);
+}
+
+/// [`add_in`] for a command that the system's sandbox holds.
+pub(crate) fn add_for_launcher(
+    environment: &mut ChildEnvironment,
+    request: &HashMap<String, String>,
+) {
+    let local_network = if cfg!(windows) {
+        LocalNetwork::Closed
+    } else {
+        LocalNetwork::Open
+    };
+    add_in(environment, request, local_network);
+}
+
 /// Adds the proxy variables of AFT's own environment, without name and password, or
 /// the proxy from the computer's network settings if AFT has no such variable.
-pub(crate) fn add(
+fn add_in(
     environment: &mut ChildEnvironment,
     request: &HashMap<String, String>,
     local_network: LocalNetwork,
@@ -126,7 +144,7 @@ fn add_from_system(
     }
 }
 
-/// Takes out what [`add`] has added.
+/// Takes out what [`add_in`] has added.
 pub(crate) fn remove(environment: &mut ChildEnvironment, request: &HashMap<String, String>) {
     let names: Vec<_> = names(request).collect();
     environment.retain(|key, _| !names.iter().any(|name| key.eq_ignore_ascii_case(name)));
@@ -312,7 +330,7 @@ mod tests {
         {
             std::env::set_var("https_proxy", "name:secret@lower.test:8080");
             let mut environment = ChildEnvironment::new();
-            add(&mut environment, &nothing, LocalNetwork::Open);
+            add(&mut environment, &nothing);
             let lower = environment.get(OsStr::new("https_proxy"));
             assert_eq!(lower, Some(&OsString::from("lower.test:8080")));
             let all = format!("{environment:?}");
@@ -342,7 +360,7 @@ mod tests {
 
     fn added(request: &HashMap<String, String>, network: LocalNetwork) -> ChildEnvironment {
         let mut environment = ChildEnvironment::new();
-        add(&mut environment, request, network);
+        add_in(&mut environment, request, network);
         environment
     }
 
