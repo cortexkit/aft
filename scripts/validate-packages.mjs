@@ -104,9 +104,11 @@ for (const { dir, os, cpu } of PLATFORMS) {
   }
   if (process.argv.includes("--check-platform-packs")) {
     try {
-      const [pack] = JSON.parse(
+      const packs = JSON.parse(
         execFileSync("npm", ["pack", "--dry-run", "--json", pkgDir], { encoding: "utf8" }),
       );
+      // Up to npm 11 this is a list; npm 12 gives an object keyed by package name.
+      const pack = Array.isArray(packs) ? packs[0] : packs[pkg.name];
       for (const file of shippedFiles) {
         if (!pack.files.some((entry) => entry.path === file && entry.size > 0)) {
           fail(label, `npm pack is missing nonempty ${file}`);
