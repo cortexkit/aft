@@ -183,7 +183,7 @@ fn macos_stop_ends_nohup_and_disowned_children() {
         let command = format!(
             "/bin/bash -c 'set -m; {start} echo $! > child.new; mv child.new child; sleep 45'"
         );
-        for (_, _, stop) in [STOPS[0], STOPS[6]] {
+        for (_, _, stop) in [&STOPS[0], &STOPS[6]] {
             let registry = registry();
             let dir = tempfile::tempdir().unwrap();
             let id = spawn(&registry, dir.path(), &command, false);
@@ -203,7 +203,7 @@ fn macos_stop_ends_nohup_and_disowned_children() {
 fn macos_stop_leaves_a_child_it_cannot_prove() {
     let command =
         "/bin/bash -c 'set -m; sleep 20 & echo $! > child.new; mv child.new child'; sleep 45";
-    for (name, _, stop) in [STOPS[0], STOPS[6]] {
+    for (name, _, stop) in [&STOPS[0], &STOPS[6]] {
         let registry = registry();
         let dir = tempfile::tempdir().unwrap();
         let id = spawn(&registry, dir.path(), command, false);
