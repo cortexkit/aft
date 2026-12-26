@@ -13,7 +13,7 @@ pub enum WindowsShell {
     /// handles bash-style chained shell invocations correctly.
     Cmd,
     /// POSIX shell — typically Git for Windows' bash.exe,
-    /// resolved either from `$SHELL` or auto-detected next to `git` on PATH.
+    /// resolved either from `$SHELL` or from a Git for Windows installation.
     /// Invoked as `<binary> -c <command>` like a Unix shell. The path is
     /// absolute so launching uses the same binary that was selected.
     Posix(PathBuf),
