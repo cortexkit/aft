@@ -13,6 +13,9 @@
 //!   budget, and says so.
 
 use std::borrow::Cow;
+use std::ops::Range;
+
+use aft_base::text_boundary::preserve_token_boundaries;
 
 use crate::commands::grep::{
     truncate_grep_line, GREP_LINE_TRUNCATED_MARKER, GREP_MAX_LINE_CHARS, GREP_MAX_OUTPUT_BYTES,
@@ -74,19 +77,19 @@ impl RenderedWindow {
 /// column. It keeps only the prefix, the match window and a bounded tail.
 pub(crate) struct LineWindow {
     anchor: usize,
+    match_bytes: usize,
     count: usize,
-    prefix: String,
     window: String,
     tail: std::collections::VecDeque<char>,
     pending: Option<char>,
 }
 
 impl LineWindow {
-    pub(crate) fn new(column: u32) -> Self {
+    pub(crate) fn new(column: u32, match_bytes: usize) -> Self {
         Self {
             anchor: column.saturating_sub(1) as usize,
+            match_bytes,
             count: 0,
-            prefix: String::new(),
             window: String::new(),
             tail: std::collections::VecDeque::new(),
             pending: None,
@@ -102,31 +105,34 @@ impl LineWindow {
     }
 
     fn character(&mut self, character: char) {
-        let body = SNIPPET_LINE_MAX_CHARS - 1;
-        if self.count < SNIPPET_LINE_MAX_CHARS {
-            self.prefix.push(character);
-        }
-        let start = self.anchor.saturating_sub(WINDOW_LEAD_CHARS);
-        if (start..start.saturating_add(body)).contains(&self.count) {
+        let context = SNIPPET_LINE_MAX_CHARS;
+        let start = self.start().saturating_sub(context);
+        if (start..self.context_end()).contains(&self.count) {
             self.window.push(character);
         }
-        if self.tail.len() == body {
+        if self.tail.len() == 2 * context {
             self.tail.pop_front();
         }
         self.tail.push_back(character);
         self.count += 1;
     }
 
-    /// Once the window has text beyond it, later bytes cannot change it.
+    fn start(&self) -> usize {
+        self.anchor.saturating_sub(WINDOW_LEAD_CHARS)
+    }
+
+    fn context_end(&self) -> usize {
+        self.start()
+            .saturating_add(self.body_chars() + SNIPPET_LINE_MAX_CHARS)
+    }
+
+    fn body_chars(&self) -> usize {
+        SNIPPET_LINE_MAX_CHARS - usize::from(self.start() != 0)
+    }
+
+    /// Once the window has its trailing context, later bytes cannot change it.
     pub(crate) fn ready(&self) -> bool {
-        self.count
-            > if self.anchor <= WINDOW_LEAD_CHARS {
-                SNIPPET_LINE_MAX_CHARS
-            } else {
-                self.anchor
-                    .saturating_sub(WINDOW_LEAD_CHARS)
-                    .saturating_add(SNIPPET_LINE_MAX_CHARS - 1)
-            }
+        self.count >= self.context_end()
     }
 
     pub(crate) fn finish(mut self) -> RenderedWindow {
@@ -134,28 +140,26 @@ impl LineWindow {
             self.character(last);
         }
         if self.count <= SNIPPET_LINE_MAX_CHARS {
-            return RenderedWindow::new(self.prefix, 0, "", "");
+            return RenderedWindow::new(self.tail.into_iter().collect(), 0, "", "");
         }
-        if self.anchor <= WINDOW_LEAD_CHARS {
-            return RenderedWindow::new(self.prefix, 0, "", SNIPPET_LINE_TRUNCATED_MARKER);
-        }
-        let start = self.anchor.saturating_sub(WINDOW_LEAD_CHARS);
-        let body = SNIPPET_LINE_MAX_CHARS - 1;
-        if start >= self.count.saturating_sub(body) {
-            RenderedWindow::new(
-                self.tail.into_iter().collect(),
-                self.count - body,
-                LEADING_ELLIPSIS,
-                "",
-            )
+        let body = self.body_chars();
+        let start = self.start().min(self.count - body);
+        let end = start + body;
+        let (context, origin) = if end == self.count {
+            let origin = self.count - self.tail.len();
+            (self.tail.into_iter().collect(), origin)
         } else {
-            RenderedWindow::new(
-                self.window,
-                start,
-                LEADING_ELLIPSIS,
-                SNIPPET_LINE_TRUNCATED_MARKER,
-            )
-        }
+            let origin = self.start().saturating_sub(SNIPPET_LINE_MAX_CHARS);
+            (self.window, origin)
+        };
+        let anchor = char_byte(&context, self.anchor.saturating_sub(origin));
+        render_window(
+            &context,
+            start..end,
+            origin,
+            self.count,
+            anchor..anchor.saturating_add(self.match_bytes.max(1)),
+        )
     }
 }
 
@@ -226,27 +230,59 @@ pub(crate) fn window_snippet_line(line: &str, anchor: usize) -> String {
     }
     let anchor = floor_char_boundary(line, anchor);
     let chars_before_anchor = line[..anchor].chars().count();
-    if chars_before_anchor <= WINDOW_LEAD_CHARS {
-        return cap_snippet_line(line).into_owned();
+    if chars_before_anchor <= WINDOW_LEAD_CHARS && is_already_bounded(line) {
+        return line.to_owned();
     }
+    let body_chars = SNIPPET_LINE_MAX_CHARS - usize::from(chars_before_anchor > WINDOW_LEAD_CHARS);
+    let start_char = chars_before_anchor
+        .saturating_sub(WINDOW_LEAD_CHARS)
+        .min(total_chars - body_chars);
+    render_window(
+        line,
+        start_char..start_char + body_chars,
+        0,
+        total_chars,
+        anchor..anchor.saturating_add(1),
+    )
+    .text
+}
 
-    // One character of the limit goes to the leading ellipsis. When the match
-    // is near the end of the line, the window starts earlier so it stays full.
-    let body_chars = SNIPPET_LINE_MAX_CHARS - LEADING_ELLIPSIS.chars().count();
-    let start_char =
-        (chars_before_anchor - WINDOW_LEAD_CHARS).min(total_chars.saturating_sub(body_chars));
-    let start_byte = line
-        .char_indices()
-        .nth(start_char)
-        .map_or(line.len(), |(index, _)| index);
-    let rest = &line[start_byte..];
-    match rest.char_indices().nth(body_chars) {
-        None => format!("{LEADING_ELLIPSIS}{rest}"),
-        Some((cut, _)) => format!(
-            "{LEADING_ELLIPSIS}{}{SNIPPET_LINE_TRUNCATED_MARKER}",
-            &rest[..cut]
-        ),
-    }
+fn char_byte(line: &str, index: usize) -> usize {
+    line.char_indices()
+        .nth(index)
+        .map_or(line.len(), |(byte, _)| byte)
+}
+
+fn render_window(
+    context: &str,
+    chars: Range<usize>,
+    origin: usize,
+    total_chars: usize,
+    matched: Range<usize>,
+) -> RenderedWindow {
+    let original = char_byte(context, chars.start - origin)..char_byte(context, chars.end - origin);
+    let safe = preserve_token_boundaries(context.as_bytes(), original.clone(), chars.len());
+    let match_start = original.start.max(matched.start);
+    let match_end = original.end.min(matched.end);
+    let range = if match_start < match_end && (safe.start > match_start || safe.end < match_end) {
+        original
+    } else {
+        safe
+    };
+    RenderedWindow::new(
+        context[range.clone()].to_owned(),
+        origin + context[..range.start].chars().count(),
+        if chars.start == 0 {
+            ""
+        } else {
+            LEADING_ELLIPSIS
+        },
+        if chars.end == total_chars {
+            ""
+        } else {
+            SNIPPET_LINE_TRUNCATED_MARKER
+        },
+    )
 }
 
 /// Byte offset of the first case-insensitive (ASCII) occurrence of `needle`
@@ -281,6 +317,47 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
         index -= 1;
     }
     index
+}
+
+#[cfg(test)]
+#[test]
+fn token_boundaries_keep_search_snippets_and_grep_matches_whole() {
+    let left = "Lt_01+/=aBcD-Ef2345";
+    let right = "Rt_67+/=gHiJ-Kl8901";
+    let start = 110;
+    let end = start + SNIPPET_LINE_MAX_CHARS - 1;
+    let mut line = " ".repeat(end + 200);
+    line.replace_range(start - 9..start - 9 + left.len(), left);
+    line.replace_range(end - 9..end - 9 + right.len(), right);
+    let anchor = start + WINDOW_LEAD_CHARS;
+    line.replace_range(anchor..anchor + 6, "needle");
+    let snippet = window_snippet_line(&line, anchor);
+    assert!(snippet.contains("needle"));
+    assert!(snippet.ends_with(SNIPPET_LINE_TRUNCATED_MARKER));
+    for token in [left, right] {
+        assert!(token
+            .as_bytes()
+            .windows(8)
+            .all(|piece| !snippet.as_bytes().windows(8).any(|shown| shown == piece)));
+    }
+
+    let mut window = LineWindow::new(anchor as u32 + 1, 6);
+    window.push(&line[..end]);
+    assert!(!window.ready());
+    window.push(&line[end..]);
+    let shown = window.finish();
+    assert_eq!(shown.text, snippet);
+    assert_eq!(shown.origin, start - 9 + left.len());
+
+    // The right cut crosses a run containing the match. Keep the old window.
+    let matched_run = format!("needle{}", "x".repeat(440));
+    line.replace_range(anchor..anchor + matched_run.len(), &matched_run);
+    let mut window = LineWindow::new(anchor as u32 + 1, 6);
+    window.push(&line);
+    let shown = window.finish();
+    assert!(shown.text.contains("needle"));
+    assert_eq!(shown.origin, start);
+    assert!(shown.text.ends_with(SNIPPET_LINE_TRUNCATED_MARKER));
 }
 
 /// Result text under construction for one reply, bounded by a byte budget.

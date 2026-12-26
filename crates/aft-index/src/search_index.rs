@@ -5026,31 +5026,44 @@ pub(crate) fn line_details_bytes_with_cr_policy(
 
 /// The text grep keeps for a matching line. A line of at most
 /// `GREP_MAX_LINE_CHARS` characters is kept whole. A longer line is kept as
-/// exactly what the grep renderer prints for it: its first
-/// `GREP_MAX_LINE_CHARS` characters and the truncation marker. Every renderer
-/// cuts at that length or shorter, so the printed output is the same as for
-/// the whole line, while a match on a multi-megabyte minified line no longer
-/// decodes and copies the whole line.
+/// a bounded prefix and the truncation marker, without decoding and copying
+/// a whole multi-megabyte minified line.
 pub(crate) fn bounded_grep_line_text(line: &str) -> String {
     match line.char_indices().nth(GREP_MAX_LINE_CHARS) {
         None => line.to_string(),
-        Some((cut, _)) => format!("{}{}", &line[..cut], GREP_LINE_TRUNCATED_MARKER),
+        Some((cut, _)) => {
+            let end = aft_base::text_boundary::preserve_token_boundaries(
+                line.as_bytes(),
+                0..cut,
+                GREP_MAX_LINE_CHARS,
+            )
+            .end;
+            format!("{}{}", &line[..end], GREP_LINE_TRUNCATED_MARKER)
+        }
     }
 }
 
 /// [`bounded_grep_line_text`] for raw line bytes, decoded lossily as the
 /// whole line would be. Only a prefix of the line is decoded: a UTF-8
 /// character is at most 4 bytes and an invalid byte decodes to one
-/// replacement character, so the first `(GREP_MAX_LINE_CHARS + 2) * 4` bytes
-/// hold at least `GREP_MAX_LINE_CHARS + 1` characters that decode exactly as
-/// in the whole line (only a sequence cut by the prefix end, at most its last
-/// 3 bytes, can decode differently). A line longer than that prefix therefore
-/// always has more than `GREP_MAX_LINE_CHARS` characters and is cut.
+/// replacement character. Leave enough bytes after the cut to tell whether a
+/// run crossing it is longer than the display window.
 #[doc(hidden)]
 pub fn bounded_grep_line_text_bytes(line: &[u8]) -> String {
-    const PREFIX_BYTES: usize = (GREP_MAX_LINE_CHARS + 2) * 4;
+    const PREFIX_BYTES: usize = GREP_MAX_LINE_CHARS * 5 + 4;
     let prefix = &line[..line.len().min(PREFIX_BYTES)];
     bounded_grep_line_text(&String::from_utf8_lossy(prefix))
+}
+
+#[cfg(test)]
+#[test]
+fn token_boundaries_protect_the_grep_prefix_even_with_multibyte_context() {
+    let prefix = format!("{} ", "🦀".repeat(GREP_MAX_LINE_CHARS - 11));
+    let line = format!("{prefix}Az-012345_6789+/=BCDef tail");
+    assert_eq!(
+        bounded_grep_line_text_bytes(line.as_bytes()),
+        format!("{prefix}{GREP_LINE_TRUNCATED_MARKER}")
+    );
 }
 
 #[cfg(any(test, feature = "test-support"))]

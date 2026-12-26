@@ -1564,7 +1564,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         file: "bash_background/registry/artifact_access.rs",
         enclosing_item: "read_artifact_page",
         location_or_primitive: "ARTIFACT_PAGE_BYTES",
-        reason: "raw artifact transport is paged in bytes, not output lines or list records; callers continue at the actual returned byte offset and has_more discloses a captured backlog rather than claiming exhaustion",
+        reason: "raw artifact transport is paged in bytes, not output lines or list records; callers continue at the actual returned byte offset, including when a cut moves to a token boundary",
     },
     ExclusionEntry {
         file: "commands/bash_status.rs",

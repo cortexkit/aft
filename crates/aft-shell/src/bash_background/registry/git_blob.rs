@@ -136,7 +136,7 @@ pub(super) fn cap_git_blob_prefix(
     body: &str,
     recovery: &mut RecoveryContext,
 ) -> (String, bool, usize) {
-    use aft_base::text_boundary::floor_char_boundary;
+    use aft_base::text_boundary::{floor_char_boundary, preserve_token_boundaries};
 
     let cap = FINAL_OUTPUT_BODY_CAP_BYTES;
     recovery.byte_truncated |= body.len() > cap;
@@ -152,7 +152,7 @@ pub(super) fn cap_git_blob_prefix(
         let prefix = &body[..floor_char_boundary(body, budget)];
         match prefix.rfind('\n') {
             Some(end) => &prefix[..=end],
-            None => prefix,
+            None => &body[preserve_token_boundaries(body.as_bytes(), 0..prefix.len(), budget)],
         }
     } else {
         body

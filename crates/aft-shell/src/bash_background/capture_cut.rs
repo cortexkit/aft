@@ -129,10 +129,35 @@ pub fn read_page_with(
     offset: u64,
     after_sample: impl FnOnce(),
 ) -> io::Result<ArtifactPage> {
+    let mut page = read_page_context_with(paths, artifact, offset, after_sample)?;
+    let start = page.next_offset - page.bytes.len() as u64;
+    let end = aft_base::text_boundary::preserve_token_boundaries(
+        &page.bytes,
+        0..ARTIFACT_PAGE_BYTES.min(page.bytes.len()),
+        ARTIFACT_PAGE_BYTES,
+    )
+    .end;
+    page.has_more |= end < page.bytes.len();
+    page.next_offset = start + end as u64;
+    page.bytes.truncate(end);
+    Ok(page)
+}
+
+/// A raw page with trailing context for callers that apply their own smaller
+/// display budget. The caller must cut at its display endpoint before returning
+/// the bytes and set the continuation offset to that endpoint.
+pub fn read_page_context_with(
+    paths: &TaskPaths,
+    artifact: TaskArtifact,
+    offset: u64,
+    after_sample: impl FnOnce(),
+) -> io::Result<ArtifactPage> {
     let (mut file, len, removed_prefix) = sample_with_cut(paths, artifact)?;
     after_sample();
     let start = offset.min(len);
-    let requested = len.saturating_sub(start).min(ARTIFACT_PAGE_BYTES as u64);
+    let requested = len
+        .saturating_sub(start)
+        .min(2 * ARTIFACT_PAGE_BYTES as u64);
     let bytes = file.read_range(start, requested)?;
     let next_offset = start + bytes.len() as u64;
     // A short/empty read reached the handle's current EOF, even if its

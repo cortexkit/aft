@@ -1,4 +1,4 @@
-use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary};
+use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary, preserve_token_boundaries};
 
 pub const FINAL_OUTPUT_CAP_BYTES: usize = 16 * 1024;
 // Reserve room for `\nshown N of M lines (cap)` in the status preview.
@@ -520,10 +520,9 @@ fn cap_test_verdict(
     let marker = if completion_preview {
         marker
     } else {
-        &marker[..floor_char_boundary(
-            marker,
-            threshold.saturating_sub(minimum_body + 2).min(marker.len()),
-        )]
+        let capacity = threshold.saturating_sub(minimum_body + 2);
+        let end = floor_char_boundary(marker, capacity.min(marker.len()));
+        &marker[preserve_token_boundaries(marker.as_bytes(), 0..end, capacity)]
     };
     let essentials_budget = threshold.saturating_sub(marker.len() + 2);
     let crowded_failure = failed_test && required_bytes - 1 > essentials_budget;
@@ -932,6 +931,8 @@ fn cap_required_lines(
             let room = limit.saturating_sub(marker_len);
             let head = floor_char_boundary(line, room / 3);
             let tail = ceil_char_boundary(line, line.len() - (room - head));
+            let head = preserve_token_boundaries(line.as_bytes(), 0..head, room).end;
+            let tail = preserve_token_boundaries(line.as_bytes(), tail..line.len(), room).start;
             append(&mut output, 0..head);
             output.insert(&format!("...<truncated {} bytes>...", tail - head));
             append(&mut output, tail..line.len());
@@ -1057,28 +1058,40 @@ fn cap_head_tail_pieces(
         return (PiecedText::whole(input), false);
     }
 
-    let head_end = floor_char_boundary(input, keep_head.min(input.len()));
+    let mut head_end = floor_char_boundary(input, keep_head.min(input.len()));
     let mut tail_start = ceil_char_boundary(input, input.len().saturating_sub(keep_tail));
 
     if head_end >= tail_start {
         return (PiecedText::whole(input), false);
     }
 
-    let marker_prefix_len = if head_end == 0 || input[..head_end].ends_with('\n') {
-        0
-    } else {
-        1
-    };
+    let mut preserve = false;
     loop {
+        if preserve {
+            head_end =
+                preserve_token_boundaries(input.as_bytes(), 0..head_end, threshold_bytes).end;
+            tail_start = preserve_token_boundaries(
+                input.as_bytes(),
+                tail_start..input.len(),
+                threshold_bytes,
+            )
+            .start;
+        }
         let truncated_bytes = tail_start - head_end;
-        let marker_len = marker_prefix_len
+        let marker_len = usize::from(head_end > 0 && !input[..head_end].ends_with('\n'))
             + "...<truncated ".len()
             + truncated_bytes.to_string().len()
             + " bytes>...\n".len();
         let max_tail = threshold_bytes.saturating_sub(head_end + marker_len);
         let adjusted_tail_start = ceil_char_boundary(input, input.len().saturating_sub(max_tail));
         if adjusted_tail_start <= tail_start {
-            break;
+            if preserve {
+                break;
+            }
+            // Apply the boundary rule after settling the original byte budget,
+            // so the adjustment never buys room to show a longer tail.
+            preserve = true;
+            continue;
         }
         tail_start = adjusted_tail_start;
         if head_end >= tail_start {
@@ -1249,33 +1262,46 @@ fn marker_capped_output(
     marker: &str,
     threshold_bytes: usize,
 ) -> PiecedText {
-    let output = marker_output(input, head_end, tail_start, marker);
-    if output.text.len() <= threshold_bytes {
-        return output;
-    }
-
     let separator_len = usize::from(head_end > 0 && !input[..head_end].ends_with('\n'));
     let marker_line_len = marker.len().saturating_add(1);
+    let tail_bytes = |start| input.len() - start + usize::from(start < input.len());
+    let head_and_marker = head_end + separator_len + marker.len();
+    // Choose the original byte window first; moving its edges must not let
+    // this reply select a larger head or tail instead of the original cut.
+    if head_and_marker + tail_bytes(tail_start) <= threshold_bytes {
+        return marker_output(input, head_end, tail_start, marker, threshold_bytes);
+    }
+
     let tail_budget = threshold_bytes.saturating_sub(head_end + separator_len + marker_line_len);
     let adjusted_tail_start = ceil_char_boundary(input, input.len().saturating_sub(tail_budget));
-    let output = marker_output(input, head_end, tail_start.max(adjusted_tail_start), marker);
-    if output.text.len() <= threshold_bytes {
-        return output;
+    let tail_start = tail_start.max(adjusted_tail_start);
+    if head_and_marker + tail_bytes(tail_start) <= threshold_bytes {
+        return marker_output(input, head_end, tail_start, marker, threshold_bytes);
     }
 
     // If the marker itself still fits, prefer preserving it and trimming all head
     // content before resorting to a marker-only hard cap.
     let tail_budget = threshold_bytes.saturating_sub(marker_line_len);
     let adjusted_tail_start = ceil_char_boundary(input, input.len().saturating_sub(tail_budget));
-    let output = marker_output(input, 0, adjusted_tail_start, marker);
-    if output.text.len() <= threshold_bytes {
-        return output;
+    if marker.len() + tail_bytes(adjusted_tail_start) <= threshold_bytes {
+        return marker_output(input, 0, adjusted_tail_start, marker, threshold_bytes);
     }
 
-    PiecedText::inserted(&marker[..floor_char_boundary(marker, threshold_bytes.min(marker.len()))])
+    let end = floor_char_boundary(marker, threshold_bytes.min(marker.len()));
+    let end = preserve_token_boundaries(marker.as_bytes(), 0..end, threshold_bytes).end;
+    PiecedText::inserted(&marker[..end])
 }
 
-fn marker_output(input: &str, head_end: usize, tail_start: usize, marker: &str) -> PiecedText {
+fn marker_output(
+    input: &str,
+    head_end: usize,
+    tail_start: usize,
+    marker: &str,
+    capacity: usize,
+) -> PiecedText {
+    let head_end = preserve_token_boundaries(input.as_bytes(), 0..head_end, capacity).end;
+    let tail_start =
+        preserve_token_boundaries(input.as_bytes(), tail_start..input.len(), capacity).start;
     let mut output = PiecedText::default();
     output.copy(input, 0..head_end);
     if head_end > 0 && !output.text.ends_with('\n') {
@@ -1323,6 +1349,41 @@ pub fn retained_json_output_pointer(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_boundaries_protect_bash_middle_and_completion_previews() {
+        use super::*;
+
+        let token = "Az-012345_6789+/=BCDef";
+        let input = format!(
+            "head {}{token}{}{token}{} tail",
+            " ".repeat(49),
+            " ".repeat(200),
+            " ".repeat(48)
+        );
+        let middle = cap_head_tail(&input, 160, 64, 64);
+        assert!(middle.text.starts_with("head "));
+        assert!(middle.text.ends_with(" tail"));
+
+        let (threshold, _, tail) = completion_caps(true);
+        let input = format!(
+            "{} {token}{} end",
+            " ".repeat(threshold + 1),
+            " ".repeat(tail - 14)
+        );
+        let marker = "[truncated output; full output unavailable]";
+        let preview = cap_completion_output_with_marker(&input, marker, true);
+        assert!(preview.text.ends_with(" end"));
+        assert!(preview.text.contains(marker));
+        assert!(preview.text.len() <= threshold + marker.len() + 1);
+        assert!(middle.text.contains("<truncated "));
+
+        for shown in [middle.text, preview.text] {
+            for piece in token.as_bytes().windows(8) {
+                assert!(!shown.as_bytes().windows(8).any(|bytes| bytes == piece));
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

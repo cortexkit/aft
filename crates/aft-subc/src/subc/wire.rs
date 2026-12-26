@@ -1129,15 +1129,36 @@ fn truncate_rendered_text(text: &str, limit: usize) -> Cow<'_, str> {
         transport_limit_mib(limit)
     );
     let suffix = format!("\n{notice}");
-    let mut prefix_end = text.len().min(limit.saturating_sub(suffix.len()));
+    let capacity = limit.saturating_sub(suffix.len());
+    let mut prefix_end = text.len().min(capacity);
     while !text.is_char_boundary(prefix_end) {
         prefix_end -= 1;
     }
+    let prefix_end = aft_base::text_boundary::preserve_token_boundaries(
+        text.as_bytes(),
+        0..prefix_end,
+        capacity,
+    )
+    .end;
 
     let mut truncated = String::with_capacity(prefix_end.saturating_add(suffix.len()));
     truncated.push_str(&text[..prefix_end]);
     truncated.push_str(&suffix);
     Cow::Owned(truncated)
+}
+
+#[cfg(test)]
+#[test]
+fn token_boundaries_protect_transport_fallback_text() {
+    let limit = 1024;
+    let baseline = truncate_rendered_text(&" ".repeat(2 * limit), limit).into_owned();
+    let (body, notice) = baseline.split_once('\n').unwrap();
+    let prefix = " ".repeat(body.len() - 10);
+    let input = format!("{prefix}Az-012345_6789+/=BCDef{}", " ".repeat(limit));
+    assert_eq!(
+        truncate_rendered_text(&input, limit),
+        format!("{prefix}\n{notice}")
+    );
 }
 
 #[cfg(test)]
