@@ -18,6 +18,7 @@ pub(super) mod words;
 
 const TEMPLATE_REVISION: u64 = 1;
 const OUTCOME_SUMMARY_REVISION: u64 = 2;
+const PICTURE_PAGE_REVISION: u64 = 3;
 const BASH_STATUS_V1_PIN: &str =
     "tp2:bash_status:d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c:1";
 
@@ -34,17 +35,20 @@ const TOOLS: [(&str, &str); 9] = [
     ("bash_kill", "terminal"),
 ];
 
-pub(super) static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
+static VIEWS: LazyLock<BTreeMap<String, Vec<ViewManifest>>> = LazyLock::new(|| {
     let mut views = BTreeMap::new();
     for tool in versions::current_pin_tools() {
         let Some((_, icon)) = TOOLS.iter().find(|(name, _)| *name == tool.name) else {
             continue;
         };
         let pin = tool.schema_pin().encode().expect("current read-side pin");
-        views.entry(pin).or_insert_with(|| manifest(tool, icon));
+        views
+            .entry(pin)
+            .or_insert_with(|| vec![manifest(tool, icon)]);
     }
     let current = views
         .values()
+        .filter_map(|history| history.last())
         .find(|view| {
             view.tool
                 .as_ref()
@@ -61,7 +65,18 @@ pub(super) static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::ne
     assert!(previous
         .check_pin(BASH_STATUS_V1_PIN)
         .expect("shipped bash_status pin"));
-    assert!(views.insert(BASH_STATUS_V1_PIN.into(), previous).is_none());
+    assert!(views
+        .insert(BASH_STATUS_V1_PIN.into(), vec![previous])
+        .is_none());
+
+    // Keep the exact old read pages for callers that already pinned the templates.
+    let kept: BTreeMap<String, ViewManifest> =
+        serde_json::from_str(include_str!("read_side/kept_read_v2.json"))
+            .expect("shipped read views");
+    for (pin, previous) in kept {
+        assert!(previous.check_pin(&pin).expect("shipped read pin"));
+        views.entry(pin).or_default().insert(0, previous);
+    }
     views
 });
 
@@ -84,6 +99,11 @@ fn manifest(tool: &CatalogTool, icon: &str) -> ViewManifest {
     } else {
         " subtitle={second}"
     };
+    let page = if tool.name == "read" {
+        include_str!("read_side/picture.page.ui")
+    } else {
+        include_str!("read_side/page.ui")
+    };
     let template = json!({
         "row": document(
             "tool_row",
@@ -91,10 +111,7 @@ fn manifest(tool: &CatalogTool, icon: &str) -> ViewManifest {
                 .replace("$ICON", icon)
                 .replace("$SUBTITLE", subtitle),
         ),
-        "page": document(
-            "tool_page",
-            &include_str!("read_side/page.ui").replace("$SUBTITLE", subtitle),
-        ),
+        "page": document("tool_page", &page.replace("$SUBTITLE", subtitle)),
     });
     // A view names the tool's major version only; minor and patch are
     // catalog metadata.
@@ -107,7 +124,8 @@ fn manifest(tool: &CatalogTool, icon: &str) -> ViewManifest {
         None => ViewTool::new(&tool.name, tool.input_schema.clone(), tool.semantics),
     };
     let revision = match tool.name.as_str() {
-        "read" | "outline" | "zoom" | "bash_kill" => OUTCOME_SUMMARY_REVISION,
+        "read" => PICTURE_PAGE_REVISION,
+        "outline" | "zoom" | "bash_kill" => OUTCOME_SUMMARY_REVISION,
         _ => TEMPLATE_REVISION,
     };
     ViewManifest::new(schema, Vec::new(), template)
@@ -228,7 +246,7 @@ fn read_summary(tool: &str) -> Summary {
 }
 
 pub(super) fn view(pin: &str) -> Option<&'static ViewManifest> {
-    VIEWS.get(pin)
+    VIEWS.get(pin)?.last()
 }
 
 pub(super) fn pins() -> impl Iterator<Item = &'static String> {
@@ -237,13 +255,12 @@ pub(super) fn pins() -> impl Iterator<Item = &'static String> {
 
 #[cfg(test)]
 pub(super) fn pin_for(tool: &str) -> Option<&'static String> {
-    VIEWS
-        .iter()
-        .find(|(pin, view)| {
-            pin.as_str() != BASH_STATUS_V1_PIN
-                && view.tool.as_ref().is_some_and(|served| served.name == tool)
-        })
-        .map(|(pin, _)| pin)
+    VIEWS.keys().find(|pin| {
+        pin.as_str() != BASH_STATUS_V1_PIN
+            && view(pin)
+                .and_then(|view| view.tool.as_ref())
+                .is_some_and(|served| served.name == tool)
+    })
 }
 
 #[cfg(test)]

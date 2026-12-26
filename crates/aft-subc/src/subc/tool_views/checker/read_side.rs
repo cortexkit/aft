@@ -595,6 +595,34 @@ fn string_prop<'a>(
     })
 }
 
+pub(in crate::subc) fn assert_picture_page(tree: &Tree, media: &[&str], output: &str) {
+    let values = |component: &str, property: &str| {
+        tree.blocks
+            .iter()
+            .filter_map(|node| match node {
+                TreeNode::Component { name, props, .. } if name.as_str() == component => {
+                    Some(string_prop(props, property))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        values("Picture", "media"),
+        media.iter().copied().map(Some).collect::<Vec<_>>(),
+        "{tree:?}"
+    );
+    assert_eq!(
+        values("CodeBlock", "codeString"),
+        if media.is_empty() {
+            vec![Some(output)]
+        } else {
+            vec![]
+        },
+        "{tree:?}"
+    );
+}
+
 /// The row's tool header, inside the row's one Slot.
 pub(in crate::subc) fn row_header(tree: &Tree) -> &TreeNode {
     let [TreeNode::Component { name, children, .. }] = tree.blocks.as_slice() else {
@@ -642,12 +670,19 @@ fn read_side_templates_pass_the_catalog_checker() {
     for pin in super::super::read_side::pins() {
         let manifest = view(pin).unwrap();
         let tool = manifest.tool.as_ref().unwrap();
+        if tool.name == "read" {
+            assert_eq!(
+                manifest.template["page"]["catalog"]["digest"],
+                super::super::current::CATALOG_DIGEST
+            );
+        }
         let reports = registry::check_view(
             &manifest.template,
             &manifest.record_schema,
             &tool.input_schema,
         )
         .unwrap();
+        assert_eq!(reports.len(), 2, "{pin}");
         for report in reports.into_iter().filter(|report| !report.passed()) {
             problems.push(format!("{pin}: {report:?}"));
         }

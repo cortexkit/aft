@@ -470,7 +470,7 @@ pub(in crate::subc) fn evaluate(
         for field in ["detail", "output", "live", "reads"] {
             view[field] = sample[field].clone();
         }
-        view["media"] = json!([]);
+        view["media"] = sample.get("media").cloned().unwrap_or_else(|| json!([]));
     }
     context.tool = Some(ToolInputs {
         input: HostProjection {
