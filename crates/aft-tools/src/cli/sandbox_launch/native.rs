@@ -42,8 +42,17 @@ pub(super) fn launch(
     let backend = NativeBackend::current();
     let translated = native_profile::native_profile(profile, backend)
         .map_err(SandboxLaunchError::unavailable)?;
-    let rules = native_profile::optional_rules(profile, backend)
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
+    let mut rules = native_profile::optional_rules(profile, backend)
         .map_err(SandboxLaunchError::unavailable)?;
+    // Such a computer stays as usable, and as open, as it was before there was a list.
+    #[cfg(target_os = "linux")]
+    let refused_call = native_profile::service_calls::refused_call();
+    #[cfg(target_os = "linux")]
+    if refused_call.is_some() {
+        rules.local_sockets = None;
+        rules.announced_sockets = None;
+    }
     let agent_channel = rules.announced_sockets.as_ref().map(|rule| rule.channel);
     let keep = PASSED_DESCRIPTORS
         .into_iter()
@@ -73,6 +82,10 @@ pub(super) fn launch(
     #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut reentry = vec![OsString::from(REENTRY_PREFIX)];
     let mut hooks = OuterHooks::new(profile, &translated, reports);
+    #[cfg(target_os = "linux")]
+    {
+        hooks.refused_call = refused_call;
+    }
     #[cfg(target_os = "linux")]
     if let Some(fd) = report_sink::inner_number(&hooks.reports) {
         hooks.inner_report_fd = Some(fd);
@@ -253,6 +266,9 @@ struct OuterHooks<'a> {
     no_search_dirs: Vec<PathBuf>,
     #[cfg(target_os = "linux")]
     fell_back: bool,
+    /// Why this launch has no list of local sockets, if this computer allows none.
+    #[cfg(target_os = "linux")]
+    refused_call: Option<&'static str>,
     error: Option<SandboxLaunchError>,
     reports: ReportSink,
     /// The descriptor number under which the launcher inside bubblewrap finds
@@ -278,6 +294,8 @@ impl<'a> OuterHooks<'a> {
                 .unwrap_or_default(),
             #[cfg(target_os = "linux")]
             fell_back: false,
+            #[cfg(target_os = "linux")]
+            refused_call: None,
             error: None,
             reports,
             #[cfg(target_os = "linux")]
@@ -356,6 +374,10 @@ impl LaunchHooks for OuterHooks<'_> {
                     unenforced,
                 );
                 self.reports.add(line);
+                // Only here: with bubblewrap there is never a list.
+                if let Some(call) = self.refused_call {
+                    self.reports.add(reports::no_local_sockets_line(call));
+                }
             }
             LaunchEvent::LocalSockets { served } => {
                 self.reports.add(reports::local_sockets_line(*served));

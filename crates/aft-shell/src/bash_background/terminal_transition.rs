@@ -137,14 +137,23 @@ impl BgTaskRegistry {
         task: &Arc<BgTask>,
         when: SaveResult,
     ) -> Option<GroupListing> {
-        let pgid = task.lock_state().ok().map(|state| state.metadata.pgid)?;
+        let (pgid, launcher_stays) = task.lock_state().ok().map(|mut state| {
+            // The report goes with the task's handles, before the last check.
+            let reported = state.io_handles.as_ref().map(TaskIoHandles::enforced);
+            state.launcher_stays |= reported.is_some_and(|enforced| enforced.makes_connections);
+            (state.metadata.pgid, state.launcher_stays)
+        })?;
         let sample = match pgid {
             Some(pgid) => {
                 #[cfg(test)]
                 self.inner
                     .process_group_sample_count
                     .fetch_add(1, Ordering::SeqCst);
-                live_process_group_members(pgid)
+                if launcher_stays {
+                    live_command_members(pgid)
+                } else {
+                    live_process_group_members(pgid)
+                }
             }
             None => Err(LiveDescendantsUnavailable::without_group()),
         };

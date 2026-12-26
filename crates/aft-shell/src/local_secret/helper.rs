@@ -193,7 +193,7 @@ impl Listener {
             #[cfg(target_os = "linux")]
             announced: None,
         };
-        // Only ssh asks for its agent from inside the sandbox.
+        // Of these helpers only the agent for ssh is asked from inside the sandbox.
         #[cfg(target_os = "linux")]
         let (server, launchers_end) = if program == Program::Ssh {
             let (channel, launchers_end) = announced::channel()?;

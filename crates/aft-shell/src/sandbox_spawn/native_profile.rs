@@ -17,6 +17,8 @@ use cortexkit_sandbox as native;
 use std::path::{Path, PathBuf};
 
 mod local_sockets;
+#[cfg(target_os = "linux")]
+pub mod service_calls;
 
 /// Background task identifiers are `bash-` and sixteen lowercase hex digits.
 const TASK_ID_PREFIX: &str = "bash-";

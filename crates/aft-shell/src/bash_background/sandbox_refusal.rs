@@ -24,6 +24,9 @@ pub(crate) struct Enforced {
     pub(crate) mounts: Option<bool>,
     /// The files and folders that should have been closed and stayed readable.
     pub(crate) open_reads: Vec<String>,
+    /// Whether a part of the launcher makes the command's connections, and so stays in
+    /// the command's process group. False if AFT doesn't know.
+    pub(crate) makes_connections: bool,
 }
 
 /// What the sandbox kept from a command that has just ended.

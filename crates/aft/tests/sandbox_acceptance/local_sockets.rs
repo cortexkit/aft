@@ -41,6 +41,16 @@ impl Server {
     fn connections(&self) -> usize {
         self.0.load(Ordering::SeqCst)
     }
+
+    /// Wait until exactly this many have connected. The command can end before the
+    /// server's thread has counted its last connection.
+    fn wait_for(&self, connections: usize, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.connections() < connections && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(self.connections(), connections, "{label}");
+    }
 }
 
 /// Prints `REACHED <name>` or `REFUSED <name> <error number>`.
@@ -132,11 +142,92 @@ fn reach(root: &Path, worker: bool) {
         }
         assert_line(&transcript, "REACHED project", &label);
         assert_line(&transcript, socket::SUCCESS, &label);
-        assert_eq!(project.connections(), number + 1, "{label}");
+        project.wait_for(number + 1, &label);
         for closed in [&outside, &beside, &hidden] {
             assert_eq!(closed.connections(), 0, "{label}");
         }
     }
+}
+
+/// Refuse one system call to this process and everything it starts, as a container
+/// runtime does. AFT is this process, so its launchers are in that container too.
+fn refuse_as_a_container_does(call: libc::c_long) {
+    let step = |code: u32, jt, jf, k| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    let mut filter = [
+        // The number of the call comes first in what the filter sees.
+        step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+        step(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            0,
+            1,
+            call as u32,
+        ),
+        step(libc::BPF_RET | libc::BPF_K, 0, 0, refused),
+        step(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    let one: libc::c_ulong = 1;
+    // SAFETY: both calls only take rights away from this process, and the filter
+    // outlives them. The flag makes every thread have it.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, one, 0, 0, 0), 0);
+        let mode = libc::SECCOMP_SET_MODE_FILTER;
+        let flags = libc::SECCOMP_FILTER_FLAG_TSYNC;
+        assert_eq!(libc::syscall(libc::SYS_seccomp, mode, flags, &program), 0);
+        assert_eq!(libc::syscall(call, -1, -1, 0), -1);
+    }
+    let error = std::io::Error::last_os_error().raw_os_error();
+    assert_eq!(error, Some(libc::EPERM), "the filter doesn't work");
+}
+
+/// Docker refuses this call by default, and the launcher needs it to make a command's
+/// connections. There a command must still have its network, as without the list.
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_in_a_container_that_refuses_the_service_its_calls() {
+    isolated(
+        "local_sockets::stock_landlock_fallback_in_a_container_that_refuses_the_service_its_calls",
+        false,
+        |root| {
+            refuse_as_a_container_does(libc::SYS_pidfd_getfd);
+            let shell = launch::Shell::new(root, false);
+            let project = root.join("project/server");
+            let server = Server::at(&project);
+            let network = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = network.local_addr().unwrap().port();
+            let network = std::thread::spawn(move || {
+                (0..LEVELS.len()).for_each(|_| drop(network.accept().unwrap()));
+            });
+            for (number, mode) in LEVELS.into_iter().enumerate() {
+                let label = mode.to_string();
+                let script = format!(
+                    "{}/usr/bin/python3 -I -B -c \"import socket; socket.create_connection(('127.0.0.1', {port})); print('REACHED network')\"\n",
+                    connect("project", project.to_str().unwrap()),
+                );
+                let transcript = shell.run_task(mode, &script, true, None);
+                for line in [
+                    "sandbox-launch: local_sockets=unavailable reason=pidfd_getfd",
+                    "REACHED project",
+                    "REACHED network",
+                    socket::SUCCESS,
+                ] {
+                    assert_line(&transcript, line, &label);
+                }
+                assert!(!transcript.contains("local_sockets=served"), "{transcript}");
+                server.wait_for(number + 1, &label);
+            }
+            network.join().unwrap();
+        },
+    );
 }
 
 /// A known gap, not a promise: the list goes by names. A command that may write in
@@ -172,7 +263,7 @@ fn stock_landlock_fallback_gap_a_socket_linked_into_the_project_is_reached() {
                 let linked = mode != SandboxMode::Strict;
                 assert_eq!(transcript.contains("LINKED"), linked, "{transcript}");
                 assert_eq!(transcript.contains("REACHED moved"), linked, "{transcript}");
-                assert_eq!(server.connections(), usize::from(linked), "{label}");
+                server.wait_for(usize::from(linked), &label);
             }
         },
     );
@@ -306,6 +397,53 @@ fn ends(root: &Path, stock: bool) {
     assert_gone(session, "time limit");
 }
 
+/// Without bubblewrap a part of the launcher runs beside what a command leaves behind,
+/// and AFT leaves only that part out of its list. A leftover can't get out of the list by
+/// calling itself what the launcher is called.
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_a_leftover_cannot_pose_as_the_launcher() {
+    isolated(
+        "local_sockets::stock_landlock_fallback_a_leftover_cannot_pose_as_the_launcher",
+        false,
+        leftover,
+    );
+}
+
+/// In a container, AFT and its launcher have the system call filter of the container.
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_a_leftover_cannot_pose_as_the_launcher_in_a_container() {
+    isolated(
+        "local_sockets::stock_landlock_fallback_a_leftover_cannot_pose_as_the_launcher_in_a_container",
+        false,
+        |root| {
+            refuse_as_a_container_does(libc::SYS_acct);
+            leftover(root);
+        },
+    );
+}
+
+fn leftover(root: &Path) {
+    let shell = launch::Shell::new(root, false);
+    std::fs::write(
+        root.join("project/sandbox-launch"),
+        "import time\nopen('started', 'w').close()\ntime.sleep(30)\n",
+    )
+    .unwrap();
+    // The arguments that the launcher has.
+    let program = "import os, subprocess, time\n\
+                   none = subprocess.DEVNULL\n\
+                   subprocess.Popen(['aft', 'sandbox-launch'], executable='/usr/bin/python3', stdin=none, stdout=none, stderr=none)\n\
+                   while not os.path.exists('started'): time.sleep(0.01)";
+    let script = format!("/usr/bin/python3 -I -B -c {}", super::quote(program));
+    let (snapshot, transcript) = shell.finish_task(SandboxMode::Standard, &script, false);
+    assert_backend(&transcript, true, "leftover");
+    let left = snapshot.live_descendants.as_deref().unwrap_or_default();
+    let names: Vec<_> = left.iter().map(|process| process.argv0.as_str()).collect();
+    assert_eq!(names, ["aft"], "{snapshot:?}");
+}
+
 /// Two processes that ignore every signal which can be ignored.
 fn stubborn(pids: &Path) -> String {
     let temporary = pids.with_extension("part");
@@ -408,7 +546,9 @@ fn stop(root: &Path, shell: &launch::Shell, stock: bool, terminal: bool, number:
     let task = shell.start_task(SandboxMode::Standard, &script, false, terminal, |_| {});
     let session = session_of(&pids);
     task.stop();
+    let (_, transcript) = task.finish();
     assert!(done.exists(), "{label}: the command couldn't clean up");
-    assert_eq!(server.connections(), 1, "{label}");
+    assert_line(&transcript, "REACHED cleanup", &label);
+    server.wait_for(1, &label);
     assert_gone(session, &label);
 }

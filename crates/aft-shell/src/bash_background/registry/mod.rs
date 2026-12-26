@@ -143,8 +143,8 @@ use super::persistence::{
 #[cfg(windows)]
 use super::process::terminate_pid;
 use super::process::{
-    is_process_alive, is_recorded_process_alive, live_process_group_members, GroupListing,
-    LiveDescendant, LiveDescendantsUnavailable, ProcessIdentity,
+    is_process_alive, is_recorded_process_alive, live_command_members, live_process_group_members,
+    GroupListing, LiveDescendant, LiveDescendantsUnavailable, ProcessIdentity,
 };
 use super::pty_process::spawn_pty_for_command;
 #[cfg(target_os = "linux")]
@@ -2278,6 +2278,7 @@ impl BgTaskRegistry {
     }
 
     pub fn new(progress_sender: SharedProgressSender) -> Self {
+        super::process::remember_own_filter_count();
         Self::with_local_secret_masks(progress_sender, Arc::default())
     }
 

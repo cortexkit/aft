@@ -53,8 +53,9 @@ pub struct GroupListing {
     /// The group may have members the listing could not see or read, so
     /// `members` may be only part of it.
     pub incomplete: bool,
-    /// How many members look like AFT's sandbox launcher and are therefore not in
-    /// `members`. They still run, so a group that has one hasn't ended.
+    /// How many members belong to AFT's sandbox launcher and are therefore not in
+    /// `members`. They still run, so a group that has one hasn't ended. Always 0 unless
+    /// the listing came from [`live_command_members`].
     pub launchers: usize,
     /// The identities of every member found, not only the ones in `members`, and
     /// also of the sandbox launcher's own processes, which `members` leaves out,
@@ -104,8 +105,8 @@ impl GroupListing {
     }
 
     /// The command left nothing behind that its reader should hear of. Decide with
-    /// [`Self::is_clean`] whether a kill or a cleanup is done: any program can give
-    /// itself the launcher's arguments.
+    /// [`Self::is_clean`] whether a kill or a cleanup is done: the launcher's processes
+    /// have to end for that, too.
     pub fn shows_no_survivor(&self) -> bool {
         self.members.is_empty() && self.omitted == 0 && !self.incomplete
     }
@@ -116,7 +117,14 @@ impl GroupListing {
 /// means the group was checked and has no live member; an incomplete one keeps
 /// the members it found; an error says why the group could not be checked.
 pub fn live_process_group_members(pgid: i32) -> Result<GroupListing, LiveDescendantsUnavailable> {
-    list_process_group(pgid, true)
+    list_process_group(pgid, true, false)
+}
+
+/// The same for a command whose sandbox launcher makes its connections. A part of the
+/// launcher then stays in the group until the last program that has them has ended. It
+/// isn't something that the command left behind, so `members` leaves it out.
+pub fn live_command_members(pgid: i32) -> Result<GroupListing, LiveDescendantsUnavailable> {
+    list_process_group(pgid, true, true)
 }
 
 /// The identities of a process group's live members, without describing
@@ -125,7 +133,7 @@ pub fn live_process_group_members(pgid: i32) -> Result<GroupListing, LiveDescend
 pub fn process_group_identities(
     pgid: i32,
 ) -> Result<Vec<ProcessIdentity>, LiveDescendantsUnavailable> {
-    list_process_group(pgid, false).map(|listing| listing.identities)
+    list_process_group(pgid, false, false).map(|listing| listing.identities)
 }
 
 #[cfg_attr(
@@ -135,6 +143,7 @@ pub fn process_group_identities(
 fn list_process_group(
     pgid: i32,
     describe: bool,
+    without_launcher: bool,
 ) -> Result<GroupListing, LiveDescendantsUnavailable> {
     #[cfg(any(test, feature = "test-support"))]
     test_hooks::observe_listing();
@@ -143,7 +152,7 @@ fn list_process_group(
         return Err(LiveDescendantsUnavailable::ListingFailed);
     }
     #[cfg(target_os = "linux")]
-    return linux_process_group_members(pgid, describe);
+    return linux_process_group_members(pgid, describe, without_launcher);
     #[cfg(target_os = "macos")]
     return macos_process_group_members(pgid, describe);
     #[cfg(windows)]
@@ -509,12 +518,17 @@ fn confirmed_group_listing(
 fn linux_process_group_members(
     pgid: i32,
     describe: bool,
+    without_launcher: bool,
 ) -> Result<GroupListing, LiveDescendantsUnavailable> {
-    confirmed_group_listing(|| linux_group_walk(pgid, describe))
+    confirmed_group_listing(|| linux_group_walk(pgid, describe, without_launcher))
 }
 
 #[cfg(target_os = "linux")]
-fn linux_group_walk(pgid: i32, describe: bool) -> Result<GroupWalk, LiveDescendantsUnavailable> {
+fn linux_group_walk(
+    pgid: i32,
+    describe: bool,
+    without_launcher: bool,
+) -> Result<GroupWalk, LiveDescendantsUnavailable> {
     // An empty group needs no /proc walk. EPERM still means the group exists
     // and must be enumerated, including reparented descendants.
     if pgid > 0 && process_group_gone(pgid) {
@@ -537,7 +551,9 @@ fn linux_group_walk(pgid: i32, describe: bool) -> Result<GroupWalk, LiveDescenda
     let mut unreadable = 0_usize;
     for pid in pids {
         match linux_proc_entry(pid, pgid) {
-            ProcEntry::Member(_) if linux_is_sandbox_launcher(pid) => launchers.push(pid),
+            ProcEntry::Member(_) if without_launcher && linux_is_sandbox_launcher(pid) => {
+                launchers.push(pid)
+            }
             ProcEntry::Member(comm) => candidates.push((pid, comm)),
             ProcEntry::Zombie => zombies += 1,
             ProcEntry::Unreadable => unreadable += 1,
@@ -563,20 +579,33 @@ fn linux_group_walk(pgid: i32, describe: bool) -> Result<GroupWalk, LiveDescenda
     Ok(walk)
 }
 
-/// Whether a process is AFT's sandbox launcher and not a program of the command.
-/// Without bubblewrap a part of it stays in the command's group to make the
-/// command's connections, until the last program that has them has ended. It is
-/// never what the command left behind. A program of the command can take these
-/// arguments too, so this decides only what a report names, never whether a kill
-/// is done.
+/// How many system call filters the kernel holds for a process, since Linux 5.9.
+#[cfg(target_os = "linux")]
+fn linux_filter_count(process: &str) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;
+    let count = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Seccomp_filters:"))?;
+    count.trim().parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+static OWN_FILTER_COUNT: std::sync::LazyLock<Option<u32>> =
+    std::sync::LazyLock::new(|| linux_filter_count("self"));
+
+/// Read once how many system call filters AFT itself has, before it starts a command.
+pub fn remember_own_filter_count() {
+    #[cfg(target_os = "linux")]
+    std::sync::LazyLock::force(&OWN_FILTER_COUNT);
+}
+
+/// Whether a process of a command that runs without bubblewrap belongs to AFT's sandbox
+/// launcher. The launcher gives filters only to the command, and a process never loses
+/// one, so a process with as few as AFT itself isn't the command's, whatever it says of
+/// itself. Without a number to compare, it counts as the command's.
 #[cfg(target_os = "linux")]
 fn linux_is_sandbox_launcher(pid: u32) -> bool {
-    use std::io::Read as _;
-    let mut start = Vec::new();
-    // Behind these arguments follow the whole profile and the command.
-    let read = std::fs::File::open(format!("/proc/{pid}/cmdline"))
-        .and_then(|file| file.take(4096).read_to_end(&mut start));
-    read.is_ok() && start.split(|byte| *byte == 0).nth(1) == Some(b"sandbox-launch")
+    OWN_FILTER_COUNT.is_some_and(|own| linux_filter_count(&pid.to_string()) == Some(own))
 }
 
 /// Build a listing from the members found. An incomplete listing of a group
@@ -1494,7 +1523,9 @@ fn lifecycle_empty_group_avoids_proc_scan() {
     let pgid = child.id() as i32;
     child.wait().unwrap();
     PROC_SCAN_COUNT.with(|count| count.set(0));
-    assert!(linux_process_group_members(pgid, true).unwrap().is_clean());
+    assert!(linux_process_group_members(pgid, true, false)
+        .unwrap()
+        .is_clean());
     assert_eq!(
         PROC_SCAN_COUNT.with(std::cell::Cell::get),
         0,
@@ -1502,42 +1533,57 @@ fn lifecycle_empty_group_avoids_proc_scan() {
     );
 }
 
-/// Without bubblewrap, a part of the sandbox launcher outlives the command for a
-/// moment, and for as long as a program that the command has left behind.
+/// The launcher's part of a group has as many system call filters as AFT, and the
+/// command at least one more, also where AFT itself runs in a container with filters.
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn the_sandbox_launcher_proves_the_group_but_is_no_survivor() {
     use std::os::unix::process::CommandExt as _;
-    let folder = tempfile::tempdir().unwrap();
-    let start = |script: &str| {
-        // Gives the shell the arguments of the launcher.
-        std::fs::write(folder.path().join("sandbox-launch"), script).unwrap();
-        std::process::Command::new("/bin/sh")
-            .arg("sandbox-launch")
-            .current_dir(folder.path())
-            .process_group(0)
-            .spawn()
-            .unwrap()
-    };
-    let listed = |pgid: i32, members: usize| {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let listing = live_process_group_members(pgid).unwrap();
-            if listing.members.len() == members && listing.identities.len() == members + 1 {
-                return listing;
-            }
-            assert!(Instant::now() < deadline, "{listing:?}");
-            thread::sleep(Duration::from_millis(5));
+    let start = |filtered: bool| {
+        let mut command = std::process::Command::new("/bin/sleep");
+        // A name says nothing, so both take the launcher's.
+        command.arg("60").arg0("sandbox-launch").process_group(0);
+        if filtered {
+            // SAFETY: the closure makes only system calls, with data of its own.
+            unsafe {
+                command.pre_exec(|| {
+                    let mut filter = [libc::sock_filter {
+                        code: (libc::BPF_RET | libc::BPF_K) as u16,
+                        jt: 0,
+                        jf: 0,
+                        k: libc::SECCOMP_RET_ALLOW,
+                    }];
+                    let program = libc::sock_fprog {
+                        len: 1,
+                        filter: filter.as_mut_ptr(),
+                    };
+                    let one: libc::c_ulong = 1;
+                    let mode = libc::SECCOMP_MODE_FILTER as libc::c_ulong;
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, one, 0, 0, 0) != 0
+                        || libc::prctl(libc::PR_SET_SECCOMP, mode, &program) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                })
+            };
         }
+        // Returns once the program runs, so its filter is there.
+        command.spawn().unwrap()
     };
-    for (script, members) in [("while :; do :; done", 0), ("sleep 60 & wait", 1)] {
-        let mut child = start(script);
+    for (filtered, survivors) in [(false, 0), (true, 1)] {
+        let mut child = start(filtered);
         let pgid = child.id() as i32;
-        let listing = listed(pgid, members);
-        assert_eq!(listing.shows_no_survivor(), members == 0, "{listing:?}");
+        let listing = live_command_members(pgid).unwrap();
+        assert_eq!(listing.members.len(), survivors, "{listing:?}");
+        assert_eq!(listing.launchers, 1 - survivors, "{listing:?}");
+        assert_eq!(listing.identities.len(), 1, "{listing:?}");
+        assert_eq!(listing.shows_no_survivor(), survivors == 0, "{listing:?}");
+        // Neither a kill nor a cleanup is done while either of them runs.
         assert!(!listing.is_clean() && !group_exited(pgid), "{listing:?}");
-        assert!(!listing.incomplete, "{listing:?}");
-        assert!(listing.members.iter().all(|member| member.comm == "sleep"));
+        // Every other check counts it like any process.
+        let every = live_process_group_members(pgid).unwrap();
+        assert_eq!((every.members.len(), every.launchers), (1, 0), "{every:?}");
         // SAFETY: the group belongs to the child, which hasn't been waited for.
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
         child.wait().unwrap();
@@ -1668,7 +1714,7 @@ fn linux_member_records_owner_and_executable_name_only() {
     start_new_session(&mut command);
     let mut child = command.spawn().unwrap();
     let pgid = child.id() as i32;
-    let members = linux_process_group_members(pgid, true);
+    let members = linux_process_group_members(pgid, true, false);
     let _ = child.kill();
     let _ = child.wait();
     let GroupListing {

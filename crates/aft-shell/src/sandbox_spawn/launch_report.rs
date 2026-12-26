@@ -67,6 +67,9 @@ impl LaunchReport {
         let mut enforced = Enforced {
             mounts: Some(false),
             open_reads: Vec::new(),
+            makes_connections: text
+                .lines()
+                .any(|line| line == "sandbox-launch: local_sockets=served"),
         };
         for (head, rest) in text
             .lines()

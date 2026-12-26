@@ -275,6 +275,7 @@ impl Shell {
                 registry,
                 id,
                 mode,
+                terminal,
                 temp_dir,
                 call,
             }
@@ -288,6 +289,7 @@ pub(super) struct Task<'a> {
     registry: BgTaskRegistry,
     id: String,
     mode: SandboxMode,
+    terminal: bool,
     pub(super) temp_dir: Option<PathBuf>,
     call: Option<socket::Call>,
 }
@@ -314,10 +316,22 @@ impl Task<'_> {
     pub(super) fn finish(self) -> (BgTaskSnapshot, String) {
         let (mode, worker) = (self.mode, self.shell.worker);
         let deadline = Instant::now() + self.shell.limit + Duration::from_secs(5);
+        let mut checked_by = None;
         let snapshot = loop {
             let snapshot = self.status();
             if snapshot.info.status.is_terminal() {
-                break snapshot;
+                // AFT looks for what a piped command has left behind only after its
+                // end. A state from before that has no list yet.
+                let checked_by =
+                    *checked_by.get_or_insert_with(|| Instant::now() + Duration::from_secs(10));
+                if self.terminal
+                    || snapshot.live_descendants.is_some()
+                    || Instant::now() >= checked_by
+                {
+                    break snapshot;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+                continue;
             }
             assert!(
                 Instant::now() < deadline,

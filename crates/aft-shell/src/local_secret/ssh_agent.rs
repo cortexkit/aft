@@ -1,6 +1,15 @@
 //! Per-connection OpenSSH agent protocol. Backends see only validated login
 //! requests; neither a private key nor a passphrase crosses this interface.
 //!
+//! A signature needs the person's approval for that login, a server that is in the
+//! person's known hosts and has proven its key, and a request for exactly the user of
+//! that login. These rules hold for whoever sends the request.
+//!
+//! The check that the connecting process is ssh keeps other programs from asking by
+//! mistake or without effort. It can't guarantee which program of an approved command
+//! uses the connection: a process can hand it to another one and then become ssh, and
+//! ssh runs code of the command (`LD_PRELOAD`, `ProxyCommand`).
+//!
 //! Local signature verification supports Ed25519, RSA SHA-256/SHA-512 with keys
 //! of at least 2048 bits, and ECDSA P-256/P-384. Other key/signature algorithms
 //! use `ssh_key_type_unsupported`; unverified host

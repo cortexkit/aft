@@ -24,6 +24,12 @@ pub(super) fn local_sockets_line(served: bool) -> String {
     }
 }
 
+/// The command reaches every local socket, because this computer refuses `call` to the
+/// launcher, which needs it to make the command's connections.
+pub(super) fn no_local_sockets_line(call: &str) -> String {
+    format!("sandbox-launch: local_sockets=unavailable reason={call}")
+}
+
 /// Whether the command can ask the session's bus to start a program. The shared
 /// launcher closes the bus with its list of local sockets, and names this entry
 /// where it stays open.

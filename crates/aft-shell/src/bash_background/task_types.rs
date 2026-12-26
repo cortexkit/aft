@@ -253,6 +253,10 @@ pub struct BgTaskState {
     /// clear (see `finish_terminal_transition`) instead of sending a notice
     /// built before any check.
     pub(crate) descendant_sample_pending: bool,
+    /// A part of the sandbox launcher stays in the command's process group while a
+    /// program that the command left behind runs. In memory only: after a restart, a
+    /// check counts that part as one more process of the command.
+    pub(super) launcher_stays: bool,
     /// The launch reply that carried this task's failure was written, so the
     /// caller has the result. The saved `completion_delivered` cannot say that:
     /// a foreground task has it set from the start. In memory only, because
