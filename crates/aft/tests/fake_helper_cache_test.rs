@@ -208,62 +208,17 @@ fn cache_builder_child() {
 }
 
 #[test]
-fn two_worktree_runs_compile_once_and_preserve_installed_file() {
+fn cold_build_then_cache_hit_preserves_binary_without_pruning_again() {
     let cache_root = tempfile::tempdir().unwrap();
-    let fixture = tempfile::tempdir().unwrap();
-    let repository = fixture.path().join("repository");
-    let worktree_one = fixture.path().join("one");
-    let worktree_two = fixture.path().join("two");
-    let git = |cwd: &Path, args: &[&std::ffi::OsStr]| {
-        let mut command = Command::new("git");
-        crate::test_helpers::apply_hermetic_git_env(&mut command);
-        let output = command
-            .current_dir(cwd)
-            .args([
-                "-c",
-                "user.name=AFT Test",
-                "-c",
-                "user.email=aft-test@example.invalid",
-                "-c",
-                "commit.gpgSign=false",
-                "-c",
-                "core.hooksPath=",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    git(fixture.path(), &["init".as_ref(), repository.as_os_str()]);
-    git(
-        &repository,
-        &[
-            "commit".as_ref(),
-            "--allow-empty".as_ref(),
-            "-m".as_ref(),
-            "fixture".as_ref(),
-        ],
-    );
-    for path in [&worktree_one, &worktree_two] {
-        git(
-            &repository,
-            &[
-                "worktree".as_ref(),
-                "add".as_ref(),
-                "--detach".as_ref(),
-                path.as_os_str(),
-                "HEAD".as_ref(),
-            ],
-        );
-    }
+    let first_cwd = tempfile::tempdir().unwrap();
+    let second_cwd = tempfile::tempdir().unwrap();
+    // Both subprocesses belong to one test run, even under plain `cargo test`.
+    let run_id = "fake-lsp-cache-reuse";
     let run = |cwd: &Path| {
         Command::new(std::env::current_exe().unwrap())
             .current_dir(cwd)
             .env("AFT_CACHE_TEST_ROOT", cache_root.path())
+            .env("NEXTEST_RUN_ID", run_id)
             .args([
                 "--exact",
                 "fake_helper_cache_test::cache_builder_child",
@@ -273,7 +228,7 @@ fn two_worktree_runs_compile_once_and_preserve_installed_file() {
             .output()
             .unwrap()
     };
-    let first = run(&worktree_one);
+    let first = run(first_cwd.path());
     assert!(
         first.status.success(),
         "{}",
@@ -290,17 +245,14 @@ fn two_worktree_runs_compile_once_and_preserve_installed_file() {
     let bytes = fs::read(&binary).unwrap();
     let before = fs::metadata(&binary).unwrap();
     let prune_marker = cache_root.path().join("fake-lsp-server/.last-pruned-run");
-    let marker_before = if prune_marker.is_file() {
-        filetime::set_file_mtime(
-            &prune_marker,
-            filetime::FileTime::from_unix_time(1_000_000, 0),
-        )
-        .unwrap();
-        Some(fs::metadata(&prune_marker).unwrap().modified().unwrap())
-    } else {
-        None
-    };
-    let second = run(&worktree_two);
+    assert_eq!(fs::read_to_string(&prune_marker).unwrap(), run_id);
+    filetime::set_file_mtime(
+        &prune_marker,
+        filetime::FileTime::from_unix_time(1_000_000, 0),
+    )
+    .unwrap();
+    let marker_before = fs::metadata(&prune_marker).unwrap().modified().unwrap();
+    let second = run(second_cwd.path());
     assert!(
         second.status.success(),
         "{}",
@@ -313,17 +265,14 @@ fn two_worktree_runs_compile_once_and_preserve_installed_file() {
         .matches("Building shared AFT test helper")
         .count();
     assert_eq!((first_builds, second_builds), (1, 0));
-    eprintln!("helper compilations across two worktrees: {first_builds}, {second_builds}");
     assert_eq!(bytes, fs::read(&binary).unwrap());
     let after = fs::metadata(&binary).unwrap();
     assert_eq!(before.modified().unwrap(), after.modified().unwrap());
-    if let Some(marker_before) = marker_before {
-        assert_eq!(
-            marker_before,
-            fs::metadata(&prune_marker).unwrap().modified().unwrap(),
-            "nextest subprocesses must share one prune per run"
-        );
-    }
+    assert_eq!(
+        marker_before,
+        fs::metadata(&prune_marker).unwrap().modified().unwrap(),
+        "nextest subprocesses must share one prune per run"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

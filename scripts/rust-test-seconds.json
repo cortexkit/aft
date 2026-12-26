@@ -118,7 +118,7 @@
   "executable_replacement_test::macos_app_pin_test::pinned_executable_sandboxed_command_cannot_change_the_app_of_later_launchers": {"macos": 14.7},
   "executable_replacement_test::pinned_executable_daemon_creates_pin_and_removes_it_on_clean_exit": {"linux": 14.4},
   "executable_replacement_test::pinned_executable_real_server_survives_binary_replacement_and_cleans_dead_pins": {"linux": 27.3, "macos": 19.6},
-  "fake_helper_cache_test::two_worktree_runs_compile_once_and_preserve_installed_file": {"linux": 21.8, "macos": 35.9, "windows": 49.2},
+  "fake_helper_cache_test::cold_build_then_cache_hit_preserves_binary_without_pruning_again": {"linux": 21.8, "macos": 35.9, "windows": 49.2},
   "gh_shim::automatic::target_tests::a_repository_with_a_bot_behind_any_flag_is_noticed": {"windows": 10.1},
   "gh_shim::automatic::target_tests::every_flag_of_gh_api_can_stand_before_the_endpoint": {"windows": 10.6},
   "gh_shim::automatic::target_tests::every_spelling_of_the_bots_repository_is_read_or_refused": {"linux": 24.8, "macos": 70.3, "windows": 258.2},
