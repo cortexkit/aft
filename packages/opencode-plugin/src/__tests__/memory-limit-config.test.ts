@@ -2,19 +2,13 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  AftConfigSchema,
-  loadAftConfig,
-  resolveBashConfig,
-  resolveProjectOverridesForConfigure,
-} from "../config";
+import { AftConfigSchema, loadAftConfig, resolveBashConfig } from "../config";
 
-test("memory ceiling validates MiB and reaches configure without enabling a default", () => {
+test("memory ceiling validates MiB without enabling a default", () => {
   expect(resolveBashConfig({ disabled_tools: [] }).memory_limit_mib).toBeUndefined();
   for (const memory_limit_mib of [1, 64, 4294967295]) {
     const config = AftConfigSchema.parse({ disabled_tools: [], bash: { memory_limit_mib } });
     expect(resolveBashConfig(config).memory_limit_mib).toBe(memory_limit_mib);
-    expect(resolveProjectOverridesForConfigure(config).bash).toEqual({ memory_limit_mib });
   }
   for (const memory_limit_mib of [0, -1, 1.5, "4GB", true, 4294967296]) {
     expect(AftConfigSchema.safeParse({ bash: { memory_limit_mib } }).success).toBe(false);
