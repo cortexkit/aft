@@ -2353,6 +2353,8 @@ pub struct WriteResult {
     pub lsp_outcome: Option<std::sync::Arc<dyn ports::PostWriteDiagnostics + Send + Sync>>,
     /// Post-format excerpt when the formatter reflowed the applied edit.
     pub reformatted_excerpt: Option<ReformattedExcerpt>,
+    /// What the formatter made of the written text, if that was put in.
+    formatted_text: Option<String>,
     pub final_text: Option<ObservedFinalText>,
     /// Warnings from writing the file itself (see [`SourceWriteOutcome`]),
     /// added to the reply's `warnings` array.
@@ -2395,6 +2397,7 @@ impl WriteResult {
             rolled_back: false,
             rollback_skipped_reason: None,
             lsp_outcome,
+            formatted_text: None,
             final_text: None,
             write_warnings: Vec::new(),
             reformatted_excerpt,
@@ -2418,6 +2421,13 @@ impl WriteResult {
     #[doc(hidden)]
     pub fn deleted_before_format(&self) -> bool {
         self.format_skipped_reason.as_deref() == Some("file_deleted")
+    }
+
+    /// The text that AFT itself left in the file, which `written` was written
+    /// to: the formatter's result, if it was put in.
+    #[doc(hidden)]
+    pub fn text_left<'a>(&'a self, written: &'a str) -> &'a str {
+        self.formatted_text.as_deref().unwrap_or(written)
     }
 
     /// What the reply's diff ends in when the file can't be read: nothing if
@@ -3112,6 +3122,7 @@ fn write_format_validate_impl(
         rollback_skipped_reason,
         lsp_outcome: None,
         reformatted_excerpt,
+        formatted_text,
         final_text,
         write_warnings,
     })

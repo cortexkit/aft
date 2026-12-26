@@ -13,12 +13,12 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{mutation, write_source_and_log, SourceWriteOutcome, SourceWriteTarget};
+use super::{mutation, remote_links, write_source_and_log, SourceWriteOutcome, SourceWriteTarget};
 use crate::backup::PathFingerprint;
 use crate::error::AftError;
 use crate::file_identity::{self, FileIdentity};
 
-/// Why a file was not replaced.
+/// Why a file was not replaced or removed.
 #[derive(Debug)]
 pub enum ReplaceError {
     /// It is not the version that was read. It was left as it is.
@@ -60,6 +60,28 @@ pub(crate) fn replace_seen(
     })
 }
 
+/// Remove the file or link at `path` if it is still the version `seen`, for
+/// example the source of a finished move. The caller holds the file's lock.
+pub fn remove_seen(path: &Path, seen: &mutation::Version) -> Result<(), ReplaceError> {
+    let changed = Cell::new(None);
+    let still_seen = || {
+        mutation::before_check(path);
+        match seen.check(path) {
+            // Removing a file that is gone reports that by itself.
+            Err(error) if std::fs::symlink_metadata(path).is_ok() => {
+                changed.set(Some(error));
+                Err(io::Error::other("the file changed"))
+            }
+            _ => Ok(()),
+        }
+    };
+    let removed = remote_links::unlink_if(path, still_seen);
+    match changed.take() {
+        Some(error) => Err(ReplaceError::Changed(error)),
+        None => removed.map_err(ReplaceError::Failed),
+    }
+}
+
 /// Write `content` to `path` if `look`, the last thing before the new content
 /// takes effect, finds the expected file.
 fn write_if(
@@ -84,18 +106,24 @@ fn write_if(
 
 const NOT_OURS: &str = "it no longer holds what AFT wrote, so it was left as it is";
 
-/// A replaced file, and what it takes to put it back.
+/// A written file, and what it takes to put back what was there before.
 struct Replaced<'a> {
     path: PathBuf,
-    original: Cow<'a, [u8]>,
+    /// `None` if the operation created the file.
+    original: Option<Cow<'a, [u8]>>,
     installed: PathFingerprint,
 }
 
 impl Replaced<'_> {
     fn restore(&self) -> io::Result<()> {
-        // A failed write can leave the old text in place, and two names can
-        // lead to the same file.
-        if mutation::read_regular(&self.path).is_ok_and(|now| *now == *self.original) {
+        let now = mutation::read_regular(&self.path);
+        let restored = match &self.original {
+            // A failed write can leave the old text in place, and two names can
+            // lead to the same file.
+            Some(original) => now.is_ok_and(|now| *now == **original),
+            None => now.is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+        };
+        if restored {
             return Ok(());
         }
         let still_ours = || {
@@ -105,8 +133,11 @@ impl Replaced<'_> {
                 Err(io::Error::other(NOT_OURS))
             }
         };
+        let Some(original) = &self.original else {
+            return remote_links::unlink_if(&self.path, still_ours);
+        };
         let target = SourceWriteTarget::ReplaceIf(&still_ours);
-        let written = write_source_and_log(&self.path, &self.original, None, target)?;
+        let written = write_source_and_log(&self.path, original, None, target)?;
         for warning in written.warnings {
             crate::slog_warn!("rollback of {}: {warning}", self.path.display());
         }
@@ -121,7 +152,7 @@ fn holds(path: &Path, content: &PathFingerprint) -> bool {
     mutation::read_regular(path).is_ok_and(|now| PathFingerprint::of_bytes(&now) == *content)
 }
 
-/// The files that one operation has replaced so far.
+/// The files that one operation has replaced or created so far.
 #[derive(Default)]
 pub struct ReplacedFiles<'a>(Vec<Replaced<'a>>);
 
@@ -149,12 +180,18 @@ impl<'a> ReplacedFiles<'a> {
             return written;
         }
         // A write that failed can have left the new content there as well.
+        self.note(path, Some(original.into()), content);
+        written
+    }
+
+    /// Note a file that the caller wrote by other means: it held `original`, or
+    /// didn't exist, and now holds `installed`.
+    pub fn note(&mut self, path: &Path, original: Option<Cow<'a, [u8]>>, installed: &[u8]) {
         self.0.push(Replaced {
             path: path.to_path_buf(),
-            original: original.into(),
-            installed: PathFingerprint::of_bytes(content),
+            original,
+            installed: PathFingerprint::of_bytes(installed),
         });
-        written
     }
 
     /// Whether `path` changed only because this operation wrote the same file
@@ -175,14 +212,18 @@ impl<'a> ReplacedFiles<'a> {
     }
 
     /// Put back every file that still holds what the operation wrote, the last
-    /// one first, and call `restored` with its path and content. Returns the
-    /// files that were not put back, each with the reason. The caller holds
-    /// the files' locks.
+    /// one first, and call `restored` with its path and content. A file that the
+    /// operation created is removed instead. Returns the files that were left,
+    /// each with the reason. The caller holds the files' locks.
     pub fn restore(self, mut restored: impl FnMut(&Path, &[u8])) -> Vec<(PathBuf, String)> {
         let mut left = Vec::new();
         for file in self.0.into_iter().rev() {
             match file.restore() {
-                Ok(()) => restored(&file.path, &file.original),
+                Ok(()) => {
+                    if let Some(original) = &file.original {
+                        restored(&file.path, original);
+                    }
+                }
                 Err(error) => left.push((file.path, error.to_string())),
             }
         }
@@ -299,6 +340,21 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].0, paths[1]);
         assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "old");
+    }
+
+    #[test]
+    fn a_rollback_removes_a_created_file_unless_it_was_saved() {
+        let (dir, paths) = files(&["a.txt", "b.txt"]);
+        let mut replaced = ReplacedFiles::default();
+        for path in &paths {
+            replaced.note(path, None, b"old");
+        }
+        replaced.note(&dir.path().join("gone.txt"), None, b"old");
+        fs::write(&paths[1], "saved elsewhere").unwrap();
+        let left = replaced.restore(|_, _| panic!("nothing was there before"));
+        assert_eq!(left, [(paths[1].clone(), NOT_OURS.to_string())]);
+        assert!(!paths[0].exists());
+        assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "saved elsewhere");
     }
 
     #[test]

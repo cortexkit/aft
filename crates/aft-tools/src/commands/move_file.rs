@@ -10,6 +10,7 @@ use crate::context::AppContext;
 use crate::edit;
 use crate::edit::case_rename::is_case_only_alias;
 use crate::edit::case_rename::rename_noreplace;
+use crate::edit::guarded::{remove_seen, ReplaceError};
 use crate::edit::mutation::Version;
 use crate::protocol::{RawRequest, Response};
 
@@ -287,17 +288,14 @@ fn move_symlink_after_rename_failure(
 /// copied. Copying takes time, and an editor can save the file meanwhile: that
 /// text is then only at the source.
 fn remove_source_after_fallback(src_path: &Path, copied: &Version) -> MoveOutcome {
-    let still_copied = || {
-        crate::edit::mutation::before_check(src_path);
-        // Removing a file that is gone reports that by itself.
-        if copied.check(src_path).is_err() && fs::symlink_metadata(src_path).is_ok() {
-            return Err(std::io::Error::other(SOURCE_CHANGED));
-        }
-        Ok(())
-    };
-    match crate::edit::remote_links::unlink_if(src_path, still_copied) {
+    match remove_seen(src_path, copied) {
         Ok(()) => MoveOutcome::Moved,
-        Err(remove_error) => MoveOutcome::CopiedSourceDeleteFailed(remove_error.to_string()),
+        Err(ReplaceError::Changed(_)) => {
+            MoveOutcome::CopiedSourceDeleteFailed(SOURCE_CHANGED.to_string())
+        }
+        Err(ReplaceError::Failed(error)) => {
+            MoveOutcome::CopiedSourceDeleteFailed(error.to_string())
+        }
     }
 }
 
