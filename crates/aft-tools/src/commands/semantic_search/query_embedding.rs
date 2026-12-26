@@ -109,7 +109,7 @@ pub(super) fn embed_query_for_dimension(
         .as_mut()
         .ok_or_else(|| "embedding model was not initialized".to_string())?;
     // Cached queries should not wait behind another query's backend round trip.
-    let mut query_model = model.share_for_query();
+    let mut query_model = model.share_for_query(&semantic_config.query_instruction);
     drop(model_ref);
     drop(unused_model);
     let known_dimension = query_model.known_dimension();
