@@ -24,6 +24,9 @@ pub(super) fn read<T: DeserializeOwned + Default>(path: &Path) -> T {
     }
 }
 
+/// Replace the record at `path`. The write isn't forced to the device: it
+/// outlasts AFT, and a power failure can only cost what the record adds, never
+/// a backup.
 pub(super) fn write<T: Serialize>(path: &Path, record: &T) -> Result<(), AftError> {
     let failed = |error: std::io::Error| AftError::IoError {
         path: path.display().to_string(),
@@ -31,5 +34,5 @@ pub(super) fn write<T: Serialize>(path: &Path, record: &T) -> Result<(), AftErro
     };
     let bytes = serde_json::to_vec(record).map_err(|error| failed(error.into()))?;
     crate::production_storage::refuse_write(path).map_err(failed)?;
-    atomic_write(path, &bytes, AtomicWriteDurability::FileAndDirectory).map_err(failed)
+    atomic_write(path, &bytes, AtomicWriteDurability::None).map_err(failed)
 }

@@ -573,6 +573,18 @@ fn purge_backups_inner(
             storage_dir,
             namespace.as_deref(),
         );
+        if !request.dry_run {
+            let sessions: BTreeSet<_> = purged
+                .iter()
+                .map(|(session, _)| session.as_str())
+                .chain(session)
+                .collect();
+            for session in sessions {
+                working.forget_skips(session, |skip| {
+                    key_matches(&skip.path, path_filter.as_ref())
+                });
+            }
+        }
     }
 
     report.matched = matched.finish();

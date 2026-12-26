@@ -877,7 +877,7 @@ fn refuse_external_change(paths: &[PathBuf]) -> Result<String, AftError> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupSkippedReason {
     TooLarge,
@@ -893,14 +893,6 @@ impl BackupSkippedReason {
             Self::Disabled => "disabled",
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct SkippedBackup {
-    path: PathBuf,
-    op_id: Option<String>,
-    reason: BackupSkippedReason,
-    order: u128,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -969,8 +961,8 @@ pub struct BackupStore {
     /// Unknown stacks take the full repair path once before append deltas begin.
     db_mirrored_stacks: RwLock<HashMap<String, HashSet<PathBuf>>>,
     policy: BackupPolicy,
-    /// In-process mutation records whose undo snapshot was intentionally skipped.
-    skipped_backups: HashMap<(Option<String>, String), Vec<SkippedBackup>>,
+    /// Changes without a backup that are not in the session's record yet.
+    skipped_backups: HashMap<(Option<String>, String), Vec<skipped_undo::SkippedBackup>>,
     /// Stack entries whose mutation has not finished yet. Once the request that
     /// took them has written, `record_post_mutation_states` stamps each with
     /// what it left.
@@ -1834,13 +1826,9 @@ impl BackupStore {
     ) -> Result<RestoredOperation, AftError> {
         let (restored, warnings, external_change_checkpoint) =
             self.apply_operation_restore_locked(session, &plan.op_id, &plan.keys, save_external)?;
-        let skipped = self.skipped_session(session);
-        if let Some(skips) = self.skipped_backups.get_mut(&skipped) {
-            skips.retain(|skip| skip.op_id.as_deref() != Some(plan.op_id.as_str()));
-            if skips.is_empty() {
-                self.skipped_backups.remove(&skipped);
-            }
-        }
+        self.forget_skips(session, |skip| {
+            skip.op_id.as_deref() == Some(plan.op_id.as_str())
+        });
         self.touch_session(session);
         Ok(RestoredOperation {
             op_id: plan.op_id.clone(),
@@ -2041,10 +2029,8 @@ impl BackupStore {
         let _ = rollback_created_dirs(&tombstone_created_dirs);
 
         let mut warnings = self
-            .skipped_backups
-            .get(&self.skipped_session(session))
+            .skips(session)
             .into_iter()
-            .flatten()
             .filter(|skip| skip.op_id.as_deref() == Some(op_id))
             .map(|skip| {
                 format!(
@@ -3219,13 +3205,7 @@ impl BackupStore {
         let session = &*session;
         self.select_resident_namespace();
         let namespace = self.effective_storage_harness();
-        let skipped = self.skipped_session(session);
-        if let Some(skips) = self.skipped_backups.get_mut(&skipped) {
-            skips.retain(|skip| skip.op_id.as_deref() != Some(op_id));
-            if skips.is_empty() {
-                self.skipped_backups.remove(&skipped);
-            }
-        }
+        self.forget_skips(session, |skip| skip.op_id.as_deref() == Some(op_id));
         // Rolled-back mutations have no post-state to annotate. In particular,
         // annotation must not wait on a lease that cleanup just failed to take.
         self.pending_post_states.retain(|pending| {
@@ -3374,13 +3354,9 @@ impl BackupStore {
         self.select_resident_namespace();
         let budget = BackupIoBudget::rollback_cleanup();
         let key = canonicalize_key(path);
-        let skipped = self.skipped_session(session);
-        if let Some(skips) = self.skipped_backups.get_mut(&skipped) {
-            skips.retain(|skip| skip.op_id.as_deref() != Some(op_id) || skip.path != key);
-            if skips.is_empty() {
-                self.skipped_backups.remove(&skipped);
-            }
-        }
+        self.forget_skips(session, |skip| {
+            skip.op_id.as_deref() == Some(op_id) && skip.path == key
+        });
         self.discard_operation_entries_for_path(
             session,
             op_id,
@@ -4164,38 +4140,7 @@ impl BackupStore {
             }
             BackupSkippedReason::Disabled => {}
         }
-        let (_, order) = self.next_id_and_order();
-        self.skipped_backups
-            .entry(self.skipped_session(session))
-            .or_default()
-            .push(SkippedBackup {
-                path: canonicalize_key(path),
-                op_id: op_id.map(str::to_string),
-                reason,
-                order,
-            });
-    }
-
-    pub fn skipped_reason_for_operation(
-        &self,
-        session: &str,
-        op_id: &str,
-        path: Option<&Path>,
-    ) -> Option<BackupSkippedReason> {
-        let key = path.map(canonicalize_key);
-        self.skipped_backups
-            .get(&self.skipped_session(&request_session(session).ok()?))?
-            .iter()
-            .rev()
-            .find(|skip| {
-                skip.op_id.as_deref() == Some(op_id)
-                    && key.as_ref().is_none_or(|key| &skip.path == key)
-            })
-            .map(|skip| skip.reason)
-    }
-
-    fn skipped_session(&self, session: &str) -> (Option<String>, String) {
-        (self.effective_storage_harness(), session.to_owned())
+        self.add_skip(session, path, op_id, reason);
     }
 
     fn ensure_session_marker(&self, session_dir: &Path, session: &str) -> Result<(), AftError> {

@@ -329,6 +329,7 @@ impl BackupStore {
                 );
             }
         }
+        self.save_skips(matches);
         // A started request may snapshot after its route's close cleanup ran.
         // Durable stacks are only needed until annotation finishes; releasing
         // them here also covers those late snapshots without retaining a set
@@ -563,6 +564,10 @@ impl BackupStore {
             if let Some(index) = self.pending_post_state_index(session, &key, id) {
                 self.pending_post_states.remove(index);
             }
+        } else {
+            let namespace = self.effective_storage_harness();
+            let session = &*super::namespace::request_session(session)?;
+            self.save_skips(|segment, candidate| *segment == namespace && candidate == session);
         }
         Ok(id)
     }
