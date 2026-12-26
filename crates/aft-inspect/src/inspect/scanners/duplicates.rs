@@ -98,6 +98,8 @@ struct DuplicateGroup {
 
 #[cfg(test)]
 thread_local! {
+    /// How many times this thread grouped fragments into duplicates.
+    pub(crate) static GROUPINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ROLLUP_CLONED_STRING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -173,6 +175,17 @@ struct NodeDigest {
 }
 
 pub fn run_duplicates_scan(job: &InspectJob) -> InspectResult {
+    run_scan(job, true)
+}
+
+/// [`run_duplicates_scan`] for a caller that keeps only each file's record and
+/// compares them later with every other file's: the aggregate it returns is
+/// empty rather than grouped over these files alone.
+pub(crate) fn run_facts_scan(job: &InspectJob) -> InspectResult {
+    run_scan(job, false)
+}
+
+fn run_scan(job: &InspectJob, roll_up: bool) -> InspectResult {
     let started = Instant::now();
     let progress = crate::tool_progress::FileProgress::current();
     let work = aft_base::call_places::project_work(&job.project_root);
@@ -196,22 +209,25 @@ pub fn run_duplicates_scan(job: &InspectJob) -> InspectResult {
         Err(message) => return InspectResult::failed(job, message, started.elapsed()),
     };
 
-    let mut aggregate = aggregate_file_scans(
-        &file_scans,
-        skipped_languages_from_file_scans(&file_scans),
-        &job.config.inspect.duplicates.expected_mirrors,
-    );
-    write_skipped_files(
-        &mut aggregate,
-        file_scans
-            .iter()
-            .filter_map(|scan| {
-                scan.skipped_reason
-                    .map(|reason| (scan.display_path.clone(), reason.to_string()))
-            })
-            .collect(),
-        Some(MAX_GROUP_ITEMS),
-    );
+    let mut aggregate = json!({});
+    if roll_up {
+        aggregate = aggregate_file_scans(
+            &file_scans,
+            skipped_languages_from_file_scans(&file_scans),
+            &job.config.inspect.duplicates.expected_mirrors,
+        );
+        write_skipped_files(
+            &mut aggregate,
+            file_scans
+                .iter()
+                .filter_map(|scan| {
+                    scan.skipped_reason
+                        .map(|reason| (scan.display_path.clone(), reason.to_string()))
+                })
+                .collect(),
+            Some(MAX_GROUP_ITEMS),
+        );
+    }
     let contributions = file_scans
         .iter()
         .map(file_scan_to_contribution)
@@ -888,6 +904,8 @@ fn aggregate_duplicate_occurrences(
     drill_down_limit: Option<usize>,
     expected_mirrors: &[[String; 2]],
 ) -> serde_json::Value {
+    #[cfg(test)]
+    GROUPINGS.with(|groupings| groupings.set(groupings.get() + 1));
     // Collapse nested/overlapping duplicate fragments. tree-sitter records a
     // duplicate hash for EVERY named subtree, so one duplicated block emits the
     // outer node PLUS every nested descendant as a separate group — inflating

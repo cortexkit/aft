@@ -128,6 +128,7 @@ mod event_drain;
 #[doc(hidden)]
 #[path = "test_support/idle_fixture.rs"]
 pub mod idle_fixture;
+pub(crate) mod lookup_path;
 mod memory;
 mod provider_pulls;
 mod push_authority;
@@ -148,6 +149,7 @@ pub use worker_analyzer::{
 };
 
 use background_document_pulls::{run_background_document_pulls, ClosedDocumentPulls};
+use lookup_path::normalize_lookup_path;
 use start_signal::StartSignal;
 
 /// Leads the failure reason for TypeScript files that neither an installed
@@ -7023,15 +7025,6 @@ fn send_did_save(
         uri.as_str()
     );
     Ok(())
-}
-
-fn normalize_lookup_path(path: &Path) -> PathBuf {
-    // Normalized like every other LSP-subsystem path (see canonicalize_for_lsp):
-    // store keys and lookups must share one canonical form or Windows verbatim
-    // spellings silently miss.
-    std::fs::canonicalize(path)
-        .map(|canonical| crate::path_identity::normalize_path(&canonical))
-        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn diagnostic_path_candidates(file: &Path) -> Vec<PathBuf> {
