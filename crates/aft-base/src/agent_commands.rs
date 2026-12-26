@@ -508,6 +508,18 @@ impl WindowsChild {
     }
 }
 
+/// A terminal command's end with the code that a shell reports: 128 plus the
+/// signal's number, as for commands without a terminal and sandboxed ones.
+/// `portable_pty`'s own conversion gives 1 for every signal.
+#[cfg(unix)]
+fn pty_status(status: std::process::ExitStatus) -> portable_pty::ExitStatus {
+    use std::os::unix::process::ExitStatusExt;
+    match status.signal() {
+        Some(signal) => portable_pty::ExitStatus::with_exit_code(128 + signal as u32),
+        None => status.into(),
+    }
+}
+
 pub fn wait_pty(
     child: &mut dyn portable_pty::Child,
     root: Option<AgentCommandRoot>,
@@ -515,7 +527,7 @@ pub fn wait_pty(
     #[cfg(unix)]
     if let Some(pid) = child.process_id() {
         return wait4(pid, 0, root)?
-            .map(Into::into)
+            .map(pty_status)
             .ok_or_else(|| std::io::Error::other("wait4 returned no status"));
     }
     let status = child.wait()?;
@@ -535,7 +547,7 @@ pub fn try_wait_pty(
 ) -> std::io::Result<Option<portable_pty::ExitStatus>> {
     #[cfg(unix)]
     if let Some(pid) = child.process_id() {
-        return wait4(pid, libc::WNOHANG, root).map(|status| status.map(Into::into));
+        return wait4(pid, libc::WNOHANG, root).map(|status| status.map(pty_status));
     }
     let status = child.try_wait()?;
     if status.is_some() {
