@@ -56,7 +56,7 @@ fn proc_error(error: io::Error, mountpoint: &std::ffi::CStr) -> io::Error {
     // SAFETY: the path is NUL-terminated and statfs initializes stat on success.
     let missing = unsafe {
         if libc::statfs(mountpoint.as_ptr(), stat.as_mut_ptr()) == 0 {
-            stat.assume_init().f_type != libc::PROC_SUPER_MAGIC as _
+            stat.assume_init().f_type as u64 != libc::PROC_SUPER_MAGIC as u64
         } else {
             io::Error::last_os_error().kind() == io::ErrorKind::NotFound
         }
