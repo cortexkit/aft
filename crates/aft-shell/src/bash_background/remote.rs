@@ -497,7 +497,7 @@ impl ReattachBudget {
         let (until_job_end, recorded_timeout, run_timeout) = Self::until_job_end(metadata);
         self.limit_note = format!(
             "a queue wait allowance of {} and its {}run timeout of {} have passed since AFT submitted it, plus {} of grace",
-            retry_duration(admission::JobLimits::of(metadata, run_timeout).queue_wait_ms()),
+            retry_duration(admission::JobLimits::of(metadata).queue_wait_ms()),
             if recorded_timeout.is_some() { "" } else { "assumed " },
             retry_duration(duration_ms(run_timeout)),
             retry_duration(duration_ms(self.grace)),
@@ -550,7 +550,7 @@ impl ReattachBudget {
         // default, the most AFT has sent for an untimed call.
         let recorded_timeout = metadata.timeout_ms.map(Duration::from_millis);
         let run_timeout = recorded_timeout.unwrap_or(DEFAULT_BG_TIMEOUT);
-        let job_end_ms = admission::JobLimits::of(metadata, run_timeout)
+        let job_end_ms = admission::JobLimits::of(metadata)
             .latest_start_ms
             .saturating_add(duration_ms(run_timeout));
         (job_end_ms, recorded_timeout, run_timeout)

@@ -167,7 +167,7 @@ pub(super) struct JobLimits {
 }
 
 impl JobLimits {
-    pub(super) fn of(metadata: &PersistedTask, run_timeout: Duration) -> Self {
+    pub(super) fn of(metadata: &PersistedTask) -> Self {
         let remote = metadata.remote.as_ref();
         let submitted_at_ms = remote
             .and_then(|remote| remote.retry.as_ref())
