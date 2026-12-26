@@ -1980,9 +1980,13 @@ class CISpeedWorkflowTests(unittest.TestCase):
 
     def test_library_does_not_embed_binary_build_revision(self) -> None:
         root = Path(__file__).resolve().parents[2] / "crates/aft"
-        self.assertFalse((root / "build.rs").exists(), "build scripts disable content-keyed shared builds")
         emitted = {"AFT_BUILD_GIT_SHA"}
         self.assertIn('option_env!("AFT_BUILD_GIT_SHA")', (root / "src/main.rs").read_text())
+        build_script = (root / "build.rs").read_text()
+        for name in emitted:
+            self.assertNotIn(
+                name, build_script, "Windows resources must not depend on the commit revision"
+            )
         violations = []
         for source in (root / "src").rglob("*.rs"):
             if source == root / "src/main.rs":

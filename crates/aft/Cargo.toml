@@ -75,6 +75,10 @@ path = "tests/integration/main.rs"
 name = "watcher_integration"
 path = "tests/watcher_integration/main.rs"
 
+[[test]]
+name = "windows_program_info"
+path = "tests/windows_program_info.rs"
+
 # CI runs sandbox probes single-threaded with mandatory Landlock on Linux.
 [[test]]
 name = "sandbox_launch_probe"
@@ -242,6 +246,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
 ] }
 
+[build-dependencies]
+cortexkit-windows-program-info = "=0.1.1"
+
 [dev-dependencies]
 aft-tools = { path = "../aft-tools", version = "=0.75.0", features = ["test-support"] }
 aft-engine = { path = "../aft-engine", version = "=0.75.0", features = ["test-support"] }
@@ -265,6 +272,7 @@ tempfile = "3"
 filetime = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]
+cortexkit-windows-program-info = "=0.1.1"
 # The sandbox's local-secret tests serve synthetic HTTPS and SSH hosts.
 rcgen = "0.13"
 zeroize = "1"
