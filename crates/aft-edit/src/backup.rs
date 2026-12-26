@@ -42,6 +42,7 @@ mod post_state;
 pub mod purge;
 pub(crate) mod restore_files;
 pub mod retention;
+mod session_order;
 mod session_record;
 mod skipped_undo;
 mod stack_discovery;
@@ -1627,6 +1628,7 @@ impl BackupStore {
             let _maintenance = latency::time(latency::Part::Maintenance);
             self.run_snapshot_maintenance(session, key)?;
         }
+        self.seed_session_order(session)?;
         let disk_lock = {
             let _stack_lock = latency::time(latency::Part::StackLock);
             self.acquire_stack_disk_lock(session, key)?
@@ -2539,7 +2541,7 @@ impl BackupStore {
 
     fn next_id_and_order(&self) -> (String, u128) {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        let order = ((current_timestamp_nanos() as u128) << 32) | u128::from(n);
+        let order = ((session_order::current_timestamp_nanos() as u128) << 32) | u128::from(n);
         (format!("backup-{}", n), order)
     }
 
@@ -2883,6 +2885,13 @@ impl BackupStore {
         key: &Path,
         mut entry: BackupEntry,
     ) -> Result<(), AftError> {
+        let session_order = self.session_order_lock(session);
+        let mut highest = session_order.as_ref().map(|order| {
+            order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        entry.order = self.order_above_session(session, entry.order, highest.as_deref_mut())?;
         // The description is persisted with the entry everywhere it is stored,
         // so the run tag survives restarts without a schema change.
         if let Some(run_id) = REQUEST_RUN_ID.with(|slot| slot.borrow().clone()) {
@@ -4353,25 +4362,6 @@ impl BackupStore {
         Ok(keys)
     }
 
-    /// Discover durable paths without making their stacks resident again.
-    fn read_session_disk_index(
-        &self,
-        session: &str,
-    ) -> Result<HashMap<PathBuf, DiskMeta>, AftError> {
-        self.read_session_disk_index_with_budget(session, BackupIoBudget::request())
-    }
-
-    fn read_session_disk_index_with_budget(
-        &self,
-        session: &str,
-        budget: BackupIoBudget,
-    ) -> Result<HashMap<PathBuf, DiskMeta>, AftError> {
-        let Some(session_dir) = self.session_dir(session) else {
-            return Ok(HashMap::new());
-        };
-        stack_discovery::discover_session_stacks(&session_dir, &self.discovery_limits(budget))
-    }
-
     fn discovery_limits(&self, budget: BackupIoBudget) -> stack_discovery::DiscoveryLimits {
         #[cfg(any(test, feature = "test-support"))]
         let budget = BackupIoBudget {
@@ -5643,14 +5633,6 @@ fn current_timestamp() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-fn current_timestamp_nanos() -> u64 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    nanos.min(u128::from(u64::MAX)) as u64
 }
 
 fn legacy_entry_order(timestamp_secs: u64, backup_id: &str) -> u128 {

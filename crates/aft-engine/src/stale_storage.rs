@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::db::{backup_rows, DbMutex};
 use crate::inspect::scope_sweep::InspectScopeSweep;
 use crate::url_fetch::cache_cleanup::UrlCacheCleanup;
+use aft_base::clock_pass::Pass;
 use aft_base::folder_pass::PassTotals;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -103,39 +104,49 @@ pub fn maybe_spawn(db: Option<Arc<DbMutex>>, configs: impl FnOnce() -> Option<Ve
 
 fn run(work: &mut Work, db: &DbMutex, configs: &[Arc<Config>]) {
     // The database is always directly in the storage folder.
-    let storage = db.lock().ok().and_then(|conn| {
-        conn.path()
-            .filter(|path| !path.is_empty())
-            .and_then(|path| Path::new(path).parent().map(Path::to_path_buf))
-    });
-    let Some(storage) = storage else {
+    let Some(storage) = db.storage_dir() else {
         return;
     };
     let caches: BTreeSet<PathBuf> = configs
         .iter()
         .map(|config| crate::root_cache::cache_root(config))
-        .chain([storage.clone()])
+        .chain([storage.to_path_buf()])
         .collect();
-    run_at(work, db, &storage, &caches, Instant::now());
+    run_at(work, db, storage, &caches, Instant::now());
 }
 
 fn run_at(work: &mut Work, db: &DbMutex, storage: &Path, caches: &BTreeSet<PathBuf>, now: Instant) {
+    let wall = SystemTime::now();
     let due = |at: Option<Instant>| at.is_none_or(|at| now >= at);
     // A development build must not change the account's own storage.
     let allowed = |folder: &Path| !crate::production_storage::protected(folder);
     if due(work.sessions_due) && allowed(storage) {
-        let ran = work.sessions.get_or_insert_default().run(db, storage);
-        work.sessions_due = after_run("undo history of unused sessions", ran, now);
+        let ran = work
+            .sessions
+            .get_or_insert_default()
+            .run_at(db, storage, wall);
+        work.sessions_due = match ran {
+            Ok(None) => None,
+            Ok(Some(totals)) => {
+                totals.log("undo history of unused sessions");
+                Some(now + REST)
+            }
+            Err(_) => Some(now + REST),
+        };
     }
     if due(work.rows_due) && allowed(storage) {
-        let now_ms = SystemTime::now()
+        let now_ms = wall
             .duration_since(UNIX_EPOCH)
             .map_or(0, |now| i64::try_from(now.as_millis()).unwrap_or(i64::MAX));
+        let pass = Pass::UndoRows;
         work.rows_due = match retention::stale_rows::run(db, storage, now_ms) {
             Ok(backup_rows::Run::Unfinished) => None,
-            Ok(backup_rows::Run::Finished(_)) => Some(now + REST),
+            Ok(backup_rows::Run::Finished(_)) => {
+                pass.succeeded(wall);
+                Some(now + REST)
+            }
             Err(error) => {
-                crate::slog_warn!("backup history rows cleanup failed: {error}");
+                pass.failed(error);
                 Some(now + REST)
             }
         };
@@ -149,30 +160,39 @@ fn run_at(work: &mut Work, db: &DbMutex, storage: &Path, caches: &BTreeSet<PathB
             |part: &str| crate::root_cache::check_cache_access(&folder.join(part)).map(drop);
         if due(cache.downloads_due) {
             let ran = connected("url_cache").and_then(|()| cache.downloads.run(folder));
-            cache.downloads_due = after_run("expired downloads", ran, now);
+            cache.downloads_due = after_run(Pass::Downloads, "expired downloads", ran, now, wall);
         }
         if due(cache.inspect_due) {
             let ran =
                 connected("inspect").and_then(|()| cache.inspect.run(&folder.join("inspect")));
-            cache.inspect_due = after_run("inspect caches of deleted projects", ran, now);
+            cache.inspect_due = after_run(
+                Pass::InspectCaches,
+                "inspect caches of deleted projects",
+                ran,
+                now,
+                wall,
+            );
         }
     }
 }
 
 /// Report a finished pass, and return when the next one is due.
 fn after_run(
+    pass: Pass,
     what: &str,
     ran: std::io::Result<Option<PassTotals>>,
     now: Instant,
+    wall: SystemTime,
 ) -> Option<Instant> {
     match ran {
         Ok(None) => None,
         Ok(Some(totals)) => {
             totals.log(what);
+            pass.succeeded(wall);
             Some(now + REST)
         }
         Err(error) => {
-            crate::slog_debug!("{what} pass stopped: {error}");
+            pass.failed(error);
             Some(now + REST)
         }
     }

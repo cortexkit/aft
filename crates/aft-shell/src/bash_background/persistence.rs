@@ -1708,6 +1708,24 @@ fn quarantine_names(
     names: Vec<OsString>,
     reason: &str,
 ) -> io::Result<()> {
+    quarantine_names_at(
+        storage_dir,
+        session_dir,
+        session,
+        names,
+        reason,
+        SystemTime::now(),
+    )
+}
+
+pub(super) fn quarantine_names_at(
+    storage_dir: &Path,
+    session_dir: &Path,
+    session: &PinnedDir,
+    names: Vec<OsString>,
+    reason: &str,
+    now: SystemTime,
+) -> io::Result<()> {
     if names.is_empty() {
         return Ok(());
     }
@@ -1717,18 +1735,29 @@ fn quarantine_names(
     let quarantine_path = storage_dir.join("bash-tasks-quarantine").join(session_hash);
     crate::private_storage::create_dir_all(&quarantine_path)?;
     let quarantine = PinnedDir::open(&quarantine_path)?;
+    let set_aside_at = now.duration_since(UNIX_EPOCH).ok().map(|age| age.as_secs());
     for name in names {
         let mut random = [0_u8; 8];
         getrandom::fill(&mut random).map_err(io::Error::other)?;
         let target = OsString::from(format!(
-            "{}.{}-{}",
+            "{}.{}.aft-quarantined-{}-{}",
             name.to_string_lossy(),
             reason,
+            set_aside_at.map_or_else(|| "unknown".to_owned(), |at| at.to_string()),
             hex_lower(&random)
         ));
         session.rename_to(&name, &quarantine, &target)?;
     }
     Ok(())
+}
+
+pub(super) fn set_aside_time(name: &OsStr) -> Option<SystemTime> {
+    let (_, stamp) = name.to_str()?.rsplit_once(".aft-quarantined-")?;
+    let (secs, nonce) = stamp.split_once('-')?;
+    if nonce.len() != 16 || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs.parse().ok()?))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

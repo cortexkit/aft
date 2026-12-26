@@ -826,6 +826,103 @@ fn metadata_persistence_equal_terminal_retry_clears_dirty_without_replacement() 
 const RETAINED_HISTORY: usize = 400;
 
 #[test]
+fn clock_pass_command_gc_keeps_sweeping_after_one_record_write_fails() {
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let day = Duration::from_secs(86_400);
+    let now = SystemTime::UNIX_EPOCH + 100 * day;
+    let paths = [
+        fixture(storage.path(), "commands", false, 8).1,
+        fixture(storage.path(), "commands", false, 8).1,
+    ];
+    for path in &paths {
+        rewrite_fixture(path, |task| task.finished_at = Some(90 * 86_400_000));
+        filetime::set_file_mtime(
+            &path.json,
+            filetime::FileTime::from_system_time(now - 10 * day),
+        )
+        .unwrap();
+    }
+    BgTaskRegistry::fail_next_gc_task_write_for_test();
+    let (result, lines) = crate::logging::capture_log_lines(|| {
+        registry.gc_persisted_with_clock(storage.path(), || now, true)
+    });
+    let error = result.unwrap_err();
+    assert!(error.contains("test task record could not be written"));
+    assert_eq!(
+        gc_health(storage.path()).last_error.as_deref(),
+        Some(error.as_str())
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("WARN commands maintenance failed:"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        paths.iter().filter(|path| path.json.exists()).count(),
+        1,
+        "the other command should have been removed"
+    );
+    assert_eq!(
+        registry
+            .gc_persisted_with_clock(storage.path(), || now, true)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn clock_pass_quarantine_uses_the_set_aside_time_and_keeps_unknown_or_future_entries() {
+    use super::persistence::quarantine_names_at;
+    let storage = tempfile::tempdir().unwrap();
+    let task_session = super::persistence::session_tasks_dir(storage.path(), "quarantine");
+    fs::create_dir_all(&task_session).unwrap();
+    let set_aside = SystemTime::UNIX_EPOCH + Duration::from_secs(100 * 86_400);
+    let day = Duration::from_secs(86_400);
+    let directory = crate::pinned_dir::PinnedDir::open(&task_session).unwrap();
+    for (name, at) in [("old", set_aside), ("future", set_aside + 60 * day)] {
+        let file = fs::File::create(task_session.join(name)).unwrap();
+        file.set_modified(set_aside - 60 * day).unwrap();
+        drop(file);
+        quarantine_names_at(
+            storage.path(),
+            &task_session,
+            &directory,
+            vec![name.into()],
+            "invalid",
+            at,
+        )
+        .unwrap();
+    }
+    let quarantine = storage
+        .path()
+        .join("bash-tasks-quarantine")
+        .join(task_session.file_name().unwrap());
+    fs::write(quarantine.join("unknown-age"), "unknown").unwrap();
+    let registry = BgTaskRegistry::default();
+    let pass = |now| {
+        registry
+            .gc_persisted_with_clock(storage.path(), || now, true)
+            .unwrap()
+    };
+    let count = || fs::read_dir(&quarantine).unwrap().count();
+    pass(set_aside);
+    assert_eq!(count(), 3);
+    pass(set_aside + 31 * day);
+    assert_eq!(count(), 3, "a large forward jump skips this deletion pass");
+    pass(set_aside + 31 * day);
+    assert_eq!(count(), 2);
+    assert!(quarantine.join("unknown-age").exists());
+    assert!(fs::read_dir(&quarantine).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("future.")));
+}
+
+#[test]
 fn watchdog_cost_persisted_gc_selects_newly_eligible_history() {
     let storage = tempfile::tempdir().unwrap();
     let registry = BgTaskRegistry::default();

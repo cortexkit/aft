@@ -1687,14 +1687,22 @@ pub fn maybe_spawn_retention(
         .name("aft-retention".into())
         .spawn(move || {
             let _in_flight = in_flight;
-            let now = SystemTime::now()
+            let wall = SystemTime::now();
+            let now = wall
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
             let now_ms = i64::try_from(now).unwrap_or(i64::MAX);
-            if heavy_retention_due(&db, now_ms) {
+            let pass = aft_base::clock_pass::Pass::CommandRows;
+            let clock = db.storage_dir().map(|storage| aft_base::clock_pass::begin_age_pass(storage, pass, wall));
+            let can_prune = clock.as_ref().is_none_or(|clock| clock.may_delete);
+            let mut first_error = clock.and_then(|clock| clock.error).map(|error| error.to_string());
+            if can_prune && heavy_retention_due(&db, now_ms) {
                 match prune_retention_sweep(&db, now_ms, &guard) {
                 Ok(RetentionSweepOutcome::Completed(sweep)) => {
+                    if first_error.is_none() && sweep.count_skip.is_none() && sweep.passes > 0 {
+                        pass.succeeded(wall);
+                    }
                     note_completed_sweep(&sweep, retention_next_due());
                 }
                 Ok(RetentionSweepOutcome::Skipped(skip)) => {
@@ -1717,12 +1725,14 @@ pub fn maybe_spawn_retention(
                         );
                     }
                 }
-                    Err(error) => crate::slog_warn!("retention failed: {}", error),
+                    Err(error) => { first_error.get_or_insert(error); }
                 }
             } else {
                 record_retention_sweep_skip(&db, None);
                 RETENTION_CONSECUTIVE_SKIPS.store(0, Ordering::Relaxed);
+                if can_prune && first_error.is_none() { pass.succeeded(wall); }
             }
+            if let Some(error) = first_error { pass.failed(error); }
             // Revoked bot-write authorities: bounded by its own time budget.
             crate::db::gh_speech::retention::run_tick(&db, now_ms);
             // These sweeps write, so they take the same short busy budget as the
@@ -1771,16 +1781,17 @@ pub(crate) enum LedgerBacklog {
 /// delete expired or excess rows, and the noted uses of saved policies.
 pub(crate) fn run_write_chores(db: &crate::db::DbMutex, now_ms: i64) -> LedgerBacklog {
     let budget = crate::db::maintenance_busy_budget(RETENTION_MUTATION_BUSY_WAIT);
-    let report = |what: &str, outcome: Result<(), crate::db::MaintenanceWriteError>| match outcome {
-        Ok(()) | Err(crate::db::MaintenanceWriteError::MutexHeld) => {}
-        Err(crate::db::MaintenanceWriteError::Busy(error)) => {
-            crate::slog_debug!("{what} retention deferred: {error}");
-        }
-        Err(crate::db::MaintenanceWriteError::Poisoned) => {
-            log::warn!("{what} retention skipped: database mutex poisoned");
-        }
-        Err(crate::db::MaintenanceWriteError::Failed(error)) => {
-            crate::slog_warn!("{what} retention failed: {error}");
+    use aft_base::clock_pass::Pass;
+    let wall = std::time::UNIX_EPOCH
+        + std::time::Duration::from_millis(u64::try_from(now_ms).unwrap_or_default());
+    let report = |pass: Pass, outcome: Result<bool, crate::db::MaintenanceWriteError>| {
+        use crate::db::MaintenanceWriteError::*;
+        match outcome {
+            Ok(true) => pass.succeeded(wall),
+            Ok(false) => {} // A budgeted sweep can resume without failing.
+            Err(MutexHeld) => pass.failed("the database connection was busy"),
+            Err(Poisoned) => pass.failed("the database mutex was poisoned"),
+            Err(Busy(error) | Failed(error)) => pass.failed(error),
         }
     };
     let step_wait = crate::db::maintenance_busy_budget(MAINTENANCE_STEP_WAIT);
@@ -1792,40 +1803,70 @@ pub(crate) fn run_write_chores(db: &crate::db::DbMutex, now_ms: i64) -> LedgerBa
         ) => LedgerBacklog::Remains,
         _ => LedgerBacklog::None,
     };
-    report("call ledger", ledger.map(|_| ()));
+    report(Pass::CallLedger, ledger);
     report(
-        "saved policy use",
-        crate::db::remote_exec::write_policy_uses(db, crate::db::maintenance_interval(), step_wait),
+        Pass::SavedPolicyUses,
+        crate::db::remote_exec::write_policy_uses(db, crate::db::maintenance_interval(), step_wait)
+            .map(|()| true),
     );
     report(
-        "display record",
+        Pass::DisplayRecords,
         crate::db::maintenance_write(db, budget, |conn| {
-            crate::db::display_records::sweep(conn, now_ms).map(|_| ())
+            crate::db::display_records::sweep(conn, now_ms).map(|_| true)
         }),
     );
     report(
-        "sandbox escape record",
+        Pass::SandboxEscapeRecords,
         crate::db::maintenance_write(db, budget, |conn| {
-            crate::db::sandbox_escape_records::sweep(conn, now_ms).map(|_| ())
+            crate::db::sandbox_escape_records::sweep(conn, now_ms).map(|_| true)
         }),
     );
     report(
-        "codemode runner snapshot",
+        Pass::CodemodeOwners,
         crate::db::maintenance_write(db, budget, |conn| {
-            crate::db::codemode_owners::sweep(conn, now_ms)
+            crate::db::codemode_owners::sweep(conn, now_ms).map(|()| true)
         }),
     );
     report(
-        "scope tombstone",
-        crate::db::access_scope_ends::sweep(db, now_ms, step_wait).map(|_| ()),
+        Pass::ScopeTombstones,
+        crate::db::access_scope_ends::sweep(db, now_ms, step_wait).map(|_| true),
     );
     report(
-        "GitHub read cache",
+        Pass::GithubReadCache,
         crate::db::maintenance_write(db, budget, |conn| {
-            crate::db::github_read_cache::sweep(conn, now_ms).map(|_| ())
+            crate::db::github_read_cache::sweep(conn, now_ms).map(|_| true)
         }),
     );
     backlog
+}
+
+#[cfg(test)]
+#[test]
+fn clock_pass_database_failure_warns_once_and_leaves_the_last_success() {
+    use aft_base::clock_pass::{last_success_unix_ms, Pass};
+    let storage = tempfile::tempdir().unwrap();
+    let db = crate::db::DbMutex::new(crate::db::open(&storage.path().join("aft.db")).unwrap());
+    let first = 12_345_678;
+    run_write_chores(&db, first);
+    assert_eq!(
+        last_success_unix_ms().get(Pass::DisplayRecords.name()),
+        Some(&(first as u64))
+    );
+    let hold = db.lock().unwrap();
+    let (_, lines) =
+        aft_base::logging::capture_log_lines(|| run_write_chores(&db, first + 86_400_000));
+    drop(hold);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("WARN display_records maintenance failed:"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        last_success_unix_ms().get(Pass::DisplayRecords.name()),
+        Some(&(first as u64))
+    );
 }
 
 pub(super) fn heavy_retention_due(db: &SharedDb, now_ms: i64) -> bool {

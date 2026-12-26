@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::db::DbMutex;
+use aft_base::clock_pass::{ClearRunning, Pass};
 
 /// How long a fold keeps retrying while another process holds the write lock
 /// on `aft.db`, before it is deferred to the next run.
@@ -42,18 +43,22 @@ pub fn maybe_spawn_fold(db: Option<Arc<DbMutex>>) {
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if last.is_some_and(|value| value.elapsed() < crate::db::maintenance_interval())
-        || IN_FLIGHT.swap(true, Ordering::AcqRel)
-    {
+    if last.is_some_and(|value| value.elapsed() < crate::db::maintenance_interval()) {
         return;
     }
+    let Some(running) = ClearRunning::acquire(&IN_FLIGHT) else {
+        return;
+    };
     *last = Some(Instant::now());
     drop(last);
 
     let spawn = std::thread::Builder::new()
         .name("aft-write-ledger-fold".to_owned())
         .spawn(move || {
-            let now_ms = SystemTime::now()
+            let _running = running;
+            let pass = Pass::WriteLedger;
+            let now = SystemTime::now();
+            let now_ms = now
                 .duration_since(UNIX_EPOCH)
                 .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
                 .unwrap_or(0);
@@ -61,7 +66,7 @@ pub fn maybe_spawn_fold(db: Option<Arc<DbMutex>>) {
             match crate::db::maintenance_write(&db, budget, |conn| {
                 crate::write_ledger::fold_minute(conn, now_ms)
             }) {
-                Ok(()) => crate::slog_debug!("write ledger minute fold committed"),
+                Ok(()) => pass.succeeded(now),
                 Err(crate::db::MaintenanceWriteError::Busy(error)) => {
                     FOLDS_DEFERRED.fetch_add(1, Ordering::Relaxed);
                     crate::slog_debug!(
@@ -78,10 +83,8 @@ pub fn maybe_spawn_fold(db: Option<Arc<DbMutex>>) {
                     crate::slog_warn!("write ledger minute fold failed: {error}")
                 }
             }
-            IN_FLIGHT.store(false, Ordering::Release);
         });
     if let Err(error) = spawn {
-        IN_FLIGHT.store(false, Ordering::Release);
-        log::warn!("write ledger minute fold could not start: {error}");
+        Pass::WriteLedger.failed(format_args!("could not start the fold: {error}"));
     }
 }

@@ -77,7 +77,19 @@ impl BackupStore {
         op_id: Option<&str>,
         reason: BackupSkippedReason,
     ) {
-        let (_, order) = self.next_id_and_order();
+        let (_, candidate) = self.next_id_and_order();
+        let session_order = self.session_order_lock(session);
+        let mut highest = session_order.as_ref().map(|order| {
+            order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        // A skip need not migrate old stacks. Leave the session order uninitialized so
+        // the first actual snapshot can scan after bringing its history over.
+        let seeded = highest.as_deref_mut().filter(|highest| highest.is_some());
+        let order = self
+            .order_above_session(session, candidate, seeded)
+            .unwrap_or_else(|_| candidate);
         self.skipped_backups
             .entry(self.skipped_session(session))
             .or_default()

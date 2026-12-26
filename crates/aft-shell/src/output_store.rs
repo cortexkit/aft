@@ -389,6 +389,50 @@ struct CleanupSession {
 /// The task-artifact watchdog uses the same retention window as finished shell
 /// output. The cursor resumes on the next bounded pass, including after eviction.
 pub(crate) fn cleanup_expired(harness: &Path, retention: std::time::Duration) -> CleanupReport {
+    cleanup_expired_at(harness, retention, std::time::SystemTime::now())
+}
+
+fn cleanup_expired_at(
+    harness: &Path,
+    retention: std::time::Duration,
+    now: std::time::SystemTime,
+) -> CleanupReport {
+    use aft_base::clock_pass::{begin_age_pass, Pass};
+    let pass = Pass::CommandResults;
+    if matches!(harness.try_exists(), Ok(false)) {
+        return CleanupReport {
+            complete: true,
+            ..CleanupReport::default()
+        };
+    }
+    let age = begin_age_pass(harness, pass, now);
+    let mut report = if age.may_delete {
+        sweep_expired_at(harness, retention, now)
+    } else {
+        CleanupReport::default()
+    };
+    if let Some(error) = age.error {
+        report.errors += 1;
+        pass.failed(format_args!(
+            "could not check or save the sweep clock: {error}"
+        ));
+    } else if report.errors > 0 {
+        pass.failed(format_args!(
+            "{} filesystem errors while checking saved tool results in {}",
+            report.errors,
+            harness.display()
+        ));
+    } else if age.may_delete {
+        pass.succeeded(now);
+    }
+    report
+}
+
+fn sweep_expired_at(
+    harness: &Path,
+    retention: std::time::Duration,
+    now: std::time::SystemTime,
+) -> CleanupReport {
     const SCAN_ENTRIES: usize = 256;
     let root = crate::policy_path::policy_path(&harness.join("tool-results"));
     static CURSORS: std::sync::OnceLock<Mutex<HashMap<PathBuf, CleanupCursor>>> =
@@ -427,7 +471,7 @@ pub(crate) fn cleanup_expired(harness: &Path, retention: std::time::Duration) ->
             .ok()
             .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
             .and_then(|meta| meta.modified().ok())
-            .and_then(|time| time.elapsed().ok())
+            .and_then(|time| now.duration_since(time).ok())
             .is_some_and(|age| age >= retention)
     };
     let mut removed = Vec::new();
