@@ -68,6 +68,9 @@ type CheckSlotTestHooks = {
 };
 
 const DEFAULT_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+// npm can't resume a download that ran out of time: each new attempt fetches all
+// of it again. On a connection that slow, trying every hour would only use it up.
+const WAIT_AFTER_TIMED_OUT_INSTALL_MS = 24 * 60 * 60 * 1000; // 1 day
 const CHECK_LOCK_STALE_MS = 60 * 60 * 1000; // 1 hour
 const DEFAULT_INIT_DELAY_MS = 5_000;
 // v0.27 commit 11 deferral: the legacy `last-update-check.json` file is read at
@@ -441,7 +444,11 @@ function releaseCheckLock(lockPath: string, owner: CheckLockOwner): void {
 function hasRecentCheckTimestamp(file: string, intervalMs: number): boolean {
   if (!existsSync(file)) return false;
   try {
-    const raw = JSON.parse(readFileSync(file, "utf-8")) as { lastCheckedMs?: unknown };
+    const raw = JSON.parse(readFileSync(file, "utf-8")) as {
+      lastCheckedMs?: unknown;
+      waitUntilMs?: unknown;
+    };
+    if (typeof raw.waitUntilMs === "number" && Date.now() < raw.waitUntilMs) return true;
     const last = typeof raw.lastCheckedMs === "number" ? raw.lastCheckedMs : 0;
     return Number.isFinite(last) && Date.now() - last < intervalMs;
   } catch {
@@ -450,10 +457,23 @@ function hasRecentCheckTimestamp(file: string, intervalMs: number): boolean {
   }
 }
 
-function writeCheckTimestamp(file: string): void {
+function writeCheckTimestamp(file: string, waitUntilMs?: number): void {
   const tmp = `${file}.tmp.${process.pid}`;
-  writeFileSync(tmp, JSON.stringify({ lastCheckedMs: Date.now() }), "utf-8");
+  writeFileSync(tmp, JSON.stringify({ lastCheckedMs: Date.now(), waitUntilMs }), "utf-8");
   renameSync(tmp, file);
+}
+
+/** Call while holding the check lock: the timestamp file has one writer at a time. */
+function waitAfterTimedOutInstall(storageDir: string | null): void {
+  if (!storageDir) return;
+  try {
+    writeCheckTimestamp(
+      repairRootScopedStorageFile(storageDir, "opencode", TIMESTAMP_FILENAME),
+      Date.now() + WAIT_AFTER_TIMED_OUT_INSTALL_MS,
+    );
+  } catch (err) {
+    warn(`[auto-update-checker] Could not postpone the next update check: ${String(err)}`);
+  }
 }
 
 /**
@@ -631,12 +651,15 @@ async function runBackgroundUpdateCheck(
     return;
   }
 
+  if (installResult.timedOut) waitAfterTimedOutInstall(options.storageDir);
   showToast(
     ctx,
     `AFT ${latestVersion}`,
-    `v${latestVersion} available, but auto-update failed to install it. Check logs or retry manually.`,
+    installResult.timedOut
+      ? `v${latestVersion} is available, but npm did not finish installing it within 15 minutes. AFT tries again in a day. To update now, run \`npx @cortexkit/aft doctor --fix\`.`
+      : `v${latestVersion} available, but auto-update failed to install it. Check logs or retry manually.`,
     "error",
-    8000,
+    installResult.timedOut ? 10000 : 8000,
   );
   const failureDetail = installResult.reason ? `: ${installResult.reason}` : "";
   const stderrDetail = installResult.stderrTail

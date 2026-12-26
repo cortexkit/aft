@@ -6,14 +6,19 @@
 // under "Issues found" alike. It must never recommend `@latest`, which the
 // pinning policy replaces.
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireEnv } from "../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
 import { OpenCodeAdapter } from "../adapters/opencode.js";
 import type { HarnessConfigPaths } from "../adapters/types.js";
-import { buildDoctorFixPlan, fixPluginEntries, runDoctor } from "../commands/doctor.js";
+import {
+  buildDoctorFixPlan,
+  fixPluginEntries,
+  runDoctor,
+  runDoctorNpmInstall,
+} from "../commands/doctor.js";
 import { getBinaryCacheInfo } from "../lib/binary-cache.js";
 import {
   collectDiagnostics,
@@ -399,6 +404,54 @@ describe("doctor --fix: updating an OpenCode plugin older than the CLI", () => {
     expect(output).not.toContain("plugin updated");
     expect(output).not.toContain("plugin package update");
   });
+});
+
+describe("doctor --fix: npm's time limit", () => {
+  test("an install that needs three minutes is not stopped", async () => {
+    // Stands in for npm: it runs until the test lets it finish.
+    const cliPath = join(root, "slow-npm.cjs");
+    writeFileSync(
+      cliPath,
+      `const { existsSync, writeFileSync } = require("node:fs");
+writeFileSync("started", "");
+const poll = setInterval(() => {
+  if (existsSync("finish")) clearInterval(poll);
+}, 10);
+`,
+    );
+    const realSetTimeout = globalThis.setTimeout;
+    const limits: Array<{ run: () => void; ms: number }> = [];
+    const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
+      run: () => void,
+      ms = 0,
+    ) => {
+      if (ms < 60_000) return realSetTimeout(run, ms);
+      limits.push({ run, ms });
+      return undefined;
+    }) as unknown as typeof setTimeout);
+    try {
+      const install = runDoctorNpmInstall(
+        { command: process.execPath, binDir: null, cliPath },
+        root,
+      );
+      const outcome = install.then(
+        () => "installed",
+        (error) => String(error),
+      );
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(join(root, "started")) && Date.now() < deadline) {
+        await new Promise((resolve) => realSetTimeout(resolve, 10));
+      }
+      // Three minutes pass: every shorter limit ends now, before npm does.
+      for (const limit of limits) if (limit.ms <= 180_000) limit.run();
+      writeFileSync(join(root, "finish"), "");
+
+      expect(await outcome).toBe("installed");
+      expect(limits.map((limit) => limit.ms)).toEqual([15 * 60 * 1000]);
+    } finally {
+      timerSpy.mockRestore();
+    }
+  }, 20_000);
 });
 
 describe("doctor never downgrades OpenCode", () => {

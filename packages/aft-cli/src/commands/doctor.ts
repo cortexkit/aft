@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import {
   clearMigrationNotices,
   hasPendingWindowsUserConfigMove,
+  NPM_INSTALL_TIMEOUT_MS,
   npmInvocation,
   npmSpawnEnv,
   type ResolvedNpm,
@@ -1065,7 +1066,8 @@ function findSchemaFixTargets(adapters: HarnessAdapter[]): SchemaFixTarget[] {
   return targets;
 }
 
-async function runDoctorNpmInstall(npm: ResolvedNpm, installDir: string): Promise<void> {
+/** Runs the plugin's `npm install` for `doctor --fix`; exported for its test. */
+export async function runDoctorNpmInstall(npm: ResolvedNpm, installDir: string): Promise<void> {
   const invocation = npmInvocation(npm, [
     "install",
     "--no-audit",
@@ -1112,13 +1114,13 @@ async function runDoctorNpmInstall(npm: ResolvedNpm, installDir: string): Promis
       if (settled) return;
       terminating = true;
       void terminateNpmProcessTree(child, invocation).then(
-        () => finish(new Error("npm install timed out after 120000ms")),
+        () => finish(new Error("npm install did not finish within 15 minutes")),
         (error) =>
           finish(
             new Error(`npm install timed out and termination outcome is unknown: ${String(error)}`),
           ),
       );
-    }, 120_000);
+    }, NPM_INSTALL_TIMEOUT_MS);
   });
 }
 
@@ -1206,6 +1208,9 @@ async function applyPluginUpdates(
 
   for (const target of npmTargets) {
     const name = target.adapter.displayName;
+    log.info(
+      `${name}: npm is installing the plugin. On a slow connection this can take several minutes; AFT stops it after 15.`,
+    );
     try {
       // `npm install` in the plugin's cache dir reinstalls against the
       // package.json dependency spec OpenCode wrote for the configured entry

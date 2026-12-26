@@ -354,6 +354,7 @@ export { type NetworkShare, networkShareInText, reachesNetworkShare } from "./ne
 export type { NpmInvocation, ResolvedNpm } from "./npm-resolver.js";
 export {
   isNpmAvailable,
+  NPM_INSTALL_TIMEOUT_MS,
   NpmTerminationUnknownError,
   npmInvocation,
   npmSpawnEnv,
