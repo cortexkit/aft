@@ -112,9 +112,9 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
             rendered.push(' ');
             rendered.push_str(reason);
         }
-        if let Some(warning) = snapshot.timeout_cleanup_warning() {
-            push_line(&mut rendered, warning);
-        }
+    }
+    if let Some(warning) = snapshot.timeout_cleanup_warning() {
+        push_line(&mut rendered, warning);
     }
     if let Some(exit) = snapshot.exit_code.filter(|exit| *exit != 0) {
         rendered.push_str(&format!("\n[exit code: {exit}]"));
@@ -2037,6 +2037,36 @@ mod tests {
             remote_job_id: None,
             remote_phase_note: None,
             remote_not_started: false,
+        }
+    }
+
+    #[test]
+    fn a_stop_that_could_not_be_confirmed_says_so_in_the_commands_own_answer() {
+        const LINE: &str =
+            "AFT could not confirm that all child processes stopped; some may still be running.";
+        for (status, exit, expected) in [
+            (BgTaskStatus::Killed, 137, Some(LINE.to_string())),
+            (BgTaskStatus::Failed, 137, Some(LINE.to_string())),
+            (
+                BgTaskStatus::TimedOut,
+                124,
+                Some(format!("The command timed out. {LINE}")),
+            ),
+            (BgTaskStatus::Completed, 0, None),
+        ] {
+            let mut task = snapshot("output", false, None, status, Some(exit));
+            task.timeout_cleanup = Some(crate::bash_background::process::TimeoutCleanup {
+                incomplete: true,
+                observed_survivors: 0,
+            });
+            let response = foreground_result_response("stop", task);
+            let output = response.data["output"].as_str().unwrap();
+            let lines = output.lines().filter(|line| line.contains(LINE));
+            assert_eq!(
+                lines.collect::<Vec<_>>(),
+                expected.iter().map(String::as_str).collect::<Vec<_>>(),
+                "{output}"
+            );
         }
     }
 

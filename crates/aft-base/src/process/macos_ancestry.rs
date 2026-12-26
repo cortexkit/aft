@@ -1,8 +1,10 @@
-//! Best-effort observation of still-parented descendants before a timeout can
-//! reparent them. Neither a session nor a process group proves descent.
+//! Best-effort observation of still-parented descendants before a stop (a time
+//! limit, a kill, the end of a session) can reparent them. Only a chain of
+//! parents that ends at the command's own process proves descent; neither a
+//! session nor a process group does. Another command's processes are never
+//! included: AFT starts each command itself, so none descends from another.
 
 use super::{child_unreaped, macos_kinfo, ProcessIdentity, TimeoutCleanup};
-use aft_base::posix_spawn::Child;
 use aft_base::process_identity::{probe_process, ProcessLiveness};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -49,6 +51,8 @@ fn read(pid: i32) -> Option<Sample> {
 
 struct Record {
     birth: Birth,
+    /// The process group it was in when it was listed.
+    pgid: i32,
     parent: Option<usize>,
 }
 
@@ -59,10 +63,12 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Begin from the saved identity of a child AFT still owns and has not
-    /// reaped. The Child handle pins the root PID while we compare the saved
-    /// millisecond timestamp and obtain the kernel's full-resolution birth.
-    pub fn capture(launch: Option<ProcessIdentity>, child: Option<&Child>) -> Self {
+    /// Begin from the saved identity of `child`, the pid of a child AFT started
+    /// and has not reaped. An unreaped child pins the root PID while we compare
+    /// the saved millisecond timestamp and obtain the kernel's full-resolution
+    /// birth. A terminal's child is reaped by another thread, so the pin is
+    /// checked on both sides of that read.
+    pub fn capture(launch: Option<ProcessIdentity>, child: Option<u32>) -> Self {
         #[cfg(feature = "test-hooks")]
         let unreadable = std::env::var_os("AFT_TEST_MACOS_TIMEOUT_ANCESTRY_UNREADABLE")
             .and_then(|path| std::fs::read_to_string(path).ok())
@@ -71,12 +77,14 @@ impl Ledger {
         let unreadable = None;
         let deadline = Instant::now() + WALK_BUDGET;
         let root = launch.and_then(|launch| {
-            if child?.id() != launch.pid || !child_unreaped(launch.pid) {
+            if child? != launch.pid || !child_unreaped(launch.pid) {
                 return None;
             }
             let sample = read(i32::try_from(launch.pid).ok()?)?;
-            (!sample.exited && sample.birth.started_at_us / 1_000 == launch.started_at_ms)
-                .then_some(sample.birth)
+            (!sample.exited
+                && sample.birth.started_at_us / 1_000 == launch.started_at_ms
+                && child_unreaped(launch.pid))
+            .then_some(sample)
         });
         let Some(root) = root else {
             return Self {
@@ -86,12 +94,13 @@ impl Ledger {
         };
         let mut ledger = Self {
             records: vec![Record {
-                birth: root,
+                birth: root.birth,
+                pgid: root.pgid,
                 parent: None,
             }],
             incomplete: false,
         };
-        let mut seen = HashSet::from([root.pid]);
+        let mut seen = HashSet::from([root.birth.pid]);
         let mut pids = [0; MAX_RECORDS + 1];
         let mut cursor = 0;
         while cursor < ledger.records.len() {
@@ -142,7 +151,7 @@ impl Ledger {
                     if let Some(sample) =
                         read(pid).filter(|sample| sample.ppid == parent.pid as u32)
                     {
-                        verified.push(sample.birth);
+                        verified.push(sample);
                         continue;
                     }
                 }
@@ -155,10 +164,11 @@ impl Ledger {
                 break;
             }
             if is_live(parent) {
-                for birth in verified {
+                for Sample { birth, pgid, .. } in verified {
                     if seen.insert(birth.pid) {
                         ledger.records.push(Record {
                             birth,
+                            pgid,
                             parent: Some(cursor),
                         });
                     } else {
@@ -180,6 +190,17 @@ impl Ledger {
             index = parent;
         }
         depth
+    }
+
+    /// Whether the group kill alone can't end or account for everything this
+    /// walk was meant to find: a descendant was outside `group`, or part of the
+    /// tree could not be read.
+    pub fn needs_more_than_group(&self, group: Option<i32>) -> bool {
+        self.incomplete
+            || self
+                .records
+                .iter()
+                .any(|record| record.parent.is_some() && Some(record.pgid) != group)
     }
 
     /// The original group has already had its TERM grace period. Only stop

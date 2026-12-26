@@ -30,7 +30,8 @@ pub use aft_base::protocol::{LiveDescendant, LiveDescendantsUnavailable};
 #[cfg(target_os = "macos")]
 pub mod macos_ancestry;
 
-/// What a timeout cleanup could verify about the processes it tried to stop.
+/// What a stop could verify about the processes it tried to end. The name dates
+/// from when only time limits checked; every stop on macOS records it now.
 #[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct TimeoutCleanup {
     pub incomplete: bool,

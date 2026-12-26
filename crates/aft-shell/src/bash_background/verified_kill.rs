@@ -30,6 +30,9 @@ pub(super) const WINDOWS_KILL_UNCONFIRMED: &str = "killed; Windows did not confi
 #[cfg(unix)]
 pub(super) const KILL_WITHHELD_NOTE: &str = "AFT could not confirm the kill: the command's processes could no longer be identified after SIGTERM, so SIGKILL was not sent.";
 
+#[cfg(unix)]
+const OUTSIDE_GROUP_NOTE_START: &str = "The kill reached only the command's original process group";
+
 /// Reply note naming recorded processes that a group signal did not reach.
 #[cfg(unix)]
 pub(super) fn outside_group_note(count: usize) -> String {
@@ -39,8 +42,16 @@ pub(super) fn outside_group_note(count: usize) -> String {
         format!("{count} processes")
     };
     format!(
-        "The kill reached only the command's original process group; AFT still sees {processes} it recorded for this command running outside that group."
+        "{OUTSIDE_GROUP_NOTE_START}; AFT still sees {processes} it recorded for this command running outside that group."
     )
+}
+
+/// A group signal's coverage note, dropped if it is the one about processes
+/// outside the group. It was written before a macOS kill ended those one by one;
+/// the check after that says whether any are still running.
+#[cfg(target_os = "macos")]
+pub(super) fn without_outside_group_note(note: Option<String>) -> Option<String> {
+    note.filter(|note| !note.starts_with(OUTSIDE_GROUP_NOTE_START))
 }
 
 /// Join a kill's coverage note to any warning about saving its state.
@@ -669,6 +680,12 @@ impl BgTaskRegistry {
                     metadata.pgid
                 };
                 let group_gone = settle_killed_process_group(&metadata.task_id, pgid);
+                // The command is no longer this AFT's child, so nothing that
+                // left its group can be proven to be its own, and none was sought.
+                #[cfg(target_os = "macos")]
+                {
+                    metadata.timeout_cleanup = Some(kill::CLEANUP_UNCHECKED);
+                }
                 if metadata.mode == BgMode::Pty && !group_gone {
                     let reason =
                         note.unwrap_or_else(|| restart_fate_unknown_reason(metadata, paths));

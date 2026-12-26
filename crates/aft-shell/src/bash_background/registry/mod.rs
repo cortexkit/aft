@@ -825,6 +825,8 @@ pub struct BgTaskSnapshot {
 }
 
 impl BgTaskSnapshot {
+    /// The line for a stop, by a time limit or anything else, that could not
+    /// be confirmed for every process of the command.
     pub fn timeout_cleanup_warning(&self) -> Option<&'static str> {
         timeout_cleanup_warning(&self.info.status, self.timeout_cleanup)
     }
@@ -834,8 +836,16 @@ fn timeout_cleanup_warning(
     status: &BgTaskStatus,
     cleanup: Option<super::process::TimeoutCleanup>,
 ) -> Option<&'static str> {
-    (*status == BgTaskStatus::TimedOut && cleanup.is_some_and(|cleanup| cleanup.is_unconfirmed()))
-        .then_some("The command timed out. AFT could not confirm that all child processes stopped; some may still be running.")
+    if !cleanup.is_some_and(|cleanup| cleanup.is_unconfirmed()) {
+        return None;
+    }
+    match status {
+        BgTaskStatus::TimedOut => Some("The command timed out. AFT could not confirm that all child processes stopped; some may still be running."),
+        // A kill ends as killed, or as failed when a memory or output limit
+        // caused it. An unknown outcome already carries its own explanation.
+        BgTaskStatus::Killed | BgTaskStatus::Failed => Some("AFT could not confirm that all child processes stopped; some may still be running."),
+        _ => None,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -2193,6 +2203,9 @@ mod completion_replay_ordering_tests;
 #[doc(hidden)]
 pub mod test_support;
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../escaped_stop_tests.rs"]
+mod escaped_stop_tests;
 #[cfg(all(test, unix))]
 #[path = "../kill_survivor_tests.rs"]
 mod kill_survivor_tests;

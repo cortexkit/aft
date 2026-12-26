@@ -430,14 +430,158 @@ fn macos_bash_timeout_does_not_stop_detached_children_of_a_completed_command() {
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+fn macos_bash_kill_with_partial_ancestry_stops_only_the_proven_child() {
+    assert_macos_launched_stop(MacosStop::Kill, false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_pty_kill_with_partial_ancestry_stops_only_the_proven_child() {
+    assert_macos_launched_stop(MacosStop::Kill, true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_pty_timeout_with_partial_ancestry_stops_only_the_proven_child() {
+    assert_macos_launched_stop(MacosStop::Timeout, true);
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq)]
+enum MacosStop {
+    Kill,
+    Timeout,
+}
+
+/// Stops a background or terminal command whose two children each left its
+/// group. AFT can verify only the first: it must end that one, leave the second
+/// alone, and say in the reply and in the status that it could not check all.
+#[cfg(target_os = "macos")]
+fn assert_macos_launched_stop(stop: MacosStop, pty: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("storage");
+    let fixture = dir.path().join("fixture");
+    std::fs::create_dir(&fixture).unwrap();
+    let script = dir.path().join("escape.py");
+    std::fs::write(&script, include_str!("fixtures/macos_timeout_children.py")).unwrap();
+    let unreadable = fixture.join("second.pid");
+    let mut aft = AftProcess::spawn_with_env(&[(
+        "AFT_TEST_MACOS_TIMEOUT_ANCESTRY_UNREADABLE",
+        unreadable.as_os_str(),
+    )]);
+    configure(&mut aft, dir.path(), &storage);
+    let limit = match stop {
+        MacosStop::Kill => HANG_CATCH.as_millis() as u64 * 2,
+        MacosStop::Timeout => MACOS_ANCESTRY_TIMEOUT_MS,
+    };
+    let launched = aft.send_with_timeout(
+        &bash_request(
+            "macos-launched-stop",
+            json!({
+                "command": format!(
+                    "exec {} -I {} {} wait",
+                    shell_quote(&macos_fixture_python()),
+                    shell_quote(&script),
+                    shell_quote(&fixture),
+                ),
+                "foreground_orchestrate": true,
+                "background": true,
+                "pty": pty,
+                "timeout": limit,
+                "compressed": false,
+            }),
+        ),
+        HANG_CATCH,
+    );
+    let task_id = launched["task_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no task: {launched:?}"))
+        .to_string();
+    let ready = fixture.join("ready");
+    assert!(
+        wait_for_macos_fixture(MACOS_DETACH_READY_LIMIT, || ready.is_file()),
+        "the children did not register: {:?}",
+        macos_fixture_files(&fixture)
+    );
+    let [first, second] = macos_fixture_children(&fixture);
+
+    let line = match stop {
+        MacosStop::Kill => TIMEOUT_CLEANUP_LINE
+            .strip_prefix("The command timed out. ")
+            .unwrap(),
+        MacosStop::Timeout => TIMEOUT_CLEANUP_LINE,
+    };
+    if stop == MacosStop::Kill {
+        let killed = aft.send(
+            &json!({
+                "id": "macos-launched-kill",
+                "method": "bash_kill",
+                "session_id": SESSION_ID,
+                "params": { "task_id": task_id },
+            })
+            .to_string(),
+        );
+        assert_eq!(killed["status"], "killed", "{killed:?}");
+        assert_eq!(killed["kill_state_warning"], line, "{killed:?}");
+    }
+    let status = standalone_status_until_terminal(&mut aft, &task_id);
+    let expected = match stop {
+        MacosStop::Kill => "killed",
+        MacosStop::Timeout => "timed_out",
+    };
+    assert_eq!(status["status"], expected, "{status:?}");
+    assert_eq!(status["timeout_cleanup_warning"], line, "{status:?}");
+    assert!(
+        wait_for_macos_fixture(Duration::from_secs(2), || macos_fixture_child_stopped(
+            &first
+        )),
+        "the proven child survived: {status:?}"
+    );
+    assert!(
+        !macos_fixture_child_stopped(&second),
+        "AFT ended a process it could not prove: {status:?}"
+    );
+    // The second child exits by itself once it has answered.
+    std::fs::write(fixture.join("after-reply"), b"").unwrap();
+    assert!(
+        wait_for_macos_fixture(REPLY_MARGIN, || fixture.join("second.alive").is_file()),
+        "the unproven child did not answer: {:?}",
+        macos_fixture_files(&fixture)
+    );
+    assert!(aft.shutdown().success());
+}
+
+/// The fixture's two registered children, each checked to run outside the
+/// command's group.
+#[cfg(target_os = "macos")]
+fn macos_fixture_children(fixture: &Path) -> [aft_base::process::ProcessIdentity; 2] {
+    let parent_pgid = std::fs::read_to_string(fixture.join("parent.pgid")).unwrap();
+    ["first", "second"].map(|label| {
+        let pid = std::fs::read_to_string(fixture.join(format!("{label}.pid"))).unwrap();
+        let pgid = std::fs::read_to_string(fixture.join(format!("{label}.pgid"))).unwrap();
+        assert_eq!(pid, pgid, "{label} did not create its own group");
+        assert_ne!(
+            pgid, parent_pgid,
+            "{label} did not escape the original group"
+        );
+        let identity = aft_base::process::ProcessIdentity::of(pid.parse().unwrap())
+            .expect("ready child has a birth identity");
+        assert!(
+            !macos_fixture_child_stopped(&identity),
+            "{label} exited before readiness was checked"
+        );
+        identity
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn assert_macos_timeout_ancestry(
     unreadable: Option<&str>,
     survivors: &[&str],
     warn: bool,
     exit_before_timeout: bool,
 ) {
-    use aft_base::process::ProcessIdentity;
-
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("storage");
     let fixture = dir.path().join("fixture");
@@ -490,23 +634,8 @@ fn assert_macos_timeout_ancestry(
                 macos_fixture_files(&fixture)
             );
         }
-        let parent_pgid = std::fs::read_to_string(fixture.join("parent.pgid")).unwrap();
-        let children = ["first", "second"].map(|label| {
-            let pid = std::fs::read_to_string(fixture.join(format!("{label}.pid"))).unwrap();
-            let pgid = std::fs::read_to_string(fixture.join(format!("{label}.pgid"))).unwrap();
-            assert_eq!(pid, pgid, "{label} did not create its own group");
-            assert_ne!(
-                pgid, parent_pgid,
-                "{label} did not escape the original group"
-            );
-            let pid = pid.parse().unwrap();
-            let identity = ProcessIdentity::of(pid).expect("ready child has a birth identity");
-            assert!(
-                !macos_fixture_child_stopped(&identity),
-                "{label} exited before readiness was checked"
-            );
-            (label, identity)
-        });
+        let [first, second] = macos_fixture_children(&fixture);
+        let children = [("first", first), ("second", second)];
         eprintln!(
             "macOS ancestry fixture ready after {:?} using {python:?}",
             ready_at.duration_since(started)

@@ -149,6 +149,44 @@ pub(super) fn pending_resource_stop_reason(state: &BgTaskState) -> Option<String
     .flatten()
 }
 
+/// The result of a stop that has not looked, or could not look, for processes
+/// that left the command's process group.
+#[cfg(target_os = "macos")]
+pub(super) const CLEANUP_UNCHECKED: super::super::process::TimeoutCleanup =
+    super::super::process::TimeoutCleanup {
+        incomplete: true,
+        observed_survivors: 0,
+    };
+
+/// List the command's descendants while their parents still prove them.
+/// `child` is the command's own process, if it is a child of this AFT that has
+/// not been reaped. A command that an earlier AFT started has none, and its
+/// descendants can't be proven.
+#[cfg(target_os = "macos")]
+fn capture_ancestry(
+    metadata: &PersistedTask,
+    child: Option<u32>,
+) -> super::super::process::macos_ancestry::Ledger {
+    let launch = metadata
+        .child_pid
+        .and_then(|pid| metadata.child_identity(pid));
+    super::super::process::macos_ancestry::Ledger::capture(launch, child)
+}
+
+/// Whether a terminal command's exit is this kill's doing. A command that ended
+/// on its own keeps what it left running, as one without a terminal does.
+#[cfg(target_os = "macos")]
+fn pty_kill_owns_exit(task: &BgTask) -> bool {
+    let killed = task.lock_state().is_ok_and(|state| {
+        matches!(&state.runtime, TaskRuntime::Pty(Some(pty)) if pty.was_killed.load(Ordering::SeqCst))
+    });
+    killed
+        && matches!(
+            read_exit_marker(&task.paths),
+            Ok(None | Some(ExitMarker::Killed))
+        )
+}
+
 impl BgTaskRegistry {
     pub fn kill_relaxed(
         &self,
@@ -663,8 +701,10 @@ impl BgTaskRegistry {
         let mut killing_db = DeferredDbWrites::new(self, &task);
         // A PTY kill's evidence is gathered before the plan's lock is taken:
         // listing a process group can be slow, and status must not wait on it.
+        // On macOS that evidence includes the command's descendants, because the
+        // hangup can end the parents that prove them.
         #[cfg(unix)]
-        let pty_evidence = task
+        let pty_target = task
             .lock_state()
             .ok()
             .and_then(|state| match &state.runtime {
@@ -673,10 +713,15 @@ impl BgTaskRegistry {
                     !pty.exit_observed.load(Ordering::SeqCst),
                 )),
                 _ => None,
-            })
-            .and_then(|(metadata, leader_unreaped)| {
-                verified_kill::pty_evidence_before_hangup(&metadata, leader_unreaped)
             });
+        #[cfg(target_os = "macos")]
+        let pty_ancestry = pty_target.as_ref().map(|(metadata, leader_unreaped)| {
+            capture_ancestry(metadata, metadata.child_pid.filter(|_| *leader_unreaped))
+        });
+        #[cfg(unix)]
+        let pty_evidence = pty_target.and_then(|(metadata, leader_unreaped)| {
+            verified_kill::pty_evidence_before_hangup(&metadata, leader_unreaped)
+        });
         #[cfg(not(unix))]
         let pty_evidence: Option<verified_kill::GroupEvidence> = None;
         let plan = {
@@ -918,6 +963,9 @@ impl BgTaskRegistry {
             &plan,
             KillSignalPlan::Piped { .. } | KillSignalPlan::Pty { .. }
         );
+        // A second stop answers with the outcome of the one it waited for.
+        let reports_command_stop =
+            owns_command_stop || matches!(&plan, KillSignalPlan::AwaitOtherKill);
         match plan {
             KillSignalPlan::Nothing => {}
             KillSignalPlan::DrainPipes(marker) => {
@@ -963,13 +1011,14 @@ impl BgTaskRegistry {
                 #[cfg(any(test, feature = "test-support"))]
                 wait_on_kill_signal_gate_for_test(&task.task_id);
                 #[cfg(target_os = "macos")]
-                let ancestry = (terminal_status == BgTaskStatus::TimedOut).then(|| {
-                    let launch = task
+                let ancestry = {
+                    let metadata = task
                         .lock_state()
-                        .ok()
-                        .and_then(|state| state.metadata.child_identity(state.metadata.child_pid?));
-                    super::super::process::macos_ancestry::Ledger::capture(launch, child.as_ref())
-                });
+                        .map_err(|_| "background task lock poisoned".to_string())?
+                        .metadata
+                        .clone();
+                    capture_ancestry(&metadata, child.as_ref().map(|child| child.id()))
+                };
                 // A command may have finished after Killing was published but
                 // before any signal was delivered. Its own marker wins even
                 // when no status reader has published the terminal state yet.
@@ -988,17 +1037,24 @@ impl BgTaskRegistry {
                         let marker = marker.ok().flatten().filter(|marker| {
                             !resource_kill && matches!(marker, ExitMarker::Code(_))
                         });
-                        if marker.is_none()
-                            && !state.metadata.status.is_terminal()
-                            && pending_resource_stop_reason(&state).is_none()
-                        {
+                        if marker.is_none() && !state.metadata.status.is_terminal() {
                             // Serialize the signal decision with marker finalization.
                             // A later numeric marker can be the waiter's report of
                             // this kill, not an independent natural completion.
-                            state.pending_terminal_override = Some(terminal_status.clone());
+                            if pending_resource_stop_reason(&state).is_none() {
+                                state.pending_terminal_override = Some(terminal_status.clone());
+                            }
                             #[cfg(target_os = "macos")]
                             {
                                 may_stop_escaped = marker_readable;
+                                // While there is more to end or check than the
+                                // group, the watchdog leaves the outcome to this
+                                // kill. Otherwise it may publish it at once.
+                                if terminal_status == BgTaskStatus::TimedOut
+                                    || ancestry.needs_more_than_group(pgid)
+                                {
+                                    state.metadata.timeout_cleanup = Some(CLEANUP_UNCHECKED);
+                                }
                             }
                         }
                         natural_exit_before_signal = marker;
@@ -1030,14 +1086,14 @@ impl BgTaskRegistry {
                         .filter(|marker| !resource_kill && matches!(marker, ExitMarker::Code(_)));
                 }
                 #[cfg(target_os = "macos")]
-                let escaped_signal_sent = if may_stop_escaped {
-                    ancestry
-                        .as_ref()
-                        .zip(pgid.filter(|group| *group > 0))
-                        .is_some_and(|(ancestry, group)| ancestry.stop_escaped(group))
-                } else {
-                    false
-                };
+                let escaped_signal_sent = may_stop_escaped
+                    && pgid
+                        .filter(|group| *group > 0)
+                        .is_some_and(|group| ancestry.stop_escaped(group));
+                #[cfg(target_os = "macos")]
+                if escaped_signal_sent {
+                    coverage_note = verified_kill::without_outside_group_note(coverage_note);
+                }
                 #[cfg(feature = "test-timing-hooks")]
                 if scope_diagnostic {
                     crate::slog_info!(
@@ -1058,7 +1114,7 @@ impl BgTaskRegistry {
                 }
                 settle_killed_process_group(&task.task_id, pgid);
                 #[cfg(target_os = "macos")]
-                let timeout_cleanup = ancestry.map(|ledger| ledger.observe(escaped_signal_sent));
+                let cleanup = ancestry.observe(escaped_signal_sent);
 
                 let mut db = DeferredDbWrites::new(self, &task);
                 let mut state = task
@@ -1087,6 +1143,10 @@ impl BgTaskRegistry {
                 // (the task's own exit marker, read by the watchdog) stands.
                 if !state.metadata.status.is_terminal() {
                     state.detached = true;
+                    #[cfg(target_os = "macos")]
+                    {
+                        state.metadata.timeout_cleanup = None;
+                    }
                     let resource_reason = pending_resource_stop_reason(&state);
                     let resource_kill = resource_kill || resource_reason.is_some();
                     let reason = resource_reason.or(reason);
@@ -1182,8 +1242,8 @@ impl BgTaskRegistry {
                             .metadata
                             .mark_terminal(terminal_status, exit_code, terminal_reason);
                         #[cfg(target_os = "macos")]
-                        if state.metadata.status == BgTaskStatus::TimedOut {
-                            state.metadata.timeout_cleanup = timeout_cleanup;
+                        {
+                            state.metadata.timeout_cleanup = Some(cleanup);
                         }
                     }
 
@@ -1196,6 +1256,18 @@ impl BgTaskRegistry {
                     );
                     terminalized = true;
                 }
+                // The watchdog published this kill's outcome because only the
+                // group had to be ended, but something in it is still running.
+                // The completion notice is only queued below, so it carries this.
+                #[cfg(target_os = "macos")]
+                if !terminalized && may_stop_escaped && cleanup.is_unconfirmed() {
+                    state.metadata.timeout_cleanup = Some(cleanup);
+                    saves.record(
+                        &task,
+                        self.persist_task_locked(&task, &state.metadata, &mut db),
+                        true,
+                    );
+                }
             }
             KillSignalPlan::Pty {
                 pid,
@@ -1206,6 +1278,17 @@ impl BgTaskRegistry {
                 log_bash_kill(task_id, pid, None, kill_reason);
                 if let Some(pid) = pid {
                     coverage_note = self.signal_live_pty_kill(&task, pid, &mut evidence);
+                }
+                #[cfg(target_os = "macos")]
+                let ancestry = pty_ancestry.filter(|_| pty_kill_owns_exit(&task));
+                #[cfg(target_os = "macos")]
+                let escaped_signal_sent = ancestry
+                    .as_ref()
+                    .zip(pid.and_then(|pid| i32::try_from(pid).ok()))
+                    .is_some_and(|(ancestry, group)| ancestry.stop_escaped(group));
+                #[cfg(target_os = "macos")]
+                if escaped_signal_sent {
+                    coverage_note = verified_kill::without_outside_group_note(coverage_note);
                 }
                 #[cfg(windows)]
                 if task.windows_job.is_none() {
@@ -1220,6 +1303,14 @@ impl BgTaskRegistry {
                 }
                 settle_killed_process_group(&task.task_id, pid.map(|pid| pid as i32));
                 close_pty_master(master);
+                // Saved with the exit, which waits for this kill to finish.
+                #[cfg(target_os = "macos")]
+                if let Some(ancestry) = ancestry {
+                    let cleanup = ancestry.observe(escaped_signal_sent);
+                    if let Ok(mut state) = task.lock_state() {
+                        state.metadata.timeout_cleanup = Some(cleanup);
+                    }
+                }
                 #[cfg(windows)]
                 let scope_result = Ok(());
                 #[cfg(not(windows))]
@@ -1285,6 +1376,12 @@ impl BgTaskRegistry {
         snapshot.kill_reached = kill_reached;
         snapshot.kill_state_warning =
             verified_kill::join_kill_warnings(saves.into_warning(), coverage_note);
+        if reports_command_stop {
+            snapshot.kill_state_warning = verified_kill::join_kill_warnings(
+                snapshot.kill_state_warning.take(),
+                snapshot.timeout_cleanup_warning().map(str::to_owned),
+            );
+        }
         #[cfg(feature = "test-timing-hooks")]
         if scope_diagnostic {
             crate::slog_info!(
