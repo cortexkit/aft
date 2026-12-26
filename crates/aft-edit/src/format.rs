@@ -1698,23 +1698,20 @@ fn has_project_config(project_root: Option<&Path>, filenames: &[&str]) -> bool {
     filenames.iter().any(|f| look::exists(&root.join(f)))
 }
 
-/// Check if pyproject.toml exists and contains a `[tool.<name>]` section.
 fn has_pyproject_tool(project_root: Option<&Path>, tool_name: &str) -> bool {
-    let root = match project_root {
-        Some(r) => r,
-        None => return false,
-    };
-    let pyproject = root.join("pyproject.toml");
-    if !look::exists(&pyproject) {
+    let Some(root) = project_root else {
         return false;
-    }
-    match look::read_to_string(&pyproject) {
-        Ok(content) => {
-            let pattern = format!("[tool.{}]", tool_name);
-            content.contains(&pattern)
-        }
-        Err(_) => false,
-    }
+    };
+    let Ok(source) = look::read_to_string(&root.join("pyproject.toml")) else {
+        return false;
+    };
+    let Ok(config) = toml::from_str::<toml::Value>(&source) else {
+        return false;
+    };
+    config
+        .get("tool")
+        .and_then(|tools| tools.get(tool_name))
+        .is_some_and(toml::Value::is_table)
 }
 
 /// Detect whether a non-zero formatter exit was caused by the formatter
@@ -4472,6 +4469,44 @@ mod tests {
             validate_full(&crate::edit::test_launcher::Unconfined, &path, &config);
         assert!(errors.is_empty());
         assert_eq!(reason.as_deref(), Some("unsupported_language"));
+    }
+
+    #[test]
+    fn python_candidates_use_pyproject_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.py");
+        let config = Config {
+            project_root: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        for (source, formatter, checker) in [
+            ("[tool.ruff.lint]\n", Some("ruff"), Some("ruff")),
+            ("[tool.ruff.format]\n", Some("ruff"), Some("ruff")),
+            ("# [tool.ruff]\n# [tool.black]\n", None, None),
+            ("[tool.ruff]\n", Some("ruff"), Some("ruff")),
+            ("[tool.black]\n", Some("black"), None),
+        ] {
+            fs::write(dir.path().join("pyproject.toml"), source).unwrap();
+            let formatters =
+                detected_formatter_candidates(LangId::Python, Some(dir.path()), &path, Vec::new);
+            let checkers = checker_candidates(LangId::Python, &config, path.to_str().unwrap());
+            assert_eq!(
+                formatters.len(),
+                usize::from(formatter.is_some()),
+                "{source}"
+            );
+            assert_eq!(checkers.len(), usize::from(checker.is_some()), "{source}");
+            assert_eq!(
+                formatters.first().map(|c| c.tool.as_str()),
+                formatter,
+                "{source}"
+            );
+            assert_eq!(
+                checkers.first().map(|c| c.tool.as_str()),
+                checker,
+                "{source}"
+            );
+        }
     }
 
     #[test]
