@@ -346,7 +346,9 @@ def answers(aft, project, session):
     aft.checks.equal(f"{session} exact search result file", ["sample.py"], [file for file, _, _ in exact])
     aft.checks.equal(f"{session} grep match count", 1, grep.get("total_matches"))
     aft.checks.equal(f"{session} grep match contains the literal", True, TOKEN in json.dumps(grep["matches"]))
+    # The status bar comes with whichever answer is the first after a count changes.
     outline = aft.ok(session, "outline", session, file=source)["text"]
+    outline = re.sub(r"\[AFT [^\]\n]*\]\s*$", "", outline).rstrip()
     for symbol in ("public_target", "public_caller"):
         aft.checks.equal(f"{session} outline contains {symbol}", True, symbol in outline)
     zoom = aft.ok(session, "zoom", session, file=source, symbol="public_target")["content"]
