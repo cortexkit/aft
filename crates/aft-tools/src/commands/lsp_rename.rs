@@ -2,14 +2,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use aft_base::call_places;
-use lsp_types::request::Rename;
 use lsp_types::{
-    DocumentChangeOperation, DocumentChanges, OneOf, Range, RenameParams, WorkspaceEdit,
+    DocumentChangeOperation, DocumentChanges, OneOf, Range, RenameParams, TextDocumentEdit,
+    WorkspaceEdit,
 };
 use serde::Deserialize;
 
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
+use crate::edit::mutation;
+use crate::error::AftError;
+use crate::lsp::manager::SentTexts;
 use crate::lsp::position::{build_text_document_position, uri_to_path};
 use crate::lsp::LspError;
 use crate::protocol::{RawRequest, Response};
@@ -146,7 +149,7 @@ pub fn handle_lsp_rename(req: &RawRequest, ctx: &AppContext) -> Response {
     ctx.lsp().drain_events();
 
     let config = ctx.config();
-    let Some(result) = crate::lsp::manager::send_file_request_unlocked::<Rename, _>(
+    let Some(result) = crate::lsp::manager::send_rename_unlocked(
         || ctx.lsp(),
         &canonical_path,
         &config,
@@ -159,9 +162,9 @@ pub fn handle_lsp_rename(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     };
 
-    let workspace_edit = match result {
-        Ok(Some(edit)) => edit,
-        Ok(None) => {
+    let (workspace_edit, sent_texts) = match result {
+        Ok((Some(edit), sent_texts)) => (edit, sent_texts),
+        Ok((None, _)) => {
             return Response::error(&req.id, "lsp_error", "rename failed: LSP returned no edits");
         }
         Err(err) => {
@@ -169,17 +172,18 @@ pub fn handle_lsp_rename(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
-    apply_rename_response(&workspace_edit, ctx, req.session(), &req.id)
+    apply_rename_response(&workspace_edit, &sent_texts, ctx, req.session(), &req.id)
 }
 
 fn apply_rename_response(
     workspace_edit: &WorkspaceEdit,
+    sent_texts: &SentTexts,
     ctx: &AppContext,
     session: &str,
     req_id: &str,
 ) -> Response {
     let op_id = crate::backup::new_op_id();
-    match apply_workspace_edit(workspace_edit, ctx, session, req_id, &op_id) {
+    match apply_workspace_edit(workspace_edit, sent_texts, ctx, session, req_id, &op_id) {
         Ok(changes) => {
             let total_files = changes.len();
             let total_edits: usize = changes.iter().map(|change| change.edits).sum();
@@ -212,12 +216,13 @@ fn apply_rename_response(
 
 fn apply_workspace_edit(
     edit: &WorkspaceEdit,
+    sent_texts: &SentTexts,
     ctx: &AppContext,
     session: &str,
     req_id: &str,
     op_id: &str,
 ) -> Result<Vec<FileChange>, Response> {
-    let file_changes = collect_workspace_edit_changes(edit, ctx, req_id)?;
+    let file_changes = collect_workspace_edit_changes(edit, sent_texts, ctx, req_id)?;
     if file_changes.is_empty() {
         return Err(Response::error(
             req_id,
@@ -230,9 +235,17 @@ fn apply_workspace_edit(
         ctx,
         file_changes.keys().map(|path| path.as_path()),
     );
-    let rollback = snapshot_affected_files(&file_changes, session, ctx, op_id)
+    let mut rollback = snapshot_affected_files(&file_changes, session, ctx, op_id)
         .map_err(|err| Response::error(req_id, "lsp_error", format!("rename failed: {err}")))?;
-    let result = apply_collected_changes(&file_changes, &rollback.captures, ctx);
+    if let Some(changed) = find_stale_file(&file_changes, &rollback.captures, sent_texts) {
+        ctx.backup()
+            .lock()
+            .discard_operation_entries(session, op_id);
+        delete_rename_checkpoint(ctx, session, &rollback.checkpoint_name);
+        return Err(stale_file_response(ctx, req_id, changed));
+    }
+    let mut written = Vec::new();
+    let result = apply_collected_changes(&file_changes, &rollback.captures, ctx, &mut written);
 
     match result {
         Ok(changes) => {
@@ -240,6 +253,8 @@ fn apply_workspace_edit(
             Ok(changes)
         }
         Err(err) => {
+            // The others are as they were, or hold someone else's new save.
+            rollback.files = written;
             let outcome = rollback_rename(ctx, session, &rollback);
             Err(rename_failure_response(
                 req_id,
@@ -249,6 +264,33 @@ fn apply_workspace_edit(
             ))
         }
     }
+}
+
+/// The first file whose content is no longer the text that the server computed
+/// the edits for. The positions in them would now point at other text.
+fn find_stale_file<'a>(
+    file_changes: &'a BTreeMap<PathBuf, Vec<PendingTextEdit>>,
+    captures: &HashMap<PathBuf, CapturedRegularFile>,
+    sent_texts: &SentTexts,
+) -> Option<&'a Path> {
+    file_changes
+        .keys()
+        .find(|path| match captures.get(*path) {
+            Some(capture) => !sent_texts.is_current(path, capture.bytes()),
+            None => !call_places::read(path).is_ok_and(|bytes| sent_texts.is_current(path, &bytes)),
+        })
+        .map(PathBuf::as_path)
+}
+
+fn stale_file_response(ctx: &AppContext, req_id: &str, path: &Path) -> Response {
+    // Give the server the current text, so that a new rename can succeed.
+    if let Ok(content) = call_places::read_to_string(path) {
+        ctx.lsp_notify_file_changed(path, &content);
+    }
+    let error = AftError::FileChangedSinceRead {
+        path: path.display().to_string(),
+    };
+    Response::error(req_id, error.code(), error.to_string())
 }
 
 fn rename_failure_response(
@@ -269,6 +311,7 @@ fn rename_failure_response(
 
 fn collect_workspace_edit_changes(
     edit: &WorkspaceEdit,
+    sent_texts: &SentTexts,
     ctx: &AppContext,
     req_id: &str,
 ) -> Result<BTreeMap<PathBuf, Vec<PendingTextEdit>>, Response> {
@@ -291,52 +334,42 @@ fn collect_workspace_edit_changes(
         return Ok(file_changes);
     }
 
-    if let Some(document_changes) = &edit.document_changes {
-        match document_changes {
-            DocumentChanges::Edits(edits) => {
-                for document_edit in edits {
-                    let path = path_for_uri(&document_edit.text_document.uri, ctx, req_id)?;
-                    let entry = file_changes.entry(path).or_default();
-                    for edit in &document_edit.edits {
-                        match edit {
-                            OneOf::Left(text_edit) => entry.push(PendingTextEdit {
-                                range: text_edit.range,
-                                new_text: text_edit.new_text.clone(),
-                            }),
-                            OneOf::Right(annotated_edit) => entry.push(PendingTextEdit {
-                                range: annotated_edit.text_edit.range,
-                                new_text: annotated_edit.text_edit.new_text.clone(),
-                            }),
-                        }
-                    }
-                }
+    let mut add_document = |document_edit: &TextDocumentEdit| {
+        let document = &document_edit.text_document;
+        let path = path_for_uri(&document.uri, ctx, req_id)?;
+        if !sent_texts.has_version(&path, document.version) {
+            return Err(stale_file_response(ctx, req_id, &path));
+        }
+        let entry = file_changes.entry(path).or_default();
+        entry.extend(document_edit.edits.iter().map(|edit| {
+            let text_edit = match edit {
+                OneOf::Left(text_edit) => text_edit,
+                OneOf::Right(annotated_edit) => &annotated_edit.text_edit,
+            };
+            PendingTextEdit {
+                range: text_edit.range,
+                new_text: text_edit.new_text.clone(),
             }
-            DocumentChanges::Operations(ops) => {
-                for operation in ops {
-                    match operation {
-                        DocumentChangeOperation::Edit(document_edit) => {
-                            let path = path_for_uri(&document_edit.text_document.uri, ctx, req_id)?;
-                            let entry = file_changes.entry(path).or_default();
-                            for edit in &document_edit.edits {
-                                match edit {
-                                    OneOf::Left(text_edit) => entry.push(PendingTextEdit {
-                                        range: text_edit.range,
-                                        new_text: text_edit.new_text.clone(),
-                                    }),
-                                    OneOf::Right(annotated_edit) => entry.push(PendingTextEdit {
-                                        range: annotated_edit.text_edit.range,
-                                        new_text: annotated_edit.text_edit.new_text.clone(),
-                                    }),
-                                }
-                            }
-                        }
-                        DocumentChangeOperation::Op(_) => {
-                            return Err(Response::error(
-                                req_id,
-                                "lsp_error",
-                                "rename failed: workspace edit contains unsupported file operation",
-                            ));
-                        }
+        }));
+        Ok(())
+    };
+    match &edit.document_changes {
+        None => {}
+        Some(DocumentChanges::Edits(edits)) => {
+            for document_edit in edits {
+                add_document(document_edit)?;
+            }
+        }
+        Some(DocumentChanges::Operations(operations)) => {
+            for operation in operations {
+                match operation {
+                    DocumentChangeOperation::Edit(document_edit) => add_document(document_edit)?,
+                    DocumentChangeOperation::Op(_) => {
+                        return Err(Response::error(
+                            req_id,
+                            "lsp_error",
+                            "rename failed: workspace edit contains unsupported file operation",
+                        ));
                     }
                 }
             }
@@ -423,7 +456,7 @@ fn rollback_rename(
     let result = ctx
         .checkpoint()
         .lock()
-        .restore(session, &rollback.checkpoint_name)
+        .restore_validated(session, &rollback.checkpoint_name, &rollback.files)
         .map(|_| ())
         .map_err(|error| error.to_string());
     let outcome = super::rollback_outcome::RollbackOutcome::from_restore(result);
@@ -449,7 +482,13 @@ fn apply_collected_changes(
     file_changes: &BTreeMap<PathBuf, Vec<PendingTextEdit>>,
     captures: &HashMap<PathBuf, CapturedRegularFile>,
     ctx: &AppContext,
+    written_files: &mut Vec<PathBuf>,
 ) -> Result<Vec<FileChange>, LspError> {
+    let paths = file_changes
+        .keys()
+        .map(PathBuf::as_path)
+        .collect::<Vec<_>>();
+    let _locks = mutation::lock_files(&paths);
     let _view_intent =
         crate::write_intent::record_paths(file_changes.keys().map(|path| path.as_path()));
     let mut results = Vec::with_capacity(file_changes.len());
@@ -466,6 +505,14 @@ fn apply_collected_changes(
         };
         let updated_content = apply_text_edits(&original_content, edits)?;
 
+        mutation::before_check(path);
+        if call_places::read(path).map_err(LspError::Io)? != original_content.as_bytes() {
+            let error = AftError::FileChangedSinceRead {
+                path: path.display().to_string(),
+            };
+            return Err(LspError::Io(std::io::Error::other(error.to_string())));
+        }
+        written_files.push(path.clone());
         let written = crate::edit::atomic_write_source(path, updated_content.as_bytes())
             .map_err(LspError::Io)?;
         ctx.lsp_notify_file_changed(path, &updated_content);
@@ -683,7 +730,8 @@ mod tests {
             new_text: "new".into(),
         };
         let changes = BTreeMap::from([(path.clone(), vec![edit])]);
-        let done = apply_collected_changes(&changes, &HashMap::new(), &ctx).unwrap();
+        let done =
+            apply_collected_changes(&changes, &HashMap::new(), &ctx, &mut Vec::new()).unwrap();
         assert!(done[0].warnings.is_empty(), "{:?}", done[0].warnings);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "let new = 1;\n");
         assert_eq!(std::io::read_to_string(&old).unwrap(), "let old = 1;\n");
@@ -817,10 +865,93 @@ mod rollback_tests {
             )])),
             ..Default::default()
         };
-        let result = apply_rename_response(&edit, &ctx, "rename-session", "rename");
+        let sent = SentTexts::from_disk_now();
+        let result = apply_rename_response(&edit, &sent, &ctx, "rename-session", "rename");
         assert!(result.success, "{result:?}");
         assert_eq!(std::fs::read_to_string(file).unwrap(), "const after = 1;\n");
         assert_eq!(result.data["backup_skipped_reason"], "disabled");
+    }
+
+    /// Two files, each with an edit that renames `old` on its first line.
+    fn two_files() -> (tempfile::TempDir, [PathBuf; 2], AppContext, WorkspaceEdit) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let files = ["a.ts", "b.ts"].map(|name| root.join(name));
+        let mut changes = HashMap::new();
+        for file in &files {
+            std::fs::write(file, "old();\n").unwrap();
+            changes.insert(
+                crate::lsp::position::uri_for_path(file).unwrap(),
+                vec![lsp_types::TextEdit {
+                    range: Range::new(
+                        lsp_types::Position::new(0, 0),
+                        lsp_types::Position::new(0, 3),
+                    ),
+                    new_text: "new".into(),
+                }],
+            );
+        }
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(root.join("storage")),
+                ..Default::default()
+            },
+        );
+        let edit = WorkspaceEdit {
+            changes: Some(changes),
+            ..Default::default()
+        };
+        (dir, files, ctx, edit)
+    }
+
+    #[test]
+    fn a_rename_refuses_a_file_saved_while_the_server_worked() {
+        let (_dir, [first, second], ctx, edit) = two_files();
+        let sent = SentTexts::from_disk_now();
+        // Long enough for every file system to give the save a later time.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&second, "log();\nold();\n").unwrap();
+
+        let result = apply_rename_response(&edit, &sent, &ctx, "rename-session", "rename");
+
+        assert_eq!(result.data["code"], "file_changed_since_read", "{result:?}");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "old();\n");
+        assert_eq!(
+            std::fs::read_to_string(&second).unwrap(),
+            "log();\nold();\n"
+        );
+        assert!(ctx
+            .backup()
+            .lock()
+            .preview_last_operation_paths("rename-session")
+            .is_err());
+    }
+
+    #[test]
+    fn a_rename_keeps_a_save_that_lands_just_before_its_write() {
+        let (_dir, [first, second], ctx, edit) = two_files();
+        let sent = SentTexts::from_disk_now();
+        let saved = second.clone();
+        mutation::set_before_check(
+            &second,
+            Some(std::sync::Arc::new(move || {
+                std::fs::write(&saved, "log();\nold();\n").unwrap();
+            })),
+        );
+
+        let result = apply_rename_response(&edit, &sent, &ctx, "rename-session", "rename");
+        mutation::set_before_check(&second, None);
+
+        assert!(!result.success, "{result:?}");
+        assert_eq!(result.data["rollback_complete"], true, "{result:?}");
+        // The first file was already renamed, and is put back.
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "old();\n");
+        assert_eq!(
+            std::fs::read_to_string(&second).unwrap(),
+            "log();\nold();\n"
+        );
     }
 
     fn fixture() -> (tempfile::TempDir, PathBuf, AppContext, RenameRollback) {
