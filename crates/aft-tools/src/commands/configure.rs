@@ -3647,24 +3647,44 @@ pub(crate) fn open_database_runtime(
     floor_phases.registry_gate = gate_started.elapsed();
     let floor_check = floor_started.elapsed();
     if let Err(refusal) = gate {
+        let supported = crate::db::CURRENT_SCHEMA_VERSION;
+        // The floor can win the gate even when the file itself is newer.
+        // Only the observed database version warrants the upgrade advice.
+        let newer_schema = schema
+            .as_ref()
+            .ok()
+            .and_then(|(version, _)| *version)
+            .filter(|version| *version > supported);
+        let reason = match newer_schema {
+            Some(db_version)
+                if refusal.source != crate::persisted_format::RefusalSource::Artifact =>
+            {
+                let schema_error = crate::db::OpenError::DowngradeRefused {
+                    db_version,
+                    supported,
+                };
+                format!("{refusal}; {schema_error}")
+            }
+            _ => refusal.to_string(),
+        };
         let published = ctx.publish_database_open(epoch, |slot| {
             slot.ready_for = None;
             // Keep any process-shared handle: other roots may still own its
             // pools, and evicting it would let a retry open a second descriptor.
             ctx.backup().lock().clear_db_pool();
             ctx.bash_background().clear_db_pool();
-            if refusal.source == crate::persisted_format::RefusalSource::Artifact {
+            if let Some(db_version) = newer_schema {
                 ctx.finish_database_runtime_schema_refusal(
-                    refusal.to_string(),
-                    refusal.found,
-                    refusal.supported,
+                    reason.clone(),
+                    u64::from(db_version),
+                    supported,
                 );
             } else {
-                ctx.finish_database_runtime_error(refusal.to_string(), false);
+                ctx.finish_database_runtime_error(reason.clone(), false);
             }
         });
         if published {
-            slog_warn!("aft.db not opened: {refusal} — tools refused with database_unavailable");
+            slog_warn!("aft.db not opened: {reason} — tools refused with database_unavailable");
         }
         return DatabaseOpenReport {
             floor_check,
@@ -3672,7 +3692,7 @@ pub(crate) fn open_database_runtime(
             open: Duration::ZERO,
             reused_handle: false,
             outcome: if published {
-                DatabaseOpenOutcome::Refused(refusal.to_string())
+                DatabaseOpenOutcome::Refused(reason)
             } else {
                 DatabaseOpenOutcome::Superseded
             },

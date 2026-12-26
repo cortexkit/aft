@@ -252,6 +252,12 @@ mod shared_db_tests {
     }
 
     fn failed_database_context() -> (tempfile::TempDir, tempfile::TempDir, AppContext) {
+        failed_database_context_with_floor(false)
+    }
+
+    fn failed_database_context_with_floor(
+        with_floor: bool,
+    ) -> (tempfile::TempDir, tempfile::TempDir, AppContext) {
         crate::commands::configure::register_runtime_hooks();
         // Each context owns its storage fixture. A process-wide override would
         // redirect unrelated contexts while libtest runs them in parallel.
@@ -265,6 +271,21 @@ mod shared_db_tests {
         )
         .unwrap();
         drop(conn);
+        if with_floor {
+            use crate::persisted_format::{PersistedStore, RefusalSource};
+            // Write a floor distinct from the actual schema so the tool must
+            // report the version it read from the database, not the floor.
+            crate::reader_floor::raise(
+                storage.path(),
+                &[(PersistedStore::AftDb, crate::db::CURRENT_SCHEMA_VERSION + 2)],
+            )
+            .unwrap();
+            assert!(crate::reader_floor::prepare(storage.path())
+                .iter()
+                .any(|refusal| {
+                    refusal.store == PersistedStore::AftDb && refusal.source == RefusalSource::Floor
+                }));
+        }
         let ctx = AppContext::from_app(
             crate::test_app(),
             Config {
@@ -292,33 +313,35 @@ mod shared_db_tests {
 
     #[test]
     fn newer_database_schema_refusal_names_the_update_for_each_mode() {
-        let (_storage, _root, ctx) = failed_database_context();
-        let supported = crate::db::CURRENT_SCHEMA_VERSION;
-        let standalone = ctx.database_runtime_refusal("failed", "bash").unwrap();
-        assert_eq!(
-            standalone.data,
-            serde_json::json!({
-                "code": "database_unavailable",
-                "message": "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Update the plugin: run npx @cortexkit/aft@latest doctor --fix in a terminal, then restart the coding app.",
-                "retryable": false,
-                "db_version": supported + 1,
-                "supported": supported,
-            })
-        );
-        ctx.app()
-            .set_subc_connection_file(ctx.storage_dir().join("connection.json"));
-        let module = ctx.database_runtime_refusal("failed", "edit").unwrap();
-        assert_eq!(
-            module.data,
-            serde_json::json!({
-                "code": "database_unavailable",
-                "message": "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Update CortexKit: run ck upgrade in a terminal.",
-                "retryable": false,
-                "db_version": supported + 1,
-                "supported": supported,
-            })
-        );
-        assert!(ctx.database_runtime_refusal("read", "read").is_none());
+        for with_floor in [false, true] {
+            let (_storage, _root, ctx) = failed_database_context_with_floor(with_floor);
+            let supported = crate::db::CURRENT_SCHEMA_VERSION;
+            let standalone = ctx.database_runtime_refusal("failed", "bash").unwrap();
+            assert_eq!(
+                standalone.data,
+                serde_json::json!({
+                    "code": "database_unavailable",
+                    "message": "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Update the plugin: run npx @cortexkit/aft@latest doctor --fix in a terminal, then restart the coding app.",
+                    "retryable": false,
+                    "db_version": supported + 1,
+                    "supported": supported,
+                })
+            );
+            ctx.app()
+                .set_subc_connection_file(ctx.storage_dir().join("connection.json"));
+            let module = ctx.database_runtime_refusal("failed", "edit").unwrap();
+            assert_eq!(
+                module.data,
+                serde_json::json!({
+                    "code": "database_unavailable",
+                    "message": "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Update CortexKit: run ck upgrade in a terminal.",
+                    "retryable": false,
+                    "db_version": supported + 1,
+                    "supported": supported,
+                })
+            );
+            assert!(ctx.database_runtime_refusal("read", "read").is_none());
+        }
     }
 
     #[test]
@@ -418,6 +441,8 @@ mod shared_db_tests {
             .as_str()
             .unwrap()
             .contains("reader floor"));
+        assert_eq!(refusal["retryable"], true);
+        assert!(refusal.get("db_version").is_none());
         assert_eq!(
             std::fs::metadata(storage.path().join("aft.db"))
                 .unwrap()
