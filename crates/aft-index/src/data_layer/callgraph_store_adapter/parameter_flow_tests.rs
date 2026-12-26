@@ -92,6 +92,18 @@ fn trace_data_names_the_parameter_an_argument_lands_on() {
             "function sink(first: number, second: number) {}\nfunction entry(x: number, rest: number[]) { sink(...rest, x); }\n",
             "second~",
         ),
+        (
+            "TypeScript's erased `this` parameter",
+            "lib.ts",
+            "function sink(this: void, value: number) {}\nfunction entry(x: number) { sink(x); }\n",
+            "value",
+        ),
+        (
+            "an argument after the one an erased `this` shifts",
+            "lib.ts",
+            "function sink(this: void, value: number, other: number) {}\nfunction entry(x: number) { sink(0, x); }\n",
+            "other",
+        ),
     ] {
         assert_eq!(sink_hops(file, source), [expected], "{case}");
     }
