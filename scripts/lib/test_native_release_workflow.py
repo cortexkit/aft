@@ -1088,7 +1088,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         )
         required = {name for name in self.jobs if name.startswith(("build-", "e2e-", "sign-"))}
         # The rehearsal packs the notices that the installer ZIPs carry.
-        self.assertEqual(set(self.rehearsal["needs"]), required | {"installer-assets"})
+        self.assertEqual(set(self.rehearsal["needs"]), required | {"installer-assets", "step-from-release"})
         self.assertNotIn("gate", self.rehearsal["needs"])
         windows_jobs = {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"}
         self.assertTrue(windows_jobs <= required)

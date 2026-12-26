@@ -479,7 +479,7 @@ jobs:
       # Upload first so a compatibility failure does not make the search gate
       # rebuild an executable that this job already built.
       - name: Check standalone upgrade from the previous public release
-        if: github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        if: github.event_name != 'pull_request'
         id: step-from-release
         run: |
           tag="v$(node -p 'require("./packages/aft-bridge/package.json").version')"
