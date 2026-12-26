@@ -10,6 +10,23 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+static PROCESS_START: OnceLock<Duration> = OnceLock::new();
+
+/// Called at entry so lazy initialization cannot count from a later request.
+pub fn mark_process_start() {
+    PROCESS_START.get_or_init(now);
+}
+
+/// Awake time observed in this process only. Library callers that do not
+/// mark their entry start counting at the first read, never at system boot.
+pub fn process_elapsed() -> Duration {
+    let start = *PROCESS_START.get_or_init(now);
+    now().saturating_sub(start)
+}
+
+/// Give people and agents time to return to waiting questions and results.
+pub const RETURN_GRACE: Duration = Duration::from_secs(8 * 60 * 60);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AwakeTime {
     /// How much had passed when the clock was read.

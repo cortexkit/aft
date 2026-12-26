@@ -109,6 +109,7 @@ impl TaskSink {
         let line_shown = state.remote_admission_progress.is_some();
         if line.is_current(&state.metadata, line_shown) {
             state.remote_admission_progress = Some(line);
+            self.task.remote_cancel_notify.notify_waiters();
             self.task.publish_runon_launch_state(state);
         }
     }
@@ -252,13 +253,24 @@ fn candidate(metadata: &PersistedTask) -> Option<(Uuid, u64)> {
     Some((remote.job_id?, remote.admission_deadline_ms?))
 }
 
-pub(super) async fn wait_admission(task: &BgTask) -> Uuid {
+pub(super) async fn wait_admission(task: &BgTask, replayed_job: Option<Uuid>) -> Uuid {
+    let current = |state: &BgTaskState| {
+        let (job, deadline) = candidate(&state.metadata)?;
+        // A saved queue deadline says when to stop waiting, not whether the
+        // runner is still waiting. On replay require a current attach to say so.
+        (replayed_job != Some(job)
+            || state
+                .remote_admission_progress
+                .as_ref()
+                .is_some_and(RemoteAdmissionProgress::is_waiting_for_placement))
+        .then_some((job, deadline))
+    };
     loop {
         // A job can become addressable after its deadline. Register for job-ID
         // updates before inspecting the record so that change cannot be lost.
         let updated = task.remote_cancel_notify.notified();
         let saved = task.state.lock().ok().and_then(|state| {
-            let (job, deadline) = candidate(&state.metadata)?;
+            let (job, deadline) = current(&state)?;
             Some((job, deadline, state.metadata.project_root.clone()))
         });
         let Some((job, deadline, root)) = saved else {
@@ -270,7 +282,7 @@ pub(super) async fn wait_admission(task: &BgTask) -> Uuid {
             _ = updated => continue,
             () = wait_runner_deadline(root.as_deref(), deadline, Duration::MAX) => {},
         }
-        if task.state.lock().ok().and_then(|s| candidate(&s.metadata)) == Some((job, deadline)) {
+        if task.state.lock().ok().and_then(|s| current(&s)) == Some((job, deadline)) {
             return job;
         }
     }

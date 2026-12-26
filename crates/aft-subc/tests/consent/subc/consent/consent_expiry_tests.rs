@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use super::*;
-use expiry::{Sweep, IDLE_MS};
+use expiry::{Sweep, SweepTime, IDLE_MS};
 use std::task::Poll;
 
 #[path = "consent_answer_race_tests.rs"]
@@ -128,18 +128,82 @@ fn set_last_use(f: &Fixture, time: i64) {
         .unwrap();
 }
 
-async fn sweep(f: &Fixture, endpoint: &Endpoint, time: i64) {
-    Sweep::default()
+const EIGHT_AWAKE_HOURS: Duration = Duration::from_secs(8 * 60 * 60);
+
+fn aged_at(wall_ms: i64) -> SweepTime {
+    SweepTime {
+        wall_ms,
+        awake: EIGHT_AWAKE_HOURS,
+    }
+}
+
+async fn observe(db: &Arc<aft_engine::db::DbMutex>, wall_ms: i64) -> Sweep {
+    let mut worker = Sweep::default();
+    worker
         .run(
-            &f.ctx.db().unwrap(),
-            Some(endpoint),
+            db,
+            None,
             32,
             BUDGET,
-            time,
+            SweepTime {
+                wall_ms,
+                awake: Duration::ZERO,
+            },
             Instant::now,
         )
         .await
         .unwrap();
+    worker
+}
+
+async fn sweep(f: &Fixture, endpoint: &Endpoint, time: i64) {
+    let db = f.ctx.db().unwrap();
+    observe(&db, time)
+        .await
+        .run(&db, Some(endpoint), 32, BUDGET, aged_at(time), Instant::now)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn consent_expiry_preserves_an_old_card_until_eight_awake_hours() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let (f, endpoint) = setup(Controls::default());
+    park_call(&f).await;
+    let db = f.ctx.db().unwrap();
+    let aged = last_use(&f) + 3 * IDLE_MS;
+    let mut worker = Sweep::default();
+    for (awake, wall_ms) in [
+        (Duration::ZERO, aged),
+        (EIGHT_AWAKE_HOURS - Duration::from_secs(1), aged + IDLE_MS),
+    ] {
+        worker
+            .run(
+                &db,
+                Some(&*endpoint),
+                32,
+                BUDGET,
+                SweepTime { wall_ms, awake },
+                Instant::now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(f.asks().len(), 1);
+        assert!(f.fake.calls("consent.withdraw").is_empty());
+    }
+    worker
+        .run(
+            &db,
+            Some(&*endpoint),
+            32,
+            BUDGET,
+            aged_at(aged + IDLE_MS),
+            Instant::now,
+        )
+        .await
+        .unwrap();
+    assert!(f.asks().is_empty());
+    assert_eq!(f.fake.calls("consent.withdraw").len(), 1);
 }
 
 fn seed(f: &Fixture, id: &str, permission: Permission, elicitation: Option<&str>) {
@@ -293,7 +357,7 @@ async fn consent_expiry_failed_withdrawal_keeps_the_row_for_the_next_sweep() {
     park_call(&f).await;
     let old = f.asks().pop().unwrap();
     let aged = last_use(&f) + IDLE_MS + 1;
-    let mut worker = Sweep::default();
+    let mut worker = observe(&f.ctx.db().unwrap(), aged).await;
     endpoint.1.failed.store(true, Ordering::SeqCst);
     worker
         .run(
@@ -301,7 +365,7 @@ async fn consent_expiry_failed_withdrawal_keeps_the_row_for_the_next_sweep() {
             Some(&*endpoint),
             32,
             BUDGET,
-            aged,
+            aged_at(aged),
             Instant::now,
         )
         .await
@@ -314,7 +378,7 @@ async fn consent_expiry_failed_withdrawal_keeps_the_row_for_the_next_sweep() {
             Some(&*endpoint),
             32,
             BUDGET,
-            aged,
+            aged_at(aged),
             Instant::now,
         )
         .await
@@ -336,10 +400,17 @@ async fn consent_expiry_respects_the_query_limit_and_checks_the_deadline_between
             Some(&format!("acc_{i}")),
         );
     }
-    let mut worker = Sweep::default();
     let db = f.ctx.db().unwrap();
+    let mut worker = observe(&db, IDLE_MS + 2).await;
     worker
-        .run(&db, Some(&*endpoint), 2, BUDGET, IDLE_MS + 2, Instant::now)
+        .run(
+            &db,
+            Some(&*endpoint),
+            2,
+            BUDGET,
+            aged_at(IDLE_MS + 2),
+            Instant::now,
+        )
         .await
         .unwrap();
     assert_eq!(f.asks().len(), 2);
@@ -352,7 +423,7 @@ async fn consent_expiry_respects_the_query_limit_and_checks_the_deadline_between
         }
     };
     worker
-        .run(&db, Some(&*endpoint), 2, BUDGET, IDLE_MS + 2, now)
+        .run(&db, Some(&*endpoint), 2, BUDGET, aged_at(IDLE_MS + 2), now)
         .await
         .unwrap();
     assert_eq!(
@@ -361,7 +432,14 @@ async fn consent_expiry_respects_the_query_limit_and_checks_the_deadline_between
         "the deadline expired after the first RPC of this page"
     );
     worker
-        .run(&db, Some(&*endpoint), 2, BUDGET, IDLE_MS + 2, Instant::now)
+        .run(
+            &db,
+            Some(&*endpoint),
+            2,
+            BUDGET,
+            aged_at(IDLE_MS + 2),
+            Instant::now,
+        )
         .await
         .unwrap();
     assert!(f.asks().is_empty());
@@ -380,9 +458,17 @@ async fn consent_expiry_retry_racing_the_sweep_never_awaits_the_withdrawn_card()
     let aged = last_use(&f) + IDLE_MS + 1;
     let db = f.ctx.db().unwrap();
     let transport = Arc::clone(&endpoint);
+    let mut sweep = observe(&db, aged).await;
     let worker = tokio::spawn(async move {
-        Sweep::default()
-            .run(&db, Some(&*transport), 32, BUDGET, aged, Instant::now)
+        sweep
+            .run(
+                &db,
+                Some(&*transport),
+                32,
+                BUDGET,
+                aged_at(aged),
+                Instant::now,
+            )
             .await
             .unwrap();
     });
@@ -414,17 +500,13 @@ async fn consent_expiry_lost_withdrawal_reply_refiles_and_honors_the_fresh_answe
     });
     park_call(&f).await;
     let old = f.asks().pop().unwrap();
+    let db = f.ctx.db().unwrap();
+    let aged = last_use(&f) + IDLE_MS + 1;
+    let mut worker = observe(&db, aged).await;
     let now = Instant::now();
     tokio::time::pause();
-    Sweep::default()
-        .run(
-            &f.ctx.db().unwrap(),
-            Some(&*endpoint),
-            32,
-            BUDGET,
-            last_use(&f) + IDLE_MS + 1,
-            || now,
-        )
+    worker
+        .run(&db, Some(&*endpoint), 32, BUDGET, aged_at(aged), || now)
         .await
         .unwrap();
     tokio::time::resume();

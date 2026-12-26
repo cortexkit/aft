@@ -28,11 +28,11 @@ use subc_protocol::{
 
 const MAX_ATTEMPTS: usize = 10;
 const MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+const MAX_ACCOUNT_AGE_MS: u64 = 7 * MAX_AGE_MS;
 const MAX_GENERATIONS: u8 = 5;
 /// The runner had no free account for the run that would have read the words.
 const ROUTING_REFUSED: &str = "routing_refused";
-/// An account's limit can last for hours, so these tries go on for `MAX_AGE_MS`.
-/// Ten minutes keep the count of a day's tries within the stored `u8`.
+/// A model account can be out of quota for days, so keep those retries slow.
 const ROUTING_REFUSED_MAX_DELAY_SECS: u64 = 10 * 60;
 const RUNNER_CARRIERS: &[&str] = &["reserved:thalamus-harness", "reserved:broca"];
 // The send must be accepted before the result returns to ride that result,
@@ -828,7 +828,7 @@ fn task_request(
     request: SendRequest,
     task_id: &str,
     started_at: u64,
-    finished_at: Option<u64>,
+    offered_at: u64,
     reminder_elapsed_ms: Option<u64>,
     policy: crate::bash_background::persistence::RunnerNoticePolicy,
 ) -> SendRequest {
@@ -841,7 +841,9 @@ fn task_request(
         Some(elapsed) => started_at
             .saturating_add(elapsed)
             .saturating_add(policy.reminder_interval_ms),
-        None => finished_at.unwrap_or(started_at).saturating_add(MAX_AGE_MS),
+        // A notice without a wire expiry can arrive in an unrelated later turn.
+        // This backstop is not AFT's own reachable-time retry budget.
+        None => offered_at.saturating_add(MAX_ACCOUNT_AGE_MS),
     });
     request.with_delivery_order(&order)
 }
@@ -1649,7 +1651,7 @@ async fn send(
     request: &SendRequest,
     delivery_order: bool,
 ) -> Outcome {
-    send_if_current(path, address, request, delivery_order, || true, None).await
+    send_if_current(path, address, request, delivery_order, false, || true, None).await
 }
 
 async fn send_if_current(
@@ -1657,13 +1659,21 @@ async fn send_if_current(
     address: &Address,
     request: &SendRequest,
     delivery_order: bool,
+    completion: bool,
     still_current: impl Fn() -> bool,
     reminders: Option<&mut bash_reminders::Candidates>,
 ) -> Outcome {
     let outcome = match call_if_current(path, address, envelope(request), still_current).await {
         Ok(bytes) => {
-            let outcome =
-                decode_send_reply(&bytes, tracks_delivery_receipt(request, delivery_order));
+            let (outcome, ack) = decode_send_reply_with_ack(
+                &bytes,
+                tracks_delivery_receipt(request, delivery_order),
+            );
+            let outcome = if completion {
+                completion_reply(outcome, ack.as_ref())
+            } else {
+                outcome
+            };
             if let Some(reminders) = reminders {
                 bash_reminders::observe(reminders, &request.send_id, &bytes);
                 if matches!(&outcome, Outcome::Retry(failure) if failure.class == FailureClass::ReplyDecode)
@@ -1681,7 +1691,11 @@ async fn send_if_current(
                     bash_reminders::observe_unknown(reminders, &request.send_id);
                 }
             }
-            outcome
+            if completion {
+                completion_reply(outcome, None)
+            } else {
+                outcome
+            }
         }
     };
     if matches!(outcome, Outcome::Accepted) {
@@ -1715,12 +1729,12 @@ async fn check_send(
                 &bytes,
                 tracks_delivery_receipt(request, delivery_order),
             );
-            if let Some(ack) = ack {
+            if let Some(ack) = &ack {
                 log::info!("runner notice {} settled: {ack:?}", request.send_id);
             }
-            outcome
+            completion_reply(outcome, ack.as_ref())
         }
-        Err(outcome) => outcome,
+        Err(outcome) => completion_reply(outcome, None),
     }
 }
 
@@ -1758,6 +1772,93 @@ fn routing_refused_delay(generation: u8) -> Duration {
     Duration::from_secs((minutes * 60).min(ROUTING_REFUSED_MAX_DELAY_SECS))
 }
 
+fn completion_reply(outcome: Outcome, ack: Option<&SendAck>) -> Outcome {
+    if matches!(ack, Some(SendAck::Expired))
+        || matches!(&outcome, Outcome::Final(failure) if failure.code.as_deref() == Some("expired"))
+    {
+        // The wire expiry proves this generation did not reach the agent.
+        // AFT can still offer it with a new send ID and a fresh wire expiry.
+        Outcome::NotDelivered("expired".into())
+    } else {
+        outcome
+    }
+}
+
+fn ends_notice_followup(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Final(failure) if failure.class == FailureClass::Expired
+        || matches!(failure.code.as_deref(), Some("scope_ended" | "scope_owner_mismatch"
+            | "session_released" | "unknown_session" | "session_unconverted" | "session_held_elsewhere")))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reachable {
+    Ordinary,
+    AccountRefused,
+}
+
+#[derive(Default)]
+struct CompletionWindow {
+    previous: Option<(Reachable, Duration)>,
+    ordinary: Duration,
+    account: Duration,
+}
+
+impl CompletionWindow {
+    /// Only successive replies of the same kind establish a reachable span.
+    /// An outage or a change of state leaves that span uncounted.
+    fn observe(&mut self, awake: Duration, outcome: &Outcome) -> Option<Duration> {
+        let current = match outcome {
+            Outcome::NotDelivered(reason) if reason == ROUTING_REFUSED => Reachable::AccountRefused,
+            Outcome::NotDelivered(_) | Outcome::Pending => Reachable::Ordinary,
+            Outcome::Retry(failure) if failure.class == FailureClass::PeerRefusal => {
+                Reachable::Ordinary
+            }
+            _ => {
+                self.previous = None;
+                return None;
+            }
+        };
+        let (used, limit) = match current {
+            Reachable::Ordinary => (&mut self.ordinary, MAX_AGE_MS),
+            Reachable::AccountRefused => (&mut self.account, MAX_ACCOUNT_AGE_MS),
+        };
+        if let Some((_, since)) = self
+            .previous
+            .replace((current, awake))
+            .filter(|(last, _)| *last == current)
+        {
+            *used = used.saturating_add(awake.saturating_sub(since));
+        }
+        Some(Duration::from_millis(limit).saturating_sub(*used))
+    }
+}
+
+fn next_notice_send(request: SendRequest, id: &str, generation: u8, now: u64) -> SendRequest {
+    let mut request = request;
+    let mut order = request.delivery_order().ok().flatten();
+    if let Some(order) = order.as_mut().filter(|order| order.expires_at_ms.is_some()) {
+        order.expires_at_ms = Some(now.saturating_add(MAX_ACCOUNT_AGE_MS));
+        request = request.with_delivery_order(order);
+    }
+    // At the slow pace seven days can use more IDs than fit in the saved
+    // generation byte. Extend the ID without making old task records unreadable.
+    let next = generation.saturating_add(1);
+    let base = format!("{id}:{next}");
+    request.send_id = if generation == u8::MAX {
+        let sequence = request
+            .send_id
+            .strip_prefix(&base)
+            .and_then(|part| part.strip_prefix(':'))
+            .and_then(|part| part.parse::<u64>().ok())
+            .unwrap_or(0);
+        format!("{base}:{}", sequence.saturating_add(1))
+    } else {
+        base
+    };
+    request
+}
+
+#[cfg(test)]
 fn decode_send_reply(bytes: &[u8], receipt_semantics: bool) -> Outcome {
     decode_send_reply_with_ack(bytes, receipt_semantics).0
 }
@@ -1922,7 +2023,7 @@ pub(super) async fn transport_for_test(path: &Path, session: &str, scope: ScopeS
         reminder_interval_ms: 600_000,
     };
     let now = crate::bash_background::persistence::unix_millis();
-    let request = task_request(request, session, now, Some(now), None, policy);
+    let request = task_request(request, session, now, now, None, policy);
     let outcome = send(path, &address, &request, policy.dedupe).await;
     let mut result = match &outcome {
         Outcome::Accepted => json!({"outcome":"accepted"}),
@@ -2225,6 +2326,26 @@ fn offer(
     expedite: bool,
     now: impl Fn() -> u64 + Send + 'static,
 ) -> bool {
+    offer_with_clock(
+        scheduler,
+        registry,
+        frame,
+        path,
+        expedite,
+        now,
+        aft_base::awake_time::process_elapsed,
+    )
+}
+
+fn offer_with_clock(
+    scheduler: &Scheduler,
+    registry: crate::bash_background::BgTaskRegistry,
+    frame: PushFrame,
+    path: PathBuf,
+    expedite: bool,
+    now: impl Fn() -> u64 + Send + 'static,
+    awake: impl Fn() -> Duration + Send + 'static,
+) -> bool {
     let (task_id, owner) = match &frame {
         PushFrame::BashCompleted(frame) => (&frame.task_id, &frame.launching_identity),
         PushFrame::BashLongRunning(frame) => (&frame.task_id, &frame.launching_identity),
@@ -2244,6 +2365,7 @@ fn offer(
     let mut reminder_policy = None;
     let mut retry_logged = false;
     let mut settled = false;
+    let mut window = CompletionWindow::default();
     let mut delivery_update: Option<DeliveryUpdate> = None;
     let follow = Arc::new(Follow::default());
     follow.attached.store(
@@ -2275,7 +2397,6 @@ fn offer(
                 return Next::Done;
             }
             let timestamp = now();
-            let age = timestamp.saturating_sub(metadata.finished_at.unwrap_or(metadata.started_at));
             let progress = metadata.runner_completion_delivery.clone();
             let generation = progress.as_ref().map_or(1, |progress| progress.generation);
             let checking = completion && matches!(progress.as_ref().map(|progress| &progress.phase), Some(RunnerCompletionPhase::Pending { .. }));
@@ -2283,19 +2404,10 @@ fn offer(
             if completion {
                 match progress.as_ref().map(|progress| &progress.phase) {
                     Some(RunnerCompletionPhase::Retired) => settled = true,
-                    Some(RunnerCompletionPhase::Ready { due_ms } | RunnerCompletionPhase::Pending { due_ms, .. }) if !(forced && checking) && *due_ms > timestamp && age < MAX_AGE_MS => {
-                        return Next::Retry(Duration::from_millis((*due_ms - timestamp).min(MAX_AGE_MS - age)));
+                    Some(RunnerCompletionPhase::Ready { due_ms } | RunnerCompletionPhase::Pending { due_ms, .. }) if !(forced && checking) && *due_ms > timestamp => {
+                        return Next::Retry(Duration::from_millis(*due_ms - timestamp));
                     }
                     _ => {}
-                }
-                if checking && age >= MAX_AGE_MS {
-                    PENDING_UNRESOLVED.fetch_add(1, Ordering::Relaxed);
-                    crate::slog_info!("runner notice task={task_id} session={} send still pending after 24 hours", owner.session);
-                    delivery_update = Some((metadata.runner_completion_notice.clone().expect("pending send is frozen"), RunnerCompletionDelivery { generation, phase: RunnerCompletionPhase::Retired }));
-                    if flush_delivery_update(&registry, &owner.session, &task_id, &mut delivery_update).is_err() {
-                        return Next::Retry(retry_delay(0));
-                    }
-                    settled = true;
                 }
             }
             let scope = task_notice_scope(metadata.scope.as_ref());
@@ -2325,13 +2437,7 @@ fn offer(
                 0
             });
             let mut current_request = None;
-            let outcome = if completion && age >= MAX_AGE_MS {
-                Outcome::Final(Failure::coded(
-                    FailureClass::Expired,
-                    "expired",
-                    "task finish age reached 24 hours",
-                ))
-            } else {
+            let mut outcome = {
                 let outcome = (|| {
                     let raw = metadata
                         .launching_raw_harness
@@ -2361,9 +2467,9 @@ fn offer(
                     } else if completion {
                         let policy = crate::bash_background::persistence::RunnerNoticePolicy {
                             dedupe: dedupe(),
-                            reminder_interval_ms: 0, // Completion expiry uses the finish time.
+                            reminder_interval_ms: 0,
                         };
-                        let request = task_request(request, &task_id, metadata.started_at, metadata.finished_at, None, policy);
+                        let request = task_request(request, &task_id, metadata.started_at, timestamp, None, policy);
                         match registry.freeze_runner_completion_notice(
                             &owner.session,
                             &task_id,
@@ -2389,7 +2495,7 @@ fn offer(
                             },
                         };
                         reminder_policy = Some(policy);
-                        task_request(request, &task_id, metadata.started_at, metadata.finished_at, Some(elapsed), policy)
+                        task_request(request, &task_id, metadata.started_at, timestamp, Some(elapsed), policy)
                     } else {
                         request
                     };
@@ -2436,7 +2542,7 @@ fn offer(
                                     return Outcome::Accepted;
                                 }
                             }
-                            send_if_current(&path, &address, request, delivery_order, || !stale_reminder(), reminders).await
+                            send_if_current(&path, &address, request, delivery_order, completion, || !stale_reminder(), reminders).await
                         });
                         let with_reminders = || registry.with_runner_reminders(&task_id, |reminders| send(Some(reminders))).unwrap_or(Outcome::Accepted);
                         if completion {
@@ -2488,11 +2594,27 @@ fn offer(
                 })();
                 outcome
             };
-            let mut outcome = outcome;
+            let remaining = completion.then(|| window.observe(awake(), &outcome)).flatten();
+            let cap_delay = |delay| remaining.map_or(delay, |left| left.min(delay));
+            // Check this generation with the runner before retiring by age. A
+            // reply that settles it wins even when the time budget is spent.
+            if remaining == Some(Duration::ZERO) {
+                if matches!(outcome, Outcome::Pending) {
+                    PENDING_UNRESOLVED.fetch_add(1, Ordering::Relaxed);
+                    crate::slog_info!("runner notice task={task_id} session={} send still pending after 24 reachable hours", owner.session);
+                }
+                if let Some(request) = current_request.take() {
+                    delivery_update = Some((request, RunnerCompletionDelivery { generation, phase: RunnerCompletionPhase::Retired }));
+                    if flush_delivery_update(&registry, &owner.session, &task_id, &mut delivery_update).is_err() {
+                        return Next::Retry(retry_delay(0));
+                    }
+                }
+                outcome = Outcome::Final(Failure::coded(FailureClass::Expired, "expired", "runner notice reached its reachable-time limit"));
+            }
             if let Outcome::NotDelivered(reason) = &outcome {
                 NOT_DELIVERED.fetch_add(1, Ordering::Relaxed);
                 if completion {
-                    let mut request = current_request.expect("send reply has a frozen request");
+                    let request = current_request.expect("send reply has a frozen request");
                     // llm-runner 0.8.58 defines host_refused as permanent: resending cannot help.
                     let routing_refused = reason == ROUTING_REFUSED;
                     // Waiting for an account can use up more tries than the cap. A later
@@ -2504,33 +2626,35 @@ fn offer(
                     } else {
                         retry_delay(*attempt)
                     };
-                    let (next_generation, phase) = if reason == "host_refused" {
+                    let (request, next_generation, phase) = if reason == "host_refused" {
                         crate::slog_info!("runner notice task={task_id} session={} not_delivered reason={reason}; retired", owner.session);
-                        (generation, RunnerCompletionPhase::Retired)
-                    } else if generation < MAX_GENERATIONS || routing_refused || beyond_cap {
+                        (request, generation, RunnerCompletionPhase::Retired)
+                    } else if generation < MAX_GENERATIONS || routing_refused || beyond_cap || reason == "expired" {
                         let next_generation = generation.saturating_add(1);
-                        request.send_id = format!("{id}:{next_generation}");
+                        let request = next_notice_send(request, &id, generation, timestamp);
+                        let delay = cap_delay(delay);
                         crate::slog_info!("runner notice task={task_id} session={} not_delivered reason={reason}; retrying generation={next_generation}", owner.session);
-                        (next_generation, RunnerCompletionPhase::Ready { due_ms: timestamp.saturating_add(delay.as_millis() as u64) })
+                        (request, next_generation, RunnerCompletionPhase::Ready { due_ms: timestamp.saturating_add(delay.as_millis() as u64) })
                     } else {
                         crate::slog_error!("runner notice task={task_id} session={} not_delivered after {MAX_GENERATIONS} generations reason={reason}", owner.session);
-                        (generation, RunnerCompletionPhase::Retired)
+                        (request, generation, RunnerCompletionPhase::Retired)
                     };
+                    let retrying = matches!(&phase, RunnerCompletionPhase::Ready { .. });
                     delivery_update = Some((request, RunnerCompletionDelivery { generation: next_generation, phase }));
                     if flush_delivery_update(&registry, &owner.session, &task_id, &mut delivery_update).is_err() {
                         return Next::Retry(retry_delay(0));
                     }
-                    if next_generation != generation {
+                    if retrying {
                         *work_follow.send_id.lock().unwrap() = None;
                         receipt.applied();
                         *attempt = attempt.saturating_add(1);
-                        return Next::Retry(delay.min(Duration::from_millis(MAX_AGE_MS.saturating_sub(age))));
+                        return Next::Retry(cap_delay(delay));
                     }
                     outcome = Outcome::Accepted;
                 } else {
                     crate::slog_info!("runner reminder task={task_id} not_delivered reason={reason}; dropped");
                 }
-            } else if completion && (matches!(outcome, Outcome::Pending) || checking && matches!(outcome, Outcome::Retry(_) | Outcome::Final(_))) {
+            } else if completion && (matches!(outcome, Outcome::Pending) || checking && matches!(&outcome, Outcome::Retry(_) | Outcome::Final(_)) && !ends_notice_followup(&outcome)) {
                 let (checks, retrying) = match progress.as_ref().map(|progress| &progress.phase) {
                     Some(RunnerCompletionPhase::Pending { checks, retry, .. }) => (*checks, *retry),
                     _ => (0, false),
@@ -2542,7 +2666,7 @@ fn offer(
                     let checks = if checking { checks.saturating_add(1) } else { checks };
                     (checks, false, if work_follow.attached.load(Ordering::Relaxed) { crate::late_result_bus::readers::BACKSTOP } else { pending_delay(checks) })
                 };
-                let delay = delay.min(Duration::from_millis(MAX_AGE_MS.saturating_sub(age)));
+                let delay = cap_delay(delay);
                 *work_follow.send_id.lock().unwrap() = current_request.as_ref().or(metadata.runner_completion_notice.as_ref()).map(|request| request.send_id.clone());
                 delivery_update = Some((current_request.or(metadata.runner_completion_notice).expect("pending send is frozen"), RunnerCompletionDelivery {
                     generation,
@@ -2570,7 +2694,7 @@ fn offer(
             }
             match next {
                 Next::Retry(delay) if completion => {
-                    Next::Retry(delay.min(Duration::from_millis(MAX_AGE_MS.saturating_sub(age))))
+                    Next::Retry(cap_delay(delay))
                 }
                 next => { if settled { receipt.applied(); } next },
             }

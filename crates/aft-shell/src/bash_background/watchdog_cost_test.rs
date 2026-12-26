@@ -1517,7 +1517,17 @@ fn watchdog_cost_undelivered_retention_collects_old_results_regardless_of_paths(
     rewrite_fixture(&root_live, |metadata| {
         metadata.project_root = Some(storage.path().to_path_buf());
     });
-    registry.maybe_gc_persisted(storage.path()).unwrap();
+    let wall = SystemTime::now();
+    registry
+        .gc_persisted_with_awake_clock(storage.path(), || wall, true, Duration::ZERO)
+        .unwrap();
+    assert!(
+        abandoned.json.exists() && workdir_live.json.exists() && root_live.json.exists(),
+        "AFT just started; even old results still need a chance for their sessions to bind"
+    );
+    registry
+        .gc_persisted_with_clock(storage.path(), || wall, true)
+        .unwrap();
     assert!(
         !abandoned.json.exists(),
         "deleted-worktree completion retained forever"
@@ -1550,7 +1560,9 @@ fn watchdog_cost_undelivered_retention_is_logged_only_when_nonzero() {
 
     let (_, abandoned) = fixture(storage.path(), "session", false, 8);
     let (_, lines) = crate::logging::capture_log_lines(|| {
-        registry.maybe_gc_persisted(storage.path()).unwrap();
+        registry
+            .gc_persisted_with_clock(storage.path(), SystemTime::now, true)
+            .unwrap();
     });
     assert!(!abandoned.json.exists());
     assert!(

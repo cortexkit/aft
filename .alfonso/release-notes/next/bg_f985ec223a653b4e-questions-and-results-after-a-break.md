@@ -1,0 +1,4 @@
+- An old approval question stays open until AFT has seen it for eight awake hours. AFT also gives you eight awake hours after it starts to return to a week-old command result that hasn't been delivered.
+- Time asleep or without a connection to the runner no longer uses up the time to deliver a command completion notice. If no model account is available, AFT keeps trying at a slower pace for up to seven days of reachable time.
+- If a hosted build's queue limit passes while AFT is off, AFT checks the existing job after restart. It keeps following a running job, retrieves a finished job's result, and cancels only if the job is still waiting.
+- An unreadable withdrawal no longer silently clears the way for saved programs to run. AFT withdraws the grant if it can read its ID; otherwise the saved programs wait for the withdrawal to be read.
