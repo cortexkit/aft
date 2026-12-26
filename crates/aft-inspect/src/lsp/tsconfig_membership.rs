@@ -123,6 +123,8 @@ impl TsconfigMembershipCache {
 
 #[derive(Debug)]
 struct ResolvedTsConfig {
+    /// The explicitly listed members, sorted: generated projects list
+    /// thousands, and every file with diagnostics is looked up.
     files: Vec<PathBuf>,
     include: PatternGroup,
     exclude: PatternGroup,
@@ -130,7 +132,12 @@ struct ResolvedTsConfig {
 
 impl ResolvedTsConfig {
     fn contains_canonical(&self, file: &Path) -> bool {
-        if self.files.iter().any(|member| member == file) {
+        let listed = self.files.binary_search_by(|member| {
+            #[cfg(test)]
+            tests::MEMBER_COMPARISONS.with(|count| count.set(count.get() + 1));
+            member.as_path().cmp(file)
+        });
+        if listed.is_ok() {
             return true;
         }
 
@@ -335,7 +342,7 @@ fn ts_whitespace(ch: char) -> char {
 }
 
 fn build_resolved_config(tsconfig_dir: &Path, fields: ResolvedFields) -> Option<ResolvedTsConfig> {
-    let files = fields
+    let mut files = fields
         .files
         .as_ref()
         .map(|field| {
@@ -347,6 +354,8 @@ fn build_resolved_config(tsconfig_dir: &Path, fields: ResolvedFields) -> Option<
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    files.sort_unstable();
+    files.dedup();
 
     let include = if let Some(field) = fields.include.as_ref() {
         PatternGroup::new(vec![compile_origin_globs(&field.origin_dir, &field.value)?])
@@ -629,7 +638,12 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::TsconfigMembershipCache;
+    use super::{TsconfigMembershipCache, Value};
+
+    thread_local! {
+        pub(super) static MEMBER_COMPARISONS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
 
     fn write(path: &std::path::Path, contents: &str) {
         if let Some(parent) = path.parent() {
@@ -746,6 +760,61 @@ mod tests {
         assert!(!cache.should_skip_diagnostics(&listed, root));
         // Unlisted file is NOT a member → skipped.
         assert!(cache.should_skip_diagnostics(&unlisted, root));
+    }
+
+    #[test]
+    fn a_long_files_list_is_searched_not_walked() {
+        const LISTED: usize = 1_000;
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let listed = (0..LISTED)
+            .map(|index| root.join(format!("src/part{}/file{index}.ts", index % 7)))
+            .collect::<Vec<_>>();
+        for file in &listed {
+            write(file, "");
+        }
+        let unlisted = root.join("src/part3/other.ts");
+        let excluded = root.join("build/out.ts");
+        write(&unlisted, "");
+        write(&excluded, "");
+        // Listed in an order that is not sorted, and one of them twice.
+        let names = (0..LISTED)
+            .rev()
+            .chain([5])
+            .map(|index| format!("src/part{}/file{index}.ts", index % 7))
+            .collect::<Vec<_>>();
+        let config = |rest: Value| {
+            let mut config = serde_json::json!({"files": names});
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(rest.as_object().unwrap().clone());
+            write(&root.join("tsconfig.json"), &config.to_string());
+        };
+
+        config(serde_json::json!({"exclude": ["src"]}));
+        let mut cache = TsconfigMembershipCache::new();
+        MEMBER_COMPARISONS.with(|count| count.set(0));
+        for file in &listed {
+            assert!(!cache.should_skip_diagnostics(file, &root));
+        }
+        assert!(cache.should_skip_diagnostics(&unlisted, &root));
+        assert!(cache.should_skip_diagnostics(&excluded, &root));
+        let comparisons = MEMBER_COMPARISONS.with(std::cell::Cell::get);
+        // A walk of the list compares about LISTED * LISTED / 2 paths.
+        assert!(
+            comparisons <= (LISTED + 2) * 12,
+            "{comparisons} path comparisons for {} files",
+            LISTED + 2
+        );
+
+        // An unlisted file still depends on the patterns, and a changed
+        // project is read again once the cache is cleared.
+        config(serde_json::json!({"include": ["src"]}));
+        cache.clear();
+        assert!(!cache.should_skip_diagnostics(&listed[0], &root));
+        assert!(!cache.should_skip_diagnostics(&unlisted, &root));
+        assert!(cache.should_skip_diagnostics(&excluded, &root));
     }
 
     #[test]
