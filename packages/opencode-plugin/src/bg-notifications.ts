@@ -537,6 +537,25 @@ export function markHeldBgCompletions(sessionID: string): void {
   stateFor(sessionID).heldWorkerCompletions = true;
 }
 
+/** Park a watch match for a tool result without requesting another turn. */
+export function holdBgPatternMatch(match: PatternMatchEntry): void {
+  const state = stateFor(match.session_id);
+  state.heldWorkerCompletions = true;
+  queuePendingPatternMatch(state, match);
+}
+
+export function retireHeldBgPatternMatch(match: PatternMatchEntry): void {
+  const state = sessionBgStates.get(match.session_id);
+  if (!state?.heldWorkerCompletions) return;
+  state.pendingPatternMatches = state.pendingPatternMatches.filter(
+    (pending) =>
+      pending.task_id !== match.task_id ||
+      pending.watch_id !== match.watch_id ||
+      pending.match_offset !== match.match_offset ||
+      pending.reason !== match.reason,
+  );
+}
+
 function queuePendingPatternMatch(state: SessionBgState, entry: PatternMatchEntry): void {
   if (entry.reason === "task_exit" || entry.batch?.terminal_summary) {
     state.reminderFreshness.rememberTerminal(entry.task_id);

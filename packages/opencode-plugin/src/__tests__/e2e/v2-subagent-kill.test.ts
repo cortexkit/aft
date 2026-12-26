@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { access, readFile } from "node:fs/promises";
+import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -202,3 +202,105 @@ for (const ending of ["stop", "reload-stop", "provider"] as const) {
     120000,
   );
 }
+
+test.skipIf(!hostBinary)(
+  "real V2 host: undoing the launch of an idle child quiets its wake without ending its command",
+  async () => {
+    const script: ModelScript = {
+      launch: {
+        name: "subagent",
+        arguments: {
+          agent: "general",
+          description: "Undo child",
+          prompt: "Start command",
+          background: true,
+        },
+      },
+    };
+    const host = await bootV2Host(hostBinary as string, {
+      label: "undo-child",
+      script,
+      removeBuiltins: true,
+      userAftConfig: { lsp: { auto_install: false } },
+    });
+    const marker = join(host.project, "undo-child.pid");
+    const release = join(host.project, "undo-child.release");
+    const finished = join(host.project, "undo-child.finished");
+    const command = `echo $$ > '${marker}'; while [ ! -f '${release}' ]; do sleep 0.1; done; echo undo-child-finished > '${finished}'`;
+    script["You are a subagent spawned by another session.\nStart command"] = {
+      name: "shell",
+      arguments: {
+        command,
+        description: "Start a background command before undo",
+        background: true,
+      },
+    };
+    let task: { sessionID: string; taskId: string } | undefined;
+    try {
+      const parent = await host.newSession("Undo the child's launch");
+      const launch = await host.client.session.prompt({ sessionID: parent.id, text: "launch" });
+      await host.client.session.wait({ sessionID: parent.id });
+      await until(
+        "the child to run its tool",
+        async () => toolResult(host.requests, command) !== undefined,
+      );
+      const { data: sessions } = await host.client.session.list();
+      const child = sessions.find((session) => session.parentID === parent.id);
+      if (!child) throw new Error("missing native subagent session");
+      await host.client.session.wait({ sessionID: child.id });
+      const taskId = toolResult(host.requests, command)?.match(/bash-[a-f0-9]+/)?.[0];
+      if (!taskId) throw new Error("missing background task ID");
+      task = { sessionID: child.id, taskId };
+      await until("the child command to start", async () =>
+        access(marker).then(
+          () => true,
+          () => false,
+        ),
+      );
+      const pid = Number(await readFile(marker, "utf8"));
+      expect(alive(pid)).toBe(true);
+      expect((await host.client.session.get({ sessionID: child.id })).outcome).toBe("succeeded");
+
+      await host.client.session.wait({ sessionID: parent.id });
+      await host.client.session.revert.stage({
+        sessionID: parent.id,
+        messageID: launch.id,
+        files: false,
+      });
+      await host.turn(parent.id, "A new turn after undo");
+      expect((await host.client.session.get({ sessionID: parent.id })).revert).toBeUndefined();
+      expect(alive(pid)).toBe(true);
+      await writeFile(release, "release");
+      await until(
+        "the undone child's command to finish normally",
+        async () =>
+          access(finished).then(
+            () => !alive(pid),
+            () => false,
+          ),
+        8000,
+      );
+      // Allow the completion push and any unintended report to reach the host.
+      await Bun.sleep(1000);
+      const childHistory = await host.client.session.context({ sessionID: child.id });
+      expect(
+        childHistory.some(
+          (message) => message.type === "synthetic" && String(message.text).includes(taskId),
+        ),
+      ).toBe(false);
+      const parentHistory = await host.client.session.context({ sessionID: parent.id });
+      expect(JSON.stringify(parentHistory)).not.toContain(child.id);
+    } catch (error) {
+      throw new Error(`${String(error)}\nV2 host output:\n${host.logs().slice(-16000)}`, {
+        cause: error,
+      });
+    } finally {
+      if (task) {
+        script.cleanup = { name: "bash_kill", arguments: { taskId: task.taskId } };
+        await host.turn(task.sessionID, "cleanup").catch(() => {});
+      }
+      await host.stop();
+    }
+  },
+  120000,
+);
