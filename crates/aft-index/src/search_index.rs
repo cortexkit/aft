@@ -4235,38 +4235,13 @@ fn sort_paths_by_mtime_desc_with_key_normalization(
 /// the sort. Same fix, applied to grep matches that share files.
 #[doc(hidden)]
 pub fn sort_grep_matches_by_mtime_desc(matches: &mut [GrepMatch], project_root: &Path) {
-    use std::collections::HashMap;
-    let mut mtimes: HashMap<PathBuf, Option<SystemTime>> = HashMap::new();
-    let mut display_paths: HashMap<PathBuf, String> = HashMap::with_capacity(matches.len());
-    for m in matches.iter() {
-        mtimes.entry(m.file.clone()).or_insert_with(|| {
-            let resolved = resolve_match_path(project_root, &m.file);
-            path_modified_time(&resolved)
-        });
-        display_paths
-            .entry(m.file.clone())
-            .or_insert_with(|| normalized_display_sort_key(Some(project_root), &m.file));
-    }
-    matches.sort_by(|left, right| {
-        let left_mtime = mtimes.get(&left.file).and_then(|v| *v);
-        let right_mtime = mtimes.get(&right.file).and_then(|v| *v);
-        let left_display = display_paths
-            .get(&left.file)
-            .map(String::as_bytes)
-            .unwrap_or_default();
-        let right_display = display_paths
-            .get(&right.file)
-            .map(String::as_bytes)
-            .unwrap_or_default();
-        // The display-path tiebreak makes complete result sets deterministic.
-        // If a parallel grep stops early after hitting a cap, the capped subset
-        // can still depend on which worker reaches the cap first.
-        right_mtime
-            .cmp(&left_mtime)
-            .then_with(|| left_display.cmp(right_display))
-            .then_with(|| left.line.cmp(&right.line))
-            .then_with(|| left.column.cmp(&right.column))
-    });
+    sort_matches_by_file_rank(
+        matches,
+        project_root,
+        |m| &m.file,
+        |m| (m.line, m.column),
+        |path| path_modified_time(&resolve_match_path(project_root, path)),
+    );
 }
 
 /// See `sort_paths_by_mtime_desc` for why mtimes are snapshotted ahead of
@@ -4280,38 +4255,52 @@ fn sort_shared_grep_matches_by_cached_mtime_desc<F>(
 ) where
     F: Fn(&Path) -> Option<SystemTime>,
 {
-    use std::collections::HashMap;
-    let mut mtimes: HashMap<PathBuf, Option<SystemTime>> = HashMap::with_capacity(matches.len());
-    let mut display_paths: HashMap<PathBuf, String> = HashMap::with_capacity(matches.len());
-    for m in matches.iter() {
-        let path = m.file.as_path().to_path_buf();
-        mtimes
-            .entry(path.clone())
-            .or_insert_with(|| modified_for_path(&path));
-        display_paths
-            .entry(path.clone())
-            .or_insert_with(|| normalized_display_sort_key(Some(project_root), &path));
+    sort_matches_by_file_rank(
+        matches,
+        project_root,
+        |m| m.file.as_path(),
+        |m| (m.line, m.column),
+        modified_for_path,
+    );
+}
+
+/// Sort matches newest file first, then by the file's displayed name, then by
+/// position. A common pattern has many matches in each file, so each file is
+/// ranked once and the matches compare ranks instead of paths.
+fn sort_matches_by_file_rank<T>(
+    matches: &mut [T],
+    project_root: &Path,
+    file: impl Fn(&T) -> &Path,
+    position: impl Fn(&T) -> (u32, u32),
+    modified: impl Fn(&Path) -> Option<SystemTime>,
+) {
+    let mut ranks: HashMap<PathBuf, usize> = HashMap::new();
+    let mut files = Vec::new();
+    for path in matches.iter().map(&file) {
+        if !ranks.contains_key(path) {
+            ranks.insert(path.to_path_buf(), 0);
+            files.push((
+                std::cmp::Reverse(modified(path)),
+                normalized_display_sort_key(Some(project_root), path),
+                path.to_path_buf(),
+            ));
+        }
     }
-    matches.sort_by(|left, right| {
-        let left_mtime = mtimes.get(left.file.as_path()).and_then(|v| *v);
-        let right_mtime = mtimes.get(right.file.as_path()).and_then(|v| *v);
-        let left_display = display_paths
-            .get(left.file.as_path())
-            .map(String::as_bytes)
-            .unwrap_or_default();
-        let right_display = display_paths
-            .get(right.file.as_path())
-            .map(String::as_bytes)
-            .unwrap_or_default();
-        // The display-path tiebreak makes complete result sets deterministic.
-        // If a parallel grep stops early after hitting a cap, the capped subset
-        // can still depend on which worker reaches the cap first.
-        right_mtime
-            .cmp(&left_mtime)
-            .then_with(|| left_display.cmp(right_display))
-            .then_with(|| left.line.cmp(&right.line))
-            .then_with(|| left.column.cmp(&right.column))
-    });
+    // The display-path tiebreak makes complete result sets deterministic.
+    // If a parallel grep stops early after hitting a cap, the capped subset
+    // can still depend on which worker reaches the cap first.
+    files.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+    let mut rank = 0;
+    for (index, (modified, display, path)) in files.iter().enumerate() {
+        // Files that tie share a rank, so that their matches order by position.
+        if index > 0 && (modified, display) != (&files[index - 1].0, &files[index - 1].1) {
+            rank += 1;
+        }
+        if let Some(slot) = ranks.get_mut(path) {
+            *slot = rank;
+        }
+    }
+    matches.sort_by_cached_key(|m| (ranks.get(file(m)).copied(), position(m)));
 }
 
 #[doc(hidden)]
@@ -6629,6 +6618,51 @@ mod tests {
             sort_grep_matches_by_mtime_desc(&mut copy, dir.path());
             assert_eq!(copy.len(), matches.len());
         }
+    }
+
+    #[test]
+    fn matches_sort_newest_file_first_then_by_name_and_position() {
+        let root = Path::new("/project");
+        let files = [
+            ("b.rs", Some(5)),
+            ("a.rs", Some(5)),
+            ("new.rs", Some(9)),
+            ("gone.rs", None),
+        ];
+        let modified = |path: &Path| {
+            let (_, seconds) = files.iter().find(|(name, _)| root.join(name) == path)?;
+            seconds.map(|seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+        };
+        let mut matches = Vec::new();
+        for line in [3, 1, 2] {
+            for (name, _) in &files {
+                for column in [4, 1] {
+                    matches.push(SharedGrepMatch {
+                        file: Arc::new(root.join(name)),
+                        line,
+                        column,
+                        line_text: String::new(),
+                        match_text: String::new(),
+                    });
+                }
+            }
+        }
+        let mut expected = matches.clone();
+        let name = |m: &SharedGrepMatch| normalized_display_sort_key(Some(root), &m.file);
+        expected.sort_by(|a, b| {
+            modified(&b.file)
+                .cmp(&modified(&a.file))
+                .then_with(|| name(a).cmp(&name(b)))
+                .then_with(|| (a.line, a.column).cmp(&(b.line, b.column)))
+        });
+        sort_shared_grep_matches_by_cached_mtime_desc(&mut matches, root, modified);
+        let rows = |matches: &[SharedGrepMatch]| {
+            matches
+                .iter()
+                .map(|m| (m.file.as_ref().clone(), m.line, m.column))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&matches), rows(&expected));
     }
 
     #[test]

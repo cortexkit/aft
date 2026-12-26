@@ -35,7 +35,7 @@ use super::callgraph::{CheckoutInputs, EncodedResolution, FileResolution};
 use super::content::language_for_extraction;
 #[cfg(test)]
 use super::content::EXTRACTOR_VERSION;
-use super::graph_store::{Held, SectionsWriter, StoredFile, StoredSlices};
+use super::graph_store::{FiledFragment, Held, SectionsWriter, StoredFile, StoredSlices};
 use super::incremental::{LiveCheckout, UpdateError, UpdateStats};
 use super::overlay::{CacheKey, OverlaySlices, PreparedSlice};
 use super::query::{SliceReader, SliceSource};
@@ -44,11 +44,12 @@ use super::refresh_memory::{ColdGrowth, MemoryLimit, RefreshChecks, RefreshMemor
 use super::slice::FileSlice;
 use crate::callgraph_store::join::ParseBlob;
 use crate::path_identity::folder_is_gone;
-use build_report::{BuildCause, ColdBuildLog};
+use build_report::ColdBuildLog;
 use conversion::{extract_recorded, parse_record, staged_failure, warn_conversion_failure};
 use staged_records::StagedKind;
 
 mod build_admission;
+use build_admission::BuildStep;
 pub(super) use build_admission::COLD_BUILD_CAP;
 mod build_report;
 #[cfg(test)]
@@ -74,13 +75,15 @@ mod kept_graph;
 mod memory_profile;
 mod other_readers;
 mod recording;
-use recording::{changed_members, same_member, with_changes};
+use recording::{changed_members, differing_members, same_member, with_changes};
 mod refresh;
 #[cfg(any(test, feature = "test-support"))]
 mod refresh_test_access;
 pub use refresh::{RefreshCounts, SupersededOverlay};
 pub(crate) mod resume;
 mod segments_read;
+mod sibling;
+use sibling::{BuildCourse, Built, SiblingStart};
 pub(crate) mod staged_records;
 mod status_view;
 use segments_read::SegmentsRead;
@@ -90,6 +93,8 @@ mod stored_records;
 use stored_records::StoredRecords;
 mod text_build;
 mod text_query;
+mod unread_graph;
+mod whole_builds;
 use text_build::TextBuild;
 #[cfg(test)]
 mod grammar_parity_tests;
@@ -479,6 +484,8 @@ pub struct Checkout {
     /// Whether only workers use the checkout, which then keeps no copy of its
     /// previous call graph (see [`kept_graph`]).
     only_workers: std::sync::atomic::AtomicBool,
+    /// Whether a reader has asked for the exact call graph.
+    graph_read: std::sync::atomic::AtomicBool,
 }
 
 /// A checkout's call graph kept up to date between publications.
@@ -672,6 +679,9 @@ struct RefreshedFile {
     /// path because its content changed since; the changed path's record
     /// holds the same parse. `None` when the publication's parse is it.
     parse: Option<Arc<ParseBlob>>,
+    /// What a publication files its fragment under, until an edit elsewhere
+    /// moves the paths its recorded reads consult.
+    filed: Option<Arc<FiledFragment>>,
 }
 
 /// Each published path's [`PathText`] once read, by position: a lexical query
@@ -1039,6 +1049,7 @@ impl Checkout {
             todo_counts: Mutex::new(TodoCountMemo::default()),
             used: storage_upkeep::UseMark::default(),
             only_workers: Default::default(),
+            graph_read: Default::default(),
         };
         // Renewed before its publication is read: comparing the files with it
         // can take seconds, in which an upkeep pass could retire a checkout
@@ -1259,7 +1270,12 @@ impl Checkout {
         measure: bool,
         reservation: BuildReservation,
     ) -> Result<BuildReport, DataError> {
-        self.build_reserved_as(measure, reservation, BuildCause::Build)
+        let result = self
+            .build_in_turn(measure, BuildCourse::build())
+            .map(|built| built.report);
+        drop(reservation);
+        self.note_outcome("build", &result);
+        result
     }
 
     fn clear_engine_for_build(&self) {
@@ -1281,9 +1297,9 @@ impl Checkout {
     fn build_inner(
         &self,
         measure: bool,
-        cause: BuildCause,
+        course: &mut BuildCourse,
         attempt: &mut DiskWrite<'_>,
-    ) -> Result<BuildReport, DataError> {
+    ) -> Result<BuildStep, DataError> {
         let mut report = BuildReport::default();
         let build_started = Instant::now();
         // A newer build wrote a file the build would retire, reclaim or
@@ -1296,12 +1312,12 @@ impl Checkout {
             let published = self.publish_text(&mut report, attempt)?;
             report.superseded = !published;
             report.text_ready_ms = Some(elapsed_ms(build_started));
-            return Ok(report);
+            return Ok(BuildStep::Done(report.into()));
         }
         // A checkout with nothing published gets its text index first: a
         // text-only scan takes about a second where the call graph takes
         // far longer, and text queries need nothing else.
-        let (unpublished, graph_built) = {
+        let (mut unpublished, mut graph_built) = {
             let live = self.live.read().expect("no panics while holding it");
             let published = live.published.as_ref();
             (
@@ -1313,24 +1329,55 @@ impl Checkout {
         // A checkout another one of the family is close to starts from that
         // one's publication rather than building cold.
         if unpublished && self.planes.text && self.planes.callgraph {
-            if let Some(report) = self.start_from_sibling(build_started, attempt)? {
-                // Published from a sibling, or by another process: there
-                // may be no cold build left to resume.
-                self.discard_build_workspace();
-                return Ok(report);
+            match self.start_from_sibling(build_started, course, attempt)? {
+                SiblingStart::Nowhere => {}
+                SiblingStart::Done(built) => {
+                    // Published from a sibling, or by another process: there
+                    // may be no cold build left to resume.
+                    self.discard_build_workspace();
+                    return Ok(BuildStep::Done(built));
+                }
+                // That refresh was from the closest state there is, so it
+                // counts as one from this checkout's own publication: another
+                // one may still be published while this build waits.
+                SiblingStart::GaveUp => {
+                    course.after_refresh = true;
+                    let live = self.live.read().expect("no panics while holding it");
+                    unpublished = live.published.is_none();
+                    graph_built = !unpublished;
+                }
             }
         }
-        #[cfg(test)]
-        cold_build_probe::entered();
         let growth = ColdGrowth::start();
         if unpublished && self.planes.text {
             if !self.publish_text(&mut BuildReport::default(), attempt)? {
                 report.superseded = true;
-                return Ok(report);
+                return Ok(BuildStep::Done(report.into()));
             }
-            report.text_ready_ms = Some(elapsed_ms(build_started));
+            course.text_ready_ms = Some(elapsed_ms(build_started));
             attempt.next_phase()?;
         }
+        report.text_ready_ms = course.text_ready_ms;
+        report.started_from_sibling = course.started_from_sibling;
+        // Held until the build ends, so one that needs nearly the same files
+        // waits for this one's result.
+        let _running = match self.current_contents() {
+            Some(now) => {
+                // A build asked for over a published graph replaces that
+                // graph, perhaps a damaged one, so it takes nothing over.
+                let most = (course.may_start_from_sibling
+                    && self.planes.text
+                    && (course.after_refresh || !graph_built))
+                    .then(|| self.most_worth_taking_over(&now, course));
+                match whole_builds::begin(self, now, most) {
+                    Ok(running) => Some(running),
+                    Err(ahead) => return Ok(BuildStep::After(ahead)),
+                }
+            }
+            None => None,
+        };
+        #[cfg(test)]
+        cold_build_probe::entered();
         #[cfg(any(test, feature = "test-support"))]
         while call_graph_holds_for_test()
             .lock()
@@ -1370,13 +1417,15 @@ impl Checkout {
             started_from,
             &claimed,
             growth,
-            ColdBuildLog::new(build_started, cause, graph_built),
+            ColdBuildLog::new(build_started, course.after_refresh, graph_built),
+            course.previous.take(),
+            &course.damaged,
             attempt,
         );
         if let Err(error) = &result {
             claimed.ended(error);
         }
-        result
+        result.map(|report| BuildStep::Done(report.into()))
     }
 
     /// The cold build [`Self::build_inner`] runs in the workspace it
@@ -1391,6 +1440,8 @@ impl Checkout {
         claimed: &resume::Claimed,
         growth: Option<ColdGrowth>,
         log: ColdBuildLog,
+        previous: Option<Arc<Published>>,
+        damaged: &HashSet<SegmentId>,
         attempt: &mut DiskWrite<'_>,
     ) -> Result<BuildReport, DataError> {
         let started = Instant::now();
@@ -1654,7 +1705,7 @@ impl Checkout {
         }
         let snapshot = self.family.snapshot().map_err(DataError::store)?;
         report.shared =
-            self.leave_out_shared(&snapshot, &mut collected.text, Some(&mut sections))?;
+            self.leave_out_shared(&snapshot, damaged, &mut collected.text, Some(&mut sections))?;
         #[cfg(feature = "test-hooks")]
         super::refresh_probe::stage("write");
         resume::kill_point("stage.write");
@@ -1694,7 +1745,7 @@ impl Checkout {
         #[cfg(any(test, feature = "test-support"))]
         crate::disk_full::inject_for_test(self.family.dir(), "publish")
             .map_err(DataError::store)?;
-        let earlier = self.previous_for_keep(started_from.as_ref());
+        let earlier = previous.or_else(|| self.previous_for_keep(started_from.as_ref()));
         attempt.publish(
             &mut session,
             &Publication {
@@ -1750,187 +1801,6 @@ impl Checkout {
             .map_err(DataError::Store)?;
         log.completed(&self.root, graph_published, &report);
         Ok(report)
-    }
-
-    /// Builds a checkout with nothing published from the publication of
-    /// another checkout of the family, the one whose files differ least
-    /// from this one's, the way an edit is processed. That checkout's state
-    /// is published for this one as it stands, naming this checkout's root;
-    /// the files that differ from it are read and recorded as changes, as a
-    /// bind records what changed while nothing watched; the call graph is
-    /// resolved again for them and every file their changes reach; and the
-    /// changes are published. A worktree made from another checkout differs
-    /// from it in a handful of files, and every new one used to read and
-    /// parse every file and resolve the whole call graph again (15 to 60 s
-    /// on 6 to 8 cores for a large repository), only for its build to find
-    /// nearly every unit already stored.
-    ///
-    /// Every input the call graph records is keyed by a path inside the
-    /// checkout: a symlink is recorded by its target's bytes, which differ
-    /// when a link leaves the checkout for another folder, and resolution
-    /// never follows a link out of the checkout. So two checkouts whose
-    /// files are the same resolve the same wherever their folders are, and
-    /// the paths that differ are all the changes there are.
-    ///
-    /// Every file is read once to learn its content, and none is parsed.
-    /// `None` when no other checkout has a call graph published, when more
-    /// than a quarter of the paths differ from the closest one (a cold
-    /// build then costs about as much), or when that checkout publishes
-    /// again first, since its new publication may retire what the state
-    /// read here names; the caller then builds cold.
-    fn start_from_sibling(
-        &self,
-        build_started: Instant,
-        attempt: &mut DiskWrite<'_>,
-    ) -> Result<Option<BuildReport>, DataError> {
-        let snapshot = self.family.snapshot().map_err(DataError::store)?;
-        if snapshot.manifest().checkout(self.checkout).is_some() {
-            return Ok(None);
-        }
-        let mut siblings = Vec::new();
-        for state_ref in snapshot.manifest().checkouts() {
-            if state_ref.checkout == self.checkout {
-                continue;
-            }
-            match snapshot.checkout_state(state_ref.checkout) {
-                Ok(Some(state))
-                    if state.has_fragments_for(&super::content::graph_version(&state))
-                        && !state.root().is_some_and(folder_is_gone) =>
-                {
-                    siblings.push((*state_ref, state));
-                }
-                Ok(_) => {}
-                // One this build cannot read is no place to start from.
-                Err(error) if error.is_unusable_file() => {}
-                Err(error) => return Err(DataError::store(error)),
-            }
-        }
-        drop(snapshot);
-        if siblings.is_empty() {
-            return Ok(None);
-        }
-        checkpoint()?;
-        let started = Instant::now();
-        let scanned = scan(&self.root, &self.layer.policy, None, &ContentOnly)
-            .map_err(|error| DataError::Scan(error.to_string()))?;
-        let Some((sibling_ref, sibling, differing)) = siblings
-            .into_iter()
-            .map(|(state_ref, state)| {
-                let differing = changed_members(&state, &scanned.state).len();
-                (state_ref, state, differing)
-            })
-            .min_by_key(|(_, _, differing)| *differing)
-        else {
-            return Ok(None);
-        };
-        let paths = scanned.state.paths().len().max(sibling.paths().len());
-        if differing * 4 > paths {
-            return Ok(None);
-        }
-        // The sibling's records, with this checkout's stat for each path
-        // whose member is the same, so serving the state reads only the
-        // files that differ. Another file's stat never proves a file
-        // unchanged: it names another file id.
-        let records = sibling
-            .paths()
-            .iter()
-            .map(|record| match scanned.state.get(record.path.as_slice()) {
-                Some(now) if same_member(record, now) => PathRecord {
-                    stat: now.stat,
-                    ..record.clone()
-                },
-                _ => record.clone(),
-            })
-            .collect::<Vec<_>>();
-        let fragments = (0..records.len())
-            .map(|index| sibling.fragment(index))
-            .collect();
-        let gaps = sibling
-            .skipped_parses()
-            .iter()
-            .filter(|(path, _)| {
-                scanned.state.get(path).is_some_and(|record| {
-                    sibling
-                        .get(path)
-                        .is_some_and(|before| same_member(before, record))
-                })
-            })
-            .map(|(path, reason)| (path.clone(), reason.clone()))
-            .collect();
-        let start =
-            CheckoutState::new(scanned.state.git.clone(), scanned.state.conversion, records)
-                .map_err(DataError::store)?
-                .with_root_of(&scanned.state)
-                .with_skipped_parses(gaps)
-                .map_err(DataError::store)?
-                .with_fragments_for(fragments, &super::content::graph_version(&sibling))
-                .map_err(DataError::store)?;
-        let scan_ms = elapsed_ms(started);
-        checkpoint()?;
-
-        let mut session = self.writer()?;
-        if session.base().checkout(self.checkout).is_some() {
-            // Another process published this checkout meanwhile: serve that.
-            drop(session);
-            self.adopt_newest()?;
-            return Ok(Some(BuildReport {
-                superseded: true,
-                ..BuildReport::default()
-            }));
-        }
-        if session.base().checkout(sibling_ref.checkout) != Some(&sibling_ref) {
-            return Ok(None);
-        }
-        let written = session
-            .write_checkout_state(self.checkout, &start)
-            .map_err(DataError::store)?;
-        attempt.publish(
-            &mut session,
-            &Publication {
-                states: vec![written],
-                ..Publication::default()
-            },
-        )?;
-        drop(session);
-        // Served as a bind serves a publication: what differs from it on
-        // disk is recorded as changes, and text queries read those at once.
-        self.adopt_newest()?;
-        attempt.next_phase()?;
-        let text_ready_ms = elapsed_ms(build_started);
-        checkpoint()?;
-        let started = Instant::now();
-        let update = self.refresh_callgraph_as(Some(attempt))?;
-        log::debug!("sibling callgraph update: {update:?}");
-        attempt.next_phase()?;
-        let resolve_ms = elapsed_ms(started);
-        let started = Instant::now();
-        #[cfg(feature = "test-hooks")]
-        super::refresh_probe::stage("publication");
-        let delta = self.publish_changes_as(true, attempt)?;
-        let publish_ms = elapsed_ms(started);
-        let segment_bytes = self
-            .family
-            .snapshot()
-            .map_err(DataError::store)?
-            .manifest()
-            .segments()
-            .iter()
-            .map(|entry| entry.len)
-            .sum();
-        Ok(Some(BuildReport {
-            files: start.paths().len(),
-            started_from_sibling: Some(differing),
-            shared: delta.as_ref().map(|delta| delta.shared).unwrap_or_default(),
-            text_units: delta.as_ref().map_or(0, |delta| delta.text_units),
-            scan_ms,
-            resolve_ms,
-            publish_ms,
-            text_ready_ms: Some(text_ready_ms),
-            segment_bytes,
-            retired_segments: delta.as_ref().map_or(0, |delta| delta.retired_segments),
-            retired_checkouts: delta.as_ref().map_or(0, |delta| delta.retired_checkouts),
-            ..BuildReport::default()
-        }))
     }
 
     /// Waits up to [`WRITER_WAIT`] for the store's writer. The store refuses it before
@@ -2035,7 +1905,8 @@ impl Checkout {
             return Ok(false);
         }
         let snapshot = self.family.snapshot().map_err(DataError::store)?;
-        report.shared = self.leave_out_shared(&snapshot, &mut collected.text, None)?;
+        report.shared =
+            self.leave_out_shared(&snapshot, &HashSet::new(), &mut collected.text, None)?;
         let mut pending = session.create_segment().map_err(DataError::store)?;
         collected.text.write(pending.writer())?;
         let segment = session.finish_segment(pending).map_err(DataError::store)?;
@@ -2162,10 +2033,12 @@ impl Checkout {
     /// each waiting on the other to fold it, which neither ever did. A unit
     /// a sibling's segment holds but no other checkout reads is written
     /// again too, so a build never keeps a segment alive that only it reads.
-    /// Leaves nothing out when another checkout's state cannot be read.
+    /// Leaves nothing out when another checkout's state cannot be read, and
+    /// nothing that would be read from one of the `damaged` segments.
     fn leave_out_shared(
         &self,
         snapshot: &Snapshot,
+        damaged: &HashSet<SegmentId>,
         text: &mut TextBuild,
         mut sections: Option<&mut super::graph_store::SectionsWriter<'_>>,
     ) -> Result<SharedUnits, DataError> {
@@ -2192,7 +2065,9 @@ impl Checkout {
                 },
             );
         }
-        let kept = fold::shared_holders(&read, units.into_iter().chain(fragments));
+        let mut kept = fold::shared_holders(&read, units.into_iter().chain(fragments));
+        let entries = snapshot.manifest().segments();
+        kept.retain(|holder| !damaged.contains(&entries[*holder].id));
         let before = text.len();
         text.retain(|key| {
             !read
@@ -2218,7 +2093,7 @@ impl Checkout {
 
     /// [`Self::publish_changes`]; `by_build` when the build running now
     /// publishes them itself, having started from another checkout's state
-    /// ([`Self::start_from_sibling`]).
+    /// (see [`sibling`]).
     fn publish_changes_as(
         &self,
         by_build: bool,
@@ -2259,29 +2134,7 @@ impl Checkout {
             {
                 return Ok(None);
             }
-            let mut files = engine
-                .refreshed
-                .replaced
-                .keys()
-                .cloned()
-                .collect::<BTreeSet<_>>();
-            files.extend(engine.live.refiled());
-            // Each file's resolution encoded, decoded again one at a time as
-            // its fragment is written, so publishing never holds every
-            // re-resolved file decoded at once.
-            let parses = &engine.live.inputs.parses;
-            let resolved = files
-                .iter()
-                .filter_map(|file| {
-                    let key = parses.key(file)?;
-                    engine
-                        .live
-                        .resolved
-                        .encoded(file, &key)
-                        .map(|resolution| (file.clone(), resolution))
-                })
-                .collect::<BTreeMap<_, _>>();
-            (engine.live.inputs.clone(), resolved)
+            (engine.live.inputs.clone(), engine.refreshed_fragments())
         };
         // The changed contents' records, already encoded, and their text,
         // each content once.
@@ -2341,6 +2194,44 @@ impl Checkout {
             })
             .collect::<HashMap<_, _>>();
 
+        // The sections are made before the store's writer is taken: every
+        // checkout of the repository waits for it, and a broad refresh leaves
+        // thousands of files. The content sections hold exactly the changed
+        // records: every changed parsed file is resolved again, so its
+        // fragment is written here, and every changed configuration file is
+        // one of the state's.
+        #[cfg(test)]
+        publication_tests::next_phase(&mut phase, "fragments");
+        let no_records = HashMap::new();
+        let mut sections = SectionsWriter::new(&inputs.state, &no_records, false, Some(records));
+        for (file, refreshed) in &resolved {
+            sections.add_refreshed(&inputs, file, refreshed)?;
+        }
+        // Input terms can read other files' stored parses. Any failed
+        // stored read must reject publication, not commit incomplete facts.
+        let failures = published.graph.failures();
+        if !failures.is_empty() {
+            return Err(DataError::Damaged(format!(
+                "reading the stored call graph failed: {}",
+                failures.join("; ")
+            )));
+        }
+
+        // What another checkout already reads stays where it reads it from,
+        // as a build leaves it. Written again here, it would be newest in
+        // this segment, and that checkout would read it from here; once
+        // this checkout edited it away, the other one would keep this
+        // segment in the store alone, without ever counting it as its own.
+        #[cfg(test)]
+        publication_tests::next_phase(&mut phase, "reuse");
+        let mut snapshot = self.family.snapshot().map_err(DataError::store)?;
+        let mut others = self.other_readers(&snapshot)?;
+        #[cfg(test)]
+        publication_tests::next_phase(&mut phase, "pack");
+        others.pack_unread(&mut sections);
+
+        #[cfg(test)]
+        publication_tests::next_phase(&mut phase, "writer");
         let bound = self.bound_states();
         let mut session = self.writer()?;
         let started_from = published
@@ -2355,54 +2246,28 @@ impl Checkout {
             self.adopt_newest()?;
             return Ok(None);
         }
-        let snapshot = self.family.snapshot().map_err(DataError::store)?;
-        // What another checkout already reads stays where it reads it from,
-        // as a build leaves it. Written again here, it would be newest in
-        // this segment, and that checkout would read it from here; once
-        // this checkout edited it away, the other one would keep this
-        // segment in the store alone, without ever counting it as its own.
         #[cfg(test)]
-        publication_tests::next_phase(&mut phase, "reuse");
-        let others = self.other_readers(&snapshot)?;
+        publication_tests::next_phase(&mut phase, "write");
+        if session.base().generation() != snapshot.generation() {
+            // Another checkout published meanwhile, and may read other units.
+            snapshot = self.family.snapshot().map_err(DataError::store)?;
+            others = self.other_readers(&snapshot)?;
+        }
         let mut shared = others.units().map_or_else(SharedUnits::default, |read| {
             read.leave_out(Some(&mut text_units), None, |_| true)
         });
-        #[cfg(test)]
-        publication_tests::next_phase(&mut phase, "write");
         let mut pending = session.create_segment().map_err(DataError::store)?;
         text_units
             .write(pending.writer())
             .map_err(DataError::store)?;
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "sections");
-        let fragments = {
-            // As `write_sections` writes them, from each file's resolution
-            // decoded in turn. The content sections hold exactly the changed
-            // records: every changed parsed file is resolved again, so its
-            // fragment is written here, and every changed configuration
-            // file is one of the state's.
-            let no_records = HashMap::new();
-            let mut sections =
-                SectionsWriter::new(&inputs.state, &no_records, false, Some(records));
-            for (file, resolution) in &resolved {
-                sections.add(&inputs, file, &resolution.decode(file))?;
-            }
-            // Input terms can read other files' stored parses. Any failed
-            // stored read must reject publication, not commit incomplete facts.
-            let failures = published.graph.failures();
-            if !failures.is_empty() {
-                return Err(DataError::Damaged(format!(
-                    "reading the stored call graph failed: {}",
-                    failures.join("; ")
-                )));
-            }
-            if let Some(read) = others.units() {
-                let left = read.leave_out(None, Some(&mut sections), |_| true);
-                shared.records = left.records;
-                shared.fragments = left.fragments;
-            }
-            sections.finish(pending.writer(), None)?
-        };
+        if let Some(read) = others.units() {
+            let left = read.leave_out(None, Some(&mut sections), |_| true);
+            shared.records = left.records;
+            shared.fragments = left.fragments;
+        }
+        let fragments = sections.finish(pending.writer(), None)?;
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "state");
         let segment = session.finish_segment(pending).map_err(DataError::store)?;
@@ -4388,7 +4253,11 @@ impl aft_store::heap::HeapBytes for PathTextMemo {
     }
 }
 
-aft_store::heap_bytes_of_fields!(RefreshedFile { resolution, parse });
+aft_store::heap_bytes_of_fields!(RefreshedFile {
+    resolution,
+    parse,
+    filed
+});
 aft_store::heap_bytes_of_fields!(ChangeContent { source, extracted });
 aft_store::heap_bytes_of_fields!(RecordedSource {
     path,
@@ -5080,8 +4949,10 @@ fn wait_while_publication_held_for_test(root: &Path) {
 #[cfg(test)]
 impl Checkout {
     /// Corrupts a stored parse after a refresh, without recording its failure
-    /// until publication reads it. The fixture must use a one-block cache and
-    /// enough symbol metadata to evict the old cached body.
+    /// until publication reads it: it has to build this file's fragment
+    /// again, as after an edit that moved the paths the file's reads consult.
+    /// The fixture must use a one-block cache and enough symbol metadata to
+    /// evict the old cached body.
     pub(crate) fn damage_stored_parse_for_test(&self, file: &str) {
         use aft_store::content::ContentSegment;
         use aft_store::segment::{KeySpace, SectionId};
@@ -5089,7 +4960,7 @@ impl Checkout {
         {
             let mut slot = self.engine.lock().unwrap();
             let engine = slot.as_mut().unwrap();
-            assert!(engine.refreshed.replaced.contains_key(file));
+            engine.refreshed.replaced.get_mut(file).unwrap().filed = None;
             engine.live.inputs.parses.release_decoded();
             assert_eq!(engine.live.inputs.parses.decoded_count(), 0);
         }
@@ -6051,12 +5922,14 @@ pub fn other() { callee(); }
         drop(old);
         let other =
             Checkout::bind(Arc::clone(&layer), store.path(), family(), sibling.path()).unwrap();
-        assert!(other
-            .disk_write_attempt(WriteClass::Large, |attempt| {
-                other.start_from_sibling(Instant::now(), attempt)
-            })
-            .unwrap()
-            .is_none());
+        assert!(matches!(
+            other
+                .disk_write_attempt(WriteClass::Large, |attempt| {
+                    other.start_from_sibling(Instant::now(), &mut BuildCourse::build(), attempt)
+                })
+                .unwrap(),
+            SiblingStart::Nowhere
+        ));
         other.publish_text_first().unwrap();
         other.build().unwrap();
         // The new records coexist with the old fragments in one family.

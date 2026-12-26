@@ -231,7 +231,8 @@ where
     let watched_root = root_path.clone();
     let check_config_on_attach = ctx.config_live().project_config_attach_check();
     let filter_config = WatcherFilterConfig::new(root_path.clone(), ctx.git_common_dir())
-        .with_config_reload_signal(ctx.config_live().signal());
+        .with_config_reload_signal(ctx.config_live().signal())
+        .with_root_checked_by_daemon(ctx.is_daemon_mode());
     let shared_gitignore = ctx.shared_gitignore();
     let gitignore_generation = ctx.gitignore_generation();
     let session_id_for_bg = log_ctx::current_session();
@@ -366,6 +367,8 @@ pub(super) fn prepare_project_watcher(
     if ctx.root_too_broad() || file_watcher_disabled_for_test() {
         return None;
     }
+    // Every caller runs off the daemon's frame loop, so the walk may run here.
+    ctx.reload_given_up_ignore_rules();
     let mut extra_watch_paths = external_ignore_watch_paths(ctx, root_path);
     // Watch `<root>/.cortexkit/` directly as well, so an edit to the project
     // config file is seen even when the project ignores `.cortexkit` (the

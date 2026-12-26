@@ -128,18 +128,23 @@ pub fn key_overlaps_placeholder(key: &[u8], placeholder: &[u8]) -> bool {
 
 /// Encode `key` for `location`, or explain why the location cannot carry it.
 ///
+/// `scheme` is what the request wrote before its placeholder in the
+/// `Authorization` value, from [`crate::location::bearer_scheme`]. It goes out
+/// before the key at [`Location::Bearer`] and is ignored everywhere else.
+///
 /// `json_escape` marks the S1 JSON form used by the scrubber; callers that
 /// substitute into a JSON body use [`Location::Json`] instead.
 pub fn encode_for_location(
     key: &[u8],
     label: &str,
     location: &Location,
+    scheme: &[u8],
 ) -> Result<Vec<u8>, MaterialRefusal> {
     check_admissible(key, label, location)?;
     Ok(match location {
         Location::Bearer => {
-            let mut out = Vec::with_capacity(7 + key.len());
-            out.extend_from_slice(b"Bearer ");
+            let mut out = Vec::with_capacity(scheme.len() + key.len());
+            out.extend_from_slice(scheme);
             out.extend_from_slice(key);
             out
         }

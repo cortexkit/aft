@@ -9,8 +9,28 @@ use tokio::time::Instant;
 use crate::context::App;
 use crate::db::display_records;
 
+/// Accepted wakes collected before they are written together.
+const ACKNOWLEDGED_TOGETHER: usize = 64;
+/// How long an accepted wake may wait for others. If AFT dies meanwhile, its
+/// record stays for a day instead of ten minutes.
+const ACKNOWLEDGED_WITHIN: Duration = Duration::from_secs(1);
+/// How long a stopping AFT may wait for the database.
+const STOP_WAIT: Duration = Duration::from_millis(250);
+
+/// Wakes that the bus accepted and the database doesn't show yet.
+#[derive(Default)]
+struct Accepted {
+    /// When the bus accepted each wake, in Unix milliseconds.
+    wakes: HashMap<String, i64>,
+    /// When the oldest one started to wait.
+    since: Option<Instant>,
+    /// Set once AFT stops: nothing would write a collected one any more.
+    stopped: bool,
+}
+
 pub(super) struct Store {
     app: Arc<App>,
+    accepted: Arc<parking_lot::Mutex<Accepted>>,
     database: PathBuf,
     pending_awaited: Arc<AtomicUsize>,
     deferred_awaited: parking_lot::Mutex<HashMap<String, (Instant, Duration)>>,
@@ -20,6 +40,7 @@ impl Store {
     pub(super) fn new(app: Arc<App>, database: PathBuf) -> Self {
         Self {
             app,
+            accepted: Default::default(),
             database,
             pending_awaited: Default::default(),
             deferred_awaited: Default::default(),
@@ -30,25 +51,87 @@ impl Store {
         &self,
         action: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, &'static str> {
-        let app = self.app.clone();
-        let database = self.database.clone();
-        tokio::task::spawn_blocking(move || {
-            let db = app.open_db(&database).map_err(|_| "display_store_open")?;
-            let conn = db.lock().map_err(|_| "display_store_poisoned")?;
-            action(&conn).map_err(|_| "display_store_query")
-        })
-        .await
-        .map_err(|_| "display_store_worker")?
+        run(self.app.clone(), self.database.clone(), action).await
     }
 
     pub(super) async fn persist(&self, id: String, bytes: Vec<u8>) -> Result<bool, &'static str> {
-        self.run(move |conn| display_records::persist(conn, &id, &bytes, display_records::now_ms()))
-            .await
+        let accepted = self.accepted.clone();
+        self.run(move |conn| {
+            let stored = display_records::persist(conn, &id, &bytes, display_records::now_ms())?;
+            if stored {
+                // The record now waits for a new wake. An older one must not
+                // shorten that wait. Both happen while this job holds the
+                // connection, so no write of collected wakes comes between.
+                accepted.lock().wakes.remove(&id);
+            }
+            Ok(stored)
+        })
+        .await
     }
 
+    /// Note that the bus accepted a record's wake. It reaches the database
+    /// together with others, at the latest after [`ACKNOWLEDGED_WITHIN`].
     pub(super) async fn acknowledged(&self, id: String) -> Result<(), &'static str> {
-        self.run(move |conn| display_records::acknowledged(conn, &id, display_records::now_ms()))
-            .await
+        let (first, due) = {
+            let mut accepted = self.accepted.lock();
+            // A pending notice is published again until the database shows its
+            // wake as accepted.
+            let at_once =
+                accepted.stopped || id.starts_with(display_records::AWAITED_NOTICE_PREFIX);
+            accepted.wakes.insert(id, display_records::now_ms());
+            let first = accepted.since.is_none();
+            let since = *accepted.since.get_or_insert_with(Instant::now);
+            // The timer below ends with the runtime it was started on. After
+            // that, the next wake writes the ones left behind.
+            let due = at_once
+                || accepted.wakes.len() >= ACKNOWLEDGED_TOGETHER
+                || since.elapsed() >= ACKNOWLEDGED_WITHIN;
+            (first, due)
+        };
+        if due {
+            return self.write_accepted().await;
+        }
+        if first {
+            let (app, database) = (self.app.clone(), self.database.clone());
+            let accepted = self.accepted.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(ACKNOWLEDGED_WITHIN).await;
+                if let Err(code) = run(app, database, |conn| write_accepted(conn, accepted)).await {
+                    log::warn!("display wakes stay unacknowledged until the next one: {code}");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    async fn write_accepted(&self) -> Result<(), &'static str> {
+        let accepted = self.accepted.clone();
+        self.run(move |conn| write_accepted(conn, accepted)).await
+    }
+
+    /// Write the collected wakes before the process ends. Blocks for at most
+    /// about [`STOP_WAIT`].
+    pub(super) fn stop(&self) {
+        let wakes = {
+            let mut accepted = self.accepted.lock();
+            accepted.stopped = true;
+            accepted.since = None;
+            std::mem::take(&mut accepted.wakes)
+        };
+        if wakes.is_empty() {
+            return;
+        }
+        let written = self
+            .app
+            .open_db(&self.database)
+            .map_err(|error| error.to_string())
+            .and_then(|db| display_records::acknowledged_at_stop(&db, &wakes, STOP_WAIT));
+        if let Err(error) = written {
+            log::warn!(
+                "{} accepted display wake(s) not written at stop: {error}",
+                wakes.len()
+            );
+        }
     }
 
     pub(super) async fn prepare_awaited_notice(
@@ -174,4 +257,45 @@ impl Store {
             }
         }
     }
+}
+
+async fn run<T: Send + 'static>(
+    app: Arc<App>,
+    database: PathBuf,
+    action: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+) -> Result<T, &'static str> {
+    tokio::task::spawn_blocking(move || {
+        let db = app.open_db(&database).map_err(|_| "display_store_open")?;
+        let conn = db.lock().map_err(|_| "display_store_poisoned")?;
+        action(&conn).map_err(|_| "display_store_query")
+    })
+    .await
+    .map_err(|_| "display_store_worker")?
+}
+
+/// Take the collected wakes only now, with the connection in hand: a job that
+/// never runs loses none, and a failed write puts them back.
+fn write_accepted(
+    conn: &rusqlite::Connection,
+    accepted: Arc<parking_lot::Mutex<Accepted>>,
+) -> rusqlite::Result<()> {
+    let (wakes, since) = {
+        let mut accepted = accepted.lock();
+        (std::mem::take(&mut accepted.wakes), accepted.since.take())
+    };
+    if wakes.is_empty() {
+        return Ok(());
+    }
+    let written = display_records::acknowledged_together(
+        conn,
+        wakes.iter().map(|(id, at)| (id.as_str(), *at)),
+    );
+    if written.is_err() {
+        let mut accepted = accepted.lock();
+        accepted.since = since;
+        for (id, at) in wakes {
+            accepted.wakes.entry(id).or_insert(at);
+        }
+    }
+    written
 }

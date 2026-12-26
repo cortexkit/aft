@@ -19,6 +19,9 @@ CRATES = ("aft-base", "aft-db", "aft-parse", *PACKAGED_CRATES)
 lexer = runpy.run_path(str(ROOT / "scripts/check-file-sizes.py"))
 tokens, group_end = lexer["tokens"], lexer["group_end"]
 CLOSING = {"(": ")", "[": "]", "{": "}"}
+# The Windows release builds this program first and puts it into AFT's own. The
+# feature that reads it is off by default, so the packaged crate builds without it.
+RELEASE_INPUT = 'env!("AFT_WINDOWS_LAUNCHER")'
 
 
 def requires_test(predicate: list[str]) -> bool:
@@ -171,6 +174,8 @@ def violations(crate: Path, path: Path, source: str) -> list[str]:
             end = group_end(items, start, words[start], CLOSING[words[start]]) - 1
             if words[end - 1] == ",":
                 end -= 1
+            if source[items[start + 1].start:items[end - 1].end] == RELEASE_INPUT:
+                continue
             findings.append(inspect(index, word + "!", list(range(start + 1, end)), lambda: [path.parent]))
     for index in path_attrs:
         findings.append(inspect(index, "#[path]", [index], lambda: path_dirs(index)))
@@ -245,6 +250,10 @@ class SourcePathTests(unittest.TestCase):
         findings = self.check('const S: &str = include_str!(concat!("..", "/outside.txt"));')
         self.assertEqual(len(findings), 1)
         self.assertIn("expected one literal path inside the crate", findings[0])
+
+    def test_only_the_named_release_input_comes_from_the_environment(self):
+        self.assertEqual(self.check('const B: &[u8] = include_bytes!(env!("AFT_WINDOWS_LAUNCHER"));'), [])
+        self.assertEqual(len(self.check('const B: &[u8] = include_bytes!(env!("ANOTHER_FILE"));')), 1)
 
     def test_listed_crates_check_packaged_sources_but_not_excluded_test_fixtures(self):
         scratch = ROOT / "target/scratch"

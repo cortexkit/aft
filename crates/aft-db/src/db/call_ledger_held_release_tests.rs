@@ -62,6 +62,97 @@ fn held_release_target_reads_a_running_bash_hold_only_in_its_own_scope() {
     );
 }
 
+/// Which routes speak for a call recorded under epoch 7 of `reserved:core`'s scope.
+pub(super) fn scope_cases() -> [(&'static str, ScopeIdentity, bool); 5] {
+    let at = |scope_epoch| ScopeIdentity {
+        scope_epoch,
+        ..scope("reserved:core")
+    };
+    [
+        ("same epoch", at(7), true),
+        ("newer epoch", at(9), true),
+        ("older epoch", at(6), false),
+        (
+            "other ref",
+            ScopeIdentity {
+                scope_ref: "another-ref".into(),
+                ..at(9)
+            },
+            false,
+        ),
+        (
+            "other owner",
+            ScopeIdentity {
+                owner: "reserved:other".into(),
+                ..at(9)
+            },
+            false,
+        ),
+    ]
+}
+
+#[test]
+fn held_release_accepts_the_calls_epoch_or_a_newer_one_of_the_same_scope() {
+    for (case, route, accepted) in scope_cases() {
+        for watch in [false, true] {
+            let conn = database();
+            let call = key("reserved:broca");
+            let recorded = ScopeIdentity {
+                scope_epoch: 7,
+                ..scope("reserved:core")
+            };
+            let target = if watch {
+                admit(
+                    &conn,
+                    &call,
+                    "digest",
+                    Some(&recorded),
+                    State::DispatchStarted,
+                )
+                .unwrap();
+                set_frame(
+                    &conn,
+                    &call,
+                    &json!({"held": {"reason": "running"}, "_aft_restart_watch": {"params": {"task_id": TASK}}}),
+                );
+                HeldReleaseTarget::Watch(TASK.into())
+            } else {
+                held_bash(&conn, &call, &recorded);
+                bash_target()
+            };
+            let release = |call: &Key| {
+                release_held(
+                    &conn,
+                    call,
+                    &route,
+                    &target,
+                    &released_frame(),
+                    None,
+                    |_| Ok(()),
+                )
+                .unwrap()
+            };
+            assert!(
+                !release(&key("reserved:thalamus")),
+                "{case}: another carrier"
+            );
+            assert_eq!(
+                held_release_target(&conn, &call, &route).unwrap().as_ref(),
+                accepted.then_some(&target),
+                "{case}"
+            );
+            assert_eq!(release(&call), accepted, "{case}");
+            let row = get(&conn, &call).unwrap().unwrap();
+            assert_eq!(row.state == State::Settled, accepted, "{case}");
+            assert_eq!(
+                row.scope,
+                Some(recorded),
+                "{case}: the recorded scope stays"
+            );
+        }
+    }
+}
+
 #[test]
 fn held_release_target_classifies_watch_and_unsupported_holds() {
     let conn = database();

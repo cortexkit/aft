@@ -23,8 +23,8 @@ use reqwest::header::{
 use reqwest::redirect::Policy;
 use secret_rules::audit::{AuditReason, AuditRecordV1, Decision};
 use secret_rules::location::{
-    evaluate_request_with_connect, location_kind_token, LabelOutcome, LabelRule, Location,
-    RequestView,
+    can_be_filled, evaluate_request_with_connect, location_kind_token, LabelOutcome, LabelRule,
+    Location, RequestView,
 };
 use secret_rules::material::{check_admissible, encode_for_location};
 use secret_rules::scrub::{MatcherSet, ScrubError, Scrubber};
@@ -1707,9 +1707,10 @@ aft_base::test_support_visibility! {
 /// evaluated as a new request.
 ///
 /// Returns the URL to send when a rule substitutes a key into this hop, or
-/// `None` to send `current` itself. A hop whose placeholder gets no key, from
-/// the vault or because it is plain HTTP, is refused. A released key whose location
-/// is elsewhere in the query leaves the placeholder as it is.
+/// `None` to send `current` itself, which names no key. A hop whose placeholder
+/// gets no key is refused: over plain HTTP or outside a whole query value
+/// without asking the vault, otherwise by its answer or because the released
+/// key belongs elsewhere.
 /// Only `query` rules substitute; another location refuses before any card or
 /// releasing retry. Each scanned label gets one audit record for the hop,
 /// and a hop whose records cannot be written is not sent.
@@ -1780,6 +1781,17 @@ fn secret_hop(
         path: String::from_utf8(normalized.wire).map_err(|_| refused(held, "malformed_path"))?,
     };
     let eligible: Vec<String> = secrets.labels.iter().filter(named).cloned().collect();
+    // Nobody is asked about a key that no place in this URL could take.
+    let request = RequestView::new(&target, Vec::new());
+    let misplaced: Vec<_> = eligible
+        .iter()
+        .filter(|label| !can_be_filled(&request, label))
+        .map(|label| (label, Cause::NoPlace))
+        .collect();
+    if !misplaced.is_empty() {
+        let _ = refused(held, "location_mismatch");
+        return Err(unfilled_refusal(misplaced, &authority.host, held));
+    }
     let answers = crate::secret::fetch::use_current_secret_labels(
         secrets.vault.clone(),
         &eligible,
@@ -1850,6 +1862,9 @@ fn secret_hop(
     if let Some(refusal) = plan.refusal {
         return Err(refused(&*held, refusal.reason()));
     }
+    if !plan.labels.iter().all(LabelOutcome::is_substituted) {
+        return Err(refused(&*held, "location_mismatch"));
+    }
 
     let query_start = path.len() + 1;
     let mut edits: Vec<(usize, usize, Zeroizing<Vec<u8>>)> = Vec::new();
@@ -1863,7 +1878,7 @@ fn secret_hop(
             let (Some(material), true) = (material, *byte_start >= query_start) else {
                 return Err(refused(&*held, "missing_material"));
             };
-            let encoded = encode_for_location(material.expose(), &rule.label, &rule.location)
+            let encoded = encode_for_location(material.expose(), &rule.label, &rule.location, b"")
                 .map_err(|_| refused(&*held, "material_not_admissible"))?;
             edits.push((
                 byte_start - query_start,

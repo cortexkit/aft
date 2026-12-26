@@ -428,6 +428,9 @@ pub(super) fn decode_reply(request: &WireRequest, value: &Value) -> Result<ReadR
                 // callers can stop retrying and see why.
                 if retryable {
                     ReadError::Retryable { code: code.into(), message: message.into() }
+                } else if outcome["code"] == "bot_permission_not_given" {
+                    // Its message says what is missing and who can give it.
+                    ReadError::Refused(format!("{code}: {message}"))
                 } else if transmission == "not_sent" {
                     let reason = outcome["code"]
                         .as_str()

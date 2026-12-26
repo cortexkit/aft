@@ -18,9 +18,7 @@ SPEC.loader.exec_module(workflow_gates)
 
 REVIEWED_ACTIONS = {
     "SethCohen/github-releases-to-discord": "24d166886aee4646d448c8a389ff9e1ebcab3682",
-    "Swatinem/rust-cache": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
     "taiki-e/install-action": "ab6895351a88b908e96a4697860d4ffea5e57dbe",
-    "mozilla-actions/sccache-action": "fc920bf0ec8de6ee65d409111f7ec508035751ba",
 }
 
 

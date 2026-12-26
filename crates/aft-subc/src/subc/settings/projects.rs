@@ -143,8 +143,7 @@ impl Project {
             }
         };
         self.registered.store(true, Ordering::Release);
-        if matches!(&*current, ViewState::Project { view, .. } if next.generation < view.generation)
-        {
+        if matches!(&*current, ViewState::Project { view, .. } if superseded(&next, view)) {
             return Ok(Fetched::Answered);
         }
         match project_tier(&self.schema, &next) {
