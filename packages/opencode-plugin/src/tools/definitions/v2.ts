@@ -343,14 +343,38 @@ const argumentMetadata = tool.schema.registry<Record<string, unknown>>();
 argumentMetadata.get = ((schema: { meta?: () => Record<string, unknown> | undefined }) =>
   schema.meta?.()) as typeof argumentMetadata.get;
 
-function assertV2Contract(name: string, input: ReturnType<typeof tool.schema.object>): void {
+/** The optional numbers of a tool's arguments that must be above 0. */
+function optionalAboveZero(schema: ReturnType<typeof assertV2Contract>): string[] {
+  return Object.entries(schema.properties ?? {})
+    .filter(([key, property]) => {
+      if (typeof property !== "object" || schema.required?.includes(key)) return false;
+      return Number(property.minimum) > 0 || Number(property.exclusiveMinimum) >= 0;
+    })
+    .map(([key]) => key);
+}
+
+/**
+ * Some models send 0 for an optional number that they do not use. The tools and
+ * the engine read that as "not given" (see `coerceOptionalInt`), so the host's
+ * check of the arguments must not refuse it first.
+ */
+function withoutZeros(value: unknown, keys: readonly string[]): unknown {
+  if (typeof value !== "object" || value === null) return value;
+  const given = value as Record<string, unknown>;
+  if (!keys.some((key) => given[key] === 0)) return value;
+  return Object.fromEntries(
+    Object.entries(given).filter(([key, entry]) => entry !== 0 || !keys.includes(key)),
+  );
+}
+
+function assertV2Contract(name: string, input: ReturnType<typeof tool.schema.object>) {
   if (!V2_TOOL_NAME.test(name)) {
     throw new Error(
       `Invalid V2 tool name ${JSON.stringify(name)}; expected ${V2_TOOL_NAME.source}`,
     );
   }
 
-  const schema = tool.schema.toJSONSchema(input, { io: "input" }) as Record<string, unknown>;
+  const schema = tool.schema.toJSONSchema(input, { io: "input" });
   if (schema.type !== "object") {
     throw new Error(`V2 tool ${name} must have an object-rooted input schema`);
   }
@@ -359,6 +383,7 @@ function assertV2Contract(name: string, input: ReturnType<typeof tool.schema.obj
       throw new Error(`V2 tool ${name} input schema cannot use root ${keyword}`);
     }
   }
+  return schema;
 }
 
 /**
@@ -460,7 +485,8 @@ export function projectV2Tool(
   const hostName = v2HostToolName(name);
   const currentInput = () => {
     const input = tool.schema.object(projectArguments(name, definition));
-    assertV2Contract(hostName, input);
+    const zeroMeansAbsent = optionalAboveZero(assertV2Contract(hostName, input));
+    const { validate } = input["~standard"];
     const toJSONSchema = (
       io: "input" | "output",
       { target }: Parameters<ZodType["~standard"]["jsonSchema"]["input"]>[0],
@@ -477,10 +503,11 @@ export function projectV2Tool(
       });
     };
     // Let the host use our converter rather than traversing argument internals
-    // with a different Zod version. Keep the root schema and its validator intact.
+    // with a different Zod version. Keep the root schema.
     return Object.assign(input, {
       "~standard": {
         ...input["~standard"],
+        validate: (value: unknown) => validate(withoutZeros(value, zeroMeansAbsent)),
         jsonSchema: {
           input: (options) => toJSONSchema("input", options),
           output: (options) => toJSONSchema("output", options),
