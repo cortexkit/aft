@@ -289,6 +289,21 @@ pub struct ScopeIdentity {
     pub scope_epoch: u64,
 }
 
+impl ScopeIdentity {
+    /// Whether a route under this scope still speaks for a call recorded under
+    /// `recorded`: the same owner and ref, at the call's epoch or a newer one.
+    ///
+    /// When the owner changes a live scope, the daemon gives it a higher epoch
+    /// and refuses every route under the old one. The caller that made the
+    /// call then only has routes with the higher epoch. An older epoch never
+    /// qualifies: it belongs to a state of the scope that ended before the call.
+    pub fn continues(&self, recorded: &Self) -> bool {
+        self.owner == recorded.owner
+            && self.scope_ref == recorded.scope_ref
+            && self.scope_epoch >= recorded.scope_epoch
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Prepared,
@@ -700,7 +715,8 @@ pub enum HeldReleaseTarget {
     Unsupported,
 }
 
-/// A held reply belongs to a carrier and scope, not to the route that delivered it.
+/// A held reply belongs to a carrier and scope, not to the route that delivered
+/// it. `scope` is the asking route's, see [`ScopeIdentity::continues`].
 pub fn held_release_target(
     conn: &Connection,
     key: &Key,
@@ -718,7 +734,10 @@ fn open_release(
         return Ok(None);
     };
     if row.state == State::Settled
-        || row.scope.as_ref() != Some(scope)
+        || !row
+            .scope
+            .as_ref()
+            .is_some_and(|recorded| scope.continues(recorded))
         || row.withdraw_answer.is_some()
     {
         return Ok(None);

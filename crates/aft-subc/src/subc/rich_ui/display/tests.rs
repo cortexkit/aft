@@ -1893,6 +1893,7 @@ async fn display_read_restart_reopens_identical_frozen_bytes_and_preserves_reade
     .await
     .unwrap();
     writer.outbox.lock().reads.published(&id, true, now);
+    writer.store.stop();
     drop(writer);
     let reopened = crate::db::open(&path).unwrap();
     let ack: i64 = reopened
@@ -2108,6 +2109,91 @@ async fn display_read_protected_capacity_retries_past_eight_deferrals_then_annou
         crate::db::display_records::read(&conn, &id, crate::db::display_records::now_ms()).unwrap(),
         Some(bytes)
     );
+}
+
+/// The records whose accepted wake the database shows.
+fn acknowledged_records(path: &std::path::Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut select = conn
+        .prepare(
+            "SELECT record_id FROM display_records WHERE wake_acked_at_ms IS NOT NULL ORDER BY 1",
+        )
+        .unwrap();
+    let ids = select
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>();
+    ids.unwrap()
+}
+
+async fn announce_accepted(writer: &Writer, id: &str) {
+    announce_retained(writer, id.into(), b"frozen".to_vec(), async { Ok(()) })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepted_wakes_are_written_together_at_64_or_after_a_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let writer = test_writer(path.clone());
+    for index in 0..63 {
+        announce_accepted(&writer, &format!("record:{index}")).await;
+    }
+    assert!(acknowledged_records(&path).is_empty());
+    announce_accepted(&writer, "record:63").await;
+    assert_eq!(acknowledged_records(&path).len(), 64);
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    announce_accepted(&writer, "single").await;
+    assert_eq!(acknowledged_records(&path).len(), 64);
+    // Paused time moves on only while no database job runs, so the second
+    // sleep ends after the write that the first one started.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(acknowledged_records(&path).len(), 65);
+}
+
+/// A record announced again waits for its new wake. An acceptance collected
+/// for the earlier one must not shorten that.
+#[tokio::test(start_paused = true)]
+async fn a_collected_acceptance_is_dropped_when_the_record_is_announced_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let writer = test_writer(path.clone());
+    announce_accepted(&writer, "again").await;
+    announce_accepted(&writer, "once").await;
+    announce_retained(&writer, "again".into(), b"frozen".to_vec(), async {
+        Err("display_bus_timeout")
+    })
+    .await
+    .unwrap_err();
+    writer.store.stop();
+    assert_eq!(acknowledged_records(&path), ["once"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_writes_collected_acceptances_and_later_ones_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let writer = test_writer(path.clone());
+    announce_accepted(&writer, "a").await;
+    assert!(acknowledged_records(&path).is_empty());
+    writer.store.stop();
+    assert_eq!(acknowledged_records(&path), ["a"]);
+    announce_accepted(&writer, "b").await;
+    assert_eq!(acknowledged_records(&path), ["a", "b"]);
+}
+
+/// A notice is published again while the database shows its wake as pending.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_notice_is_written_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let writer = test_writer(path.clone());
+    let id = format!("{}x", crate::db::display_records::AWAITED_NOTICE_PREFIX);
+    announce_accepted(&writer, &id).await;
+    assert_eq!(acknowledged_records(&path), [id]);
 }
 
 #[tokio::test]

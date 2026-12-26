@@ -1482,3 +1482,19 @@ fn pending_output_and_manifest_metadata_share_the_byte_budget() {
     assert_eq!(consumer.resume_point().unwrap().last_seq, None);
     assert!(sink.stdout.is_empty());
 }
+
+#[test]
+fn only_the_runners_own_code_says_that_a_job_does_not_exist() {
+    let answer = |code: &str| {
+        let body =
+            serde_json::json!({ "code": code, "message": "job not recorded by this client" });
+        Error::Transport(subc_client_rs::CallError::Module(
+            serde_json::from_value(body).unwrap(),
+        ))
+    };
+    assert!(answer("motor_job_not_found").is_unknown_job());
+    // Older runners use the general code for this and for passing faults, so
+    // the message alone must not end the retrying.
+    assert!(!answer("exec_remote_error").is_unknown_job());
+    assert!(!answer("motor_unavailable").is_unknown_job());
+}

@@ -3,7 +3,8 @@
 //! A `bash` call with `runon` copies its folder to a build server once. An
 //! edit that lands after the copy is missing from the whole job, so such a call
 //! waits much longer than others for earlier calls that may change files. A job
-//! that still goes on before they finish says so in its answer.
+//! that still goes on before they finish says so in its answer. `program_job`
+//! adds the jobs that a Code Mode program starts.
 
 use super::*;
 use crate::bash_background::EarlierStepCall;
@@ -155,6 +156,7 @@ impl Registry {
                     .values()
                     .filter(|call| call.index == index && &call.step == key)
                     .find_map(|call| call.local_task.as_deref())
+                    .or_else(|| self.program_writer_task(key, index))
                 {
                     overtaken.started_locally(task_id);
                 }
@@ -185,15 +187,24 @@ impl Registry {
     }
 
     pub(super) fn local_shell_started(&mut self, request: Request, task_id: &str) {
+        self.writer_started_locally(request, task_id);
         let Some(call) = self.calls.get_mut(&request).filter(|call| !call.job) else {
             return;
         };
         call.local_task = Some(task_id.into());
-        for (step, record) in self.overtaken.values() {
-            for (_, overtaken) in record.calls.iter().filter(|(at, _)| *at == call.index) {
-                if step == &call.step {
-                    overtaken.started_locally(task_id);
-                }
+        let (index, step) = (call.index, call.step.clone());
+        self.overtaken_started_locally(index, task_id, |at| at == &step);
+    }
+
+    pub(super) fn overtaken_started_locally(
+        &self,
+        index: u32,
+        task_id: &str,
+        in_step: impl Fn(&StepKey) -> bool,
+    ) {
+        for (_, record) in self.overtaken.values().filter(|(step, _)| in_step(step)) {
+            for (_, overtaken) in record.calls.iter().filter(|(at, _)| *at == index) {
+                overtaken.started_locally(task_id);
             }
         }
     }

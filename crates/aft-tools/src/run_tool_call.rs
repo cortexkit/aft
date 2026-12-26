@@ -1654,6 +1654,58 @@ mod tests {
         );
     }
 
+    /// Between the first lost event and the recovery that follows the burst,
+    /// answers from the index say that they may miss changes.
+    #[test]
+    fn searches_during_a_burst_of_lost_events_are_not_complete() {
+        use crate::response_finalize::WATCHER_PENDING_NOTICE;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        ctx.set_harness(crate::harness::Harness::Opencode);
+        let ask = |tool: &str| {
+            let args = json!({"pattern": "needle", "query": "needle"});
+            let tool_ctx = ToolCallContext {
+                project_root: root.clone(),
+                request_id: format!("burst-{tool}"),
+                ..Default::default()
+            };
+            let ToolCallOutcome::Unary(result) = run_tool_call(
+                tool,
+                args.clone(),
+                &crate::subc_format::FormatContext::from_tool_call(tool, &args, &root),
+                &tool_ctx,
+                &ctx,
+                // The handler found nothing and takes that for complete.
+                &|request, _| {
+                    Response::success(request.id, json!({"text": "nothing", "complete": true}))
+                },
+                None,
+                None,
+            );
+            assert!(result.response.success, "{:?}", result.response);
+            (
+                result.response.data["complete"] == true,
+                result.text.contains(WATCHER_PENDING_NOTICE),
+            )
+        };
+        let counters = ctx.watcher_counters();
+        for tool in ["grep", "glob", "search"] {
+            assert_eq!(ask(tool), (true, false), "{tool}");
+            counters.begin_loss_burst();
+            assert_eq!(ask(tool), (false, true), "{tool}");
+            counters.end_loss_burst(true);
+            assert_eq!(ask(tool), (true, false), "{tool}");
+        }
+    }
+
     #[test]
     fn refusal_delivers_pending_notice_without_rewording() {
         use aft_base::pending_notices::{Notice, Target};

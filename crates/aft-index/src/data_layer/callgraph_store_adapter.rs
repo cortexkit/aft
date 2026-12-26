@@ -773,6 +773,37 @@ pub fn callers_result(
     include_tests: bool,
 ) -> StoreAdapterResult<StoreCallersResult> {
     let target = resolve_symbol_query(store, file, symbol)?;
+    let mut result = known_callers_of(store, &target, depth, include_tests)?;
+    let target = &target.representative;
+    let count = result.total_callers - result.hidden_test_callers;
+    if count == 0 {
+        result.unresolved_callers = unresolved_callers_named(store, target, include_tests)?;
+    }
+    result.incomplete = receiver_note(store, target, count, include_tests)?;
+    Ok(result)
+}
+
+/// The callers of `symbol` that [`callers_result`] lists, macro calls
+/// included, without its notes on calls that could not be resolved. For a
+/// symbol with no caller those notes read files across its whole language, so
+/// use this where they are not shown.
+pub fn known_callers(
+    store: &impl CallGraphRead,
+    file: &Path,
+    symbol: &str,
+    depth: usize,
+    include_tests: bool,
+) -> StoreAdapterResult<StoreCallersResult> {
+    let target = resolve_symbol_query(store, file, symbol)?;
+    known_callers_of(store, &target, depth, include_tests)
+}
+
+fn known_callers_of(
+    store: &impl CallGraphRead,
+    target: &ResolvedStoreSymbol,
+    depth: usize,
+    include_tests: bool,
+) -> StoreAdapterResult<StoreCallersResult> {
     let effective_depth = depth.max(1);
     let mut visited = HashMap::new();
     let mut sites = Vec::new();
@@ -891,7 +922,7 @@ pub fn callers_result(
     let MacroVia {
         entries: via_entries,
         capped: via_capped,
-    } = macro_via_entries(store, &target, include_tests, &listed, template_calls)?;
+    } = macro_via_entries(store, target, include_tests, &listed, template_calls)?;
     let via_count = via_entries.len();
     let unknown_macro_callers = via_entries
         .iter()
@@ -921,25 +952,14 @@ pub fn callers_result(
         )
     };
 
-    let unresolved_callers = if post_filter_count + via_count == 0 {
-        unresolved_callers_named(store, &target.representative, include_tests)?
-    } else {
-        None
-    };
-
     Ok(StoreCallersResult {
-        unresolved_callers,
+        unresolved_callers: None,
         callback_dependencies,
         callback_reference_label: (callback_dependencies > 0).then_some(CALLBACK_REFERENCE_LABEL),
         test_filter_note,
-        incomplete: receiver_note(
-            store,
-            &target.representative,
-            post_filter_count + via_count,
-            include_tests,
-        )?,
-        symbol: target.representative.symbol,
-        file: target.representative.file,
+        incomplete: None,
+        symbol: target.representative.symbol.clone(),
+        file: target.representative.file.clone(),
         callers: groups
             .into_iter()
             .map(|(file, callers)| StoreCallerGroup { file, callers })

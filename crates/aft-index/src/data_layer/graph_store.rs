@@ -20,15 +20,17 @@ use aft_store::content::{
     CallSymbols, ContentRecord, ContentSectionsBuilder, ContentSegment, RecordKey,
 };
 use aft_store::graph::{
-    FragmentKey, GraphSectionsBuilder, GraphSectionsSpill, GraphSegment, PackedFragment, TermKind,
+    FragmentKey, FragmentTerms, GraphSectionsBuilder, GraphSectionsSpill, GraphSegment,
+    PackedFragment, TermKind,
 };
 use aft_store::ids::Digest128;
 use aft_store::names::PathName;
 use aft_store::segment::{KnownSection, Segment, SegmentMeta, SegmentWriter};
 
-use super::callgraph::{CheckoutInputs, FileResolution};
+use super::callgraph::{CheckoutInputs, EncodedResolution, FileResolution};
 use super::checkout::DataError;
 use super::content::{blob_from_record, blob_reference};
+use super::overlay::EncodedSlice;
 use super::query::{symbol_keys, SliceSource};
 use super::slice::FileSlice;
 use crate::callgraph_store::fact_answers::FactQuestion;
@@ -96,8 +98,23 @@ pub(crate) fn fragment_key(
     FragmentKey::from_digest(Digest128::from_hash(&hasher.finalize()))
 }
 
+type CallgraphParse = crate::callgraph_store::join::ParseBlob;
 type Term<'r> = (TermKind, Cow<'r, [u8]>);
 type FactSubjects<'r> = HashMap<&'r FactQuestion, Vec<Vec<u8>>>;
+
+macro_rules! slice_span {
+    ($part:ident, $work:expr) => {{
+        #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+        {
+            use super::checkout::refresh_cost_measure::slice_measure;
+            slice_measure::span(&slice_measure::$part, || $work)
+        }
+        #[cfg(not(all(test, target_os = "linux", feature = "test-hooks")))]
+        {
+            $work
+        }
+    }};
+}
 
 /// The terms queries find a slice's fragment by.
 fn slice_terms(slice: &FileSlice) -> Vec<Term<'static>> {
@@ -125,10 +142,13 @@ fn slice_terms(slice: &FileSlice) -> Vec<Term<'static>> {
 /// The terms that file a resolution under what it recorded as its inputs,
 /// so an update finds the files a change can reach without reading every
 /// fragment. Each kind matches what the incremental engine keeps in memory
-/// for the same resolution. `subjects` memoises what each recorded read
-/// consulted, since many files record the same reads.
+/// for the same resolution. The method-call sites' input keys are read from
+/// `site_dependencies`, not from the resolution, whose own may be older.
+/// `subjects` memoises what each recorded read consulted, since many files
+/// record the same reads.
 fn input_terms<'r>(
     resolution: &'r FileResolution,
+    site_dependencies: &'r BTreeSet<String>,
     facts: &super::callgraph::CheckoutFacts<'_>,
     subjects: &mut FactSubjects<'r>,
     terms: &mut Vec<Term<'r>>,
@@ -157,8 +177,7 @@ fn input_terms<'r>(
     }
     // The resolution outlives the term writer, so its keys need not be copied.
     terms.extend(
-        resolution
-            .site_dependencies
+        site_dependencies
             .iter()
             .map(|key| (TermKind::SiteKey, Cow::Borrowed(key.as_bytes()))),
     );
@@ -193,7 +212,7 @@ fn input_terms<'r>(
 /// The terms that find a file by the methods it declares and, for Go, by
 /// the methods its interfaces require: what the method-call resolver looks
 /// files up by (see `callgraph::MethodCallInputs`).
-fn method_terms(parse: &crate::callgraph_store::join::ParseBlob) -> Vec<Term<'static>> {
+fn method_terms(parse: &CallgraphParse) -> Vec<Term<'static>> {
     let mut terms = Vec::new();
     for method in &parse.dispatch.methods {
         terms.push((TermKind::MethodName, method.name.as_bytes().to_vec().into()));
@@ -218,6 +237,99 @@ fn method_terms(parse: &crate::callgraph_store::join::ParseBlob) -> Vec<Term<'st
         }
     }
     terms
+}
+
+/// Every term `slice`'s fragment is filed under. `resolution` is what the slice
+/// was built from, with `site_dependencies` in place of its own.
+fn fragment_terms<'r>(
+    parse: &CallgraphParse,
+    slice: &FileSlice,
+    resolution: &'r FileResolution,
+    site_dependencies: &'r BTreeSet<String>,
+    inputs: &CheckoutInputs,
+    subjects: &mut FactSubjects<'r>,
+) -> Vec<Term<'r>> {
+    let facts = super::callgraph::CheckoutFacts { inputs };
+    let mut terms: Vec<Term<'r>> = slice_span!(SLICE_TERMS, slice_terms(slice));
+    {
+        #[cfg(test)]
+        let _phase = super::checkout::publication_tests::phase("sections.input_terms");
+        slice_span!(
+            INPUT_TERMS,
+            input_terms(resolution, site_dependencies, &facts, subjects, &mut terms)
+        );
+    }
+    terms.extend(slice_span!(METHOD_TERMS, method_terms(parse)));
+    terms
+}
+
+/// [`fragment_key`] of a fragment filed under `terms`.
+fn key_with_terms(record_key: &str, file: &str, bytes: &[u8], terms: &[Term<'_>]) -> FragmentKey {
+    let mut fact_subjects = terms
+        .iter()
+        .filter(|(kind, _)| *kind == TermKind::FactSubject)
+        .map(|(_, term)| term.as_ref())
+        .collect::<Vec<_>>();
+    fact_subjects.sort_unstable();
+    fact_subjects.dedup();
+    fragment_key(record_key, file, bytes, &fact_subjects)
+}
+
+/// The key and terms a publication stores one file's fragment under. A
+/// refresh makes them while it holds the file's parse, slice and resolution
+/// decoded, so the publication need not decode them again.
+///
+/// The terms name the paths the file's recorded reads consulted. An edit
+/// elsewhere can move those paths and leave the resolution as it is; the
+/// refresh of that edit then drops this, and the publication works both out
+/// again.
+pub(crate) struct FiledFragment {
+    key: FragmentKey,
+    terms: Arc<FragmentTerms>,
+}
+
+aft_store::heap_bytes_of_fields!(FiledFragment { key, terms });
+
+impl FiledFragment {
+    /// For `file`'s `resolution`, taken with `site_dependencies` in place of
+    /// its own and encoded as `bytes`, and the `slice` built from it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one input of the fragment"
+    )]
+    pub(super) fn of(
+        inputs: &CheckoutInputs,
+        file: &str,
+        record_key: &str,
+        parse: &CallgraphParse,
+        slice: &FileSlice,
+        resolution: &FileResolution,
+        site_dependencies: &BTreeSet<String>,
+        bytes: &[u8],
+    ) -> Self {
+        let mut subjects = HashMap::new();
+        let terms = fragment_terms(
+            parse,
+            slice,
+            resolution,
+            site_dependencies,
+            inputs,
+            &mut subjects,
+        );
+        Self {
+            key: key_with_terms(record_key, file, bytes, &terms),
+            terms: Arc::new(FragmentTerms::of(
+                terms.iter().map(|(kind, term)| (*kind, term.as_ref())),
+            )),
+        }
+    }
+}
+
+/// One file's fragment as a refresh left it, for a publication to write.
+pub(crate) struct RefreshedFragment {
+    pub(crate) resolution: Arc<EncodedResolution>,
+    /// The rest of the fragment, when the refresh made it and it still holds.
+    pub(crate) filed: Option<(Arc<FiledFragment>, Arc<EncodedSlice>)>,
 }
 
 fn call_target(file: &str, symbol: &str) -> Vec<u8> {
@@ -392,20 +504,6 @@ impl GraphOutput {
     }
 }
 
-macro_rules! slice_span {
-    ($part:ident, $work:expr) => {{
-        #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
-        {
-            use super::checkout::refresh_cost_measure::slice_measure;
-            slice_measure::span(&slice_measure::$part, || $work)
-        }
-        #[cfg(not(all(test, target_os = "linux", feature = "test-hooks")))]
-        {
-            $work
-        }
-    }};
-}
-
 impl<'i> SectionsWriter<'i> {
     #[cfg(test)]
     pub(super) fn keys_for_test(&self) -> &BTreeMap<String, FragmentKey> {
@@ -496,6 +594,37 @@ impl<'i> SectionsWriter<'i> {
         self.insert(inputs, file, built).map_err(DataError::Damaged)
     }
 
+    /// [`Self::add`] for a file a refresh resolved. What the refresh encoded
+    /// is written as it is; only a file whose terms no longer hold is decoded
+    /// and built again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add`].
+    pub(crate) fn add_refreshed(
+        &mut self,
+        inputs: &CheckoutInputs,
+        file: &String,
+        refreshed: &RefreshedFragment,
+    ) -> Result<(), DataError> {
+        // A test's altered fragments are made where fragments are built.
+        #[cfg(test)]
+        let altered = self.legacy
+            || self.damaged.as_deref() == Some(file.as_str())
+            || BUILD_AGAIN.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let altered = false;
+        match (&refreshed.filed, &mut self.graph) {
+            (Some((filed, slice)), GraphOutput::Buffered(graph)) if self.prebuilt && !altered => {
+                self.keys.insert(file.clone(), filed.key);
+                let (bytes, slice) = (Arc::clone(&refreshed.resolution), Arc::clone(slice));
+                graph.add_shared(filed.key, bytes, slice, Arc::clone(&filed.terms));
+                Ok(())
+            }
+            _ => self.add(inputs, file, &refreshed.resolution.decode(file)),
+        }
+    }
+
     /// [`Self::add`] for a batch of files, whose fragments are built in
     /// parallel and added in the batch's order. The fragments are the same
     /// as one at a time: the memo each thread keeps only caches answers.
@@ -546,7 +675,8 @@ impl<'i> SectionsWriter<'i> {
         resolution: &'r FileResolution,
         subjects: &mut FactSubjects<'r>,
     ) -> Result<BuiltFragment<'r>, DataError> {
-        let facts = super::callgraph::CheckoutFacts { inputs };
+        #[cfg(test)]
+        FRAGMENTS_BUILT.with(|built| built.set(built.get() + 1));
         // Publication reads each fragment's parse once. Keeping newly decoded
         // parses in the shared input slots would retain them in the kept engine,
         // even after a broad refresh had released its decoded parses.
@@ -568,16 +698,14 @@ impl<'i> SectionsWriter<'i> {
             SLICE_BUILD,
             FileSlice::build(file, &key, &parse, resolution)
         );
-        let mut terms: Vec<Term<'r>> = slice_span!(SLICE_TERMS, slice_terms(&slice));
-        {
-            #[cfg(test)]
-            let _phase = super::checkout::publication_tests::phase("sections.input_terms");
-            slice_span!(
-                INPUT_TERMS,
-                input_terms(resolution, &facts, subjects, &mut terms)
-            );
-        }
-        terms.extend(slice_span!(METHOD_TERMS, method_terms(&parse)));
+        let terms = fragment_terms(
+            &parse,
+            &slice,
+            resolution,
+            &resolution.site_dependencies,
+            inputs,
+            subjects,
+        );
         let bytes = slice_span!(FRAGMENT_ENCODE, super::fragment::encode(resolution));
         #[cfg(test)]
         let bytes = if self.legacy {
@@ -593,16 +721,7 @@ impl<'i> SectionsWriter<'i> {
         } else {
             bytes
         };
-        let fragment = slice_span!(FRAGMENT_KEY, {
-            let mut fact_subjects = terms
-                .iter()
-                .filter(|(kind, _)| *kind == TermKind::FactSubject)
-                .map(|(_, term)| term.as_ref())
-                .collect::<Vec<_>>();
-            fact_subjects.sort_unstable();
-            fact_subjects.dedup();
-            fragment_key(&key, file, &bytes, &fact_subjects)
-        });
+        let fragment = slice_span!(FRAGMENT_KEY, key_with_terms(&key, file, &bytes, &terms));
         let mut built = BuiltFragment {
             fragment,
             bytes,
@@ -668,6 +787,14 @@ impl<'i> SectionsWriter<'i> {
         Ok(())
     }
 
+    /// Packs the fragments `wanted` accepts now rather than in
+    /// [`Self::finish`], which runs while the store's writer is held.
+    pub(crate) fn pack(&mut self, wanted: impl FnMut(FragmentKey) -> bool) {
+        if let GraphOutput::Buffered(graph) = &mut self.graph {
+            graph.pack(wanted);
+        }
+    }
+
     /// Leaves out of the segment the records and fragments `held` says the
     /// family already stores elsewhere. Each file still gets its fragment's
     /// key, so the checkout's state names it wherever it is stored. Returns
@@ -724,8 +851,26 @@ impl<'i> SectionsWriter<'i> {
     }
 }
 
+/// Runs `run` with every fragment a publication on this thread writes built
+/// again from its decoded resolution, whatever the refresh kept.
+#[cfg(test)]
+pub(super) fn with_fragments_built_again<T>(run: impl FnOnce() -> T) -> T {
+    BUILD_AGAIN.with(|again| again.set(true));
+    let result = run();
+    BUILD_AGAIN.with(|again| again.set(false));
+    result
+}
+
+/// How many fragments writers have built on this thread.
+#[cfg(test)]
+pub(super) fn fragments_built_for_test() -> usize {
+    FRAGMENTS_BUILT.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 thread_local! {
+    static BUILD_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FRAGMENTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static LEGACY_FRAGMENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The file whose fragment a test's build stores damaged.
     pub(crate) static DAMAGED_FRAGMENT: std::cell::RefCell<Option<String>> =

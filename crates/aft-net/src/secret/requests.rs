@@ -83,11 +83,13 @@ pub(crate) struct ApprovalMetadata {
     pub(crate) filed_by_vault: bool,
 }
 
-/// The approved local refusal text, shared by fetches and proxy requests.
+/// Why a fetch was refused. A person's no and a card nobody answered read like
+/// the lines below a command's output.
 pub(crate) fn consent_failure_message(label: &str, host: &str, reason: UseError) -> String {
+    use crate::secret_proxy::unfilled::{line, Cause};
     match reason {
-        UseError::Declined => format!("secret {label}: approval was declined for {host}; the request was not sent"),
-        UseError::Expired => format!("secret {label}: approval expired for {host}; the request was not sent"),
+        UseError::Declined => line(label, host, Cause::Declined, false),
+        UseError::Expired => line(label, host, Cause::Expired, false),
         UseError::Cancelled => format!("secret {label}: the request for {host} was cancelled; the request was not sent"),
         _ => format!("secret {label}: the approval request for {host} could not be filed; the request was not sent"),
     }

@@ -108,6 +108,11 @@ pub(crate) const DELETE_CANDIDATES: &str = concat!(
     ")"
 );
 
+/// Command lists kept whether or not an authority names them, the last stored
+/// ones first. An AFT version brings a new list only now and then, and one is
+/// about 20 KB, so there is nothing to look for until more have gathered.
+const KEPT_COMMAND_LISTS: i64 = 16;
+
 /// Where the retention ticks of this process resume (see [`tick`]), for the
 /// shared connection they last ran on.
 static PROGRESS: Mutex<Option<ConnectionProgress>> = Mutex::new(None);
@@ -500,6 +505,64 @@ pub(crate) fn tick(
     Ok(sweep)
 }
 
+/// Delete command lists past the kept ones that no authority names.
+///
+/// Saving an authority stores its list in the same transaction, so under this
+/// one's write lock either both are visible or neither. An authority whose
+/// revocation is recorded is refused without its list and doesn't count; the
+/// walk to the others reads only the key index, as `candidates!` does.
+pub(crate) fn prune_command_lists(conn: &mut Connection) -> rusqlite::Result<usize> {
+    if conn.is_readonly("main")? {
+        return Ok(0);
+    }
+    let stored: i64 =
+        conn.query_row("SELECT COUNT(*) FROM gh_speech_command_lists", [], |row| {
+            row.get(0)
+        })?;
+    if stored <= KEPT_COMMAND_LISTS {
+        return Ok(0);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut unnamed = tx
+        .prepare(
+            "SELECT digest FROM gh_speech_command_lists
+             ORDER BY stored_at_ms DESC, digest DESC LIMIT -1 OFFSET ?1",
+        )?
+        .query_map([KEPT_COMMAND_LISTS], |row| {
+            let digest: Vec<u8> = row.get(0)?;
+            // An authority's JSON holds the digest as an array of numbers.
+            // Finding that text anywhere in it is enough to keep the list.
+            let numbers: Vec<String> = digest.iter().map(u8::to_string).collect();
+            Ok((digest, format!("[{}]", numbers.join(","))))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let live = tx
+        .prepare(
+            "SELECT a.incarnation FROM gh_speech_authorities AS a
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM gh_speech_task_revocations AS r WHERE r.incarnation = a.incarnation
+             )",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    {
+        let mut record =
+            tx.prepare("SELECT record_json FROM gh_speech_authorities WHERE incarnation = ?1")?;
+        for incarnation in live {
+            let record: String = record.query_row([incarnation], |row| row.get(0))?;
+            unnamed.retain(|(_, text)| !record.contains(text));
+        }
+    }
+    for (digest, _) in &unnamed {
+        tx.execute(
+            "DELETE FROM gh_speech_command_lists WHERE digest = ?1",
+            [digest],
+        )?;
+    }
+    tx.commit()?;
+    Ok(unnamed.len())
+}
+
 /// Deleting rows frees pages but does not shrink the file. A database created
 /// with incremental auto-vacuum can return free pages to the file system a
 /// bounded number at a time; any other mode keeps them for reuse by later
@@ -558,6 +621,15 @@ pub(crate) fn run_tick(db: &Arc<DbMutex>, now_ms: i64) {
             }
         }
         Err(error) => crate::slog_warn!("{error}"),
+    }
+    match crate::db::maintenance_write(db, BUSY_WAIT, |conn| prune_command_lists(conn)) {
+        Ok(0) => {}
+        Ok(deleted) => crate::slog_info!("speech command lists: deleted={deleted}"),
+        Err(error) => {
+            if let Err(error) = contention(error) {
+                crate::slog_warn!("speech command lists: {error}");
+            }
+        }
     }
 }
 

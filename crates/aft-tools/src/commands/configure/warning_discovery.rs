@@ -119,14 +119,19 @@ impl DiscoverySlot {
 }
 
 impl ConfigureWarningWork {
-    /// Use the source inventory from the root's search index when ready.
-    /// Otherwise walk the root, stopping if a newer configure supersedes it.
+    /// Use the source inventory of the root's text index, which a root that is
+    /// just being opened publishes shortly after this starts. Walk the root
+    /// only without one, stopping if a newer configure supersedes it.
     pub(super) fn visit_source_paths(
         &self,
         mut visit: impl FnMut(&Path),
         #[cfg(test)] boundary: &mut impl FnMut(WarningBoundary),
     ) {
-        let miss = match crate::inspect::data_sources::bound_inventory(&self.root) {
+        let miss = match crate::inspect::data_sources::bound_inventory_within(
+            &self.root,
+            self.index_wait,
+            || self.is_current(),
+        ) {
             Ok(inventory) => {
                 #[cfg(test)]
                 boundary(WarningBoundary::BufferedSourcePaths(
@@ -191,3 +196,7 @@ impl Discovery {
         Self { languages, lsp }
     }
 }
+
+#[cfg(test)]
+#[path = "warning_index_wait_tests.rs"]
+mod index_wait_tests;

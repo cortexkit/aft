@@ -1,6 +1,6 @@
 [package]
 name = "aft-net"
-version = "0.74.0"
+version = "0.75.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -14,8 +14,8 @@ test-hooks = ["aft-base/test-hooks"]
 secret-test-fake = ["aft-base/secret-test-fake"]
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.74.0" }
-secret-rules = { path = "../secret-rules", version = "0.74.0", package = "aft-secret-rules" }
+aft-base = { path = "../aft-base", version = "0.75.0" }
+secret-rules = { path = "../secret-rules", version = "0.75.0", package = "aft-secret-rules" }
 async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib", "brotli"] }
 base64 = "0.22"
 bytes = "1"
@@ -71,7 +71,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-aft-base = { path = "../aft-base", version = "0.74.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.75.0", features = ["test-support"] }
 flate2 = "1.1"
 subc-transport = "=0.20.0"
 tokio = { version = "1", features = ["test-util"] }

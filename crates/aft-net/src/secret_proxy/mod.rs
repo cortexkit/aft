@@ -232,6 +232,8 @@ pub(crate) struct State {
     test_upstream: Mutex<std::collections::HashMap<String, SocketAddr>>,
     #[cfg(any(test, feature = "test-support"))]
     test_refusals: Mutex<Vec<String>>,
+    #[cfg(any(test, feature = "test-support"))]
+    test_fills: Mutex<Vec<String>>,
     #[cfg(test)]
     test_git_peers: Mutex<Vec<GitPeer>>,
     #[cfg(all(test, unix))]
@@ -540,6 +542,8 @@ impl SecretProxy {
             test_upstream: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_refusals: Mutex::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_fills: Mutex::default(),
             #[cfg(test)]
             test_git_peers: Mutex::default(),
             #[cfg(all(test, unix))]

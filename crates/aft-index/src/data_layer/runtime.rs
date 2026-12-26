@@ -12,8 +12,9 @@
 //! routes bind the root, and whenever a
 //! reader that needs exact answers waits for it ([`DataCheckout::fresh_view`]).
 //! On a root that only worker routes bind, a bind refreshes a published call
-//! graph only after the first such reader: many of those folders are bound
-//! again after every restart and never asked for their call graph.
+//! graph only after the first such reader, and the first build of a folder that
+//! starts from another checkout leaves the files that differ pending too: many
+//! of those folders are opened and never asked for their call graph.
 //! A refresh resolves every change recorded since the last one in one pass,
 //! so a burst of edits costs one update.
 //!
@@ -164,6 +165,16 @@ fn bind_failures() -> &'static std::sync::Mutex<std::collections::HashMap<PathBu
     static FAILURES: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, BindFailure>>> =
         OnceLock::new();
     FAILURES.get_or_init(Default::default)
+}
+
+/// Whether the last bind of `root` failed and is not due to be tried again.
+#[doc(hidden)]
+pub fn bind_failed(root: &Path) -> bool {
+    bind_failures()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(root)
+        .is_some_and(|failure| Instant::now() < failure.retry_at)
 }
 
 /// A committed Git recovery makes a failed family lookup retryable immediately.
@@ -554,8 +565,6 @@ struct Work {
     /// Worker-only routes leave changes pending until an exact read, or a
     /// bind after the first one.
     background_refresh: AtomicBool,
-    /// A reader has asked this checkout for an exact call graph.
-    graph_used: AtomicBool,
     /// A bind left its refresh out, since only workers bind the root and
     /// nobody has used its call graph.
     bind_left_out: AtomicBool,
@@ -596,6 +605,9 @@ struct Work {
     /// A comparison with the files is queued, running or waiting to be tried
     /// again (see [`gap_retry`]).
     rescanning: AtomicBool,
+    /// The watcher lost events and no comparison made since has recorded what
+    /// changed, so an answer may lack changes that nothing else reports.
+    lost_changes: AtomicBool,
     retry: std::sync::Mutex<BuildRetry>,
     /// When a refresh that was refused as busy is tried again.
     busy_retry: parking_lot::Mutex<busy_retry::BusyRetry>,
@@ -924,11 +936,11 @@ impl Work {
                     work.ensure_grammar_driver();
                     if result
                         .as_ref()
-                        .is_ok_and(|stats| stats.as_ref().is_some_and(|stats| stats.cold_build))
+                        .is_ok_and(|stats| stats.as_ref().is_some_and(|stats| stats.published))
                     {
-                        // A cold fallback already published its content, just
-                        // as start_build does, so semantic search can embed and
-                        // index the newly published content.
+                        // The refresh replaced the publication itself, as a
+                        // build does, so semantic search can embed and index
+                        // the newly published content.
                         work.start_fill();
                     }
                     continue;
@@ -1410,9 +1422,8 @@ impl Work {
     /// up at every bind. A refresh left out here runs once a session other
     /// than a worker's joins.
     fn bind_refreshes(&self) -> bool {
-        let refreshes = || {
-            self.background_refresh.load(Ordering::SeqCst) || self.graph_used.load(Ordering::SeqCst)
-        };
+        let refreshes =
+            || self.background_refresh.load(Ordering::SeqCst) || self.checkout.graph_was_read();
         if refreshes() || !self.checkout.planes().callgraph || self.checkout.needs_build() {
             return true;
         }
@@ -2045,13 +2056,14 @@ impl DataCheckout {
                         error: error.clone(),
                     },
                 );
+                drop(failures);
+                super::bound_checkouts::note_bind_change();
                 return Err(error);
             }
         };
         let work = Arc::new_cyclic(|weak: &Weak<Work>| Work {
             stopped: AtomicBool::new(false),
             background_refresh: AtomicBool::new(background_refresh),
-            graph_used: AtomicBool::new(false),
             bind_left_out: AtomicBool::new(false),
             refresh_requested: AtomicBool::new(false),
             runner: Runner {
@@ -2094,6 +2106,7 @@ impl DataCheckout {
             #[cfg(any(test, feature = "test-support"))]
             publications_started: std::sync::atomic::AtomicUsize::new(0),
             rescanning: AtomicBool::new(false),
+            lost_changes: AtomicBool::new(false),
             retry: std::sync::Mutex::default(),
             busy_retry: parking_lot::Mutex::default(),
             gap_retry: parking_lot::Mutex::default(),
@@ -2240,6 +2253,20 @@ impl DataCheckout {
     #[doc(hidden)]
     pub fn rescan(&self) {
         self.work.start_rescan(false);
+    }
+
+    /// [`Self::rescan`] after the watcher lost events. Until the comparison
+    /// has recorded what it found, [`Self::may_lack_lost_changes`] says so.
+    #[doc(hidden)]
+    pub fn rescan_after_loss(&self) {
+        self.work.start_rescan_after_loss();
+    }
+
+    /// Whether the watcher lost events whose changes no comparison has
+    /// recorded yet.
+    #[doc(hidden)]
+    pub fn may_lack_lost_changes(&self) -> bool {
+        self.work.lost_changes.load(Ordering::Acquire)
     }
 
     /// A new watcher is already live. Compare disk on the owning maintenance
@@ -2414,7 +2441,7 @@ impl DataCheckout {
         now: impl Fn() -> Instant,
         mut wait_for_change: impl FnMut(&mut u64, Duration),
     ) -> Fresh {
-        self.work.graph_used.store(true, Ordering::SeqCst);
+        self.work.checkout.note_graph_read();
         self.request_refresh();
         // Work already queued for the checkout moves up once a call waits.
         Pool::Refresh.start_ready();
@@ -3256,7 +3283,7 @@ pub mod publication_fixture;
 
 mod busy_retry;
 mod gap_retry;
-mod pool;
+pub(in crate::data_layer) mod pool;
 mod rebind;
 mod resolved_publication;
 mod side_copy;

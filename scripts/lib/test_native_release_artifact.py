@@ -154,6 +154,22 @@ class NativeReleaseArtifactTests(unittest.TestCase):
                         native.unpack_published(archive, target, destination, None)
                     self.assertFalse(destination.exists())
 
+    def test_publication_takes_the_bundle_of_the_named_tested_commit_only(self):
+        # The checkout is the tag's merge commit; the bundle names the commit that was tested.
+        target = "aarch64-apple-darwin"
+        with handoff("binary") as (root, archive, _, _), patch.object(native, "output", return_value="c" * 40):
+            destination = root / "release-assets/aft"
+            command = ["native-release-artifact.py", "unpack-published", "--target", target,
+                       "--archive", str(archive), "--binary", str(destination), "--commit"]
+            for commit, error in (("c" * 40, ValueError), ("", SystemExit), ("a" * 12, SystemExit)):
+                with self.subTest(commit=commit), patch("sys.argv", [*command, commit]), patch("sys.stderr"):
+                    with self.assertRaises(error):
+                        native.main()
+                    self.assertFalse(destination.exists())
+            with patch("sys.argv", [*command, "a" * 40]):
+                native.main()
+            self.assertTrue(destination.exists())
+
     def test_publication_rejects_tampered_tested_bundle(self):
         with handoff("binary") as (root, archive, product, _):
             product.write_bytes(b"rebuild that never passed E2E")
