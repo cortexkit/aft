@@ -1,0 +1,5 @@
+- When an agent asks a test run for a report, such as coverage, benchmarks, slow tests or a list of tests, the report is now shown when the tests pass. Before, only the summary came back. This covers Go, pytest, Vitest, Jest and Bun; behind `make test` or `npm test`, lines that AFT doesn't know are kept as well.
+- `git log -p` shows unchanged lines with their real indentation, so old code can be copied from it.
+- `git log` keeps branch and tag names beside the commit, and a commit message line that starts with the word "commit" no longer hides the commits above it.
+- Warnings from Biome and Ruff are shown when the check passes, not only their count.
+- Installs with npm and pnpm keep their warnings, pnpm and Bun also show which versions they installed, and mypy's answers to `reveal_type` are no longer dropped.
