@@ -791,7 +791,8 @@ jobs:
     name: Sandbox real-kernel Landlock probes
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Without stored dependencies the builds take 20 minutes.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
 
