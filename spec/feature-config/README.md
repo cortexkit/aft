@@ -33,10 +33,10 @@ From the repository root, run this **before** snapshot regeneration and after it
 
 ```sh
 bun spec/feature-config/check-parity-baseline.ts
-cargo test -p agent-file-tools --test integration config_resolver_matches_typescript_golden_fixtures
+cargo test --features test-hooks -p agent-file-tools --test integration config_parity
 ```
 
-The first command checks each pinned ID's `expected.json` and fails even if other new fixture directories replace a deleted baseline directory. For an isolated negative control, set `AFT_PARITY_FIXTURES_ROOT` to a temporary copy of the fixture tree with one pinned directory removed; the error names that missing baseline case. The Rust test currently has only a floor of 52; subsequent implementation should connect this guard to its own CI test or run the documented two-command gate.
+The first command checks each pinned ID's `expected.json` and fails even if other new fixture directories replace a deleted baseline directory. For an isolated negative control, set `AFT_PARITY_FIXTURES_ROOT` to a temporary copy of the fixture tree with one pinned directory removed; the error names that missing baseline case. Require both Rust tests to pass: `config_parity_resolves_captured_tiers_to_pinned_outcomes` (which requires at least 98 fixtures) and `config_parity_lsp_policy_is_resolved_in_rust`. The fixture count does not replace the pinned-ID check.
 
 ## Consumer fixture interpretation
 
