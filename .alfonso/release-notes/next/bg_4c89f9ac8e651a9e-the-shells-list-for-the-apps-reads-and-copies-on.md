@@ -1,0 +1,1 @@
+- Watching the list of shell commands in the app now costs AFT much less when many commands ran in the last hour, so it slows down other work less.
