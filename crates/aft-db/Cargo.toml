@@ -22,6 +22,7 @@ rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functi
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 log = "0.4"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 libc = "0.2"
 getrandom = "0.3"
 tokio = { version = "1", features = ["sync", "rt"] }

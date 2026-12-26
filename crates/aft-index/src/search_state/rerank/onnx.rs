@@ -337,7 +337,7 @@ fn worker_main(shared: Arc<Shared>, loader: ScorerLoader, keep_alive: Option<Arc
     let mut scorer = match loader() {
         Ok(scorer) => scorer,
         Err(reason) => {
-            crate::slog_warn!("rerank model unavailable: {reason}");
+            tracing::warn!(error = %reason, "rerank model unavailable");
             *shared
                 .state
                 .lock()

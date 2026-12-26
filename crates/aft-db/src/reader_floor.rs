@@ -475,7 +475,7 @@ fn accept_restored_database(storage_root: &Path, floor: &mut ReaderFloor) -> boo
         })
         .and_then(|()| write_atomic(&path, &next.to_json(), false));
     if let Err(error) = written {
-        crate::slog_warn!("could not lower the out-of-date {store} entry: {error}");
+        tracing::warn!(store = %store, error = %error, "could not lower an out-of-date reader floor entry");
         return false;
     }
     let found = match database {
@@ -712,7 +712,7 @@ fn prepare_uncached(storage_root: &Path) -> Vec<UnsupportedPersistedFormat> {
         match recheck_restored_database(storage_root) {
             Ok(current) => floor = Ok(current),
             Err(error) => {
-                crate::slog_warn!("could not check aft.db against the reader floor: {error}");
+                tracing::warn!(path = %path.display(), error = %error, "could not check aft.db against the reader floor");
             }
         }
     }
@@ -720,7 +720,7 @@ fn prepare_uncached(storage_root: &Path) -> Vec<UnsupportedPersistedFormat> {
         Ok(refusals) => refusals,
         Err(error) => {
             // A failed startup read can be retried by the next configure.
-            crate::slog_warn!("{error}");
+            tracing::warn!(path = %path.display(), error = %error, "could not read the reader floor at startup");
             prepared_roots()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -746,7 +746,7 @@ fn prepare_uncached(storage_root: &Path) -> Vec<UnsupportedPersistedFormat> {
             .map(|store| (store, store.written()))
             .collect::<Vec<_>>();
         if let Err(error) = raise(storage_root, &baseline) {
-            crate::slog_warn!("failed to write the reader floor baseline: {error}");
+            tracing::warn!(path = %path.display(), error = %error, "failed to write the reader floor baseline");
             if format_floor::caused(&error, storage_root) {
                 // The other stores don't depend on that file, and opening
                 // `aft.db` may migrate it, so their entries must still be there.
@@ -755,7 +755,7 @@ fn prepare_uncached(storage_root: &Path) -> Vec<UnsupportedPersistedFormat> {
                     .filter(|(store, _)| !format_floor::covers(*store))
                     .collect::<Vec<_>>();
                 if let Err(error) = raise(storage_root, &rest) {
-                    crate::slog_warn!("failed to write the reader floor baseline: {error}");
+                    tracing::warn!(path = %path.display(), error = %error, "failed to write the reader floor baseline");
                 }
             }
         }
@@ -776,10 +776,9 @@ fn floor_refusals(
                 // it only preserves the entry. scripts/stage-card.sh refuses
                 // to stage a build whose `--formats` lacks a store the floor
                 // names, which keeps such a build from being deployed.
-                crate::slog_warn!(
-                    "reader floor {} names stores this build does not know ({}); preserving them",
-                    path.display(),
-                    unknown.join(", ")
+                tracing::warn!(
+                    path = %path.display(), stores = %unknown.join(", "),
+                    "reader floor names unknown stores; preserving their entries"
                 );
             }
             floor.refusals(path)
@@ -789,7 +788,7 @@ fn floor_refusals(
             .map(|store| UnsupportedPersistedFormat::floor_unreadable(store, path, found))
             .collect(),
         Err(FloorError::Unparseable { detail, .. }) => {
-            crate::slog_warn!("reader floor {} cannot be parsed: {detail}", path.display());
+            tracing::warn!(path = %path.display(), detail = %detail, "reader floor cannot be parsed");
             PersistedStore::ALL
                 .into_iter()
                 .map(|store| UnsupportedPersistedFormat::floor_unreadable(store, path, 0))

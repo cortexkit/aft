@@ -57,7 +57,7 @@ fn queue() -> &'static Queue {
             .name("aft-wal-checkpoint".to_string())
             .spawn(move || run(queue));
         if let Err(error) = spawned {
-            crate::slog_warn!("WAL checkpoint worker could not start: {error}");
+            tracing::warn!(code = ?error.kind(), error = %error, "WAL checkpoint worker could not start");
         }
     });
     queue
@@ -187,9 +187,9 @@ fn checkpoint_shared(
         Ok(Some(connection)) => connection,
         Ok(None) => return (true, None),
         Err(error) => {
-            crate::slog_warn!(
-                "deferred WAL checkpoint of {} skipped: {error}",
-                path.display()
+            tracing::warn!(
+                path = %path.display(), reason = "open_failed", error = %error,
+                "deferred WAL checkpoint was skipped"
             );
             return (false, None);
         }
@@ -199,9 +199,9 @@ fn checkpoint_shared(
     // The same sync policy the database's writers use, so the checkpoint
     // syncs exactly what an inline one would.
     if let Err(error) = connection.pragma_update(None, "synchronous", "NORMAL") {
-        crate::slog_warn!(
-            "deferred WAL checkpoint of {} skipped: {error}",
-            path.display()
+        tracing::warn!(
+            path = %path.display(), reason = "sync_policy_failed", error = %error,
+            "deferred WAL checkpoint was skipped"
         );
         return (false, None);
     }
@@ -212,9 +212,9 @@ fn checkpoint_shared(
             Some(result),
         ),
         Err(error) => {
-            crate::slog_warn!(
-                "deferred WAL checkpoint of {} failed: {error}",
-                path.display()
+            tracing::warn!(
+                path = %path.display(), error = %error,
+                "deferred WAL checkpoint failed"
             );
             (false, None)
         }

@@ -826,8 +826,19 @@ pub fn record(refusal: &UnsupportedPersistedFormat, scope: &Path) {
         }
     });
     if inserted {
-        crate::slog_warn!(
-            "{refusal}; leaving it untouched and reporting the component unavailable"
+        let reason = match refusal.source {
+            RefusalSource::Artifact => "newer_artifact",
+            RefusalSource::Floor => "reader_floor",
+            RefusalSource::FloorUnreadable => "reader_floor_unreadable",
+            RefusalSource::Incompatible(IncompatibleReason::SchemaDrift) => "schema_drift",
+            RefusalSource::Incompatible(IncompatibleReason::ApplicationId) => "application_id",
+            RefusalSource::Incompatible(IncompatibleReason::Pragma(_)) => "pragma",
+            RefusalSource::Incompatible(IncompatibleReason::LayoutTag(_)) => "layout_tag",
+        };
+        tracing::warn!(
+            code = CODE, reason, kind = refusal.store.name(), path = %refusal.path.display(),
+            found_version = refusal.found, supported_version = refusal.supported, error = %refusal,
+            "storage format was refused; the component is unavailable and the file is unchanged"
         );
     }
 }

@@ -224,7 +224,7 @@ impl Fill {
                 drop(earlier);
             }
             Err(error) => {
-                crate::slog_warn!("data layer symbol prewarm could not start: {error}");
+                tracing::warn!(code = ?error.kind(), error = %error, "data layer symbol prewarm could not start");
             }
         }
     }

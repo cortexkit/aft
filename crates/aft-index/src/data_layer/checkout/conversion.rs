@@ -14,7 +14,7 @@ pub(super) fn parse_record(record: &ContentRecord) -> Result<ParseBlob, String> 
 }
 
 pub(super) fn warn_conversion_failure(path: &str, reason: &str) {
-    crate::slog_warn!("call-graph extraction failed for {path}: {reason}");
+    tracing::warn!(path = %path, error = %reason, "call-graph extraction failed");
 }
 
 /// The staging table saves only whether conversion worked. Read back the

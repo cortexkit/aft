@@ -202,9 +202,11 @@ pub(crate) fn sweep(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
 /// without interfering with the independent display.write push.
 pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqlite::Result<bool> {
     if !available(conn)? {
-        log::warn!(
-            "display store deferral: reason=unavailable count=1 bytes={}",
-            bytes.len()
+        tracing::warn!(
+            reason = "unavailable",
+            record_count = 1,
+            incoming_bytes = bytes.len(),
+            "display store deferred a record"
         );
         return Ok(false);
     }
@@ -225,9 +227,11 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
     let is_new = existing.is_none();
     if let Some(existing) = existing {
         if existing != bytes {
-            log::warn!(
-                "display store deferral: reason=conflicting_bytes count=1 bytes={}",
-                bytes.len()
+            tracing::warn!(
+                reason = "conflicting_bytes",
+                record_count = 1,
+                incoming_bytes = bytes.len(),
+                "display store deferred a record"
             );
             tx.commit()?;
             return Ok(false);
@@ -243,7 +247,8 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
         }
         if count >= MAX_RECORDS || used.saturating_add(bytes.len()) > MAX_BYTES {
             if DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-                log::warn!("display store deferral: reason=protected_capacity count={count} bytes={used} incoming_bytes={}; later deferrals are counted until a record is admitted", bytes.len());
+                tracing::warn!(reason = "protected_capacity", record_count = count, stored_bytes = used,
+                    incoming_bytes = bytes.len(), "display store is full; further deferrals are counted until a record is admitted");
             }
             tx.commit()?;
             return Ok(false);
