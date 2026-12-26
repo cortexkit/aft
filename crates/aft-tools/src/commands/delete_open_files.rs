@@ -174,6 +174,7 @@ mod linux {
     use std::time::Instant;
 
     use crate::access_policy::temp::{is_sqlite_file, TempDenial, TempReason};
+    use crate::access_policy::AccessOperation;
 
     const COMPANIONS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
@@ -259,7 +260,8 @@ mod linux {
                             entry: path,
                             reason: TempReason::SqliteFile,
                         };
-                        let message = denial.message(Path::new(requested), location);
+                        let message =
+                            denial.message(Path::new(requested), location, AccessOperation::Write);
                         return Ok((HashSet::new(), Some((requested.clone(), message))));
                     }
                     sqlite = true;
