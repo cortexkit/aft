@@ -650,6 +650,8 @@ fn six_git_commands_in_a_row_each_get_their_own_answer() {
 }
 
 /// Every everyday card and every sandbox escape asks what Cingulate can do.
+/// Only Unix offers to always allow a sandbox escape.
+#[cfg(unix)]
 #[tokio::test]
 async fn cingulates_capabilities_are_read_without_the_whole_module_list() {
     let entry = |id: &str| {
@@ -671,7 +673,6 @@ async fn cingulates_capabilities_are_read_without_the_whole_module_list() {
             daemon.ignore_the_named_module();
         }
         assert!(consent.supports_card_presence(UNARY_TIMEOUT).await);
-        #[cfg(unix)]
         assert!(consent.sandbox_escape_always().await);
         let asked = daemon.requests();
         assert!(!asked.is_empty());

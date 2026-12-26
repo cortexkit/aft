@@ -204,7 +204,7 @@ async fn catalog_state_keeps_runon_provider_during_restart_until_stopped() {
         now.state = Some(state);
         now.generation += 1;
     };
-    let daemon = daemon_with_catalog(Arc::clone(&catalog), 1).await;
+    let daemon = daemon_with_catalog(Arc::clone(&catalog)).await;
     let client = client(&daemon).await;
     become_state("restarting");
     assert!(client.supports_submission_key().await.unwrap());
@@ -247,7 +247,7 @@ fn catalog_requests(daemon: &Daemon) -> Vec<Option<String>> {
 #[tokio::test]
 async fn reopened_routes_find_the_executor_without_the_whole_list() {
     let catalog = Arc::new(Mutex::new(Catalog::default()));
-    let daemon = daemon_with_catalog(Arc::clone(&catalog), 1).await;
+    let daemon = daemon_with_catalog(Arc::clone(&catalog)).await;
     let client = client(&daemon).await;
     for _ in 0..3 {
         client.reopen_route().await.unwrap();
@@ -273,7 +273,7 @@ async fn an_older_daemon_still_leads_to_the_executor() {
         old_daemon: true,
         ..Catalog::default()
     }));
-    let daemon = daemon_with_catalog(catalog, 1).await;
+    let daemon = daemon_with_catalog(catalog).await;
     let client = client(&daemon).await;
     // The answer names a second module, which must not be taken for the executor.
     assert!(client.supports_submission_key().await.unwrap());
@@ -284,7 +284,7 @@ async fn an_older_daemon_still_leads_to_the_executor() {
 #[tokio::test]
 async fn a_watched_list_leads_to_the_executor_without_a_request() {
     let catalog = Arc::new(Mutex::new(Catalog::default()));
-    let daemon = daemon_with_catalog(Arc::clone(&catalog), 1).await;
+    let daemon = daemon_with_catalog(Arc::clone(&catalog)).await;
     let list = aft_base::protocol::module_list::ModuleList::of(&daemon.connection);
     let first = client(&daemon).await;
     let watching = list.watch(1);

@@ -497,11 +497,11 @@ pub(super) async fn daemon_with_catalog_states(
 }
 
 #[cfg(test)]
-pub(super) async fn daemon_with_catalog(catalog: Arc<Mutex<Catalog>>, clients: usize) -> Daemon {
+pub(super) async fn daemon_with_catalog(catalog: Arc<Mutex<Catalog>>) -> Daemon {
     daemon_with_options(
         Script::Utf8,
         &[super::client::CAPABILITY, SUBMISSION_KEY_CAPABILITY],
-        clients,
+        1,
         Some(RouteRestart::AfterAccepted),
         move |_| *catalog.lock().unwrap(),
     )
