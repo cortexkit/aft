@@ -80,11 +80,13 @@ pub(super) fn semantic_not_observed(worker: bool) -> &'static str {
     }
 }
 
-/// Distinguish a backend warming up from other pauses in the `semantic:` status line that aft_search prints after its results.
+/// Explain why the backend cannot answer in the `semantic:` status line.
 pub(super) fn paused_backend_detail(
     backend: &crate::context::EmbeddingBackendHealthSnapshot,
 ) -> String {
-    if backend.pause_cause == Some(crate::synapse_embed::PauseCause::WarmingUp) {
+    use crate::synapse_embed::PauseCause;
+    let cause = backend.pause_cause.unwrap_or(PauseCause::Transient);
+    if cause == PauseCause::WarmingUp {
         let now = crate::semantic_index::unix_millis_now();
         super::warming_up_embedding_detail(
             backend
@@ -93,7 +95,7 @@ pub(super) fn paused_backend_detail(
                 .map(|until| until - now),
         )
     } else {
-        super::PAUSED_EMBEDDING_DETAIL.to_string()
+        super::embed_refusal::fallback_detail(cause).into()
     }
 }
 
