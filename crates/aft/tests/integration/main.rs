@@ -80,6 +80,7 @@ mod durability_census_test;
 mod edit_append_test;
 mod edit_line_endings_test;
 mod edit_match_test;
+mod edit_registration_test;
 mod edit_test;
 mod effective_path_cache_test;
 mod error_path_test;
