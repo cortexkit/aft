@@ -1654,12 +1654,16 @@ impl SearchIndexSnapshot {
             path_exclusion,
             order,
             PATH_ORDER_BATCH_ROW_BUDGET,
+            INDEXED_GREP_SCAN_BUDGET,
+            crate::executor::current_job_cancellation(),
         )
     }
 
     /// [`Self::search_grep_profiled_with_filters_and_query_in_order`] with
-    /// the rows a path-ordered batch may hold set by the caller, for callers
-    /// that run several of these scans at once and share one budget.
+    /// the rows a path-ordered batch may hold and the time of the scan set by
+    /// the caller, for callers that run several of these scans for one call
+    /// and share both. `job_cancellation` is that call's: a pool thread does
+    /// not know which call it works for.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn search_grep_profiled_with_filters_and_query_in_order_with_row_budget(
         &self,
@@ -1671,6 +1675,8 @@ impl SearchIndexSnapshot {
         path_exclusion: Option<GrepPathExclusion>,
         order: GrepScanOrder,
         row_budget: usize,
+        scan_budget: Duration,
+        job_cancellation: Option<crate::executor::JobCancellation>,
     ) -> std::io::Result<(GrepResult, GrepQueryPhaseTimings)> {
         self.search_grep_profiled_with_filters_and_query_and_limits(
             pattern,
@@ -1680,9 +1686,10 @@ impl SearchIndexSnapshot {
             max_results,
             path_exclusion,
             None,
-            INDEXED_GREP_SCAN_BUDGET,
+            scan_budget,
             order,
             row_budget,
+            job_cancellation,
         )
     }
 
@@ -1703,6 +1710,7 @@ impl SearchIndexSnapshot {
         scan_budget: Duration,
         order: GrepScanOrder,
         row_budget: usize,
+        job_cancellation: Option<crate::executor::JobCancellation>,
     ) -> std::io::Result<(GrepResult, GrepQueryPhaseTimings)> {
         self.search_grep_profiled_with_filters_and_query_and_limits_with_deadline(
             pattern,
@@ -1716,6 +1724,7 @@ impl SearchIndexSnapshot {
             || GrepScanDeadline::after_with_clock(scan_budget, Instant::now),
             order,
             row_budget,
+            job_cancellation,
         )
     }
 
@@ -1732,6 +1741,7 @@ impl SearchIndexSnapshot {
         make_deadline: impl FnOnce() -> GrepScanDeadline,
         order: GrepScanOrder,
         row_budget: usize,
+        job_cancellation: Option<crate::executor::JobCancellation>,
     ) -> std::io::Result<(GrepResult, GrepQueryPhaseTimings)> {
         let _io_scope = crate::bounded_io::enter_if_absent(scan_budget);
         let matcher = match pattern {
@@ -1741,7 +1751,6 @@ impl SearchIndexSnapshot {
 
         let search_root = canonicalize_for_search_membership(search_root);
 
-        let job_cancellation = crate::executor::current_job_cancellation();
         let trigram_started = Instant::now();
         let fully_degraded = query.and_trigrams.is_empty() && query.or_groups.is_empty();
         let candidate_ids = self.candidates(query)?;
@@ -6076,6 +6085,7 @@ mod tests {
                 make_deadline,
                 GrepScanOrder::Arrival,
                 PATH_ORDER_BATCH_ROW_BUDGET,
+                crate::executor::current_job_cancellation(),
             )
             .unwrap()
             .0
