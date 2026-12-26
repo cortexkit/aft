@@ -61,6 +61,8 @@ def isolated_environment(root: Path) -> dict[str, str]:
     real.update(real_home / sub for sub in (".config", ".local/share", ".local/state", ".cache", "AppData"))
     if any(path == root or path.is_relative_to(root) for path in real):
         raise ValueError(f"work folder overlaps a real home/config/data/temp directory: {root}")
+    if os.pathsep in str(root):
+        raise ValueError(f"work folder cannot be represented in GIT_CEILING_DIRECTORIES: {root}")
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     # Do not inherit settings overrides, daemon discovery, Git config or credentials.
     keep = {"PATH", "LANG", "LC_ALL", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "OS"}
@@ -71,8 +73,10 @@ def isolated_environment(root: Path) -> dict[str, str]:
             raise ValueError(f"{key} would escape the scratch environment: {path}")
         path.mkdir(mode=0o700, exist_ok=True)
         env[key] = str(path)
+    # CI runs from a checkout. The plain project must not inherit that checkout
+    # as its repository, while the two projects with their own .git still bind.
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
-               AFT_STORAGE_DIR=str(root / "store"))
+               GIT_CEILING_DIRECTORIES=str(root), AFT_STORAGE_DIR=str(root / "store"))
     return env
 
 
@@ -197,6 +201,10 @@ def prepare(root: Path, env: dict):
     git("add", "sample.py")
     git("-c", "user.name=AFT Fixture", "-c", "user.email=aft@example.invalid", "commit", "-qm", "Initial project")
     git("worktree", "add", "-qb", "linked-fixture", str(linked))
+    discovery = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=plain, env={**env, "LC_ALL": "C"},
+                               capture_output=True, text=True, timeout=20)
+    if discovery.returncode != 128 or "not a git repository" not in discovery.stderr:
+        raise Failed(f"plain fixture must be outside Git discovery; got {discovery.stdout!r} {discovery.stderr!r}")
     (plain / "sample.py").write_bytes(SOURCE.encode())
     for path in (git_root, linked, plain):
         jsonc(path / ".cortexkit/aft.jsonc", "Project-level editing preferences.", {"validate_on_edit": "syntax"})
@@ -312,6 +320,8 @@ def wait_reply(aft, command, session, label, predicate, **fields):
 
 
 def answers(aft, project, session):
+    # The text index can be built on the first query rather than at configure time.
+    grep = aft.ok(session, "grep", session, pattern=TOKEN)
     wait_reply(aft, "status", session, "text index is ready",
                lambda reply: reply.get("search_index", {}).get("status") == "ready")
     source = str(project / "sample.py")
@@ -319,7 +329,6 @@ def answers(aft, project, session):
     exact = [(Path(hit["file"]).name, hit.get("start_line"), hit.get("end_line"))
              for hit in search.get("results", []) if hit.get("exact")]
     aft.checks.equal(f"{session} exact search result file", ["sample.py"], [file for file, _, _ in exact])
-    grep = aft.ok(session, "grep", session, pattern=TOKEN, path=source)
     aft.checks.equal(f"{session} grep match count", 1, grep.get("total_matches"))
     aft.checks.equal(f"{session} grep match contains the literal", True, TOKEN in json.dumps(grep["matches"]))
     outline = aft.ok(session, "outline", session, file=source)["text"]
