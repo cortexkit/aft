@@ -2211,6 +2211,81 @@ fn runner_notices_not_delivered_cap_is_five_and_is_retired_durably() {
         .is_empty());
 }
 
+/// A used-up account lasts for hours, far longer than the five tries that a broken
+/// handover gets. The words must reach the Fonso once an account is free again.
+#[test]
+fn runner_notices_without_a_free_account_are_offered_until_one_is_free() {
+    let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
+    let task = Completion::new("bash-00000000000f0031", 0);
+    let capture = test_endpoint::capture(&task.task, false);
+    let refusals = 40;
+    for turn in 0..refusals {
+        capture.reply(if turn % 2 == 0 {
+            undelivered("routing_refused")
+        } else {
+            // Model Runner up to 0.4.290 says it this way, with no receipt.
+            SendReply::new("finished").with_reason("error")
+        });
+    }
+    // Another reason after so many tries must not end them.
+    capture.reply(undelivered("handover_failed"));
+    let scheduler = Scheduler::default();
+    let clock = Arc::new(AtomicU64::new(task.finished));
+    task.offer(&scheduler, clock.clone());
+    let mut due = std::time::Instant::now();
+    let mut waited = Duration::ZERO;
+    let mut next = step(&scheduler, due);
+    for turn in 1..=refusals + 1 {
+        let Next::Retry(delay) = next else {
+            panic!("the notice was given up after {turn} refusals")
+        };
+        assert!(
+            delay <= Duration::from_secs(10 * 60),
+            "try {turn}: {delay:?}"
+        );
+        let call = capture.receiver.try_recv().unwrap();
+        assert!(!task.delivered(), "a refused notice counted as delivered");
+        assert!(call.request["params"]["send_id"].is_string());
+        waited += delay;
+        next = advance_notice(&scheduler, &clock, &mut due, delay);
+    }
+    assert!(waited > Duration::from_secs(5 * 60 * 60), "{waited:?}");
+    assert!(matches!(next, Next::Done));
+    let last = capture.receiver.try_recv().unwrap();
+    assert_eq!(
+        last.request["params"]["send_id"],
+        format!("aft:bash:{}:{}", task.task, refusals + 2)
+    );
+    assert!(task.delivered());
+}
+
+#[test]
+fn a_finished_run_counts_as_undelivered_only_for_an_error_without_a_receipt() {
+    let bytes = |reply: serde_json::Value| serde_json::to_vec(&reply).unwrap();
+    let refused = bytes(json!({"state": "finished", "run_id": "r", "reason": "error"}));
+    assert!(matches!(
+        decode_send_reply(&refused, true),
+        Outcome::NotDelivered(reason) if reason == ROUTING_REFUSED
+    ));
+    // Without a delivery list the runner never sends receipts, so it proves nothing.
+    assert!(matches!(
+        decode_send_reply(&refused, false),
+        Outcome::Accepted
+    ));
+    for delivered in [
+        json!({"state": "finished", "run_id": "r"}),
+        json!({"state": "finished", "run_id": "r", "reason": "error", "delivered": {"as": "turn"}}),
+    ] {
+        assert!(
+            matches!(
+                decode_send_reply(&bytes(delivered.clone()), true),
+                Outcome::Accepted
+            ),
+            "{delivered}"
+        );
+    }
+}
+
 #[test]
 fn runner_notices_not_delivered_reminder_drops_once_without_resend() {
     let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();

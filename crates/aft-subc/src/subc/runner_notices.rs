@@ -29,6 +29,11 @@ use subc_protocol::{
 const MAX_ATTEMPTS: usize = 10;
 const MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_GENERATIONS: u8 = 5;
+/// The runner had no free account for the run that would have read the words.
+const ROUTING_REFUSED: &str = "routing_refused";
+/// An account's limit can last for hours, so these tries go on for `MAX_AGE_MS`.
+/// Ten minutes keep the count of a day's tries within the stored `u8`.
+const ROUTING_REFUSED_MAX_DELAY_SECS: u64 = 10 * 60;
 const RUNNER_CARRIERS: &[&str] = &["reserved:thalamus-harness", "reserved:broca"];
 // The send must be accepted before the result returns to ride that result,
 // rather than the next. Two seconds caps how long a slow runner delays a tool call.
@@ -1740,6 +1745,11 @@ fn flush_delivery_update(
     Ok(())
 }
 
+fn routing_refused_delay(generation: u8) -> Duration {
+    let minutes = 1u64 << u32::from(generation).min(4);
+    Duration::from_secs((minutes * 60).min(ROUTING_REFUSED_MAX_DELAY_SECS))
+}
+
 fn decode_send_reply(bytes: &[u8], receipt_semantics: bool) -> Outcome {
     decode_send_reply_with_ack(bytes, receipt_semantics).0
 }
@@ -1773,6 +1783,15 @@ fn decode_send_reply_with_ack(bytes: &[u8], receipt_semantics: bool) -> (Outcome
             // word the runner can still answer differently.
             let receipt = reply.delivered.as_ref().map(|receipt| receipt.r#as());
             let undelivered = matches!(receipt, Some(DeliveredAs::Pending | DeliveredAs::Other(_)));
+            // Model Runner up to 0.4.290 answers this when no account was free: the
+            // run never started, and without a receipt the words reached nobody.
+            if receipt_semantics
+                && receipt.is_none()
+                && reply.state == states::FINISHED
+                && reply.reason.as_deref() == Some("error")
+            {
+                return (Outcome::NotDelivered(ROUTING_REFUSED.into()), None);
+            }
             let ack = if receipt.is_some() && !undelivered {
                 Some(SendAck::Delivered)
             } else {
@@ -2467,14 +2486,24 @@ fn offer(
                 if completion {
                     let mut request = current_request.expect("send reply has a frozen request");
                     // llm-runner 0.8.58 defines host_refused as permanent: resending cannot help.
+                    let routing_refused = reason == ROUTING_REFUSED;
+                    // Waiting for an account can use up more tries than the cap. A later
+                    // refusal for another reason then goes on at the slow pace, instead
+                    // of losing the notice at its first failure.
+                    let beyond_cap = generation > MAX_GENERATIONS;
+                    let delay = if routing_refused || beyond_cap {
+                        routing_refused_delay(generation)
+                    } else {
+                        retry_delay(*attempt)
+                    };
                     let (next_generation, phase) = if reason == "host_refused" {
                         crate::slog_info!("runner notice task={task_id} session={} not_delivered reason={reason}; retired", owner.session);
                         (generation, RunnerCompletionPhase::Retired)
-                    } else if generation < MAX_GENERATIONS {
-                        let next_generation = generation + 1;
+                    } else if generation < MAX_GENERATIONS || routing_refused || beyond_cap {
+                        let next_generation = generation.saturating_add(1);
                         request.send_id = format!("{id}:{next_generation}");
                         crate::slog_info!("runner notice task={task_id} session={} not_delivered reason={reason}; retrying generation={next_generation}", owner.session);
-                        (next_generation, RunnerCompletionPhase::Ready { due_ms: timestamp.saturating_add(retry_delay(*attempt).as_millis() as u64) })
+                        (next_generation, RunnerCompletionPhase::Ready { due_ms: timestamp.saturating_add(delay.as_millis() as u64) })
                     } else {
                         crate::slog_error!("runner notice task={task_id} session={} not_delivered after {MAX_GENERATIONS} generations reason={reason}", owner.session);
                         (generation, RunnerCompletionPhase::Retired)
@@ -2486,7 +2515,6 @@ fn offer(
                     if next_generation != generation {
                         *work_follow.send_id.lock().unwrap() = None;
                         receipt.applied();
-                        let delay = retry_delay(*attempt);
                         *attempt = attempt.saturating_add(1);
                         return Next::Retry(delay.min(Duration::from_millis(MAX_AGE_MS.saturating_sub(age))));
                     }

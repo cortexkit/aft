@@ -1,0 +1,1 @@
+- When a long command ends while your account is used up, the Fonso now hears of it once an account is free again. Until now the notice was lost.
