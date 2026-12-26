@@ -16,6 +16,7 @@ import {
   allowV2WatchWake,
   decideV2SubagentNotice,
   registerV2SessionLifecycle,
+  trackV2BackgroundTask,
   v2SubagentIsWoken,
 } from "../v2-session-lifecycle.js";
 import { registerV2ToolHooks } from "../v2-tool-hooks.js";
@@ -47,7 +48,7 @@ async function rig(options: RigOptions = {}) {
   const version = "version" in options ? options.version : "2.3.0";
   const parentID = options.parentID ?? "parent";
   const bus = await Effect.runPromise(
-    PubSub.unbounded<{ type: string; data: { sessionID: string; reason?: string } }>(),
+    PubSub.unbounded<{ type: string; durable?: { seq: number }; data: Record<string, unknown> }>(),
   );
   const scope = await Effect.runPromise(Scope.make());
   const hooks: Array<(event: never) => Effect.Effect<unknown>> = [];
@@ -118,6 +119,36 @@ async function rig(options: RigOptions = {}) {
     pending,
     publish,
     event,
+    async hostEvent(type: string, data: Record<string, unknown>, seq?: number) {
+      await Effect.runPromise(
+        PubSub.publish(bus, { type, data, durable: seq === undefined ? undefined : { seq } }),
+      );
+      await Bun.sleep(20);
+    },
+    async launch(taskID: string) {
+      await event("started");
+      await trackV2BackgroundTask(ctx, { sessionID, directory }, taskID, 0);
+      await r.hostEvent(
+        "session.inbox.delivered",
+        { sessionID: parentID, inboxID: "msg_parent" },
+        2,
+      );
+      await r.hostEvent(
+        "session.step.started",
+        { sessionID: parentID, assistantMessageID: "msg_launch" },
+        3,
+      );
+      const call = {
+        tool: "subagent",
+        sessionID: parentID,
+        messageID: "msg_launch",
+        input: {},
+        status: "completed",
+        result: { output: { sessionID }, metadata: { sessionID } },
+      };
+      for (const hook of hooks) await Effect.runPromise(hook(call as never));
+      await event("succeeded");
+    },
     wokenBy: () => wakes.map((wake) => wake.metadata?.task_ids),
     async finish(taskID: string) {
       const completion = {
@@ -150,6 +181,41 @@ async function rig(options: RigOptions = {}) {
 }
 
 for (const transport of ["standalone", "subc"] as const) {
+  test(`${transport}: cancelling the host job of an idle child suppresses its completion wake`, async () => {
+    const r = await rig({ transport });
+    try {
+      await r.hostEvent("experimental.job.updated", {
+        info: {
+          kind: "subagent",
+          status: "cancelled",
+          sessionID: "parent",
+          childSessionID: "child",
+        },
+      });
+      await r.finish("bash-old");
+      expect(r.wokenBy()).toEqual([]);
+      await r.event("started");
+      await r.event("succeeded");
+      await r.finish("bash-new");
+      expect(r.wokenBy()).toEqual([["bash-new"]]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test(`${transport}: a parent revert committed before delivery suppresses the child completion wake`, async () => {
+    const r = await rig({ transport });
+    try {
+      await r.launch("bash-undone");
+      await r.hostEvent("session.revert.committed", { sessionID: "parent", to: "msg_parent" }, 4);
+      await r.hostEvent("session.execution.started", { sessionID: "parent" }, 5);
+      await r.finish("bash-undone");
+      expect(r.wokenBy()).toEqual([]);
+    } finally {
+      await r.close();
+    }
+  });
+
   test(`${transport}: OpenCode 2.3.0 wakes an idle subagent once with its result`, async () => {
     const r = await rig({ transport });
     try {

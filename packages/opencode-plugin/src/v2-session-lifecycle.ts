@@ -1,5 +1,10 @@
+import type { ToolDomain } from "@opencode/plugin/effect/tool";
 import { Cause, Effect, Stream } from "effect";
-import { bgCompletionConsumed, markHeldBgCompletions } from "./bg-notifications.js";
+import {
+  bgCompletionConsumed,
+  markHeldBgCompletions,
+  sessionBgStates,
+} from "./bg-notifications.js";
 import { error as logError, warn } from "./logger.js";
 import { releaseSessionState } from "./shared/session-cleanup.js";
 import {
@@ -13,6 +18,7 @@ import { resolveSubagentStatus } from "./shared/subagent-detect.js";
 import { v2HostReportsEverySubagentTurn, v2SubagentIsUnreported } from "./shared/v2-context.js";
 import { callBashBridge } from "./tools/_shared.js";
 import type { PluginContext } from "./types.js";
+import { V2SubagentLaunches } from "./v2-subagent-launches.js";
 
 interface SessionWatches {
   stopped: boolean;
@@ -49,7 +55,10 @@ export async function awaitV2ExecutionSettlement(
 ): Promise<void> {
   await stateFor(client, sessionID, false)?.settling?.promise;
 }
-const locations = new WeakMap<object, Map<string, SessionWatches>>();
+const locations = new WeakMap<
+  object,
+  { sessions: Map<string, SessionWatches>; launches: V2SubagentLaunches }
+>();
 /**
  * Sessions the host has deleted, per Location. A background spawn or watch
  * registration can answer after the delete event; without this record that
@@ -88,7 +97,7 @@ function rememberDeleted(client: object, sessionID: string): void {
 
 /** Test-only visibility into retained session entries, including task-kill closures. */
 export function _v2SessionCountForTest(client: object): number {
-  return locations.get(client)?.size ?? 0;
+  return locations.get(client)?.sessions.size ?? 0;
 }
 
 function newSessionWatches(): SessionWatches {
@@ -106,7 +115,7 @@ function newSessionWatches(): SessionWatches {
 
 function stateFor(client: unknown, sessionID: string, create = true): SessionWatches | undefined {
   if (!client || typeof client !== "object") return;
-  const sessions = locations.get(client);
+  const sessions = locations.get(client)?.sessions;
   if (!sessions) return;
   let state = sessions.get(sessionID);
   if (!state && sessionDeleted(client, sessionID)) {
@@ -124,6 +133,15 @@ function stateFor(client: unknown, sessionID: string, create = true): SessionWat
 
 export function v2SubagentStopped(client: unknown, sessionID: string): boolean {
   return stateFor(client, sessionID, false)?.stopped === true;
+}
+
+/** A completion from a stopped task must not wake a later execution when the bridge retries it. */
+export function v2SubagentWakeBlocked(client: unknown, sessionID: string, taskId: string): boolean {
+  const state = stateFor(client, sessionID, false);
+  if (!state) return sessionDeleted(client, sessionID);
+  if (!state.stopped && state.wakes.has(taskId)) return false;
+  if (state.stopped) state.stoppedTasks.add(taskId);
+  return state.stoppedTasks.has(taskId);
 }
 
 export function v2StopEpoch(client: unknown, sessionID: string): number {
@@ -194,8 +212,8 @@ async function killStoppedBackgroundTasks(
       }),
     );
   };
-  for (const [owner, state] of locations.get(client) ?? []) {
-    if (owner !== sessionID) continue;
+  const state = stateFor(client, sessionID, false);
+  if (state) {
     const tasks = [...state.tasks];
     state.tasks.clear();
     for (const [taskId, kill] of tasks) {
@@ -242,6 +260,37 @@ async function killStoppedBackgroundTasks(
   await Promise.all(kills);
 }
 
+function stopSubagent(
+  client: object,
+  sessionID: string,
+  ctx?: PluginContext,
+  stoppedAt?: number,
+): void {
+  const state = stateFor(client, sessionID);
+  if (!state || state.stopped) return;
+  state.running = false;
+  state.woken = false;
+  state.stopped = true;
+  state.stopEpoch += 1;
+  state.wakes.clear();
+  state.settling?.resolve();
+  state.settling = undefined;
+  locations.get(client)?.launches.forget(sessionID);
+  const watches = [...state.watches.values()];
+  state.watches.clear();
+  // Capture the targets, but do not delay lifecycle events for a resumed turn.
+  void Promise.all([
+    killStoppedBackgroundTasks(client, sessionID, ctx, stoppedAt),
+    ...watches.map((watch) =>
+      watch.cancel().catch((error) => {
+        warn(
+          `[bash_watch] failed to cancel stopped session ${sessionID}'s watch on ${watch.taskId}: ${String(error)}`,
+        );
+      }),
+    ),
+  ]);
+}
+
 export function allowV2WatchWake(client: unknown, sessionID: string, taskId: string): void {
   const state = stateFor(client, sessionID);
   if (state && !state.stopped) state.wakes.add(taskId);
@@ -278,8 +327,7 @@ export async function decideV2SubagentNotice(
   }
   if (!v2HostReportsEverySubagentTurn(client)) return "hold";
   const decide = () => {
-    if (state.stopped) state.stoppedTasks.add(taskId);
-    if (state.stoppedTasks.has(taskId)) return "hold";
+    if (v2SubagentWakeBlocked(client, sessionID, taskId)) return "hold";
     // While a turn runs, a consumed task can also be one a watch still waits for.
     if (bgCompletionConsumed(sessionID, taskId)) return state.running ? "hold" : "read";
     // A running turn gets the result with its next tool result. A turn AFT
@@ -329,6 +377,20 @@ export function forgetV2Watch(client: unknown, sessionID: string, taskId: string
   for (const [watchId, watch] of state.watches) {
     if (watch.taskId === taskId) state.watches.delete(watchId);
   }
+  if (typeof client === "object" && client) pruneLaunch(client, sessionID, state);
+}
+
+function pruneLaunch(client: object, sessionID: string, state: SessionWatches): void {
+  const pending = sessionBgStates.get(sessionID);
+  if (
+    !state.running &&
+    state.tasks.size === 0 &&
+    state.watches.size === 0 &&
+    !pending?.pendingCompletions.length &&
+    !pending?.pendingPatternMatches.length
+  ) {
+    locations.get(client)?.launches.forget(sessionID);
+  }
 }
 
 export async function trackV2Watch(
@@ -368,13 +430,23 @@ export function registerV2SessionLifecycle(
   onTurnEnd?: (sessionID: string) => Promise<void>,
 ) {
   const host = context as {
+    tool?: ToolDomain;
     event?: {
       subscribe?: () => Stream.Stream<
         {
           type: string;
           created?: number;
+          durable?: { seq: number };
           location?: { directory: string; workspaceID?: string };
-          data: { sessionID?: string; reason?: string };
+          data: {
+            sessionID?: string;
+            reason?: string;
+            inboxID?: string;
+            assistantMessageID?: string;
+            revert?: { messageID?: string };
+            to?: string;
+            info?: { kind?: string; status?: string; childSessionID?: string };
+          };
         },
         unknown
       >;
@@ -383,7 +455,8 @@ export function registerV2SessionLifecycle(
   return Effect.gen(function* () {
     if (!host.event?.subscribe || !context || typeof context !== "object") return;
     const sessions = new Map<string, SessionWatches>();
-    locations.set(context, sessions);
+    const launches = new V2SubagentLaunches();
+    locations.set(context, { sessions, launches });
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         for (const state of sessions.values()) state.settling?.resolve();
@@ -393,6 +466,21 @@ export function registerV2SessionLifecycle(
     // toPull acquires the subscription; the scoped consumer starts pulling it
     // before registration returns, rather than merely constructing a Stream.
     const pull = yield* Stream.toPull(host.event.subscribe());
+    if (typeof host.tool?.hook === "function") {
+      yield* host.tool.hook("execute.after", (event) =>
+        Effect.sync(() => {
+          if (event.tool !== "subagent" || event.status !== "completed") return;
+          // Calls supplying a session ID continue an existing child, not launch it.
+          if ((event.input as { sessionID?: unknown } | null)?.sessionID) return;
+          const output = event.result.output as { sessionID?: unknown } | undefined;
+          const childID = output?.sessionID;
+          if (typeof childID !== "string" || childID !== event.result.metadata?.sessionID) return;
+          launches.launched(childID, event.sessionID, event.messageID);
+          const state = sessions.get(childID);
+          if (state) pruneLaunch(context, childID, state);
+        }),
+      );
+    }
     yield* Effect.forkScoped(
       Effect.forever(
         pull.pipe(
@@ -401,13 +489,47 @@ export function registerV2SessionLifecycle(
               events,
               (event) =>
                 Effect.promise(async () => {
+                  if (event.type === "experimental.job.updated") {
+                    // This is the child job, not a shell or another job owned by its parent.
+                    const job = event.data.info;
+                    if (
+                      job?.kind === "subagent" &&
+                      job.status === "cancelled" &&
+                      job.childSessionID
+                    )
+                      stopSubagent(context, job.childSessionID, ctx, event.created);
+                    return;
+                  }
                   const sessionID = event.data.sessionID;
                   if (!sessionID) return;
+                  const messageID =
+                    event.type === "session.inbox.delivered"
+                      ? event.data.inboxID
+                      : event.type === "session.step.started"
+                        ? event.data.assistantMessageID
+                        : undefined;
+                  if (messageID && event.durable) {
+                    launches.message(sessionID, messageID, event.durable.seq);
+                    return;
+                  }
+                  if (
+                    event.type === "session.revert.staged" ||
+                    event.type === "session.revert.committed"
+                  ) {
+                    const committed = event.type === "session.revert.committed";
+                    const boundary = committed ? event.data.to : event.data.revert?.messageID;
+                    if (boundary) {
+                      for (const childID of launches.reverted(sessionID, boundary, committed))
+                        stopSubagent(context, childID, ctx, event.created);
+                    }
+                    return;
+                  }
                   if (event.type === "session.moved") {
                     clearSessionDirectory(sessionID);
                     return;
                   }
                   if (event.type === "session.deleted") {
+                    launches.deleted(sessionID);
                     const state = sessions.get(sessionID);
                     // Collect the in-memory kill targets before the entry is
                     // dropped; killStoppedBackgroundTasks reads them from it.
@@ -495,6 +617,7 @@ export function registerV2SessionLifecycle(
                       state.running = false;
                       state.settling?.resolve();
                       state.settling = undefined;
+                      pruneLaunch(context, sessionID, state);
                     }
                     // Other interruptions mean the host is shutting down or
                     // another turn takes over, so there is no idle session to wake.
@@ -518,28 +641,7 @@ export function registerV2SessionLifecycle(
                     state.settling = undefined;
                     return;
                   }
-                  // Clear `running` only now: while the role lookup above was
-                  // pending, it kept a result from waking the stopped session.
-                  state.running = false;
-                  state.stopped = true;
-                  state.stopEpoch += 1;
-                  state.wakes.clear();
-                  state.settling?.resolve();
-                  state.settling = undefined;
-                  const watches = [...state.watches.values()];
-                  state.watches.clear();
-                  // Cleanup targets are captured now, but do not block later
-                  // lifecycle events for a resumed execution while kills settle.
-                  void Promise.all([
-                    killStoppedBackgroundTasks(context, sessionID, ctx, event.created),
-                    ...watches.map((watch) =>
-                      watch.cancel().catch((error) => {
-                        warn(
-                          `[bash_watch] failed to cancel stopped session ${sessionID}'s watch on ${watch.taskId}: ${String(error)}`,
-                        );
-                      }),
-                    ),
-                  ]);
+                  stopSubagent(context, sessionID, ctx, event.created);
                 }),
               { discard: true },
             ),

@@ -43,8 +43,13 @@ import {
   noteV2ToolAbort,
   v2SessionDeleted,
   v2SubagentStopped,
+  v2SubagentWakeBlocked,
 } from "../v2-session-lifecycle.js";
-import { type V2SessionAdmission, V2SessionDelivery } from "./session-delivery.js";
+import {
+  type CompletionWake,
+  type V2SessionAdmission,
+  V2SessionDelivery,
+} from "./session-delivery.js";
 
 export interface V2WakeHostContext {
   readonly session: V2SessionAdmission;
@@ -408,13 +413,19 @@ export function createV2RuntimeConsumer(
   getBridge?: (root?: string) => AftProjectTransport,
   options: V2RuntimeConsumerOptions = {},
 ): V2RuntimeConsumer {
-  const delivery = new V2SessionDelivery(context.session);
+  const wakeBlocked = (wake: CompletionWake) =>
+    wake.taskIDs.some((taskID) => v2SubagentWakeBlocked(context, wake.sessionID, taskID));
+  const delivery = new V2SessionDelivery(context.session, undefined, wakeBlocked);
   // SubC owns acknowledgement retries outside admission. Completion and
   // non-batched watch keys are kept until their acknowledgement is confirmed,
   // then for SUBC_ACKED_WAKE_HOLD_MS more to absorb late duplicates, then
   // retired. Batched watch keys clear as soon as an acknowledgement is
   // confirmed or the watch is absent from the pending list.
-  const subcDelivery = new V2SessionDelivery(context.session, Number.POSITIVE_INFINITY);
+  const subcDelivery = new V2SessionDelivery(
+    context.session,
+    Number.POSITIVE_INFINITY,
+    wakeBlocked,
+  );
   const scheduleAckedWakeRetirement = options.scheduleAckedWakeRetirement ?? scheduleUnrefTimer;
   const ackedWakeRetirements = new Map<string, () => void>();
   const retireSubcWakeAfterHold = (wake: {
