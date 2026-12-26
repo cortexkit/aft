@@ -1,17 +1,17 @@
 #[path = "list_envelope_conformance/support.rs"]
 mod support;
 
+use crate::list_cut_guard::{discover_list_cutting_sites, validate_discovered_cuts, DiscoveredCut};
 use aft::commands::callgraph_store_adapter::callgraph_surface::HUB_SUMMARY_LIMIT;
 use aft::list_envelope::{Reason, Total, Unit};
 use aft_index::list_surfaces::ReasonKind;
 use serde_json::json;
 use support::{
-    capped_fixtures, capped_parity_fixtures, discover_list_cutting_sites, find_call_sites,
-    kind_bound_cases, validate_capped_parity_coverage, validate_discovered_cuts,
-    validate_exemption_list, validate_fixture_schema, validate_hub_trigger,
-    validate_kind_bound_case, validate_recursive_envelope_keys, validate_renderer_call_sites,
-    validate_surface_specs, validate_trailer, CallSite, CompletePathExemption, DiscoveredCut,
-    ReasonSpec, COMPLETE_PATH_EXEMPTIONS, SURFACE_SPECS,
+    capped_fixtures, capped_parity_fixtures, find_call_sites, kind_bound_cases,
+    validate_capped_parity_coverage, validate_exemption_list, validate_fixture_schema,
+    validate_hub_trigger, validate_kind_bound_case, validate_recursive_envelope_keys,
+    validate_renderer_call_sites, validate_surface_specs, validate_trailer, CallSite,
+    CompletePathExemption, ReasonSpec, COMPLETE_PATH_EXEMPTIONS, SURFACE_SPECS,
 };
 
 const MUTATED_SEARCH_REASONS: &[ReasonSpec] = &[

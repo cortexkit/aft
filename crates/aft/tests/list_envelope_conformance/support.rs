@@ -34,10 +34,6 @@ use aft::subc_format::{format_response_with_context, FormatContext, OutlineMode}
 use aft_base::list_envelope::skipped_files_envelope;
 use serde_json::{json, Map, Value};
 
-pub use crate::list_cut_guard::{
-    discover_list_cutting_sites, resolve_cut, validate_discovered_cuts, DiscoveredCut,
-};
-
 fn fixture_search_envelope(
     shown: usize,
     more_available: bool,
