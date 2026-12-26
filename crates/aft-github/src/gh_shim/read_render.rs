@@ -1014,6 +1014,14 @@ fn checks(
     Ok(Value::Array(rows))
 }
 
+/// Whether a pull request was merged. Issue search results carry the merge time
+/// inside `pull_request`, pull request replies at the top.
+fn is_merged(row: &Value) -> bool {
+    row["merged"] == true
+        || row["merged_at"].is_string()
+        || row["pull_request"]["merged_at"].is_string()
+}
+
 fn normalize(row: &Value, tuple: &str) -> Value {
     let Some(object) = row.as_object() else {
         return row.clone();
@@ -1080,6 +1088,9 @@ fn normalize(row: &Value, tuple: &str) -> Value {
     {
         result.insert("repository".into(), normalize(repository, "repo view"));
     }
+    if let Some(parent) = row.get("parent").filter(|parent| parent.is_object()) {
+        result.insert("parent".into(), normalize(parent, "repo view"));
+    }
     if let Some(author) = row.get("author").filter(|author| author.is_object()) {
         result.insert("author".into(), actor(author));
     }
@@ -1109,6 +1120,19 @@ fn normalize(row: &Value, tuple: &str) -> Value {
             );
         }
     }
+    if let Some(labels) = result.get_mut("labels").and_then(Value::as_array_mut) {
+        // gh's label id is the node ID; REST calls the database number `id`.
+        for label in labels {
+            if label["node_id"].is_string() {
+                label["id"] = label["node_id"].clone();
+            }
+        }
+    }
+    if tuple == "assets" {
+        // gh's `url` downloads the file; REST's `url` is the asset's API address,
+        // which the table above has already copied to `apiUrl`.
+        result.insert("url".into(), row["browser_download_url"].clone());
+    }
     for field in ["head", "base"] {
         if let Some(branch) = row.get(field) {
             result.insert(format!("{field}RefName"), branch["ref"].clone());
@@ -1119,7 +1143,7 @@ fn normalize(row: &Value, tuple: &str) -> Value {
         if let Some(state) = row["state"].as_str() {
             result.insert(
                 "state".into(),
-                json!(if row["merged_at"].is_string() {
+                json!(if is_merged(row) {
                     "MERGED".into()
                 } else {
                     state.to_ascii_uppercase()
@@ -1152,9 +1176,11 @@ fn normalize(row: &Value, tuple: &str) -> Value {
             "isCrossRepository".into(),
             json!(row["head"]["repo"]["full_name"] != row["base"]["repo"]["full_name"]),
         );
+        // Until a pull request is merged, REST's `merge_commit_sha` is GitHub's
+        // temporary test merge, which gh reports as `potentialMergeCommit`.
         result.insert(
             "mergeCommit".into(),
-            if row["merge_commit_sha"].is_string() {
+            if is_merged(row) && row["merge_commit_sha"].is_string() {
                 json!({"oid": row["merge_commit_sha"]})
             } else {
                 Value::Null
@@ -1200,7 +1226,13 @@ fn normalize(row: &Value, tuple: &str) -> Value {
         };
         result.insert("state".into(), json!(state.to_ascii_uppercase()));
         result.insert("bucket".into(), json!(bucket));
-        result.insert("link".into(), row["html_url"].clone());
+        // gh links to the page of the service that ran the check. Commit
+        // statuses have only the address stored under `html_url`.
+        let link = match row["details_url"].as_str() {
+            Some(details) if !details.is_empty() => &row["details_url"],
+            _ => &row["html_url"],
+        };
+        result.insert("link".into(), link.clone());
         result.insert(
             "description".into(),
             row.get("description").cloned().unwrap_or(json!("")),

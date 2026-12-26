@@ -201,6 +201,15 @@ fn log_reply(body: &[u8], offset: u64, total_bytes: u64) -> ReadReply {
         total_bytes,
     })
 }
+fn search_reply(items: Vec<Value>) -> ReadReply {
+    ReadReply::Search(read_contract::SearchReply {
+        total_count: items.len() as u64,
+        incomplete_results: false,
+        items,
+        next_page: None,
+    })
+}
+
 fn run_json(raw: &[&str], responses: Vec<Value>) -> (Value, Vec<ReadRequest>, i32) {
     let plan = planned(raw);
     let mut responses = responses.into_iter();
@@ -2294,6 +2303,156 @@ fn v20_rest_backed_json_preserves_native_aliases() {
         ],
     );
     assert_eq!(value["files"][0]["path"], "src/lib.rs");
+}
+
+#[test]
+fn merge_commit_is_null_until_the_pull_request_is_merged() {
+    // A reply GitHub gave for an open pull request, which names a test merge.
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../fixtures/gh_shim/workflow-approval-replies.json"
+    ))
+    .unwrap();
+    let open = recorded["pull"].clone();
+    let sha = open["merge_commit_sha"].clone();
+    assert_eq!(open["state"], "open");
+    assert!(sha.is_string());
+    let mut closed = open.clone();
+    closed["state"] = json!("closed");
+    closed["merged"] = json!(false);
+    closed["merged_at"] = Value::Null;
+    let mut merged = closed.clone();
+    merged["merged"] = json!(true);
+    let mut merged_at = closed.clone();
+    merged_at["merged_at"] = json!("2026-10-19T12:00:00Z");
+
+    for (row, state, commit) in [
+        (open, "OPEN", Value::Null),
+        (closed, "CLOSED", Value::Null),
+        (merged, "MERGED", json!({"oid": sha})),
+        (merged_at, "MERGED", json!({"oid": sha})),
+    ] {
+        let expected = json!({"state": state, "mergeCommit": commit});
+        let (view, _, _) = run_json(
+            &["pr", "view", "2013", "--json", "state,mergeCommit"],
+            vec![row.clone()],
+        );
+        assert_eq!(view, expected);
+
+        let plan = planned(&[
+            "pr",
+            "list",
+            "--state",
+            "all",
+            "--json",
+            "state,mergeCommit",
+        ]);
+        let mut output = Vec::new();
+        render::run(
+            &plan,
+            &mut |request| match request {
+                ReadRequest::Search { .. } => Ok(search_reply(vec![json!({"number": 2013})])),
+                _ => Ok(reply(row.clone())),
+            },
+            &mut output,
+        )
+        .unwrap();
+        let list: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(list, json!([expected]));
+    }
+}
+
+#[test]
+fn rest_members_with_another_meaning_do_not_answer_for_gh_fields() {
+    // A release asset's REST `url` is its API address, not its download.
+    let (value, _, _) = run_json(
+        &["release", "view", "v1", "--json", "assets"],
+        vec![json!({"assets": [{
+            "id": 5,
+            "node_id": "RA_5",
+            "name": "aft.zip",
+            "url": "https://api.github.com/repos/cortexkit/aft/releases/assets/5",
+            "browser_download_url": "https://github.com/cortexkit/aft/releases/download/v1/aft.zip",
+        }]})],
+    );
+    let asset = &value["assets"][0];
+    assert_eq!(
+        asset["url"],
+        "https://github.com/cortexkit/aft/releases/download/v1/aft.zip"
+    );
+    assert_eq!(
+        asset["apiUrl"],
+        "https://api.github.com/repos/cortexkit/aft/releases/assets/5"
+    );
+    assert_eq!(asset["id"], "RA_5");
+
+    // A check's `html_url` is GitHub's page, not the page of the service that ran it.
+    let (value, _, _) = run_json(
+        &["pr", "checks", "42", "--json", "name,link"],
+        vec![
+            json!({"head":{"sha":"abc"}}),
+            json!({"check_runs":[
+                {"name":"external","html_url":"https://github.com/check/7","details_url":"https://ci.example/7"},
+                {"name":"no page","html_url":"https://github.com/check/8","details_url":null},
+            ]}),
+            json!({"statuses":[{"context":"status","state":"success","target_url":"https://ci.example/9"}]}),
+        ],
+    );
+    assert_eq!(
+        value,
+        json!([
+            {"name":"external","link":"https://ci.example/7"},
+            {"name":"no page","link":"https://github.com/check/8"},
+            {"name":"status","link":"https://ci.example/9"},
+        ])
+    );
+
+    // REST's numeric `id` is the database ID; gh's `id` is the node ID.
+    let (value, _, _) = run_json(
+        &["issue", "view", "42", "--json", "labels"],
+        vec![json!({"number":42,"labels":[{"id":7,"node_id":"LA_7","name":"bug"}]})],
+    );
+    assert_eq!(value["labels"][0]["id"], "LA_7");
+    assert_eq!(value["labels"][0]["name"], "bug");
+    let (value, _, _) = run_json(
+        &["repo", "view", "--json", "parent"],
+        vec![json!({"parent":{"id":7,"node_id":"R_7","name":"aft"}})],
+    );
+    assert_eq!(value["parent"]["id"], "R_7");
+    assert_eq!(value["parent"]["name"], "aft");
+}
+
+#[test]
+fn searched_pull_requests_report_that_they_were_merged() {
+    let plan = planned(&[
+        "search",
+        "issues",
+        "fix",
+        "--include-prs",
+        "--json",
+        "number,state",
+    ]);
+    let mut output = Vec::new();
+    render::run(
+        &plan,
+        &mut |_| {
+            Ok(search_reply(vec![
+                json!({"number":1,"state":"closed","pull_request":{"merged_at":"2026-10-19T12:00:00Z"}}),
+                json!({"number":2,"state":"closed","pull_request":{"merged_at":null}}),
+                json!({"number":3,"state":"open"}),
+            ]))
+        },
+        &mut output,
+    )
+    .unwrap();
+    let rows: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(
+        rows,
+        json!([
+            {"number":1,"state":"MERGED"},
+            {"number":2,"state":"CLOSED"},
+            {"number":3,"state":"OPEN"},
+        ])
+    );
 }
 
 #[test]
