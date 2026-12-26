@@ -196,7 +196,10 @@ fn subc_foreground_drain_preserves_route_harness_across_restart() {
         let watch = read_tool_response(&mut stream, 110, "terminal watch delivery").await;
         assert!(!tool_result_is_error(&watch), "{}", frame_body(&watch));
         assert_eq!(tool_response_json(&watch)["status"], "completed");
-        assert!(tool_response_json(&watch)["output_preview"].as_str().unwrap().contains("sentinel-stopped"));
+        assert!(
+            tool_response_json(&watch)["output_preview"].as_str().unwrap().contains("sentinel-stopped"),
+            "{}", frame_body(&watch)
+        );
         send_tool_call(&mut stream, ROUTE_CHANNEL, 111, "bash_drain_completions", json!({})).await;
         let after_watch = read_tool_response(&mut stream, 111, "watch acknowledged completion").await;
         assert!(tool_response_json(&after_watch)["bg_completions"].as_array().unwrap().is_empty(), "{}", frame_body(&after_watch));

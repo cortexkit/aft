@@ -244,7 +244,7 @@ fn a_file_with_two_names_is_indexed_once_the_closed_folder_can_be_looked_through
     use std::os::unix::fs::PermissionsExt;
     // In the system's temporary folder, AFT refuses every file with a second
     // name.
-    let fixture = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let fixture = tempfile::tempdir_in(crate::test_helpers::test_target_tmpdir()).unwrap();
     let base = std::fs::canonicalize(fixture.path()).unwrap();
     let root = project_named(&base, "project", 2);
     std::fs::hard_link(root.join("caller1.ts"), base.join("second-name.ts")).unwrap();
