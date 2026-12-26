@@ -93,11 +93,22 @@ fn retry_refusal_message(
     waited_ms: Option<u64>,
     can_reduce_cpus: bool,
 ) -> String {
-    let next_step = match reason {
-        "request_rejected" => "correct the request before retrying on the same platform",
-        "queue_wait_exceeded"
-            if can_reduce_cpus
-                && detail.is_some_and(|text| text.starts_with("waiting_on=permits;")) =>
+    let next_step = match (reason, detail) {
+        (_, Some(text))
+            if [
+                "hosted_no_credit",
+                "hosted_budget_exhausted",
+                "hosted_account_",
+                "hosted_clock_behind",
+            ]
+            .iter()
+            .any(|prefix| text.starts_with(prefix)) =>
+        {
+            "A person has to do this. Tell them, and don't retry."
+        }
+        ("request_rejected", _) => "correct the request before retrying on the same platform",
+        ("queue_wait_exceeded", Some(text))
+            if can_reduce_cpus && text.starts_with("waiting_on=permits;") =>
         {
             "retry on the same platform with fewer vCPUs"
         }
@@ -188,5 +199,24 @@ mod tests {
             retry_refusal_message("request_rejected", Some("invalid path"), None, true),
             "runon refused: remote refused: request_rejected (invalid path); command was not run; correct the request before retrying on the same platform"
         );
+    }
+
+    #[test]
+    fn remote_refusal_hosted_account_problems_need_a_person() {
+        for (reason, detail) in [
+            ("request_rejected", "hosted_no_credit: credit is used up"),
+            ("request_rejected", "hosted_budget_exhausted"),
+            (
+                "runner_authentication_failed",
+                "hosted_account_auth_required",
+            ),
+            ("unreachable", "hosted_account_transient"),
+            ("request_rejected", "hosted_clock_behind: check the clock"),
+        ] {
+            assert_eq!(
+                retry_refusal_message(reason, Some(detail), None, true),
+                format!("runon refused: remote refused: {reason} ({detail}); command was not run; A person has to do this. Tell them, and don't retry.")
+            );
+        }
     }
 }
