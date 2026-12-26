@@ -2093,12 +2093,67 @@ impl TargetIgnoreRules {
         Self::load(&mut rules.aft, directory, &directory.join(".aftignore"));
         rules
     }
+
+    /// Whether a rule matches `directory` itself, not one of its parents.
+    fn ignores_directory(&self, directory: &Path) -> bool {
+        [&self.aft, &self.plain, &self.git]
+            .into_iter()
+            .flat_map(|family| family.iter().rev())
+            .map(|matcher| matcher.matched(directory, true))
+            .find(|matched| !matched.is_none())
+            .is_some_and(|matched| matched.is_ignore())
+    }
 }
 
 #[doc(hidden)]
 pub fn target_is_ignored(path: &Path) -> bool {
     crate::bounded_io::run(path, None, |path| Ok(target_is_ignored_unbounded(&path)))
         .unwrap_or(false)
+}
+
+/// Whether a search that starts at `outer` stays out of `inner`, a directory
+/// below it, although naming `inner` on its own would search it: an ignore rule
+/// matches a directory on the way, or a linked worktree of the same repository
+/// begins there. Both paths are canonical. A confined call answers `false`: it
+/// treats a named ignored directory like any other one.
+fn walk_leaves_out_named_directory(outer: &Path, inner: &Path) -> bool {
+    if crate::data_layer::read_fence::active() {
+        return false;
+    }
+    let outer = outer.to_path_buf();
+    crate::bounded_io::run(inner, None, move |inner| {
+        Ok(walk_leaves_out_named_directory_unbounded(&outer, &inner))
+    })
+    .unwrap_or(false)
+}
+
+fn walk_leaves_out_named_directory_unbounded(outer: &Path, inner: &Path) -> bool {
+    let Ok(below) = inner.strip_prefix(outer) else {
+        return false;
+    };
+    let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(outer);
+    let bounded = crate::project_walk::BoundedIgnoreRules::for_root(outer);
+    let mut rules = match bounded {
+        Some(_) => TargetIgnoreRules::default(),
+        None => TargetIgnoreRules::for_root(outer),
+    };
+    let mut directory = outer.to_path_buf();
+    // One directory at a time, as a walk meets them. The rule that ignores
+    // `outer` itself must not count, because `outer` is searched by name.
+    for name in below.components() {
+        directory.push(name);
+        let ignored = match &bounded {
+            Some(bounded) => bounded.is_ignored(&directory, true),
+            None => rules.ignores_directory(&directory),
+        };
+        if ignored || worktrees.is_nested_worktree_root(&directory) {
+            return true;
+        }
+        if bounded.is_none() {
+            rules = rules.for_directory(&directory);
+        }
+    }
+    false
 }
 
 /// Compare the walker's admitted names with one immediate directory listing.
