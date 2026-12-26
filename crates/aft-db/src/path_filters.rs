@@ -83,6 +83,10 @@ impl PathFilters {
         self
     }
 
+    pub(crate) fn has_secondary_filter_root(&self) -> bool {
+        self.secondary_filter_root.is_some()
+    }
+
     /// For searches already matching below the requested path, add the
     /// project-relative form only when the request starts inside the project.
     #[doc(hidden)]

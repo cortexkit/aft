@@ -674,7 +674,10 @@ impl ResolvedRoot {
         let Some(project) = &self.pattern_project_root else {
             return filters.clone();
         };
-        let secondary = if self.filter_root != *project {
+        let project_is_primary = self.filter_root == *project
+            || crate::path_identity::normalize_path(&self.filter_root)
+                == crate::path_identity::normalize_path(project);
+        let secondary = if !project_is_primary {
             project
         } else if is_file {
             self.search_root.parent().unwrap_or(&self.search_root)

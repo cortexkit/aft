@@ -1802,7 +1802,8 @@ impl SearchIndexSnapshot {
         let deadline = make_deadline();
         let io_budget = crate::bounded_io::capture();
         let alloc_label = crate::alloc_trace::carry();
-        let floor_disclosure = aft_db::read_fence::capture();
+        let floor_disclosure = aft_db::read_fence::capture()
+            .for_indexed_floor_filter_root(&self.project_root, filters);
         let judged = aft_db::read_fence::judged_call();
         let verification_claims = AtomicUsize::new(0);
         let claim_verification = || {

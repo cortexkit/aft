@@ -150,6 +150,17 @@ impl Fence {
         self
     }
 
+    /// An indexed read already matched the candidate. Keep the existing name
+    /// check for unscoped calls, but use both forms for a scoped read failure.
+    #[doc(hidden)]
+    pub fn for_indexed_floor_filter_root(self, root: &Path, filters: &PathFilters) -> Self {
+        if filters.has_secondary_filter_root() {
+            self.for_floor_filter_root(root, filters)
+        } else {
+            self
+        }
+    }
+
     /// The caller already matched this candidate with its discovery filters.
     #[doc(hidden)]
     pub fn record_matched_floor(&self, path: &Path) {
@@ -282,37 +293,48 @@ mod ignore_probe_tests {
     }
 
     #[test]
-    fn closed_names_match_relative_path_patterns_in_each_walk_scope() {
+    fn closed_names_match_relative_path_patterns_in_walk_and_index_scopes() {
         let root = Path::new("project");
         let filters = crate::path_filters::build_path_filters(
             &["notes/project-relative".into(), "folder-relative".into()],
             &[],
         )
         .unwrap();
-        with_floor_disclosure(|| {
-            set_floor_name_filter(root, &filters, vec![]);
-            let notes = root.join("notes");
-            let project_relative = notes.join("project-relative");
-            let folder_relative = notes.join("folder-relative");
-            let fence = capture()
-                .for_floor_filter_root(&notes, &filters.clone().with_secondary_filter_root(root));
-            fence.record_floor(&project_relative);
-            fence.record_floor(&folder_relative);
-            fence.record_floor(&notes.join("unnamed"));
-            assert_eq!(
-                fence
-                    .floor_omissions
-                    .as_ref()
-                    .unwrap()
-                    .lock()
-                    .search
-                    .as_ref()
-                    .unwrap()
-                    .named_omissions,
-                BTreeSet::from([project_relative, folder_relative])
-            );
-            Response::error("test", "test", "test")
-        });
+        for indexed in [false, true] {
+            with_floor_disclosure(|| {
+                set_floor_name_filter(root, &filters, vec![]);
+                let notes = root.join("notes");
+                let project_relative = notes.join("project-relative");
+                let folder_relative = notes.join("folder-relative");
+                let fence = if indexed {
+                    capture().for_indexed_floor_filter_root(
+                        root,
+                        &filters.clone().with_secondary_filter_root(&notes),
+                    )
+                } else {
+                    capture().for_floor_filter_root(
+                        &notes,
+                        &filters.clone().with_secondary_filter_root(root),
+                    )
+                };
+                fence.record_floor(&project_relative);
+                fence.record_floor(&folder_relative);
+                fence.record_floor(&notes.join("unnamed"));
+                assert_eq!(
+                    fence
+                        .floor_omissions
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .search
+                        .as_ref()
+                        .unwrap()
+                        .named_omissions,
+                    BTreeSet::from([project_relative, folder_relative])
+                );
+                Response::error("test", "test", "test")
+            });
+        }
     }
 }
 
