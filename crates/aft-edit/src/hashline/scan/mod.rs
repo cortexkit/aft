@@ -17,6 +17,9 @@ use std::time::SystemTime;
 
 pub use crate::hashline::oracle::{normalize_for_tag, tag_for};
 
+mod line_set;
+pub use line_set::LineSet;
+
 /// The maximum size of a read for which callers may choose to publish a
 /// taggable snapshot.  The scanner itself does not enforce this policy: the
 /// read layer owns the user-facing oversize refusal, while this module remains
@@ -69,6 +72,8 @@ pub type RawLine = RawLineRecord;
 
 impl RawLineRecord {
     pub fn new(content: Vec<u8>, terminator: TerminatorKind) -> Self {
+        #[cfg(test)]
+        RECORDS_BUILT.with(|count| count.set(count.get() + 1));
         Self {
             content,
             terminator,
@@ -122,7 +127,7 @@ impl RetainedLine {
 pub struct CoverageInput {
     /// Requested absolute 1-based rows.  Rows outside the file remain
     /// requested but are not seen or eligible.
-    pub requested_lines: BTreeSet<usize>,
+    pub requested_lines: LineSet,
     /// Retain every complete record encountered by the scan.
     pub retain_all: bool,
 }
@@ -136,14 +141,14 @@ impl Default for CoverageInput {
 impl CoverageInput {
     pub fn none() -> Self {
         Self {
-            requested_lines: BTreeSet::new(),
+            requested_lines: LineSet::default(),
             retain_all: false,
         }
     }
 
     pub fn whole_file() -> Self {
         Self {
-            requested_lines: BTreeSet::new(),
+            requested_lines: LineSet::default(),
             retain_all: true,
         }
     }
@@ -163,17 +168,14 @@ impl CoverageInput {
     }
 
     pub fn range(first: usize, last: usize) -> Self {
-        if first > last {
-            return Self::none();
-        }
         Self {
-            requested_lines: (first..=last).collect(),
+            requested_lines: LineSet::range(first, last),
             retain_all: false,
         }
     }
 
     pub fn retains(&self, line_number: usize) -> bool {
-        self.retain_all || self.requested_lines.contains(&line_number)
+        self.retain_all || self.requested_lines.contains(line_number)
     }
 
     pub fn is_whole_file(&self) -> bool {
@@ -328,7 +330,7 @@ impl ScanRequest {
 /// retained; `scanned_line_count` alone never grants eligibility.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScanCoverage {
-    pub requested_lines: BTreeSet<usize>,
+    pub requested_lines: LineSet,
     pub retain_all: bool,
     pub retained_lines: BTreeSet<usize>,
     pub seen_lines: BTreeSet<usize>,
@@ -516,6 +518,15 @@ impl ForwardScanner {
         for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
             consumed += segment.len() as u64;
             if segment.ends_with(b"\n") {
+                self.scanned_line_count += 1;
+                let line_number = self.next_line_number;
+                self.next_line_number += 1;
+                let byte_end = chunk_start + consumed;
+                if !self.request.coverage.retains(line_number) {
+                    self.current_line.clear();
+                    self.current_line_start = byte_end;
+                    continue;
+                }
                 self.current_line
                     .extend_from_slice(&segment[..segment.len() - 1]);
                 let mut content = std::mem::take(&mut self.current_line);
@@ -525,10 +536,6 @@ impl ForwardScanner {
                 } else {
                     TerminatorKind::Lf
                 };
-                self.scanned_line_count += 1;
-                let line_number = self.next_line_number;
-                self.next_line_number += 1;
-                let byte_end = chunk_start + consumed;
                 self.retain_line_if_requested(
                     line_number,
                     RawLineRecord::new(content, terminator),
@@ -552,8 +559,16 @@ impl ForwardScanner {
         self.finished
     }
 
-    /// Finish the one forward scan and publish its complete snapshot.
+    /// Finish the one forward scan and publish its complete snapshot. The
+    /// scanner keeps a copy of it for [`Self::published_snapshot`].
     pub fn finish(&mut self) -> Result<ScanResult, ScanError> {
+        let result = self.finish_scan()?;
+        self.published = result.snapshot.clone();
+        Ok(result)
+    }
+
+    /// [`Self::finish`] for a scanner that is dropped afterwards.
+    fn finish_scan(&mut self) -> Result<ScanResult, ScanError> {
         if self.finished {
             return Err(ScanError::AlreadyFinished);
         }
@@ -563,12 +578,14 @@ impl ForwardScanner {
             let line_number = self.next_line_number;
             let byte_end = self.raw_bytes.len() as u64;
             let content = std::mem::take(&mut self.current_line);
-            self.retain_line_if_requested(
-                line_number,
-                RawLineRecord::new(content, TerminatorKind::None),
-                self.current_line_start,
-                byte_end,
-            );
+            if self.request.coverage.retains(line_number) {
+                self.retain_line_if_requested(
+                    line_number,
+                    RawLineRecord::new(content, TerminatorKind::None),
+                    self.current_line_start,
+                    byte_end,
+                );
+            }
         }
 
         self.finished = true;
@@ -620,7 +637,6 @@ impl ForwardScanner {
         // A finished scanner never consumes its buffers again. Release the raw
         // copy before retaining the API's published snapshot and returned value.
         self.raw_bytes = Vec::new();
-        self.published = Some(snapshot.clone());
         Ok(ScanResult {
             snapshot: Some(snapshot),
             coverage,
@@ -653,6 +669,8 @@ impl ForwardScanner {
 #[cfg(test)]
 thread_local! {
     static SCANNER_BYTE_PUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Line records made from scanned bytes on this thread.
+    pub(super) static RECORDS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Scan a reader once, to EOF, while retaining only the requested coverage.
@@ -677,7 +695,13 @@ pub fn scan_reader_with_provenance<R: Read>(
         }
         scanner.push(&buffer[..read])?;
     }
-    scanner.finish()
+    scanner.finish_scan()
+}
+
+/// How many lines a scan of `bytes` finds.
+pub fn count_lines(bytes: &[u8]) -> usize {
+    let terminated = bytes.iter().filter(|byte| **byte == b'\n').count();
+    terminated + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
 }
 
 /// Convenience whole-file scan for in-memory bytes.
@@ -695,7 +719,7 @@ pub fn scan_bytes_with_request(bytes: &[u8], request: ScanRequest) -> ScanResult
         .push(bytes)
         .expect("a new scanner cannot be finished");
     scanner
-        .finish()
+        .finish_scan()
         .expect("a byte slice scan can finish exactly once")
 }
 
@@ -950,6 +974,33 @@ mod tests {
                 scanner.current_line.push(byte);
             }
         }
+    }
+
+    #[test]
+    fn lines_are_counted_as_the_scan_finds_them() {
+        for bytes in [&b""[..], b"\n", b"a", b"a\n", b"a\r\nb", b"a\n\n", b"\r"] {
+            assert_eq!(
+                count_lines(bytes),
+                scan_bytes(bytes).total_lines,
+                "{bytes:?}"
+            );
+        }
+    }
+
+    /// Lines that aren't kept can still span chunks before one that is.
+    #[test]
+    fn a_kept_line_does_not_take_text_from_the_lines_before_it() {
+        let request = ScanRequest::for_lines([3]);
+        let mut scanner = ForwardScanner::new(request);
+        for chunk in ["fir", "st\nsec", "ond\r\nth", "ird\r", "\nlast"] {
+            scanner.push(chunk.as_bytes()).unwrap();
+        }
+        let snapshot = scanner.finish().unwrap().snapshot.unwrap();
+        let record = RawLineRecord::new(b"third".to_vec(), TerminatorKind::CrLf);
+        assert_eq!(snapshot.raw_record(3), Some(&record));
+        assert_eq!(snapshot.retained_line(3).unwrap().byte_start, 14);
+        assert_eq!(snapshot.retained_line(3).unwrap().byte_end, 21);
+        assert_eq!(snapshot.records.len(), 1);
     }
 
     #[test]

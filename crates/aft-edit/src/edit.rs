@@ -189,9 +189,9 @@ enum SourceWriteTarget<'a> {
     CreateNew { moved_from: &'a Path },
 }
 
-/// Write `bytes`, and note the change if `path` is a CortexKit settings file.
-/// A write that fails gives no note: the old content is still there or back, or
-/// nobody can tell what the file holds.
+/// Write `bytes`, and note them for the path's undo step, and the change if
+/// `path` is a CortexKit settings file. A write that fails gives no note: the
+/// old content is still there or back, or nobody can tell what the file holds.
 fn atomic_write_source_to(
     path: &Path,
     bytes: &[u8],
@@ -201,6 +201,7 @@ fn atomic_write_source_to(
 ) -> std::io::Result<SourceWriteOutcome> {
     let watched = settings_notes::watch(path);
     let written = replace_or_rewrite(path, bytes, restore_mode, target, writer)?;
+    crate::backup::installed::wrote(path, bytes);
     if let Some(watched) = watched {
         watched.wrote(bytes);
     }

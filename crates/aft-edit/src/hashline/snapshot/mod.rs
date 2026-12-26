@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use crate::hashline::scan::{scan_bytes_with_request, CaptureError};
+use crate::hashline::scan::{count_lines, scan_bytes_with_request, CaptureError};
 
 pub use crate::hashline::scan::{
     BoundaryEvidence, CoverageInput, RawLineRecord, RetainedLine, ScanCoverage, ScanRequest,
@@ -913,7 +913,7 @@ fn merge_snapshot_evidence(existing: &Snapshot, incoming: &Snapshot) -> Snapshot
     merged
         .coverage
         .requested_lines
-        .extend(incoming.coverage.requested_lines.iter().copied());
+        .extend(&incoming.coverage.requested_lines);
     merged.coverage.retain_all |= incoming.coverage.retain_all;
     merged
         .coverage
@@ -1697,11 +1697,12 @@ pub fn publish_edit_response_snapshot(
             "final bytes are not valid UTF-8",
         );
     }
-    let whole = scan_bytes_with_request(final_bytes, ScanRequest::whole_file())
+    // Choose the lines first: the scan reads the whole file for the tag, but
+    // makes records only of the lines it is asked for.
+    let selected = affected_output_lines(count_lines(final_bytes), affected);
+    let selected_snapshot = scan_bytes_with_request(final_bytes, ScanRequest::for_lines(selected))
         .snapshot
         .expect("in-memory scans always observe EOF");
-    let selected = affected_output_lines(&whole, affected);
-    let selected_snapshot = snapshot_for_lines(&whole, &selected);
     let outcome = store.publish(canonical_path, selected_snapshot);
     if outcome.oversize() {
         return EditResponseSnapshot::unavailable(
@@ -1760,12 +1761,14 @@ fn snapshot_for_lines(snapshot: &Snapshot, lines: &BTreeSet<usize>) -> Snapshot 
     let records: BTreeMap<usize, RawLineRecord> = snapshot
         .records
         .iter()
-        .filter_map(|(&line, record)| lines.contains(&line).then_some((line, record.clone())))
+        .filter(|(line, _)| lines.contains(*line))
+        .map(|(&line, record)| (line, record.clone()))
         .collect();
     let retained_lines = snapshot
         .retained_lines
         .iter()
-        .filter_map(|(&line, record)| lines.contains(&line).then_some((line, record.clone())))
+        .filter(|(line, _)| lines.contains(*line))
+        .map(|(&line, record)| (line, record.clone()))
         .collect();
     let mut coverage = snapshot.coverage.clone();
     coverage.retained_lines = lines.clone();
@@ -1791,8 +1794,7 @@ fn snapshot_for_lines(snapshot: &Snapshot, lines: &BTreeSet<usize>) -> Snapshot 
     }
 }
 
-fn affected_output_lines(snapshot: &Snapshot, affected: &AffectedRegion) -> BTreeSet<usize> {
-    let total = snapshot.total_lines;
+fn affected_output_lines(total: usize, affected: &AffectedRegion) -> BTreeSet<usize> {
     if total == 0 {
         return BTreeSet::new();
     }
@@ -1811,7 +1813,7 @@ fn affected_output_lines(snapshot: &Snapshot, affected: &AffectedRegion) -> BTre
             selected.insert(end.saturating_add(1));
         }
     }
-    selected.retain(|line| snapshot.records.contains_key(line));
+    selected.retain(|line| *line <= total);
     selected
 }
 
@@ -2169,6 +2171,40 @@ mod tests {
         assert!(snapshot.eof_observed());
     }
 
+    /// Requested lines are kept with the snapshot. Lines past the end of the
+    /// file must not take room there, nor become editable.
+    #[test]
+    fn a_range_far_past_the_end_is_kept_as_one_range() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = writable_fixture(temp.path(), "short.txt", b"one\ntwo\nthree\n");
+        let read = |store: &mut SnapshotStore, start, end| {
+            let selection = ReadSelection::range(start, end);
+            match capture_taggable_read(store, &path, "short.txt", selection).unwrap() {
+                ReadPublication::Tagged {
+                    snapshot,
+                    rendering,
+                } => (snapshot, rendering),
+                other => panic!("expected a tagged read: {other:?}"),
+            }
+        };
+        let (exact, exact_rendering) = read(&mut SnapshotStore::new(), 2, 3);
+
+        let mut store = SnapshotStore::new();
+        let (long, rendering) = read(&mut store, 2, usize::MAX);
+        assert_eq!(long.tag, exact.tag);
+        assert_eq!(rendering, exact_rendering);
+        assert!(equivalent_snapshots(&long, &exact));
+        assert_eq!(long.coverage.requested_lines.range_count(), 1);
+
+        read(&mut store, 1, 1_000_000);
+        read(&mut store, 2, 2_000_000);
+        let merged = store.lookup(&path, &long.tag).unwrap();
+        assert_eq!(merged.coverage.requested_lines.range_count(), 1);
+        assert_eq!(merged.coverage.seen_lines, BTreeSet::from([1, 2, 3]));
+        assert!(!merged.is_seen(4));
+        assert_eq!(merged.residency_bytes(), 14);
+    }
+
     #[test]
     fn empty_or_beyond_eof_ranges_do_not_mint_empty_file_tags() {
         let temp = tempfile::tempdir().unwrap();
@@ -2227,6 +2263,49 @@ mod tests {
         assert!(rendering.text.contains("3:c\n"));
         assert!(!rendering.text.contains("4:d\n"));
         assert!(result.tag().is_some());
+    }
+
+    /// The snapshot of an edit is what a scan of the whole file would give for
+    /// the shown lines, without a record of every other line.
+    #[test]
+    fn edit_response_makes_records_only_of_the_lines_it_shows() {
+        use crate::hashline::scan::RECORDS_BUILT;
+
+        let large = (1..=20_000)
+            .map(|line| format!("line {line} \r\n"))
+            .collect::<String>()
+            + "last";
+        let regions = [
+            (AffectedRegion::from_range(10_000, 10_000), 9_999..=10_001),
+            // The last line, one past the end, and the first line.
+            (AffectedRegion::from_range(20_001, 20_001), 20_000..=20_001),
+            (AffectedRegion::from_range(20_002, 20_002), 20_001..=20_001),
+            (AffectedRegion::from_range(1, 1), 1..=2),
+        ];
+        let whole = scan_bytes_with_request(large.as_bytes(), ScanRequest::whole_file())
+            .snapshot
+            .unwrap();
+        for (affected, shown) in regions {
+            RECORDS_BUILT.with(|count| count.set(0));
+            let result = publish_edit_response_snapshot(
+                &mut SnapshotStore::new(),
+                "/virtual/large.txt",
+                "large.txt",
+                large.as_bytes(),
+                &affected,
+            );
+            let built = RECORDS_BUILT.with(|count| count.get());
+            assert_eq!(built, shown.clone().count(), "{shown:?}");
+            let expected = snapshot_for_lines(&whole, &shown.clone().collect());
+            let snapshot = result.snapshot.unwrap();
+            assert_eq!(snapshot.tag, expected.tag);
+            assert!(equivalent_snapshots(&snapshot, &expected), "{shown:?}");
+            assert_eq!(snapshot.retained_lines, expected.retained_lines);
+            assert_eq!(
+                result.rendering.unwrap(),
+                render_tagged_snapshot(&expected, "large.txt")
+            );
+        }
     }
 
     #[test]

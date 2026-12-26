@@ -926,10 +926,11 @@ fn execute_mv(
     // REM already backed up a removed destination. A case-only move backs up
     // the same entry under its original spelling, not as a separate path.
     let dest_backup = if mv.dest_kind == MvDestinationKind::New {
-        ctx.backups.snapshot_op_tombstone(
+        ctx.backups.snapshot_move_destination(
             ctx.session,
             op_id,
             &mv.dest_canonical,
+            &mv.source_canonical,
             "hashline: MV created destination",
         )
     } else {

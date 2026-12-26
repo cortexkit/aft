@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{canonicalize_key, hash_session, is_loadable_backup_path, BackupStore};
+use super::{canonicalize_key, hash_session, is_loadable_backup_path, BackupEntry, BackupStore};
 use crate::db::DbMutex;
 
 /// Management operation name for the purge request.
@@ -482,18 +482,13 @@ fn purge_backups_inner(
             );
         }
 
+        let mut purged = BTreeSet::new();
         for (session, key) in candidates {
-            // Store mutexes first, then the disk lock: the order every store
-            // uses for its own reads and writes.
-            let mut guards = Vec::new();
-            if !request.dry_run {
-                for store in &namespace_stores {
-                    let guard = store.lock();
-                    if guard.uses_namespace(storage_dir, namespace.as_deref()) {
-                        guards.push(guard);
-                    }
-                }
-            }
+            let mut guards = if request.dry_run {
+                Vec::new()
+            } else {
+                lock_namespace_stores(&namespace_stores, storage_dir, namespace.as_deref())
+            };
             let _disk_lock = if request.dry_run {
                 None
             } else {
@@ -550,9 +545,11 @@ fn purge_backups_inner(
                         removed.add(&session, &measure);
                         report.removed_paths.push(key.display().to_string());
                     }
+                    purged.insert((session, key));
                 }
                 Err(failure) => {
                     if failure.hidden {
+                        purged.insert((session.clone(), key.clone()));
                         // Undo can no longer see the stack, so cached copies
                         // must go too or they would outlive it.
                         for guard in guards.iter_mut() {
@@ -569,12 +566,100 @@ fn purge_backups_inner(
                 }
             }
         }
+        drop_steps_of_moves_from(
+            &purged,
+            &mut working,
+            &namespace_stores,
+            storage_dir,
+            namespace.as_deref(),
+        );
     }
 
     report.matched = matched.finish();
     report.removed = removed.finish();
     report.live_stores = live_store_count.len();
     report
+}
+
+/// Lock the live stores that still show this namespace. Always take them
+/// before a stack's disk lock: every store uses this order for its own reads
+/// and writes.
+fn lock_namespace_stores<'a>(
+    stores: &[LiveStore<'a>],
+    storage_dir: &Path,
+    namespace: Option<&str>,
+) -> Vec<parking_lot::MutexGuard<'a, BackupStore>> {
+    stores
+        .iter()
+        .map(|store| store.lock())
+        .filter(|guard| guard.uses_namespace(storage_dir, namespace))
+        .collect()
+}
+
+/// Whether undoing `entry` deletes a file that was moved from a path whose
+/// history is in `purged`.
+fn moved_from_purged(
+    purged: &BTreeSet<(String, PathBuf)>,
+    session: &str,
+    entry: &BackupEntry,
+) -> bool {
+    super::moves::moved_from(entry)
+        .is_some_and(|source| purged.contains(&(session.to_owned(), source.clone())))
+}
+
+/// Undo can no longer bring back a moved file once the history of its old path
+/// is purged. Drop the steps that would then only delete it at its new path. A
+/// step that can't be dropped here is still safe: undo finds that the source's
+/// backup is gone and keeps a copy of the file (`deletes_the_only_copy`).
+fn drop_steps_of_moves_from(
+    purged: &BTreeSet<(String, PathBuf)>,
+    working: &mut BackupStore,
+    stores: &[LiveStore<'_>],
+    storage_dir: &Path,
+    namespace: Option<&str>,
+) {
+    let sessions: BTreeSet<&str> = purged.iter().map(|(session, _)| session.as_str()).collect();
+    for session in sessions {
+        let examined = &mut PurgeExamined::default();
+        for (_, key) in collect_candidates(working, stores, Some(session), None, examined) {
+            let mut guards = lock_namespace_stores(stores, storage_dir, namespace);
+            let dropped = working
+                .acquire_stack_disk_lock(session, &key)
+                .map_err(|error| error.to_string())
+                .and_then(|_disk_lock| {
+                    let mut stack = working
+                        .read_stack_from_disk_unlocked(session, &key)?
+                        .unwrap_or_default();
+                    let before = stack.len();
+                    stack.retain(|entry| !moved_from_purged(purged, session, entry));
+                    if stack.len() == before {
+                        return Ok(false);
+                    }
+                    if stack.is_empty() {
+                        working
+                            .purge_stack_locked(session, &key)
+                            .map_err(|failure| failure.message)?;
+                    } else {
+                        working
+                            .write_snapshot_to_disk_locked(session, &key, &stack)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(true)
+                });
+            match dropped {
+                Ok(false) => {}
+                Ok(true) => {
+                    for guard in &mut guards {
+                        guard.evict_purged_stack(session, &key);
+                    }
+                }
+                Err(error) => crate::slog_warn!(
+                    "undo step of a move to {} not dropped after its source was purged: {error}",
+                    key.display()
+                ),
+            }
+        }
+    }
 }
 
 // An authenticated import can create history before the first route write
@@ -759,6 +844,7 @@ fn purge_session_path_in_memory(
         .collect::<Vec<_>>();
     let mut removed = TotalsBuilder::default();
     let mut removed_paths = Vec::new();
+    let mut purged = BTreeSet::new();
     for (owner, key) in keys {
         let measure = StackMeasure {
             entries: guard.in_memory_entry_count(&owner, &key),
@@ -767,6 +853,13 @@ fn purge_session_path_in_memory(
         guard.evict_purged_stack(&owner, &key);
         removed.add(&owner, &measure);
         removed_paths.push(key.display().to_string());
+        purged.insert((owner, key));
+    }
+    if let Some(files) = guard.entries.get_mut(session) {
+        files.retain(|_, stack| {
+            stack.retain(|entry| !moved_from_purged(&purged, session, entry));
+            !stack.is_empty()
+        });
     }
     let removed = removed.finish();
     PurgeReport {

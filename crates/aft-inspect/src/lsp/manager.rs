@@ -114,6 +114,8 @@ pub use file_admission::{
     ensure_diagnostic_servers_for_file_unlocked, ensure_server_for_file_detailed_unlocked,
     wait_for_pending_startups_unlocked,
 };
+mod file_request;
+pub use file_request::{send_file_request_unlocked, send_rename_unlocked, SentTexts};
 mod inspect_applicability;
 pub(super) use capacity::ServerCapacitySlot;
 pub use inspect_applicability::walk_inspect_area;
@@ -631,47 +633,6 @@ where
     };
     let reply = request.wait(timeout);
     lock().finish_workspace_pull(server_key, reply)
-}
-
-/// Send an interactive request (hover, definition, references, rename) to the
-/// server that owns `file_path` and wait for its reply, restarting it if idle
-/// reaping detached it after the caller's startup check.
-///
-/// The manager lock is held only to find the client and write the request.
-/// The wait for the reply, up to eight seconds on a busy server, runs without
-/// it: holding the lock there made every other manager user (the request
-/// loop rendering the status bar for a sibling `read`, an edit's `didChange`)
-/// wait for the slow server too. `lock` acquires the manager (for example
-/// `|| ctx.lsp()`). `None` when no running client owns the file.
-pub fn send_file_request_unlocked<R, G>(
-    lock: impl Fn() -> G,
-    file_path: &Path,
-    config: &Config,
-    params: R::Params,
-) -> Option<Result<R::Result, LspError>>
-where
-    R: lsp_types::request::Request,
-    R::Params: serde::Serialize,
-    R::Result: serde::de::DeserializeOwned,
-    G: std::ops::DerefMut<Target = LspManager>,
-{
-    let started = {
-        let mut lsp = lock();
-        if lsp.client_for_file(file_path, config).is_none() {
-            drop(lsp);
-            if let Err(err) = ensure_file_open_unlocked(&lock, file_path, config) {
-                return Some(Err(err));
-            }
-            lsp = lock();
-        }
-        let client = lsp.client_for_file_mut(file_path, config)?;
-        client.start_request::<R>(params)
-    };
-    Some(
-        started
-            .and_then(|request| request.wait(crate::lsp::client::INTERACTIVE_REQUEST_TIMEOUT))
-            .and_then(|value| serde_json::from_value(value).map_err(Into::into)),
-    )
 }
 
 /// `workspace/diagnostic` for several servers at once: every request is sent

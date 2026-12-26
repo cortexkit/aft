@@ -1230,10 +1230,10 @@ mod a03_tests {
         let response = handle_batch(&req, &ctx);
         assert!(response.success, "{:?}", response);
         assert_eq!(response.data["diff"]["after"], "é after\r\n");
-        // Finalization must fingerprint the live path, not the cached reply text.
+        // A save that lands before the request ends is not what the batch left.
         std::fs::write(&path, "external post-state\n").unwrap();
         let mut store = ctx.backup().lock();
-        store.record_post_mutation_states();
+        store.finish_undo_steps();
         let hashes = aft_engine::test_bridge::search_misc::backup::A03_FINGERPRINT_HASHES
             .with(|count| count.get());
         let live_reads = aft_engine::test_bridge::search_misc::backup::A03_LIVE_FINGERPRINT_READS
@@ -1242,9 +1242,9 @@ mod a03_tests {
             + aft_engine::test_bridge::search_misc::backup::capture_read_count(&path)
             + live_reads;
         eprintln!("A03 handler + finalizer reads={reads}, hashes={hashes}, live fingerprint reads={live_reads}");
-        assert_eq!(live_reads, 1);
-        assert_eq!(reads, 3);
-        // The backup, the content announced for the write, and the live path.
+        assert_eq!(live_reads, 0);
+        assert_eq!(reads, 2);
+        // The backup, the content announced for the write, and what it wrote.
         assert_eq!(hashes, 3);
         let history = store.history(req.session(), &path);
         assert_eq!(history.len(), 1);
@@ -1255,9 +1255,12 @@ mod a03_tests {
         assert_eq!(
             history[0].post_state,
             Some(crate::backup::PathFingerprint::Content(
-                blake3::hash(b"external post-state\n").to_hex().to_string()
+                blake3::hash("é after\r\n".as_bytes()).to_hex().to_string()
             ))
         );
+        assert!(store.restore_last_operation(req.session()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"external post-state\n");
+        std::fs::write(&path, "é after\r\n").unwrap();
         store.restore_last_operation(req.session()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), "é before\r\n".as_bytes());
     }

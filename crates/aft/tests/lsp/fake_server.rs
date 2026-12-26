@@ -1899,17 +1899,33 @@ pub(crate) fn main() -> io::Result<()> {
                             }),
                         ]
                     };
-                    let mut changes = serde_json::Map::new();
-                    changes.insert(uri_key, Value::Array(edits));
-                    write_response(
-                        &mut writer,
-                        id,
-                        Value::Object(
-                            [("changes".to_string(), Value::Object(changes))]
-                                .into_iter()
-                                .collect(),
-                        ),
-                    )?;
+                    if new_name == "__saved_meanwhile__" {
+                        // Someone saves the file while the server still works
+                        // with the text it was sent.
+                        let path = url::Url::parse(&uri_key)
+                            .ok()
+                            .and_then(|uri| uri.to_file_path().ok())
+                            .expect("a file URI");
+                        let text = std::fs::read_to_string(&path)?;
+                        std::fs::write(&path, format!("log(1, 2, 3);\n{text}"))?;
+                    }
+                    // `__version_N__` names version N of the document.
+                    let version = new_name
+                        .strip_prefix("__version_")
+                        .and_then(|rest| rest.strip_suffix("__"))
+                        .and_then(|version| version.parse::<i32>().ok());
+                    let reply = match version {
+                        Some(version) => json!({"documentChanges": [{
+                            "textDocument": {"uri": uri_key, "version": version},
+                            "edits": edits,
+                        }]}),
+                        None => {
+                            let mut changes = serde_json::Map::new();
+                            changes.insert(uri_key, Value::Array(edits));
+                            json!({ "changes": changes })
+                        }
+                    };
+                    write_response(&mut writer, id, reply)?;
                 }
                 "aft/syncBarrier" if std::env::var("AFT_FAKE_LSP_REOPEN_BARRIER").as_deref() == Ok("silent") => {}
                 // In publish mode, hold the close-time request so tests can

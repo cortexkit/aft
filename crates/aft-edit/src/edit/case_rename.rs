@@ -24,7 +24,11 @@ pub fn is_case_only_alias(source: &Path, destination: &Path) -> bool {
 pub fn rename(source: &Path, destination: &Path) -> io::Result<()> {
     aft_base::settings_approval::before_write(destination)?;
     let moving = aft_base::settings_notes::watch_move(source, destination);
+    let undo_step = crate::backup::installed::open_key(source);
     rename_through_folder(source, destination)?;
+    if let Some(key) = undo_step {
+        crate::backup::installed::follow_rename(&key, destination);
+    }
     if let Some(moving) = moving {
         moving.moved();
     }

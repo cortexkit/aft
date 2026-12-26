@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { migrateAftConfigFile } from "../config-file-migration.js";
+import type { MigrationHarness } from "../paths.js";
 
 const packageRoot = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -127,6 +128,30 @@ describe("config file migration", () => {
     expect(existsSync(source)).toBe(false);
     expect(existsSync(`${source}.MOVED_READPLEASE`)).toBe(true);
     expect(result.warnings.join("\n")).toContain(oldPath);
+  });
+
+  test("a differing legacy source stays where it is when its copy can't be saved", () => {
+    const source = join(root, "pi", "aft.jsonc");
+    const target = join(root, "cortexkit", "aft.jsonc");
+    mkdirSync(join(root, "pi"), { recursive: true });
+    mkdirSync(join(root, "cortexkit"), { recursive: true });
+    writeFileSync(source, '{"semantic_search":true}\n', "utf8");
+    writeFileSync(target, '{"semantic_search":false}\n', "utf8");
+    // No file system takes a name this long, so only writing the copy fails.
+    const harness = "p".repeat(300) as MigrationHarness;
+
+    const result = migrateAftConfigFile({
+      scope: "user",
+      targetPath: target,
+      legacySources: [{ path: source, label: "Pi user", harness }],
+    });
+
+    expect(readFileSync(target, "utf8")).toBe('{"semantic_search":false}\n');
+    expect(readFileSync(source, "utf8")).toBe('{"semantic_search":true}\n');
+    expect(existsSync(`${source}.MOVED_READPLEASE`)).toBe(false);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain(`config at ${source} `);
+    expect(result.warnings[0]).not.toContain("_OLD");
   });
 
   test("differing OpenCode + Pi configs: operating harness wins, other preserved as _OLD (no defaults fallback)", () => {

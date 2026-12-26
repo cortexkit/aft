@@ -25,6 +25,7 @@ pub mod keys;
 mod locks;
 use locks::*;
 pub mod latency;
+mod moves;
 pub mod namespace;
 pub(crate) use namespace::request_harness_segment;
 use namespace::request_session;
@@ -45,7 +46,7 @@ use capture_reads::read_captured_content;
 #[cfg(any(test, feature = "test-support"))]
 pub use capture_reads::{capture_read_count, reset_capture_read_count};
 use keys::canonicalize_key;
-pub use post_state::{external_change_warning, with_expected_content};
+pub use post_state::{external_change_warning, installed, with_expected_content};
 use post_state::{PendingPostState, PostStateDurability};
 use restore_files::*;
 #[cfg(test)]
@@ -330,7 +331,8 @@ pub struct BackupEntry {
     /// the undo overwrote it (restore it with `aft_safety restore`).
     pub external_change_checkpoint: Option<String>,
     /// For a [`BackupEntryKind::HardLink`] entry: the key of the entry in the
-    /// same operation that carries the shared content; undo links to it.
+    /// same operation that carries the shared content; undo links to it. For a
+    /// tombstone: the key of the file that the operation moved here.
     pub link_to: Option<PathBuf>,
     /// For a content entry of a hard-linked file that also had links outside
     /// the deleted tree: undo can restore the content, but only as an
@@ -1542,48 +1544,6 @@ impl BackupStore {
         let _disk_lock = self.begin_snapshot(session, &key)?;
         let (id, order) = self.next_id_and_order();
         let entry = backup_entry_from_capture(capture, id.clone(), order, description, op_id);
-
-        self.persist_new_entry_locked(session, &key, entry)?;
-        self.touch_session(session);
-
-        Ok(Some(id))
-    }
-
-    /// Record that `path` was created by the operation and should be removed
-    /// if that operation is undone. No file content is captured.
-    pub fn snapshot_op_tombstone(
-        &mut self,
-        session: &str,
-        op_id: &str,
-        path: &Path,
-        description: &str,
-    ) -> Result<Option<String>, AftError> {
-        let session = &*request_session(session)?;
-        if !self.prepare_snapshot(session, path, Some(op_id), true)? {
-            return Ok(None);
-        }
-        let key = canonicalize_key(path);
-        let _disk_lock = self.begin_snapshot(session, &key)?;
-        let created_dirs = path.parent().map(missing_parent_dirs).unwrap_or_default();
-        let (id, order) = self.next_id_and_order();
-        let entry = BackupEntry {
-            backup_id: id.clone(),
-            content: BackupContent::Captured(Arc::from([])),
-            timestamp: current_timestamp(),
-            order,
-            description: description.to_string(),
-            op_id: Some(op_id.to_string()),
-            kind: BackupEntryKind::Tombstone,
-            mode: None,
-            link_target: None,
-            created_dirs,
-            post_state: None,
-            external_change_before: false,
-            external_change_checkpoint: None,
-            link_to: None,
-            hardlink_detached: false,
-            imported_guard: None,
-        };
 
         self.persist_new_entry_locked(session, &key, entry)?;
         self.touch_session(session);
@@ -2986,26 +2946,11 @@ impl BackupStore {
             .and_then(|files| files.remove(key))
             .unwrap_or_default();
 
-        // Link the new entry to the one below it. When the previous mutation's
-        // result is known and the path now holds something else, the file was
-        // changed outside AFT in between. When the previous entry belongs to an
-        // earlier mutation of this same request, its result is exactly what
-        // this snapshot captured.
         let captured_state = PathFingerprint::of_entry(&entry);
         entry.post_state = post_state::take_expected();
-        let mut restamped_previous = None;
-        if let Some(previous) = stack.last_mut() {
-            if self
-                .pending_post_state_index(session, key, &previous.backup_id)
-                .is_some_and(|index| self.pending_post_states[index].is_owned_by_current_thread())
-            {
-                restamped_previous = Some(previous.post_state.replace(captured_state));
-            } else if let Some(left) = &previous.post_state {
-                if captured_state != PathFingerprint::Other {
-                    entry.external_change_before |= *left != captured_state;
-                }
-            }
-        }
+        let previous = stack.last_mut();
+        let restamped_previous =
+            self.link_to_previous(session, key, previous, &mut entry, &captured_state);
         let previous_id = stack.last().map(|previous| previous.backup_id.clone());
 
         let mut evicted = drain_stack_to_depth(&mut stack, max_depth.saturating_sub(1));
@@ -3059,6 +3004,7 @@ impl BackupStore {
                 key,
                 new_entry_id,
                 op_id.clone(),
+                captured_state,
             ));
             if let Some(op_id) = op_id {
                 let operation = BackupOperation {

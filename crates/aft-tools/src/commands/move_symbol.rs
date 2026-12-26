@@ -576,10 +576,11 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             }
         }
         if source_recorded && !dest_existed {
-            match backup_store.snapshot_op_tombstone(
+            match backup_store.snapshot_move_destination(
                 req.session(),
                 &op_id,
                 dest_path,
+                source_path,
                 "move_symbol: destination file created during move",
             ) {
                 Ok(Some(id)) => backup_ids.push(id),

@@ -125,10 +125,11 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
     // undo would delete it instead of restoring it.
     let case_only = is_case_only_alias(&src_path, &dst_path);
     let destination_recorded = if backup_id.is_some() && !case_only {
-        ctx.backup().lock().snapshot_op_tombstone(
+        ctx.backup().lock().snapshot_move_destination(
             req.session(),
             &op_id,
             &dst_path,
+            &src_path,
             "move_file: destination created during move",
         )
     } else {
@@ -180,6 +181,7 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
+    crate::backup::installed::moved(&src_path, &dst_path);
     log::debug!("move_file: {} -> {}", file, destination);
 
     if move_outcome == MoveOutcome::Moved {
