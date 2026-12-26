@@ -13,11 +13,7 @@ import {
   readHostPermissionRules,
 } from "./bash-policy.js";
 import { isTerminalTextRequest, terminalTextHasOwnRule } from "./terminal-text-request.js";
-import {
-  isUnreadableCommandRequest,
-  keepsUnreadablePrompt,
-  whileUnreadableCommandIsAsked,
-} from "./unreadable.js";
+import { isUnreadableCommandRequest, whileUnreadableCommandIsAsked } from "./unreadable.js";
 
 type AssertInput = Parameters<PermissionDomain["assert"]>[0];
 /** Rejecting a prompt without feedback ends the model's current step, not just the tool call. */
@@ -117,9 +113,12 @@ export async function requestPermission(
   const terminalText = isTerminalTextRequest(request);
   // OpenCode v2.4.4, packages/core/src/managed-policy.ts:73-89, is the first
   // stable release that checks hidden shell commands against managed policy.
+  // An older release can have such a policy too (`tool.use`), and nothing that a
+  // plugin can read there tells whether it has one, so an unreadable command
+  // keeps its question also when the rules only allow.
   const canUseNativeGuard = v2HostAtLeast(host, 4, 4);
   const rules =
-    terminalText || (unreadable && !keepsUnreadablePrompt(request) && canUseNativeGuard)
+    terminalText || (unreadable && canUseNativeGuard)
       ? await v2HostPermissionRuleSets(host, context, signal)
       : undefined;
   const allowOnly = rules !== undefined && !hostRuleSetsRestrictBash(rules, 2);

@@ -653,6 +653,10 @@ For a Git command with options before the subcommand, such as `git -C sub reset 
 sends the text as Git runs it (`git reset --hard`), so a rule for `git reset *` matches. "Always"
 saves `git reset *` and `git -C sub reset *`: this subcommand, in this folder.
 
+**Commands AFT can't read** — with a "deny" or "ask" rule for shell commands, AFT asks about every
+command that has a part it can't read, such as `git stash $x`. OpenCode 1 can't always ask; see
+[Shell commands AFT cannot read](config.md#shell-commands-aft-cannot-read).
+
 **Text for a terminal** — a shell in a PTY runs what `bash_write` types, and your rules for shell
 commands can't check it. So when OpenCode has a "deny" or "ask" rule for shell commands, AFT asks
 before it sends text, and the question has the whole text. Control keys alone, such as
