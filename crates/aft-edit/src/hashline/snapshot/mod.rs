@@ -913,7 +913,7 @@ fn merge_snapshot_evidence(existing: &Snapshot, incoming: &Snapshot) -> Snapshot
     merged
         .coverage
         .requested_lines
-        .extend(incoming.coverage.requested_lines.iter().copied());
+        .extend(&incoming.coverage.requested_lines);
     merged.coverage.retain_all |= incoming.coverage.retain_all;
     merged
         .coverage
@@ -2167,6 +2167,40 @@ mod tests {
         };
         assert_eq!(snapshot.coverage.seen_lines, BTreeSet::from([3, 4]));
         assert!(snapshot.eof_observed());
+    }
+
+    /// Requested lines are kept with the snapshot. Lines past the end of the
+    /// file must not take room there, nor become editable.
+    #[test]
+    fn a_range_far_past_the_end_is_kept_as_one_range() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = writable_fixture(temp.path(), "short.txt", b"one\ntwo\nthree\n");
+        let read = |store: &mut SnapshotStore, start, end| {
+            let selection = ReadSelection::range(start, end);
+            match capture_taggable_read(store, &path, "short.txt", selection).unwrap() {
+                ReadPublication::Tagged {
+                    snapshot,
+                    rendering,
+                } => (snapshot, rendering),
+                other => panic!("expected a tagged read: {other:?}"),
+            }
+        };
+        let (exact, exact_rendering) = read(&mut SnapshotStore::new(), 2, 3);
+
+        let mut store = SnapshotStore::new();
+        let (long, rendering) = read(&mut store, 2, usize::MAX);
+        assert_eq!(long.tag, exact.tag);
+        assert_eq!(rendering, exact_rendering);
+        assert!(equivalent_snapshots(&long, &exact));
+        assert_eq!(long.coverage.requested_lines.range_count(), 1);
+
+        read(&mut store, 1, 1_000_000);
+        read(&mut store, 2, 2_000_000);
+        let merged = store.lookup(&path, &long.tag).unwrap();
+        assert_eq!(merged.coverage.requested_lines.range_count(), 1);
+        assert_eq!(merged.coverage.seen_lines, BTreeSet::from([1, 2, 3]));
+        assert!(!merged.is_seen(4));
+        assert_eq!(merged.residency_bytes(), 14);
     }
 
     #[test]

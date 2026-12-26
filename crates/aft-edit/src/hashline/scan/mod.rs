@@ -17,6 +17,9 @@ use std::time::SystemTime;
 
 pub use crate::hashline::oracle::{normalize_for_tag, tag_for};
 
+mod line_set;
+pub use line_set::LineSet;
+
 /// The maximum size of a read for which callers may choose to publish a
 /// taggable snapshot.  The scanner itself does not enforce this policy: the
 /// read layer owns the user-facing oversize refusal, while this module remains
@@ -122,7 +125,7 @@ impl RetainedLine {
 pub struct CoverageInput {
     /// Requested absolute 1-based rows.  Rows outside the file remain
     /// requested but are not seen or eligible.
-    pub requested_lines: BTreeSet<usize>,
+    pub requested_lines: LineSet,
     /// Retain every complete record encountered by the scan.
     pub retain_all: bool,
 }
@@ -136,14 +139,14 @@ impl Default for CoverageInput {
 impl CoverageInput {
     pub fn none() -> Self {
         Self {
-            requested_lines: BTreeSet::new(),
+            requested_lines: LineSet::default(),
             retain_all: false,
         }
     }
 
     pub fn whole_file() -> Self {
         Self {
-            requested_lines: BTreeSet::new(),
+            requested_lines: LineSet::default(),
             retain_all: true,
         }
     }
@@ -163,17 +166,14 @@ impl CoverageInput {
     }
 
     pub fn range(first: usize, last: usize) -> Self {
-        if first > last {
-            return Self::none();
-        }
         Self {
-            requested_lines: (first..=last).collect(),
+            requested_lines: LineSet::range(first, last),
             retain_all: false,
         }
     }
 
     pub fn retains(&self, line_number: usize) -> bool {
-        self.retain_all || self.requested_lines.contains(&line_number)
+        self.retain_all || self.requested_lines.contains(line_number)
     }
 
     pub fn is_whole_file(&self) -> bool {
@@ -328,7 +328,7 @@ impl ScanRequest {
 /// retained; `scanned_line_count` alone never grants eligibility.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScanCoverage {
-    pub requested_lines: BTreeSet<usize>,
+    pub requested_lines: LineSet,
     pub retain_all: bool,
     pub retained_lines: BTreeSet<usize>,
     pub seen_lines: BTreeSet<usize>,
