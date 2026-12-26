@@ -28,6 +28,9 @@ pub(super) fn is_reviewed_governed_api_rule(manifest_version: u64, rule: &ApiRul
 /// shape is fixed here, next to the reader that produces it.
 pub(super) fn governed_api_canonicalization(rule: &ApiRule) -> Canonicalization {
     let strings = |values: &[&str]| values.iter().map(|value| value.to_string()).collect();
+    if comment_delete::is_api(&api_tuple(rule)) {
+        return comment_delete::shape();
+    }
     match rule.path_glob.as_str() {
         REVIEW_REPLY_PATH_GLOB => Canonicalization {
             argv_forms: strings(&[BODY_ONLY_FORM]),
@@ -57,7 +60,6 @@ pub(super) fn governed_api_canonicalization(rule: &ApiRule) -> Canonicalization 
         glob if actions_runs::GLOBS.contains(&glob) => {
             actions_runs::shape(actions_runs::action_of(glob))
         }
-        glob if comment_delete::GLOBS.contains(&glob) => comment_delete::shape(),
         _ => own_comment_patch_canonicalization(),
     }
 }

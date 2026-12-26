@@ -594,7 +594,7 @@ fn bot_requests_carry_only_comment_id_and_pass_policy_replay() {
                 canonicalize_governed_api(&args, tuple, &shape(), manifest.manifest_version)
                     .expect("strict delete canonicalizes");
             assert_eq!(request.action, tuple);
-            assert_eq!(request.target, json!({"comment_id": "123"}));
+            assert_eq!(json!(request.target), json!({"comment_id": "123"}));
             assert!(request.body.is_empty());
             assert_eq!(request.repository.as_deref(), Some("test-org/unbound"));
             assert!(!request.edit_last);
