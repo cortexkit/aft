@@ -12,7 +12,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::slice::{EdgeView, FileSlice, NodeView, RefView, TargetLookup};
+use super::slice::{EdgeView, FileSlice, NodeHandle, NodeView, RefView, TargetLookup};
 use crate::callgraph::{self, TraceToSymbolCandidate};
 use crate::callgraph_store::{
     lang_from_label, lang_label, normalize_file_path, relative_path, CallGraphRead,
@@ -151,6 +151,136 @@ mod impact_budget_tests {
             super::super::slice::EDGE_WALKS.with(std::cell::Cell::get),
             1
         );
+    }
+
+    const HUB_CALLEES: usize = 60;
+
+    /// `entry` calls `HUB_CALLEES` functions, each of which calls the next two
+    /// and a function nothing defines. The callees are all in one file, or
+    /// each in its own. The last one reaches `target`.
+    fn hub(files: usize) -> (tempfile::TempDir, SliceReader<MemorySlices>) {
+        let file_of = |index: usize| format!("part{}", index % files);
+        let mut sources = vec![String::new(); files];
+        for index in 0..HUB_CALLEES {
+            let next = [index + 1, index + 2]
+                .into_iter()
+                .filter(|next| *next < HUB_CALLEES)
+                .collect::<Vec<_>>();
+            for next in &next {
+                if next % files != index % files {
+                    sources[index % files].push_str(&format!(
+                        "import {{ f{next} }} from './{}';\n",
+                        file_of(*next)
+                    ));
+                }
+            }
+            let mut calls = next
+                .iter()
+                .map(|next| format!("f{next}(); "))
+                .collect::<String>();
+            if index + 1 == HUB_CALLEES {
+                calls.push_str("target(); ");
+                sources[index % files].push_str("import { target } from './entry';\n");
+            }
+            sources[index % files].push_str(&format!(
+                "export function f{index}() {{ {calls}missing(); }}\n"
+            ));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (index, source) in sources.iter().enumerate() {
+            std::fs::write(dir.path().join(format!("{}.ts", file_of(index))), source).unwrap();
+        }
+        let mut entry = (0..HUB_CALLEES)
+            .map(|index| format!("import {{ f{index} }} from './{}';\n", file_of(index)))
+            .collect::<String>();
+        let calls = (0..HUB_CALLEES)
+            .map(|index| format!("f{index}(); "))
+            .collect::<String>();
+        entry.push_str(&format!(
+            "export function target() {{}}\nexport function entry() {{ {calls}}}\n"
+        ));
+        std::fs::write(dir.path().join("entry.ts"), entry).unwrap();
+        let reader = crate::data_layer::trace_measure::memory_reader(dir.path());
+        (dir, reader)
+    }
+
+    fn walks<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
+        use super::super::slice::{EDGE_WALKS, NODE_WALKS};
+        EDGE_WALKS.with(|walks| walks.set(0));
+        NODE_WALKS.with(|walks| walks.set(0));
+        let result = work();
+        (
+            result,
+            EDGE_WALKS.with(std::cell::Cell::get),
+            NODE_WALKS.with(std::cell::Cell::get),
+        )
+    }
+
+    #[test]
+    fn a_frontier_walks_each_file_once_however_many_functions_it_holds() {
+        for files in [1, 7] {
+            let (_dir, reader) = hub(files);
+            let sources = (0..HUB_CALLEES)
+                .map(|index| (format!("part{}.ts", index % files), format!("f{index}")))
+                .chain([("part0.ts".to_string(), "absent".to_string())])
+                .collect::<Vec<_>>();
+            let (batch, edges, nodes) =
+                walks(|| reader.outgoing_calls_for_symbols(&sources).unwrap());
+            assert_eq!((edges, nodes), (files, files));
+
+            // The same answer as one lookup per function.
+            assert_eq!(batch.len(), sources.len());
+            for source in &sources {
+                let single = reader
+                    .nodes_scoped_exactly(&source.0, &source.1)
+                    .iter()
+                    .flat_map(|node| reader.outgoing_calls_of(node).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(batch[source], single, "{source:?}");
+            }
+            assert_eq!(batch[&sources[0]].len(), 2);
+
+            let (named, edges, nodes) =
+                walks(|| reader.unresolved_calls_named(&sources, "missing").unwrap());
+            assert_eq!((edges, nodes), (files, files));
+            assert_eq!(named.len(), HUB_CALLEES);
+            let (others, edges, _) =
+                walks(|| reader.unresolved_calls_named(&sources, "other").unwrap());
+            assert!(others.is_empty());
+            assert_eq!(edges, 0, "no reference has the name");
+        }
+    }
+
+    #[test]
+    fn a_trace_through_a_hub_file_keeps_its_answers() {
+        use crate::data_layer::callgraph_store_adapter::trace_to_symbol_result;
+
+        let trace = |files: usize, to: &str| {
+            let (dir, reader) = hub(files);
+            let entry = dir.path().join("entry.ts");
+            walks(|| trace_to_symbol_result(&reader, &entry, "entry", to, None, 5, true).unwrap())
+        };
+        for files in [1, 7] {
+            // Several callees reach the target's caller; the direct call wins.
+            let (found, edges, _) = trace(files, "target");
+            let path = found
+                .path
+                .unwrap()
+                .into_iter()
+                .map(|hop| hop.symbol)
+                .collect::<Vec<_>>();
+            assert_eq!(path, ["entry", &format!("f{}", HUB_CALLEES - 1), "target"]);
+            assert!(edges <= 1 + files, "{edges} edge walks");
+
+            let (missing, ..) = trace(files, "missing");
+            assert_eq!(missing.path.map(|path| path.len()), None);
+            assert_eq!(missing.reason.as_deref(), Some("unresolved_call"));
+            assert_eq!(missing.unresolved_callers.unwrap().total, HUB_CALLEES);
+
+            let (absent, ..) = trace(files, "absent");
+            assert!(absent.complete);
+            assert_eq!(absent.reason.as_deref(), Some("no_path_found"));
+        }
     }
 }
 
@@ -608,6 +738,53 @@ fn node_order(a: &NodeView<'_>, b: &NodeView<'_>) -> std::cmp::Ordering {
     ))
 }
 
+/// The nodes of `slice` whose scoped name is one of `symbols`, by that name:
+/// one walk however many names are asked for. Each name's nodes are in the
+/// order the batched node lookup returns them.
+fn nodes_scoped_among<'s>(
+    slice: &'s FileSlice,
+    symbols: &BTreeSet<&str>,
+) -> HashMap<&'s str, Vec<NodeView<'s>>> {
+    let mut by_name = HashMap::<&str, Vec<NodeView<'_>>>::new();
+    for node in slice.nodes() {
+        if symbols.contains(node.scoped_name()) {
+            by_name.entry(node.scoped_name()).or_default().push(node);
+        }
+    }
+    for nodes in by_name.values_mut() {
+        nodes.sort_by_key(|node| {
+            (
+                node.start_line(),
+                node.end_line(),
+                node.start_col(),
+                node.range_ordinal(),
+            )
+        });
+    }
+    by_name
+}
+
+/// The symbols asked for, grouped by their file.
+fn symbols_by_file(sources: &[(String, String)]) -> BTreeMap<&str, BTreeSet<&str>> {
+    let mut by_file = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for (file, symbol) in sources {
+        by_file.entry(file).or_default().insert(symbol);
+    }
+    by_file
+}
+
+/// Whether the name `reference` is listed under as an unresolved call is
+/// `name`, or a path that ends in it.
+fn unresolved_call_is_named(reference: RefView<'_>, name: &str) -> bool {
+    match reference.short_name() {
+        Some(short_name) => crate::callgraph_store::call_is_named(short_name, name),
+        None => crate::callgraph_store::call_is_named(
+            reference.full_ref().as_deref().unwrap_or_default(),
+            name,
+        ),
+    }
+}
+
 /// A reference as an unresolved call of `caller`, named by its short name,
 /// else by its full name.
 fn unresolved_call(caller: &StoreNode, reference: RefView<'_>) -> StoreUnresolvedCall {
@@ -717,27 +894,9 @@ impl<S: SliceSource> SliceReader<S> {
         let Some(slice) = self.source.slice(file) else {
             return Vec::new();
         };
-        let mut nodes = slice
-            .nodes()
-            .filter(|node| node.scoped_name() == symbol)
-            .collect::<Vec<_>>();
-        nodes.sort_by(|a, b| {
-            (
-                a.scoped_name(),
-                a.start_line(),
-                a.end_line(),
-                a.start_col(),
-                a.range_ordinal(),
-            )
-                .cmp(&(
-                    b.scoped_name(),
-                    b.start_line(),
-                    b.end_line(),
-                    b.start_col(),
-                    b.range_ordinal(),
-                ))
-        });
-        nodes
+        nodes_scoped_among(&slice, &BTreeSet::from([symbol]))
+            .remove(symbol)
+            .unwrap_or_default()
             .into_iter()
             .map(|node| store_node(&slice, node))
             .collect()
@@ -980,22 +1139,24 @@ impl<S: SliceSource> SliceReader<S> {
         (result, exhausted, examined)
     }
 
-    /// Edges whose source is `node`, of kind `call`, in the database's
-    /// outgoing order, with their target nodes.
-    fn outgoing_of(&self, node: &StoreNode) -> Vec<(OutgoingKey, StoreCallSite)> {
-        let Some(slice) = self.source.slice(&node.file) else {
-            return Vec::new();
-        };
-        // No edge has a source the slice does not hold.
-        let Some(source) = slice.handle_of(node.node_id()) else {
-            return Vec::new();
-        };
-        let mut calls = Vec::new();
+    /// Edges of kind `call` whose source is one of `callers`, nodes of
+    /// `slice`, by that source: one walk however many callers there are. Each
+    /// caller's calls are in the database's outgoing order, with their target
+    /// nodes.
+    fn outgoing_of(
+        &self,
+        slice: &FileSlice,
+        callers: &HashMap<NodeHandle, StoreNode>,
+    ) -> HashMap<NodeHandle, Vec<StoreCallSite>> {
+        let mut by_caller = HashMap::<NodeHandle, Vec<(OutgoingKey, StoreCallSite)>>::new();
+        if callers.is_empty() {
+            return HashMap::new();
+        }
         for edge in slice.edges() {
-            if edge.source() != source
-                || !self.source.admits_file(edge.target_file())
-                || self.edge_kind(edge) != "call"
-            {
+            let Some(caller) = callers.get(&edge.source()) else {
+                continue;
+            };
+            if !self.source.admits_file(edge.target_file()) || self.edge_kind(edge) != "call" {
                 continue;
             }
             let Some(reference) = edge.reference() else {
@@ -1003,7 +1164,7 @@ impl<S: SliceSource> SliceReader<S> {
             };
             let (target_node, target) =
                 self.target_of(edge.target_file(), edge.target_symbol(), edge.lookup());
-            calls.push((
+            by_caller.entry(edge.source()).or_default().push((
                 OutgoingKey {
                     byte_start: reference.byte_start(),
                     line: reference.line(),
@@ -1016,7 +1177,7 @@ impl<S: SliceSource> SliceReader<S> {
                 StoreCallSite {
                     kind: "call".to_string(),
                     caller_is_test: None,
-                    caller: node.clone(),
+                    caller: caller.clone(),
                     target_file: edge.target_file().to_string(),
                     target_symbol: edge.target_symbol().to_string(),
                     target,
@@ -1028,8 +1189,71 @@ impl<S: SliceSource> SliceReader<S> {
                 },
             ));
         }
+        by_caller
+            .into_iter()
+            .map(|(caller, mut calls)| {
+                calls.sort_by(|a, b| a.0.cmp(&b.0));
+                (caller, calls.into_iter().map(|(_, call)| call).collect())
+            })
+            .collect()
+    }
+
+    /// The calls written in `callers`, nodes of `slice`, that are listed as
+    /// unresolved, all of them or only those of one name: one walk of the
+    /// references and at most one of the edges however many callers there are.
+    /// Each caller's calls are in source order.
+    fn unresolved_calls_in(
+        &self,
+        slice: &FileSlice,
+        callers: &HashMap<NodeHandle, StoreNode>,
+        name: Option<&str>,
+    ) -> Vec<StoreUnresolvedCall> {
+        // A resolved call can be listed only when its resolutions are all
+        // hidden from this request (see `lists_as_unresolved`).
+        let restricts = self.source.restricts_paths();
+        let candidates = slice
+            .references()
+            .filter_map(|reference| {
+                let caller = callers.get(&reference.caller()?)?;
+                (reference.kind() == "call"
+                    && (restricts || !reference.resolved())
+                    && name.is_none_or(|name| unresolved_call_is_named(reference, name)))
+                .then_some((reference, caller))
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let wanted = candidates
+            .iter()
+            .map(|(reference, _)| reference.index())
+            .collect::<HashSet<_>>();
+        let mut edges_by_ref = HashMap::<u32, Vec<EdgeView<'_>>>::new();
+        for edge in slice.edges() {
+            if let Some(reference) = edge
+                .reference_index()
+                .filter(|index| wanted.contains(index))
+            {
+                edges_by_ref.entry(reference).or_default().push(edge);
+            }
+        }
+        let mut calls = candidates
+            .into_iter()
+            .filter(|(reference, _)| {
+                let edges = edges_by_ref
+                    .get(&reference.index())
+                    .map_or(&[][..], Vec::as_slice);
+                self.lists_as_unresolved(*reference, edges)
+            })
+            .map(|(reference, caller)| {
+                (
+                    (reference.byte_start(), reference.line(), reference.ref_id()),
+                    unresolved_call(caller, reference),
+                )
+            })
+            .collect::<Vec<_>>();
         calls.sort_by(|a, b| a.0.cmp(&b.0));
-        calls
+        calls.into_iter().map(|(_, call)| call).collect()
     }
 
     /// References already represented by a call edge. Do not read another
@@ -1331,25 +1555,50 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
         sources: &[(String, String)],
     ) -> Result<HashMap<(String, String), Vec<StoreCallSite>>> {
         let mut by_source = HashMap::new();
-        for source in sources.iter().cloned().collect::<BTreeSet<_>>() {
-            let nodes = self.nodes_scoped_exactly(&source.0, &source.1);
-            let mut calls = Vec::new();
-            // Each source node's calls in its outgoing order, nodes in the
-            // order the node lookup returns them.
-            for node in &nodes {
-                calls.extend(self.outgoing_of(node).into_iter().map(|(_, call)| call));
-            }
-            // Calls whose target node the edge did not name take the first
-            // node of the target's file and scoped name.
-            for call in &mut calls {
-                if call.target.is_none() {
-                    call.target = self
-                        .nodes_scoped_exactly(&call.target_file, &call.target_symbol)
-                        .into_iter()
-                        .next();
+        // The first node of each target the edges did not name one for.
+        let mut first_nodes = HashMap::<(String, String), Option<StoreNode>>::new();
+        for (file, symbols) in symbols_by_file(sources) {
+            let slice = self.source.slice(file);
+            let nodes = slice
+                .as_deref()
+                .map(|slice| nodes_scoped_among(slice, &symbols))
+                .unwrap_or_default();
+            let mut outgoing = slice
+                .as_deref()
+                .map(|slice| {
+                    let callers = nodes
+                        .values()
+                        .flatten()
+                        .map(|node| (node.handle(), store_node(slice, *node)))
+                        .collect();
+                    self.outgoing_of(slice, &callers)
+                })
+                .unwrap_or_default();
+            for symbol in symbols {
+                // Each source node's calls in its outgoing order, nodes in the
+                // order the node lookup returns them.
+                let mut calls = nodes
+                    .get(symbol)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|node| outgoing.remove(&node.handle()).unwrap_or_default())
+                    .collect::<Vec<_>>();
+                // Calls whose target node the edge did not name take the first
+                // node of the target's file and scoped name.
+                for call in &mut calls {
+                    if call.target.is_none() {
+                        call.target = first_nodes
+                            .entry((call.target_file.clone(), call.target_symbol.clone()))
+                            .or_insert_with(|| {
+                                self.nodes_scoped_exactly(&call.target_file, &call.target_symbol)
+                                    .into_iter()
+                                    .next()
+                            })
+                            .clone();
+                    }
                 }
+                by_source.insert((file.to_string(), symbol.to_string()), calls);
             }
-            by_source.insert(source, calls);
         }
         Ok(by_source)
     }
@@ -1363,11 +1612,17 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
     }
 
     fn outgoing_calls_of(&self, node: &StoreNode) -> Result<Vec<StoreCallSite>> {
+        let Some(slice) = self.source.slice(&node.file) else {
+            return Ok(Vec::new());
+        };
+        // No edge has a source the slice does not hold.
+        let Some(caller) = slice.handle_of(node.node_id()) else {
+            return Ok(Vec::new());
+        };
         Ok(self
-            .outgoing_of(node)
-            .into_iter()
-            .map(|(_, call)| call)
-            .collect())
+            .outgoing_of(&slice, &HashMap::from([(caller, node.clone())]))
+            .remove(&caller)
+            .unwrap_or_default())
     }
 
     fn resolved_self_calls_of(&self, node: &StoreNode) -> Result<Vec<StoreCallSite>> {
@@ -1424,50 +1679,27 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
         let Some(caller) = slice.handle_of(node.node_id()) else {
             return Ok(Vec::new());
         };
-        // A resolved call can be listed only when its resolutions are all
-        // hidden from this request (see `lists_as_unresolved`).
-        let restricts = self.source.restricts_paths();
-        let candidates = slice
-            .references()
-            .filter(|reference| {
-                reference.caller() == Some(caller)
-                    && reference.kind() == "call"
-                    && (restricts || !reference.resolved())
-            })
-            .collect::<Vec<_>>();
-        if candidates.is_empty() {
-            return Ok(Vec::new());
+        Ok(self.unresolved_calls_in(&slice, &HashMap::from([(caller, node.clone())]), None))
+    }
+
+    fn unresolved_calls_named(
+        &self,
+        sources: &[(String, String)],
+        name: &str,
+    ) -> Result<Vec<StoreUnresolvedCall>> {
+        let mut calls = Vec::new();
+        for (file, symbols) in symbols_by_file(sources) {
+            let Some(slice) = self.source.slice(file) else {
+                continue;
+            };
+            let callers = nodes_scoped_among(&slice, &symbols)
+                .into_values()
+                .flatten()
+                .map(|node| (node.handle(), store_node(&slice, node)))
+                .collect();
+            calls.extend(self.unresolved_calls_in(&slice, &callers, Some(name)));
         }
-        let wanted = candidates
-            .iter()
-            .map(RefView::index)
-            .collect::<HashSet<_>>();
-        let mut edges_by_ref = HashMap::<u32, Vec<EdgeView<'_>>>::new();
-        for edge in slice.edges() {
-            if let Some(reference) = edge
-                .reference_index()
-                .filter(|index| wanted.contains(index))
-            {
-                edges_by_ref.entry(reference).or_default().push(edge);
-            }
-        }
-        let mut calls = candidates
-            .into_iter()
-            .filter(|reference| {
-                let edges = edges_by_ref
-                    .get(&reference.index())
-                    .map_or(&[][..], Vec::as_slice);
-                self.lists_as_unresolved(*reference, edges)
-            })
-            .map(|reference| {
-                (
-                    (reference.byte_start(), reference.line(), reference.ref_id()),
-                    unresolved_call(node, reference),
-                )
-            })
-            .collect::<Vec<_>>();
-        calls.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(calls.into_iter().map(|(_, call)| call).collect())
+        Ok(calls)
     }
 
     fn omitted_call_spans_of(&self, node: &StoreNode) -> Result<Vec<(usize, usize)>> {

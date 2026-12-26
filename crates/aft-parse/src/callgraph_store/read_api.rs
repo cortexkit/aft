@@ -12,6 +12,12 @@ use super::{
 /// Bound the work spent counting unresolved possible callers.
 pub const UNRESOLVED_CALL_SITE_COUNT_LIMIT: usize = 1_000;
 
+/// Whether a call written as `call` calls something named `name`: the whole
+/// text, or its last path segment.
+pub fn call_is_named(call: &str, name: &str) -> bool {
+    call.rsplit("::").next() == Some(name)
+}
+
 pub trait CallGraphRead {
     fn project_root(&self) -> &Path;
     /// Whether auxiliary source reads also need this graph's request policy.
@@ -75,6 +81,29 @@ pub trait CallGraphRead {
     fn outgoing_calls_of(&self, node: &StoreNode) -> Result<Vec<StoreCallSite>>;
     fn resolved_self_calls_of(&self, node: &StoreNode) -> Result<Vec<StoreCallSite>>;
     fn unresolved_calls_of(&self, node: &StoreNode) -> Result<Vec<StoreUnresolvedCall>>;
+    /// The unresolved calls named `name`, or by a path that ends in it, in the
+    /// symbols `sources` names by file and scoped name. The order is
+    /// unspecified. Stores that can answer for a whole file at once do.
+    fn unresolved_calls_named(
+        &self,
+        sources: &[(String, String)],
+        name: &str,
+    ) -> Result<Vec<StoreUnresolvedCall>> {
+        let mut calls = Vec::new();
+        for (file, symbol) in sources {
+            for node in self.nodes_for_stored(file, symbol)? {
+                if node.symbol != *symbol {
+                    continue;
+                }
+                calls.extend(
+                    self.unresolved_calls_of(&node)?
+                        .into_iter()
+                        .filter(|call| call_is_named(&call.symbol, name)),
+                );
+            }
+        }
+        Ok(calls)
+    }
     /// Call locations omitted by a request's read policy, without target names.
     /// A source trace must not report these calls as unresolved
     /// just because it cannot see their indexed targets.

@@ -294,7 +294,7 @@ pub trait ReadinessWatcherFactory {
 }
 
 mod read_api;
-pub use read_api::{CallGraphRead, UNRESOLVED_CALL_SITE_COUNT_LIMIT};
+pub use read_api::{call_is_named, CallGraphRead, UNRESOLVED_CALL_SITE_COUNT_LIMIT};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StoredEdge {
@@ -1415,6 +1415,13 @@ impl<T: CallGraphRead + ?Sized> CallGraphRead for Arc<T> {
     }
     fn unresolved_calls_of(&self, node: &StoreNode) -> Result<Vec<StoreUnresolvedCall>> {
         (**self).unresolved_calls_of(node)
+    }
+    fn unresolved_calls_named(
+        &self,
+        sources: &[(String, String)],
+        name: &str,
+    ) -> Result<Vec<StoreUnresolvedCall>> {
+        (**self).unresolved_calls_named(sources, name)
     }
     fn ref_sites_named(
         &self,

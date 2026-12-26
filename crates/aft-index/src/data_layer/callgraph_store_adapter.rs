@@ -9,8 +9,9 @@ use tree_sitter::Node;
 use crate::callgraph::{self, TraceToSymbolCandidate};
 use crate::callgraph_store::access::CallgraphStoreAccess;
 use crate::callgraph_store::{
-    CallGraphRead, CallGraphStoreError, StoreCallSite, StoreNode, StoreUnresolvedCall,
-    MACRO_BODY_CALL_REF_KIND, MACRO_MENTION_REF_KIND, UNRESOLVED_CALL_SITE_COUNT_LIMIT,
+    call_is_named, CallGraphRead, CallGraphStoreError, StoreCallSite, StoreNode,
+    StoreUnresolvedCall, MACRO_BODY_CALL_REF_KIND, MACRO_MENTION_REF_KIND,
+    UNRESOLVED_CALL_SITE_COUNT_LIMIT,
 };
 use crate::data_layer::callgraph_query_host::CallgraphQueryHost;
 use crate::data_layer::callgraph_roots::{RootKind, RootTally, Roots};
@@ -1915,25 +1916,30 @@ fn unresolved_calls_reached(
     // Ordered by file and position. A call is stored for every symbol around
     // it; one of them is its caller.
     let mut calls = BTreeMap::<(String, usize, usize), StoreUnresolvedCall>::new();
-    for (file, symbol) in reached {
+    let mut keep = |call: StoreUnresolvedCall| {
+        let kept = calls
+            .entry((call.caller.file.clone(), call.byte_start, call.byte_end))
+            .or_insert_with(|| call.clone());
+        if caller_rank(&call.caller) < caller_rank(&kept.caller) {
+            *kept = call;
+        }
+    };
+    let reached = reached.iter().cloned().collect::<Vec<_>>();
+    store
+        .unresolved_calls_named(&reached, name)?
+        .into_iter()
+        .for_each(&mut keep);
+    for (file, symbol) in &reached {
+        if !symbol.ends_with('!') {
+            continue;
+        }
         for node in store.nodes_for_stored(file, symbol)? {
-            if node.symbol != *symbol {
-                continue;
-            }
-            let unresolved = store
-                .unresolved_calls_of(&node)?
-                .into_iter()
-                .chain(macro_template_calls(store, &node)?.1);
-            for call in unresolved {
-                if unqualified_name(&call.symbol) != name {
-                    continue;
-                }
-                let kept = calls
-                    .entry((file.clone(), call.byte_start, call.byte_end))
-                    .or_insert_with(|| call.clone());
-                if caller_rank(&call.caller) < caller_rank(&kept.caller) {
-                    *kept = call;
-                }
+            if node.symbol == *symbol {
+                macro_template_calls(store, &node)?
+                    .1
+                    .into_iter()
+                    .filter(|call| call_is_named(&call.symbol, name))
+                    .for_each(&mut keep);
             }
         }
     }
