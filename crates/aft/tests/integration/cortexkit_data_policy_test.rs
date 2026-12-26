@@ -572,13 +572,17 @@ fn cortexkit_data_walks_skip_protected_entries() {
             hits[0].to_string().contains("open.rs"),
             "{command}: {reply}"
         );
-        // The request names neither, so the reply counts them without their names.
+        // Only glob's pattern matches the closed names, so only glob shows them.
         assert_eq!(
             reply["closed_paths_left_out"]["count"], 2,
             "{command}: {reply}"
         );
         for name in ["caps.db", "token.rs"] {
-            assert!(!reply.to_string().contains(name), "{command}: {reply}");
+            assert_eq!(
+                reply.to_string().contains(name),
+                command == "glob",
+                "{command}: {reply}"
+            );
         }
     }
     let reply = f.send(json!({"command":"outline", "directory":module}));
