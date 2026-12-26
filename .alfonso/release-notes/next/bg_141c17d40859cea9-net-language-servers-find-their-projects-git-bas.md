@@ -1,0 +1,1 @@
+- C#, F#, and Razor diagnostics now work in projects with named solution or project files, and Kotlin diagnostics recognize `build.gradle.kts`.

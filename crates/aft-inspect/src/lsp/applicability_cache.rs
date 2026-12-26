@@ -527,7 +527,7 @@ struct State {
     // or replaced, even though its result can no longer be reused.
     snapshot: Option<Arc<CompactSnapshot>>,
     unloaded_systemverilog_grammar: bool,
-    marker_names: HashSet<String>,
+    markers: super::registry::ApplicabilityMarkers,
     cause: Option<InvalidationCause>,
     // Only a positively matched selection input is named. Topology batches
     // retain their size, not a guessed path that might be unrelated to the walk.
@@ -862,10 +862,7 @@ impl ApplicabilityCache {
                         .snapshot
                         .as_ref()
                         .is_some_and(|snapshot| snapshot.contains_input(path))
-                        || state
-                            .marker_names
-                            .iter()
-                            .any(|marker| path.ends_with(marker))
+                        || state.markers.matches(path)
                 })
             });
             changed_input = changed_input.or_else(|| normalized_paths.iter().zip(&file_states).find_map(|(path, state_of_path)| {
@@ -1230,7 +1227,7 @@ impl ApplicabilityCache {
             }
             let running = Arc::new(RunningScan::default());
             state.running = Some(Arc::clone(&running));
-            state.marker_names = super::registry::applicability_marker_names(config);
+            state.markers = super::registry::applicability_markers(config);
             self.refresh_flight_size(&flight, &state);
             if state.cause.is_none() {
                 state.pending_triggers += 1;
