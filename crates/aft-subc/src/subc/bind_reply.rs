@@ -133,6 +133,7 @@ pub(super) async fn send_route_bind_error_parts(
 /// 936MB log — other modules' incident lines pushed out of the tail).
 /// Repeats inside the window are summarized with a suppressed count on the
 /// next emission so repeated refusals remain countable without flooding logs.
+/// Only AFT's own refusal codes may be passed here; remote prose belongs in `message`.
 fn log_route_bind_rejection(code: &str, message: &str) {
     const WINDOW: Duration = Duration::from_secs(60);
     static SUPPRESSED: OnceLock<StdMutex<HashMap<String, (Instant, u64)>>> = OnceLock::new();

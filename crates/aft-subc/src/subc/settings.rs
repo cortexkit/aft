@@ -92,7 +92,7 @@ fn request_failure(error: readiness::ControlError) -> &'static str {
         }
         readiness::ControlError::Refused { code, detail, .. } => {
             tracing::warn!(
-                refusal_code = %code, detail = %detail.unwrap_or(Value::Null),
+                refusal_code = %code, detail = %detail.unwrap_or(serde_json::Value::Null),
                 "daemon refused a settings control request"
             );
             "settings_request_failed"

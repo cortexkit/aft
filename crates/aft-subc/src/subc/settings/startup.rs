@@ -81,7 +81,7 @@ fn first_reply<R>(
             ) =>
         {
             tracing::error!(
-                operation = op, code = %code, detail = %detail.unwrap_or(Value::Null),
+                operation = op, code = %code, detail = %detail.unwrap_or(serde_json::Value::Null),
                 "daemon refused a settings startup request"
             );
             Err(FirstViewError::Refused(code))

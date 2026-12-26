@@ -31,14 +31,14 @@ impl LspManager {
         self.recent_exit_log_lines.push_back(line);
     }
 
-    /// Keep a dead server's report until its reader's exit event is drained.
+    /// Keep a stopped server's report until its exit event is drained.
     pub(super) fn remember_exit_report(
         &mut self,
         instance: ServerInstanceId,
         report: ServerExitReport,
     ) {
         if self.pending_exit_reports.len() >= PENDING_EXIT_REPORTS_CAP {
-            // Each report is consumed by its reader's exit event. If the
+            // Each report is consumed by its server's exit event. If the
             // buffer fills before then, log directly rather than growing it.
             report.log_exit("exit_event_pending", "exit event not yet seen");
             self.record_exit_log_line(report.log_line("exit event not yet seen"));
@@ -48,7 +48,7 @@ impl LspManager {
             .insert((instance, report.pid), report);
     }
 
-    /// Retiring a reader must not lose its saved failure details. Removing only
+    /// Retiring a server's stdout reader must not lose its saved failure details. Removing only
     /// its instance/PID pair also protects a replacement's report if the OS has
     /// reused the PID; this cleanup never changes live clients or diagnostics.
     pub(super) fn consume_pending_exit_report(&mut self, receipt: &ReceivedLspEvent) -> bool {

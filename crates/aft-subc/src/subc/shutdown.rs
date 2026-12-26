@@ -82,7 +82,7 @@ pub(super) fn note_fatal_panic_response(response: &Response) -> bool {
             error = %response
                 .data
                 .get("message")
-                .and_then(Value::as_str)
+                .and_then(serde_json::Value::as_str)
                 .unwrap_or("(no message)"),
             "subc request returned a fatal panic response; tearing the module down"
         );
