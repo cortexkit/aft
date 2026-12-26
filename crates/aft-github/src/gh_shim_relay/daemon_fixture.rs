@@ -389,11 +389,11 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                                         let (generation, modules) = catalog.lock().unwrap().clone();
                                         log.lock().unwrap().catalog_lists.push(body.clone());
                                         replies.push(respond(if script.whole_lists_only {
-                                            crate::subc_fake::old_catalog_reply(
+                                            aft_base::subc_fake::old_catalog_reply(
                                                 generation, &modules,
                                             )
                                         } else {
-                                            crate::subc_fake::catalog_reply(
+                                            aft_base::subc_fake::catalog_reply(
                                                 &body, generation, &modules,
                                             )
                                         }));

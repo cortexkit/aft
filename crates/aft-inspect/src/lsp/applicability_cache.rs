@@ -142,7 +142,7 @@ struct IncompleteWalk {
     backoff: Duration,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum InvalidationCause {
     ContentOnlyBatch,

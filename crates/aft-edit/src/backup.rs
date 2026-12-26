@@ -7297,7 +7297,7 @@ mod tests {
             let full_dir = tempfile::tempdir().unwrap();
             let delta_conn = crate::db::open(&delta_dir.path().join("aft.db")).unwrap();
             let full_conn = crate::db::open(&full_dir.path().join("aft.db")).unwrap();
-            let mut stack = Vec::new();
+            let mut stack: Vec<BackupEntry> = Vec::new();
             let mut generated = 0x9e37_79b9_u64 ^ u64::try_from(max_depth).unwrap();
 
             for step in 0..64_u128 {

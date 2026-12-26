@@ -170,7 +170,6 @@ pub(super) fn below_script_banner(mut output: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::compress::compress_with_registry_exit_code;
     use crate::compress::toml_filter::FilterRegistry;
 
