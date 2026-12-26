@@ -216,6 +216,25 @@ for (const transport of ["standalone", "subc"] as const) {
     }
   });
 
+  test(`${transport}: a result held before parent undo does not wake the child after an explicit resume`, async () => {
+    const r = await rig({ transport });
+    try {
+      await r.launch("bash-held-then-undone");
+      await r.event("started");
+      await r.finish("bash-held-then-undone");
+      expect(r.wokenBy()).toEqual([]);
+      await r.hostEvent("session.revert.staged", {
+        sessionID: "parent",
+        revert: { messageID: "msg_parent" },
+      });
+      await r.event("started");
+      await r.event("succeeded");
+      expect(r.wokenBy()).toEqual([]);
+    } finally {
+      await r.close();
+    }
+  });
+
   test(`${transport}: OpenCode 2.3.0 wakes an idle subagent once with its result`, async () => {
     const r = await rig({ transport });
     try {

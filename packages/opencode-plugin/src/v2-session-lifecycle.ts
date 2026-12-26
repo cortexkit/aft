@@ -275,6 +275,11 @@ function stopSubagent(
   state.wakes.clear();
   state.settling?.resolve();
   state.settling = undefined;
+  // A result held during the turn may have already left the live task map.
+  // It can still be replayed after a prompt clears the session's stopped flag.
+  const pending = sessionBgStates.get(sessionID);
+  for (const result of pending?.pendingCompletions ?? []) state.stoppedTasks.add(result.task_id);
+  for (const match of pending?.pendingPatternMatches ?? []) state.stoppedTasks.add(match.task_id);
   locations.get(client)?.launches.forget(sessionID);
   const watches = [...state.watches.values()];
   state.watches.clear();
