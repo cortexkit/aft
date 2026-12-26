@@ -61,10 +61,31 @@ enum Request {
     Shutdown,
 }
 
-#[derive(Default)]
 struct Installers {
     npm: Option<NpmInstaller>,
     github: Option<GithubInstaller>,
+    on_path: OnPath,
+}
+
+/// Whether a server program found on the search path could be started.
+type OnPath = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+impl Default for Installers {
+    /// Finds nothing on the search path, so that a test doesn't depend on the
+    /// language servers of the machine it runs on.
+    fn default() -> Self {
+        Self {
+            npm: None,
+            github: None,
+            on_path: Arc::new(|_: &str| false),
+        }
+    }
+}
+
+/// The lookup that starts a server, without AFT's own folders. The installer has
+/// to agree with it: it withholds AFT's copy when this finds a program.
+fn on_search_path(binary: &str) -> bool {
+    crate::lsp::registry::resolve_lsp_binary(binary, None, &[]).is_some()
 }
 
 impl Installers {
@@ -82,6 +103,7 @@ impl Installers {
         Self {
             npm: log_input_error(npm),
             github: log_input_error(github),
+            ..Self::default()
         }
     }
 
@@ -154,6 +176,7 @@ impl InstallCoordinator {
                     inputs.npm_candidates,
                 )?),
                 github: Some(GithubInstaller::new(inputs.client, inputs.github_token)?),
+                ..Installers::default()
             }
         };
         Ok(Self::start(
@@ -171,10 +194,15 @@ impl InstallCoordinator {
         let root = test_storage
             .map(|storage| storage.join("lsp-cache"))
             .or_else(cache_paths::cache_root);
-        let installers = if test_storage.is_some() || installs_disabled() || root.is_none() {
-            Installers::default
-        } else {
-            Installers::from_environment
+        let disabled = test_storage.is_some() || installs_disabled() || root.is_none();
+        let installers = move || {
+            let mut installers = if disabled {
+                Installers::default()
+            } else {
+                Installers::from_environment()
+            };
+            installers.on_path = Arc::new(on_search_path);
+            installers
         };
         Self::start(
             root,
@@ -399,7 +427,7 @@ mod tests {
             Some(cache.path().to_owned()),
             move || Installers {
                 npm: Some(npm),
-                github: None,
+                ..Installers::default()
             },
             PASS_WINDOW,
             clock,

@@ -1407,7 +1407,8 @@ updates — dedupe is per-warning-content, persisted in `<storage_dir>/warned_to
 AFT auto-installs language servers your project actually needs. npm-distributed servers are
 installed with `npm install --no-save --ignore-scripts` into AFT's cache (works under Node-only
 hosts, no Bun required); standalone binaries (clangd, lua-ls, zls, tinymist, texlab) download from
-GitHub releases. The cache lives at `~/.cache/aft/lsp-packages/` and `~/.cache/aft/lsp-binaries/`
+GitHub releases. If one of these standalone servers is already on your PATH, AFT uses yours and
+downloads nothing, unless you pin a version of it in `lsp.versions`. The cache lives at `~/.cache/aft/lsp-packages/` and `~/.cache/aft/lsp-binaries/`
 (Windows: `%LOCALAPPDATA%/aft/...`).
 
 AFT writes failed or skipped language-server installs to its log, with the server, project root,
