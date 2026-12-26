@@ -13,6 +13,7 @@ macro_rules! fixture_path {
         )
     };
 }
+#[cfg(unix)]
 const REASON_TEXT: &str = "Run this command outside the sandbox.";
 const PARTLY: &str = "partly_read";
 
