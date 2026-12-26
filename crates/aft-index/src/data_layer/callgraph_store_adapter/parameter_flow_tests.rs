@@ -388,6 +388,60 @@ fn trace_data_follows_a_local_from_the_value_it_is_given() {
             "package demo\n\nfunc sink(input int) {}\n\nfunc entry() {\n\tx, err := load()\n\tsink(x)\n\t_ = err\n}\n",
             &["input"],
         ),
+        (
+            "a local of a TypeScript callback",
+            "lib.ts",
+            "function sink(input: number) {}\nfunction entry(app: any) { app.get(\"/\", async () => { const x = await load(); sink(x); }); }\n",
+            &["input"],
+        ),
+        (
+            "a local of a callback inside a callback",
+            "lib.ts",
+            "function sink(input: number) {}\nfunction entry() { run(() => { run(() => { const x = load(); sink(x); }); }); }\n",
+            &["input"],
+        ),
+        (
+            "a local of a Rust closure",
+            "src/lib.rs",
+            "fn entry() { run(|| { let x = load(); sink(x); }); }",
+            &["input"],
+        ),
+        (
+            "a local of a Go function literal",
+            "lib.go",
+            "package demo\n\nfunc sink(input int) {}\n\nfunc entry() {\n\trun(func() {\n\t\tx := load()\n\t\tsink(x)\n\t})\n}\n",
+            &["input"],
+        ),
+        (
+            "two callbacks with a local of the same name",
+            "lib.ts",
+            "function sink(first: number) {}\nfunction other_sink(second: number) {}\nfunction entry() { run(() => { const x = load(); sink(x); }); run(() => { const x = load(); other_sink(x); }); }\n",
+            &["first"],
+        ),
+        (
+            "a callback's `var` and the parameter of the next callback",
+            "lib.js",
+            "function sink(first) {}\nfunction other_sink(second) {}\nfunction entry() { run(() => { var x = load(); sink(x); }); run((x) => { other_sink(x); }); }\n",
+            &["first~"],
+        ),
+        (
+            "a name from outside the function that one callback sets and the next reads",
+            "lib.js",
+            "let x;\nfunction sink(input) {}\nfunction entry() { run(() => { x = load(); }); run(() => { sink(x); }); }\n",
+            &["input~"],
+        ),
+        (
+            "a function of the same name in a path",
+            "src/lib.rs",
+            "fn entry() { let buffer = Buffer::x(); let x = compute(); sink(x); other_sink(0, buffer); }",
+            &["input"],
+        ),
+        (
+            "a module of the same name in a path",
+            "src/lib.rs",
+            "fn entry() { x::init(); let x = x::load(); sink(x); let other = x::load(); other_sink(0, other); }",
+            &["input"],
+        ),
     ];
     for &(case, file, body, expected) in cases {
         let source = if file.ends_with(".rs") {

@@ -2308,6 +2308,7 @@ fn walk_for_data_flow(
     if is_var_decl || luau_assignment {
         tracked.assign(node, source, carried, control_flow_uncertain);
     }
+    tracked.leave_function(node);
     Ok(())
 }
 
@@ -2425,6 +2426,14 @@ fn is_identifier_reference(node: Node<'_>) -> bool {
     let Some(parent) = node.parent() else {
         return true;
     };
+    // `config::load` names a module or a type and what is in it, even while a
+    // variable is called `config` or `load`.
+    if matches!(
+        parent.kind(),
+        "scoped_identifier" | "scoped_type_identifier"
+    ) {
+        return false;
+    }
     !["property", "attribute", "field"].iter().any(|field| {
         parent
             .child_by_field_name(field)

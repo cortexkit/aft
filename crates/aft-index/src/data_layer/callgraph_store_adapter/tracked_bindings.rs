@@ -20,6 +20,9 @@ pub(super) struct TrackedBindings {
     scopes: Vec<HashMap<String, Option<bool>>>,
     /// The followed name while it is a local that has no value yet.
     awaited: Option<AwaitedLocal>,
+    /// The followed name while it is a local of an inner function, and the id
+    /// of that function. Outside it the name means something else.
+    ends_with: Option<(usize, String)>,
 }
 
 /// A local whose value the walk follows from where the function gives it one.
@@ -28,20 +31,36 @@ struct AwaitedLocal {
     name: String,
     /// The id of the assignment or declaration that gives it that value.
     definition: usize,
+    /// The id of the inner function it is a local of, if it is one.
+    inner_function: Option<usize>,
     approximate: bool,
+}
+
+/// What gives a local its value; see [`local_definition`].
+pub(super) struct LocalDefinition<'tree> {
+    /// The assignment or declaration.
+    node: Node<'tree>,
+    /// The id of the function inside the searched one that the name is a
+    /// local of, if it is one.
+    inner_function: Option<usize>,
 }
 
 impl TrackedBindings {
     /// Follows `name` from the start of the walk, as a parameter or a name from
-    /// outside the function needs it. With a `definition` (see
-    /// [`local_definition`]) `name` is a local, followed from that node on.
-    pub(super) fn with_origin(name: &str, approximate: bool, definition: Option<Node<'_>>) -> Self {
+    /// outside the function needs it. With a `definition` `name` is a local,
+    /// followed from that node on.
+    pub(super) fn with_origin(
+        name: &str,
+        approximate: bool,
+        definition: Option<LocalDefinition<'_>>,
+    ) -> Self {
         let mut bindings = Self::default();
         match definition {
             Some(definition) => {
                 bindings.awaited = Some(AwaitedLocal {
                     name: name.to_string(),
-                    definition: definition.id(),
+                    definition: definition.node.id(),
+                    inner_function: definition.inner_function,
                     approximate,
                 });
             }
@@ -54,7 +73,21 @@ impl TrackedBindings {
     /// what gives it its value. `may_be_skipped` says the node might not run.
     pub(super) fn pass(&mut self, node: Node<'_>, may_be_skipped: bool) {
         if let Some(local) = self.awaited.take_if(|local| local.definition == node.id()) {
+            self.ends_with = local
+                .inner_function
+                .map(|function| (function, local.name.clone()));
             self.track(local.name, local.approximate || may_be_skipped);
+        }
+    }
+
+    /// Ends the followed local once the walk has passed `node`, if that is the
+    /// inner function it belongs to.
+    pub(super) fn leave_function(&mut self, node: Node<'_>) {
+        if let Some((_, name)) = self
+            .ends_with
+            .take_if(|(function, _)| *function == node.id())
+        {
+            self.kill(&name);
         }
     }
 
@@ -286,12 +319,89 @@ fn declares_in_block(node: Node<'_>) -> bool {
 /// The assignment or declaration that first gives `name` a value in the
 /// function at `function`, if `name` is a local of it. `None` for a name that
 /// is read before that: a parameter, or one the function takes from outside.
+///
+/// A name that `function` never uses itself is looked for in the functions
+/// inside it. A callback has no name to ask about, so its locals are asked for
+/// with the name of the function around it. When several callbacks have a local
+/// of that name, the first one's is taken.
 pub(super) fn local_definition<'tree>(
     function: Node<'tree>,
     source: &str,
     name: &str,
-) -> Option<Node<'tree>> {
-    first_use(function, source, name, false).break_value()?
+) -> Option<LocalDefinition<'tree>> {
+    first_definition(function, source, name).break_value()?
+}
+
+/// As [`first_use`], going on into the functions inside `function`.
+fn first_definition<'tree>(
+    function: Node<'tree>,
+    source: &str,
+    name: &str,
+) -> ControlFlow<Option<LocalDefinition<'tree>>> {
+    if let ControlFlow::Break(definition) = first_use(function, source, name, false) {
+        return ControlFlow::Break(definition.map(|node| LocalDefinition {
+            node,
+            inner_function: None,
+        }));
+    }
+    let mut inner = Vec::new();
+    inner_functions(function, &mut inner);
+    for function in inner {
+        let ControlFlow::Break(mut definition) = first_definition(function, source, name) else {
+            continue;
+        };
+        if let Some(definition) = &mut definition {
+            let local = definition.inner_function.is_none()
+                && (assignment_declares(definition.node) || declares(function, source, name));
+            if local {
+                definition.inner_function = Some(function.id());
+            }
+        }
+        return ControlFlow::Break(definition);
+    }
+    ControlFlow::Continue(())
+}
+
+/// Adds the functions below `node` to `found`, without those inside them.
+fn inner_functions<'tree>(node: Node<'tree>, found: &mut Vec<Node<'tree>>) {
+    for child in node.children(&mut node.walk()) {
+        if is_function(child) {
+            found.push(child);
+        } else {
+            inner_functions(child, found);
+        }
+    }
+}
+
+fn is_function(node: Node<'_>) -> bool {
+    function_container(node.kind())
+        || ["parameters", "parameter"]
+            .iter()
+            .any(|field| node.child_by_field_name(field).is_some())
+}
+
+/// Whether the assignment `node` makes its target a local of the function
+/// around it without a declaration, as in Python, Ruby and PHP.
+fn assignment_declares(node: Node<'_>) -> bool {
+    node.kind() == "assignment"
+        || node
+            .child_by_field_name("left")
+            .is_some_and(|target| target.kind() == "variable_name")
+}
+
+/// Whether `function` declares `name` itself, not in a function inside it.
+fn declares(function: Node<'_>, source: &str, name: &str) -> bool {
+    function.children(&mut function.walk()).any(|child| {
+        let names = match child.kind() {
+            "let_declaration" | "short_var_declaration" | "variable_declarator" => {
+                assigned_names(child, source, true)
+            }
+            "local_variable_declaration" => luau_declared_names(child, source),
+            _ => Vec::new(),
+        };
+        names.iter().any(|declared| declared == name)
+            || !is_function(child) && declares(child, source, name)
+    })
 }
 
 /// Looks for the first use of `name` at and below `node`, in the order the
@@ -308,10 +418,7 @@ fn first_use<'tree>(
     if names_binding(node) && &source[node.byte_range()] == name {
         return ControlFlow::Break(None);
     }
-    let is_function = function_container(node.kind())
-        || ["parameters", "parameter"]
-            .iter()
-            .any(|field| node.child_by_field_name(field).is_some());
+    let is_function = is_function(node);
     if is_function && in_function {
         return ControlFlow::Continue(());
     }
