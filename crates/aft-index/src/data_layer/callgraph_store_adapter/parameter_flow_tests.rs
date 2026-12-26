@@ -161,12 +161,12 @@ fn impact_reads_a_continued_list_only_from_the_indexed_source() {
 #[test]
 fn trace_data_follows_a_name_only_while_its_binding_holds_the_value() {
     let sinks = "fn sink(input: i32) {}\nfn other_sink(input: i32, second: i32) -> i32 { input }\n";
-    for (case, file, body, expected) in [
+    let cases: &[(&str, &str, &str, &[&str])] = &[
         (
             "a later declaration",
             "src/lib.rs",
             "fn entry(x: i32) { let carried = x; let carried = 0; sink(carried); }",
-            &[][..],
+            &[],
         ),
         (
             "a declaration without a value",
@@ -246,7 +246,8 @@ fn trace_data_follows_a_name_only_while_its_binding_holds_the_value() {
             "package demo\n\nfunc sink(input int) {}\n\nfunc entry(x int) {\n\tcarried := x\n\tif carried := 0; carried == 0 {\n\t\tsink(carried)\n\t}\n\t{\n\t\tcarried, other := 0, 1\n\t\tsink(carried)\n\t\tsink(other)\n\t}\n\tsink(carried)\n}\n",
             &["input"],
         ),
-    ] {
+    ];
+    for &(case, file, body, expected) in cases {
         let source = if file.ends_with(".rs") {
             format!("{sinks}{body}\n")
         } else {
