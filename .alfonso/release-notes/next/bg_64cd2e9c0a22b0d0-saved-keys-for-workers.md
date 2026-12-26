@@ -1,0 +1,1 @@
+- A Fonso can ask you to approve a saved web key for itself and its workers when the vault supports that choice. Requests from workers, SSH, and sudo still ask only for their own scope.

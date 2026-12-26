@@ -160,6 +160,74 @@ fn secret_use_fake_grant_lookup_is_independent_of_requested_coverage_and_covers_
 }
 
 #[test]
+fn secret_use_workers_choice_is_shared_for_heads_and_falls_back_after_a_downgrade() {
+    let daemon = FakeClaustrum::start();
+    daemon.state.lock().unwrap().advertises_workers_choice = true;
+    workers_choice::prepare(&daemon.path);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !workers_choice::supported(&daemon.path) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "catalog answer not kept"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let head = golden(0);
+    let mut git = head.clone();
+    git.as_object_mut().unwrap().remove("name");
+    let mut flow = head.clone();
+    flow["stamp"]["attributes"]["flow_id"] = json!("flow");
+    let mut worker = head.clone();
+    worker["stamp"] = golden(2)["stamp"].clone();
+    let first = transport(&daemon);
+    let next = transport(&daemon);
+    call(&first, head.clone());
+    call(&next, git.clone());
+    call(&transport(&daemon), flow.clone());
+    call(&transport(&daemon), worker.clone());
+    daemon.state.lock().unwrap().rejects_workers_choice = true;
+    let downgraded = call(&next, head.clone());
+    let ordinary = call(&next, head.clone());
+    assert_eq!(downgraded, ordinary);
+    assert_eq!(ordinary["result"]["status"], "approval_required");
+    assert!(!workers_choice::supported(&daemon.path));
+
+    let mut wide_head = head.clone();
+    wide_head["coverage"] = json!("agent_and_workers");
+    let mut wide_git = git;
+    wide_git["coverage"] = json!("agent_and_workers");
+    let mut scoped = head.clone();
+    scoped["coverage"] = json!("scope");
+    let state = daemon.state.lock().unwrap();
+    assert_eq!(state.catalog_asks, 1);
+    assert_eq!(
+        state.params,
+        [
+            wide_head.clone(),
+            wide_git,
+            flow,
+            worker,
+            wide_head,
+            scoped,
+            head
+        ]
+    );
+}
+
+#[test]
+fn secret_use_workers_choice_does_not_wait_for_a_catalog_answer() {
+    let daemon = FakeClaustrum::start();
+    daemon.state.lock().unwrap().hold_catalog = true;
+    workers_choice::prepare(&daemon.path);
+    assert_eq!(
+        call(&transport(&daemon), golden(0)),
+        json!({"result":golden(5)})
+    );
+    let state = daemon.state.lock().unwrap();
+    assert_eq!(state.params, [golden(0)]);
+}
+
+#[test]
 fn secret_use_deadline_covers_scoped_open_reply_and_disconnect_without_secret_errors() {
     for phase in ["open", "reply", "disconnect", "no-daemon"] {
         let daemon = FakeClaustrum::start();

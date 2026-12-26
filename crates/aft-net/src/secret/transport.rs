@@ -15,11 +15,15 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use super::port_targets::{METHOD, UNKNOWN_METHOD};
+use super::scope::SecretScope;
 use super::vault::SecretUseTransport;
+use super::wire::Coverage;
 
 #[path = "transport_diagnostics.rs"]
 pub(super) mod diagnostics;
 use diagnostics::{Failure, Stage};
+#[path = "workers_choice.rs"]
+mod workers_choice;
 
 const SECRET_USE: &str = "secret.use";
 const UNAVAILABLE: &str = "secret.use transport unavailable";
@@ -42,11 +46,17 @@ pub fn for_current_command() -> Option<SubcSecretUseTransport> {
         return None;
     }
     let (_, session) = crate::secret::call_context::current_secret_consent_context()?;
-    SubcSecretUseTransport::new(
+    let transport = SubcSecretUseTransport::new(
         path,
         BindIdentity::new("aft-secret-use", session),
         Duration::from_secs(15),
-    )
+    )?;
+    if let Ok((scopes, _)) = crate::secret::call_context::current_call_scopes() {
+        if SecretScope::coverage(scopes.authorization.stamp(), true) == Coverage::AgentAndWorkers {
+            workers_choice::prepare(&transport.connection_file);
+        }
+    }
+    Some(transport)
 }
 
 /// A request-addressed vault transport. Construct it at call time: a standalone
@@ -90,7 +100,7 @@ async fn open_vault_route(
     timeout: Duration,
 ) -> Result<RouteHandle, CallError> {
     let target = RouteTarget::ManagementSurface {
-        module_id: "claustrum".into(),
+        module_id: workers_choice::VAULT.into(),
     };
     let options = CallOptions {
         timeout,
@@ -291,7 +301,7 @@ impl SubcSecretUseTransport {
     async fn send_scoped(
         config: &ConnectionConfig,
         consumer: &subc_client_rs::SubcConsumer,
-        params: Value,
+        mut params: Value,
         test_principal: Option<ConsumerIdentity>,
         method: &'static str,
         deadline: tokio::time::Instant,
@@ -299,10 +309,22 @@ impl SubcSecretUseTransport {
         let stamp: ScopeStamp =
             serde_json::from_value(params.get("stamp").cloned().unwrap_or_default())
                 .map_err(|_| Failure::local(Stage::StampDecode))?;
+        // The HTTPS request grammar covers both named keys and Git's Basic
+        // sign-in. SSH signing and sudo accept only their own scope.
+        let mut asked_for_workers = method == SECRET_USE
+            && params["target"]["scheme"] == "https"
+            && SecretScope::coverage(&stamp, workers_choice::supported(&config.connection_file))
+                == Coverage::AgentAndWorkers;
+        if asked_for_workers {
+            params["coverage"] = json!(Coverage::AgentAndWorkers);
+        }
         let kind = stamp.kind;
         let scope = ScopeSelector::new(stamp.owner, stamp.scope_ref, Some(stamp.scope_epoch));
-        let body = serde_json::to_vec(&json!({"method": method, "params": params}))
-            .map_err(|_| Failure::local(Stage::Encode))?;
+        let encode = |params: &Value| {
+            serde_json::to_vec(&json!({"method": method, "params": params}))
+                .map_err(|_| Failure::local(Stage::Encode))
+        };
+        let mut body = encode(&params)?;
         if tokio::time::Instant::now() >= deadline {
             return Ok(None);
         }
@@ -317,54 +339,65 @@ impl SubcSecretUseTransport {
         )
         .await
         .map_err(|error| Failure::call(Stage::RouteOpen, &error).under_scope(kind, &scope))?;
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(None);
-        }
-        let reply = consumer
-            .request(
-                &route,
-                body,
-                CallOptions {
-                    timeout: config.timeout,
-                    ..CallOptions::default()
-                },
-            )
-            .await;
-        let result = match reply.map_err(aft_base::protocol::preserve_module_call_error) {
-            Ok(bytes) => {
-                let bytes = Zeroizing::new(bytes);
-                Ok(bytes)
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
             }
-            // Preserve the distinction between a module Error frame and a
-            // result refusal. Only allowlisted codes enter diagnostics: SDK
-            // messages, detail and reply bytes could carry released material.
-            Err(error @ CallError::Module(_)) => {
-                let failure = Failure::call(Stage::ModuleError, &error);
-                let CallError::Module(error) = error else {
-                    unreachable!();
-                };
-                let code = Zeroizing::new(error.code);
-                let _message = Zeroizing::new(error.message);
-                // Retain only the classified sender error. Peer detail may
-                // contain a credential and must never enter a second buffer.
-                if code.as_str() == "invalid_params" {
-                    Ok(Zeroizing::new(
-                        br#"{"code":"invalid_params","message":""}"#.to_vec(),
-                    ))
-                } else if method == METHOD && code.as_str() == UNKNOWN_METHOD {
-                    // The answer of an older vault, not a failed call.
-                    Ok(Zeroizing::new(
-                        json!({"code": UNKNOWN_METHOD, "message": ""})
-                            .to_string()
-                            .into_bytes(),
-                    ))
-                } else {
-                    Err(failure)
+            let reply = consumer
+                .request(
+                    &route,
+                    body,
+                    CallOptions {
+                        timeout: config.timeout,
+                        ..CallOptions::default()
+                    },
+                )
+                .await;
+            let result = match reply.map_err(aft_base::protocol::preserve_module_call_error) {
+                Ok(bytes) => {
+                    let bytes = Zeroizing::new(bytes);
+                    Ok(bytes)
                 }
-            }
-            Err(error) => Err(Failure::call(Stage::Request, &error)),
-        };
-        result.map(Some)
+                // Preserve the distinction between a module Error frame and a
+                // result refusal. Only allowlisted codes enter diagnostics: SDK
+                // messages, detail and reply bytes could carry released material.
+                Err(error @ CallError::Module(_)) => {
+                    let failure = Failure::call(Stage::ModuleError, &error);
+                    let CallError::Module(error) = error else {
+                        unreachable!();
+                    };
+                    let code = Zeroizing::new(error.code);
+                    let _message = Zeroizing::new(error.message);
+                    // Retain only the classified sender error. Peer detail may
+                    // contain a credential and must never enter a second buffer.
+                    if code.as_str() == "invalid_params" {
+                        if asked_for_workers {
+                            // The vault may have changed since its manifest was read.
+                            // Only a grammar refusal allows one retry with scope.
+                            workers_choice::forget(&config.connection_file);
+                            asked_for_workers = false;
+                            params["coverage"] = json!(Coverage::Scope);
+                            body = encode(&params)?;
+                            continue;
+                        }
+                        Ok(Zeroizing::new(
+                            br#"{"code":"invalid_params","message":""}"#.to_vec(),
+                        ))
+                    } else if method == METHOD && code.as_str() == UNKNOWN_METHOD {
+                        // The answer of an older vault, not a failed call.
+                        Ok(Zeroizing::new(
+                            json!({"code": UNKNOWN_METHOD, "message": ""})
+                                .to_string()
+                                .into_bytes(),
+                        ))
+                    } else {
+                        Err(failure)
+                    }
+                }
+                Err(error) => Err(Failure::call(Stage::Request, &error)),
+            };
+            return result.map(Some);
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
