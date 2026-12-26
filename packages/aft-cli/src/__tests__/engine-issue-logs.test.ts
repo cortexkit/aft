@@ -92,6 +92,27 @@ describe("doctor --issue engine logs", () => {
     });
   });
 
+  test("compares shared records with an escaped Windows project root", () => {
+    withLogs((directory) => {
+      writeFileSync(
+        join(directory, "aft-123.log"),
+        [
+          String.raw`${fleetStamp} WARN  aft: root=C:\\projects\\selected selected-windows`,
+          String.raw`${fleetStamp} WARN  aft: root=C:\\projects\\foreign foreign-windows`,
+        ].join("\n"),
+      );
+      const result = collectIssueEngineLog(join(directory, "aft-plugin.log"), {
+        id: "ses_target",
+        title: "target",
+        projectRoot: String.raw`C:\projects\selected`,
+        startedAt: Date.parse("2026-01-01T10:00:00Z"),
+        lastActivity: Date.parse("2026-01-01T10:05:00Z"),
+      });
+      expect(result.logText).toContain("selected-windows");
+      expect(result.logText).not.toContain("foreign-windows");
+    });
+  });
+
   test("absent log directories return no history", () => {
     withLogs((directory) => {
       expect(collectIssueEngineLog(join(directory, "absent", "aft-plugin.log"), null).logText).toBe(

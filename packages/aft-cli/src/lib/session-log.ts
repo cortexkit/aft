@@ -36,6 +36,9 @@ export function readLogHistory(
   const bareId = session?.id.replace(/^ses_/, "");
   const selectedTags = [`[ses_${bareId}]`, `[${bareId}]`];
   const tagPattern = /\[ses_[^\]\s]+\]|\[[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\]/;
+  // The shared renderer escapes backslashes in a sentence. Match the root in
+  // either spelling without decoding line breaks in the exported log text.
+  const escapedRoot = session?.projectRoot?.replaceAll("\\", "\\\\");
 
   const accept = (line: string) => {
     if (!line) return;
@@ -62,7 +65,10 @@ export function readLogHistory(
       if (session.projectRoot) {
         // When timestamps are available, a root mention outside the session's lifetime is not enough.
         if (Number.isFinite(time) && session.startedAt !== undefined && !inWindow) return;
-        if (!line.includes(session.projectRoot) && (!inWindow || PROJECT_PATH.test(line))) return;
+        const mentionsRoot =
+          line.includes(session.projectRoot) ||
+          (engine?.fleet && escapedRoot && line.includes(escapedRoot));
+        if (!mentionsRoot && (!inWindow || PROJECT_PATH.test(line))) return;
       } else if (!inWindow) {
         return;
       }
