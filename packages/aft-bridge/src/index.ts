@@ -325,6 +325,7 @@ export type {
 } from "./location-lifecycle.js";
 export {
   acquireBridge,
+  captureEditRegistration,
   getBridgeLifecycleTopology,
   releaseBridge,
   sampleBridgeLifecycleCensus,
@@ -487,6 +488,7 @@ export type {
   AftTransport,
   AftTransportOptions,
   AftTransportPool,
+  EditRegistration,
   HostToolNames,
   ToolCallArguments,
   ToolCallOptions,
@@ -494,6 +496,7 @@ export type {
 } from "./transport.js";
 export {
   callPresetFor,
+  EDIT_REGISTRATION_FIELD,
   HOST_TOOL_NAMES_FIELD,
   observeFreshSessionStart,
   PRESET_FIELD,

@@ -2076,6 +2076,7 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         // only affect unit-test compilation and would not exclude this arm from the binary
         // that integration tests execute. See: crates/aft/tests/integration/safety_test.rs
         "snapshot" => handle_snapshot(&req, ctx),
+        "release_edit_registration" => aft::edit_registration::handle_release(&req, ctx),
         _ => {
             aft::slog_warn!("unknown command: {}", req.command);
             Response::error(
@@ -2297,6 +2298,11 @@ fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> Dispatch
         );
     }
     if matches!(req.command.as_str(), "bash" | "powershell") {
+        // A plain `cat` runs as a read, so the output of a session's first
+        // command already has to match the edit tool its host registered.
+        if let Err(refusal) = aft::edit_registration::bind(&req, ctx) {
+            return DispatchOutcome::Immediate(refusal);
+        }
         if ctx.database_runtime_pending(&req.command) {
             return DispatchOutcome::Immediate(AppContext::database_initializing_refusal(&req.id));
         }

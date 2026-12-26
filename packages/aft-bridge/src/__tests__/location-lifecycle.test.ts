@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { BridgeTransportUnavailableError, BridgeTransportUnknownOutcomeError } from "../bridge.js";
 import {
   acquireBridge,
+  captureEditRegistration,
   getBridgeLifecycleTopology,
   releaseBridge,
   sampleBridgeLifecycleCensus,
@@ -17,7 +18,7 @@ import { cachedExecutable } from "./test-utils/cached-executable.js";
 class FakePool implements AftTransportPool {
   healthResponse: Record<string, unknown> = { success: true };
   readonly bridge = {
-    send: async () => this.healthResponse,
+    send: async (_command?: string, _params?: Record<string, unknown>) => this.healthResponse,
     toolCall: async () => ({ success: true, text: "ok" }),
     getCwd: () => "/fixture",
     getCachedStatus: () => null,
@@ -44,7 +45,7 @@ class FakePool implements AftTransportPool {
     return { success: true, text: "ok" };
   }
 
-  setConfigureOverride(): void {}
+  setConfigureOverride(_key?: string, _value?: unknown): void {}
 
   async reconfigure(): Promise<void> {}
 
@@ -289,6 +290,7 @@ process.stdin.on("data", (chunk) => {
     await releaseBridge(first);
     expect(factoryOptions?.poolOptions.projectConfigLoader?.("/fixture/shared")).toEqual({
       location: "shared",
+      edit_registration_per_request: true,
     });
     expect(getBridgeLifecycleTopology().routes).toBe(1);
 
@@ -316,12 +318,67 @@ process.stdin.on("data", (chunk) => {
 
     expect(factoryOptions?.poolOptions.projectConfigLoader?.("/fixture/a")).toEqual({
       location: "a",
+      edit_registration_per_request: true,
     });
     expect(factoryOptions?.poolOptions.projectConfigLoader?.("/fixture/b")).toEqual({
       location: "b",
+      edit_registration_per_request: true,
     });
 
     await Promise.all([releaseBridge(first), releaseBridge(second)]);
+  });
+
+  test("each Location of a shared owner keeps the edit tool it registered", async () => {
+    const pool = new FakePool();
+    const sent: Array<{ command: string; params?: Record<string, unknown> }> = [];
+    pool.bridge.send = async (command?: string, params?: Record<string, unknown>) => {
+      sent.push({ command: command as string, params });
+      return { success: true };
+    };
+    const overrides: string[] = [];
+    pool.setConfigureOverride = (key?: string) => {
+      overrides.push(key as string);
+    };
+    const createPool = async () => pool;
+    const first = await acquireBridge("/fixture/a", options(), { createPool });
+    const second = await acquireBridge("/fixture/b", options(), { createPool });
+
+    const standard = captureEditRegistration(first, false);
+    const hashline = captureEditRegistration(second, true);
+    expect(standard?.format).toBe("standard");
+    expect(hashline?.format).toBe("hashline");
+    expect(standard?.lease).not.toBe(hashline?.lease);
+    // The shared pool has no setting that one of them could decide for both.
+    expect(overrides).toEqual([]);
+
+    expect(captureEditRegistration(second, true)).toBe(hashline);
+    expect(() => captureEditRegistration(second, false)).toThrow(
+      "already registered with the hashline edit format, so it cannot also register the standard one",
+    );
+
+    await releaseBridge(first);
+    expect(sent).toEqual([
+      { command: "release_edit_registration", params: { lease: standard?.lease } },
+    ]);
+    // The last release stops the process, so there is nothing left to tell it.
+    await releaseBridge(second);
+    expect(sent).toHaveLength(1);
+  });
+
+  test("a Location with its own subc client registers the edit tool on that client", async () => {
+    const pool = new FakePool();
+    const overrides: Array<[string | undefined, unknown]> = [];
+    pool.setConfigureOverride = (key?: string, value?: unknown) => {
+      overrides.push([key, value]);
+    };
+    const location = await acquireBridge("/fixture/subc", options(true), {
+      createPool: async () => pool,
+    });
+    expect(captureEditRegistration(location, true)).toBeUndefined();
+    expect(captureEditRegistration(location, true)).toBeUndefined();
+    expect(overrides).toEqual([["edit_slot_survives", true]]);
+    expect(() => captureEditRegistration(location, false)).toThrow("hashline edit format");
+    await releaseBridge(location);
   });
 
   test("a version mismatch after the creating Location is released goes to a live Location's handler", async () => {

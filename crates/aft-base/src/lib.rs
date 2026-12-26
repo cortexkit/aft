@@ -76,6 +76,7 @@ pub mod dir_identity;
 pub mod disk_full;
 pub mod durability;
 pub mod durable_dir;
+pub mod edit_registration;
 pub mod effective_path;
 #[doc(hidden)]
 pub mod environment;

@@ -29,7 +29,11 @@ import type {
   ToolCallOptions,
   ToolCallResult,
 } from "./transport.js";
-import { HOST_TOOL_NAMES_FIELD, WORKER_SESSION_FIELD } from "./transport.js";
+import {
+  EDIT_REGISTRATION_FIELD,
+  HOST_TOOL_NAMES_FIELD,
+  WORKER_SESSION_FIELD,
+} from "./transport.js";
 import {
   abortedRequestError,
   DEADLINE_POLL_MS,
@@ -1233,12 +1237,20 @@ export class BinaryBridge implements AftProjectTransport {
   ): Promise<ToolCallResult> {
     const params: Record<string, unknown> = { name, arguments: rawArgs };
     if (sessionId) params.session_id = sessionId;
+    const { preview, workerSession, hostToolNames, editRegistration, ...sendOptions } =
+      options ?? {};
     const editSlotSurvives = this.editSlotSurvives;
-    if (this.editSlotSurvivesCaptured && typeof editSlotSurvives === "boolean") {
+    if (editRegistration) {
+      params[EDIT_REGISTRATION_FIELD] = editRegistration;
+      this.logHashlineRegistrationCarrier(
+        "tool_call",
+        sessionId,
+        editRegistration.format === "hashline",
+      );
+    } else if (this.editSlotSurvivesCaptured && typeof editSlotSurvives === "boolean") {
       params.edit_slot_survives = editSlotSurvives;
       this.logHashlineRegistrationCarrier("tool_call", sessionId, editSlotSurvives);
     }
-    const { preview, workerSession, hostToolNames, ...sendOptions } = options ?? {};
     if (preview === true) params.preview = true;
     if (workerSession === true) params[WORKER_SESSION_FIELD] = true;
     if (hostToolNames) params[HOST_TOOL_NAMES_FIELD] = hostToolNames;
@@ -1432,6 +1444,7 @@ export class BinaryBridge implements AftProjectTransport {
           "lsp_hints",
           WORKER_SESSION_FIELD,
           HOST_TOOL_NAMES_FIELD,
+          EDIT_REGISTRATION_FIELD,
         ] as const) {
           if (Object.hasOwn(nested, key)) {
             reserved[key] = nested[key];

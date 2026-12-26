@@ -1,0 +1,1 @@
+- In OpenCode 2 without the CortexKit service, each open project keeps its own way of editing. Before, a project with `edit_mode: "hashline"` could have every edit refused when a project with ordinary edits was opened first in the same window.
