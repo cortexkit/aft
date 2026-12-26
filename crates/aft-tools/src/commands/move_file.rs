@@ -118,12 +118,20 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
-    if let Err(e) = ctx.backup().lock().snapshot_op_tombstone(
-        req.session(),
-        &op_id,
-        &dst_path,
-        "move_file: destination created during move",
-    ) {
+    // Without a backup of the source (too large, or in the system's temporary
+    // folder), the moved file is the only copy. Undo must not remove it, so
+    // the operation doesn't record its destination as created.
+    let destination_recorded = if backup_id.is_some() {
+        ctx.backup().lock().snapshot_op_tombstone(
+            req.session(),
+            &op_id,
+            &dst_path,
+            "move_file: destination created during move",
+        )
+    } else {
+        Ok(None)
+    };
+    if let Err(e) = destination_recorded {
         ctx.backup()
             .lock()
             .discard_operation_entries(req.session(), &op_id);

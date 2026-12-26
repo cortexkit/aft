@@ -541,7 +541,12 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         }
         files_to_backup.sort();
         files_to_backup.dedup();
+        // The source comes first: without its backup (too large, or in the
+        // system's temporary folder), the destination holds the only copy of
+        // the symbol. Undo must not take that away, so nothing is recorded.
+        files_to_backup.sort_by_key(|path| path != source_path);
 
+        let mut source_recorded = true;
         let mut backup_store = ctx.backup().lock();
         for path in files_to_backup {
             let backup_result = if let Some(capture) = captures.get(&path) {
@@ -562,11 +567,15 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             };
             match backup_result {
                 Ok(Some(id)) => backup_ids.push(id),
+                Ok(None) if path == source_path => {
+                    source_recorded = false;
+                    break;
+                }
                 Ok(None) => {}
                 Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
             }
         }
-        if !dest_existed {
+        if source_recorded && !dest_existed {
             match backup_store.snapshot_op_tombstone(
                 req.session(),
                 &op_id,

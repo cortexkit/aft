@@ -1162,6 +1162,11 @@ fn apply_move_update(
         true
     };
 
+    let source_unbacked = ctx
+        .backup()
+        .lock()
+        .skipped_reason_for_operation(req.session(), op_id, Some(source))
+        .is_some();
     let source_unlink = if case_only {
         Ok(())
     } else {
@@ -1188,6 +1193,10 @@ fn apply_move_update(
             }
         }
         .into());
+    }
+    if dest_snapshot_taken && source_unbacked {
+        // The moved file is now the only copy. Undo must not take it away.
+        discard_latest_backup(ctx, req, op_id, &dest.abs);
     }
     admission.written(&resolved.source.abs);
     ctx.lsp_notify_watched_config_file(&resolved.source.abs, FileChangeType::DELETED);
