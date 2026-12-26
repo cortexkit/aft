@@ -1,6 +1,7 @@
 //! Names consumed outside the sandbox by Git, editors, agents or shells. File
-//! tools close them to workers and to every request that is confined to the
-//! project, such as one of a connected app or of an agent on another computer.
+//! tools refuse to change them for workers and for every request that is
+//! confined to the project, such as one of a connected app or of an agent on
+//! another computer.
 
 use std::{
     collections::HashSet,
@@ -42,10 +43,11 @@ pub const EXECUTION_CONTROLS: &[&str] = &[
     ".ripgreprc",
 ];
 
-/// How many entries of these folders a sandbox launch takes in. It has to
+/// How many entries of the listed control folders a sandbox launch takes in. It has to
 /// close or save each one, so it stops far below the file tools' limit.
 pub const MAX_CONTROL_ENTRIES: usize = 4096;
-/// How many entries a file tool's check for links may visit in one checkout.
+/// How many entries of the control folders of one checkout a file tool's check
+/// for links may visit.
 /// Folders of agent settings can hold installed packages with many thousand
 /// files, and ordinary files beside them must stay writable.
 pub const MAX_CHECKED_ENTRIES: usize = 65_536;

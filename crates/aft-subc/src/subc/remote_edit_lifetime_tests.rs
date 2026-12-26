@@ -364,8 +364,8 @@ async fn refuses_checkout_control_edits(peer: &mut Peer, root: &Path) {
     }
     std::os::unix::fs::symlink(".git", root.join("git-alias")).unwrap();
     std::os::unix::fs::symlink(".cortexkit/aft.jsonc", root.join("aft-alias")).unwrap();
-    // The files that every project has are closed by name. What only this
-    // checkout's Git settings or links make a control file has its own check.
+    // Control files with a fixed name are refused by that name. A second check
+    // finds those that only this checkout's Git settings or links lead to.
     let (named, found) = ("access_project_control", "denied_floor");
     let paths = [
         (".git/config", named),
