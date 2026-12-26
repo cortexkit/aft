@@ -466,6 +466,7 @@ export {
   type SubcTransportPoolOptions,
   SubcTransportShuttingDownError,
 } from "./subc-transport.js";
+export { createSyncWatchAbortStore } from "./sync-watch-abort.js";
 export { execTarExtractionSync, windowsTarExecutable } from "./tar-executable.js";
 // --- shared agent-facing tool formatting ---
 export type { ReadFooterOptions } from "./tool-format.js";
