@@ -2853,7 +2853,7 @@ fn submit_admitted_bash(
                                                                                 &identity, ctx, request.clone(),
                                                                                 |request| {
                                                                                     let response = execute(&request);
-                                                                                    ctx.backup().lock().record_post_mutation_states();
+                                                                                    ctx.backup().lock().finish_undo_steps();
                                                                                     response
                                                                                 },
                                                                                 |refusal| refusal,

@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 mod interrupted_tests;
 
 #[cfg(test)]
+#[path = "undo_concurrent_save_tests.rs"]
+mod concurrent_save_tests;
+
+#[cfg(test)]
 mod audit_regressions {
     use super::*;
 

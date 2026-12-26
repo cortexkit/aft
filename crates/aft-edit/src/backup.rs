@@ -45,7 +45,7 @@ use capture_reads::read_captured_content;
 #[cfg(any(test, feature = "test-support"))]
 pub use capture_reads::{capture_read_count, reset_capture_read_count};
 use keys::canonicalize_key;
-pub use post_state::{external_change_warning, with_expected_content};
+pub use post_state::{external_change_warning, installed, with_expected_content};
 use post_state::{PendingPostState, PostStateDurability};
 use restore_files::*;
 #[cfg(test)]
@@ -2986,26 +2986,11 @@ impl BackupStore {
             .and_then(|files| files.remove(key))
             .unwrap_or_default();
 
-        // Link the new entry to the one below it. When the previous mutation's
-        // result is known and the path now holds something else, the file was
-        // changed outside AFT in between. When the previous entry belongs to an
-        // earlier mutation of this same request, its result is exactly what
-        // this snapshot captured.
         let captured_state = PathFingerprint::of_entry(&entry);
         entry.post_state = post_state::take_expected();
-        let mut restamped_previous = None;
-        if let Some(previous) = stack.last_mut() {
-            if self
-                .pending_post_state_index(session, key, &previous.backup_id)
-                .is_some_and(|index| self.pending_post_states[index].is_owned_by_current_thread())
-            {
-                restamped_previous = Some(previous.post_state.replace(captured_state));
-            } else if let Some(left) = &previous.post_state {
-                if captured_state != PathFingerprint::Other {
-                    entry.external_change_before |= *left != captured_state;
-                }
-            }
-        }
+        let previous = stack.last_mut();
+        let restamped_previous =
+            self.link_to_previous(session, key, previous, &mut entry, &captured_state);
         let previous_id = stack.last().map(|previous| previous.backup_id.clone());
 
         let mut evicted = drain_stack_to_depth(&mut stack, max_depth.saturating_sub(1));
@@ -3059,6 +3044,7 @@ impl BackupStore {
                 key,
                 new_entry_id,
                 op_id.clone(),
+                captured_state,
             ));
             if let Some(op_id) = op_id {
                 let operation = BackupOperation {

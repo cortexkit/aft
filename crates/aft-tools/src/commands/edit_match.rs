@@ -289,12 +289,13 @@ fn handle_append_with_open(
     };
 
     // Capture the original text for the host's unified diff.
-    let before_content = if existed {
-        call_places::read_to_string(path.as_path()).unwrap_or_default()
+    let before_bytes = if existed {
+        call_places::read(path.as_path()).unwrap_or_default()
     } else {
-        String::new()
+        Vec::new()
     };
-    let append_content = &*appended_with_file_endings(&before_content, append_content);
+    let before_content = std::str::from_utf8(&before_bytes).unwrap_or_default();
+    let append_content = &*appended_with_file_endings(before_content, append_content);
 
     // Opening creates a missing file, so the check belongs before it.
     let may_write = aft_base::settings_approval::before_write(path.as_path());
@@ -401,6 +402,11 @@ fn handle_append_with_open(
             data,
         );
     }
+    crate::backup::installed::appended(
+        path.as_path(),
+        existed.then_some(before_bytes.as_slice()),
+        append_content.as_bytes(),
+    );
     if let Some(watched) = watched {
         watched.appended(append_content.as_bytes());
     }
@@ -535,7 +541,7 @@ fn handle_append_with_open(
     // formatter-normalized whitespace), surface `no_op: true` so UIs can
     // render a clear "matched but no net change" instead of bare +0/-0.
     // See GitHub #45.
-    if existed && final_content.as_deref() == Some(before_content.as_str()) {
+    if existed && final_content.as_deref() == Some(before_content) {
         result["no_op"] = serde_json::json!(true);
     }
 
@@ -568,7 +574,7 @@ fn handle_append_with_open(
         if let Some(advisory) = edit::markdown_table_advisory(path.as_path(), content) {
             result["markdown_table_advisory"] = serde_json::json!(advisory);
         }
-        edit::attach_edit_diff(&mut result, &req.params, file, &before_content, content);
+        edit::attach_edit_diff(&mut result, &req.params, file, before_content, content);
     }
     Response::success(&req.id, result)
 }

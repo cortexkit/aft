@@ -180,6 +180,7 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
+    crate::backup::installed::moved(&src_path, &dst_path);
     log::debug!("move_file: {} -> {}", file, destination);
 
     if move_outcome == MoveOutcome::Moved {

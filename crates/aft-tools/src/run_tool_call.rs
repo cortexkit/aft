@@ -44,16 +44,16 @@ pub fn is_read_only_request(request: &RawRequest) -> bool {
     )
 }
 
-/// Records, when dropped, what the mutations of the request on this thread left
-/// on disk, so a later undo can tell AFT's own result from a change made outside
-/// AFT. Hold it around every handler that can write files. A handler that panics
-/// records its result too: recording it at some later request would take
-/// content written by someone else in between for AFT's own.
+/// Records, when dropped, what the mutations of the request on this thread
+/// installed, so a later undo can tell AFT's own result from a change made
+/// outside AFT. Hold it around every handler that can write files. A handler
+/// that panics finishes its undo steps too, rather than leaving them open for
+/// some later request.
 pub struct FinishUndoSteps<'a>(pub &'a AppContext);
 
 impl Drop for FinishUndoSteps<'_> {
     fn drop(&mut self) {
-        self.0.backup().lock().record_post_mutation_states();
+        self.0.backup().lock().finish_undo_steps();
     }
 }
 

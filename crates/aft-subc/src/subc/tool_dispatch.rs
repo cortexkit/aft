@@ -618,7 +618,7 @@ pub(super) fn dispatch_delete_with_history(
                 force_restrict,
             );
             if matches!(&outcome, DispatchOutcome::Immediate(_)) {
-                deferred_ctx.backup().lock().record_post_mutation_states();
+                deferred_ctx.backup().lock().finish_undo_steps();
             }
             outcome
         },

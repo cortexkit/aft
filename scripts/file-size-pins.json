@@ -44,7 +44,7 @@
     "reason": "Split dead-code analysis by language pending; AFT crate split lane."
   },
   "crates/aft-edit/src/backup.rs": {
-    "lines": 6237,
+    "lines": 6223,
     "reason": "Split backup storage and recovery pending; AFT crate split lane."
   },
   "crates/aft-index/src/data_layer/checkout.rs": {

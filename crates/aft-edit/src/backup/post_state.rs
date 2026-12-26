@@ -1,11 +1,14 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread::ThreadId;
 
 use super::{latency, BackupEntry, BackupEntryKind, BackupStore, DbMirrorPlan, PathFingerprint};
 use crate::durability::{atomic_write, AtomicWriteDurability};
 use crate::error::AftError;
+
+pub mod installed;
 
 pub(super) const FILE_NAME: &str = "post-state.json";
 
@@ -41,6 +44,8 @@ pub(super) struct PendingPostState {
     /// keeps a request that finishes meanwhile on another thread from recording
     /// the content from before the write as this mutation's result.
     owner: ThreadId,
+    /// What AFT installs at the path until the mutation finishes.
+    step: Arc<installed::OpenStep>,
 }
 
 impl PendingPostState {
@@ -50,6 +55,7 @@ impl PendingPostState {
         key: &Path,
         backup_id: String,
         op_id: Option<String>,
+        before: PathFingerprint,
     ) -> Self {
         Self {
             namespace,
@@ -58,6 +64,7 @@ impl PendingPostState {
             backup_id,
             op_id,
             owner: std::thread::current().id(),
+            step: installed::open(key, before),
         }
     }
 
@@ -73,8 +80,8 @@ thread_local! {
 /// Take the first undo snapshot inside `run` for a mutation that will write
 /// `content`. The entry is saved already naming that content, so if AFT stops
 /// before the mutation finishes, undo still recognises what AFT wrote. The
-/// finished mutation replaces it with what is really at the path, for example
-/// after a formatter ran.
+/// finished mutation replaces it with what AFT really installed, for example a
+/// formatter's result.
 pub fn with_expected_content<R>(content: &[u8], run: impl FnOnce() -> R) -> R {
     struct Clear;
     impl Drop for Clear {
@@ -92,10 +99,50 @@ pub(super) fn take_expected() -> Option<PathFingerprint> {
     EXPECTED.with(|slot| slot.borrow_mut().take())
 }
 
+/// Where the content that a step is recorded with comes from.
+enum Left {
+    /// The caller names it.
+    Announced(PathFingerprint),
+    /// What AFT installed. If it installed nothing, what the step saved.
+    Installed,
+    /// The same, but what is on disk now if no writer noted anything.
+    InstalledOrOnDisk,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum PostStateDurability {
     BestEffort,
     Required,
+}
+
+impl Left {
+    /// The content that `pending` left at its path. `next` is the entry above
+    /// it on the stack.
+    fn at(self, pending: &PendingPostState, next: Option<&BackupEntry>) -> PathFingerprint {
+        if let Self::Announced(content) = self {
+            return content;
+        }
+        // Only the newest entry's mutation can have produced what is on disk
+        // now; an older one ended where the snapshot above it began.
+        let absent = match next {
+            Some(next) => next.kind == BackupEntryKind::Tombstone,
+            None => std::fs::symlink_metadata(&pending.key)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        };
+        // AFT may have deleted the file. If someone else did, undo has nothing
+        // of theirs to lose, and a file made there later still differs.
+        if absent {
+            return PathFingerprint::Absent;
+        }
+        if let Some(content) = pending.step.installed() {
+            return content;
+        }
+        match (self, next) {
+            (Self::InstalledOrOnDisk, Some(next)) => PathFingerprint::of_entry(next),
+            (Self::InstalledOrOnDisk, None) => PathFingerprint::of_path(&pending.key),
+            _ => pending.step.before().clone(),
+        }
+    }
 }
 
 impl BackupStore {
@@ -179,11 +226,57 @@ impl BackupStore {
         })
     }
 
+    /// Link a new entry to `previous`, the one below it. When the previous
+    /// mutation's result is known and the path now holds something else, the
+    /// file was changed outside AFT in between. When the previous entry belongs
+    /// to an earlier mutation of this same request, that mutation ends here;
+    /// this returns the result `previous` was saved with before.
+    pub(super) fn link_to_previous(
+        &self,
+        session: &str,
+        key: &Path,
+        previous: Option<&mut BackupEntry>,
+        entry: &mut BackupEntry,
+        captured: &PathFingerprint,
+    ) -> Option<Option<PathFingerprint>> {
+        let previous = previous?;
+        let restamped = self
+            .pending_post_state_index(session, key, &previous.backup_id)
+            .map(|index| &self.pending_post_states[index])
+            .filter(|pending| pending.is_owned_by_current_thread())
+            .map(|pending| {
+                let left = match captured {
+                    PathFingerprint::Absent => None,
+                    _ => pending.step.installed(),
+                };
+                previous
+                    .post_state
+                    .replace(left.unwrap_or_else(|| captured.clone()))
+            });
+        if let Some(left) = &previous.post_state {
+            if *captured != PathFingerprint::Other {
+                entry.external_change_before |= left != captured;
+            }
+        }
+        restamped
+    }
+
     /// Stamp every entry this thread snapshotted since its last call with what
-    /// its mutation left at the path. Call once a request has finished writing,
-    /// on the thread that ran it; the next undo compares the live path against
-    /// this to notice changes made outside AFT.
+    /// AFT left at the path. Call once a request has finished writing, on the
+    /// thread that ran it; the next undo compares the live path against this to
+    /// notice changes made outside AFT, also those made before this call.
+    pub fn finish_undo_steps(&mut self) {
+        self.finish_steps(|| Left::Installed);
+    }
+
+    /// Like [`Self::finish_undo_steps`], for tests that stand in for a writer
+    /// and change the file themselves: without a note from one of AFT's
+    /// writers, what is on disk now counts as AFT's. A request must not use it.
     pub fn record_post_mutation_states(&mut self) {
+        self.finish_steps(|| Left::InstalledOrOnDisk);
+    }
+
+    fn finish_steps(&mut self, left: impl Fn() -> Left) {
         // A failed request already spent its cleanup time budget and reported
         // any leftovers. Retry before a later snapshot or undo, not here.
         self.select_resident_namespace();
@@ -213,7 +306,7 @@ impl BackupStore {
                 || unfinished.contains(&(operation.session.as_str(), operation.op_id.as_str()))
         });
         for pending in finished {
-            if let Err(error) = self.record_post_mutation_state(&pending, None) {
+            if let Err(error) = self.record_post_mutation_state(&pending, left()) {
                 crate::slog_warn!(
                     "backup post-mutation state not recorded for {} (session {}, backup {}): {}",
                     pending.key.display(),
@@ -265,7 +358,7 @@ impl BackupStore {
         };
         let pending = self.pending_post_states.remove(index);
         let expected = PathFingerprint::of_bytes(content);
-        if let Err(error) = self.record_post_mutation_state(&pending, Some(expected)) {
+        if let Err(error) = self.record_post_mutation_state(&pending, Left::Announced(expected)) {
             crate::slog_warn!(
                 "backup expected content not recorded for {} (session {session}, backup {}): {error}",
                 key.display(),
@@ -297,8 +390,8 @@ impl BackupStore {
         // No longer pending, so the end of the request doesn't record the new
         // content as AFT's own. Undo then finds content it doesn't know.
         let pending = self.pending_post_states.remove(index);
-        if let Err(error) = self.record_post_mutation_state(&pending, Some(PathFingerprint::Absent))
-        {
+        let unknown = Left::Announced(PathFingerprint::Absent);
+        if let Err(error) = self.record_post_mutation_state(&pending, unknown) {
             crate::slog_warn!(
                 "backup step not marked for {} (session {session}, backup {}): {error}",
                 key.display(),
@@ -307,12 +400,11 @@ impl BackupStore {
         }
     }
 
-    /// Record what `pending` leaves at its path: `announced` before a write, or
-    /// what is really there once the mutation has finished.
+    /// Record what `pending` leaves at its path.
     fn record_post_mutation_state(
         &mut self,
         pending: &PendingPostState,
-        announced: Option<PathFingerprint>,
+        left: Left,
     ) -> Result<(), AftError> {
         let (session, key) = (pending.session.as_str(), pending.key.as_path());
         let _disk_lock = self.acquire_stack_disk_lock(session, key)?;
@@ -338,12 +430,7 @@ impl BackupStore {
             self.restore_in_memory_stack(session, key, Some(stack));
             return Err(missing("the step"));
         };
-        // Only the newest entry's mutation can have produced what is on disk
-        // now; an older one ended where the snapshot above it began.
-        let state = announced.unwrap_or_else(|| match stack.get(index + 1) {
-            Some(next) => PathFingerprint::of_entry(next),
-            None => PathFingerprint::of_path(key),
-        });
+        let state = left.at(pending, stack.get(index + 1));
         let before = stack[index].post_state.replace(state);
         let result = self.write_post_states(session, key, &stack, PostStateDurability::BestEffort);
         if result.is_ok() {
@@ -467,8 +554,9 @@ impl BackupStore {
                 &key,
                 backup_id.to_owned(),
                 None,
+                PathFingerprint::Other,
             );
-            self.record_post_mutation_state(&pending, None)
+            self.record_post_mutation_state(&pending, Left::InstalledOrOnDisk)
         });
         if let Err(error) = recorded {
             crate::slog_warn!(
