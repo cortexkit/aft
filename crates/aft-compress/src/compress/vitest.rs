@@ -2,6 +2,7 @@ use serde_json::Value;
 
 use crate::compress::caps::{cap_classified_blocks, ClassifiedBlock, DropClass};
 use crate::compress::generic::{dedup_consecutive, strip_ansi, GenericCompressor};
+use crate::compress::json_shape::Key;
 use crate::compress::{CompressionResult, Compressor, OutputProbe};
 
 pub struct VitestCompressor;
@@ -37,18 +38,37 @@ impl Compressor for VitestCompressor {
         looks_like_vitest_output(output)
             || looks_like_jest_output(output)
             || (output.trim_start().starts_with('{')
-                && probe.json().is_some_and(looks_like_jest_json_value))
+                && probe
+                    .json_shape()
+                    .is_some_and(|shape| shape.has(&[Key::NumTotalTests, Key::TestResults])))
     }
 
     fn compress_output_match_with_exit_code(
         &self,
         output: &str,
+        exit_code: Option<i64>,
+    ) -> CompressionResult {
+        self.compress_output_probe_match(&OutputProbe::new(output), exit_code)
+    }
+
+    fn compress_with_output_probe(
+        &self,
+        command: &str,
+        probe: &OutputProbe<'_>,
         _exit_code: Option<i64>,
     ) -> CompressionResult {
-        if looks_like_jest_output(output) {
-            compress_test_runner("jest", output)
+        compress_test_runner_probed(command, probe)
+    }
+
+    fn compress_output_probe_match(
+        &self,
+        probe: &OutputProbe<'_>,
+        _exit_code: Option<i64>,
+    ) -> CompressionResult {
+        if looks_like_jest_output(probe.output()) {
+            compress_test_runner_probed("jest", probe)
         } else {
-            compress_test_runner("vitest", output)
+            compress_test_runner_probed("vitest", probe)
         }
     }
 }
@@ -80,9 +100,7 @@ fn looks_like_jest_json_output(output: &str) -> bool {
     if !trimmed.starts_with('{') {
         return false;
     }
-    serde_json::from_str::<Value>(trimmed)
-        .ok()
-        .is_some_and(|value| looks_like_jest_json_value(&value))
+    super::parse_json_tree(trimmed).is_some_and(|value| looks_like_jest_json_value(&value))
 }
 
 fn looks_like_jest_json_value(value: &Value) -> bool {
@@ -90,9 +108,14 @@ fn looks_like_jest_json_value(value: &Value) -> bool {
 }
 
 fn compress_test_runner(command: &str, output: &str) -> CompressionResult {
-    let trimmed = output.trim_start();
-    if trimmed.starts_with('{') {
-        if let Some(compressed) = compress_json(command, trimmed) {
+    compress_test_runner_probed(command, &OutputProbe::new(output))
+}
+
+fn compress_test_runner_probed(command: &str, probe: &OutputProbe<'_>) -> CompressionResult {
+    let output = probe.output();
+    if output.trim_start().starts_with('{') {
+        let report = probe.json().and_then(|value| compress_json(command, value));
+        if let Some(compressed) = report {
             return finish(compressed);
         }
         return GenericCompressor::compress_output(output).into();
@@ -116,17 +139,16 @@ fn command_tokens(command: &str) -> impl Iterator<Item = String> + '_ {
         })
 }
 
-fn compress_json(command: &str, input: &str) -> Option<CompressionResult> {
-    let value: Value = serde_json::from_str(input).ok()?;
+fn compress_json(command: &str, value: &Value) -> Option<CompressionResult> {
     // Both runners also print JSON that reports no run, such as the settings
     // `jest --showConfig` asks for.
-    if !looks_like_jest_json_value(&value) {
+    if !looks_like_jest_json_value(value) {
         return None;
     }
-    let total = number_field(&value, "numTotalTests").unwrap_or(0);
-    let passed = number_field(&value, "numPassedTests").unwrap_or(0);
-    let failed = number_field(&value, "numFailedTests").unwrap_or(0);
-    let failures = json_failures(&value);
+    let total = number_field(value, "numTotalTests").unwrap_or(0);
+    let passed = number_field(value, "numPassedTests").unwrap_or(0);
+    let failed = number_field(value, "numFailedTests").unwrap_or(0);
+    let failures = json_failures(value);
     let runner = runner_name(command);
 
     let mut blocks = vec![ClassifiedBlock::unclassified(format!(

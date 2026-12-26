@@ -1,0 +1,2 @@
+- With tagged lines switched on, reading a large part of a very long file takes much less memory: AFT now keeps only the lines the reply can show, not every line that was asked for.
+- A command that prints megabytes of JSON takes much less memory to finish: AFT no longer loads the whole document just to see whether a linter or test runner wrote it.

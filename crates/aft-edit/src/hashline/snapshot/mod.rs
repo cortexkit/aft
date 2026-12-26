@@ -11,7 +11,10 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use crate::hashline::scan::{count_lines, scan_bytes_with_request, CaptureError};
+use crate::hashline::scan::{
+    count_lines, scan_bytes_with_request, scan_bytes_without_lines, CaptureError, LineSlice,
+    LineSlices,
+};
 
 pub use crate::hashline::scan::{
     BoundaryEvidence, CoverageInput, RawLineRecord, RetainedLine, ScanCoverage, ScanRequest,
@@ -150,35 +153,43 @@ impl ReadSelection {
         }
     }
 
-    fn selected_lines(&self, total_lines: usize) -> BTreeSet<usize> {
-        match self {
-            Self::WholeFile => (1..=total_lines).collect(),
-            Self::Range { start, end } if *start > *end || *start == 0 => BTreeSet::new(),
-            Self::Range { start, end } => (*start..=(*end).min(total_lines)).collect(),
-            Self::Lines(lines) => lines
-                .iter()
-                .copied()
-                .filter(|line| *line > 0 && *line <= total_lines)
-                .collect(),
-            Self::Head(lines) => (1..=(*lines).min(total_lines)).collect(),
-            Self::Tail(lines) => {
-                let first = total_lines.saturating_sub(*lines).saturating_add(1);
-                if *lines == 0 || first > total_lines {
-                    BTreeSet::new()
-                } else {
-                    (first..=total_lines).collect()
-                }
-            }
+    /// First and last selected line of a file with `total_lines` lines, or
+    /// nothing when no line of the file is selected.
+    fn line_bounds(&self, total_lines: usize) -> Option<(usize, usize)> {
+        if total_lines == 0 {
+            return None;
         }
+        let (first, last) = match self {
+            Self::WholeFile => (1, total_lines),
+            Self::Range { start: 0, .. } => return None,
+            Self::Range { start, end } => (*start, (*end).min(total_lines)),
+            Self::Lines(lines) => {
+                let mut inside = lines.range(1..=total_lines);
+                let first = *inside.next()?;
+                (first, inside.next_back().copied().unwrap_or(first))
+            }
+            Self::Head(lines) => (1, (*lines).min(total_lines)),
+            Self::Tail(lines) => (
+                total_lines.saturating_sub(*lines).saturating_add(1),
+                total_lines,
+            ),
+        };
+        (first <= last).then_some((first, last))
     }
 
-    fn is_explicitly_empty(&self) -> bool {
-        match self {
-            Self::Range { start, end } => *start == 0 || *start > *end,
-            Self::Head(lines) | Self::Tail(lines) => *lines == 0,
-            Self::Lines(lines) => lines.is_empty(),
-            Self::WholeFile => false,
-        }
+    /// The selected lines of `bytes`, whose [`Self::line_bounds`] are `bounds`.
+    fn lines_of<'a>(
+        &'a self,
+        bytes: &'a [u8],
+        bounds: Option<(usize, usize)>,
+    ) -> impl Iterator<Item = LineSlice<'a>> + Clone + 'a {
+        let (first, last) = bounds.unwrap_or((1, 0));
+        let only = match self {
+            Self::Lines(lines) => Some(lines),
+            _ => None,
+        };
+        LineSlices::new(bytes, first, last)
+            .filter(move |line| only.is_none_or(|lines| lines.contains(&line.line_number)))
     }
 }
 
@@ -1021,9 +1032,72 @@ pub fn render_tagged_snapshot_with_options(
     requested_path: impl Into<String>,
     options: RenderOptions,
 ) -> TaggedRendering {
-    let requested_path = requested_path.into();
-    let mut text = format!("[{requested_path}#{}]\n", snapshot.tag.to_ascii_uppercase());
-    let body_limit = read_body_limit(options, text.len(), snapshot.total_lines);
+    render_tagged_rows(
+        snapshot.records.iter().map(Row::from),
+        snapshot.records.keys().next_back().copied(),
+        snapshot.total_lines,
+        &snapshot.tag,
+        requested_path.into(),
+        options,
+    )
+}
+
+/// One line to render, borrowed from a snapshot's records or from file bytes.
+struct Row<'a> {
+    line_number: usize,
+    content: &'a [u8],
+    terminator: TerminatorKind,
+}
+
+impl<'a> From<LineSlice<'a>> for Row<'a> {
+    fn from(line: LineSlice<'a>) -> Self {
+        Self {
+            line_number: line.line_number,
+            content: line.content,
+            terminator: line.terminator,
+        }
+    }
+}
+
+impl<'a> From<(&'a usize, &'a RawLineRecord)> for Row<'a> {
+    fn from((&line_number, record): (&'a usize, &'a RawLineRecord)) -> Self {
+        Self {
+            line_number,
+            content: record.content(),
+            terminator: record.terminator(),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rows turned into text on this thread, whether they then fit or not.
+    static ROWS_FORMATTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_formatted_row() {
+    #[cfg(test)]
+    ROWS_FORMATTED.with(|count| count.set(count.get() + 1));
+}
+
+/// How many characters `number` takes when it is written.
+fn decimal_digits(number: usize) -> usize {
+    number.checked_ilog10().map_or(1, |log| log as usize + 1)
+}
+
+/// Render the selected `rows` of a file with `total_lines` lines. `last_row`
+/// is the number of the last one.
+fn render_tagged_rows<'a>(
+    rows: impl Iterator<Item = Row<'a>>,
+    last_row: Option<usize>,
+    total_lines: usize,
+    tag: &str,
+    requested_path: String,
+    options: RenderOptions,
+) -> TaggedRendering {
+    let tag = tag.to_ascii_uppercase();
+    let mut text = format!("[{requested_path}#{tag}]\n");
+    let body_limit = read_body_limit(options, text.len(), total_lines);
     // One line for the `[path#TAG]` header.
     let row_limit = read_row_limit(options, 1);
     let mut line_cut_at = None;
@@ -1032,26 +1106,26 @@ pub fn render_tagged_snapshot_with_options(
     let mut display_truncated_lines = BTreeSet::new();
     let mut first_elided = None;
     let mut last_elided = None;
-    let last_selected_line = snapshot.records.keys().next_back().copied();
     let mut raw_text_json_bytes = 0usize;
     let mut raw_text_truncated = false;
 
-    for (&line_number, record) in &snapshot.records {
+    for row in rows {
+        let line_number = row.line_number;
         if rendered_lines.len() >= row_limit {
             // Every later row is elided too, so the range runs to the end.
             first_elided.get_or_insert(line_number);
             line_cut_at = Some(line_number);
-            last_elided = last_selected_line;
+            last_elided = last_row;
             break;
         }
         let after_raw_text = if let Some(limit) = options.max_raw_text_json_bytes {
-            let ending: &[u8] = match record.terminator() {
+            let ending: &[u8] = match row.terminator {
                 TerminatorKind::Lf => b"\n",
                 TerminatorKind::CrLf => b"\r\n",
                 TerminatorKind::None => b"",
             };
-            let row_bytes = record
-                .content()
+            let row_bytes = row
+                .content
                 .iter()
                 .chain(ending)
                 .fold(0usize, |bytes, &byte| {
@@ -1059,7 +1133,7 @@ pub fn render_tagged_snapshot_with_options(
                 });
             if raw_text_json_bytes.saturating_add(row_bytes) > limit {
                 first_elided.get_or_insert(line_number);
-                last_elided = last_selected_line;
+                last_elided = last_row;
                 raw_text_truncated = true;
                 break;
             }
@@ -1067,18 +1141,33 @@ pub fn render_tagged_snapshot_with_options(
         } else {
             raw_text_json_bytes
         };
-        let content = String::from_utf8_lossy(&record.content);
-        let (display, was_truncated) = truncate_display_line(&content, options.max_line_length);
-        let line = format!("{line_number}:{display}\n");
-        if body_bytes.saturating_add(line.len()) > body_limit {
+        let fits = |bytes: usize| body_bytes.saturating_add(bytes) <= body_limit;
+        // The number, a colon and the newline.
+        let frame_bytes = decimal_digits(line_number) + 2;
+        // A shown character takes at least one byte, and text that isn't valid
+        // UTF-8 only gets longer when it is shown. So a row that can't fit is
+        // known without formatting it.
+        let shortest = row.content.len().min(options.max_line_length);
+        let line = fits(frame_bytes.saturating_add(shortest))
+            .then(|| {
+                count_formatted_row();
+                let content = String::from_utf8_lossy(row.content);
+                let (display, was_truncated) =
+                    truncate_display_line(&content, options.max_line_length);
+                (format!("{line_number}:{display}\n"), was_truncated)
+            })
+            .filter(|(line, _)| fits(line.len()));
+        let Some((line, was_truncated)) = line else {
             first_elided.get_or_insert(line_number);
-            if options.max_raw_text_json_bytes.is_some() {
-                last_elided = last_selected_line;
+            if options.max_raw_text_json_bytes.is_some() || !fits(frame_bytes) {
+                // Either the raw text must stay in one piece, or not even an
+                // empty line fits, and later numbers aren't shorter.
+                last_elided = last_row;
                 break;
             }
             last_elided = Some(line_number);
             continue;
-        }
+        };
         body_bytes = body_bytes.saturating_add(line.len());
         raw_text_json_bytes = after_raw_text;
         text.push_str(&line);
@@ -1098,7 +1187,7 @@ pub fn render_tagged_snapshot_with_options(
     TaggedRendering {
         text,
         requested_path,
-        tag: snapshot.tag.to_ascii_uppercase(),
+        tag,
         seen_lines: rendered_lines.clone(),
         rendered_lines,
         elided_range,
@@ -1113,40 +1202,62 @@ pub fn render_tagless_snapshot(
     snapshot: &Snapshot,
     requested_path: impl Into<String>,
 ) -> TaglessRendering {
-    render_tagless_snapshot_with_options(snapshot, requested_path, RenderOptions::default())
+    render_tagless_rows(
+        snapshot.records.iter().map(Row::from),
+        snapshot.records.keys().next_back().copied(),
+        snapshot.total_lines,
+        requested_path.into(),
+        RenderOptions::default(),
+    )
 }
 
-fn render_tagless_snapshot_with_options(
-    snapshot: &Snapshot,
-    requested_path: impl Into<String>,
+/// Render the selected `rows` of a file with `total_lines` lines. `last_row`
+/// is the number of the last one.
+fn render_tagless_rows<'a>(
+    rows: impl Iterator<Item = Row<'a>>,
+    last_row: Option<usize>,
+    total_lines: usize,
+    requested_path: String,
     options: RenderOptions,
 ) -> TaglessRendering {
-    let requested_path = requested_path.into();
     let mut text = String::new();
-    let body_limit = read_body_limit(options, 0, snapshot.total_lines);
+    let body_limit = read_body_limit(options, 0, total_lines);
     let row_limit = read_row_limit(options, 0);
     let mut line_cut_at = None;
     let mut body_bytes = 0usize;
     let mut rendered_lines = BTreeSet::new();
     let mut first_elided = None;
     let mut last_elided = None;
-    for (&line_number, record) in &snapshot.records {
+    for row in rows {
+        let line_number = row.line_number;
         if rendered_lines.len() >= row_limit {
             // Every later row is elided too, so the range runs to the end.
             first_elided.get_or_insert(line_number);
             line_cut_at = Some(line_number);
-            last_elided = snapshot.records.keys().next_back().copied();
+            last_elided = last_row;
             break;
         }
-        let line = format!(
-            "{line_number}: {}\n",
-            String::from_utf8_lossy(&record.content)
-        );
-        if body_bytes.saturating_add(line.len()) > body_limit {
+        let fits = |bytes: usize| body_bytes.saturating_add(bytes) <= body_limit;
+        // The number, a colon, a space and the newline.
+        let frame_bytes = decimal_digits(line_number) + 3;
+        // Text that isn't valid UTF-8 only gets longer when it is shown, so a
+        // row whose own bytes don't fit needn't be formatted to know it.
+        let line = fits(frame_bytes.saturating_add(row.content.len()))
+            .then(|| {
+                count_formatted_row();
+                format!("{line_number}: {}\n", String::from_utf8_lossy(row.content))
+            })
+            .filter(|line| fits(line.len()));
+        let Some(line) = line else {
             first_elided.get_or_insert(line_number);
+            if !fits(frame_bytes) {
+                // Not even an empty line fits, and later numbers aren't shorter.
+                last_elided = last_row;
+                break;
+            }
             last_elided = Some(line_number);
             continue;
-        }
+        };
         body_bytes = body_bytes.saturating_add(line.len());
         text.push_str(&line);
         rendered_lines.insert(line_number);
@@ -1516,31 +1627,27 @@ fn capture_text_bytes(
     bytes: &[u8],
     write_eligible: bool,
 ) -> ReadPublication {
-    let source_snapshot = scan_bytes_with_request(bytes, selection.scan_request())
-        .snapshot
-        .expect("in-memory scans always observe EOF");
-    let selected = selection.selected_lines(source_snapshot.total_lines);
+    let total_lines = count_lines(bytes);
+    let bounds = selection.line_bounds(total_lines);
+    let selected = selection.lines_of(bytes, bounds);
+    let tagless = |requested_path| {
+        render_tagless_rows(
+            selected.clone().map(Row::from),
+            bounds.map(|(_, last)| last),
+            total_lines,
+            requested_path,
+            options,
+        )
+    };
     if !write_eligible {
-        let tagless_snapshot = snapshot_for_lines(&source_snapshot, &selected);
         return ReadPublication::Tagless {
-            rendering: render_tagless_snapshot_with_options(
-                &tagless_snapshot,
-                requested_path,
-                options,
-            ),
+            rendering: tagless(requested_path),
             reason: UntaggableReason::ReadOnly,
         };
     }
-    if selection.is_explicitly_empty()
-        || (selected.is_empty() && !matches!(selection, ReadSelection::WholeFile))
-    {
-        let tagless_snapshot = snapshot_for_lines(&source_snapshot, &selected);
+    if bounds.is_none() && !matches!(selection, ReadSelection::WholeFile) {
         return ReadPublication::Tagless {
-            rendering: render_tagless_snapshot_with_options(
-                &tagless_snapshot,
-                requested_path.clone(),
-                options,
-            ),
+            rendering: tagless(requested_path),
             reason: if bytes.is_empty() {
                 UntaggableReason::EmptyRange
             } else {
@@ -1549,23 +1656,32 @@ fn capture_text_bytes(
         };
     }
 
-    let selected_snapshot = snapshot_for_lines(&source_snapshot, &selected);
-    let candidate_rendering =
-        render_tagged_snapshot_with_options(&selected_snapshot, requested_path.clone(), options);
-    let published_snapshot =
-        snapshot_for_lines(&selected_snapshot, &candidate_rendering.rendered_lines);
-    let outcome = store.publish(canonical_path, published_snapshot);
+    // Render from the bytes first: which lines fit the reply decides which of
+    // the requested ones need a record.
+    let mut snapshot = scan_bytes_without_lines(bytes, selection.scan_request());
+    let rendering = render_tagged_rows(
+        selected.clone().map(Row::from),
+        bounds.map(|(_, last)| last),
+        total_lines,
+        &snapshot.tag,
+        requested_path.clone(),
+        options,
+    );
+    let last_rendered = rendering.rendered_lines.last().copied();
+    snapshot.see_only(
+        selected
+            .clone()
+            .take_while(|line| Some(line.line_number) <= last_rendered)
+            .filter(|line| rendering.rendered_lines.contains(&line.line_number)),
+    );
+    let outcome = store.publish(canonical_path, snapshot);
     if let PublishStatus::Oversize {
         retained_bytes,
         limit,
     } = outcome.status
     {
         return ReadPublication::Tagless {
-            rendering: render_tagless_snapshot_with_options(
-                &selected_snapshot,
-                requested_path,
-                options,
-            ),
+            rendering: tagless(requested_path),
             reason: UntaggableReason::Oversize {
                 bytes: retained_bytes as u64,
                 limit: limit as u64,
@@ -1581,7 +1697,7 @@ fn capture_text_bytes(
         .expect("a non-oversize publication exposes its accepted snapshot");
     ReadPublication::Tagged {
         snapshot: published_snapshot,
-        rendering: candidate_rendering,
+        rendering,
     }
 }
 
@@ -1662,13 +1778,16 @@ fn capture_tagless_read_with_options(
     let canonical_path = canonical_path.as_ref();
     let requested_path = requested_path.into();
     let bytes = aft_base::call_places::read(canonical_path)?;
-    let snapshot = scan_bytes_with_request(&bytes, selection.scan_request())
-        .snapshot
-        .expect("in-memory scans always observe EOF");
-    let selected = selection.selected_lines(snapshot.total_lines);
-    let snapshot = snapshot_for_lines(&snapshot, &selected);
+    let total_lines = count_lines(&bytes);
+    let bounds = selection.line_bounds(total_lines);
     Ok(ReadPublication::Tagless {
-        rendering: render_tagless_snapshot_with_options(&snapshot, requested_path, options),
+        rendering: render_tagless_rows(
+            selection.lines_of(&bytes, bounds).map(Row::from),
+            bounds.map(|(_, last)| last),
+            total_lines,
+            requested_path,
+            options,
+        ),
         reason: UntaggableReason::VirtualPath,
     })
 }
@@ -1757,6 +1876,9 @@ pub fn invalidate_removed_source(store: &mut SnapshotStore, source: impl AsRef<P
     store.invalidate_path(source)
 }
 
+/// `snapshot` with only `lines` seen, to compare a narrower capture with a scan
+/// of the whole file.
+#[cfg(test)]
 fn snapshot_for_lines(snapshot: &Snapshot, lines: &BTreeSet<usize>) -> Snapshot {
     let records: BTreeMap<usize, RawLineRecord> = snapshot
         .records
@@ -1878,6 +2000,9 @@ impl From<CaptureError> for UntaggableReason {
         Self::Io(error.to_string())
     }
 }
+
+#[cfg(test)]
+mod read_tests;
 
 #[cfg(test)]
 mod tests {

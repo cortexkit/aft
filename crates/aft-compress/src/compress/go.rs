@@ -1,4 +1,5 @@
 use crate::compress::generic::GenericCompressor;
+use crate::compress::json_shape::Key;
 use crate::compress::{CompressionResult, Compressor, OutputProbe};
 use serde::Deserialize;
 use serde_json::Value;
@@ -129,7 +130,9 @@ fn looks_like_golangci_output(output: &str) -> bool {
 fn looks_like_golangci_output_probe(probe: &OutputProbe<'_>) -> bool {
     let output = probe.output();
     if output.trim_start().starts_with('{')
-        && probe.json().is_some_and(looks_like_golangci_json_value)
+        && probe
+            .json_shape()
+            .is_some_and(|shape| shape.has_array(Key::Issues))
     {
         return true;
     }
@@ -145,9 +148,7 @@ fn looks_like_golangci_output_probe(probe: &OutputProbe<'_>) -> bool {
 }
 
 fn looks_like_golangci_json_root(output: &str) -> bool {
-    serde_json::from_str::<Value>(output)
-        .ok()
-        .is_some_and(|value| looks_like_golangci_json_value(&value))
+    super::parse_json_tree(output).is_some_and(|value| looks_like_golangci_json_value(&value))
 }
 
 fn looks_like_golangci_json_value(value: &Value) -> bool {
