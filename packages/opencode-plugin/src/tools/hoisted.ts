@@ -96,9 +96,11 @@ export const _buildUnifiedDiffForTest = (fp: string, before: string, after: stri
 /** Test-only export of the line diff behind buildUnifiedDiff. */
 export const _diffLinesForTest = (a: readonly string[], b: readonly string[]) => diffLines(a, b);
 
-/** LCS table cells allocated by diffLines in this process; tests pin the cost. */
+/** Logical LCS cells budgeted and backing array bytes allocated in this process. */
 let diffTableCells = 0;
+let diffTableBytes = 0;
 export const _diffTableCellsForTest = (): number => diffTableCells;
+export const _diffTableBytesForTest = (): number => diffTableBytes;
 
 /**
  * Build a unified diff string from before/after content using a line diff
@@ -152,6 +154,49 @@ const LCS_TABLE_CELL_BUDGET = 25_010_001;
 /** Bound the saved Myers frontiers so a large rewrite cannot consume unbounded memory. */
 const MYERS_TRACE_CELL_BUDGET = 1_500_000;
 const MYERS_WORK_BUDGET = 25_000_000;
+const DELETE = 0;
+const INSERT = 1;
+const MATCH = 2;
+
+/** Pack four backtracking steps per byte; scoring needs just the current and previous rows. */
+function lcsDirections(
+  a: readonly string[],
+  b: readonly string[],
+  prefix: number,
+  innerN: number,
+  innerM: number,
+): Uint8Array {
+  const directions = new Uint8Array(Math.ceil((innerN * innerM) / 4));
+  if (directions.length === 0) return directions;
+
+  // The cell budget keeps the shorter side, and therefore every score, within 16 bits.
+  let previous = new Uint16Array(innerM + 1);
+  let current = new Uint16Array(innerM + 1);
+  diffTableBytes += directions.byteLength + previous.byteLength + current.byteLength;
+  let cell = 0;
+  for (let i = 0; i < innerN; i++) {
+    const ai = a[prefix + i];
+    for (let j = 1; j <= innerM; j++, cell++) {
+      let direction: number;
+      if (ai === b[prefix + j - 1]) {
+        current[j] = previous[j - 1] + 1;
+        direction = MATCH;
+      } else if (previous[j] >= current[j - 1]) {
+        // Deleting on a tie preserves which occurrence of a repeated line is matched.
+        current[j] = previous[j];
+        direction = DELETE;
+      } else {
+        current[j] = current[j - 1];
+        direction = INSERT;
+      }
+      directions[cell >>> 2] |= direction << ((cell & 3) * 2);
+    }
+    const completed = current;
+    current = previous;
+    previous = completed;
+  }
+  return directions;
+}
 
 /**
  * Line diff with common-edge trimming. Small changed regions keep the legacy
@@ -195,32 +240,28 @@ function diffLines(a: readonly string[], b: readonly string[]): DiffOp[] | null 
   }
 
   diffTableCells += cells;
-  // Values never exceed min(innerN, innerM), so 16 bits suffice below 65535.
-  const inner = Math.min(innerN, innerM) < 0xffff ? new Uint16Array(cells) : new Uint32Array(cells);
-  for (let i = 1; i <= innerN; i++) {
-    const ai = a[prefix + i - 1];
-    for (let j = 1; j <= innerM; j++) {
-      if (ai === b[prefix + j - 1]) {
-        inner[i * w + j] = inner[(i - 1) * w + (j - 1)] + 1;
-      } else {
-        const up = inner[(i - 1) * w + j];
-        const left = inner[i * w + (j - 1)];
-        inner[i * w + j] = up >= left ? up : left;
-      }
-    }
-  }
-  const lcs = (i: number, j: number): number =>
-    i <= prefix || j <= prefix ? Math.min(i, j) : prefix + inner[(i - prefix) * w + (j - prefix)];
+  const directions = lcsDirections(a, b, prefix, innerN, innerM);
 
   const ops: DiffOp[] = [];
   let i = n;
   let j = m;
   while (i > 0 && j > 0) {
-    if (a[i - 1] === b[j - 1]) {
+    let direction: number;
+    if (i > prefix && j > prefix && i <= n - suffix && j <= m - suffix) {
+      const cell = (i - prefix - 1) * innerM + (j - prefix - 1);
+      direction = (directions[cell >>> 2] >>> ((cell & 3) * 2)) & 3;
+    } else if (a[i - 1] === b[j - 1]) {
+      direction = MATCH;
+    } else {
+      // The shared suffix is consumed diagonally. Once either index reaches
+      // the common prefix, the old score is the smaller of the two indices.
+      direction = Math.min(i - 1, j) >= Math.min(i, j - 1) ? DELETE : INSERT;
+    }
+    if (direction === MATCH) {
       ops.push({ tag: "eq", beforeIdx: i - 1, afterIdx: j - 1, line: a[i - 1] });
       i--;
       j--;
-    } else if (lcs(i - 1, j) >= lcs(i, j - 1)) {
+    } else if (direction === DELETE) {
       ops.push({ tag: "del", beforeIdx: i - 1, line: a[i - 1] });
       i--;
     } else {
