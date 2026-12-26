@@ -1,0 +1,1 @@
+- AFT reads embedding jobs from both versions of the Local AI Engine. If the engine reports that a request key is already in use for different content, the next attempt uses a new key.

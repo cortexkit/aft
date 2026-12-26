@@ -217,28 +217,25 @@ fn grow_page_rows(root: &Path, model: &str, recommended: usize) {
     }
 }
 
-/// One-row `embed.batch` pages Synapse refused with
-/// `safe_to_retry_same_request: false`, by their stable request key, with how
-/// often each was refused. Synapse's wire contract makes a request the "same"
+/// `embed.batch` request keys that Synapse refused and must not see again,
+/// indexed by their stable request key and counted by refusal. Synapse's wire
+/// contract makes a request the "same"
 /// one by its `request_key` and the digest bound to that key (operation,
 /// model, constraints, ordered item ids and content hashes); a new key with
 /// the same items is admitted as a new job. A row cannot be split the way a
 /// larger refused page is, so its next send uses a fresh key derived from the
 /// stable one and the refusal count instead: the same row, never the same
-/// request. A successful send forgets the entry, so later sends of that row
-/// use its normal key again: the stable key, or after any drop the key derived
-/// from it and the drop count. [`RefusedRequestKeys`] bounds how many rows are
-/// remembered and for how long; a row it drops before it succeeds is never
-/// resent under a key that was refused.
+/// request. A successful send forgets an ordinary refusal, but a conflicting
+/// key belongs to a different request and must not be used again even after
+/// a new key works. [`RefusedRequestKeys`] bounds how many entries are kept
+/// and for how long, without reusing refused keys on expiry or eviction.
 fn refused_request_keys() -> &'static Mutex<RefusedRequestKeys> {
     static KEYS: OnceLock<Mutex<RefusedRequestKeys>> = OnceLock::new();
     KEYS.get_or_init(Mutex::default)
 }
 
-/// Most refused rows remembered at once. Only a successful send clears an
-/// entry, so a refused row that is abandoned (its build is cancelled, its
-/// root closes, its source changes) would otherwise stay for the whole
-/// session; past this many, the entry refused longest ago is dropped first.
+/// Most refused requests remembered at once; past this many, the oldest
+/// refusal is dropped first.
 const MAX_REFUSED_REQUEST_KEYS: usize = 1_024;
 
 /// How long a refused row is remembered after its last refusal.
@@ -259,6 +256,7 @@ struct RefusedRequestKeys {
 struct RefusedRequestKey {
     refusals: u64,
     last_refused_ms: u64,
+    conflicted: bool,
 }
 
 impl RefusedRequestKeys {
@@ -276,6 +274,10 @@ impl RefusedRequestKeys {
     }
 
     fn note_refused(&mut self, stable_key: &str, now_ms: u64) {
+        self.note(stable_key, now_ms, false);
+    }
+
+    fn note(&mut self, stable_key: &str, now_ms: u64, conflicted: bool) {
         self.expire(now_ms);
         if !self.entries.contains_key(stable_key) && self.entries.len() >= MAX_REFUSED_REQUEST_KEYS
         {
@@ -295,13 +297,21 @@ impl RefusedRequestKeys {
             .or_insert(RefusedRequestKey {
                 refusals: 0,
                 last_refused_ms: now_ms,
+                conflicted: false,
             });
         entry.refusals += 1;
         entry.last_refused_ms = now_ms;
+        entry.conflicted |= conflicted;
     }
 
     fn forget(&mut self, stable_key: &str) {
-        self.entries.remove(stable_key);
+        if self
+            .entries
+            .get(stable_key)
+            .is_some_and(|entry| !entry.conflicted)
+        {
+            self.entries.remove(stable_key);
+        }
     }
 
     fn expire(&mut self, now_ms: u64) {
@@ -403,6 +413,7 @@ pub enum SynapseEmbeddingError {
     CircuitOpen,
     Timeout(String),
     EmbeddingPageInterrupted(String),
+    RequestKeyConflict(String),
 }
 
 impl fmt::Display for SynapseEmbeddingError {
@@ -468,6 +479,9 @@ impl fmt::Display for SynapseEmbeddingError {
             }
             Self::EmbeddingPageInterrupted(error) => {
                 write!(formatter, "synapse_daemon_unavailable: {error}")
+            }
+            Self::RequestKeyConflict(message) => {
+                write!(formatter, "synapse_daemon_unavailable: idempotency_conflict: {message}")
             }
         }
     }
@@ -1264,6 +1278,12 @@ impl SynapseEmbeddingClient {
         let result = self.embed_batch_page_as(items, request_key_to_send(stable_key));
         match &result {
             Ok(_) => forget_refused_request_key(stable_key),
+            Err(SynapseEmbeddingError::RequestKeyConflict(_)) => {
+                refused_request_keys()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .note(stable_key, refused_request_key_clock_ms(), true);
+            }
             Err(SynapseEmbeddingError::LanePaused(pause))
                 if !pause.retry_same_request() && (items.len() == 1 || engine_crashed(pause)) =>
             {
@@ -1348,6 +1368,16 @@ impl SynapseEmbeddingClient {
                 Some("queued" | "running") => false,
                 _ => return Err(invalid("returned an unknown job state")),
             };
+            if done {
+                if reply["page_count"].as_u64() != Some(available) || next_page > available {
+                    return Err(invalid("returned inconsistent page counts"));
+                }
+                // A finished job can return just its status. That completes
+                // the read only if every page was already collected.
+                if next_page == available && reply.get("page").is_none() {
+                    return Ok(vectors);
+                }
+            }
             if available > requested_page {
                 if reply["page"].as_u64() != Some(requested_page) {
                     return Err(invalid("returned a different page number"));
@@ -1366,13 +1396,8 @@ impl SynapseEmbeddingClient {
                     next_page += 1;
                 }
             }
-            if done {
-                if reply["page_count"].as_u64() != Some(available) || next_page > available {
-                    return Err(invalid("returned inconsistent page counts"));
-                }
-                if next_page == available {
-                    return Ok(vectors);
-                }
+            if done && next_page == available {
+                return Ok(vectors);
             }
             if next_page >= available {
                 std::thread::sleep(
@@ -1781,7 +1806,10 @@ impl SynapseState {
                                 let refusal = module_refusal(body);
                                 if matches!(
                                     body.code.as_str(),
-                                    "lane_paused" | "substitution_rejected" | "engine_crashed"
+                                    "lane_paused"
+                                        | "substitution_rejected"
+                                        | "engine_crashed"
+                                        | "idempotency_conflict"
                                 ) || refusal["class"] == "transient"
                                 {
                                     let result = decode_response(refusal, Some(&params));
@@ -2092,6 +2120,9 @@ fn decode_response(
                 message.to_string(),
             )),
             "substitution_rejected" => Err(SynapseEmbeddingError::SubstitutionRejected(
+                message.to_owned(),
+            )),
+            "idempotency_conflict" => Err(SynapseEmbeddingError::RequestKeyConflict(
                 message.to_owned(),
             )),
             // Transience is the reply's class, not its code: Synapse sends
