@@ -97,7 +97,11 @@ mod bash_selector_tests;
 mod codemode;
 mod codemode_owners;
 mod consent;
+#[cfg(test)]
+pub(crate) use consent::presence::CapabilityFuture;
 pub(crate) use consent::{ConsentCall, ConsentError, ConsentFuture, ConsentTransport};
+#[cfg(test)]
+pub(crate) use secret_consent::install_subc_transport as install_secret_transport;
 #[cfg(any(test, feature = "test-hooks"))]
 mod consent_fixtures;
 mod deferred_reply;

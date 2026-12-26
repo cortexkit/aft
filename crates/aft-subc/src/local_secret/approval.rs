@@ -318,7 +318,8 @@ impl Broker {
                 (value, None, CardLog::default())
             }
             Answer::ApprovalRequired(approval) => {
-                let (params, vault) = vault_card(&self.context, approval, Program::Sudo)?;
+                let params = vault_card(&self.context, &approval);
+                let vault = vault_request(&self.context, &approval, Program::Sudo)?;
                 let (_, card, log) = self
                     .card(params, None, Program::Sudo, None, Some(vault))
                     .await?;
@@ -611,7 +612,8 @@ impl Broker {
                     return Err(nothing(program, NothingGiven::VaultHasSeveral));
                 }
                 Answer::ApprovalRequired(approval) if approved.is_none() => {
-                    let (params, vault) = vault_card(&self.context, approval, program)?;
+                    let params = vault_card(&self.context, &approval);
+                    let vault = vault_request(&self.context, &approval, program)?;
                     let (_, card, asked) =
                         self.card(params, None, program, None, Some(vault)).await?;
                     approved = Some(card);
@@ -657,7 +659,13 @@ impl Broker {
         let mut deadline = None;
         let mut card_id = None;
         loop {
-            let reply = self.ask_vault_once(wire, program, approved).await?;
+            let reply = self
+                .ask_vault_once(wire, program, approved)
+                .await
+                .map_err(|error| match deadline {
+                    Some(_) => open_without_aft(error, program),
+                    None => error,
+                })?;
             let step = match &reply {
                 VaultReply::Answer(Answer::CardFiled(card)) => {
                     let now = now_ms();
@@ -1279,31 +1287,34 @@ fn encode_card(context: &Context, card: Card<'_>, key: Option<&SealedText>) -> R
     }
 }
 
-fn vault_card(
-    context: &Context,
-    approval: ApprovalRequest,
-    program: Program,
-) -> Result<(Value, VaultRequest)> {
-    if i64::try_from(approval.expires_at_ms).is_err() {
-        return Err(nothing(program, NothingGiven::VaultUnreadable));
-    }
-    let expires_at_ms = card_end(Some(approval.expires_at_ms), now_ms());
-    let consent = SecretConsentRequest {
+fn vault_card(context: &Context, approval: &ApprovalRequest) -> Value {
+    crate::secret::request_params(&vault_consent(context, approval))
+}
+
+fn vault_consent(context: &Context, approval: &ApprovalRequest) -> SecretConsentRequest {
+    SecretConsentRequest {
         scope: SecretScope::from_stamp(&context.stamp),
         project_root: context.project_root.clone(),
         session: context.session.clone(),
         label: String::new(),
-        request_id: approval.request_id,
-        statement_b64url: approval.statement_b64url,
+        request_id: approval.request_id.clone(),
+        statement_b64url: approval.statement_b64url.clone(),
         expires_at_ms: Some(approval.expires_at_ms),
-    };
-    Ok((
-        crate::secret::request_params(&consent),
-        VaultRequest {
-            consent,
-            expires_at_ms,
-        },
-    ))
+    }
+}
+
+fn vault_request(
+    context: &Context,
+    approval: &ApprovalRequest,
+    program: Program,
+) -> Result<VaultRequest> {
+    if i64::try_from(approval.expires_at_ms).is_err() {
+        return Err(nothing(program, NothingGiven::VaultUnreadable));
+    }
+    Ok(VaultRequest {
+        consent: vault_consent(context, approval),
+        expires_at_ms: card_end(Some(approval.expires_at_ms), now_ms()),
+    })
 }
 
 struct Runtime {

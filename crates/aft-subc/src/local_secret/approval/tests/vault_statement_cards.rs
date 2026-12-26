@@ -57,7 +57,7 @@ impl crate::subc::ConsentTransport for Approvals {
         })
     }
 
-    fn tells_late_answers(&self, _: Duration) -> crate::subc::consent::presence::CapabilityFuture {
+    fn tells_late_answers(&self, _: Duration) -> crate::subc::CapabilityFuture {
         Box::pin(async { true })
     }
 }
@@ -80,7 +80,7 @@ fn connected() -> Connected {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let approvals = Arc::new(Approvals::default());
-    crate::subc::secret_consent::install_subc_transport(approvals.clone());
+    crate::subc::install_secret_transport(approvals.clone());
     ready_without_recovery();
     let mut f = fixture();
     deposit(&f);
