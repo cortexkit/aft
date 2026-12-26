@@ -281,8 +281,7 @@ pub use registration::AdoptedRegistration;
 mod management_wait;
 
 #[cfg(test)]
-#[path = "../../../aft/tests/helpers/fake_lsp.rs"]
-mod fake_lsp;
+use crate::fake_lsp_test_helper as fake_lsp;
 
 mod active_calls;
 #[cfg(test)]

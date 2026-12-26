@@ -1,9 +1,6 @@
 //! Build the workspace member so its locked dependencies are fetched with AFT.
 
-#[allow(dead_code)]
-#[path = "binary_cache.rs"]
-mod binary_cache;
-
+use super::binary_cache;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -49,8 +46,8 @@ fn workspace_root() -> PathBuf {
     aft_base::test_support::manifest_dir().join("../..")
 }
 
-#[allow(dead_code)]
-pub(crate) fn build_in(root: &Path) -> PathBuf {
+/// Build or reuse the helper under an explicit cache root.
+pub fn build_in(root: &Path) -> PathBuf {
     let workspace = workspace_root();
     let sources: Vec<Vec<u8>> = SOURCES
         .iter()

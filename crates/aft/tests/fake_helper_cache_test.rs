@@ -1,7 +1,4 @@
-#[allow(dead_code)]
-#[path = "helpers/binary_cache.rs"]
-mod cache;
-
+use aft_inspect::lsp::test_support::binary_cache as cache;
 use std::fs;
 use std::path::Path;
 use std::process::Command;

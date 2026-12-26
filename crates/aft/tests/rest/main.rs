@@ -17,8 +17,7 @@ mod build_path_independence;
 
 #[path = "../fake_helper_cache_test.rs"]
 mod fake_helper_cache_test;
-#[path = "../helpers/fake_lsp.rs"]
-mod fake_lsp;
+use test_helpers::fake_lsp;
 
 #[path = "../compress_spike.rs"]
 mod compress_spike;
