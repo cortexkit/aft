@@ -52,6 +52,10 @@ class ModulePageTests(unittest.TestCase):
         self.assertEqual(wanted - set(headings), set())
         self.assertEqual(len(headings), len(set(headings)))
 
+    def test_format_on_edit_does_not_promise_a_fixed_delay(self) -> None:
+        setting = self.render().split("### `/format_on_edit`\n", 1)[1].split("\n### ", 1)[0]
+        self.assertNotIn("90 seconds", setting)
+
     def test_new_setting_without_the_facts_it_needs_is_refused(self) -> None:
         setting = {
             "type": "integer",

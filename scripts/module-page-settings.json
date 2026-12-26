@@ -13,7 +13,7 @@
     "note": "With `hashline`, each line that an agent reads carries a tag, and the agent's edits name those tags."
   },
   "/format_on_edit": {
-    "note": "AFT waits until a file has had no more edits for about 90 seconds. It finds the formatter from your project's own files, such as `biome.json`, `.prettierrc`, `Cargo.toml` or `go.mod`."
+    "note": "It finds the formatter from your project's own files, such as `biome.json`, `.prettierrc`, `Cargo.toml` or `go.mod`."
   },
   "/validate_on_edit": {
     "default": "not set: no extra check"
