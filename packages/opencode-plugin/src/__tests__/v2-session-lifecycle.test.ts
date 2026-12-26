@@ -25,6 +25,7 @@ import {
   v2SessionDeleted,
   v2StopEpoch,
   v2SubagentStopped,
+  v2SubagentWakeBlocked,
   v2WatchWakeAllowed,
 } from "../v2-session-lifecycle.js";
 import { __resetV2WakeRoutesForTests, createV2RuntimeConsumer } from "../wakes/runtime-consumer.js";
@@ -168,7 +169,7 @@ test("V2 cancelled subagent job kills idle child tasks, not the parent's tasks",
   }
 });
 
-test("V2 stage and commit kill only the idle child whose launch was reverted", async () => {
+test("V2 staged undo ends no command and holds only the affected child's wake", async () => {
   const r = await rig();
   try {
     await r.launch("retained", "msg_first", 3);
@@ -192,10 +193,15 @@ test("V2 stage and commit kill only the idle child whose launch was reverted", a
       sessionID: "parent",
       revert: { messageID: "msg_z_boundary" },
     });
-    expect(v2SubagentStopped(r.host, "child")).toBe(true);
+    expect(v2SubagentWakeBlocked(r.host, "child", "bash-child")).toBe(true);
+    expect(v2SubagentWakeBlocked(r.host, "retained", "bash-retained")).toBe(false);
+    expect(v2SubagentStopped(r.host, "child")).toBe(false);
     expect(v2SubagentStopped(r.host, "retained")).toBe(false);
+    expect(v2StopEpoch(r.host, "child")).toBe(0);
     await r.publish("session.revert.committed", { sessionID: "parent", to: "msg_z_boundary" });
-    expect(r.calls.map((call) => call.args.task_id)).toEqual(["bash-child"]);
+    expect(v2SubagentWakeBlocked(r.host, "child", "bash-child")).toBe(true);
+    expect(v2SubagentWakeBlocked(r.host, "retained", "bash-retained")).toBe(false);
+    expect(r.calls).toEqual([]);
   } finally {
     await r.close();
   }

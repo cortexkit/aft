@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { access, readFile } from "node:fs/promises";
+import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -204,7 +204,7 @@ for (const ending of ["stop", "reload-stop", "provider"] as const) {
 }
 
 test.skipIf(!hostBinary)(
-  "real V2 host: undoing the launch of an idle child kills its command and prevents a later wake",
+  "real V2 host: undoing the launch of an idle child quiets its wake without ending its command",
   async () => {
     const script: ModelScript = {
       launch: {
@@ -224,7 +224,9 @@ test.skipIf(!hostBinary)(
       userAftConfig: { lsp: { auto_install: false } },
     });
     const marker = join(host.project, "undo-child.pid");
-    const command = `echo $$ > '${marker}'; sleep 300; echo undo-child-finished`;
+    const release = join(host.project, "undo-child.release");
+    const finished = join(host.project, "undo-child.finished");
+    const command = `echo $$ > '${marker}'; while [ ! -f '${release}' ]; do sleep 0.1; done; echo undo-child-finished > '${finished}'`;
     script["You are a subagent spawned by another session.\nStart command"] = {
       name: "shell",
       arguments: {
@@ -267,7 +269,19 @@ test.skipIf(!hostBinary)(
       });
       await host.turn(parent.id, "A new turn after undo");
       expect((await host.client.session.get({ sessionID: parent.id })).revert).toBeUndefined();
-      await until("the undone child's command to exit", async () => !alive(pid), 8000);
+      expect(alive(pid)).toBe(true);
+      await writeFile(release, "release");
+      await until(
+        "the undone child's command to finish normally",
+        async () =>
+          access(finished).then(
+            () => !alive(pid),
+            () => false,
+          ),
+        8000,
+      );
+      // Allow the completion push and any unintended report to reach the host.
+      await Bun.sleep(1000);
       const childHistory = await host.client.session.context({ sessionID: child.id });
       expect(
         childHistory.some(

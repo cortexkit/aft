@@ -23,6 +23,7 @@ import { V2SubagentLaunches } from "./v2-subagent-launches.js";
 interface SessionWatches {
   stopped: boolean;
   stopEpoch: number;
+  revertEpoch: number;
   /** A turn is running, as far as the host's execution events have said. */
   running: boolean;
   /** AFT started the current or next turn with a background result. */
@@ -104,6 +105,7 @@ function newSessionWatches(): SessionWatches {
   return {
     stopped: false,
     stopEpoch: 0,
+    revertEpoch: 0,
     running: false,
     woken: false,
     stoppedTasks: new Set(),
@@ -135,8 +137,22 @@ export function v2SubagentStopped(client: unknown, sessionID: string): boolean {
   return stateFor(client, sessionID, false)?.stopped === true;
 }
 
-/** A completion from a stopped task must not wake a later execution when the bridge retries it. */
+export function v2LaunchRevertStaged(client: unknown, sessionID: string): boolean {
+  return (
+    !!client &&
+    typeof client === "object" &&
+    locations.get(client)?.launches.staged(sessionID) === true
+  );
+}
+
+export function v2RevertHoldsWake(client: unknown, sessionID: string, taskId: string): boolean {
+  if (!client || typeof client !== "object") return false;
+  const launches = locations.get(client)?.launches;
+  return launches?.staged(sessionID) === true || launches?.silenced(sessionID, taskId) === true;
+}
+
 export function v2SubagentWakeBlocked(client: unknown, sessionID: string, taskId: string): boolean {
+  if (v2RevertHoldsWake(client, sessionID, taskId)) return true;
   const state = stateFor(client, sessionID, false);
   if (!state) return sessionDeleted(client, sessionID);
   if (!state.stopped && state.wakes.has(taskId)) return false;
@@ -146,6 +162,10 @@ export function v2SubagentWakeBlocked(client: unknown, sessionID: string, taskId
 
 export function v2StopEpoch(client: unknown, sessionID: string): number {
   return stateFor(client, sessionID)?.stopEpoch ?? 0;
+}
+
+export function v2RevertEpoch(client: unknown, sessionID: string): number {
+  return stateFor(client, sessionID)?.revertEpoch ?? 0;
 }
 
 async function killBackgroundTask(
@@ -179,6 +199,7 @@ export async function trackV2BackgroundTask(
   runtime: { sessionID: string; directory: string },
   taskId: string,
   startedEpoch: number,
+  startedRevertEpoch = v2RevertEpoch(ctx.client, runtime.sessionID),
 ): Promise<void> {
   const state = stateFor(ctx.client, runtime.sessionID);
   if (!state) return;
@@ -189,6 +210,9 @@ export async function trackV2BackgroundTask(
     await kill();
     return;
   }
+  // The host can commit the launch revert while a spawn reply is still on its way.
+  if (state.revertEpoch !== startedRevertEpoch && ctx.client && typeof ctx.client === "object")
+    locations.get(ctx.client)?.launches.silence(runtime.sessionID, taskId);
   state.tasks.set(taskId, kill);
 }
 
@@ -326,6 +350,7 @@ export async function decideV2SubagentNotice(
   // a restart, so it can't tell whether the subagent was stopped on purpose.
   const state = stateFor(client, sessionID, false);
   if (!state) return "hold";
+  if (v2RevertHoldsWake(client, sessionID, taskId)) return "hold";
   if (v2WatchWakeAllowed(client, sessionID, taskId)) {
     if (!state.running) state.woken = true;
     return "wake";
@@ -374,10 +399,15 @@ export async function v2SubagentIsWoken(client: unknown, sessionID: string): Pro
   );
 }
 
-export function forgetV2Watch(client: unknown, sessionID: string, taskId: string): void {
+export function forgetV2Watch(
+  client: unknown,
+  sessionID: string,
+  taskId: string,
+  keepWakePermission = false,
+): void {
   const state = stateFor(client, sessionID, false);
   if (!state) return;
-  state.wakes.delete(taskId);
+  if (!keepWakePermission) state.wakes.delete(taskId);
   state.tasks.delete(taskId);
   for (const [watchId, watch] of state.watches) {
     if (watch.taskId === taskId) state.watches.delete(watchId);
@@ -394,8 +424,29 @@ function pruneLaunch(client: object, sessionID: string, state: SessionWatches): 
     !pending?.pendingCompletions.length &&
     !pending?.pendingPatternMatches.length
   ) {
+    // A watch may have kept permission to wake after its terminal command was parked.
+    for (const taskId of state.wakes) {
+      if (bgCompletionConsumed(sessionID, taskId)) state.wakes.delete(taskId);
+    }
     locations.get(client)?.launches.forget(sessionID);
   }
+}
+
+function finalizeLaunchRevert(
+  launches: V2SubagentLaunches,
+  sessionID: string,
+  state?: SessionWatches,
+): void {
+  if (!state) return;
+  state.revertEpoch += 1;
+  const pending = sessionBgStates.get(sessionID);
+  for (const taskId of state.tasks.keys()) launches.silence(sessionID, taskId);
+  for (const taskId of state.wakes) launches.silence(sessionID, taskId);
+  for (const watch of state.watches.values()) launches.silence(sessionID, watch.taskId);
+  for (const result of pending?.pendingCompletions ?? [])
+    launches.silence(sessionID, result.task_id);
+  for (const match of pending?.pendingPatternMatches ?? [])
+    launches.silence(sessionID, match.task_id);
 }
 
 export async function trackV2Watch(
@@ -427,12 +478,12 @@ export async function trackV2Watch(
 /**
  * Own the lazy host subscription before any tool can register a watch.
  * `onTurnEnd` runs when a session's turn succeeds or fails, on hosts where a
- * subagent can be woken: a result held during the turn may now start a new one.
+ * subagent can be woken. A result can also be retried after a parent revert is cleared.
  */
 export function registerV2SessionLifecycle(
   context: unknown,
   ctx?: PluginContext,
-  onTurnEnd?: (sessionID: string) => Promise<void>,
+  onTurnEnd?: (sessionID: string, releasedRevert?: boolean) => Promise<void>,
 ) {
   const host = context as {
     tool?: ToolDomain;
@@ -462,6 +513,13 @@ export function registerV2SessionLifecycle(
     const sessions = new Map<string, SessionWatches>();
     const launches = new V2SubagentLaunches();
     locations.set(context, { sessions, launches });
+    const retryHeld = (sessionID: string, releasedRevert?: boolean) => {
+      void onTurnEnd?.(sessionID, releasedRevert).catch((error) =>
+        warn(
+          `[bash_completion] delivering held results of session ${sessionID} failed: ${String(error)}`,
+        ),
+      );
+    };
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         for (const state of sessions.values()) state.settling?.resolve();
@@ -519,13 +577,20 @@ export function registerV2SessionLifecycle(
                   }
                   if (
                     event.type === "session.revert.staged" ||
+                    event.type === "session.revert.cleared" ||
                     event.type === "session.revert.committed"
                   ) {
                     const committed = event.type === "session.revert.committed";
                     const boundary = committed ? event.data.to : event.data.revert?.messageID;
-                    if (boundary) {
-                      for (const childID of launches.reverted(sessionID, boundary, committed))
-                        stopSubagent(context, childID, ctx, event.created);
+                    if (boundary || event.type === "session.revert.cleared") {
+                      const { released, finalized } = launches.revert(
+                        sessionID,
+                        boundary,
+                        committed,
+                      );
+                      for (const childID of finalized)
+                        finalizeLaunchRevert(launches, childID, sessions.get(childID));
+                      for (const childID of released) retryHeld(childID, true);
                     }
                     return;
                   }
@@ -631,11 +696,7 @@ export function registerV2SessionLifecycle(
                       event.type !== "session.execution.interrupted" &&
                       v2HostReportsEverySubagentTurn(context)
                     ) {
-                      void onTurnEnd?.(sessionID).catch((error) =>
-                        warn(
-                          `[bash_completion] delivering held results of session ${sessionID} failed: ${String(error)}`,
-                        ),
-                      );
+                      retryHeld(sessionID);
                     }
                     return;
                   }
