@@ -4,6 +4,7 @@
 mod bash_reminders;
 mod bash_requests;
 pub(super) use bash_requests::notice_send_id;
+pub(super) mod live_epoch;
 pub(crate) mod notice_templates;
 
 use super::*;
@@ -115,7 +116,8 @@ pub(super) fn can_send_held_completion(
             .as_deref()
             .is_some_and(|id| RUNNER_CARRIERS.contains(&id))
         && route.scope.as_ref().is_some_and(|stamp| {
-            super::tool_provider::ledger_scope(stamp) == super::tool_provider::ledger_scope(scope)
+            super::tool_provider::ledger_scope(stamp)
+                .continues(&super::tool_provider::ledger_scope(scope))
         })
         && CONNECTION.get().is_some()
         && super::registration::module_consumer_allowed()
@@ -1918,12 +1920,19 @@ pub(super) async fn transport_for_test(path: &Path, session: &str, scope: ScopeS
     result
 }
 
-fn route_failure(address: &Address, error: CallError) -> Outcome {
-    let body = error.route_open_refusal().or_else(|| match &error {
+fn route_refusal(error: &CallError) -> Option<&subc_protocol::ErrorBody> {
+    error.route_open_refusal().or(match error {
         CallError::Module(body) => Some(body),
         _ => None,
-    });
-    if let Some(body) = body {
+    })
+}
+
+fn refused_epoch(error: &CallError) -> bool {
+    route_refusal(error).is_some_and(|body| body.code == subc_protocol::error_codes::SCOPE_ENDED)
+}
+
+fn route_failure(address: &Address, error: CallError) -> Outcome {
+    if let Some(body) = route_refusal(&error) {
         let failure = Failure::coded(FailureClass::RouteOpen, &body.code, &error);
         if subc_protocol::error_codes::is_retryable_route_open(&body.code) {
             return Outcome::Retry(failure);
@@ -2026,26 +2035,59 @@ async fn open_notice_route(
             "AFT launch has no consumer identity",
         ));
     }
-    let target = target(address);
-    let options = CallOptions {
-        timeout: Duration::from_secs(5),
-        route_retry_deadline: Duration::from_secs(5),
-        role_versions: Some(role_versions()),
-        ..CallOptions::default()
-    };
-    let route = match &address.scope {
-        Some(scope) => {
-            consumer
-                .open_route_scoped(target, address.identity.clone(), scope.clone(), options)
-                .await
+    let open = |scope: Option<ScopeSelector>| async move {
+        let target = target(address);
+        let options = CallOptions {
+            timeout: Duration::from_secs(5),
+            route_retry_deadline: Duration::from_secs(5),
+            role_versions: Some(role_versions()),
+            ..CallOptions::default()
+        };
+        match scope {
+            Some(scope) => {
+                consumer
+                    .open_route_scoped(target, address.identity.clone(), scope, options)
+                    .await
+            }
+            None => {
+                consumer
+                    .open_route(target, address.identity.clone(), options)
+                    .await
+            }
         }
-        None => {
-            consumer
-                .open_route(target, address.identity.clone(), options)
-                .await
-        }
     };
-    route.map_err(|error| route_failure(address, error))
+    let error = match open(address.scope.clone()).await {
+        Ok(route) => return Ok(route),
+        Err(error) => error,
+    };
+    let Some(scope) = address.scope.as_ref().filter(|_| refused_epoch(&error)) else {
+        return Err(route_failure(address, error));
+    };
+    // The refusal covers two cases: the scope is gone, or it lives on under a
+    // higher epoch and the session still waits for this notice.
+    let undecided = |detail: String| {
+        Outcome::Retry(Failure::coded(
+            FailureClass::RouteOpen,
+            subc_protocol::error_codes::SCOPE_ENDED,
+            detail,
+        ))
+    };
+    match live_epoch::after_refusal(scope).await {
+        live_epoch::Current::Ended => Err(route_failure(address, error)),
+        live_epoch::Current::Unknown(detail) => Err(undecided(detail)),
+        live_epoch::Current::Moved(epoch) => {
+            let mut current = scope.clone();
+            current.scope_epoch = Some(epoch);
+            open(Some(current)).await.map_err(|error| {
+                if refused_epoch(&error) {
+                    // The epoch moved again since the daemon answered.
+                    undecided(error.to_string())
+                } else {
+                    route_failure(address, error)
+                }
+            })
+        }
+    }
 }
 
 pub(super) fn enqueue(registry: crate::bash_background::BgTaskRegistry, frame: PushFrame) -> bool {

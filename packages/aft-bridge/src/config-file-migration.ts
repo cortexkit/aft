@@ -4,6 +4,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -391,6 +392,13 @@ function visibleConfigMigrationWarning(
   );
 }
 
+/** Whether both paths name one file, also through links or another spelling. */
+function isSameFile(left: string, right: string): boolean {
+  if (resolve(left) === resolve(right)) return true;
+  if (!existsSync(left) || !existsSync(right)) return false;
+  return realpathSync.native(left) === realpathSync.native(right);
+}
+
 export function migrateAftConfigFile(
   opts: AftConfigFileMigrationOptions,
 ): AftConfigFileMigrationResult {
@@ -402,9 +410,9 @@ export function migrateAftConfigFile(
   // preserve, or (critically) `unlinkSync` aside. Dropping it here prevents the
   // active config from being deleted, which would fall the plugin back to
   // defaults and wipe the fingerprint-keyed semantic index.
-  const resolvedTarget = resolve(opts.targetPath);
+  // The same holds when a link makes them one file, in either direction.
   const existingSources = opts.legacySources.filter(
-    (source) => existsSync(source.path) && resolve(source.path) !== resolvedTarget,
+    (source) => existsSync(source.path) && !isSameFile(source.path, opts.targetPath),
   );
   const info = opts.logger?.info ?? opts.logger?.log;
 

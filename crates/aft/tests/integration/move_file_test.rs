@@ -122,6 +122,147 @@ fn move_file_config_rename_notifies_deleted_and_created_in_one_event() {
         && change["type"] == 1));
 }
 
+/// A file that is too large for a backup exists only once after a move. Undo
+/// can't bring it back to its old place, and must not delete it either.
+#[test]
+fn undo_after_a_move_without_a_backup_keeps_the_only_copy() {
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let root = tmp.path();
+    let mut aft = AftProcess::spawn();
+    let configured = send(
+        &mut aft,
+        json!({
+            "id": "cfg-small-backups",
+            "command": "configure",
+            "harness": "opencode",
+            "project_root": root.display().to_string(),
+            "config": [{
+                "tier": "user",
+                "source": "test",
+                "doc": json!({"backup": {"max_file_size": 8}}).to_string(),
+            }],
+        }),
+    );
+    assert_eq!(configured["success"], true, "configure: {configured:?}");
+
+    let source = root.join("before.ts");
+    let moved = root.join("moved.ts");
+    let patched = root.join("patched.ts");
+    let symbol = root.join("symbol.ts");
+    let content = "export function only(): number {\n  return 1;\n}\nexport const rest = 2;\n";
+    std::fs::write(&source, content).expect("write source");
+    let undo = |aft: &mut AftProcess| send(aft, json!({"id": "undo", "command": "undo"}));
+
+    let reply = send(
+        &mut aft,
+        json!({
+            "id": "move",
+            "command": "move_file",
+            "file": source.display().to_string(),
+            "destination": moved.display().to_string(),
+        }),
+    );
+    assert_eq!(reply["success"], true, "{reply:?}");
+    assert_eq!(reply["backup_skipped_reason"], "too_large", "{reply:?}");
+    let undone = undo(&mut aft);
+    assert_eq!(
+        std::fs::read_to_string(&moved).unwrap(),
+        content,
+        "{undone:?}"
+    );
+    assert_eq!(undone["success"], false, "{undone:?}");
+
+    let reply = send(
+        &mut aft,
+        json!({
+            "id": "patch",
+            "command": "apply_patch",
+            "patch_text": "*** Begin Patch\n*** Update File: moved.ts\n*** Move to: patched.ts\n@@\n-export const rest = 2;\n+export const rest = 3;\n*** End Patch",
+        }),
+    );
+    assert_eq!(reply["success"], true, "{reply:?}");
+    let content = content.replace("rest = 2", "rest = 3");
+    let undone = undo(&mut aft);
+    assert_eq!(
+        std::fs::read_to_string(&patched).unwrap(),
+        content,
+        "{undone:?}"
+    );
+
+    // The same, onto a path whose own small file goes in the same patch.
+    let small = root.join("small.ts");
+    std::fs::write(&small, "x\n").expect("write small file");
+    let reply = send(
+        &mut aft,
+        json!({
+            "id": "replace",
+            "command": "apply_patch",
+            "patch_text": "*** Begin Patch\n*** Delete File: small.ts\n*** Update File: patched.ts\n*** Move to: small.ts\n@@\n-export const rest = 3;\n+export const rest = 4;\n*** End Patch",
+        }),
+    );
+    assert_eq!(reply["success"], true, "{reply:?}");
+    let content = content.replace("rest = 3", "rest = 4");
+    let undone = undo(&mut aft);
+    assert_eq!(undone["success"], false, "{undone:?}");
+    assert_eq!(
+        std::fs::read_to_string(&small).unwrap(),
+        content,
+        "{undone:?}"
+    );
+    let patched = small;
+
+    let reply = send(
+        &mut aft,
+        json!({
+            "id": "symbol",
+            "command": "move_symbol",
+            "file": patched.display().to_string(),
+            "symbol": "only",
+            "destination": symbol.display().to_string(),
+        }),
+    );
+    assert_eq!(reply["success"], true, "{reply:?}");
+    let undone = undo(&mut aft);
+    let kept = std::fs::read_to_string(&symbol).unwrap_or_default();
+    assert!(kept.contains("function only"), "{kept} {undone:?}");
+
+    assert!(aft.shutdown().success());
+}
+
+/// Where names that differ only by case are one file, as on macOS and Windows,
+/// undo brings the old name back.
+#[test]
+fn undo_after_a_change_of_case_restores_the_old_name() {
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let root = tmp.path();
+    std::fs::write(root.join("Name.txt"), "content\n").expect("write source");
+    let mut aft = AftProcess::spawn();
+    configure(&mut aft, root);
+    let reply = send(
+        &mut aft,
+        json!({
+            "id": "case",
+            "command": "move_file",
+            "file": root.join("Name.txt").display().to_string(),
+            "destination": root.join("name.txt").display().to_string(),
+        }),
+    );
+    assert_eq!(reply["success"], true, "{reply:?}");
+    let undone = send(&mut aft, json!({"id": "undo", "command": "undo"}));
+    assert_eq!(undone["success"], true, "{undone:?}");
+    let names: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.eq_ignore_ascii_case("name.txt"))
+        .collect();
+    assert_eq!(names, ["Name.txt"], "{undone:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("Name.txt")).unwrap(),
+        "content\n"
+    );
+    assert!(aft.shutdown().success());
+}
+
 #[test]
 fn undo_after_move_file_restores_source_and_removes_destination() {
     let tmp = tempfile::tempdir().expect("create temp dir");

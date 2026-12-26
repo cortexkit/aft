@@ -53,22 +53,19 @@ pub struct BuildReport {
     pub memory: Vec<(String, usize)>,
 }
 
-pub(super) enum BuildCause {
-    Build,
-    RefreshFallback,
-}
-
 pub(super) struct ColdBuildLog {
     started: Instant,
     trigger: &'static str,
 }
 
 impl ColdBuildLog {
-    pub(super) fn new(started: Instant, cause: BuildCause, graph_built: bool) -> Self {
-        let trigger = match cause {
-            BuildCause::RefreshFallback => "refresh_fallback",
-            BuildCause::Build if graph_built => "forced_rebuild",
-            BuildCause::Build => "first_build",
+    pub(super) fn new(started: Instant, after_refresh: bool, graph_built: bool) -> Self {
+        let trigger = if after_refresh {
+            "refresh_fallback"
+        } else if graph_built {
+            "forced_rebuild"
+        } else {
+            "first_build"
         };
         Self { started, trigger }
     }

@@ -13,13 +13,13 @@ pub struct PinnedShell {
 
 pub fn resolve_shell(selector: BashShell) -> Option<PinnedShell> {
     let shell = if selector.is_powershell() {
-        &WindowsShell::Pwsh
+        WindowsShell::Pwsh
     } else {
         super::super::windows_mxc::host_shell_candidate()?
     };
-    let executable = match shell {
+    let executable = match &shell {
         WindowsShell::Posix(path) => path.clone(),
-        _ => which::which(shell.binary().as_ref()).ok()?,
+        _ => crate::effective_path::which_installed(shell.binary().as_ref()).ok()?,
     };
     let path = crate::windows_path::normalize_windows_path(&executable.canonicalize().ok()?);
     let kind = match shell {

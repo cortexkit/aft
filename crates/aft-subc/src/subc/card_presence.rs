@@ -9,6 +9,9 @@
 //!
 //! Earlier versions asked for the check themselves, with `require_presence`.
 //! A card of theirs that is still open keeps that rule until it ends.
+//!
+//! [`Claim`] also reads whether Cingulate can report a late answer to a card
+//! about a saved key.
 use super::{sandbox_escape, ConsentCall, ConsentError, ConsentTransport};
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -16,7 +19,11 @@ use std::{future::Future, pin::Pin};
 use subc_client_rs::CatalogEntry;
 
 pub(super) const CAPABILITY: &str = "card-presence/v1";
-const SETTING_CAPABILITY: &str = "card-check-setting/v1";
+/// Cingulate itself decides which everyday cards need a check.
+pub(super) static SETTING: Claim = Claim::new("card-check-setting/v1");
+/// Cingulate writes the answer to a saved key's card into the chat once AFT
+/// says that no command waits for it.
+pub(super) static LATE_ANSWERS: Claim = Claim::new("consent-detach-secret-use/v1");
 /// Internal refusal of [`file`]; it never reaches an agent or Cingulate.
 pub(super) const EVERYDAY_NOT_TAKEN: &str = "everyday_not_taken";
 pub const FILING_REFUSAL: &str =
@@ -50,27 +57,32 @@ pub(in crate::subc) fn mark_everyday(request: &mut Value, listed: bool) {
     }
 }
 
-/// What the catalog says about `card-check-setting/v1`.
-#[derive(Default)]
-struct SettingWatch {
+/// What the catalog says about one optional capability of Cingulate.
+pub(super) struct Claim(Mutex<ClaimWatch>);
+
+struct ClaimWatch {
+    capability: &'static str,
     listed: bool,
     /// Whether the catalog watch is running and has reported `listed`.
     current: bool,
 }
 
-static SETTING: Mutex<SettingWatch> = Mutex::new(SettingWatch {
-    listed: false,
-    current: false,
-});
+impl ClaimWatch {
+    const fn new(capability: &'static str) -> Self {
+        Self {
+            capability,
+            listed: false,
+            current: false,
+        }
+    }
 
-impl SettingWatch {
     /// `None` when the entry has no declarations, as during a restart.
-    fn claim(modules: &[CatalogEntry]) -> Option<bool> {
+    fn claim(&self, modules: &[CatalogEntry]) -> Option<bool> {
         modules
             .iter()
             .find(|entry| entry.module_id == super::CINGULATE_MODULE_ID)
             .map_or(Some(false), |entry| {
-                aft_base::protocol::catalog_presence::capability_claim(entry, SETTING_CAPABILITY)
+                aft_base::protocol::catalog_presence::capability_claim(entry, self.capability)
             })
     }
 
@@ -79,11 +91,9 @@ impl SettingWatch {
             self.current = false;
             return;
         };
-        if let Some(listed) = Self::claim(modules) {
-            *self = Self {
-                listed,
-                current: true,
-            };
+        if let Some(listed) = self.claim(modules) {
+            self.listed = listed;
+            self.current = true;
         }
     }
 
@@ -92,23 +102,33 @@ impl SettingWatch {
     }
 
     fn unwatched(&self, modules: Option<&[CatalogEntry]>) -> bool {
-        modules.and_then(Self::claim).unwrap_or(self.listed)
+        modules
+            .and_then(|modules| self.claim(modules))
+            .unwrap_or(self.listed)
+    }
+}
+
+impl Claim {
+    const fn new(capability: &'static str) -> Self {
+        Self(Mutex::new(ClaimWatch::new(capability)))
+    }
+
+    /// The watch's answer, or `None` while no watch is running.
+    pub(super) fn watched(&self) -> Option<bool> {
+        self.0.lock().watched()
+    }
+
+    /// The answer from one catalog read. A failed read, or an entry without
+    /// declarations, keeps the last known answer.
+    pub(super) fn unwatched(&self, modules: Option<&[CatalogEntry]>) -> bool {
+        self.0.lock().unwatched(modules)
     }
 }
 
 pub(in crate::subc) fn observe_catalog(modules: Option<&[CatalogEntry]>) {
-    SETTING.lock().observe(modules);
-}
-
-/// The watch's answer, or `None` while no watch is running.
-pub(super) fn watched_setting() -> Option<bool> {
-    SETTING.lock().watched()
-}
-
-/// The answer from one catalog read. A failed read, or an entry without
-/// declarations, keeps the last known answer.
-pub(super) fn unwatched_setting(modules: Option<&[CatalogEntry]>) -> bool {
-    SETTING.lock().unwatched(modules)
+    for claim in [&SETTING, &LATE_ANSWERS] {
+        claim.0.lock().observe(modules);
+    }
 }
 
 pub(super) fn filing_refusal() -> ConsentError {
@@ -156,13 +176,19 @@ mod tests {
     }
 
     #[test]
-    fn card_check_setting_follows_cingulates_catalog_entry() {
-        let listed = [entry("cingulate", Some(&[CAPABILITY, SETTING_CAPABILITY]))];
+    fn an_optional_capability_follows_cingulates_catalog_entry() {
+        for capability in ["card-check-setting/v1", "consent-detach-secret-use/v1"] {
+            follows_cingulates_catalog_entry(capability);
+        }
+    }
+
+    fn follows_cingulates_catalog_entry(capability: &'static str) {
+        let listed = [entry("cingulate", Some(&[CAPABILITY, capability]))];
         let gone = [entry("cingulate", Some(&[CAPABILITY]))];
         let restarting = [entry("cingulate", None)];
-        let other = [entry("other", Some(&[SETTING_CAPABILITY]))];
+        let other = [entry("other", Some(&[capability]))];
 
-        let mut watch = SettingWatch::default();
+        let mut watch = ClaimWatch::new(capability);
         assert_eq!(watch.watched(), None, "nothing has been reported yet");
         assert!(watch.unwatched(Some(&listed)));
         assert!(!watch.unwatched(None));

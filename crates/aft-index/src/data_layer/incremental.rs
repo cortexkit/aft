@@ -49,7 +49,7 @@ use super::callgraph::{
     resolver_index, BindCache, CheckoutFacts, CheckoutInputs, FileResolution, MethodCallInputs,
     OwnedHeapMemo, Resolutions,
 };
-use super::graph_store::StoredSlices;
+use super::graph_store::{FiledFragment, StoredSlices};
 use super::overlay::{CacheKey, PreparedSlice};
 use super::refresh_budget::{RefreshBudget, RefreshLimit, Stage};
 use super::refresh_memory::{RefreshChecks, RefreshMemory, RefreshStop};
@@ -70,6 +70,9 @@ pub struct UpdateStats {
     /// Content records reused by the cold build, including extracted changes
     /// handed over by the abandoned incremental update.
     pub cold_reused_records: usize,
+    /// What the refresh did is published already: it replaced the
+    /// publication instead of laying its changes over it.
+    pub published: bool,
     pub changed_paths: usize,
     /// Recorded checkout reads asked again, and how many got a different
     /// answer.
@@ -99,6 +102,9 @@ pub struct UpdateStats {
     /// Files whose stored resolution changed: rebound, resolved, traced or
     /// re-sited again, or removed.
     pub touched: BTreeSet<String>,
+    /// Files whose recorded checkout reads all hold but may consult other
+    /// paths now, which their stored terms name.
+    pub refiled: BTreeSet<String>,
     /// Resolutions held decoded when the method-call sites' pass began.
     #[cfg(test)]
     pub decoded_before_sites: usize,
@@ -471,8 +477,12 @@ pub struct LiveCheckout {
     owner: super::owner_memory::LiveOwner,
 }
 
-/// Each file's slice, and the key they are cached under.
-type MadeSlices = (Arc<CacheKey>, BTreeMap<String, PreparedSlice>);
+/// Each file's slice with what a publication files its fragment under, and the
+/// key the slices are cached under.
+type MadeSlices = (
+    Arc<CacheKey>,
+    BTreeMap<String, (PreparedSlice, FiledFragment)>,
+);
 
 /// Files whose recorded checkout reads now get different answers, by the
 /// part of their resolution that made the read.
@@ -481,6 +491,8 @@ struct StaleAnswers {
     binding: BTreeSet<String>,
     resolution: BTreeSet<String>,
     dispatch: BTreeSet<String>,
+    /// Files whose reads all hold, filed again (see [`UpdateStats::refiled`]).
+    refiled: BTreeSet<String>,
     /// Distinct reads asked again.
     checked: usize,
     /// Distinct reads whose answer changed.
@@ -703,6 +715,7 @@ impl LiveCheckout {
             );
             if !any {
                 self.reverse.note_subjects(path, &file, &facts);
+                stale.refiled.insert(path.clone());
             }
         }
         stale.checked = now.len();
@@ -883,7 +896,7 @@ impl LiveCheckout {
 
     /// The slices the update made, by file. A touched file without one
     /// resolved no sites.
-    pub(super) fn take_slices(&mut self) -> BTreeMap<String, PreparedSlice> {
+    pub(super) fn take_slices(&mut self) -> BTreeMap<String, (PreparedSlice, FiledFragment)> {
         self.slices.take().map(|(_, made)| made).unwrap_or_default()
     }
 
@@ -1136,6 +1149,7 @@ impl LiveCheckout {
         let inputs = &self.inputs;
         stats.answers_checked = stale.checked;
         stats.answers_changed = stale.changed;
+        stats.refiled.clone_from(&stale.refiled);
         stats.facts_ms = started.elapsed().as_secs_f64() * 1000.0;
         #[cfg(feature = "test-hooks")]
         self.profile_refresh("facts", &mut profile_clock);

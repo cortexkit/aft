@@ -1,7 +1,7 @@
 //! Task termination, hard-kill deadlines, and root reclaim.
 
 use super::*;
-use crate::bash_background::app_launch_block;
+use crate::bash_background::sandbox_refusal;
 use crate::local_secret::scrub::PipeDrain;
 
 /// How long a reader that must answer with a settled status (`bash_status`,
@@ -769,13 +769,14 @@ impl BgTaskRegistry {
                             marker,
                             terminal_reason,
                         );
-                        app_launch_block::record(
+                        sandbox_refusal::record(
                             &mut metadata,
                             &state.buffer,
-                            state
+                            &state
                                 .io_handles
                                 .as_ref()
-                                .and_then(TaskIoHandles::mounts_applied),
+                                .map(TaskIoHandles::enforced)
+                                .unwrap_or_default(),
                         );
                         metadata
                     };
@@ -1114,13 +1115,14 @@ impl BgTaskRegistry {
                             marker,
                             gap.map(str::to_owned),
                         );
-                        app_launch_block::record(
+                        sandbox_refusal::record(
                             &mut metadata,
                             &state.buffer,
-                            state
+                            &state
                                 .io_handles
                                 .as_ref()
-                                .and_then(TaskIoHandles::mounts_applied),
+                                .map(TaskIoHandles::enforced)
+                                .unwrap_or_default(),
                         );
                         state.metadata = metadata;
                         state.metadata.output_incomplete |= gap.is_some();

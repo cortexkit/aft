@@ -217,6 +217,13 @@ fn piped_launch_checkpoints_the_child_pid_without_rewriting_the_row() {
     let _ = registry.kill(&task_id, "session");
 
     let pid = pid.expect("a piped launch has a child");
+    // A save first tries to update the task's row, which finds none before the
+    // first insert.
+    let first = saves
+        .iter()
+        .position(|sql| sql.starts_with("INSERT INTO bash_tasks"))
+        .unwrap_or_else(|| panic!("{saves:?}"));
+    let saves = &saves[first..];
     assert!(saves.len() >= 2, "{saves:?}");
     assert!(
         saves[0].starts_with("INSERT INTO bash_tasks") && saves[0].contains("'starting'"),

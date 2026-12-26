@@ -1969,6 +1969,10 @@ mod fetch_outcome_lines;
 #[path = "secret_consent_audit_tests.rs"]
 mod audit_followups;
 
+#[cfg(unix)]
+#[path = "late_answer_tests.rs"]
+mod late_answers;
+
 struct LostFilingEndpoint {
     calls: StdMutex<Vec<aft_subc::testing::consent::ConsentCall>>,
     files: std::sync::atomic::AtomicUsize,

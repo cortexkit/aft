@@ -1,65 +1,32 @@
 //! Recognizes a command that failed because the sandbox keeps it from asking
 //! the operating system to start a program.
 //!
-//! macOS and Linux don't tell the sandbox's owner about a refused request, so
-//! the only evidence is what the command printed. Each pattern below was
-//! recorded from a command that the sandbox refused. A line counts only if it
-//! is the whole message at the start of a line, and only together with a
-//! nonzero exit. On Linux the refused request looks like a missing session bus,
-//! so AFT also checks that this computer has one.
+//! Each pattern below was recorded from a command that the sandbox refused. On
+//! Linux the refused request looks like a missing session bus, so AFT also
+//! checks that this computer has one.
 
-use super::buffer::BgBuffer;
 use super::persistence::PersistedTask;
 
 /// The line that AFT adds to the result of a command that failed this way.
 pub const NOTICE: &str = "AFT's sandbox blocks opening apps, files and links from this shell. If you need it, run the command again with escape_sandbox.";
 
-/// How much of the captured output is searched, half at each end.
-const SEARCHED_BYTES: usize = 1024 * 1024;
-
-/// Add [`NOTICE`] below a command's output and above its list trailer.
-pub fn append_notice(output: &mut String, trailer: Option<&str>) {
-    crate::local_secret::refusal::append_ending_line(output, NOTICE, trailer);
+/// Whether the command's sandbox keeps it from opening things. `mounts` says
+/// whether bubblewrap ran, if AFT knows.
+pub(super) fn applies(metadata: &PersistedTask, mounts: Option<bool>) -> bool {
+    // Without bubblewrap the sandbox can't hide the sockets on Linux, so any
+    // failure has another cause. If AFT doesn't know, the message decides:
+    // the socket it calls missing must exist on this computer.
+    metadata.app_launch_denied
+        && (cfg!(target_os = "macos") || (cfg!(target_os = "linux") && mounts != Some(false)))
 }
 
-/// Record the outcome on a task that has just ended. `mounts` is as for
-/// [`blocked`].
-pub(super) fn record(metadata: &mut PersistedTask, buffer: &BgBuffer, mounts: Option<bool>) {
-    metadata.app_launch_blocked =
-        metadata.exit_code.is_some_and(|code| code != 0) && blocked(metadata, buffer, mounts);
-}
-
-/// Whether the output of a command that exited with an error shows that the
-/// sandbox refused to open something. The caller checks the exit code.
-///
-/// `mounts` says whether the sandbox launcher used bubblewrap, which hides the
-/// session services on Linux. It is `None` when AFT restarted since the launch.
-pub(super) fn blocked(metadata: &PersistedTask, buffer: &BgBuffer, mounts: Option<bool>) -> bool {
-    if !metadata.app_launch_denied
-        || metadata.remote.is_some()
-        || !cfg!(any(target_os = "macos", target_os = "linux"))
-    {
-        return false;
-    }
-    let output = buffer
-        .read_combined_head_tail(SEARCHED_BYTES, SEARCHED_BYTES / 2, SEARCHED_BYTES / 2)
-        .text;
+/// Whether the output's lines show that the sandbox refused to open something.
+pub(super) fn shown(lines: &[String]) -> bool {
     if cfg!(target_os = "macos") {
-        shown_on_macos(&output)
+        shown_on_macos(lines)
     } else {
-        // Without bubblewrap the sandbox can't hide the sockets, so any
-        // failure has another cause. If AFT doesn't know, the message decides:
-        // the socket it calls missing must exist on this computer.
-        mounts != Some(false) && shown_on_linux(&output, SessionBus::on_this_computer)
+        shown_on_linux(lines, SessionBus::on_this_computer)
     }
-}
-
-/// The output's lines as a terminal shows them.
-fn lines(output: &str) -> Vec<String> {
-    crate::compress::generic::strip_ansi(output)
-        .lines()
-        .map(|line| line.trim_end().to_owned())
-        .collect()
 }
 
 /// The buses outside the sandbox that a refused command could have used.
@@ -110,10 +77,9 @@ impl SessionBus {
 /// The sandbox hides the sockets of the session services with bubblewrap, so a
 /// connection fails as if there were no socket. Only an abstract socket is
 /// refused by name, with "Operation not permitted".
-fn shown_on_linux(output: &str, bus: impl FnOnce() -> SessionBus) -> bool {
+fn shown_on_linux(lines: &[String], bus: impl FnOnce() -> SessionBus) -> bool {
     const MISSING: &str = "No such file or directory";
     const REFUSED: &str = "Operation not permitted";
-    let lines = lines(output);
     let bus = std::cell::LazyCell::new(bus);
     lines.iter().any(|line| {
         // gdbus
@@ -154,8 +120,8 @@ fn shown_on_linux(output: &str, bus: impl FnOnce() -> SessionBus) -> bool {
 /// second is safe to match because no sandboxed shell can send such an event,
 /// whether the application runs or not. `osascript` prints both messages in the
 /// person's language, so only the numbers count there.
-fn shown_on_macos(output: &str) -> bool {
-    lines(output).iter().any(|line| {
+fn shown_on_macos(lines: &[String]) -> bool {
+    lines.iter().any(|line| {
         // open
         if let Some(rest) = line.strip_prefix("_LSOpenURLsWithCompletionHandler() failed ") {
             return rest

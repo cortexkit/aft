@@ -551,6 +551,63 @@ mod program_approvals {
         }
     }
 
+    /// A held call whose scope gets a higher epoch loses its way to its card.
+    /// It still ends with one ordinary result, which the caller collects by
+    /// its own identity on whatever route it has now.
+    #[tokio::test]
+    async fn a_held_call_whose_epoch_was_replaced_leaves_an_ordinary_late_result() {
+        let _lock = CONSENT_TEST_LOCK.lock().await;
+        let f = fixture(FakeCingulate::up());
+        let controlled = Controlled::install(f.fake.clone());
+        let run = program(&f, false, "run:replaced-epoch");
+        let mut replies = f
+            .send_read(&run, &f.dir.path().join("elsewhere.txt"), 9060)
+            .await;
+        held(&mut replies).await;
+        controlled.request(0).await;
+        f.fake.state.lock().unwrap().scope_gone = true;
+        controlled.changed.notify_waiters();
+
+        // `late` also checks that the entry's kind is "result".
+        let result = late(&f, &run, 9060).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["errorCode"], "access_unavailable", "{result}");
+        assert!(!result.to_string().contains("unheld contents"), "{result}");
+        assert!(f.fake.calls("consent.withdraw").is_empty());
+
+        let mut newer = serde_json::to_value(run.scope.as_ref().unwrap()).unwrap();
+        newer["scope_epoch"] = json!(8);
+        let mut newer = identity(
+            &run.project_root,
+            Some(serde_json::from_value(newer).unwrap()),
+        );
+        if let AuthenticatedPrincipal::RouteBind { principal_id, .. } =
+            &mut Arc::get_mut(&mut newer.0).unwrap().spawn_principal
+        {
+            *principal_id = Some("reserved:basal".into());
+        }
+        let custodian = tool_provider::LedgerEdge::key(&newer, "").carrier;
+        let page: Value = serde_json::from_slice(
+            &ledger::late_results(
+                &f.ctx.db().unwrap().lock().unwrap(),
+                &custodian,
+                ledger::provider_incarnation(),
+                None,
+                None,
+                ledger::now_ms(),
+                1024 * 1024,
+            )
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{page}");
+        assert_eq!(entries[0]["call_key"], "program-9060");
+        assert_eq!(entries[0]["scope_epoch"], 7);
+        assert_eq!(entries[0]["result"], result);
+    }
+
     #[tokio::test]
     async fn program_timeout_sentences_are_pinned_for_read_and_bash() {
         let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -632,6 +689,9 @@ impl Drop for DirectoryScopeProbeBudgetOverride {
 #[derive(Default)]
 struct FakeState {
     up: bool,
+    /// The daemon refuses the asking scope's routes to Cingulate, as it does
+    /// for an epoch that a newer one replaced.
+    scope_gone: bool,
     calls: Vec<(String, Value)>,
     filing_scopes: Vec<ScopeSelector>,
     /// Elicitation id per consent call key: the same key returns the same ask.
@@ -874,6 +934,11 @@ impl FakeCingulate {
         let mut state = self.state.lock().unwrap();
         if !state.up {
             return Err(ConsentError::Unavailable("cingulate is not running".into()));
+        }
+        if state.scope_gone {
+            return Err(ConsentError::ScopeGone(
+                "route.open failed: scope_ended".into(),
+            ));
         }
         state.calls.push((method.to_string(), params.clone()));
         match method {

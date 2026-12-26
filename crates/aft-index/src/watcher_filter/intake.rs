@@ -1,8 +1,13 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
+
+use notify::event::ModifyKind;
+use notify::EventKind;
 
 use crate::watcher_backend::counters::{WatcherCounters, WatcherIntakeCounts};
 
-use super::watcher_path_is_high_churn_infra;
+use super::{watcher_path_is_high_churn_infra, WATCHER_FLUSH_WINDOW};
 
 enum Resolution {
     FullPath,
@@ -54,6 +59,34 @@ fn own_name(raw: &Path, resolved: &Path) -> Option<PathBuf> {
 pub(super) struct Intake {
     pub(super) attachment_root: Option<PathBuf>,
     pub(super) batch: Batch,
+    window: Window,
+}
+
+/// What the current flush window has looked up already. A copied file reports
+/// several events, and each folder of a copied tree arrives both with its
+/// parent and on its own.
+#[derive(Default)]
+struct Window {
+    /// When the first entry was added.
+    since: Option<Instant>,
+    /// The names of paths that existed, by the path the system reported.
+    names: HashMap<PathBuf, Names>,
+    /// Folders whose entries were all read.
+    listed: HashSet<PathBuf>,
+}
+
+/// See [`watcher_path_names`].
+#[derive(Clone)]
+struct Names {
+    resolved: PathBuf,
+    own: Option<PathBuf>,
+}
+
+impl Window {
+    fn add(&mut self) -> &mut Self {
+        self.since.get_or_insert_with(Instant::now);
+        self
+    }
 }
 
 #[derive(Default)]
@@ -86,16 +119,75 @@ impl Intake {
         root: &Path,
         raw: PathBuf,
     ) -> impl Iterator<Item = PathBuf> + use<> {
-        let resolved = self.canonicalize(root, raw.clone());
-        let own = own_name(&raw, &resolved);
-        std::iter::once(resolved).chain(own)
+        let names = if let Some(names) = self.window.names.get(&raw).cloned() {
+            self.count(root, &raw, &names.resolved, &Resolution::FullPath);
+            names
+        } else {
+            let (resolved, outcome) = self.resolve(root, &raw);
+            let names = Names {
+                own: own_name(&raw, &resolved),
+                resolved,
+            };
+            // A path that is missing now can appear as a link to anywhere
+            // without a removal before it.
+            if matches!(outcome, Some(Resolution::FullPath)) {
+                self.window.add().names.insert(raw, names.clone());
+            }
+            names
+        };
+        std::iter::once(names.resolved).chain(names.own)
     }
 
+    /// Takes note of an event before its paths are looked up. A link or folder
+    /// can only be replaced after it was removed or renamed, so any event that
+    /// may stand for that makes the window's answers unusable: they decide
+    /// which paths belong to the project. The window ends with its flush, or by
+    /// time while no batch waits for one.
+    pub(super) fn note_event(&mut self, kind: &EventKind, batch_pending: bool) {
+        let keeps_names = matches!(
+            kind,
+            EventKind::Access(_)
+                | EventKind::Create(_)
+                | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
+        );
+        let old = !batch_pending
+            && self
+                .window
+                .since
+                .is_some_and(|since| since.elapsed() >= WATCHER_FLUSH_WINDOW);
+        if !keeps_names || old {
+            self.forget_window();
+        }
+    }
+
+    pub(super) fn forget_window(&mut self) {
+        self.window = Window::default();
+    }
+
+    /// Notes that every entry of `folder` was read.
+    pub(super) fn note_listed(&mut self, folder: PathBuf) {
+        self.window.add().listed.insert(folder);
+    }
+
+    pub(super) fn was_listed(&self, folder: &Path) -> bool {
+        self.window.listed.contains(folder)
+    }
+
+    /// The path as it is now, whatever the window knows.
     pub(super) fn canonicalize(&mut self, root: &Path, raw: PathBuf) -> PathBuf {
-        let Some((resolved, outcome)) = resolve_watcher_path(&raw) else {
+        self.resolve(root, &raw).0
+    }
+
+    fn resolve(&mut self, root: &Path, raw: &Path) -> (PathBuf, Option<Resolution>) {
+        let Some((resolved, outcome)) = resolve_watcher_path(raw) else {
             self.batch.counts.canonicalize_unresolved += 1;
-            return raw;
+            return (raw.to_path_buf(), None);
         };
+        self.count(root, raw, &resolved, &outcome);
+        (resolved, Some(outcome))
+    }
+
+    fn count(&mut self, root: &Path, raw: &Path, resolved: &Path, outcome: &Resolution) {
         match outcome {
             Resolution::FullPath => self.batch.counts.canonicalize_full_hits += 1,
             Resolution::Parent => self.batch.counts.canonicalize_parent_fallbacks += 1,
@@ -111,10 +203,9 @@ impl Intake {
         }) {
             self.batch.counts.raw_skip_miss_candidates += 1;
             if self.batch.raw_skip_miss_sample.is_none() {
-                self.batch.raw_skip_miss_sample = Some(raw);
+                self.batch.raw_skip_miss_sample = Some(raw.to_path_buf());
             }
         }
-        resolved
     }
 }
 
@@ -199,6 +290,86 @@ mod tests {
         assert_eq!(health["intake_canonicalize_parent_fallbacks_total"], 1);
         assert_eq!(health["intake_canonicalize_unresolved_total"], 1);
         assert_eq!(health["intake_raw_skip_miss_candidates_total"], 2);
+    }
+
+    /// Each event of a path looks its name up in the window first. Replacing
+    /// the path by a link ends that, whichever way it is reported.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_swapped_in_the_window_is_resolved_again() {
+        use notify::event::{CreateKind, DataChange, RemoveKind, RenameMode};
+        let removed = EventKind::Remove(RemoveKind::Any);
+        let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::To));
+        let unclear = EventKind::Any;
+        for swapped in [removed, renamed, unclear] {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let root = base.join("project");
+            let outside = base.join("outside");
+            for folder in [&root.join("inside"), &outside] {
+                std::fs::create_dir_all(folder).unwrap();
+                std::fs::write(folder.join("file.rs"), "").unwrap();
+            }
+            let link = root.join("link");
+            std::os::unix::fs::symlink(root.join("inside"), &link).unwrap();
+            let raw = link.join("file.rs");
+            let mut intake = Intake::default();
+            let names = |intake: &mut Intake| intake.names(&root, raw.clone()).collect::<Vec<_>>();
+            assert_eq!(names(&mut intake), [root.join("inside/file.rs")]);
+
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            intake.note_event(
+                &EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                true,
+            );
+            assert_eq!(
+                names(&mut intake),
+                [root.join("inside/file.rs")],
+                "a second event in the window needs no lookup"
+            );
+
+            intake.note_event(&swapped, true);
+            intake.note_event(&EventKind::Create(CreateKind::Any), true);
+            assert_eq!(names(&mut intake), [outside.join("file.rs")]);
+        }
+    }
+
+    /// A path that is missing can appear as a link without any removal.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_path_is_looked_up_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("target.rs"), "").unwrap();
+        let late = root.join("late.rs");
+        let mut intake = Intake::default();
+        let names = |intake: &mut Intake| intake.names(&root, late.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&mut intake), [late.clone()]);
+        std::os::unix::fs::symlink(root.join("target.rs"), &late).unwrap();
+        assert_eq!(names(&mut intake), [root.join("target.rs"), late.clone()]);
+    }
+
+    #[test]
+    fn looked_up_names_end_with_the_flush_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("source.rs");
+        std::fs::write(&source, "").unwrap();
+        let (mut filter, _rx) = filter(&root);
+        assert!(filter.push_raw_paths(vec![source.clone()]));
+        assert_eq!(filter.intake.window.names.len(), 1);
+        assert!(filter.flush_pending());
+        assert!(filter.intake.window.names.is_empty());
+
+        // Without a batch there is no flush. The next event ends an old window.
+        filter.intake.note_listed(root.clone());
+        filter.intake.window.since = Instant::now().checked_sub(WATCHER_FLUSH_WINDOW);
+        let folder = EventKind::Create(notify::event::CreateKind::Folder);
+        filter.intake.note_event(&folder, true);
+        assert!(filter.intake.was_listed(&root));
+        filter.intake.note_event(&folder, false);
+        assert!(!filter.intake.was_listed(&root));
     }
 
     #[test]

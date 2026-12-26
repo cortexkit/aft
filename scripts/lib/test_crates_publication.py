@@ -29,16 +29,16 @@ class CratesPublicationTests(unittest.TestCase):
 
     def test_github_and_npm_keep_all_gates_without_waiting_on_crates(self):
         jobs = self.workflow("release.yml")["jobs"]
-        prerequisites = {"gate", "build-js-packages", "build-macos"} | {
-            f"build-{platform}" for platform in
-            ("linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
-        } | {"sign-macos", "e2e-darwin-arm64", "e2e-win32-x64", "e2e-linux-x64"}
+        # The builds, signatures and shipped tests are those of the tested run.
+        prerequisites = {"gate", "tested-run", "build-js-packages"}
         for name in ("publish-crates", "github-release", "publish-npm"):
             with self.subTest(job=name):
-                # npm reaches the installer assets through the GitHub release.
-                expected = prerequisites | {"github-release" if name == "publish-npm" else "installer-assets"}
+                expected = prerequisites | ({"github-release"} if name == "publish-npm" else set())
                 self.assertEqual(set(jobs[name]["needs"]), expected)
-                self.assertEqual(jobs[name]["if"], "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
+                for need in expected - {"gate"}:
+                    self.assertIn(f"needs.{need}.result == 'success' && ", jobs[name]["if"])
+                self.assertIn("(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && "
+                              "needs.gate.result == 'success')", jobs[name]["if"])
                 self.assertNotIn("continue-on-error", jobs[name])
 
     def test_retry_has_only_crates_and_uses_the_requested_tag_source(self):

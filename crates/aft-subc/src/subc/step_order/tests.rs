@@ -20,7 +20,7 @@ pub(super) fn frame(corr: u64, body: Value) -> DecodedFrame {
     frame_on(1, corr, body)
 }
 
-fn frame_on(channel: u16, corr: u64, body: Value) -> DecodedFrame {
+pub(super) fn frame_on(channel: u16, corr: u64, body: Value) -> DecodedFrame {
     DecodedFrame {
         frame: Frame::build(
             FrameType::Request,

@@ -10,9 +10,10 @@ use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VER
 
 /// A fake daemon: module connections arrive on `modules`; a route AFT opens
 /// to Broca is served as a runner whose notices arrive on `notices`.
-struct Daemon {
+pub(super) struct Daemon {
     modules: mpsc::UnboundedReceiver<(tokio::net::TcpStream, Frame)>,
-    notices: mpsc::UnboundedReceiver<(String, Value)>,
+    pub(super) notices: mpsc::UnboundedReceiver<(String, Value)>,
+    pub(super) scope: std::sync::Arc<RunnerScope>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -48,14 +49,17 @@ fn listen(conn_dir: &Path) -> TcpListener {
     TcpListener::from_std(listener).unwrap()
 }
 
-async fn start_daemon(conn_dir: &Path) -> Daemon {
+pub(super) async fn start_daemon(conn_dir: &Path) -> Daemon {
     let listener = listen(conn_dir);
     let (modules_tx, modules) = mpsc::unbounded_channel();
     let (notices_tx, notices) = mpsc::unbounded_channel();
+    let scope = std::sync::Arc::<RunnerScope>::default();
+    let runner_scope = scope.clone();
     let task = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let modules = modules_tx.clone();
             let notices = notices_tx.clone();
+            let scope = runner_scope.clone();
             tokio::spawn(async move {
                 if authenticate_server(
                     &mut stream,
@@ -75,7 +79,7 @@ async fn start_daemon(conn_dir: &Path) -> Daemon {
                 if first.header.ty == FrameType::Hello && first.header.channel == 0 {
                     let _ = modules.send((stream, first));
                 } else {
-                    serve_runner_stream(stream, first, notices).await;
+                    serve_runner_stream(stream, first, notices, scope).await;
                 }
             });
         }
@@ -83,6 +87,7 @@ async fn start_daemon(conn_dir: &Path) -> Daemon {
     Daemon {
         modules,
         notices,
+        scope,
         task,
     }
 }
@@ -91,7 +96,7 @@ static SPAWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 
 /// The AFT binary in subc mode, launched the way the daemon launches it, so it
 /// may address session runners.
-fn spawn_aft(dirs: &Dirs) -> ModuleProcess {
+pub(super) fn spawn_aft(dirs: &Dirs) -> ModuleProcess {
     use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new(crate::test_helpers::aft_binary::aft_binary());
     command
@@ -126,7 +131,7 @@ fn spawn_aft(dirs: &Dirs) -> ModuleProcess {
     }
 }
 
-async fn accept(daemon: &mut Daemon, ops: &[&str]) -> tokio::net::TcpStream {
+pub(super) async fn accept(daemon: &mut Daemon, ops: &[&str]) -> tokio::net::TcpStream {
     let (mut stream, hello) = tokio::time::timeout(Duration::from_secs(30), daemon.modules.recv())
         .await
         .expect("AFT never connected")
@@ -155,15 +160,15 @@ async fn accept(daemon: &mut Daemon, ops: &[&str]) -> tokio::net::TcpStream {
     stream
 }
 
-struct Dirs {
-    project: tempfile::TempDir,
+pub(super) struct Dirs {
+    pub(super) project: tempfile::TempDir,
     _storage: tempfile::TempDir,
-    conn: tempfile::TempDir,
+    pub(super) conn: tempfile::TempDir,
     config: tempfile::TempDir,
     data: tempfile::TempDir,
 }
 
-fn dirs() -> Dirs {
+pub(super) fn dirs() -> Dirs {
     let dirs = Dirs {
         project: tempfile::tempdir().unwrap(),
         _storage: tempfile::tempdir().unwrap(),
@@ -177,13 +182,13 @@ fn dirs() -> Dirs {
 }
 
 /// Ends the module's connection and waits for the process to exit.
-async fn stop_aft(stream: &mut tokio::net::TcpStream, mut aft: ModuleProcess) {
+pub(super) async fn stop_aft(stream: &mut tokio::net::TcpStream, mut aft: ModuleProcess) {
     send_connection_goodbye(stream).await;
     let exit = aft.wait_for_exit("AFT after goodbye");
     assert!(exit.success(), "AFT exit status: {exit}");
 }
 
-fn run(test: impl std::future::Future<Output = ()>) {
+pub(super) fn run(test: impl std::future::Future<Output = ()>) {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -621,7 +626,7 @@ async fn send_module_draining(stream: &mut tokio::net::TcpStream) {
 
 /// Answer every `scope.describe` AFT has asked so far: a scope in `live` is
 /// live under its stamp, any other is not live.
-async fn answer_describes(
+pub(super) async fn answer_describes(
     stream: &mut tokio::net::TcpStream,
     inbox: &mut Inbox,
     live: &[&subc_protocol::scope::ScopeStamp],
@@ -674,7 +679,7 @@ async fn answer_describes(
 
 /// The terminal frame answering `corr` on `channel`, answering every
 /// `scope.describe` that arrives meanwhile.
-async fn reply_answering_describes(
+pub(super) async fn reply_answering_describes(
     stream: &mut tokio::net::TcpStream,
     inbox: &mut Inbox,
     channel: u16,

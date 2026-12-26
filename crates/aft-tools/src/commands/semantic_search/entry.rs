@@ -5,6 +5,8 @@ pub(crate) mod capture;
 
 #[cfg(test)]
 mod external_hook_tests;
+#[cfg(test)]
+mod outside_folder_tests;
 
 pub fn handle_semantic_search(req: &RawRequest, ctx: &AppContext) -> Response {
     // Direct library callers do not have the binary's startup registration.
@@ -29,9 +31,13 @@ pub fn handle_semantic_search(req: &RawRequest, ctx: &AppContext) -> Response {
             }
         }
     }
-    crate::bounded_io::with_skip_disclosure(|| {
-        crate::context::confinement::with_floor_disclosure(|| {
-            handle_semantic_search_with_disclosure(req, ctx)
+    // Every file of another checkout is checked against the access policy.
+    // Build that policy once for the request, as grep and glob do.
+    ctx.with_read_policy_snapshot(&req.id, || {
+        crate::bounded_io::with_skip_disclosure(|| {
+            crate::context::confinement::with_floor_disclosure(|| {
+                handle_semantic_search_with_disclosure(req, ctx)
+            })
         })
     })
 }

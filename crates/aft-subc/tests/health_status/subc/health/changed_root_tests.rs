@@ -104,7 +104,12 @@ fn a_change_in_one_folder_shows_in_the_next_report_while_the_others_are_reused()
     }
     assert_eq!(status, "ready");
     assert!(bytes(&after, &memory.1) > bytes(&before, &memory.1));
-    assert_eq!(age(&after, &memory.1), 0, "the changed cache was measured");
+    // The index build of the first folder can measure all of them once more
+    // between the change and this report.
+    assert!(
+        age(&after, &memory.1) < 3_000,
+        "the changed cache was not measured since the first report"
+    );
     let watcher = &row(&after, &overflow.1)["watcher"];
     assert_eq!(watcher["overflows_total"], 1);
     assert_eq!(watcher["loss_unrecovered"], true);
