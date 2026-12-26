@@ -1,0 +1,2 @@
+- **macOS: Stop also ends programs that detached themselves from a command.** SwiftPM's test helper, for example, kept computing after a person pressed Stop, after `bash_kill`, or when a session ended. Only the time limit of a command without a terminal ended it. Now every stop does, for commands in a terminal too.
+- When AFT can't confirm that everything a stopped command started has ended, the command's result says so: "AFT could not confirm that all child processes stopped; some may still be running."

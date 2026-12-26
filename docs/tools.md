@@ -345,9 +345,22 @@ For calls admitted under the `worker` catalog preset, AFT sets `NEXTEST_TEST_THR
 
 **Timeout model:** `timeout` is a hard-kill cap, never a polling parameter, and starts after
 process spawn (setup time does not count). Expiry sends SIGTERM to the Unix process group, then
-SIGKILL after up to 2 seconds (Windows uses `taskkill /T /F`) and reports exit 124. Unix processes
-that leave the group (`setsid`, `setpgid`, Python `start_new_session=True`) survive; macOS has no
-tree kill. AFT cannot signal a process owned by another user, such as one started with `sudo`; on
+SIGKILL after up to 2 seconds (on Windows AFT ends the command's Job Object, or uses
+`taskkill /T /F` if there is none) and reports exit 124. `bash_kill`, a person's Stop and the end of a
+session stop a command the same way.
+
+Some programs leave the process group (`setsid`, `setpgid`, Python `start_new_session=True`, or a
+background job in a terminal). On Linux, a systemd user scope ends them too; without one they
+survive. macOS has no such scope. There AFT lists the command's descendants right before any stop,
+and after the group has ended it sends SIGKILL to each one outside the group whose process ID still
+has the start time from the list. `nohup` and `disown` don't exempt a program. AFT leaves alone what
+it can't trace back to the command: a program whose parent had already exited, one started through
+`launchctl`, a program in another group that a command left running when it finished by itself, and
+the descendants of a command that an earlier AFT process started. If the list could not be completed, or a listed process still
+runs, the result says "AFT could not confirm that all child processes stopped; some may still be
+running."
+
+AFT cannot signal a process owned by another user, such as one started with `sudo`; on
 Linux and macOS the task's `live_descendants` and text name any such survivor by pid, owner and executable
 name (never its arguments, which can hold credentials; a null list comes with
 `live_descendants_unavailable`, the reason AFT could not check), so bound `sudo` commands yourself:
