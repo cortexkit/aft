@@ -9,7 +9,6 @@ use aft_engine::local_secret::approval::{ApprovalFuture, Consent};
 use aft_engine::local_secret::sudo_approval::test_support::{
     self as fakes, unused_approvals, FakeSudo,
 };
-use aft_net::local_secret::card_log::CardLog;
 use base64::Engine;
 use subc_protocol::scope::ScopeStamp;
 
