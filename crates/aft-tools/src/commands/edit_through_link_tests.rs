@@ -551,6 +551,70 @@ fn a_change_that_breaks_the_language_of_the_link_is_taken_back() {
     }
 }
 
+#[test]
+fn a_patch_through_a_link_is_formatted_and_checked() {
+    let f = unnamed_target();
+    f.ctx.update_config(|config| config.format_on_edit = true);
+    let patch = |line: &str| {
+        let text = format!(
+            "*** Begin Patch\n*** Update File: app.ts\n@@\n-  return 1;\n+  {line}\n*** End Patch"
+        );
+        super::apply_patch::handle_apply_patch(
+            &request("apply_patch", json!({ "patch_text": text })),
+            &f.ctx,
+        )
+    };
+
+    let broken = patch("return {;");
+    assert!(
+        broken
+            .data
+            .to_string()
+            .contains("produced invalid syntax (rolled back)"),
+        "{broken:?}"
+    );
+    assert_eq!(text(&f.target), BEFORE);
+
+    let patched = patch("return 2;");
+    assert!(patched.success, "{patched:?}");
+    let line = format!("// {}\n", f.root.join("store/app.ts").display());
+    let after = text(&f.target);
+    assert!(
+        after.contains("return 2;") && after.contains(&line),
+        "{after}"
+    );
+    assert!(f.link.is_symlink());
+}
+
+/// Other files import both modules by the names of their links, so the moved
+/// symbol is imported by such a name too.
+#[test]
+fn a_symbol_moves_between_files_that_only_their_links_name() {
+    let f = unnamed_target();
+    let moved_to = f.root.join("store/9b1c");
+    let consumer = f.root.join("main.ts");
+    std::fs::write(
+        &f.target,
+        "export function value() {\n  return 1;\n}\n\nexport const rest = 2;\n",
+    )
+    .unwrap();
+    std::fs::write(&moved_to, "export const kept = 1;\n").unwrap();
+    symlink("store/9b1c", f.root.join("other.ts")).unwrap();
+    std::fs::write(&consumer, "import { value } from './app';\nvalue();\n").unwrap();
+
+    let params = json!({"file": "app.ts", "symbol": "value", "destination": "other.ts"});
+    let moved = super::move_symbol::handle_move_symbol(&request("move_symbol", params), &f.ctx);
+
+    assert!(moved.success, "{moved:?}");
+    for result in moved.data["results"].as_array().unwrap() {
+        assert_eq!(result["syntax_valid"], true, "{moved:?}");
+    }
+    assert!(!text(&f.target).contains("value"));
+    assert!(text(&moved_to).contains("export function value()"));
+    assert!(text(&consumer).contains("from './other'"));
+    assert!(f.link.is_symlink() && f.root.join("other.ts").is_symlink());
+}
+
 /// The target's own extension counts, whatever the link is called.
 #[test]
 fn a_file_with_an_extension_keeps_its_language_behind_any_link() {
