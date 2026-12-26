@@ -49,7 +49,7 @@ fn expect_card(f: &Fixture, cases: &[Value], mismatches: &mut Vec<String>) {
         for (index, (route, reply)) in routes_reply(f, arguments).into_iter().enumerate() {
             let carded = reply.data["code"] == card
                 && reply.data["sandbox_escape"]["command"] == arguments["command"];
-            let asked = index > 0 && reply.data["code"] == "permission_required";
+            let asked = index != 0 && index != 2 && reply.data["code"] == "permission_required";
             if !carded && !asked {
                 mismatches.push(format!(
                     "{route}, {arguments}: expected a card, got {reply:?}"
@@ -163,6 +163,7 @@ async fn sandbox_escape_refuses_protected_places_written_relative_to_an_unknown_
         command(r#"source ./setup.sh; cat "..//.aws"/credentials"#),
         command("source ./setup.sh; cat ~/.aws/credentials"),
         command("source ./setup.sh; cat ~/.a'ws/cred'entials"),
+        command(r#"source ./setup.sh; cat "$HOME"/.aws/credentials"#),
         command("source ./setup.sh; cat < ../.aws/credentials"),
         command("source ./setup.sh; tool --file=../.aws/credentials"),
         command("eval 'cat ../.ssh/id_ed25519'"),

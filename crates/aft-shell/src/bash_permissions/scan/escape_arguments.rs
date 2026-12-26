@@ -346,7 +346,9 @@ impl<'tree> Placements<'tree> {
                     continue;
                 }
                 if node.kind() == "variable_assignment" {
-                    if let Ok(Some(word)) = decode_escape_argument_word(word) {
+                    if let Some(word) = home_word(word) {
+                        collect_written(&word, None, false);
+                    } else if let Ok(Some(word)) = decode_escape_argument_word(word) {
                         for folder in &folders {
                             let guessed = self.start.as_deref() != Some(folder);
                             collect_written(&word, Some(folder), guessed);
@@ -725,6 +727,10 @@ impl Capture {
         for (index, arg) in args.into_iter().enumerate() {
             // Another expansion has no literal value; the card shows it.
             let Ok(Some(word)) = decode_escape_argument_word(arg) else {
+                if let Some(word) = home_word(arg) {
+                    self.written
+                        .extend(super::written_paths::written_path_targets(&word, cwd));
+                }
                 self.wildcard(arg, cwd);
                 continue;
             };
@@ -816,6 +822,29 @@ impl Capture {
             kind,
         });
     }
+}
+
+/// A word in the home folder as the shell reads it, starting with `~/`:
+/// `~/.s'sh/k'ey` and `"$HOME"/.ssh/key` both spell one path, but neither
+/// stands whole in the raw text. `None` when another part of it expands.
+fn home_word(raw: &str) -> Option<String> {
+    // Each spelling, and the quote that goes on after it.
+    [
+        ("~", ""),
+        ("$HOME", ""),
+        ("${HOME}", ""),
+        ("\"$HOME\"", ""),
+        ("\"${HOME}\"", ""),
+        ("\"$HOME", "\""),
+        ("\"${HOME}", "\""),
+    ]
+    .into_iter()
+    .find_map(|(home, quote)| {
+        let rest = raw.strip_prefix(home)?;
+        rest.starts_with('/')
+            .then(|| decode_literal_word(&format!("{quote}{rest}")))?
+            .map(|rest| format!("~{rest}"))
+    })
 }
 
 /// Expand Windows short (8.3) filenames before the protected-path check.

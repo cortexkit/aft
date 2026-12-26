@@ -734,6 +734,24 @@ fn bash_escape_keeps_the_text_whose_folder_is_unknown() {
     }
 }
 
+#[test]
+fn bash_escape_reads_quotes_in_words_of_the_home_folder() {
+    for raw in [
+        "~/.login/id",
+        "~/.lo'gin/i'd",
+        "$HOME/.login/id",
+        r#""$HOME"/.login/id"#,
+        r#""$HOME/.login"/id"#,
+        r#"${HOME}/.log"in/id""#,
+        r#""${HOME}/.login/id""#,
+    ] {
+        assert_eq!(home_word(raw).as_deref(), Some("~/.login/id"), "{raw}");
+    }
+    for raw in ["~root/x", "$HOMER/x", "~/$NAME", "'~/x'", "a~/x", "~"] {
+        assert_eq!(home_word(raw), None, "{raw}");
+    }
+}
+
 /// The value of an assignment is read as the shell reads it, like any word.
 #[cfg(unix)]
 #[test]

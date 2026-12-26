@@ -25,7 +25,8 @@ impl AccessPolicy {
             .chain(&self.private_stores.deny)
             .chain(&self.saved_outputs)
             .map(|place| (place, self.describe_floor(place).rule));
-        // Every place in `spelled` is a login or was closed by the person.
+        // Every place in `spelled` is a login, or the person protects it by a
+        // setting.
         let spelled = spelled
             .iter()
             .map(|place| (place, FloorRule::CredentialPath));
@@ -85,7 +86,8 @@ fn normal_names(path: &Path) -> impl Iterator<Item = &OsStr> {
 }
 
 /// Whether the shared names can hardly belong to another place: one is hidden
-/// (`.ssh`), or at least two match a login or a place that the person closed.
+/// (`.ssh`), or at least two match a login or a place that the person protects by a
+/// setting.
 fn tells_a_place(shared: &[&OsStr], rule: FloorRule) -> bool {
     shared
         .iter()
