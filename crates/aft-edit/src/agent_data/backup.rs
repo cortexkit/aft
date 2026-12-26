@@ -439,6 +439,7 @@ impl BackupStore {
                         external_change_before: false,
                         external_change_checkpoint: None,
                         link_to: None,
+                        renamed_to: None,
                         hardlink_detached: false,
                         imported_guard: Some(guard),
                     });

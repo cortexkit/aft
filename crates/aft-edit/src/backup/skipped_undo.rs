@@ -26,6 +26,7 @@ impl BackupStore {
             .max_by_key(|(_, skip)| skip.order)?;
 
         // A route switch evicts cached stacks, but not the namespace's skip records.
+        let key = path.map(|path| self.undo_key(session, path));
         let disk_head = if let Some(key) = key.as_ref() {
             self.read_stack_heads_from_disk(session, key)
                 .and_then(|mut heads| heads.pop())

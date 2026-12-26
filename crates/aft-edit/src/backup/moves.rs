@@ -56,40 +56,56 @@ impl BackupStore {
         path: &Path,
         source: &Path,
     ) -> Result<(), AftError> {
+        let source = canonicalize_key(source);
+        self.update_step(session, op_id, &canonicalize_key(path), |step| {
+            step.link_to = Some(source);
+        })
+        .map(|_| ())
+    }
+
+    /// Change what the operation's newest step for `key` records, on disk too.
+    /// Returns false, having changed nothing, if there is no such step.
+    pub(super) fn update_step(
+        &mut self,
+        session: &str,
+        op_id: &str,
+        key: &Path,
+        change: impl FnOnce(&mut BackupEntry),
+    ) -> Result<bool, AftError> {
         let session = &*request_session(session)?;
         self.select_resident_namespace();
-        let key = canonicalize_key(path);
-        let _disk_lock = self.acquire_stack_disk_lock(session, &key)?;
-        if !self.memory_stack_matches_disk(session, &key) {
-            self.ensure_stack_hydrated_locked(session, &key)?;
+        let _disk_lock = self.acquire_stack_disk_lock(session, key)?;
+        if !self.memory_stack_matches_disk(session, key) {
+            self.ensure_stack_hydrated_locked(session, key)?;
         }
         let Some(mut stack) = self
             .entries
             .get_mut(session)
-            .and_then(|files| files.remove(&key))
+            .and_then(|files| files.remove(key))
         else {
-            return Ok(());
+            return Ok(false);
         };
         let step = stack
             .iter()
             .rposition(|entry| entry.op_id.as_deref() == Some(op_id));
         let mut result = Ok(());
         if let Some(step) = step {
-            let before = stack[step].link_to.replace(canonicalize_key(source));
+            let before = stack[step].clone();
+            change(&mut stack[step]);
             result = self.write_appended_snapshot_to_disk_locked(
                 session,
-                &key,
+                key,
                 &stack,
                 &[],
                 None,
                 stack.get(step),
             );
             if result.is_err() {
-                stack[step].link_to = before;
+                stack[step] = before;
             }
         }
-        self.restore_in_memory_stack(session, &key, Some(stack));
-        result
+        self.restore_in_memory_stack(session, key, Some(stack));
+        result.map(|()| step.is_some())
     }
 
     fn snapshot_tombstone(
@@ -108,7 +124,7 @@ impl BackupStore {
         let _disk_lock = self.begin_snapshot(session, &key)?;
         let created_dirs = path.parent().map(missing_parent_dirs).unwrap_or_default();
         let (id, order) = self.next_id_and_order();
-        let mut entry = metadata_only_entry(id.clone(), order, description, op_id);
+        let mut entry = metadata_only_entry(id.clone(), order, description, Some(op_id));
         entry.kind = BackupEntryKind::Tombstone;
         entry.created_dirs = created_dirs;
         entry.link_to = moved_from.map(canonicalize_key);

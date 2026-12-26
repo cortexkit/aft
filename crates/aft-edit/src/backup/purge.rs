@@ -1159,7 +1159,7 @@ fn session_id_from_marker(session_dir: &Path) -> Option<String> {
     (hash_session(&session) == dir_name).then_some(session)
 }
 
-fn recorded_key(path_dir: &Path) -> Option<PathBuf> {
+pub(super) fn recorded_key(path_dir: &Path) -> Option<PathBuf> {
     let content = std::fs::read_to_string(path_dir.join("meta.json")).ok()?;
     let meta: serde_json::Value = serde_json::from_str(&content).ok()?;
     let key = PathBuf::from(meta.get("path")?.as_str()?);

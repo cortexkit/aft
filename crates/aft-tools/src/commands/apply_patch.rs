@@ -1106,6 +1106,9 @@ fn apply_move_update(
             "patch: case-only move source backup",
             backed_paths,
         )?;
+        ctx.backup()
+            .lock()
+            .mark_case_change(req.session(), op_id, source, &dest.abs);
         if let Err(error) = edit::case_rename::rename(source, &dest.abs) {
             return Err(format!("move: could not change filename casing: {error}").into());
         }

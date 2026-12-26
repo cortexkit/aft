@@ -160,6 +160,9 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
 
     // Move the file
     let move_outcome = match if case_only {
+        ctx.backup()
+            .lock()
+            .mark_case_change(req.session(), &op_id, &src_path, &dst_path);
         rename_case_only(&src_path, &dst_path)
     } else {
         move_file_on_disk(&src_path, &dst_path)

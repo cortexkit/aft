@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 #[cfg(any(test, feature = "test-support"))]
 mod bridge_fixture;
 mod capture_reads;
+mod case_changes;
 mod depth;
 #[cfg(test)]
 mod depth_tests;
@@ -42,6 +43,7 @@ mod post_state;
 pub mod purge;
 pub(crate) mod restore_files;
 pub mod retention;
+mod session_record;
 mod skipped_undo;
 mod stack_discovery;
 
@@ -338,6 +340,9 @@ pub struct BackupEntry {
     /// same operation that carries the shared content; undo links to it. For any
     /// other entry: the key of the file that the operation moved here.
     pub link_to: Option<PathBuf>,
+    /// The key that the file got when the operation changed only the case of
+    /// its name, so that undo finds this entry by the new name too.
+    pub renamed_to: Option<PathBuf>,
     /// For a content entry of a hard-linked file that also had links outside
     /// the deleted tree: undo can restore the content, but only as an
     /// independent copy that no longer shares data with those outside links.
@@ -799,6 +804,7 @@ impl TryFrom<BackupRow> for BackupEntry {
                 .as_ref()
                 .and_then(|metadata| metadata.imported_guard.clone()),
             link_to,
+            renamed_to: None,
             created_dirs: restore_metadata
                 .map(|metadata| metadata.created_dirs)
                 .unwrap_or_default(),
@@ -1574,7 +1580,7 @@ impl BackupStore {
                     message: format!("backup: '{}' is not a directory", path.display()),
                 });
             }
-            let mut entry = metadata_only_entry(id, order, description, op_id);
+            let mut entry = metadata_only_entry(id, order, description, Some(op_id));
             entry.kind = BackupEntryKind::Directory;
             entry.mode = file_mode(&metadata);
             Ok(entry)
@@ -1593,7 +1599,7 @@ impl BackupStore {
     ) -> Result<Option<String>, AftError> {
         let link_to = canonicalize_key(link_to);
         self.snapshot_built_entry(session, path, op_id, |id, order| {
-            let mut entry = metadata_only_entry(id, order, description, op_id);
+            let mut entry = metadata_only_entry(id, order, description, Some(op_id));
             entry.kind = BackupEntryKind::HardLink;
             entry.link_to = Some(link_to);
             Ok(entry)
@@ -2132,7 +2138,13 @@ impl BackupStore {
         let session = &*request_session(session)?;
         refuse_storage_path(path)?;
         self.run_restore_maintenance()?;
-        let key = canonicalize_key(path);
+        let key = self.undo_key(session, path);
+        // Undo of a change of case writes the file under its old name.
+        let path = if key == canonicalize_key(path) {
+            path
+        } else {
+            key.as_path()
+        };
         let _disk_lock = self.acquire_stack_disk_lock(session, &key)?;
 
         match self.read_stack_from_disk_unlocked(session, &key) {
@@ -2316,7 +2328,7 @@ impl BackupStore {
             return Vec::new();
         };
         let session = &*session;
-        let key = canonicalize_key(path);
+        let key = self.undo_key(session, path);
         let _disk_lock = match self.acquire_stack_disk_lock(session, &key) {
             Ok(lock) => lock,
             Err(error) => {
@@ -2424,7 +2436,7 @@ impl BackupStore {
     /// without popping the undo stack or writing restored file contents.
     pub fn preview_latest_path(&self, session: &str, path: &Path) -> Result<PathBuf, AftError> {
         let session = &*request_session(session)?;
-        let key = canonicalize_key(path);
+        let key = self.undo_key(session, path);
         if self.latest_head_for_key(session, &key).is_some() {
             Ok(key)
         } else {
@@ -5558,35 +5570,29 @@ fn backup_entry_from_path(
     };
 
     Ok(BackupEntry {
-        backup_id,
         content,
-        timestamp: current_timestamp(),
-        order,
-        description: description.to_string(),
-        op_id: op_id.map(str::to_string),
         kind,
         mode,
         link_target,
-        created_dirs: Vec::new(),
-        post_state: None,
-        external_change_before: false,
-        external_change_checkpoint: None,
-        link_to: None,
-        hardlink_detached: false,
-        imported_guard: None,
+        ..metadata_only_entry(backup_id, order, description, op_id)
     })
 }
 
 /// An entry with no content, for kinds that record only metadata; the caller
 /// sets the kind and its fields.
-fn metadata_only_entry(id: String, order: u128, description: &str, op_id: &str) -> BackupEntry {
+fn metadata_only_entry(
+    id: String,
+    order: u128,
+    description: &str,
+    op_id: Option<&str>,
+) -> BackupEntry {
     BackupEntry {
         backup_id: id,
         content: BackupContent::Captured(Arc::from([])),
         timestamp: current_timestamp(),
         order,
         description: description.to_string(),
-        op_id: Some(op_id.to_string()),
+        op_id: op_id.map(str::to_string),
         kind: BackupEntryKind::Content,
         mode: None,
         link_target: None,
@@ -5595,6 +5601,7 @@ fn metadata_only_entry(id: String, order: u128, description: &str, op_id: &str) 
         external_change_checkpoint: None,
         created_dirs: Vec::new(),
         link_to: None,
+        renamed_to: None,
         hardlink_detached: false,
         imported_guard: None,
     }
@@ -5608,22 +5615,9 @@ fn backup_entry_from_capture(
     op_id: Option<&str>,
 ) -> BackupEntry {
     BackupEntry {
-        backup_id,
         content: BackupContent::Captured(capture.shared_bytes()),
-        timestamp: current_timestamp(),
-        order,
-        description: description.to_string(),
-        op_id: op_id.map(str::to_string),
-        kind: BackupEntryKind::Content,
         mode: file_mode(capture.metadata()),
-        link_target: None,
-        created_dirs: Vec::new(),
-        post_state: None,
-        external_change_before: false,
-        external_change_checkpoint: None,
-        link_to: None,
-        hardlink_detached: false,
-        imported_guard: None,
+        ..metadata_only_entry(backup_id, order, description, op_id)
     }
 }
 
@@ -5909,6 +5903,9 @@ fn entry_from_meta(
             .and_then(|meta| meta.get("link_to"))
             .and_then(|value| value.as_str())
             .map(PathBuf::from),
+        renamed_to: entry_meta
+            .and_then(|meta| meta_string(meta, "renamed_to"))
+            .map(PathBuf::from),
         hardlink_detached: entry_meta
             .and_then(|meta| meta.get("hardlink_detached"))
             .and_then(|value| value.as_bool())
@@ -6023,6 +6020,9 @@ fn entry_meta_json(entry: &BackupEntry) -> serde_json::Value {
         "link_to": entry.link_to.as_ref().map(|key| key.display().to_string()),
         "hardlink_detached": entry.hardlink_detached,
     });
+    if let Some(renamed) = &entry.renamed_to {
+        value["renamed_to"] = serde_json::json!(renamed.display().to_string());
+    }
     if let Some(guard) = &entry.imported_guard {
         value["imported_guard"] = serde_json::json!(guard);
     }
@@ -7107,6 +7107,7 @@ mod tests {
             external_change_before: false,
             external_change_checkpoint: None,
             link_to: None,
+            renamed_to: None,
             hardlink_detached: false,
             imported_guard: None,
         }

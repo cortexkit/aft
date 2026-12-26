@@ -998,6 +998,10 @@ fn execute_mv(
 
     // Recheck the source and destination while holding the file locks.
     let case_only = mv.dest_kind == MvDestinationKind::CaseOnlyAlias;
+    if case_only {
+        ctx.backups
+            .mark_case_change(ctx.session, op_id, &mv.source_canonical, &mv.dest_canonical);
+    }
     let dest_matches = if case_only {
         crate::edit::case_rename::is_case_only_alias(&mv.source_canonical, &mv.dest_canonical)
     } else {
