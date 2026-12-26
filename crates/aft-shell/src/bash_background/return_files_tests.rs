@@ -288,7 +288,8 @@ mod receiving {
         }
     }
 
-    use crate::bash_background::registry::local_edits::{stamp_paths, FileStamp, LocalEdits};
+    use crate::bash_background::registry::local_edits::{FileStamp, LocalEdits};
+    use crate::bash_background::registry::runon_capture::capture_notes;
 
     /// `dist/hello.txt` comes back as `hello`, and `dist/absent.txt` doesn't.
     const ONE_FILE: &str = "failed-missing";
@@ -308,7 +309,7 @@ mod receiving {
 
     fn submitted(root: &Path) -> LocalEdits {
         LocalEdits {
-            submitted: stamp_paths(root, &return_vector_paths(ONE_FILE)),
+            submitted: capture_notes(root, &return_vector_paths(ONE_FILE)).return_files_submitted,
             started_at_ms: 0,
         }
     }
@@ -361,16 +362,17 @@ mod receiving {
         }
     }
 
-    /// A branch switch and back writes a file anew. Its text decides then, not
-    /// its time and number; a large file isn't read for that.
+    /// A branch switch and back writes a file anew. Compare the bytes where
+    /// possible, but keep the local copy if no checksum was saved.
     #[test]
-    fn a_small_local_file_written_again_with_the_same_text_is_replaced() {
+    fn a_checksummed_local_file_written_again_with_the_same_bytes_is_replaced() {
         const MIB: usize = 1024 * 1024;
-        for (size, last_byte, expected) in [
-            (4, b'a', RETURNED),
-            (4, b'b', RETURNED_BESIDE),
-            (MIB, b'a', RETURNED),
-            (MIB + 1, b'a', RETURNED_BESIDE),
+        for (size, last_byte, legacy, expected) in [
+            (4, b'a', false, RETURNED),
+            (4, b'b', false, RETURNED_BESIDE),
+            (4, b'a', true, RETURNED_BESIDE),
+            (MIB + 1, b'b', false, RETURNED_BESIDE),
+            (64 * MIB, b'a', false, RETURNED),
         ] {
             let label = format!("{size} {last_byte}");
             let dir = tempfile::tempdir().unwrap();
@@ -379,11 +381,21 @@ mod receiving {
             fs::create_dir(root.join("dist")).unwrap();
             let mut bytes = vec![b'a'; size];
             fs::write(&local, &bytes).unwrap();
+            let started = std::time::Instant::now();
             let edits = submitted(&root);
+            if size == 64 * MIB {
+                eprintln!(
+                    "64 MiB return-path submission snapshot: {:?}",
+                    started.elapsed()
+                );
+            }
             // A restarted AFT reads them back from the task record.
+            let mut record = serde_json::to_value(&edits.submitted).unwrap();
+            if legacy {
+                record[0].as_object_mut().unwrap().remove("checksum");
+            }
             let edits = LocalEdits {
-                submitted: serde_json::from_str(&serde_json::to_string(&edits.submitted).unwrap())
-                    .unwrap(),
+                submitted: serde_json::from_value(record).unwrap(),
                 ..edits
             };
             bytes[size - 1] = last_byte;

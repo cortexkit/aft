@@ -746,6 +746,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         aft::pinned_executable::log_startup_notes();
     }
     startup_phase("logging_done");
+    aft_base::system_proxy::prime();
 
     if invocation.path() == "profile" {
         // Dispatched on every platform: `--memory` reads the daemon's census and

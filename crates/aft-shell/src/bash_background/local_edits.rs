@@ -10,9 +10,9 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
-/// Larger files get no checksum, so that submitting a job doesn't wait for
-/// reading them.
-const CHECKSUM_MAX_BYTES: u64 = 1024 * 1024;
+/// Bound the amount read before submitting a job, for each file and in total.
+const CHECKSUM_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const JOB_CHECKSUM_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// What tells one version of a file from another without reading it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,8 +30,8 @@ pub(crate) struct FileStamp {
     version: Version,
     /// Of its content. A branch switch and back, or a build, can write the same
     /// text again, which gives the file a new time and number. Absent for a file
-    /// over [`CHECKSUM_MAX_BYTES`], one that can't be read, and in records of an
-    /// older AFT.
+    /// over the per-file or job budget, one that can't be read, and in records
+    /// of an older AFT.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     checksum: Option<String>,
 }
@@ -50,24 +50,28 @@ pub enum ReplacedVersion {
 
 /// Each requested file as it is now; `None` for one that doesn't exist.
 pub(crate) fn stamp_paths(workdir: &Path, paths: &[String]) -> Vec<Option<FileStamp>> {
+    let mut budget = JOB_CHECKSUM_MAX_BYTES;
     paths
         .iter()
         .map(|path| {
             let path = workdir.join(path);
             version(&path).map(|version| FileStamp {
                 version,
-                checksum: checksum(&path),
+                checksum: checksum(&path, version, &mut budget),
             })
         })
         .collect()
 }
 
-/// The checksum of a regular file of at most [`CHECKSUM_MAX_BYTES`].
-fn checksum(path: &Path) -> Option<String> {
-    let small_file = |metadata: fs::Metadata| {
-        (metadata.is_file() && metadata.len() <= CHECKSUM_MAX_BYTES).then_some(())
+/// Read no more than the stamped size, even if the file grows during the read.
+fn checksum(path: &Path, expected: Version, budget: &mut u64) -> Option<String> {
+    if expected.size > CHECKSUM_MAX_BYTES.min(*budget) {
+        return None;
+    }
+    let expected_file = |metadata: fs::Metadata| {
+        (metadata.is_file() && metadata.len() == expected.size).then_some(())
     };
-    small_file(fs::symlink_metadata(path).ok()?)?;
+    expected_file(fs::symlink_metadata(path).ok()?)?;
     let mut options = fs::OpenOptions::new();
     options.read(true);
     // Another program can put a link or a pipe at this path after the check
@@ -77,14 +81,20 @@ fn checksum(path: &Path) -> Option<String> {
         &mut options,
         libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
     );
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
     let file = options.open(path).ok()?;
-    small_file(file.metadata().ok()?)?;
-    let mut bytes = Vec::new();
-    // The file can grow while it is read.
-    file.take(CHECKSUM_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= CHECKSUM_MAX_BYTES).then(|| blake3::hash(&bytes).to_hex().to_string())
+    expected_file(file.metadata().ok()?)?;
+    let mut input = file.take(expected.size);
+    let mut hasher = blake3::Hasher::new();
+    let result = hasher.update_reader(&mut input);
+    *budget -= expected.size - input.limit();
+    result.ok()?;
+    (input.limit() == 0 && version(path) == Some(expected))
+        .then(|| hasher.finalize().to_hex().to_string())
 }
 
 #[cfg(unix)]
@@ -156,10 +166,12 @@ impl FileStamp {
         };
         now == self.version
             || (now.size == self.version.size
-                && self.checksum.is_some()
-                && checksum(path) == self.checksum
-                // A save during the reading isn't in the checksum.
-                && version(path) == Some(now))
+                && (now.modified_s, now.modified_ns)
+                    != (self.version.modified_s, self.version.modified_ns)
+                && self.checksum.as_ref().is_some_and(|submitted| {
+                    let mut budget = CHECKSUM_MAX_BYTES;
+                    checksum(path, now, &mut budget).as_ref() == Some(submitted)
+                }))
     }
 }
 
@@ -194,5 +206,32 @@ pub(crate) fn same_bytes(path: &Path, returned: &fs::File) -> io::Result<bool> {
             return Ok(false);
         }
         offset += count as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamps_skip_files_that_would_exceed_either_checksum_budget() {
+        const MIB: u64 = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..6).map(|i| format!("file-{i}")).collect();
+        for (path, size) in
+            paths
+                .iter()
+                .zip([64 * MIB + 1, 64 * MIB, 64 * MIB, 64 * MIB, 64 * MIB, 1])
+        {
+            fs::File::create(dir.path().join(path))
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+        }
+        let checksummed: Vec<_> = stamp_paths(dir.path(), &paths)
+            .into_iter()
+            .map(|stamp| stamp.unwrap().checksum.is_some())
+            .collect();
+        assert_eq!(checksummed, [false, true, true, true, true, false]);
     }
 }
