@@ -467,3 +467,44 @@ async fn shells_v1_watch_ticks_over_finished_tasks_build_no_rows() {
     assert!(built() > before);
     assert!(service.cancel(route_key(41, 1), 1).await);
 }
+
+/// The holders of all listed tasks come from one question, so the connection
+/// that every tool call shares is not held for one or two statements a scope.
+#[test]
+fn shells_v1_holders_of_many_scopes_take_one_statement() {
+    use crate::db::access_grants::{register_agent, register_scope, register_worker};
+    const HEADS: usize = 50;
+    const WORKERS: usize = 150;
+    let (_dir, _ctx, _executor, app) = status_context();
+    let db = app.db().unwrap();
+    let config = crate::config::Config::default();
+    let mut scopes = std::collections::HashSet::new();
+    {
+        let conn = db.lock().unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        for index in 0..HEADS {
+            let head = ScopeKey::from_stamp(&stamp(&format!("head-{index}"), false));
+            register_scope(&tx, &head, None, &config).unwrap();
+            register_agent(&tx, &head, &format!("agent-{index}"), true).unwrap();
+            scopes.insert(head);
+        }
+        for index in 0..WORKERS {
+            let head = ScopeKey::from_stamp(&stamp(&format!("head-{}", index % HEADS), false));
+            let worker = ScopeKey::from_stamp(&stamp(&format!("worker-{index}"), true));
+            register_scope(&tx, &worker, Some(&head), &config).unwrap();
+            register_worker(&tx, &worker).unwrap();
+            scopes.insert(worker);
+        }
+        tx.commit().unwrap();
+    }
+    trace_statements(&db);
+    let (facts, available) =
+        read_db_facts(Some(&db), &scopes, &Default::default(), DbFacts::default());
+    assert!(available);
+    assert_eq!(facts.holders.len(), HEADS + WORKERS);
+    let worker = ScopeKey::from_stamp(&stamp("worker-57", true));
+    assert_eq!(facts.holders[&worker].agent_id(), Some("agent-7"));
+    let statements = take_statements();
+    assert_eq!(statements.len(), 1, "{} statements", statements.len());
+    assert!(statements[0].contains("access_scope_agents"));
+}

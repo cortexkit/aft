@@ -1373,12 +1373,10 @@ fn read_db_facts(
     // Only scopes observed on live or retained shell rows need a holder. No
     // context, registry, file or language-server lock is held in this closure.
     let loaded = with_db_read(db, |conn| {
-        let mut facts = DbFacts::default();
-        for key in scopes {
-            if let Some(holder) = crate::db::access_grant_rows::holder_for_scope(conn, key)? {
-                facts.holders.insert(key.clone(), holder);
-            }
-        }
+        let mut facts = DbFacts {
+            holders: crate::db::access_grant_rows::holders_for_scopes(conn, scopes)?,
+            ..Default::default()
+        };
         read_root_agents(conn, roots, &mut facts)?;
         Ok(facts)
     });
