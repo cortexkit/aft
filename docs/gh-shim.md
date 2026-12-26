@@ -457,6 +457,7 @@ list built into AFT has every row, except those refused as destructive.
 | `api` POST `/repos/*/*/environments/*/deployment-branch-policies` | ADMINISTRATION | v30 |
 | `secret set NAME --env ENV` (repository scope, value from stdin) | ADMINISTRATION | v30 |
 | `api` GET `/repos/*/*/security-advisories`, GET and PATCH `/repos/*/*/security-advisories/*` | ADMINISTRATION | v34 |
+| `api` DELETE `/repos/*/*/issues/comments/*` and `/repos/*/*/pulls/comments/*` (comment id in digits) | ADMINISTRATION | v34 |
 | `variable set NAME` (repository or repository environment scope) | ADMINISTRATION | v30 |
 | `variable list` (repository or repository environment scope) | MECHANICAL | v30 |
 | `repo rename`, `repo create` | ADMINISTRATION-AS-OPERATOR | v19 |
@@ -716,6 +717,20 @@ Without the bypass the refusal says the way out first:
 ```text
 gh-shim: This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use. gh_shim_admin_tier: `api:GET:/repos/*/*/security-advisories` runs under the operator's identity, not the bot's.
 ```
+
+A harmful comment is deleted only as administration under
+`GH_SHIM_BYPASS=operator`, with the audit line first:
+`gh api -X DELETE repos/OWNER/REPO/issues/comments/ID` or
+`gh api -X DELETE repos/OWNER/REPO/pulls/comments/ID`, where `ID` is digits only.
+It is for removing a harmful comment, such as one that tells readers to paste
+and run malware. Deleting a comment cannot be undone, so save its text before
+deleting it. A warning for readers is a separate comment, not part of the
+deletion. Nothing else on comments runs on this path, also not with the bypass:
+no comment list, reaction, commit comment, issue or review, no field or
+`--input`, no query string, no `--hostname`, and no header except `Accept` and
+`X-GitHub-Api-Version`. The shim sends the request to `github.com`. A worker
+never deletes a comment, and without the bypass the refusal says the way out
+first, as above.
 
 `repo rename`, `repo create`, and the PUT/DELETE private vulnerability reporting
 setting run only as administration under `GH_SHIM_BYPASS=operator`, with the audit

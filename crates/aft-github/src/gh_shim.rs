@@ -48,6 +48,7 @@ mod cache_delete;
 mod captured_dispatch;
 #[doc(hidden)]
 pub mod command_list;
+mod comment_delete;
 mod enable_gate;
 mod environment_admin;
 pub(crate) mod former_names;
@@ -699,7 +700,6 @@ pub fn is_shim_invocation(program: &OsStr, args: &[OsString]) -> bool {
     crate::gh_shim_paths::started_as_gh(Some(program))
         || args.first().is_some_and(|arg| arg == OsStr::new("gh-shim"))
 }
-
 pub fn is_shim_invocation_from_env() -> bool {
     let mut argv = std::env::args_os();
     let Some(program) = argv.next() else {
@@ -888,6 +888,9 @@ fn run_with_native(
         return status;
     }
     if let Some(status) = security_advisories::dispatch(args, &paths, now, &mut delegate) {
+        return status;
+    }
+    if let Some(status) = comment_delete::dispatch(args, &paths, now, &mut delegate) {
         return status;
     }
     // Explicit operator administration keeps its audited path; worker writes
@@ -2099,7 +2102,6 @@ fn is_reserved_self_report(args: &[OsString]) -> bool {
         .and_then(|arg| arg.to_str())
         .is_some_and(|arg| RESERVED_SELF_REPORT.contains(&arg))
 }
-
 fn status_audit_requested(args: &[OsString]) -> bool {
     args.first().and_then(|arg| arg.to_str()) == Some("--status") && has_exact_flag(args, "--audit")
 }
@@ -3283,18 +3285,15 @@ fn is_fields_only(canonical: &Canonicalization) -> bool {
         .iter()
         .any(|form| form == FIELDS_ONLY_FORM)
 }
-
 fn is_target_and_state(canonical: &Canonicalization) -> bool {
     canonical
         .argv_forms
         .iter()
         .any(|form| form == TARGET_AND_STATE_FORM)
 }
-
 fn is_reviewed_edit_last_tuple(manifest_version: u64, tuple: &str) -> bool {
     manifest_version >= 10 && V10_EDIT_LAST_TUPLES.contains(&tuple)
 }
-
 fn has_exact_flag(args: &[OsString], flag: &str) -> bool {
     args.iter().any(|arg| arg.to_str() == Some(flag))
 }
@@ -3411,6 +3410,9 @@ fn classify_api(args: &[OsString], manifest: &Manifest, platform: &str) -> Class
         return classification;
     }
     if let Some(classification) = security_advisories::classify_api(args, manifest, platform) {
+        return classification;
+    }
+    if let Some(classification) = comment_delete::classify_api(args, manifest, platform) {
         return classification;
     }
     // The method upstream `gh` sends: a field or `--input` payload without a
@@ -4534,14 +4536,12 @@ fn unsupported_create_flag(value: &str) -> Option<&'static str> {
         .copied()
         .find(|flag| value == *flag || value.starts_with(&format!("{flag}=")))
 }
-
 fn unsupported_issue_edit_flag(value: &str) -> Option<&'static str> {
     ISSUE_EDIT_DESTRUCTIVE_FLAGS
         .iter()
         .copied()
         .find(|flag| value == *flag || value.starts_with(&format!("{flag}=")))
 }
-
 fn declared_issue_edit_repeated_value(
     value: &str,
     next: Option<&OsString>,

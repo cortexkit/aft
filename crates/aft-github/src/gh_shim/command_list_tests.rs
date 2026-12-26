@@ -93,7 +93,7 @@ fn the_classifier_admits_every_listed_command_in_its_class() {
             list.canonicalization.len(),
             list.worker_reads.len()
         ),
-        (30, 20, 18)
+        (32, 20, 18)
     );
     for platform in ["macos", "linux", "windows"] {
         for (tier, rows) in &list.tiers {

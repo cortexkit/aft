@@ -91,7 +91,9 @@
     {"method": "POST", "path_glob": "/repos/*/*/environments/*/deployment-branch-policies", "tier": "admin", "platform": ["macos", "linux", "windows"], "rationale": "Decides from which branches and tags a deployment may start."},
     {"method": "GET", "path_glob": "/repos/*/*/security-advisories", "tier": "admin", "platform": ["macos", "linux", "windows"], "rationale": "Shows security problems that were reported in private."},
     {"method": "GET", "path_glob": "/repos/*/*/security-advisories/*", "tier": "admin", "platform": ["macos", "linux", "windows"], "rationale": "Shows a security problem that was reported in private."},
-    {"method": "PATCH", "path_glob": "/repos/*/*/security-advisories/*", "tier": "admin", "platform": ["macos", "linux", "windows"], "rationale": "Changes, accepts, closes or publishes a private report of a security problem."}
+    {"method": "PATCH", "path_glob": "/repos/*/*/security-advisories/*", "tier": "admin", "platform": ["macos", "linux", "windows"], "rationale": "Changes, accepts, closes or publishes a private report of a security problem."},
+    {"method": "DELETE", "path_glob": "/repos/*/*/issues/comments/*", "tier": "admin", "platform": ["macos", "linux", "windows"], "rationale": "Removes a harmful comment from an issue."},
+    {"method": "DELETE", "path_glob": "/repos/*/*/pulls/comments/*", "tier": "admin", "platform": ["macos", "linux", "windows"], "rationale": "Removes a harmful review comment from a pull request."}
   ],
   "canonicalization": {
     "issue comment": {"argv_forms": ["target-and-body"], "target_fields": ["number"], "body_fields": ["body"]},
