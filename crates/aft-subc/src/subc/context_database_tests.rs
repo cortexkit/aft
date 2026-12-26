@@ -286,13 +286,39 @@ mod shared_db_tests {
         );
         assert_eq!(database_state(&ctx), 3);
         assert_eq!(database_open_attempts(&ctx), 1);
-        let response = ctx.database_runtime_refusal("failed", "bash").unwrap();
-        assert!(serde_json::to_value(response).unwrap()["message"]
-            .as_str()
-            .unwrap()
-            .contains("storage_requires_newer_reader"));
         assert!(ctx.db().is_none());
         (storage, root, ctx)
+    }
+
+    #[test]
+    fn newer_database_schema_refusal_names_the_update_for_each_mode() {
+        let (_storage, _root, ctx) = failed_database_context();
+        let supported = crate::db::CURRENT_SCHEMA_VERSION;
+        let standalone = ctx.database_runtime_refusal("failed", "bash").unwrap();
+        assert_eq!(
+            standalone.data,
+            serde_json::json!({
+                "code": "database_unavailable",
+                "message": "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Update the plugin: run npx @cortexkit/aft@latest doctor --fix in a terminal, then restart the coding app.",
+                "retryable": false,
+                "db_version": supported + 1,
+                "supported": supported,
+            })
+        );
+        ctx.app()
+            .set_subc_connection_file(ctx.storage_dir().join("connection.json"));
+        let module = ctx.database_runtime_refusal("failed", "edit").unwrap();
+        assert_eq!(
+            module.data,
+            serde_json::json!({
+                "code": "database_unavailable",
+                "message": "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Update CortexKit: run ck upgrade in a terminal.",
+                "retryable": false,
+                "db_version": supported + 1,
+                "supported": supported,
+            })
+        );
+        assert!(ctx.database_runtime_refusal("read", "read").is_none());
     }
 
     #[test]
@@ -773,16 +799,11 @@ mod shared_db_tests {
             assert!(ctx.database_runtime_refusal("read", "read").is_none());
             assert!(!ctx.claim_database_runtime_retry("read"));
             let response = serde_json::to_value(persistence_call(&ctx).unwrap()).unwrap();
-            let message = response["message"].as_str().unwrap();
-            assert!(message.contains("storage_requires_newer_reader"));
-            assert!(message.contains(&format!(
-                "format version {}",
+            assert_eq!(
+                response["db_version"],
                 crate::db::CURRENT_SCHEMA_VERSION + 2
-            )));
-            assert!(message.contains("next persistence-requiring call after"));
-            assert!(message.contains("AFT retries"));
-            assert!(!message.contains("rebind to retry"));
-            assert_eq!(response["retryable"], true);
+            );
+            assert_eq!(response["retryable"], false);
             assert_eq!(database_failure(&ctx).2, Duration::from_secs(seconds));
             assert_eq!(database_open_attempts(&ctx), index as u64 + 2);
             assert!(persistence_call(&ctx).is_some());
@@ -860,10 +881,10 @@ mod shared_db_tests {
             "resident schema checks must not open another descriptor"
         );
         let response = serde_json::to_value(persistence_call(&ctx).unwrap()).unwrap();
-        assert!(response["message"]
-            .as_str()
-            .unwrap()
-            .contains("storage_requires_newer_reader"));
+        assert_eq!(
+            response["db_version"],
+            crate::db::CURRENT_SCHEMA_VERSION + 1
+        );
         assert!(Arc::ptr_eq(
             &resident,
             &ctx.db().expect("refusal must preserve the shared handle")

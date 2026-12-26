@@ -2449,6 +2449,17 @@ fn handle_configure_inner(
             "message": notice,
         }));
     }
+    if let Some(notice) = bind_config
+        .as_ref()
+        .and_then(|snapshot| snapshot.ignored_legacy_notice())
+    {
+        configure_warnings.push(json!({
+            "kind": "legacy_project_config_ignored",
+            "tier": "project",
+            "hint": notice,
+            "message": notice,
+        }));
+    }
 
     // The resolver drops project-tier semantic.base_url; users may point their
     // own embedding configuration at a local, LAN, or remote server.
@@ -3642,7 +3653,15 @@ pub(crate) fn open_database_runtime(
             // pools, and evicting it would let a retry open a second descriptor.
             ctx.backup().lock().clear_db_pool();
             ctx.bash_background().clear_db_pool();
-            ctx.finish_database_runtime_error(refusal.to_string(), false);
+            if refusal.source == crate::persisted_format::RefusalSource::Artifact {
+                ctx.finish_database_runtime_schema_refusal(
+                    refusal.to_string(),
+                    refusal.found,
+                    refusal.supported,
+                );
+            } else {
+                ctx.finish_database_runtime_error(refusal.to_string(), false);
+            }
         });
         if published {
             slog_warn!("aft.db not opened: {refusal} — tools refused with database_unavailable");
@@ -3695,7 +3714,19 @@ pub(crate) fn open_database_runtime(
                 slot.ready_for = None;
                 ctx.backup().lock().clear_db_pool();
                 ctx.bash_background().clear_db_pool();
-                ctx.finish_database_runtime_error(message.clone(), err.is_busy());
+                if let crate::db::OpenError::DowngradeRefused {
+                    db_version,
+                    supported,
+                } = &err
+                {
+                    ctx.finish_database_runtime_schema_refusal(
+                        message.clone(),
+                        u64::from(*db_version),
+                        *supported,
+                    );
+                } else {
+                    ctx.finish_database_runtime_error(message.clone(), err.is_busy());
+                }
             });
             if published {
                 slog_warn!(

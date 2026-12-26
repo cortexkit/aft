@@ -1,0 +1,2 @@
+- When an older AFT can still read and search but can no longer edit files or run commands, it tells you whether to update the plugin or CortexKit. CortexKit's doctor also warns about older AFT plugins in OpenCode and Pi.
+- When CortexKit ignores a project's AFT settings in the old OpenCode or Pi location, it tells you where to move the file to use those settings.
