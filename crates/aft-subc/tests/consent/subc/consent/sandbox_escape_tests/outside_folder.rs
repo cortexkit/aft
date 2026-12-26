@@ -435,7 +435,8 @@ async fn sandbox_escape_outside_approval_is_bound_to_its_command_and_folder() {
 }
 
 /// `sandbox.escape: allow` says that commands may leave the sandbox without a
-/// card. It never approved other folders, so those still get the card.
+/// card. It never approved other folders, so those still get the card, and so
+/// does a command that AFT can't read, which may use one.
 #[tokio::test]
 async fn sandbox_escape_allow_setting_still_files_the_card_for_an_outside_folder() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -461,6 +462,11 @@ async fn sandbox_escape_allow_setting_still_files_the_card_for_an_outside_folder
         std::fs::read_to_string(notes.join("copy")).unwrap(),
         "notes"
     );
+    // Nobody knows which folder this one writes in.
+    let command = "source ./setup.sh; cp x made";
+    let done = submit(&f, &identity, command);
+    let declined = answer_card(&f, 2, command, "decline", done, || {}).await;
+    assert_eq!(declined.data["code"], "sandbox_escape_declined");
 }
 
 /// A worker's outside folder was never refused for want of an answer: its
