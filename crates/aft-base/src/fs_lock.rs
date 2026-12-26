@@ -12,6 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::clock::age_of_ms;
+
 use crate::{slog_debug, slog_error, slog_info, slog_warn};
 
 /// Owns an already-acquired OS file lock, unlike the path/heartbeat lease below.
@@ -51,6 +53,9 @@ pub const POLL_INTERVAL_MS: u64 = 100;
 /// surfaces promptly.
 const MAX_TRANSIENT_CREATE_RETRIES: u32 = 50;
 const RECLAIM_TOKEN_MALFORMED_STALE_AGE: Duration = Duration::from_secs(60);
+/// A reclaim token never refreshes its timestamp. One left by a really
+/// foreign owner must not block lock reclamation for good.
+const RECLAIM_TOKEN_FOREIGN_STALE_MS: u64 = 60 * 60 * 1000;
 const RECLAIM_BLOCK_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const DEAD_RECLAIM_INITIAL_BACKOFF_MS: u64 = 250;
 const DEAD_RECLAIM_MAX_BACKOFF_MS: u64 = 5_000;
@@ -234,6 +239,13 @@ struct ProcessIdentity {
 struct LockMetadata {
     pid: u32,
     hostname: String,
+    /// Mark of the running system that owns this process (see `running_system_mark`).
+    /// Unlike `hostname`, it survives a name change on the same system, and on
+    /// Linux it separates PID namespaces that share one kernel. Absent in locks
+    /// written before this field existed or when the system mark could not be
+    /// read; such locks fall back to `hostname`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine: Option<String>,
     /// Identifies this PID incarnation so a process in a restarted PID namespace
     /// cannot be mistaken for an owner that was hard-killed in an earlier launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,14 +328,18 @@ impl ObservedLock {
 /// perform its grace-period reread and guarded reclaim. I/O failures remain
 /// errors rather than evidence about ownership.
 pub fn lock_availability(path: &Path) -> io::Result<LockAvailability> {
-    observe_lock(path, &current_hostname(), LockConfig::default())
+    observe_lock(path, &LocalIdentity::current(), LockConfig::default())
         .map(|observed| observed.availability())
 }
 
-fn observe_lock(path: &Path, hostname: &str, config: LockConfig) -> io::Result<ObservedLock> {
+fn observe_lock(
+    path: &Path,
+    local: &LocalIdentity,
+    config: LockConfig,
+) -> io::Result<ObservedLock> {
     match read_lock_metadata(path) {
         Ok(metadata) => {
-            if metadata_blocks_acquisition(&metadata, hostname, config, now_ms()) {
+            if metadata_blocks_acquisition(&metadata, local, config, now_ms()) {
                 Ok(ObservedLock::LiveOwner(metadata))
             } else {
                 Ok(ObservedLock::Stale(metadata))
@@ -339,14 +355,17 @@ fn observe_lock(path: &Path, hostname: &str, config: LockConfig) -> io::Result<O
 
 fn metadata_blocks_acquisition(
     metadata: &LockMetadata,
-    hostname: &str,
+    local: &LocalIdentity,
     config: LockConfig,
     now: u64,
 ) -> bool {
-    if metadata.hostname != hostname {
-        now.saturating_sub(metadata.heartbeat_at_ms) <= config.cross_host_stale_heartbeat_ms()
-    } else {
+    if lock_is_local_owner(metadata, local) {
         lock_owner_is_alive(metadata)
+    } else {
+        // A heartbeat far in the future has unknown age, not age zero: judging
+        // it fresh would hold a dead cross-host lock until the clock gets there.
+        age_of_ms(metadata.heartbeat_at_ms, now)
+            .is_some_and(|age| age <= config.cross_host_stale_heartbeat_ms())
     }
 }
 
@@ -570,7 +589,7 @@ fn acquire_with_deadline(
     strict_deadline: bool,
     config: LockConfig,
 ) -> Result<LockGuard, AcquireError> {
-    let hostname = current_hostname();
+    let local = LocalIdentity::current();
     // Report a live blocking owner once, not once per poll this acquisition
     // makes: a daemon with many roots re-attempts its own long-lived leases
     // constantly, and every attempt would otherwise repeat the same warning.
@@ -597,7 +616,7 @@ fn acquire_with_deadline(
         #[cfg(any(test, feature = "test-support"))]
         retry_clock::note_attempt();
 
-        match create_new_lock(path, &hostname, config) {
+        match create_new_lock(path, &local, config) {
             Ok(guard) => return Ok(guard),
             // The lock file already exists — fall through to inspect its owner.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -618,7 +637,7 @@ fn acquire_with_deadline(
         }
         transient_create_failures = 0;
 
-        let observed = match observe_lock(path, &hostname, config) {
+        let observed = match observe_lock(path, &local, config) {
             Ok(observed) => observed,
             // The same Windows contention the create arm above tolerates can
             // land here instead: a lock file pending deletion is visible to
@@ -675,7 +694,7 @@ fn acquire_with_deadline(
                 }
                 #[cfg(any(test, feature = "test-support"))]
                 run_acquisition_hook(&BEFORE_MALFORMED_RECLAIM);
-                if reclaim_malformed_lock(path, &judged)? {
+                if reclaim_malformed_lock(path, &judged, now_ms())? {
                     immediate_retry_budget = 1;
                 }
                 continue;
@@ -683,19 +702,19 @@ fn acquire_with_deadline(
         };
 
         let now = now_ms();
-        let since_heartbeat = now.saturating_sub(metadata.heartbeat_at_ms);
 
-        if metadata.hostname != hostname {
+        if !lock_is_local_owner(&metadata, &local) {
             dead_reclaim_blocked_attempts = 0;
             let cross_host_stale_ms = config.cross_host_stale_heartbeat_ms();
             if availability == LockAvailability::Stale {
-                match reclaim_lock_file(path, &metadata)? {
+                match reclaim_lock_file(path, &metadata, now)? {
                     ReclaimResult::Removed => {
                         slog_warn!(
-                            "reclaimed cross-host filesystem lock at {} from host {} after stale heartbeat ({}ms > {}ms)",
+                            "reclaimed cross-host filesystem lock at {} from host {} after stale or unknown heartbeat (heartbeat {}ms, now {}ms, stale limit {}ms)",
                             path.display(),
                             metadata.hostname,
-                            since_heartbeat,
+                            metadata.heartbeat_at_ms,
+                            now,
                             cross_host_stale_ms
                         );
                         immediate_retry_budget = 1;
@@ -715,7 +734,7 @@ fn acquire_with_deadline(
         }
 
         if availability == LockAvailability::Stale {
-            match reclaim_lock_file(path, &metadata)? {
+            match reclaim_lock_file(path, &metadata, now)? {
                 ReclaimResult::Removed => {
                     slog_info!(
                         "removing filesystem lock at {} from dead or recycled PID {}",
@@ -743,6 +762,7 @@ fn acquire_with_deadline(
         }
         dead_reclaim_blocked_attempts = 0;
 
+        let since_heartbeat = now.saturating_sub(metadata.heartbeat_at_ms);
         if since_heartbeat > config.live_owner_warning_age_ms() && live_owner_log.first_stale() {
             // Same-host PID plus start-time identity is authoritative. A
             // SIGSTOP'd process, suspended VM, or sleeping laptop can miss
@@ -786,7 +806,11 @@ fn acquire_with_deadline(
     }
 }
 
-fn create_new_lock(path: &Path, hostname: &str, config: LockConfig) -> io::Result<LockGuard> {
+fn create_new_lock(
+    path: &Path,
+    local: &LocalIdentity,
+    config: LockConfig,
+) -> io::Result<LockGuard> {
     // Anchor the first deadline before publication, not when the new thread
     // eventually gets CPU time. A late-starting thread must refresh immediately.
     let first_refresh =
@@ -796,7 +820,8 @@ fn create_new_lock(path: &Path, hostname: &str, config: LockConfig) -> io::Resul
     let process_identity = process_identity(pid);
     let metadata = LockMetadata {
         pid,
-        hostname: hostname.to_string(),
+        hostname: local.hostname.clone(),
+        machine: local.machine.clone(),
         process_start_time: process_identity
             .as_ref()
             .map(|identity| identity.start_time),
@@ -1768,8 +1793,8 @@ fn remove_lock_file(path: &Path) -> io::Result<()> {
 /// identity changed or the file vanished. POSIX has no atomic compare-and-unlink,
 /// so a microscopic residual race remains, but this shrinks the window from the
 /// whole judgment/poll duration to a couple of syscalls — the standard mitigation.
-fn reclaim_lock_file(path: &Path, judged: &LockMetadata) -> io::Result<ReclaimResult> {
-    let token = match acquire_reclaim_token(path)? {
+fn reclaim_lock_file(path: &Path, judged: &LockMetadata, now: u64) -> io::Result<ReclaimResult> {
+    let token = match acquire_reclaim_token(path, now)? {
         ReclaimTokenAcquire::Acquired(token) => token,
         ReclaimTokenAcquire::Held(holder) => return Ok(ReclaimResult::Blocked(holder)),
     };
@@ -1794,8 +1819,8 @@ fn reclaim_lock_file(path: &Path, judged: &LockMetadata) -> io::Result<ReclaimRe
     }
 }
 
-fn reclaim_malformed_lock(path: &Path, judged: &[u8]) -> io::Result<bool> {
-    let _token = match acquire_reclaim_token(path)? {
+fn reclaim_malformed_lock(path: &Path, judged: &[u8], now: u64) -> io::Result<bool> {
+    let _token = match acquire_reclaim_token(path, now)? {
         ReclaimTokenAcquire::Acquired(token) => token,
         ReclaimTokenAcquire::Held(_) => return Ok(false),
     };
@@ -1822,9 +1847,10 @@ impl Drop for ReclaimTokenGuard {
     }
 }
 
-fn acquire_reclaim_token(lock_path: &Path) -> io::Result<ReclaimTokenAcquire> {
+fn acquire_reclaim_token(lock_path: &Path, now: u64) -> io::Result<ReclaimTokenAcquire> {
     let token_path = reclaim_token_path(lock_path);
     let metadata = current_reclaim_token_metadata();
+    let local = LocalIdentity::current();
 
     match create_reclaim_token(&token_path, &metadata) {
         Ok(guard) => return Ok(ReclaimTokenAcquire::Acquired(guard)),
@@ -1832,14 +1858,14 @@ fn acquire_reclaim_token(lock_path: &Path) -> io::Result<ReclaimTokenAcquire> {
         Err(error) => return Err(error),
     }
 
-    let stale = match inspect_reclaim_token(&token_path)? {
+    let stale = match inspect_reclaim_token(&token_path, now, &local)? {
         ExistingReclaimToken::Held(holder) => return Ok(ReclaimTokenAcquire::Held(holder)),
         ExistingReclaimToken::StaleValid(owner) => remove_lock_if_owned(&token_path, &owner)?,
         ExistingReclaimToken::StaleMalformed => remove_malformed_reclaim_token(&token_path)?,
         ExistingReclaimToken::Missing => true,
     };
     if !stale {
-        return inspect_reclaim_token_as_held(&token_path);
+        return inspect_reclaim_token_as_held(&token_path, now, &local);
     }
 
     // A stale-token takeover gets exactly one O_EXCL retry. Another contender may
@@ -1848,7 +1874,7 @@ fn acquire_reclaim_token(lock_path: &Path) -> io::Result<ReclaimTokenAcquire> {
     match create_reclaim_token(&token_path, &metadata) {
         Ok(guard) => Ok(ReclaimTokenAcquire::Acquired(guard)),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            inspect_reclaim_token_as_held(&token_path)
+            inspect_reclaim_token_as_held(&token_path, now, &local)
         }
         Err(error) => Err(error),
     }
@@ -1873,6 +1899,7 @@ fn current_reclaim_token_metadata() -> LockMetadata {
     LockMetadata {
         pid,
         hostname: current_hostname(),
+        machine: machine_mark().map(str::to_owned),
         process_start_time: process_identity
             .as_ref()
             .map(|identity| identity.start_time),
@@ -1897,13 +1924,27 @@ fn create_reclaim_token(
     })
 }
 
-fn inspect_reclaim_token(token_path: &Path) -> io::Result<ExistingReclaimToken> {
+fn inspect_reclaim_token(
+    token_path: &Path,
+    now: u64,
+    local: &LocalIdentity,
+) -> io::Result<ExistingReclaimToken> {
     match read_lock_metadata(token_path) {
-        Ok(metadata) if metadata.hostname != current_hostname() => {
-            Ok(ExistingReclaimToken::Held(ReclaimTokenHeld {
-                pid: Some(metadata.pid),
-                state: ReclaimTokenState::DeadForeignHost,
-            }))
+        Ok(metadata) if !lock_is_local_owner(&metadata, local) => {
+            // Foreign reclaim tokens never beat their owner locally. Keep one
+            // young token authoritative as before, but let one older than an
+            // hour or with an unknown (future) timestamp go so a leftover
+            // helper from a renamed or dead computer cannot wedge the lock.
+            let still_authoritative = age_of_ms(metadata.heartbeat_at_ms, now)
+                .is_some_and(|age| age <= RECLAIM_TOKEN_FOREIGN_STALE_MS);
+            if still_authoritative {
+                Ok(ExistingReclaimToken::Held(ReclaimTokenHeld {
+                    pid: Some(metadata.pid),
+                    state: ReclaimTokenState::DeadForeignHost,
+                }))
+            } else {
+                Ok(ExistingReclaimToken::StaleValid(metadata))
+            }
         }
         Ok(metadata) if lock_owner_is_alive(&metadata) => {
             Ok(ExistingReclaimToken::Held(ReclaimTokenHeld {
@@ -1934,8 +1975,12 @@ fn inspect_reclaim_token(token_path: &Path) -> io::Result<ExistingReclaimToken> 
     }
 }
 
-fn inspect_reclaim_token_as_held(token_path: &Path) -> io::Result<ReclaimTokenAcquire> {
-    let holder = match inspect_reclaim_token(token_path)? {
+fn inspect_reclaim_token_as_held(
+    token_path: &Path,
+    now: u64,
+    local: &LocalIdentity,
+) -> io::Result<ReclaimTokenAcquire> {
+    let holder = match inspect_reclaim_token(token_path, now, local)? {
         ExistingReclaimToken::Held(holder) => holder,
         ExistingReclaimToken::StaleValid(metadata) => ReclaimTokenHeld {
             pid: Some(metadata.pid),
@@ -2203,6 +2248,91 @@ pub(crate) fn current_hostname() -> String {
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn current_hostname() -> String {
     crate::environment::non_empty_var("HOSTNAME").unwrap_or_else(|| "unknown-host".to_string())
+}
+
+struct LocalIdentity {
+    hostname: String,
+    machine: Option<String>,
+}
+
+impl LocalIdentity {
+    fn current() -> Self {
+        Self {
+            hostname: current_hostname(),
+            machine: machine_mark().map(str::to_owned),
+        }
+    }
+}
+
+/// Mark of this running system for lock ownership, not of its hardware.
+///
+/// Hardware ids and `/etc/machine-id` can be shared by cloned VMs on one
+/// network folder, which would make two computers compare their process
+/// numbers and steal each other's living locks. A kernel boot id is unique to
+/// one running computer, and on Linux pairing it with this process's PID
+/// namespace also separates containers that share a kernel but have their own
+/// process numbers. It deliberately changes on reboot: locks from an earlier
+/// boot on the same hostname keep today's restart rule via `lock_owner_is_alive`.
+fn running_system_mark() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let boot_id = subc_os::boot_id::current().ok()?;
+        let ns = fs::metadata("/proc/self/ns/pid").ok()?;
+        return Some(format!("linux:{boot_id}:{}:{}", ns.dev(), ns.ino()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return subc_os::boot_id::current()
+            .ok()
+            .map(|boot| format!("macos:{boot}"));
+    }
+    #[cfg(windows)]
+    {
+        return windows_boot_id().map(|boot| format!("windows:{boot}"));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    None
+}
+
+fn machine_mark() -> Option<&'static str> {
+    static MARK: OnceLock<Option<String>> = OnceLock::new();
+    MARK.get_or_init(running_system_mark).as_deref()
+}
+
+/// True when two Linux marks name one kernel boot but different PID namespaces
+/// (two containers on one host, whose process numbers cannot be compared).
+fn same_boot_other_pid_namespace(recorded: &str, ours: &str) -> bool {
+    fn parts(mark: &str) -> Option<(&str, &str)> {
+        mark.strip_prefix("linux:")?.split_once(':')
+    }
+    match (parts(recorded), parts(ours)) {
+        (Some((recorded_boot, recorded_ns)), Some((our_boot, our_ns))) => {
+            recorded_boot == our_boot && recorded_ns != our_ns
+        }
+        _ => false,
+    }
+}
+
+/// Whether `metadata` belongs to a process on this running system, so its PID
+/// and start time can be checked locally. Equal marks identify the same running
+/// system whatever the hostnames say. Different marks with the same hostname
+/// are another container when they share one Linux boot, and otherwise keep
+/// today's same-host restart rule. A missing mark on either side falls back to
+/// the hostname comparison.
+fn lock_is_local_owner(metadata: &LockMetadata, local: &LocalIdentity) -> bool {
+    match (metadata.machine.as_deref(), local.machine.as_deref()) {
+        (Some(recorded), Some(ours)) => {
+            if recorded == ours {
+                true
+            } else if metadata.hostname != local.hostname {
+                false
+            } else {
+                !same_boot_other_pid_namespace(recorded, ours)
+            }
+        }
+        _ => metadata.hostname == local.hostname,
+    }
 }
 
 /// Returns whether a same-host lock owner is still the same process instance.
@@ -2960,12 +3090,12 @@ mod tests {
     fn heartbeat_spawn_failure_removes_own_lock() {
         let (_dir, path) = test_lock_path();
         BEFORE_HEARTBEAT_SPAWN_FAILURE.with(|slot| *slot.borrow_mut() = Some(Box::new(|| {})));
-        assert!(create_new_lock(&path, &current_hostname(), test_config()).is_err());
+        assert!(create_new_lock(&path, &LocalIdentity::current(), test_config()).is_err());
         assert!(
             !path.exists(),
             "failed acquisition must not leave a live-PID lock"
         );
-        drop(create_new_lock(&path, &current_hostname(), test_config()).unwrap());
+        drop(create_new_lock(&path, &LocalIdentity::current(), test_config()).unwrap());
     }
 
     #[test]
@@ -2980,7 +3110,7 @@ mod tests {
                 write_synthetic_lock(&replace_path, &replacement);
             }))
         });
-        assert!(create_new_lock(&path, &current_hostname(), test_config()).is_err());
+        assert!(create_new_lock(&path, &LocalIdentity::current(), test_config()).is_err());
         assert_eq!(
             read_lock_metadata(&path).unwrap().writer_epoch,
             expected_epoch
@@ -3077,7 +3207,8 @@ mod tests {
             pid,
             hostname,
             // Synthetic metadata defaults to the legacy shape so tests must opt
-            // in when they need to exercise process-instance identity.
+            // in when they need to exercise process-instance or system-mark identity.
+            machine: None,
             process_start_time: None,
             boot_id: None,
             created_at_ms,
@@ -3095,6 +3226,7 @@ mod tests {
             .as_ref()
             .map(|identity| identity.start_time);
         metadata.boot_id = process_identity.and_then(|identity| identity.boot_id);
+        metadata.machine = machine_mark().map(str::to_owned);
         metadata
     }
 
@@ -3184,7 +3316,7 @@ mod tests {
         // We judged a DIFFERENT (older) owner A as stale. Reclaiming must NOT
         // delete B's lock (the TOCTOU split-brain guard).
         let judged_a = synthetic_metadata(1111, "host-a".to_string(), now_ms() - 1_000_000);
-        let outcome = reclaim_lock_file(&path, &judged_a).expect("reclaim");
+        let outcome = reclaim_lock_file(&path, &judged_a, now_ms()).expect("reclaim");
         assert!(
             matches!(outcome, ReclaimResult::Unchanged),
             "must not remove a different owner's lock"
@@ -3201,7 +3333,7 @@ mod tests {
         create_lock_file_atomically(&path, &owner).expect("write lock");
 
         // Same identity we judged → safe to remove.
-        let outcome = reclaim_lock_file(&path, &owner).expect("reclaim");
+        let outcome = reclaim_lock_file(&path, &owner, now_ms()).expect("reclaim");
         assert!(
             matches!(outcome, ReclaimResult::Removed),
             "matching-identity stale lock should be removed"
@@ -3210,7 +3342,7 @@ mod tests {
 
         // Reclaiming a now-absent lock is a no-op, not an error.
         assert!(matches!(
-            reclaim_lock_file(&path, &owner).expect("reclaim missing"),
+            reclaim_lock_file(&path, &owner, now_ms()).expect("reclaim missing"),
             ReclaimResult::Unchanged
         ));
     }
@@ -3456,15 +3588,23 @@ mod tests {
         fs::write(&path, lock_metadata_bytes(&owner).unwrap()).unwrap();
         let config = LockConfig::default();
         assert_eq!(config.cross_host_stale_heartbeat_ms(), 75_000);
+        let foreign_observer = LocalIdentity {
+            hostname: "foreign-observer".to_string(),
+            machine: None,
+        };
+        let same_name_observer = LocalIdentity {
+            hostname: owner.hostname.clone(),
+            machine: None,
+        };
         assert!(metadata_blocks_acquisition(
             &owner,
-            "foreign-observer",
+            &foreign_observer,
             config,
             now
         ));
         assert!(metadata_blocks_acquisition(
             &owner,
-            &owner.hostname,
+            &same_name_observer,
             config,
             now + 3_600_000
         ));
@@ -3476,7 +3616,7 @@ mod tests {
         assert!(refreshed.heartbeat_at_ms >= now);
         assert!(metadata_blocks_acquisition(
             &refreshed,
-            "foreign-observer",
+            &foreign_observer,
             config,
             now + 70_000
         ));
@@ -3855,6 +3995,7 @@ mod tests {
 
     #[test]
     fn foreign_host_reclaim_token_is_authoritative() {
+        // Pins a fresh foreign token (age ~0, inside the one-hour window).
         let (_dir, path) = test_lock_path();
         let stale = synthetic_metadata(999_999_999, current_hostname(), now_ms());
         write_synthetic_lock(&path, &stale);
@@ -4217,6 +4358,7 @@ mod tests {
         let now = now_ms();
         let mut metadata = current_process_metadata();
         metadata.hostname = format!("{}-other", current_hostname());
+        metadata.machine = machine_mark().map(|mark| format!("{mark}-other"));
         metadata.process_start_time = metadata.process_start_time.map(different_start_time);
         metadata.created_at_ms = now;
         metadata.heartbeat_at_ms = now;
@@ -4242,6 +4384,7 @@ mod tests {
             now_ms().saturating_sub(test_config().cross_host_stale_heartbeat_ms() + 1_000);
         let mut metadata = current_process_metadata();
         metadata.hostname = format!("{}-other", current_hostname());
+        metadata.machine = machine_mark().map(|mark| format!("{mark}-other"));
         metadata.process_start_time = metadata.process_start_time.map(different_start_time);
         metadata.created_at_ms = stale_at;
         metadata.heartbeat_at_ms = stale_at;
@@ -5006,5 +5149,212 @@ mod tests {
             read_lock_metadata(&path)
         );
         drop(guard);
+    }
+
+    #[test]
+    fn machine_mark_rules_distinguish_renames_containers_and_reboots() {
+        let local = LocalIdentity {
+            hostname: "name-a".to_string(),
+            machine: Some("linux:boot-1:40:100".to_string()),
+        };
+        let mut metadata = synthetic_metadata(std::process::id(), "name-b".to_string(), 1_000);
+
+        // Equal marks: same running system even when its name changed.
+        metadata.machine = Some("linux:boot-1:40:100".to_string());
+        assert!(lock_is_local_owner(&metadata, &local));
+
+        // Same name and same kernel boot, another PID namespace: another container.
+        metadata.hostname = "name-a".to_string();
+        metadata.machine = Some("linux:boot-1:40:200".to_string());
+        assert!(!lock_is_local_owner(&metadata, &local));
+
+        // Same name, another boot: today's restart rule (local process check).
+        metadata.machine = Some("linux:boot-2:40:100".to_string());
+        assert!(lock_is_local_owner(&metadata, &local));
+
+        // Different mark and different name: another computer.
+        metadata.hostname = "name-c".to_string();
+        metadata.machine = Some("linux:boot-1:40:200".to_string());
+        assert!(!lock_is_local_owner(&metadata, &local));
+
+        // A missing mark on either side falls back to the hostname.
+        metadata.machine = None;
+        metadata.hostname = "name-a".to_string();
+        assert!(lock_is_local_owner(&metadata, &local));
+        metadata.hostname = "name-b".to_string();
+        assert!(!lock_is_local_owner(&metadata, &local));
+        let local_without_mark = LocalIdentity {
+            hostname: "name-b".to_string(),
+            machine: None,
+        };
+        metadata.machine = Some("linux:boot-1:40:100".to_string());
+        assert!(lock_is_local_owner(&metadata, &local_without_mark));
+    }
+
+    #[test]
+    fn same_system_mark_keeps_live_lock_across_hostname_change_with_stale_heartbeat() {
+        let (_dir, path) = test_lock_path();
+        let mut metadata = current_process_metadata();
+        metadata.hostname = format!("{}-old-name", current_hostname());
+        let now = 50_000_000;
+        let mut clocked = metadata.clone();
+        clocked.heartbeat_at_ms = now - 600_000;
+        if clocked.machine.is_some() {
+            assert!(metadata_blocks_acquisition(
+                &clocked,
+                &LocalIdentity::current(),
+                LockConfig::default(),
+                now
+            ));
+        }
+
+        if machine_mark().is_some() {
+            metadata.heartbeat_at_ms = now_ms().saturating_sub(10 * 60 * 1_000);
+            metadata.created_at_ms = metadata.heartbeat_at_ms;
+            write_synthetic_lock(&path, &metadata);
+            assert_eq!(
+                lock_availability(&path).unwrap(),
+                LockAvailability::LiveOwner,
+                "a live owner on the same running system must not lose its lock to a name change"
+            );
+            remove_lock_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn cross_host_heartbeat_from_future_is_unknown_not_fresh() {
+        let now = 50_000_000;
+        let config = LockConfig::default();
+        let local = LocalIdentity {
+            hostname: "my-host".to_string(),
+            machine: Some("my-system".to_string()),
+        };
+        for mark in [Some("foreign-system".to_string()), None] {
+            let mut metadata = synthetic_metadata(999_999_999, "other-host".to_string(), now);
+            metadata.machine = mark;
+
+            metadata.heartbeat_at_ms = now + 60_000;
+            assert!(metadata_blocks_acquisition(&metadata, &local, config, now));
+            metadata.heartbeat_at_ms = now + 60_001;
+            assert!(
+                !metadata_blocks_acquisition(&metadata, &local, config, now),
+                "a heartbeat more than a minute in the future must not read as fresh"
+            );
+        }
+
+        // End to end: a future-dated cross-host lease is reclaimed immediately.
+        let (_dir, path) = test_lock_path();
+        let mut on_disk = synthetic_metadata(
+            999_999_999,
+            "other-host".to_string(),
+            now_ms().saturating_add(3_600_000),
+        );
+        on_disk.machine = Some("foreign-system".to_string());
+        write_synthetic_lock(&path, &on_disk);
+        let guard = try_acquire_once(&path)
+            .expect("future-dated foreign lease must be reclaimed without waiting for its clock");
+        assert_eq!(guard.metadata.pid, std::process::id());
+        drop(guard);
+    }
+
+    #[test]
+    fn shared_kernel_other_pid_namespace_lease_is_judged_by_heartbeat_age() {
+        let now = 50_000_000;
+        let config = LockConfig::default();
+        let local = LocalIdentity {
+            hostname: "container-name".to_string(),
+            machine: Some("linux:boot-1:40:100".to_string()),
+        };
+        // A live local PID with matching process identity must still not prove
+        // a lock from another PID namespace is alive on this one.
+        let mut metadata = current_process_metadata();
+        metadata.hostname = "container-name".to_string();
+        metadata.machine = Some("linux:boot-1:40:200".to_string());
+        metadata.heartbeat_at_ms = now - config.cross_host_stale_heartbeat_ms() - 1;
+
+        assert!(!metadata_blocks_acquisition(&metadata, &local, config, now));
+        metadata.heartbeat_at_ms = now;
+        assert!(metadata_blocks_acquisition(&metadata, &local, config, now));
+    }
+
+    #[test]
+    fn foreign_reclaim_token_ends_after_an_hour_or_unknown_time() {
+        let now = 1_700_000_000_000;
+        let local = LocalIdentity::current();
+        let (_dir, path) = test_lock_path();
+        let token_path = reclaim_token_path(&path);
+        let stale_lock = synthetic_metadata(999_999_999, local.hostname.clone(), now - 600_000);
+
+        let check = |heartbeat_at_ms: u64, machine: Option<String>, hostname: &str| {
+            let _ = fs::remove_file(&token_path);
+            let _ = fs::remove_file(&path);
+            write_synthetic_lock(&path, &stale_lock);
+            let mut token = synthetic_metadata(999_999_999, hostname.to_string(), heartbeat_at_ms);
+            token.machine = machine;
+            write_reclaim_token(&path, &token);
+            reclaim_lock_file(&path, &stale_lock, now).expect("reclaim attempt")
+        };
+
+        // A young foreign token is still authoritative, right up to one hour.
+        for heartbeat_at_ms in [
+            now - 1_000,
+            now - RECLAIM_TOKEN_FOREIGN_STALE_MS,
+            now + 60_000,
+        ] {
+            assert!(
+                matches!(
+                    check(
+                        heartbeat_at_ms,
+                        Some("foreign-system".to_string()),
+                        "foreign-name"
+                    ),
+                    ReclaimResult::Blocked(_)
+                ),
+                "young foreign token at {heartbeat_at_ms} should block"
+            );
+        }
+
+        // Past an hour, or with a timestamp from the future whose age is
+        // unknown, a left-over foreign helper no longer blocks reclamation.
+        for (heartbeat_at_ms, machine, hostname) in [
+            (
+                now - RECLAIM_TOKEN_FOREIGN_STALE_MS - 1,
+                Some("foreign-system".to_string()),
+                "foreign-name",
+            ),
+            (
+                now + 60_001,
+                Some("foreign-system".to_string()),
+                "foreign-name",
+            ),
+            (
+                now - RECLAIM_TOKEN_FOREIGN_STALE_MS - 1,
+                None,
+                "legacy-foreign",
+            ),
+            (now + 60_001, None, "legacy-foreign"),
+        ] {
+            assert!(
+                matches!(
+                    check(heartbeat_at_ms, machine, hostname),
+                    ReclaimResult::Removed
+                ),
+                "expired or unknown-age foreign token should be reaped"
+            );
+            assert!(
+                !path.exists(),
+                "stale lock must be removed once token is reaped"
+            );
+            assert!(!token_path.exists(), "reclaim token guard must clean up");
+        }
+
+        // A token from our own running system under an old hostname is local:
+        // its dead PID makes it stale at once, without waiting an hour.
+        let own_mark = local.machine.clone();
+        let old_name = format!("{}-old", local.hostname);
+        assert!(matches!(
+            check(now - 1_000, own_mark, &old_name),
+            ReclaimResult::Removed
+        ));
     }
 }

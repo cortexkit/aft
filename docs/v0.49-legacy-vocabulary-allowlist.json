@@ -4941,11 +4941,11 @@
     },
     {
       "path": "packages/opencode-plugin/src/hooks/auto-update-checker/cache.ts",
-      "line": 73,
-      "column": 37,
+      "line": 82,
+      "column": 43,
       "token": "filePath",
-      "text": "else writeFileSync(snapshot.lockfilePath, snapshot.lockfile);",
-      "location": "line 73, column 37",
+      "text": "else writeFileAtomically(snapshot.lockfilePath, snapshot.lockfile);",
+      "location": "line 82, column 43",
       "ordinal": 1,
       "class": "internal-compatibility",
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."

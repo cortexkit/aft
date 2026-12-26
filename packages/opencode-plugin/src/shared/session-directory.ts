@@ -24,6 +24,7 @@ import type { AftTransportPool } from "@cortexkit/aft-bridge";
 import { Effect } from "effect";
 
 import { sessionWarn } from "../logger.js";
+import { savedAgeMs } from "./saved-age.js";
 
 interface SessionInfo {
   directory?: string;
@@ -128,14 +129,17 @@ export async function getSessionDirectory(
   if (!sessionId) return null;
 
   const cached = cache.get(sessionId);
-  if (
-    cached &&
-    (cached.directory !== null || Date.now() - cached.recordedAt < FAILED_LOOKUP_RETRY_MS)
-  ) {
-    // Refresh LRU position
-    cache.delete(sessionId);
-    cache.set(sessionId, cached);
-    return cached.directory;
+  if (cached) {
+    const recordedAgeMs = savedAgeMs(cached.recordedAt, Date.now());
+    if (
+      cached.directory !== null ||
+      (recordedAgeMs !== null && recordedAgeMs < FAILED_LOOKUP_RETRY_MS)
+    ) {
+      // Keep most recently used entries last in the map.
+      cache.delete(sessionId);
+      cache.set(sessionId, cached);
+      return cached.directory;
+    }
   }
 
   const pending = inflight.get(sessionId);
@@ -355,9 +359,12 @@ export function getSessionDirectoryCached(
   if (!sessionId) return undefined;
   const cached = cache.get(sessionId);
   if (!cached) return undefined;
-  if (cached.directory === null && Date.now() - cached.recordedAt >= FAILED_LOOKUP_RETRY_MS) {
-    cache.delete(sessionId);
-    return undefined;
+  if (cached.directory === null) {
+    const recordedAgeMs = savedAgeMs(cached.recordedAt, Date.now());
+    if (recordedAgeMs === null || recordedAgeMs >= FAILED_LOOKUP_RETRY_MS) {
+      cache.delete(sessionId);
+      return undefined;
+    }
   }
   return cached.directory;
 }
@@ -402,7 +409,8 @@ export async function verifySessionDirectory(
 ): Promise<string | null> {
   if (!sessionId) return null;
   const hit = verifyCache.get(sessionId);
-  if (hit && Date.now() - hit.verifiedAt < VERIFY_TTL_MS) return hit.directory;
+  const verifiedAgeMs = hit ? savedAgeMs(hit.verifiedAt, Date.now()) : null;
+  if (hit && verifiedAgeMs !== null && verifiedAgeMs < VERIFY_TTL_MS) return hit.directory;
   const pending = verifyInflight.get(sessionId);
   if (pending) return pending;
   const lookup = boundedVerification(client, sessionId).finally(() => {
