@@ -65,7 +65,10 @@ A release tag builds nothing. It publishes the files of a manual run of
 `release.yml` that built, signed and tested the same source. The job
 `Find the tested build` (`scripts/release-tested-run.py`) finds that run: its
 commit is the tagged one or an ancestor with an equal Git tree, all its jobs
-succeeded, its files haven't expired, and no other run qualifies.
+succeeded, its files haven't expired, and no other run qualifies. The few files
+that only check or describe publishing may differ (`PUBLISHING_ONLY` in the
+script): they aren't part of any program or package, so a fix in them needs no
+new build.
 `scripts/release.sh` asks the same script before it creates the tag. Start such a
 run with `gh workflow run release.yml --ref <branch>`. Its files last 14 days.
 

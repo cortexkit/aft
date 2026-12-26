@@ -905,6 +905,18 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual((package / "LICENSE").read_bytes(), (ROOT / "LICENSE").read_bytes())
             result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+            # npm 11 prints a list, npm 12 an object keyed by package name. The
+            # stand-in turns this host's form into the other one.
+            stand_in = root / "stand-in/npm"
+            stand_in.parent.mkdir()
+            stand_in.write_text(f"#!{sys.executable}\n" + """import json, subprocess, sys
+packs = json.loads(subprocess.check_output([""" + repr(shutil.which("npm")) + """, *sys.argv[1:]]))
+print(json.dumps({pack["name"]: pack for pack in packs} if isinstance(packs, list) else list(packs.values())))
+""")
+            stand_in.chmod(0o755)
+            other_form = {**os.environ, "PATH": f"{stand_in.parent}{os.pathsep}{os.environ['PATH']}"}
+            result = subprocess.run(validate.split(), cwd=root, env=other_form, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
             (root / "packages/npm/win32-arm64/bin/aft-mxc-launch.exe").unlink()
             result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
             self.assertEqual(result.returncode, 1, result)

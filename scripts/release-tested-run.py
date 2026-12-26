@@ -4,11 +4,13 @@
 A tag builds nothing. It publishes the files of a manual run of release.yml that
 built, signed and tested the same source. The run was usually made on a branch
 before its merge, so its commit differs from the tag's, but both hold the same
-files. This script finds that run or says what is missing:
+files. Only the files in PUBLISHING_ONLY may differ. This script finds that run or
+says what is missing:
 
   - a manual run (workflow_dispatch) of release.yml in this repository, not in a
     fork, that finished with success;
-  - its commit is the release's commit or an ancestor, with an equal Git tree;
+  - its commit is the release's commit or an ancestor, with an equal Git tree
+    except for the files in PUBLISHING_ONLY;
   - it still has every file that publishing needs;
   - no second run meets all of this: nobody could say which one was tested;
   - its program reports the release's version.
@@ -29,6 +31,16 @@ import tempfile
 
 WORKFLOW = "release.yml"
 INSTALLER_ASSETS = Path(__file__).with_name("release-installer-assets.py")
+# Files that only check or describe publishing. They aren't part of any program or
+# package, so a fix in them doesn't need a new build and new tests by people. Never
+# add a file that a build reads, or one that prepares what is published.
+PUBLISHING_ONLY = {
+    "docs/governed-publication.md",
+    "scripts/lib/test_native_release_workflow.py",
+    "scripts/lib/test_release_tested_run.py",
+    "scripts/release-tested-run.py",
+    "scripts/validate-packages.mjs",
+}
 
 
 class Refused(Exception):
@@ -73,8 +85,9 @@ def foreign(run: dict, repo: str) -> str | None:
 
 
 def same_source(tested: str, commit: str) -> bool:
-    tree = git("rev-parse", "--verify", f"{commit}^{{tree}}")
-    return (tree is not None and git("rev-parse", "--verify", f"{tested}^{{tree}}") == tree
+    # Git refuses if this checkout lacks one of the commits.
+    changed = git("diff", "--name-only", "--no-renames", "-z", f"{tested}^{{tree}}", f"{commit}^{{tree}}")
+    return (changed is not None and {name for name in changed.split("\0") if name} <= PUBLISHING_ONLY
             and git("merge-base", "--is-ancestor", tested, commit) is not None)
 
 

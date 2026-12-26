@@ -81,6 +81,7 @@ class TestedRunTests(unittest.TestCase):
         return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True).strip()
 
     def commit(self, name: str) -> str:
+        (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
         (self.repo / name).write_text(name)
         self.git("add", ".")
         self.git("commit", "-qm", name)
@@ -144,6 +145,21 @@ class TestedRunTests(unittest.TestCase):
         self.state["runs"].clear()
         self.add_run(3, "f" * 40)
         self.assert_refused(self.ask(), "no manual run of release.yml was made")
+
+    def test_a_fix_in_a_file_that_only_checks_publishing_needs_no_new_build(self) -> None:
+        self.add_run(1)
+        self.commit("scripts/validate-packages.mjs")
+        fixed = self.commit("docs/governed-publication.md")
+        self.assert_found(self.ask(fixed), 1, self.tested)
+        # One other file beside them, or a renamed one, and the build is another.
+        for name in ("scripts/publish-crates.sh", "scripts/validate-packages.mjs.bak"):
+            with self.subTest(name=name):
+                self.git("checkout", "-q", "--detach", fixed)
+                self.assert_refused(self.ask(self.commit(name)), "no manual run of release.yml was made")
+        self.git("checkout", "-q", "--detach", fixed)
+        self.git("mv", "release", "scripts/release-tested-run.py")
+        self.git("commit", "-qm", "rename")
+        self.assert_refused(self.ask(self.git("rev-parse", "HEAD")), "no manual run of release.yml was made")
 
     def test_two_runs_of_the_source_are_both_named(self) -> None:
         self.add_run(1)
