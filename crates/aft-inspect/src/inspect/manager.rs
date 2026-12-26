@@ -23,8 +23,9 @@ use super::job::{
 use super::oxc_engine::LivenessVerdict;
 use super::oxc_engine::{
     analyze_collected_facts, analyze_file_facts, collect_facts_with_cache, normalize_input_path,
-    AnalyzeOptions, DynamicImportFact, ExportFact, FileFacts, FileId, ImportFact, OxcEngineResult,
-    OxcFactsCache, ReExportFact, FACTS_FORMAT_VERSION, OXC_PROVENANCE,
+    unanalyzed_facts, AnalyzeOptions, CollectedFacts, DynamicImportFact, ExportFact, FileFacts,
+    FileId, ImportFact, OxcEngineResult, OxcFactsCache, ReExportFact, FACTS_FORMAT_VERSION,
+    OXC_PROVENANCE,
 };
 use crate::cache_freshness::{self, FreshnessVerdict, SourceStamp};
 use crate::callgraph_store::{
@@ -37,6 +38,8 @@ use shared_flight::{builder_attempt_terminal, BuilderAttemptTerminal, DeferredRe
 
 #[cfg(test)]
 mod census_tests;
+#[cfg(test)]
+mod facts_scan_tests;
 mod reuse;
 mod shared_flight;
 #[cfg(test)]
@@ -2044,19 +2047,56 @@ impl InspectManager {
             entry_reachability: job.category == InspectCategory::DeadCode,
         };
 
-        // The cache lock covers reading per-file facts, not the graph work.
-        let collected = {
-            let mut cache = self
-                .oxc_facts_cache
-                .lock()
-                .map_err(|_| "inspect oxc facts cache lock poisoned".to_string())?;
-            let _files = self
-                .file_progress
-                .get(&job.category)
-                .map(|progress| progress.enter());
-            collect_facts_with_cache(&job.project_root, files, &options, &mut cache)
-        };
+        let collected = self.collect_oxc_facts(job, files, &options)?;
         Ok(Some(analyze_collected_facts(collected, options)))
+    }
+
+    /// What [`Self::scan_facts_with_file_progress`] needs of these files.
+    /// Unused exports stores facts that don't depend on any other file, and the
+    /// rollup analyzes every file's stored facts together, so resolving imports
+    /// and judging exports among only these files would be thrown away. Dead
+    /// code and cycles read resolved imports, so they get the full analysis.
+    fn oxc_facts_for_scan(
+        &self,
+        job: &InspectJob,
+        files: &[PathBuf],
+        force_reparse_files: &[PathBuf],
+    ) -> Result<Option<OxcEngineResult>, String> {
+        if job.category != InspectCategory::UnusedExports {
+            return self.oxc_result_for_scan(job, files, force_reparse_files);
+        }
+        self.source_scan_files
+            .fetch_add(files.len() as u64, Ordering::Relaxed);
+        let options = AnalyzeOptions {
+            force_reparse_files: force_reparse_files.to_vec(),
+            ..AnalyzeOptions::default()
+        };
+        self.collect_oxc_facts(job, files, &options)
+            .map(|collected| Some(unanalyzed_facts(collected)))
+    }
+
+    /// Reads `files`' facts. The facts cache is locked only for this, not for
+    /// the graph work that follows.
+    fn collect_oxc_facts(
+        &self,
+        job: &InspectJob,
+        files: &[PathBuf],
+        options: &AnalyzeOptions,
+    ) -> Result<CollectedFacts, String> {
+        let mut cache = self
+            .oxc_facts_cache
+            .lock()
+            .map_err(|_| "inspect oxc facts cache lock poisoned".to_string())?;
+        let _files = self
+            .file_progress
+            .get(&job.category)
+            .map(|progress| progress.enter());
+        Ok(collect_facts_with_cache(
+            &job.project_root,
+            files,
+            options,
+            &mut cache,
+        ))
     }
 
     fn scan_with_file_progress(
@@ -2072,22 +2112,35 @@ impl InspectManager {
     }
 
     /// [`Self::scan_with_file_progress`] for a scan whose files' facts are
-    /// stored and rolled up later with every other file's: dead code then
-    /// skips working out an aggregate of these files alone, which nothing
-    /// reads.
+    /// stored and rolled up later with every other file's. It skips working out
+    /// an aggregate of these files alone, which nothing reads: the aggregate it
+    /// returns is empty, except for complexity.
     fn scan_facts_with_file_progress(
         &self,
         job: &InspectJob,
         oxc: Option<&OxcEngineResult>,
     ) -> InspectResult {
-        if job.category != InspectCategory::DeadCode {
+        use super::scanners;
+
+        if job.category == InspectCategory::Complexity {
             return self.scan_with_file_progress(job, oxc);
         }
         let _files = self
             .file_progress
             .get(&job.category)
             .map(|progress| progress.enter());
-        super::scanners::dead_code::run_dead_code_facts_scan_with_oxc(job, oxc)
+        if job.category == InspectCategory::DeadCode {
+            return scanners::dead_code::run_dead_code_facts_scan_with_oxc(job, oxc);
+        }
+        let _work = aft_base::call_places::project_work(&job.project_root).enter();
+        match job.category {
+            InspectCategory::UnusedExports => {
+                scanners::unused_exports::run_unused_exports_facts_scan_with_oxc(job, oxc)
+            }
+            InspectCategory::Duplicates => scanners::duplicates::run_facts_scan(job),
+            InspectCategory::Cycles => scanners::cycles::run_cycles_facts_scan_with_oxc(job, oxc),
+            _ => run_tier2_scan(job, oxc),
+        }
     }
 
     pub fn tier2_run_with_reuse(
@@ -6768,7 +6821,7 @@ export function bannerUnused() {}
         let hook_manager = Arc::clone(&manager);
         let cache_free = Arc::new(Mutex::new(None));
         let hook_cache_free = Arc::clone(&cache_free);
-        super::super::oxc_engine::CROSS_FILE_ANALYSIS_HOOK.with(|hook| {
+        super::super::oxc_engine::FACTS_READ_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
                 let free = hook_manager.oxc_facts_cache.try_lock().is_ok();
                 *hook_cache_free.lock().unwrap() = Some(free);

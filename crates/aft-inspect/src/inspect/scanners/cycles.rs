@@ -86,6 +86,24 @@ pub(crate) fn run_cycles_scan_with_oxc(
     job: &InspectJob,
     oxc_result: Option<&OxcEngineResult>,
 ) -> InspectResult {
+    run_scan(job, oxc_result, true)
+}
+
+/// [`run_cycles_scan_with_oxc`] for a caller that keeps only each file's
+/// imports and looks for cycles later among every file's: the aggregate it
+/// returns is empty rather than worked out over these files alone.
+pub(crate) fn run_cycles_facts_scan_with_oxc(
+    job: &InspectJob,
+    oxc_result: Option<&OxcEngineResult>,
+) -> InspectResult {
+    run_scan(job, oxc_result, false)
+}
+
+fn run_scan(
+    job: &InspectJob,
+    oxc_result: Option<&OxcEngineResult>,
+    roll_up: bool,
+) -> InspectResult {
     let started = Instant::now();
     let Some(oxc_result) = oxc_result else {
         return InspectResult::failed(
@@ -137,21 +155,25 @@ pub(crate) fn run_cycles_scan_with_oxc(
     }
 
     contributions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
-    // The import graph is already resolved in `oxc_result`; building the
-    // cycle graph from it avoids a second analysis of every file's facts.
-    // The from-contributions path remains for rolling up cached contributions.
-    let honesty = contributions
-        .iter()
-        .filter_map(|contribution| CycleHonesty::deserialize(&contribution.contribution).ok())
-        .collect::<Vec<_>>();
-    let aggregate = cycles_aggregate(
-        &CycleGraph::from_oxc_result(&project_root, oxc_result),
-        honesty
+    let aggregate = if roll_up {
+        // The import graph is already resolved in `oxc_result`; building the
+        // cycle graph from it avoids a second analysis of every file's facts.
+        // The from-contributions path remains for rolling up cached contributions.
+        let honesty = contributions
             .iter()
-            .map(|item| (item.parse_errors.as_slice(), item.skipped_files.as_slice())),
-        skipped_languages(&job.scope_files),
-        Some(DRILL_DOWN_LIMIT),
-    );
+            .filter_map(|contribution| CycleHonesty::deserialize(&contribution.contribution).ok())
+            .collect::<Vec<_>>();
+        cycles_aggregate(
+            &CycleGraph::from_oxc_result(&project_root, oxc_result),
+            honesty
+                .iter()
+                .map(|item| (item.parse_errors.as_slice(), item.skipped_files.as_slice())),
+            skipped_languages(&job.scope_files),
+            Some(DRILL_DOWN_LIMIT),
+        )
+    } else {
+        json!({})
+    };
 
     let success = InspectScanSuccess {
         scanned_files: contributions
@@ -219,6 +241,8 @@ fn cycles_aggregate<'a>(
     languages_skipped: Vec<String>,
     drill_down_limit: Option<usize>,
 ) -> Value {
+    #[cfg(test)]
+    GRAPHS_SEARCHED.with(|searched| searched.set(searched.get() + 1));
     let (count, largest, cycles) = graph.cycles(drill_down_limit.unwrap_or(usize::MAX));
     let limit = drill_down_limit.unwrap_or(usize::MAX);
     let items = cycles.iter().map(CycleReport::to_value).collect::<Vec<_>>();
@@ -717,6 +741,8 @@ impl CycleGraph {
 #[cfg(test)]
 thread_local! {
     static REPORTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times this thread searched an import graph for cycles.
+    pub(crate) static GRAPHS_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn edge_rank(edge_kind: &str) -> u8 {
