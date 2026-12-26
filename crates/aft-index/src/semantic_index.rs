@@ -1860,6 +1860,7 @@ pub struct SemanticEmbeddingModel {
     dimension: Option<usize>,
     engine: SemanticEmbeddingEngine,
     synapse_default_pin: Option<SynapseIdentity>,
+    synapse_default_model: Option<String>,
     query_embedding_cache: Arc<Mutex<QueryEmbeddingCache>>,
     query_flights: Arc<QueryEmbedFlights>,
     local_query_last_ok_log: Arc<Mutex<Option<Instant>>>,
@@ -2876,6 +2877,7 @@ impl SemanticEmbeddingModel {
             dimension: None,
             engine,
             synapse_default_pin: None,
+            synapse_default_model: None,
             query_embedding_cache,
             query_flights: Arc::default(),
             local_query_last_ok_log: Arc::default(),
@@ -3274,40 +3276,6 @@ impl SemanticEmbeddingModel {
         } else {
             let budget = self.build_request_budget(texts.len());
             self.embed_texts(texts, EmbeddingRequestPolicy::Build(budget))
-        }
-    }
-
-    /// A handle that embeds queries with this model's backend, query cache and
-    /// in-flight queries, so a caller can let go of the mutex that holds this
-    /// model before the backend round trip. A query whose vector is cached
-    /// then never waits behind another query's round trip.
-    ///
-    /// The handle shares what must stay single: the query cache, the
-    /// texts being embedded, the local query worker (whose calls still take
-    /// turns) and the Synapse client (whose calls take turns on its mutex).
-    /// An HTTP backend's calls run side by side, each with its own budget.
-    /// What a query learns about the backend (its dimension) stays on the
-    /// handle until [`Self::adopt_query_dimension`] copies it back.
-    pub fn share_for_query(&mut self) -> Self {
-        self.log_query_instruction_once();
-        Self {
-            backend: self.backend,
-            model: self.model.clone(),
-            base_url: self.base_url.clone(),
-            timeout_ms: self.timeout_ms,
-            max_batch_size: self.max_batch_size,
-            adaptive_build_batch_size: self.adaptive_build_batch_size,
-            successful_build_batches_at_size: self.successful_build_batches_at_size,
-            per_item_ema_ms: self.per_item_ema_ms,
-            dimension: self.dimension,
-            engine: self.engine.share(),
-            synapse_default_pin: self.synapse_default_pin.clone(),
-            query_embedding_cache: Arc::clone(&self.query_embedding_cache),
-            query_flights: Arc::clone(&self.query_flights),
-            local_query_last_ok_log: Arc::clone(&self.local_query_last_ok_log),
-            query_instruction: self.query_instruction.clone(),
-            query_instruction_logged: true,
-            query_instruction_root: self.query_instruction_root.clone(),
         }
     }
 
