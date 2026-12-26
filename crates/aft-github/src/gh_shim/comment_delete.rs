@@ -25,10 +25,10 @@ pub(super) const PULL_COMMENT_GLOB: &str = "/repos/*/*/pulls/comments/*";
 pub(super) const GLOBS: &[&str] = &[ISSUE_COMMENT_GLOB, PULL_COMMENT_GLOB];
 const HOST: &str = "github.com";
 
-/// Sentence for a deletion whose outcome nobody can determine. The saved text
-/// itself is printed as JSON on standard output beside the exit status.
+/// The refusal of a deletion whose outcome nobody knows. When the reply has the
+/// saved comment, it goes to standard output as JSON beside this sentence.
 pub(super) const OUTCOME_UNKNOWN_TEXT: &str =
-    "nobody knows whether the comment is gone (the bot's deletion did not finish with a known result); the saved comment text is printed on stdout. Check GitHub before deleting again.";
+    "nobody knows whether the comment is gone, because GitHub's answer never came. Look at the comment on GitHub before you delete again.";
 
 /// Whether this is the tuple of one of the two comment DELETE rules.
 pub(super) fn is_api(tuple: &str) -> bool {
@@ -214,7 +214,7 @@ pub(super) fn confirmation(result: &Value, request: &Value) -> Option<String> {
     Some(format!(
         "{}\n",
         json!({
-            "deleted": result.get("deleted").cloned().unwrap_or(Value::Bool(true)),
+            "deleted": result.get("deleted").cloned().unwrap_or(Value::Null),
             "comment": result.get("comment").cloned().unwrap_or(Value::Null),
         })
     ))
