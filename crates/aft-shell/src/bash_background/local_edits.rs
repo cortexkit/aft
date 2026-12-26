@@ -1,53 +1,107 @@
 //! Local versions of `return_paths` files that changed while the job ran.
 //!
-//! The runner's copy is built from the files as they were submitted. Its copy
-//! still replaces the local file, as `return_paths` promises, but a version
-//! written here in the meantime goes to the chat's undo history first.
+//! The build server works on a copy of the project, so a file it returns
+//! contains nothing of what was written here since that copy was taken. Such a
+//! local file stays as it is, and the returned one is written beside it.
 
-use crate::backup::namespace::{managed_head_of_task, AgentHistory, EnterError, Namespace};
-use crate::backup::{with_request_harness, BackupStore};
-use crate::bash_background::registry::{BgTask, BgTaskRegistry};
 use serde::{Deserialize, Serialize};
-use std::cell::OnceCell;
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::Arc;
-use subc_protocol::scope::ScopeStamp;
+use std::time::{Duration, UNIX_EPOCH};
+
+/// Bound the amount read before submitting a job, for each file and in total.
+const CHECKSUM_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const JOB_CHECKSUM_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// What tells one version of a file from another without reading it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct FileStamp {
+struct Version {
     size: u64,
     modified_s: i64,
     modified_ns: i64,
     inode: u64,
 }
 
-/// What a returned file did to a local version newer than the submitted one.
+/// A file as it was when its job was submitted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FileStamp {
+    #[serde(flatten)]
+    version: Version,
+    /// Of its content. A branch switch and back, or a build, can write the same
+    /// text again, which gives the file a new time and number. Absent for a file
+    /// over the per-file or job budget, one that can't be read, and in records
+    /// of an older AFT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checksum: Option<String>,
+}
+
+/// What a returned file did to a newer local version. Only read: AFT 0.75.0 and
+/// earlier replaced that version, and their saved reports still say so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[doc(hidden)]
 pub enum ReplacedVersion {
     /// It is in the chat's undo history.
     Saved,
-    /// Undo history is off, or the file is one it doesn't keep.
+    /// Undo history was off, or the file is one it doesn't keep.
     NotSaved,
 }
 
 /// Each requested file as it is now; `None` for one that doesn't exist.
 pub(crate) fn stamp_paths(workdir: &Path, paths: &[String]) -> Vec<Option<FileStamp>> {
+    let mut budget = JOB_CHECKSUM_MAX_BYTES;
     paths
         .iter()
-        .map(|path| stamp(&workdir.join(path)))
+        .map(|path| {
+            let path = workdir.join(path);
+            version(&path).map(|version| FileStamp {
+                version,
+                checksum: checksum(&path, version, &mut budget),
+            })
+        })
         .collect()
 }
 
+/// Read no more than the stamped size, even if the file grows during the read.
+fn checksum(path: &Path, expected: Version, budget: &mut u64) -> Option<String> {
+    if expected.size > CHECKSUM_MAX_BYTES.min(*budget) {
+        return None;
+    }
+    let expected_file = |metadata: fs::Metadata| {
+        (metadata.is_file() && metadata.len() == expected.size).then_some(())
+    };
+    expected_file(fs::symlink_metadata(path).ok()?)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // Another program can put a link or a pipe at this path after the check
+    // above. Don't follow the one, and don't wait for a writer of the other.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    );
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    let file = options.open(path).ok()?;
+    expected_file(file.metadata().ok()?)?;
+    let mut input = file.take(expected.size);
+    let mut hasher = blake3::Hasher::new();
+    let result = hasher.update_reader(&mut input);
+    *budget -= expected.size - input.limit();
+    result.ok()?;
+    (input.limit() == 0 && version(path) == Some(expected))
+        .then(|| hasher.finalize().to_hex().to_string())
+}
+
 #[cfg(unix)]
-fn stamp(path: &Path) -> Option<FileStamp> {
+fn version(path: &Path) -> Option<Version> {
     use std::os::unix::fs::MetadataExt;
     let metadata = fs::symlink_metadata(path).ok()?;
-    Some(FileStamp {
+    Some(Version {
         size: metadata.size(),
         modified_s: metadata.mtime(),
         modified_ns: metadata.mtime_nsec(),
@@ -56,14 +110,14 @@ fn stamp(path: &Path) -> Option<FileStamp> {
 }
 
 #[cfg(windows)]
-fn stamp(path: &Path) -> Option<FileStamp> {
+fn version(path: &Path) -> Option<Version> {
     use crate::file_identity::{symlink_metadata, FileIdentity};
     use std::os::windows::fs::MetadataExt;
     /// Windows counts file times in steps of 100 ns.
     const STEPS_PER_SECOND: u64 = 10_000_000;
     let (metadata, identity) = symlink_metadata(path).ok()?;
     let written = metadata.last_write_time();
-    Some(FileStamp {
+    Some(Version {
         size: metadata.file_size(),
         modified_s: (written / STEPS_PER_SECOND) as i64,
         modified_ns: (written % STEPS_PER_SECOND * 100) as i64,
@@ -74,128 +128,48 @@ fn stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
-/// Saves a task's newer local versions to the undo history its chat reads.
+/// Tells which local files are newer than those in the job's copy.
 pub(crate) struct LocalEdits {
     /// The requested files at submission, in request order. Empty for a
     /// task submitted before AFT recorded them.
     pub(crate) submitted: Vec<Option<FileStamp>>,
-    pub(crate) store: Option<Arc<parking_lot::Mutex<BackupStore>>>,
-    pub(crate) session: String,
-    pub(crate) harness: String,
-    /// Shared by all files of the job, so one undo restores them together.
-    pub(crate) operation: String,
-    /// The scope the daemon stamped the task with at launch. It names a
-    /// managed head's agent even after a restart or a move to another
-    /// harness.
-    pub(crate) scope: Option<ScopeStamp>,
-    pub(crate) history: OnceCell<Result<Option<TaskHistory>, String>>,
-}
-
-/// A managed head's undo history, held until the job's files are placed.
-/// One opening serves them all, so a busy lock is waited for once.
-pub(crate) struct TaskHistory {
-    native: Namespace,
-    agent: AgentHistory,
-}
-
-/// A newer local version about to be replaced.
-pub(crate) struct Replacing {
-    pub(crate) version: ReplacedVersion,
-    backup_id: Option<String>,
+    /// When the task started, in Unix milliseconds.
+    pub(crate) started_at_ms: u64,
 }
 
 impl LocalEdits {
-    fn open_history(
-        &self,
-        store: &parking_lot::Mutex<BackupStore>,
-    ) -> Result<Option<TaskHistory>, String> {
-        let Some((native, agent)) = self
-            .scope
-            .as_ref()
-            .and_then(|scope| managed_head_of_task(&self.harness, &self.session, scope))
-        else {
-            return Ok(None);
+    /// Whether the file at `path`, the requested one at `index`, exists and was
+    /// written after the job's copy was taken. When that can't be found out,
+    /// it counts as newer: the returned file can be made again, this one can't.
+    pub(crate) fn is_newer(&self, index: usize, path: &Path) -> bool {
+        let metadata = match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+            Ok(metadata) => metadata,
         };
-        let storage = store.lock().agent_history_storage();
-        let opened = storage
-            .ok_or_else(|| EnterError::Unavailable("missing aft.db".into()))
-            .and_then(|(root, db)| AgentHistory::for_task(&root, &db, &native, agent));
-        match opened {
-            Ok(agent) => Ok(Some(TaskHistory { native, agent })),
-            Err(EnterError::Stale) => Err("this session now belongs to another agent".into()),
-            Err(EnterError::Unavailable(detail)) => {
-                crate::slog_warn!("could not open agent undo history: {detail}");
-                Err("undo history is unavailable".into())
-            }
+        match self.submitted.get(index) {
+            Some(submitted) => !submitted
+                .as_ref()
+                .is_some_and(|submitted| submitted.is_still_at(path)),
+            None => metadata.modified().map_or(true, |modified| {
+                modified > UNIX_EPOCH + Duration::from_millis(self.started_at_ms)
+            }),
         }
     }
+}
 
-    fn in_history<R>(
-        &self,
-        store: &parking_lot::Mutex<BackupStore>,
-        run: impl FnOnce(&mut BackupStore) -> R,
-    ) -> Result<R, String> {
-        let history = self.history.get_or_init(|| self.open_history(store));
-        let run = || run(&mut store.lock());
-        Ok(match history.as_ref().map_err(String::clone)? {
-            Some(history) => history.agent.run(&history.native, false, run),
-            None => with_request_harness(&self.harness, run),
-        })
-    }
-
-    /// Save the file at `path` when it is not the submitted version and
-    /// differs from the copy about to replace it. An error means it could
-    /// not be saved and must not be replaced.
-    pub(crate) fn before_replace(
-        &self,
-        index: usize,
-        path: &Path,
-        returned: &fs::File,
-    ) -> Result<Option<Replacing>, String> {
-        let Some(submitted) = self.submitted.get(index) else {
-            return Ok(None);
+impl FileStamp {
+    /// Whether the file at `path` still has the submitted content.
+    fn is_still_at(&self, path: &Path) -> bool {
+        let Some(now) = version(path) else {
+            return false;
         };
-        let now = stamp(path);
-        if now.is_none() || now == *submitted || same_bytes(path, returned).unwrap_or(false) {
-            return Ok(None);
-        }
-        let backup_id = match &self.store {
-            None => None,
-            Some(store) => self
-                .in_history(store, |store| {
-                    store
-                        .snapshot_for_background_write(
-                            &self.session,
-                            path,
-                            "replaced by the build server's copy (return_paths)",
-                            &self.operation,
-                        )
-                        .map_err(|error| error.to_string())
-                })
-                .and_then(|saved| saved)
-                .map_err(|error| {
-                    format!("a newer local version could not be saved for undo: {error}")
-                })?,
-        };
-        Ok(Some(Replacing {
-            version: if backup_id.is_some() {
-                ReplacedVersion::Saved
-            } else {
-                ReplacedVersion::NotSaved
-            },
-            backup_id,
-        }))
-    }
-
-    /// Record what replaced the saved version, so that undo can tell the
-    /// returned copy from a later change.
-    pub(crate) fn after_replace(&self, path: &Path, replacing: &Replacing) {
-        if let (Some(store), Some(id)) = (&self.store, &replacing.backup_id) {
-            // The history that saved the version is still open.
-            let _ = self.in_history(store, |store| {
-                store.finish_background_write(&self.session, path, id);
-            });
-        }
+        now == self.version
+            || (now.size == self.version.size
+                && self.checksum.as_ref().is_some_and(|submitted| {
+                    let mut budget = CHECKSUM_MAX_BYTES;
+                    checksum(path, now, &mut budget).as_ref() == Some(submitted)
+                }))
     }
 }
 
@@ -211,7 +185,8 @@ fn read_exact_at(mut file: &fs::File, bytes: &mut [u8], offset: u64) -> io::Resu
     file.read_exact(bytes)
 }
 
-fn same_bytes(path: &Path, returned: &fs::File) -> io::Result<bool> {
+/// Whether the file at `path` has the same bytes as the returned one.
+pub(crate) fn same_bytes(path: &Path, returned: &fs::File) -> io::Result<bool> {
     let mut local = fs::File::open(path)?;
     if local.metadata()?.len() != returned.metadata()?.len() {
         return Ok(false);
@@ -232,41 +207,29 @@ fn same_bytes(path: &Path, returned: &fs::File) -> io::Result<bool> {
     }
 }
 
-impl BgTaskRegistry {
-    /// The undo history of the project this registry belongs to.
-    pub fn set_undo_store(&self, store: Arc<parking_lot::Mutex<BackupStore>>) {
-        *self
-            .inner
-            .undo_store
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub(crate) fn local_edits(
-        &self,
-        task: &BgTask,
-        submitted: Vec<Option<FileStamp>>,
-    ) -> LocalEdits {
-        let (harness, scope) = task.lock_state().map_or_else(
-            |_| Default::default(),
-            |state| {
-                let metadata = &state.metadata;
-                (metadata.harness.clone(), metadata.scope.clone())
-            },
-        );
-        LocalEdits {
-            submitted,
-            store: self
-                .inner
-                .undo_store
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-            session: task.session_id.clone(),
-            harness: harness.unwrap_or_default(),
-            operation: crate::backup::new_op_id(),
-            scope,
-            history: OnceCell::new(),
+    #[test]
+    fn stamps_skip_files_that_would_exceed_either_checksum_budget() {
+        const MIB: u64 = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..6).map(|i| format!("file-{i}")).collect();
+        for (path, size) in
+            paths
+                .iter()
+                .zip([64 * MIB + 1, 64 * MIB, 64 * MIB, 64 * MIB, 64 * MIB, 1])
+        {
+            fs::File::create(dir.path().join(path))
+                .unwrap()
+                .set_len(size)
+                .unwrap();
         }
+        let checksummed: Vec<_> = stamp_paths(dir.path(), &paths)
+            .into_iter()
+            .map(|stamp| stamp.unwrap().checksum.is_some())
+            .collect();
+        assert_eq!(checksummed, [false, true, true, true, true, false]);
     }
 }

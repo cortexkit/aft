@@ -11,6 +11,11 @@ name: Tests
 # release-ci-gate.sh finds such a successful Tests run for the exact tagged
 # commit and verifies every required job succeeded in that run.
 #
+# A push to main whose files a green train run already tested skips the heavy
+# jobs. They report as skipped, as on pull requests, and the release gate looks
+# their results up in the train's run. scripts/lib/train_result.py decides; when
+# anything is unclear, everything runs.
+#
 # IMPORTANT: any change to bridge transport, bash spawning, ONNX install,
 # locking, or platform-conditional code paths SHOULD touch the matching
 # integration test or e2e scenario in `_e2e-suite.yml`. The Linux harness has
@@ -135,6 +140,31 @@ jobs:
           done
           node scripts/release-gate-v049.mjs --check-inputs
 
+  # The jobs below wait for this one only on a push to main: elsewhere it is
+  # skipped at once, and `!cancelled()` lets them start.
+  train-result:
+    name: Look for a train run of the same files
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Without an answer everything runs, so a fault here must not turn main red.
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run_id: ${{ steps.find.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Compare this commit's files with the green trains
+        id: find
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/lib/train_result.py find "$GITHUB_SHA" "$GITHUB_REPOSITORY"
+
   # A new dependency can carry a license that the release refuses. Find that in
   # the pull request, not while packaging. It has its own job because the action
   # switches the job's Python version.
@@ -230,37 +260,45 @@ jobs:
         run: bun run --cwd packages/aft-bridge build
       - name: Bun typecheck
         run: bun run typecheck
+      # The suites are independent and mostly wait for processes they start.
+      # The longest come first, so that none of them runs on alone at the end.
       - name: Source and workflow guards
         run: |
           python3 --version
-          python3 scripts/test-ci-rust-quality.py
+          python3 scripts/ci-run-parallel.py --jobs 4 <<'COMMANDS'
+          bash scripts/land-pr.test.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
+          bash scripts/train-push.test.sh
+          python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
+          python3 scripts/test-ci-rust-quality.py
           python3 -m unittest discover -s scripts/lib -p test_module_page.py -v
           python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/telemetry -p test_mac_cost_gate.py -v
-          python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_windows_probes.py -v
+          python3 -m unittest discover -s scripts/lib -p test_legacy_ci_gate.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_storm_inventory.py -v
           python3 -m unittest discover -s scripts/lib -p test_cache_write_policy.py -v
+          python3 -m unittest discover -s scripts/lib -p test_rust_test_shards.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_deps_cache.py -v
+          python3 -m unittest discover -s scripts/lib -p test_train_result.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_artifact.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_release_tested_run.py -v
           python3 -m unittest discover -s scripts/lib -p test_release_macos_app.py -v
           python3 -m unittest discover -s scripts/lib -p test_crates_publication.py -v
-          python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_pr_search_descriptor.py -v
           python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
           python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
           python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
-          bash scripts/train-push.test.sh
-          bash scripts/land-pr.test.sh
           bash scripts/release-ci-gate.test.sh
           bash scripts/lib/card-source-gate.test.sh
           bash scripts/lib/card-declaration.test.sh
           bash scripts/lib/ci-build-provenance.test.sh
+          python3 -m unittest discover -s scripts/lib -p test_ci_run_parallel.py -v
+          COMMANDS
       - name: Validate publication shapes and release notes
         run: |
           node scripts/validate-packages.mjs
@@ -272,32 +310,37 @@ jobs:
   # ---------------------------------------------------------------------------
   unit:
     name: Unit
+    needs: train-result
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/_unit-suite.yml
     permissions:
       contents: read
       actions: read
     with:
+      reuse_train: ${{ needs.train-result.outputs.run_id != '' }}
       storm_profile_probe: ${{ github.event_name == 'workflow_dispatch' && inputs.storm_profile_probe == true }}
       soak_lane: ${{ inputs.soak_lane || '' }}
       cache_write: ${{ toJSON(inputs.cache_write) != 'false' }}
 
   unit-windows-arm64:
     name: Windows arm64
-    if: ${{ github.event_name != 'pull_request' }}
+    needs: train-result
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     uses: ./.github/workflows/_unit-suite.yml
     permissions:
       contents: read
       actions: read
     with:
       windows_arm64_only: true
+      reuse_train: ${{ needs.train-result.outputs.run_id != '' }}
       soak_lane: ${{ inputs.soak_lane || '' }}
       cache_write: ${{ toJSON(inputs.cache_write) != 'false' }}
 
   unit-windows-libtest:
     # Keep the configured check name when joining both reusable calls.
     name: Unit / Cargo libtest + watcher (Windows)
-    if: ${{ always() && github.event_name != 'pull_request' }}
-    needs: [unit, unit-windows-arm64]
+    if: ${{ always() && github.event_name != 'pull_request' && needs.train-result.outputs.run_id == '' }}
+    needs: [train-result, unit, unit-windows-arm64]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -321,12 +364,14 @@ jobs:
 
   sandbox-acceptance:
     name: Sandbox acceptance
-    if: ${{ github.event_name != 'pull_request' }}
+    needs: train-result
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.train-result.outputs.run_id == '' }}
     uses: ./.github/workflows/sandbox-acceptance.yml
 
   unit-linux-task-scopes:
     name: Linux background task scopes (systemd user manager)
-    if: ${{ github.event_name != 'pull_request' }}
+    needs: train-result
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.train-result.outputs.run_id == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -371,6 +416,8 @@ jobs:
   # ---------------------------------------------------------------------------
   e2e:
     name: E2E
+    needs: train-result
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/_e2e-suite.yml
     # The nested e2e-opencode2-linux job reads its own emitted check context
     # (actions/checks read); a called workflow may not exceed the caller's grant.
@@ -380,12 +427,14 @@ jobs:
       checks: read
     with:
       cargo_profile: stage
+      reuse_train: ${{ needs.train-result.outputs.run_id != '' }}
       soak_lane: ${{ inputs.soak_lane || '' }}
       cache_write: ${{ toJSON(inputs.cache_write) != 'false' }}
 
   search-quality-binary:
     name: Search quality binary (Linux x64)
-    if: ${{ github.event_name != 'pull_request' }}
+    needs: train-result
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.train-result.outputs.run_id == '' }}
     # The gate rebuilds from source if artifact production is unavailable.
     continue-on-error: true
     runs-on: ubuntu-22.04
@@ -427,11 +476,24 @@ jobs:
           path: target/ci-storm/aft
           if-no-files-found: error
           retention-days: 1
+      # Upload first so a compatibility failure does not make the search gate
+      # rebuild an executable that this job already built.
+      - name: Check standalone upgrade from the previous public release
+        if: github.event_name != 'pull_request'
+        id: step-from-release
+        run: |
+          tag="v$(node -p 'require("./packages/aft-bridge/package.json").version')"
+          python3 scripts/lib/previous_public_release.py --candidate "$tag" --target linux-x64 "$RUNNER_TEMP/aft-previous"
+      - name: Verify compatibility with the search-quality binary
+        if: steps.step-from-release.outcome == 'success' && steps.step-from-release.outputs.program != ''
+        env:
+          OLD_PROGRAM: ${{ steps.step-from-release.outputs.program }}
+        run: python3 scripts/step-from-release.py "$OLD_PROGRAM" target/ci-storm/aft target/step-from-public-release
 
   search-quality-gate:
     name: search-quality-gate
-    needs: search-quality-binary
-    if: ${{ !cancelled() }}
+    needs: [train-result, search-quality-binary]
+    if: ${{ !cancelled() && needs.train-result.outputs.run_id == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:

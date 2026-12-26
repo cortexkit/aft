@@ -120,6 +120,13 @@ pub(super) fn publish(file: &Publication<'_>, record: &mut Recorder<'_>) -> io::
         copy_staged(&mut source, &mut out)?;
         aft_store::sync::sync_all(&out, &temp)?;
         before_publish_for_test(&temp)?;
+        file.check_local_file()?;
+        if file.only_new {
+            // A link, unlike a rename, fails when a file has that name
+            // already. The temp name is removed below.
+            fs::hard_link(&temp, &destination)?;
+            return Ok(written);
+        }
         if !file.replaces {
             crate::fs_lock::rename_over(&temp, &destination)?;
             return Ok(written);
@@ -139,7 +146,13 @@ pub(super) fn publish(file: &Publication<'_>, record: &mut Recorder<'_>) -> io::
             .flatten()
             .is_some_and(|entry| entry.same_file(&written))
     {
-        let _ = file.directory.repair_remove_file(file.staged_name);
+        let _ = if file.only_new && published.is_ok() {
+            // The file has two names now, and the removal below refuses such
+            // a file. The open folder keeps this path from leading elsewhere.
+            fs::remove_file(&temp)
+        } else {
+            file.directory.repair_remove_file(file.staged_name)
+        };
     }
     published
 }

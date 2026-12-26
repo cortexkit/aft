@@ -238,20 +238,24 @@ maybeDescribe("e2e read command", () => {
     expect(binary.title).toBe("binary.bin");
   });
 
-  test("hoisted read tool refuses an inverted range by name instead of returning nothing", async () => {
+  test("hoisted read tool takes an end line before the start line as a count", async () => {
     // Models that fill every declared property send inverted ranges like
-    // this one (startLine 12, endLine 4). It must be refused by name, not
-    // returned as an empty success.
+    // this one (startLine 12, endLine 4). They mean that many lines.
     const h = await harness();
-    await expect(
-      executeReadTool(h, {
-        filePath: "sample.ts",
-        startLine: 12,
-        endLine: 4,
-        offset: 12,
-        limit: 70,
-      }),
-    ).rejects.toThrow("invalid_range: startLine 12 is after endLine 4");
+    const counted = await executeReadTool(h, {
+      filePath: "sample.ts",
+      startLine: 12,
+      endLine: 4,
+      offset: 12,
+      limit: 70,
+    });
+    expect(withoutTrailingStatusBar(counted.output, "\n")).toBe(
+      `endLine 4 is before startLine 12, so these are 4 lines from line 12.\n${lineNumberRangeText(
+        await readTextFile(h.path("sample.ts")),
+        12,
+        15,
+      )}`,
+    );
 
     // Zero placeholders next to a real offset/limit still page correctly.
     const paged = await executeReadTool(h, {

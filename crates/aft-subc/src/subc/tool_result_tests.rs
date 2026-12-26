@@ -2420,7 +2420,16 @@ fn tool_result_fixtures_release_descriptors() {
             let current: usize = settled_fixture_descriptor_targets().values().sum();
             println!("FD_CENSUS {name} round={round} before={prior} after={current}");
         }
-        let final_targets = settled_fixture_descriptor_targets();
+        // A bind starts work that asks the network (language server versions)
+        // and keeps its project open until that ends. Only what stays after
+        // that is a leak.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut final_targets = settled_fixture_descriptor_targets();
+        while final_targets.values().sum::<usize>() > before && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(100));
+            final_targets = settled_fixture_descriptor_targets();
+        }
         let after: usize = final_targets.values().sum();
         let retained: Vec<_> = final_targets
             .iter()

@@ -1,4 +1,5 @@
 use std::fs::{self, OpenOptions};
+use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +10,7 @@ use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, LOCATION, USER_AGENT};
 use reqwest::{Client, Response, StatusCode, Url};
 use tempfile::TempDir;
+use tokio::time;
 
 use crate::cache_paths::CachePaths;
 use crate::digest::{sidecar_path, DigestCache};
@@ -36,7 +38,11 @@ const ALLOWED_HOSTS: &[&str] = &[
 ];
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const TAG_TIMEOUT: Duration = Duration::from_secs(15);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const DOWNLOAD_START: Duration = Duration::from_secs(120);
+// An archive is up to 120 MB and a retry starts from zero, so a slow download
+// may go on for as long as data arrives. The total ends one that never would.
+const DOWNLOAD_STALL: Duration = Duration::from_secs(60);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_REDIRECTS: usize = 5;
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -199,7 +205,10 @@ impl GithubInstaller {
         }
         let url = Url::parse(&asset.url).map_err(invalid)?;
         bounded(DOWNLOAD_TIMEOUT, cancelled, async {
-            let mut response = successful(self.get(url, false).await?)?;
+            // Redirects and headers share the first byte's deadline.
+            let start_deadline = time::Instant::now() + DOWNLOAD_START;
+            let mut response =
+                successful(advancing(start_deadline, DOWNLOAD_START, self.get(url, false)).await?)?;
             let content_length = response.headers().get(CONTENT_LENGTH);
             if content_length
                 .and_then(|value| value.to_str().ok())
@@ -224,7 +233,24 @@ impl GithubInstaller {
             // file open when a timeout or cancellation drops this future.
             let mut file = handle;
             let mut received = 0;
-            while let Some(bytes) = response.chunk().await.map_err(http_error)? {
+            loop {
+                let (deadline, limit) = if received == 0 {
+                    (start_deadline, DOWNLOAD_START)
+                } else {
+                    (time::Instant::now() + DOWNLOAD_STALL, DOWNLOAD_STALL)
+                };
+                let Some(bytes) = advancing(deadline, limit, async {
+                    loop {
+                        let chunk = response.chunk().await.map_err(http_error)?;
+                        if chunk.as_ref().is_none_or(|bytes| !bytes.is_empty()) {
+                            return Ok(chunk);
+                        }
+                    }
+                })
+                .await?
+                else {
+                    break;
+                };
                 received += bytes.len() as u64;
                 if received > MAX_DOWNLOAD_BYTES {
                     return Err(invalid("streamed GitHub asset exceeds 256 MiB"));
@@ -646,6 +672,7 @@ impl Prepare {
             let extracted = root.path().join("extracted");
             fs::create_dir(&extracted)?;
             extract::extract(&self.archive.0, self.kind, &extracted, cancelled)?;
+            extract::unwrap_single_folder(&extracted, &self.relative_binary)?;
             let binary = extracted.join(&self.relative_binary);
             if !fs::symlink_metadata(&binary).is_ok_and(|meta| meta.file_type().is_file()) {
                 return Err(invalid("staged archive lacks its executable"));
@@ -848,6 +875,20 @@ fn check_url(url: &Url) -> io::Result<()> {
         return Err(invalid("URL host is not in the GitHub allowlist"));
     }
     Ok(())
+}
+
+/// One wait for the download server. The caller's limit covers all of them.
+async fn advancing<T>(
+    deadline: time::Instant,
+    limit: Duration,
+    step: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    time::timeout_at(deadline, step).await.unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("download received no data for {} s", limit.as_secs()),
+        ))
+    })
 }
 
 fn successful(response: Response) -> io::Result<Response> {

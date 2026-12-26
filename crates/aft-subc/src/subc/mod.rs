@@ -97,12 +97,18 @@ mod bash_selector_tests;
 mod codemode;
 mod codemode_owners;
 mod consent;
+#[cfg(test)]
+pub(crate) fn build_manifest_for_test() -> subc_protocol::manifest::ModuleManifest {
+    manifest::build_manifest_for_host(true)
+}
+#[cfg(test)]
+pub(crate) use consent::presence::CapabilityFuture;
 pub(crate) use consent::{ConsentCall, ConsentError, ConsentFuture, ConsentTransport};
+#[cfg(test)]
+pub(crate) use secret_consent::install_subc_transport as install_secret_transport;
 #[cfg(any(test, feature = "test-hooks"))]
 mod consent_fixtures;
 mod deferred_reply;
-#[cfg(test)]
-mod return_undo_tests;
 #[cfg(test)]
 use deferred_reply::deliver_resolved_subc_response;
 #[cfg(all(test, unix))]
@@ -224,10 +230,12 @@ mod wire;
 mod work_step;
 use self::reader::spawn_reader_task;
 
+#[cfg(test)]
+use self::health::build_health_report;
 use self::health::{
-    build_health_report, route_bind_deadline_refusal, warn_slow_pending_binds,
-    warn_slow_running_interactive_jobs, DeferredBashWaitGuard, DispatchPathMetrics,
-    HealthRollupCache, HealthRollupWorker, ReapBlockerCensus, ResponseTaskGuard, UnboundRetention,
+    route_bind_deadline_refusal, warn_slow_pending_binds, warn_slow_running_interactive_jobs,
+    DeferredBashWaitGuard, DispatchPathMetrics, HealthRollupCache, HealthRollupWorker,
+    ReapBlockerCensus, ResponseTaskGuard, UnboundRetention,
 };
 pub(crate) use self::manifest::is_subc_native_plumbing_tool;
 use self::manifest::{
@@ -281,8 +289,7 @@ pub use registration::AdoptedRegistration;
 mod management_wait;
 
 #[cfg(test)]
-#[path = "../../../aft/tests/helpers/fake_lsp.rs"]
-mod fake_lsp;
+use crate::fake_lsp_test_helper as fake_lsp;
 
 mod active_calls;
 #[cfg(test)]

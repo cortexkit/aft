@@ -10,9 +10,9 @@
 //! - its checkout has recorded no edit and no refresh has applied anything
 //!   to it for [`ENGINE_IDLE`];
 //! - the engines of every checkout of the data layer together hold more
-//!   than [`ENGINE_BUDGET`], counted as the memory census counts them: then
-//!   the engines whose checkouts were used least recently go first, never
-//!   one a refresh is using;
+//!   than [`ENGINE_BUDGET`], counted as the memory census counts them, what
+//!   several engines share once: then the engines whose checkouts were used
+//!   least recently go first, never one a refresh is using;
 //! - its checkout is unbound, which drops its slot.
 
 use std::path::PathBuf;
@@ -35,13 +35,12 @@ thread_local! {
 pub(super) const ENGINE_IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// How many bytes the engines of one data layer may hold together before
-/// the least recently used idle ones go. Measured as the budget counts
-/// them: on AFT's own checkout (about 9,500 parsed files) an engine holds
-/// about 65 MiB once its changes are published, most of it the surfaces of
-/// the files it bound, and about 90 MiB while an edit that resolved 518
-/// files again waits to be published. A gibibyte keeps the engines of about
-/// ten worktrees refreshing at once without letting any go.
-pub(super) const ENGINE_BUDGET: u64 = 1 << 30;
+/// the least recently used idle ones go: what each holds alone, and once what
+/// they share (see [`crate::data_layer::shared_files`]). When every engine was
+/// charged for the shared part too, a budget of 1 GiB held 14 engines of AFT's
+/// own checkout, which really took 587 MiB. The figures are real bytes now, so
+/// this limit keeps the engines within the memory they took then.
+pub(super) const ENGINE_BUDGET: u64 = 576 << 20;
 
 /// How old an engine's measured bytes may be before a refresh measures it
 /// again. Walking a large engine takes tens of milliseconds, a few percent
@@ -92,7 +91,7 @@ pub(super) struct EngineSlot {
     /// When the checkout last recorded an edit, or a refresh applied
     /// something to its engine, in milliseconds since the keeper started.
     used_ms: AtomicU64,
-    /// The engine's bytes when it was last measured (see
+    /// The bytes the engine alone held when it was last measured (see
     /// [`EngineKeeper::kept`]).
     bytes: AtomicU64,
     /// When they were measured, in milliseconds since the keeper started;
@@ -121,6 +120,7 @@ impl Drop for EngineSlot {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if engine.take().is_some() {
+            crate::data_layer::shared_files::sweep();
             let bytes = *self.bytes.get_mut();
             log_release(
                 &self.root,
@@ -150,25 +150,23 @@ impl EngineSlot {
         self.starts.load(Ordering::Acquire)
     }
 
-    /// Lets the engine go for `reason`, unless a refresh holds it now; true
-    /// when one went.
-    fn release(&self, reason: Release, why: &str) -> bool {
+    /// Lets the engine go for `reason`, unless a refresh holds it now. When
+    /// one went, the bytes of what the others share, counted after it.
+    fn release(&self, reason: Release, why: &str) -> Option<u64> {
         self.release_with(reason, why, || {})
     }
 
-    fn release_with(&self, reason: Release, why: &str, after_unlock: impl FnOnce()) -> bool {
+    fn release_with(&self, reason: Release, why: &str, after_unlock: impl FnOnce()) -> Option<u64> {
         #[cfg(any(test, feature = "test-support"))]
         let Some(keeper_access) = self.keeper_access.try_read() else {
-            return false;
+            return None;
         };
         let mut engine = match self.engine.try_lock() {
             Ok(engine) => engine,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::WouldBlock) => return None,
         };
-        let Some(released) = engine.take() else {
-            return false;
-        };
+        let released = engine.take()?;
         // A census that can lock the empty slot must also see its new
         // accounting. The detached graph can be expensive to drop.
         let bytes = self.bytes.swap(0, Ordering::AcqRel);
@@ -178,13 +176,15 @@ impl EngineSlot {
         drop(keeper_access);
         after_unlock();
         drop(released);
+        let shared = crate::data_layer::shared_files::sweep();
         log_release(&self.root, bytes, reason, why);
-        true
+        Some(shared)
     }
 
     #[cfg(test)]
     pub(super) fn release_idle_for_test(&self, after_unlock: impl FnOnce()) -> bool {
         self.release_with(Release::Idle, "requested by the test", after_unlock)
+            .is_some()
     }
 
     /// Whether the slot holds an engine, and whether a refresh holds the
@@ -226,6 +226,20 @@ pub(super) struct EngineKeeper {
     budget: AtomicU64,
     state: Mutex<KeeperState>,
     wake: Condvar,
+    /// What the engines share, instead of the figures of the whole process,
+    /// which other tests' engines change meanwhile.
+    #[cfg(test)]
+    shared_for_test: Mutex<Option<SharedForTest>>,
+}
+
+/// The bytes a test says the engines share.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct SharedForTest {
+    /// What the estimate says.
+    pub(super) at_most: u64,
+    /// What a count finds.
+    pub(super) held: u64,
 }
 
 #[derive(Default)]
@@ -257,7 +271,35 @@ impl EngineKeeper {
             budget: AtomicU64::new(ENGINE_BUDGET),
             state: Mutex::new(KeeperState::default()),
             wake: Condvar::new(),
+            #[cfg(test)]
+            shared_for_test: Mutex::new(None),
         }
+    }
+
+    /// The bytes of what the engines share, each value counted once, or more
+    /// (see [`crate::data_layer::shared_files::bytes_at_most`]). Every data
+    /// layer's engines share them, and a process has one data layer.
+    fn shared_bytes_at_most(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(shared) = *self.shared_for_test.lock().unwrap() {
+            return shared.at_most;
+        }
+        crate::data_layer::shared_files::bytes_at_most()
+    }
+
+    /// The bytes of what the engines share, of which a sweep `counted` those
+    /// of the whole process.
+    fn shared_bytes(&self, counted: u64) -> u64 {
+        #[cfg(test)]
+        if let Some(shared) = *self.shared_for_test.lock().unwrap() {
+            return shared.held;
+        }
+        counted
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_shared_for_test(&self, shared: SharedForTest) {
+        *self.shared_for_test.lock().unwrap() = Some(shared);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, KeeperState> {
@@ -362,26 +404,33 @@ impl EngineKeeper {
     }
 
     /// Lets the least recently used engines other than `current`'s go
-    /// until every engine together holds no more than the budget. An engine
-    /// a refresh holds counts, but cannot go.
+    /// until every engine together holds no more than the budget: what each
+    /// holds alone, and once what they share. An engine a refresh holds counts,
+    /// but cannot go.
+    ///
+    /// Every refresh comes here, so what the engines share is not counted
+    /// while an estimate that is never too low stays within the budget. Only a
+    /// count lets an engine go.
     fn enforce_budget(&self, current: &Arc<EngineSlot>) {
         let budget = self.budget.load(Ordering::Acquire);
         let slots = self.live_slots();
-        let mut total = 0u64;
+        let mut own = 0u64;
         let mut idle = Vec::new();
         for slot in &slots {
             let (held, busy) = slot.held();
             if !held {
                 continue;
             }
-            total = total.saturating_add(slot.bytes.load(Ordering::Acquire));
+            own = own.saturating_add(slot.bytes.load(Ordering::Acquire));
             if !busy && !Arc::ptr_eq(slot, current) {
                 idle.push((slot.used_ms.load(Ordering::Acquire), slot));
             }
         }
-        if total <= budget {
+        if own.saturating_add(self.shared_bytes_at_most()) <= budget {
             return;
         }
+        let counted = crate::data_layer::shared_files::sweep();
+        let mut total = own.saturating_add(self.shared_bytes(counted));
         idle.sort_by_key(|(used, _)| *used);
         for (_, slot) in idle {
             if total <= budget {
@@ -393,8 +442,11 @@ impl EngineKeeper {
                 total >> 20,
                 budget >> 20
             );
-            if slot.release(Release::Budget, &why) {
-                total = total.saturating_sub(bytes);
+            if let Some(counted) = slot.release(Release::Budget, &why) {
+                own = own.saturating_sub(bytes);
+                // What only that engine still used of the shared part went
+                // with it.
+                total = own.saturating_add(self.shared_bytes(counted));
             }
         }
     }
@@ -414,7 +466,7 @@ impl EngineKeeper {
             };
             if due <= now {
                 let why = format!("no edit or refresh for {} s", idle / 1000);
-                if slot.release(Release::Idle, &why) {
+                if slot.release(Release::Idle, &why).is_some() {
                     continue;
                 }
                 // A refresh took it meanwhile.

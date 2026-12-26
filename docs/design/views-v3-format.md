@@ -276,9 +276,12 @@ contract because the new layout no longer rewrites payloads on reuse.
 
 ### Storage-only lookup and open gates
 
-Run `python3 scripts/views-performance-gate.py --rowid-layout --output <new-dir>`
-on Linux. It selects the pinned slice-1 AFT corpus (`05d40ac417db6137a4204521bd3c59853325e968`)
-and runs the ignored `blob_store::v3::layout_gate::rowid_layout_receipt` test.
+This command is historical: use AFT revision
+`5fbf6f5f1c9e157da541c40f0558ab3a1203a6c3` on Linux to run
+`python3 scripts/views-performance-gate.py --rowid-layout --output <new-dir>`.
+That revision's harness selects the pinned slice-1 AFT corpus
+(`05d40ac417db6137a4204521bd3c59853325e968`) and runs the ignored
+`blob_store::v3::layout_gate::rowid_layout_receipt` test.
 The test populates both layouts by copy-on-first-use from a pinned `Cargo.lock`
 payload, repeated to 1 MiB per row, in identical 32-row insert order. This is
 a composition of two fixtures preserved in `ffbbea3e0`: its digest SELECT

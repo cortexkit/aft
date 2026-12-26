@@ -60,11 +60,7 @@ async fn windows_folder_permission_is_saved_found_again_and_revoked() {
     assert_eq!(card["paths"], json!([file]));
     assert_eq!(card["pattern"], folder_pattern(&folder));
     assert!(file.to_str().unwrap().as_bytes()[0].is_ascii_uppercase());
-    assert_read_tree_scope_label(card["reason"].as_str().unwrap(), &folder);
-    assert!(
-        card["reason"].as_str().unwrap().contains(r"~\"),
-        "the home folder is shown as ~: {card}"
-    );
+    assert_read_tree_scope_label(card["reason"].as_str().unwrap());
     let saved = AccessGrant {
         path: folder.clone(),
         kind: GrantKind::Subtree,
@@ -433,29 +429,4 @@ async fn windows_card_refused_by_an_older_approvals_ends_the_call() {
     assert!(f.fake.calls("consent.await").is_empty());
     assert!(f.asks().is_empty());
     assert!(f.worker_grants().is_empty());
-}
-
-#[test]
-fn windows_card_reason_shortens_drive_and_network_paths() {
-    let homes = [PathBuf::from(r"C:\Users\zoe")];
-    for (path, budget, expected) in [
-        (r"c:\users\ZOE\Work\site", 43, r"~\Work\site"),
-        (r"C:\Users\zoe", 43, "~"),
-        (r"C:\Users\zoe2\site", 43, r"C:\Users\zoe2\site"),
-        (r"\\?\D:\Work\site", 43, r"D:\Work\site"),
-        (r"D:\Work\one\two\three\site", 20, r"D:\…\two\three\site"),
-        (
-            r"\\server\share\one\two\three\site",
-            28,
-            r"\\server\share\…\three\site",
-        ),
-        (r"\\server\share\one\two\site", 12, r"…\two\site"),
-        (r"\\server\share", 43, r"\\server\share"),
-    ] {
-        assert_eq!(
-            scope_reason_path(Path::new(path), &homes, budget),
-            expected,
-            "{path}"
-        );
-    }
 }

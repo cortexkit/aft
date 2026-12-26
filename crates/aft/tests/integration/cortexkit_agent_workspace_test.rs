@@ -31,12 +31,21 @@ impl Session {
         for folder in ["xdg-data", "xdg-state", "xdg-config"] {
             fs::create_dir_all(xdg(folder)).unwrap();
         }
-        let mut aft = AftProcess::spawn_with_env(&[
+        let (xdg_data, xdg_config, xdg_state) =
+            (xdg("xdg-data"), xdg("xdg-config"), xdg("xdg-state"));
+        let envs = [
             ("HOME", home.as_os_str()),
-            ("XDG_DATA_HOME", xdg("xdg-data").as_os_str()),
-            ("XDG_CONFIG_HOME", xdg("xdg-config").as_os_str()),
-            ("XDG_STATE_HOME", xdg("xdg-state").as_os_str()),
-        ]);
+            ("XDG_DATA_HOME", xdg_data.as_os_str()),
+            ("XDG_CONFIG_HOME", xdg_config.as_os_str()),
+            ("XDG_STATE_HOME", xdg_state.as_os_str()),
+        ];
+        // The index hears of a later change only from the file watcher, which
+        // these tests otherwise switch off.
+        let mut aft = if trigram {
+            AftProcess::spawn_with_real_watcher_env(&envs)
+        } else {
+            AftProcess::spawn_with_env(&envs)
+        };
         let configured = aft.send(
             &json!({
                 "id": "configure", "command": "configure", "harness": "opencode",

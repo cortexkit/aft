@@ -61,6 +61,7 @@ fn is_unrelated(command: &str) -> bool {
             | "echo"
             | "configure"
             | "cancel_request"
+            | "release_edit_registration"
             | "read"
             | "grep"
             | "glob"

@@ -11,6 +11,8 @@ mod standalone_input;
 
 #[cfg(test)]
 mod backup_bookkeeping_dispatch_tests;
+#[cfg(all(test, unix))]
+mod judged_request_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod network_share_matrix_tests;
 
@@ -361,6 +363,7 @@ mod local_secret_helper_dispatch_tests {
 const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> std::process::ExitCode {
+    aft_base::awake_time::mark_process_start();
     #[cfg(windows)]
     clear_stdio_inheritance();
     // Run everything on a thread with an explicit stack size, so every platform
@@ -743,6 +746,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         aft::pinned_executable::log_startup_notes();
     }
     startup_phase("logging_done");
+    aft_base::system_proxy::prime();
 
     if invocation.path() == "profile" {
         // Dispatched on every platform: `--memory` reads the daemon's census and
@@ -794,7 +798,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         aft::commands::configure::register_runtime_hooks();
         aft::commands::register_shell_handlers();
         aft::subc::register_tool_callbacks();
-        let app = App::default_shared();
+        let app = App::for_daemon();
         let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), Config::default()));
         startup_phase("context_done");
         let executor = Arc::new(aft::context::Executor::new());
@@ -1239,7 +1243,6 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     // Keep the request's configuration snapshot pinned through
                     // standalone response finalization.
                     let _request_pin = runtime.pin_config();
-                    let gates_on_validation = offloads_full_validation(&req, runtime);
                     let dispatch_result = catch_unwind(AssertUnwindSafe(|| {
                         log_ctx::with_session(session_id_for_log, || {
                             dispatch_with_pending_admission(req, runtime, &mut pending)
@@ -1256,6 +1259,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                             Some(response)
                         }
                         Ok(DispatchOutcome::Deferred(pending_response)) => {
+                            let gates_on_validation = pending_response.holds_validation_barrier();
                             match pending
                                 .register(pending_response.with_admitted_config(runtime.config()))
                             {
@@ -1876,6 +1880,7 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     let _read_deny = ctx.read_deny_guard();
     let _shares = ctx.network_share_guard(&req.id);
     let _own_workspace = ctx.own_workspace_guard();
+    let _judged = ctx.judged_request_guard();
     let wraps_tool = req.command == "tool_call";
     let mut response =
         aft::context::confinement::with_closed_cortexkit_data(close_data_walks, || {
@@ -2073,6 +2078,7 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         // only affect unit-test compilation and would not exclude this arm from the binary
         // that integration tests execute. See: crates/aft/tests/integration/safety_test.rs
         "snapshot" => handle_snapshot(&req, ctx),
+        "release_edit_registration" => aft::edit_registration::handle_release(&req, ctx),
         _ => {
             aft::slog_warn!("unknown command: {}", req.command);
             Response::error(
@@ -2271,6 +2277,12 @@ fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> Dispatch
     // below, and every worker thread a deferred handler starts, uses this
     // snapshot even if a live config reload publishes while it runs.
     let _config_pin = ctx.pin_config();
+    // Some requests below are answered without `dispatch`, or hand what is
+    // installed here on to their worker thread.
+    let _read_deny = ctx.read_deny_guard();
+    let _shares = ctx.network_share_guard(&req.id);
+    let _own_workspace = ctx.own_workspace_guard();
+    let _judged = ctx.judged_request_guard();
     aft::commands::tool_call::register_dispatch(dispatch);
     if is_semantic_search_request(&req)
         || req.command == "grep"
@@ -2288,6 +2300,11 @@ fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> Dispatch
         );
     }
     if matches!(req.command.as_str(), "bash" | "powershell") {
+        // A plain `cat` runs as a read, so the output of a session's first
+        // command already has to match the edit tool its host registered.
+        if let Err(refusal) = aft::edit_registration::bind(&req, ctx) {
+            return DispatchOutcome::Immediate(refusal);
+        }
         if ctx.database_runtime_pending(&req.command) {
             return DispatchOutcome::Immediate(AppContext::database_initializing_refusal(&req.id));
         }
@@ -2350,29 +2367,6 @@ fn duplicate_request_response(id: &str) -> Response {
     )
 }
 
-/// Direct protocol commands that write through `edit::write_format_validate`
-/// and can therefore run the project type checker.
-fn is_validating_mutation_command(command: &str) -> bool {
-    matches!(
-        command,
-        "write"
-            | "edit_match"
-            | "edit_symbol"
-            | "batch"
-            | "apply_patch"
-            | "inline_symbol"
-            | "extract_function"
-            | "move_symbol"
-    )
-}
-
-/// Agent tool names (with or without the `aft_` prefix) that reach the
-/// commands above through `tool_call`.
-fn is_validating_mutation_tool(name: &str) -> bool {
-    let bare_name = name.strip_prefix("aft_").unwrap_or(name);
-    matches!(bare_name, "write" | "edit" | "apply_patch" | "refactor")
-}
-
 fn params_request_full_validation(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
@@ -2389,10 +2383,11 @@ fn params_request_full_validation(value: &serde_json::Value) -> bool {
 /// anywhere in its params (direct commands carry it at the top level,
 /// `tool_call` nests it under `arguments`).
 fn offloads_full_validation(req: &RawRequest, ctx: &AppContext) -> bool {
+    use aft_tools::command_lane_policy::{command_may_run_checker, tool_may_run_checker};
     let mutation = if req.command == "tool_call" {
-        tool_call_name(req).is_some_and(is_validating_mutation_tool)
+        tool_call_name(req).is_some_and(tool_may_run_checker)
     } else {
-        is_validating_mutation_command(&req.command)
+        command_may_run_checker(&req.command)
     };
     mutation
         && (ctx.config().validate_on_edit.as_deref() == Some("full")
@@ -2531,6 +2526,7 @@ fn offloaded_validation_pending(
             }
         }),
     )
+        .with_validation_barrier()
         // The file is already written; cancelling the checker would only hide
         // its result, so the edit is not cancellable once deferred.
         // At shutdown, wait for the checker (bounded by
@@ -4368,6 +4364,20 @@ mod deferred_semantic_search_tests {
         );
         assert!(super::offloads_full_validation(&edit_tool, &full));
         assert!(super::offloads_full_validation(&prefixed_tool, &full));
+        for name in [
+            "patch",
+            "apply_patch",
+            "aft_patch",
+            "aft_apply_patch",
+            "edit_match",
+        ] {
+            let tool = request(
+                "t",
+                "tool_call",
+                serde_json::json!({"name": name, "arguments": {}}),
+            );
+            assert!(super::offloads_full_validation(&tool, &full), "{name}");
+        }
         assert!(super::offloads_full_validation(
             &request("t", "edit_match", serde_json::json!({})),
             &full

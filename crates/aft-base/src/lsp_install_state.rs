@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 /// Order observations before reading user-level settings, including reads
@@ -22,7 +22,27 @@ pub struct InstallerSnapshot {
     pub folders_epoch: u64,
     pub auto_install_binaries: HashSet<String>,
     pub disabled_install_binaries: HashSet<String>,
+    pub path_first_binaries: HashSet<String>,
     pub inflight_by_root: HashMap<PathBuf, HashSet<String>>,
+}
+
+/// A PATH program is eligible again when its location, size or timestamp changes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PathProgram {
+    pub path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+}
+
+impl PathProgram {
+    pub fn read(path: PathBuf) -> Option<Self> {
+        let metadata = std::fs::metadata(&path).ok()?;
+        Some(Self {
+            path,
+            size: metadata.len(),
+            modified: metadata.modified().ok()?,
+        })
+    }
 }
 
 /// Identifies one bind request. Rebinding the same root issues a distinct ticket.
@@ -53,6 +73,7 @@ struct Shared {
     state: Mutex<State>,
     bind_changed: Condvar,
     publications: watch::Sender<u64>,
+    path_failures: watch::Sender<HashMap<String, PathProgram>>,
 }
 
 impl Default for Shared {
@@ -61,17 +82,36 @@ impl Default for Shared {
             state: Mutex::default(),
             bind_changed: Condvar::new(),
             publications: watch::channel(0).0,
+            path_failures: watch::channel(HashMap::new()).0,
         }
     }
 }
 
-/// Read-only access to installer publications. A default handle always stays empty.
+/// Access to installer publications and reports of failed PATH starts.
 #[derive(Debug, Default, Clone)]
 pub struct InstallerStateHandle {
     shared: Arc<Shared>,
 }
 
 impl InstallerStateHandle {
+    pub fn failed_path_program(&self, binary: &str) -> Option<PathProgram> {
+        self.shared.path_failures.borrow().get(binary).cloned()
+    }
+
+    pub fn record_path_failure(&self, binary: &str, program: PathProgram) {
+        self.shared.path_failures.send_if_modified(|failures| {
+            if failures.get(binary) == Some(&program) {
+                return false;
+            }
+            failures.insert(binary.to_owned(), program);
+            true
+        });
+    }
+
+    pub fn subscribe_path_failures(&self) -> watch::Receiver<HashMap<String, PathProgram>> {
+        self.shared.path_failures.subscribe()
+    }
+
     pub fn snapshot(&self) -> Arc<InstallerSnapshot> {
         Arc::clone(&self.shared.state.lock().snapshot)
     }
@@ -177,6 +217,7 @@ impl InstallerStateWriter {
         if folders_changed
             || next.auto_install_binaries != current.auto_install_binaries
             || next.disabled_install_binaries != current.disabled_install_binaries
+            || next.path_first_binaries != current.path_first_binaries
             || next.inflight_by_root != current.inflight_by_root
         {
             next.revision = current.revision + 1;

@@ -8,6 +8,7 @@
  */
 
 export { setActiveLogger } from "./active-logger.js";
+export { AST_LANGUAGES } from "./ast-languages.js";
 // --- bash.env deny list (shared by both plugin hosts and the engine) ---
 export {
   BLOCKED_BASH_ENV_NAMES,
@@ -19,6 +20,7 @@ export {
   PROJECT_ONLY_BLOCKED_BASH_ENV_SUBSTRINGS,
   PROJECT_ONLY_NETWORK_BLOCKED_BASH_ENV_NAMES,
 } from "./bash-env.js";
+export { type ForegroundAbortOptions, listenForForegroundAbort } from "./bash-foreground-abort.js";
 // --- bash output hints (shared by both plugin hosts) ---
 export {
   formatForegroundResult,
@@ -33,8 +35,13 @@ export {
 export {
   abortableSleep,
   BASH_BACKGROUND_TIMEOUT_DESCRIPTION,
+  BASH_STATUS_WAIT_PART,
   BASH_WAIT_DESCRIPTION,
+  BASH_WRITE_DESCRIPTION_PARTS,
+  bashDescriptionName,
+  bashDescriptionParts,
   bashToolDescription,
+  bashWatchDescriptionParts,
   carryFolderWaitNote,
   commandInvokesCodeSearch,
   DEFAULT_PRIMARY_WATCH_TIMEOUT_MS,
@@ -84,6 +91,7 @@ export {
 } from "./bash-host-fallback.js";
 export {
   BashOutputPageDecoder,
+  OUTPUT_DROPPED_SCAN_INCOMPLETE_TEXT,
   REGEX_WINDOW_SCAN_INCOMPLETE_TEXT,
   TERMINAL_SCAN_INCOMPLETE_TEXT,
 } from "./bash-output-page.js";
@@ -120,6 +128,15 @@ export {
   WatchBatchProgress,
   watchBatchHasContent,
 } from "./bash-watch-progress.js";
+export {
+  type BashRegexMatcher,
+  type BashStatusWaited,
+  type BashWaitPattern,
+  type BashWatchMatch,
+  BashWatchScan,
+  parseBashWaitPattern,
+  scanIncompleteText,
+} from "./bash-watch-scan.js";
 // --- binary identity (no-exec cache trust) ---
 export type { BinaryIdentity, BinaryIdentityCheck } from "./binary-identity.js";
 export {
@@ -252,11 +269,27 @@ export {
   type LiveConfigReloadOptions,
   type LiveSecurityKey,
   liveConfigReloadLogLine,
+  projectLiveConfigLoad,
   type ResolvedBashForLiveReload,
   startLiveConfigReload,
   type WatchAftConfigFilesOptions,
   watchAftConfigFiles,
 } from "./config-watch.js";
+export {
+  AST_SAFETY_PART,
+  callgraphSteerParts,
+  type DescriptionNames,
+  type DescriptionPart,
+  type DescriptionParts,
+  deleteBackupParts,
+  INSPECT_DESCRIPTION_PARTS,
+  joinParts,
+  needsTools,
+  outlineDescriptionParts,
+  renderDescription,
+  toolName,
+  writeBackupParts,
+} from "./description-parts.js";
 export {
   downloadBinary,
   ensureBinary,
@@ -301,6 +334,7 @@ export * from "./feature-config.js";
 export { type FormatFetchErrorOptions, formatFetchError } from "./fetch-error.js";
 // --- compact UI formatting ---
 export { compressionSavingsPercent, formatTokenCount } from "./format.js";
+export { hashlineTagSourceSentence } from "./hashline-tag-sources.js";
 // --- jsonc helpers ---
 export { stripJsoncSymbols } from "./jsonc.js";
 // --- transport ---
@@ -314,6 +348,7 @@ export type {
 } from "./location-lifecycle.js";
 export {
   acquireBridge,
+  captureEditRegistration,
   getBridgeLifecycleTopology,
   releaseBridge,
   sampleBridgeLifecycleCensus,
@@ -340,6 +375,7 @@ export { type NetworkShare, networkShareInText, reachesNetworkShare } from "./ne
 export type { NpmInvocation, ResolvedNpm } from "./npm-resolver.js";
 export {
   isNpmAvailable,
+  NPM_INSTALL_TIMEOUT_MS,
   NpmTerminationUnknownError,
   npmInvocation,
   npmSpawnEnv,
@@ -379,6 +415,8 @@ export {
   hasPendingWindowsUserConfigMove,
   legacyProjectConfigLocationNotice,
   markAnnouncementSeen,
+  projectConfigReadPaths,
+  projectConfigText,
   repairRootScopedStorageFile,
   resolveCortexKitConfigPaths,
   resolveCortexKitProjectConfigPath,
@@ -432,6 +470,7 @@ export {
   ESCAPE_SANDBOX_NO_CARD,
   ESCAPE_SANDBOX_UNAVAILABLE,
 } from "./sandbox-escape.js";
+export { type SearchPath, splitSearchPaths } from "./search-paths.js";
 // --- semantic-index status vocabulary (shared by both plugin hosts) ---
 export type { SemanticBackendDetail, SemanticIndexStatusKind } from "./semantic-status.js";
 export {
@@ -465,6 +504,7 @@ export {
   type SubcTransportPoolOptions,
   SubcTransportShuttingDownError,
 } from "./subc-transport.js";
+export { createSyncWatchAbortStore } from "./sync-watch-abort.js";
 export { execTarExtractionSync, windowsTarExecutable } from "./tar-executable.js";
 // --- shared agent-facing tool formatting ---
 export type { ReadFooterOptions } from "./tool-format.js";
@@ -474,6 +514,7 @@ export type {
   AftTransport,
   AftTransportOptions,
   AftTransportPool,
+  EditRegistration,
   HostToolNames,
   ToolCallArguments,
   ToolCallOptions,
@@ -481,6 +522,7 @@ export type {
 } from "./transport.js";
 export {
   callPresetFor,
+  EDIT_REGISTRATION_FIELD,
   HOST_TOOL_NAMES_FIELD,
   observeFreshSessionStart,
   PRESET_FIELD,

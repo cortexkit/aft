@@ -24,6 +24,42 @@ fn scan(root: &Path, config: &Config) -> ApplicabilityWalk {
     .unwrap()
 }
 
+#[test]
+fn dotnet_workspace_roots_refresh_when_a_named_solution_appears_or_disappears() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::path_identity::canonicalize_normalized(temp.path());
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("Program.cs"), "").unwrap();
+    let config = config(&root);
+    let cache = ApplicabilityCache::default();
+    let lookup = || {
+        cache
+            .walk(
+                &root,
+                &config,
+                Instant::now() + Duration::from_secs(30),
+                || Ok(scan(&root, &config)),
+            )
+            .unwrap()
+    };
+
+    assert!(lookup().candidates.is_empty());
+    let solution = root.join("MyApp.SLNX");
+    std::fs::write(&solution, "").unwrap();
+    assert_eq!(
+        cache.invalidate_batch(&root, std::slice::from_ref(&solution), false),
+        Some(InvalidationCause::SelectionInput)
+    );
+    assert!(lookup().candidates.iter().any(|candidate| {
+        candidate.key.kind == ServerKind::CSharp && candidate.key.root == root
+    }));
+
+    std::fs::remove_file(&solution).unwrap();
+    cache.invalidate_batch(&root, &[solution], false);
+    assert!(lookup().candidates.is_empty());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "set AFT_APPLICABILITY_MEASURE_ROOTS and run alone for a live heap measurement"]
@@ -2288,6 +2324,7 @@ impl Sequence {
 /// walk of the tree.
 #[test]
 fn applicability_walk_incremental_batches_match_fresh_walks() {
+    super::super::applicability_cache::SKIP_WALK_SETTLE.set(true);
     let mut retained = 0;
     let mut walks = 0;
     for seed in [

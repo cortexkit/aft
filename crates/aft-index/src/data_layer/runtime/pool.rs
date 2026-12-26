@@ -8,6 +8,11 @@
 //! place at once even while every bound checkout has work queued. Of the
 //! comparisons that follow a watcher's start, one runs at a time, since a
 //! restart of AFT starts the watchers of many folders together.
+//!
+//! In the build pool too, a checkout that a call waits for goes before the
+//! others. After an update that changes the call graph's version, every open
+//! checkout is queued there at once. Builds take long, so the oldest job in
+//! the queue gets a turn after [`OVERTAKES`] builds went before it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -33,6 +38,9 @@ pub(in crate::data_layer) enum Pool {
 pub(in crate::data_layer) enum Turn {
     /// In submission order.
     InOrder,
+    /// A build of the checkout that `waiters` counts the calls of. It may use
+    /// any place of its pool, also while no call waits for it.
+    Build { waiters: Arc<Waiters> },
     /// Work of the refresh pool, for the checkout that `waiters` counts the
     /// calls of.
     Checkout {
@@ -53,11 +61,15 @@ impl Turn {
     fn asked_for(&self) -> bool {
         match self {
             Turn::InOrder | Turn::AfterWatcherStart => false,
-            Turn::Checkout { waiters, .. } => waiters.any(),
+            Turn::Build { waiters } | Turn::Checkout { waiters, .. } => waiters.any(),
             Turn::Symbols { called } => called.load(Ordering::SeqCst),
         }
     }
 }
+
+/// How many builds that calls wait for may start one after the other before
+/// the oldest job in the build pool's queue does.
+const OVERTAKES: usize = 4;
 
 impl Pool {
     pub(super) fn cap(self) -> usize {
@@ -253,6 +265,8 @@ pub(super) struct PoolState {
     returning: usize,
     pub(super) queue: std::collections::VecDeque<(Turn, PoolJob)>,
     next_place: u64,
+    /// How many builds in a row started before the oldest job in the queue.
+    overtaken: usize,
 }
 
 impl PoolState {
@@ -262,6 +276,7 @@ impl PoolState {
             returning: 0,
             queue: std::collections::VecDeque::new(),
             next_place: 0,
+            overtaken: 0,
         }
     }
 
@@ -270,7 +285,12 @@ impl PoolState {
         if self.running.len() + self.returning >= cap {
             return None;
         }
-        let (turn, job) = self.queue.remove(self.next(cap)?)?;
+        let index = self.next(cap)?;
+        let (turn, job) = self.queue.remove(index)?;
+        self.overtaken = match turn {
+            Turn::Build { .. } if index > 0 => self.overtaken + 1,
+            _ => 0,
+        };
         Some((self.take(turn), job))
     }
 
@@ -290,6 +310,9 @@ impl PoolState {
     /// Where in the queue the next job stands. Asked anew each time, since a
     /// call can begin or stop waiting for a job in the queue or running.
     fn next(&self, cap: usize) -> Option<usize> {
+        if self.overtaken >= OVERTAKES && !self.queue.is_empty() {
+            return Some(0);
+        }
         if let Some(asked_for) = self.queue.iter().position(|(turn, _)| turn.asked_for()) {
             return Some(asked_for);
         }
@@ -310,7 +333,7 @@ impl PoolState {
         self.queue.iter().position(|(turn, _)| match turn {
             Turn::AfterWatcherStart => unasked + 1 < cap && after_start == 0,
             Turn::Checkout { refresh, .. } => unasked + 1 < cap && (!refresh || refreshes == 0),
-            Turn::InOrder | Turn::Symbols { .. } => true,
+            Turn::InOrder | Turn::Build { .. } | Turn::Symbols { .. } => true,
         })
     }
 }
@@ -419,6 +442,57 @@ mod tests {
         state.leave(1);
         admit_all(&mut state);
         assert_eq!(running(&state), [false, true], "the next one, alone again");
+    }
+
+    /// Queues one build per folder, and says which folder's build starts next.
+    fn next_build(state: &mut PoolState, folders: &[Arc<Waiters>]) -> usize {
+        let (place, _) = state.admit(1).expect("the place is free");
+        let turn = state.leave(place).unwrap();
+        let Turn::Build { waiters } = turn else {
+            panic!("only builds are queued here");
+        };
+        folders
+            .iter()
+            .position(|folder| Arc::ptr_eq(folder, &waiters))
+            .unwrap()
+    }
+
+    fn queued_builds(count: usize) -> (PoolState, Vec<Arc<Waiters>>) {
+        let folders = (0..count).map(|_| Arc::default()).collect::<Vec<_>>();
+        let mut state = PoolState::new();
+        for folder in &folders {
+            let waiters = Arc::clone(folder);
+            let job: PoolJob = Box::new(|| {});
+            state.queue.push_back((Turn::Build { waiters }, job));
+        }
+        (state, folders)
+    }
+
+    #[test]
+    fn a_build_that_a_call_waits_for_goes_before_the_others() {
+        let (mut state, folders) = queued_builds(60);
+        assert_eq!(next_build(&mut state, &folders), 0);
+        // The call comes long after its checkout was queued.
+        let waiting = folders[59].enter();
+        assert_eq!(next_build(&mut state, &folders), 59);
+        drop(waiting);
+        assert_eq!(next_build(&mut state, &folders), 1);
+        // Builds that no call waits for use both places.
+        assert!(state.admit(2).is_some() && state.admit(2).is_some());
+        assert!(state.admit(2).is_none());
+    }
+
+    #[test]
+    fn builds_that_calls_wait_for_let_the_oldest_one_through() {
+        let (mut state, folders) = queued_builds(20);
+        let _waiting = folders[10..]
+            .iter()
+            .map(|folder| folder.enter())
+            .collect::<Vec<_>>();
+        let started = (0..10)
+            .map(|_| next_build(&mut state, &folders))
+            .collect::<Vec<_>>();
+        assert_eq!(started, [10, 11, 12, 13, 0, 14, 15, 16, 17, 1]);
     }
 
     /// Jobs that wait without their place let queued ones run, and go before

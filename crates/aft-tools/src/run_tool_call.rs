@@ -7,6 +7,7 @@ use crate::bash_rewrite::notices::{self, Notice, Target};
 use crate::context::AppContext;
 use crate::logging::ToolCallCaller;
 use crate::protocol::{RawRequest, Response};
+use crate::subc_translate::clear_meaning;
 
 #[cfg(test)]
 mod backup_bookkeeping_tests;
@@ -43,16 +44,16 @@ pub fn is_read_only_request(request: &RawRequest) -> bool {
     )
 }
 
-/// Records, when dropped, what the mutations of the request on this thread left
-/// on disk, so a later undo can tell AFT's own result from a change made outside
-/// AFT. Hold it around every handler that can write files. A handler that panics
-/// records its result too: recording it at some later request would take
-/// content written by someone else in between for AFT's own.
+/// Records, when dropped, what the mutations of the request on this thread
+/// installed, so a later undo can tell AFT's own result from a change made
+/// outside AFT. Hold it around every handler that can write files. A handler
+/// that panics finishes its undo steps too, rather than leaving them open for
+/// some later request.
 pub struct FinishUndoSteps<'a>(pub &'a AppContext);
 
 impl Drop for FinishUndoSteps<'_> {
     fn drop(&mut self) {
-        self.0.backup().lock().record_post_mutation_states();
+        self.0.backup().lock().finish_undo_steps();
     }
 }
 
@@ -630,6 +631,13 @@ fn append_hashline_downgrade_text(text: &mut String) {
     text.push_str(crate::commands::configure::HASHLINE_DOWNGRADE_MESSAGE);
 }
 
+/// Tell the caller of a finished call that the project's hashline edit setting
+/// is not in effect for its session.
+pub(crate) fn report_hashline_downgrade(result: &mut ToolCallResult) {
+    attach_hashline_downgrade(&mut result.response);
+    append_hashline_downgrade_text(&mut result.text);
+}
+
 /// A translated request and whether its requested edit surface was downgraded.
 pub struct PreparedToolCall {
     request: RawRequest,
@@ -852,11 +860,23 @@ fn prepare_tool_call_inner(
             ));
         }
     }
-    let normalized_format = format_context.with_normalized_arguments(
+    let mut ignored = Vec::new();
+    if translated_tool
+        && !plumbing
+        && clear_meaning::call_only_reads(translated_bare_name, &sanitized_args)
+    {
+        if let Some(arguments) = sanitized_args.as_object_mut() {
+            ignored = clear_meaning::drop_unknown_arguments(arguments, |name| {
+                clear_meaning::command_takes(translated_bare_name, name)
+            });
+        }
+    }
+    let mut normalized_format = format_context.with_normalized_arguments(
         translated_bare_name,
         &sanitized_args,
         &ctx.project_root,
     );
+    normalized_format.argument_notes.ignored.extend(ignored);
     if let Some(trace) = phase_trace.as_mut() {
         trace.caller = Some(if plumbing {
             ToolCallCaller::Plumbing
@@ -951,6 +971,7 @@ pub fn finish_tool_call_response(
     }
     let mut text =
         crate::subc_format::format_response_with_context(bare_name, &response, format_context);
+    crate::subc_format::prepend_argument_notes(bare_name, &response, format_context, &mut text);
     crate::concurrent_change::prepend_note(&response, &mut text);
     if surface_downgraded {
         append_hashline_downgrade_text(&mut text);
@@ -2274,20 +2295,31 @@ mod tests {
         ]))
         .unwrap();
         assert!(ctx.watcher_query_has_pending_changes());
-        let (line, response) = slow_tool_line_and_response(
-            &ctx,
-            &root,
-            "glob",
-            json!({"pattern": "*.rs"}),
-            &|request, ctx| {
-                let response = crate::commands::glob::handle_glob(&request, ctx);
-                assert_eq!(response.data["complete"], true, "{:?}", response.data);
-                response
-            },
-        );
-        assert_eq!(response.data["complete"], false, "{:?}", response.data);
-        assert_eq!(response.data["gaps"][0]["kind"], "watcher_pending");
-        assert!(line.contains(" truncated=true "), "{line}");
+        // A walk reads the folder itself, so it misses no change. An answer from
+        // the index can.
+        for from_disk in [true, false] {
+            let (line, response) = slow_tool_line_and_response(
+                &ctx,
+                &root,
+                "glob",
+                json!({"pattern": "*.rs"}),
+                &|request, ctx| {
+                    let mut response = crate::commands::glob::handle_glob(&request, ctx);
+                    assert_eq!(response.data["complete"], true, "{:?}", response.data);
+                    assert!(response.notices.read_from_disk);
+                    response.notices.read_from_disk = from_disk;
+                    response
+                },
+            );
+            assert_eq!(response.data["complete"], from_disk, "{:?}", response.data);
+            assert!(
+                line.contains(&format!(" truncated={} ", !from_disk)),
+                "{line}"
+            );
+            if !from_disk {
+                assert_eq!(response.data["gaps"][0]["kind"], "watcher_pending");
+            }
+        }
     }
 
     /// A slow URL outline's line says where the fetch's time went (here the

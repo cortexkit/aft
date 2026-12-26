@@ -1293,6 +1293,9 @@ fn external_delete_terminal(custody: bool) {
         "delete",
         test_request_meta(),
         Box::new(move |_| {
+            let _route = crate::access_policy::ask_route_guard(Some(
+                crate::access_policy::AskRoute::Lowered,
+            ));
             let DispatchOutcome::Deferred(pending) =
                 crate::commands::delete_file::handle_delete_deferred_with_restriction(
                     &request, worker_ctx, false,

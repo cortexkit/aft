@@ -52,9 +52,11 @@ pub mod configure;
 #[cfg(test)]
 mod configure_test_env;
 pub mod conflicts;
+pub(crate) mod content_target;
 #[cfg(test)]
 mod data_surface_tests;
 pub mod delete_file;
+pub(crate) mod delete_open_files;
 pub(crate) mod delete_tree;
 #[cfg(test)]
 mod edit_behavior_tests;
@@ -65,6 +67,8 @@ pub mod edit_match;
 pub mod edit_symbol;
 #[cfg(test)]
 mod edit_target_tests;
+#[cfg(all(test, unix))]
+mod edit_through_link_tests;
 #[cfg(test)]
 mod executor_tests;
 pub mod extract_function;
@@ -109,6 +113,9 @@ mod meaning_query_tests;
 pub mod memory_census;
 pub mod move_file;
 pub mod move_symbol;
+mod multi_file;
+#[cfg(test)]
+mod multi_file_tests;
 #[cfg(test)]
 mod mutation_scan_tests;
 pub mod policy_environment;
@@ -149,6 +156,39 @@ pub mod untrust_filter_project;
 pub(crate) mod url_output;
 pub(crate) mod url_resolution;
 pub mod write;
+
+fn include_tests_param(req: &crate::protocol::RawRequest) -> bool {
+    req.params
+        .get("includeTests")
+        .or_else(|| req.params.get("include_tests"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+#[test]
+fn include_tests_param_prefers_present_camel_case_key() {
+    use serde_json::json;
+
+    for (params, expected) in [
+        (json!({}), false),
+        (json!({"includeTests": false}), false),
+        (json!({"include_tests": true}), true),
+        (json!({"include_tests": false, "includeTests": true}), true),
+        (json!({"include_tests": true, "includeTests": false}), false),
+        (
+            json!({"include_tests": true, "includeTests": "invalid"}),
+            false,
+        ),
+        (json!({"include_tests": true, "includeTests": null}), false),
+    ] {
+        let mut req = params;
+        req["id"] = json!("test");
+        req["command"] = json!("outline");
+        let req = serde_json::from_value(req).unwrap();
+        assert_eq!(include_tests_param(&req), expected, "{:?}", req.params);
+    }
+}
 
 /// Optional display facts that never enter a command's response.
 #[doc(hidden)]
@@ -208,6 +248,7 @@ mod idle_eviction_tests;
 pub mod parent_query;
 #[cfg(test)]
 mod parent_query_tests;
+mod unscanned_task;
 
 #[cfg(all(test, target_os = "linux"))]
 mod main_parity_capture;

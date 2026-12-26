@@ -154,6 +154,10 @@ pub struct WriterFrame {
     pub(super) bash_display_handoff: Option<super::bash::DisplayHandoff>,
     /// The drain reply ends the request, but the shell still owns the ledger outcome.
     pub(super) bash_drain_detach: bool,
+    /// With `bash_drain_detach`: the session this reply promises a completion
+    /// notice. The promise is saved before the reply leaves. `None` for a
+    /// command that its run owns, which gets no notice.
+    pub(super) bash_drain_notice_session: Option<String>,
     /// An error code for logging when the response body omits it on purpose.
     pub(super) native_error_code: Option<Box<str>>,
     /// The replay was rebuilt from a terminal frame already stored in the ledger.
@@ -195,6 +199,7 @@ impl WriterFrame {
             held_mark: None,
             bash_display_handoff: None,
             bash_drain_detach: false,
+            bash_drain_notice_session: None,
             native_error_code: None,
             retained_call_replay: false,
             response_policy: None,
@@ -228,6 +233,7 @@ impl WriterFrame {
             held_mark: None,
             bash_display_handoff: None,
             bash_drain_detach: false,
+            bash_drain_notice_session: None,
             native_error_code: None,
             retained_call_replay: false,
             response_policy: None,
@@ -1123,15 +1129,36 @@ fn truncate_rendered_text(text: &str, limit: usize) -> Cow<'_, str> {
         transport_limit_mib(limit)
     );
     let suffix = format!("\n{notice}");
-    let mut prefix_end = text.len().min(limit.saturating_sub(suffix.len()));
+    let capacity = limit.saturating_sub(suffix.len());
+    let mut prefix_end = text.len().min(capacity);
     while !text.is_char_boundary(prefix_end) {
         prefix_end -= 1;
     }
+    let prefix_end = aft_base::text_boundary::preserve_token_boundaries(
+        text.as_bytes(),
+        0..prefix_end,
+        capacity,
+    )
+    .end;
 
     let mut truncated = String::with_capacity(prefix_end.saturating_add(suffix.len()));
     truncated.push_str(&text[..prefix_end]);
     truncated.push_str(&suffix);
     Cow::Owned(truncated)
+}
+
+#[cfg(test)]
+#[test]
+fn token_boundaries_protect_transport_fallback_text() {
+    let limit = 1024;
+    let baseline = truncate_rendered_text(&" ".repeat(2 * limit), limit).into_owned();
+    let (body, notice) = baseline.split_once('\n').unwrap();
+    let prefix = " ".repeat(body.len() - 10);
+    let input = format!("{prefix}Az-012345_6789+/=BCDef{}", " ".repeat(limit));
+    assert_eq!(
+        truncate_rendered_text(&input, limit),
+        format!("{prefix}\n{notice}")
+    );
 }
 
 #[cfg(test)]
@@ -1936,6 +1963,8 @@ fn model_only_body(body: &[u8]) -> Result<Vec<u8>, serde_json::Error> {
         is_error: &'a RawValue,
         #[serde(borrow)]
         error_code: Option<&'a RawValue>,
+        #[serde(borrow)]
+        refused: Option<&'a RawValue>,
     }
     let result: ModelResult<'_> = serde_json::from_slice(body)?;
     let mut slim = Vec::with_capacity(result.content.get().len() + 128);
@@ -1946,6 +1975,10 @@ fn model_only_body(body: &[u8]) -> Result<Vec<u8>, serde_json::Error> {
     if let Some(code) = result.error_code {
         slim.extend_from_slice(b",\"errorCode\":");
         slim.extend_from_slice(code.get().as_bytes());
+    }
+    if let Some(refused) = result.refused {
+        slim.extend_from_slice(b",\"refused\":");
+        slim.extend_from_slice(refused.get().as_bytes());
     }
     slim.push(b'}');
     Ok(slim)
@@ -2340,6 +2373,29 @@ pub(super) mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use subc_protocol::PROTOCOL_VERSION;
+
+    #[test]
+    fn model_only_tool_result_keeps_deliberate_refusals() {
+        use cortexkit_role_tool_provider::{result, vectors};
+
+        let vectors: Value = serde_json::from_str(vectors::TOOL_RESULT_V1_JSON).unwrap();
+        for name in ["refused_by_person", "refused_by_future_reason"] {
+            let sample = vectors["valid"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|sample| sample["name"] == name)
+                .unwrap();
+            let mut retained = sample["body"].clone();
+            retained["structuredContent"] = json!({"only_for_display": true});
+            let bytes = model_only_body(&serde_json::to_vec(&retained).unwrap()).unwrap();
+            let projected: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(projected, sample["body"], "{name}");
+            let decoded = serde_json::from_slice(&bytes).unwrap();
+            result::validate(&decoded).unwrap();
+            assert!(!decoded.counts_as_tool_failure());
+        }
+    }
 
     #[test]
     fn writer_depth_counter_tracks_enqueued_frames_until_drain() {

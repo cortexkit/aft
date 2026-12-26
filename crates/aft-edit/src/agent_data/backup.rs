@@ -439,6 +439,7 @@ impl BackupStore {
                         external_change_before: false,
                         external_change_checkpoint: None,
                         link_to: None,
+                        renamed_to: None,
                         hardlink_detached: false,
                         imported_guard: Some(guard),
                     });
@@ -473,6 +474,12 @@ impl BackupStore {
         } else {
             PostStateDurability::BestEffort
         };
+        let session_order = self.session_order_lock(session);
+        let mut highest = session_order.as_ref().map(|order| {
+            order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         for (path, stack) in &stacks {
             self.write_snapshot_to_disk_locked_with_db_plan(
                 session,
@@ -482,6 +489,11 @@ impl BackupStore {
                 durability,
             )
             .map_err(|error| error.to_string())?;
+            // Copies keep their source order. If this process already seeded
+            // the destination's order, include the newly published stack.
+            if let (Some(Some(highest)), Some(latest)) = (highest.as_deref_mut(), stack.last()) {
+                *highest = (*highest).max(latest.order);
+            }
         }
         self.entries.insert(session.to_string(), stacks);
         self.touch_session(session);

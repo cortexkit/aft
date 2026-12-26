@@ -3,7 +3,13 @@
  * Structural overview and symbol/section inspection.
  */
 
-import { coerceBoolean, coerceTargetParam, revisionRefArg } from "@cortexkit/aft-bridge";
+import {
+  coerceBoolean,
+  coerceTargetParam,
+  outlineDescriptionParts,
+  renderDescription,
+  revisionRefArg,
+} from "@cortexkit/aft-bridge";
 import type {
   AgentToolResult,
   ExtensionAPI,
@@ -363,29 +369,11 @@ export function renderZoomResult(
   });
 }
 
-/**
- * The outline description's steer toward focused reading. It names
- * `aft_search`, `aft_zoom` and `aft_callgraph` only when each is registered,
- * falling back to `read` for symbol reading. Kept identical to the OpenCode copy.
- */
-function outlineFocusSteer(config: PluginContext["config"]): string {
-  const zoomEnabled = toolEnabled(config, "aft_zoom");
-  const reader = zoomEnabled ? "aft_zoom" : "read";
-  const locate = toolEnabled(config, "aft_search") ? `aft_search + ${reader}` : reader;
-  const callgraph = zoomEnabled
-    ? toolEnabled(config, "aft_callgraph")
-      ? " aft_zoom with `callgraph:true` gives one-level forward calls-out; use aft_callgraph only for reverse callers or multi-level traces."
-      : " aft_zoom with `callgraph:true` gives one-level forward calls-out."
-    : "";
-  return `For understanding a specific feature, prefer ${locate} on named symbols; use aft_outline on a whole directory only for high-level structure mapping.${callgraph}`;
-}
-
 export function registerReadingTools(
   pi: ExtensionAPI,
   ctx: PluginContext,
   surface: ReadingSurface,
 ): void {
-  const zoomEnabled = toolEnabled(ctx.config, "aft_zoom");
   const ghReadEnabled = resolveGithubConfig(ctx.config).read;
   const githubOutlineDescription = whenGhReadEnabled(
     ghReadEnabled,
@@ -395,7 +383,14 @@ export function registerReadingTools(
     ghReadEnabled,
     "Batch targets may use `issue://NUMBER` or `pr://NUMBER` (including `OWNER/REPO` forms) to inspect GitHub discussion ordinals.",
   );
-  const outlineDescription = `Structural outline of source code, documentation files, or remote URLs. For code, returns symbols (functions, classes, types) with line ranges. For Markdown and HTML, returns heading hierarchy. Use this to explore structure before reading specific sections with ${zoomEnabled ? "aft_zoom" : "read"}. With \`files: true\`, the outline is breadth-first with directory rollups; drill in by outlining a subdirectory. Rows show language, symbol count, and line count.\n\n${outlineFocusSteer(ctx.config)}\n\nPass a single \`target\`:\n  • file path → outline that file (with signatures)\n  • directory path → outline source files under it\n  • URL (http:// or https://) → fetch and outline a remote HTML/Markdown document\n  • array of paths → outline files and directories in one call; with files:true, every path must be a directory${githubOutlineDescription ? `\n\n${githubOutlineDescription}` : ""}\n\nWhen a list is cut, the reply ends with \`shown N of M <unit> (<reason>) · narrow: <knobs>\`; absence of that line means the list is complete.`;
+  const outlineDescription = renderDescription(
+    outlineDescriptionParts(false, githubOutlineDescription),
+    (name) => {
+      if (name === "read") return name;
+      const spelling = `aft_${name}`;
+      return toolEnabled(ctx.config, spelling) ? spelling : undefined;
+    },
+  );
   const zoomDescription =
     'Inspect code symbols or documentation sections. Pass lookups in `batch: [{ target, symbols }]`; a single lookup is a one-entry batch. Mix files and URLs in one batch, for example `batch: [{ target: "src/app.ts", symbols: "run" }, { target: "https://example.com/docs", symbols: "Overview" }]`. Each target is auto-detected as a file path or an HTTP/HTTPS URL. `symbols` is a string or string array. Markdown and HTML lookups return the section under the heading. Top-level `contextLines` and `callgraph` apply to every entry; callgraph adds calls-out and called-by annotations. Each failed lookup reports its own error line.' +
     (githubZoomDescription ? `\n\n${githubZoomDescription}` : "");

@@ -455,6 +455,56 @@ fn every_reader_answers_the_same_from_a_compact_task() {
     assert_eq!((report.killed.len(), report.already_finished), (0, 1));
 }
 
+/// The path of an output file leads to its compact task without a look at the
+/// others, also when the captured folder does not name the task.
+#[test]
+fn output_lookup_compares_only_the_compact_task_its_path_names() {
+    let f = Fixture::new();
+    let ids = ["one", "two", "three"].map(|word| f.finish_and_deliver(&format!("echo {word}")));
+    for id in &ids {
+        f.compact(id);
+    }
+    let owned = |path: &Path| {
+        task_records::OUTPUT_OWNERS_COMPARED.with(|count| count.set(0));
+        let owned = f.registry.is_session_owned_artifact_path(SESSION, path);
+        (
+            owned,
+            task_records::OUTPUT_OWNERS_COMPARED.with(std::cell::Cell::get),
+        )
+    };
+    let ordinary = f.storage.path().join("source.rs");
+    fs::write(&ordinary, "fn main() {}\n").unwrap();
+    assert_eq!(owned(&ordinary), (false, 0));
+    for id in &ids {
+        let paths = f.registry.task_paths_for_session(id, SESSION).unwrap();
+        assert_eq!(owned(&paths.stdout), (true, 1));
+    }
+
+    // Register the last task again while its output folder is a link.
+    let id = &ids[2];
+    let paths = f.registry.task_paths_for_session(id, SESSION).unwrap();
+    let metadata = read_task(&paths.json).unwrap();
+    f.registry.inner.tasks.lock().unwrap().remove(id);
+    let captured = f.storage.path().join("captured");
+    fs::rename(&paths.io_dir, &captured).unwrap();
+    std::os::unix::fs::symlink(&captured, &paths.io_dir).unwrap();
+    f.registry
+        .insert_rehydrated_task(metadata, paths.clone(), true)
+        .unwrap();
+    fs::remove_file(&paths.io_dir).unwrap();
+    fs::create_dir(&paths.io_dir).unwrap();
+
+    let output = captured.join("stdout");
+    assert_eq!(owned(&output), (true, 1));
+    f.compact(id);
+    assert_eq!(owned(&output), (true, 1));
+    f.registry.task(id).unwrap();
+    assert!(!f.is_compact(id));
+    assert_eq!(owned(&output), (true, 1));
+    f.registry.inner.tasks.lock().unwrap().remove(id);
+    assert_eq!(owned(&output), (false, 0));
+}
+
 /// Garbage collection removes both forms at the same age, and gives a failed
 /// deletion the same number of retries.
 #[test]
@@ -675,6 +725,96 @@ fn a_remote_job_is_compacted_only_after_it_handed_everything_back() {
     assert_eq!((own.as_str(), other.as_str()), (done.as_str(), job));
     assert_eq!(loads, 0);
     assert!(f.registry.is_remote_task(&done, SESSION));
+}
+
+/// After a restart the registry does not hold a session's finished tasks. The
+/// database row of a runner job says which saved record to read, but only the
+/// record itself answers, and without a row that holds true all are read.
+#[test]
+fn a_job_lookup_after_a_restart_first_reads_the_record_its_row_names() {
+    use crate::bash_background::persistence::{create_task_layout, work_counts};
+    const TASKS: usize = 40;
+    let job = "00000000-0000-4000-8000-00000000000a";
+    let storage = tempfile::tempdir().unwrap();
+    let (registry, db, _) = test_support::registry_with_db_and_frames(storage.path());
+    let owner = |principal: &str| TaskIdentity {
+        principal: Some(principal.into()),
+        harness: "opencode".into(),
+        session: SESSION.into(),
+    };
+    // Records are read in the order of their names, so the last name is the
+    // one that a search through all of them finds last.
+    let mut ids: Vec<String> = (0..TASKS).map(|_| random_slug()).collect();
+    ids.sort();
+    let last = ids[TASKS - 1].clone();
+    let record = |id: &str, job: Option<&str>| {
+        let mut metadata = PersistedTask::starting(
+            id.into(),
+            SESSION.into(),
+            "echo done".into(),
+            storage.path().into(),
+            Some(storage.path().into()),
+            Some(30_000),
+            true,
+            true,
+        );
+        metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+        metadata.completion_delivered = true;
+        metadata.launching_identity = Some(owner("mine"));
+        metadata.remote = job.map(|job| remote_task(job, serde_json::json!({})));
+        metadata
+    };
+    let paths: HashMap<String, TaskPaths> = ids
+        .iter()
+        .map(|id| {
+            let layout = create_task_layout(storage.path(), SESSION, id).unwrap();
+            (id.clone(), layout.paths.clone())
+        })
+        .collect();
+    let save_file = |id: &str, job: Option<&str>| {
+        write_task(&paths[id].json, &record(id, job)).unwrap();
+    };
+    let save_row = |id: &str, job: Option<&str>| {
+        let row = record(id, job).to_bash_task_row("opencode", &paths[id]);
+        crate::db::bash_tasks::upsert_bash_task(&db.lock().unwrap(), &row.unwrap()).unwrap();
+    };
+    for id in &ids {
+        let job = (*id == last).then_some(job);
+        save_file(id, job);
+        save_row(id, job);
+    }
+    // The answer for `principal`, and how many saved records it took.
+    let lookup = |principal: &str, job: &str, session: &str| {
+        let _identity = task_identity_scope(Some(owner(principal)));
+        work_counts::reset();
+        let found = registry.resolve_task_reference(job, session, storage.path());
+        let counts = work_counts::get();
+        assert_eq!(counts.parses, counts.metadata_reads);
+        (found, counts.metadata_reads)
+    };
+
+    assert_eq!(lookup("mine", job, SESSION), (last.clone(), 1));
+
+    // The row gives nobody access, and does not end the search.
+    assert_eq!(lookup("theirs", job, SESSION), (job.into(), TASKS));
+    assert_eq!(lookup("mine", job, "other"), (job.into(), 0));
+    let unknown = "00000000-0000-4000-8000-0000000000ff";
+    assert_eq!(lookup("mine", unknown, SESSION), (unknown.into(), TASKS));
+
+    // A row that is behind its file, and one that names the wrong task.
+    save_row(&last, None);
+    assert_eq!(lookup("mine", job, SESSION), (last.clone(), TASKS));
+    save_row(&ids[0], Some(job));
+    assert_eq!(lookup("mine", job, SESSION), (last.clone(), TASKS));
+
+    // The record was replaced by one of another command.
+    save_row(&last, Some(job));
+    save_file(&last, None);
+    assert_eq!(lookup("mine", job, SESSION), (job.into(), TASKS));
+
+    save_file(&last, Some(job));
+    registry.clear_db_pool();
+    assert_eq!(lookup("mine", job, SESSION), (last, TASKS));
 }
 
 #[test]

@@ -294,8 +294,11 @@ impl PageSource for SessionReader<'_> {
             if crate::db::file_identity::is_live_sqlite_handle(&metadata) {
                 return Ok(Err(ReadFailure::Denied));
             }
+            if aft_base::opened_floor::check_file(&resolved, &file).is_err() {
+                return Ok(Err(ReadFailure::Denied));
+            }
             // Where the handle really is, judged below on the caller's thread.
-            let Ok(opened) = file_read_exact::opened_location(&file) else {
+            let Ok(opened) = file_read_exact::opened_location_as(&file, &resolved) else {
                 return Ok(Err(ReadFailure::Denied));
             };
             let opened = crate::path_identity::normalize_path(&opened);

@@ -21,8 +21,11 @@ import {
   AftConfigSchema,
   loadAftConfig,
   migrateAftConfigLocations,
+  resolveBashConfig,
   resolveBridgePoolTransportOptions,
-  resolveProjectOverridesForConfigure,
+  resolvedDisabledTools,
+  resolvedIndexes,
+  resolveGithubConfig,
 } from "../config.js";
 
 const packageRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -1997,36 +2000,26 @@ describe("loadAftConfig", () => {
   });
 });
 
-describe("resolveProjectOverridesForConfigure", () => {
-  test("forwards the project-settable host fallback gate", () => {
+describe("host config decisions", () => {
+  test("honors the project-settable host fallback gate", () => {
     expect(
-      resolveProjectOverridesForConfigure({ disabled_tools: [], bash: { host_fallback: true } }),
-    ).toMatchObject({
-      bash: { host_fallback: true },
-    });
+      resolveBashConfig({ disabled_tools: [], bash: { host_fallback: true } }).host_fallback,
+    ).toBe(true);
   });
 
-  test("forwards effective github gates to Rust configure", () => {
+  test("enabling GitHub writes also enables reads", () => {
     expect(
-      resolveProjectOverridesForConfigure({
+      resolveGithubConfig({
         disabled_tools: [],
         github: { shim: true, read: false, write: true },
       }),
-    ).toMatchObject({
-      github: { shim: true, read: true, write: true },
-    });
+    ).toEqual({ shim: true, read: true, write: true });
   });
 
-  test("forwards index switches to Rust configure", () => {
-    expect(
-      resolveProjectOverridesForConfigure({
-        disabled_tools: [],
-        indexes: { callgraph: false },
-      }),
-    ).toMatchObject({
-      disabled_tools: [],
-      indexes: { callgraph: false, semantic: true, trigram: true },
-    });
+  test("resolves all index switches and preserves an explicitly empty disabled list", () => {
+    const config = { disabled_tools: [], indexes: { callgraph: false } };
+    expect(resolvedDisabledTools(config)).toEqual([]);
+    expect(resolvedIndexes(config)).toEqual({ callgraph: false, semantic: true, trigram: true });
   });
 });
 

@@ -1,4 +1,6 @@
-use std::io::{self, Write};
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -59,11 +61,96 @@ fn append_record(paths: &StatePaths, record: &Value, origin: AuditOrigin) -> io:
     let mut line = serde_json::to_vec(&AuditLine { record, origin }).map_err(io::Error::other)?;
     line.push(b'\n');
     let mut options = crate::private_storage::options();
-    let mut file = open_plain(&paths.bypass_audit, options.create(true).append(true))?;
+    let mut file = open_plain(
+        &paths.bypass_audit,
+        options.create(true).read(true).append(true),
+    )?;
+    // Serialize the tail check with appends so a partial write cannot join two records.
+    file.lock()?;
+    if file.metadata()?.len() > 0 {
+        let mut tail = [0];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut tail)?;
+        if tail != [b'\n'] {
+            line.insert(0, b'\n');
+        }
+    }
     file.write_all(&line)?;
     // An operator bypass is allowed only after the audit record is durable enough
     // to survive a process replacement. If this returns an error we do not exec.
     aft_store::sync::sync_data(&file, &paths.bypass_audit)
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum BypassAuditReport {
+    Recent {
+        bypass_audit_count: Option<usize>,
+        bypass_audit_recent: Option<VecDeque<Value>>,
+    },
+    Full {
+        bypass_audit: Option<Vec<Value>>,
+    },
+}
+
+pub(super) fn report(paths: &StatePaths, full: bool) -> (BypassAuditReport, Option<String>) {
+    if full {
+        let (bypass_audit, error) = read_bypass_audit(paths);
+        return (BypassAuditReport::Full { bypass_audit }, error);
+    }
+    const RECENT_LIMIT: usize = 10;
+    let mut count = 0;
+    let mut recent = VecDeque::with_capacity(RECENT_LIMIT);
+    let result = visit_bypass_audit(paths, |record| {
+        count += 1;
+        if recent.len() == RECENT_LIMIT {
+            recent.pop_front();
+        }
+        recent.push_back(record);
+    });
+    let (bypass_audit_count, bypass_audit_recent, error) = match result {
+        Ok(skipped) => (Some(count), Some(recent), skipped_message(skipped)),
+        Err(error) => (None, None, Some(error)),
+    };
+    (
+        BypassAuditReport::Recent {
+            bypass_audit_count,
+            bypass_audit_recent,
+        },
+        error,
+    )
+}
+
+pub(super) fn read_bypass_audit(paths: &StatePaths) -> (Option<Vec<Value>>, Option<String>) {
+    let mut records = Vec::new();
+    match visit_bypass_audit(paths, |record| records.push(record)) {
+        Ok(skipped) => (Some(records), skipped_message(skipped)),
+        Err(error) => (None, Some(error)),
+    }
+}
+
+fn skipped_message(skipped: usize) -> Option<String> {
+    let noun = if skipped == 1 { "line" } else { "lines" };
+    (skipped > 0).then(|| format!("bypass audit skipped {skipped} malformed {noun}"))
+}
+
+fn visit_bypass_audit(paths: &StatePaths, mut visit: impl FnMut(Value)) -> Result<usize, String> {
+    let unavailable = |error| format!("bypass audit is unavailable: {error}");
+    let file = match open_plain(&paths.bypass_audit, OpenOptions::new().read(true)) {
+        Ok(file) => file,
+        // The audit file is created on the first bypass, so absence means no entries yet.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(unavailable(error)),
+    };
+    let mut skipped = 0;
+    for line in BufReader::new(file).split(b'\n') {
+        let line = line.map_err(unavailable)?;
+        match serde_json::from_slice(&line) {
+            Ok(record) => visit(record),
+            Err(_) => skipped += 1,
+        }
+    }
+    Ok(skipped)
 }
 
 #[derive(Default, Serialize)]
@@ -291,7 +378,7 @@ mod tests {
 
         append_record(&paths, &record, AuditOrigin::default()).unwrap();
 
-        let (records, error) = super::super::read_bypass_audit(&paths);
+        let (records, error) = read_bypass_audit(&paths);
         assert!(error.is_none());
         assert_eq!(records.unwrap(), vec![record]);
     }

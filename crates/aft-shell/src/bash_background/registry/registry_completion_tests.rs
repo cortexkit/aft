@@ -8,14 +8,32 @@ fn bash_background_timeout_cleanup_notice_survives_restart() {
     const WARNING: &str = "The command timed out. AFT could not confirm that all child processes stopped; some may still be running.";
     let session = "session";
     let task_id = "bash-aaaaaaaaaaaaaaa1";
-    for (cleanup, expected_warning) in [
-        (TimeoutCleanup::default(), "".to_string()),
+    let unconfirmed = TimeoutCleanup {
+        incomplete: true,
+        observed_survivors: 0,
+    };
+    let stopped = WARNING.strip_prefix("The command timed out. ").unwrap();
+    for (cleanup, status, exit, label, expected_warning) in [
         (
-            TimeoutCleanup {
-                incomplete: true,
-                observed_survivors: 0,
-            },
+            TimeoutCleanup::default(),
+            BgTaskStatus::TimedOut,
+            124,
+            "timed out",
+            "".to_string(),
+        ),
+        (
+            unconfirmed,
+            BgTaskStatus::TimedOut,
+            124,
+            "timed out",
             format!("    {WARNING}\n"),
+        ),
+        (
+            unconfirmed,
+            BgTaskStatus::Killed,
+            137,
+            "killed",
+            format!("    {stopped}\n"),
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -36,8 +54,8 @@ fn bash_background_timeout_cleanup_notice_survives_restart() {
         metadata.completion_has_env_secrets = Some(false);
         metadata.completion_has_non_ticket_env_secrets = Some(false);
         write_task_at(&layout, &metadata).unwrap();
-        metadata.mark_terminal(BgTaskStatus::TimedOut, Some(124), None);
-        // Model the timeout's terminal record without needing macOS process cleanup.
+        metadata.mark_terminal(status.clone(), Some(exit), None);
+        // Model the stop's terminal record without needing macOS process cleanup.
         metadata.timeout_cleanup = Some(cleanup);
 
         let (original, _, _) = registry_with_db_and_frames(dir.path());
@@ -45,11 +63,11 @@ fn bash_background_timeout_cleanup_notice_survives_restart() {
         original.enqueue_completion_if_needed(&metadata, Some(&layout.paths), false);
 
         let assert_notice = |completion: BgCompletion| {
-            assert_eq!(completion.status, BgTaskStatus::TimedOut);
-            assert_eq!(completion.exit_code, Some(124));
+            assert_eq!(completion.status, status);
+            assert_eq!(completion.exit_code, Some(exit));
             let frame = serde_json::to_value(completion.into_push_frame()).unwrap();
             let notice = crate::bash_background::notice_text::completion(&frame);
-            assert_eq!(notice, format!("<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task {task_id} (timed out)\n{expected_warning}    captured output\n</system-reminder>"));
+            assert_eq!(notice, format!("<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task {task_id} ({label})\n{expected_warning}    captured output\n</system-reminder>"));
         };
         assert_notice(wait_for_pending_completion(&original, session, task_id));
         original.detach();

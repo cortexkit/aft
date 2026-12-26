@@ -1,9 +1,12 @@
-//! Expire unattended file-access asks without racing a retry of the same call.
+//! Expire unattended file-access asks without racing a retry of the same call,
+//! and without losing an answer that came just before.
+use super::answers::{self, Withdrawn};
 use super::{ConsentError, ConsentTransport, HeldCall, Hold, Prepared, SubcConsentTransport};
 use crate::context::App;
-use crate::db::access_asks::AskKey;
+use crate::db::access_asks::{self as asks, AskKey};
 use crate::db::access_grants::ScopeKey;
 use crate::db::DbMutex;
+use aft_base::awake_time::{process_elapsed, RETURN_GRACE};
 use rusqlite::{params, Connection};
 use serde_json::json;
 use std::collections::HashMap;
@@ -55,6 +58,9 @@ impl CallUse {
             .actor_context(&call.identity.root)
             .and_then(|ctx| ctx.db())
             .map(|db| (db, prep.call_key.clone()));
+        if let Some((db, call_key)) = &self.row {
+            answers::remember(&call.executor, db, &call.identity, call_key);
+        }
     }
 
     pub(super) async fn finish(mut self) {
@@ -190,20 +196,18 @@ struct Candidate {
     call_key: String,
     elicitation: Option<String>,
     last_use: i64,
+    /// The card needs no withdrawal; the row only waited for a repeat of its call.
+    left: bool,
 }
 
-fn candidates(
-    conn: &Connection,
-    cursor: i64,
-    cutoff: i64,
-    limit: i64,
-) -> rusqlite::Result<Vec<Candidate>> {
+fn candidates(conn: &Connection, cursor: i64, limit: i64) -> rusqlite::Result<Vec<Candidate>> {
     let mut stmt = conn.prepare(
-        "SELECT rowid,owner,scope_ref,epoch,args_hash,call_key,elicitation_id,created_at
-         FROM access_asks WHERE rowid>?1 AND created_at<?2 AND call_key IS NOT NULL
-         AND json_extract(pending,'$.mode') IN ('read','write') ORDER BY rowid LIMIT ?3",
+        "SELECT rowid,owner,scope_ref,epoch,args_hash,call_key,elicitation_id,created_at,holder IS ?3
+         FROM access_asks WHERE rowid>?1 AND call_key IS NOT NULL
+         AND (json_extract(pending,'$.mode') IN ('read','write') OR holder IS ?3)
+         ORDER BY rowid LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![cursor, cutoff, limit], |row| {
+    let rows = stmt.query_map(params![cursor, limit, asks::LEFT], |row| {
         let epoch: String = row.get(3)?;
         let epoch = epoch.parse().map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
@@ -225,6 +229,7 @@ fn candidates(
             call_key: row.get(5)?,
             elicitation: row.get(6)?,
             last_use: row.get(7)?,
+            left: row.get(8)?,
         })
     })?;
     rows.collect()
@@ -266,7 +271,7 @@ pub(super) async fn refile_withdrawn(call: &HeldCall, prep: &Prepared) -> Hold {
     }
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     db: &Db,
     f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
 ) -> Result<T, String> {
@@ -288,6 +293,19 @@ pub struct Sweep {
     // while a waiter is active. Cards removed elsewhere disappear on wrap.
     pass: u64,
     failed: HashMap<String, u64>,
+    open: HashMap<String, Observation>,
+}
+
+struct Observation {
+    elicitation: Option<String>,
+    since: Duration,
+    pass: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct SweepTime {
+    pub wall_ms: i64,
+    pub awake: Duration,
 }
 
 impl Sweep {
@@ -297,13 +315,13 @@ impl Sweep {
         transport: Option<&dyn ConsentTransport>,
         limit: i64,
         budget: Duration,
-        wall_ms: i64,
+        time: SweepTime,
         now: impl Fn() -> Instant,
     ) -> Result<(), String> {
         let deadline = now() + budget;
-        let cutoff = wall_ms.saturating_sub(IDLE_MS);
+        let cutoff = time.wall_ms.saturating_sub(IDLE_MS);
         let cursor = self.cursor;
-        let rows = blocking(db, move |conn| candidates(conn, cursor, cutoff, limit)).await?;
+        let rows = blocking(db, move |conn| candidates(conn, cursor, limit)).await?;
         let end = (rows.len() as i64) < limit;
         for row in rows {
             if now() >= deadline {
@@ -311,6 +329,26 @@ impl Sweep {
             }
             if let Some(pass) = self.failed.get_mut(&row.call_key) {
                 *pass = self.pass;
+            }
+            // Wall time alone cannot show how long a card was visible. A new
+            // card (or a new AFT process) starts a separate awake window.
+            let observation =
+                self.open
+                    .entry(row.call_key.clone())
+                    .or_insert_with(|| Observation {
+                        elicitation: row.elicitation.clone(),
+                        since: time.awake,
+                        pass: self.pass,
+                    });
+            if observation.elicitation != row.elicitation {
+                observation.elicitation.clone_from(&row.elicitation);
+                observation.since = time.awake;
+            }
+            observation.pass = self.pass;
+            if row.last_use >= cutoff || time.awake.saturating_sub(observation.since) < RETURN_GRACE
+            {
+                self.cursor = row.rowid;
+                continue;
             }
             let Some(_guard) = begin_withdrawal(&row.key) else {
                 self.cursor = row.rowid;
@@ -328,43 +366,59 @@ impl Sweep {
                 return Ok(());
             }
             self.cursor = row.rowid;
-            if let Some(id) = &row.elicitation {
+            if let Some(id) = row.elicitation.as_ref().filter(|_| !row.left) {
                 let timeout = remaining.min(super::UNARY_TIMEOUT);
-                let result = match transport {
+                let reply = match transport {
                     Some(transport) => {
                         tokio::time::timeout(timeout, transport.withdraw_idle(id.clone(), timeout))
                             .await
-                            .map_err(|_| "withdrawal timed out".to_owned())
-                            .and_then(|reply| {
-                                let settled = reply
-                                    .and_then(|record| super::decode_record(&record))
-                                    .map_err(|e| format!("{e:?}"))?;
-                                if settled == super::Settlement::Pending {
-                                    return Err("Cingulate returned an open card".into());
-                                }
-                                Ok(())
-                            })
+                            .map_or_else(
+                                |_| Withdrawn::Unknown("withdrawal timed out".into()),
+                                Withdrawn::read,
+                            )
                     }
-                    None => Err("Cingulate transport is unavailable".into()),
+                    None => Withdrawn::Unknown("Cingulate transport is unavailable".into()),
                 };
-                if let Err(error) = result {
-                    if self
-                        .failed
-                        .insert(row.call_key.clone(), self.pass)
-                        .is_none()
-                    {
-                        log::warn!("idle consent.withdraw failed for {id}: {error}");
+                match reply {
+                    Withdrawn::Closed => {}
+                    Withdrawn::Unknown(error) => {
+                        if self
+                            .failed
+                            .insert(row.call_key.clone(), self.pass)
+                            .is_none()
+                        {
+                            log::warn!("idle consent.withdraw failed for {id}: {error}");
+                        }
+                        continue;
                     }
-                    continue;
+                    Withdrawn::Answered { settled, record } => {
+                        self.failed.remove(&row.call_key);
+                        let key = row.key.clone();
+                        let saved = blocking(db, move |conn| asks::get(conn, &key)).await?;
+                        let ask = answers::Taken {
+                            key: row.key.clone(),
+                            call_key: row.call_key.clone(),
+                            elicitation: id.clone(),
+                            prep: saved.and_then(super::open_prepared).map(|(prep, _)| prep),
+                        };
+                        let asker = answers::asker(db, &row.key, &row.call_key);
+                        answers::keep(db, asker.as_ref(), ask, &settled, &record, time.wall_ms)
+                            .await?;
+                        continue;
+                    }
                 }
             }
             self.failed.remove(&row.call_key);
+            self.open.remove(&row.call_key);
             blocking(db, move |conn| discard_card(conn, &row.key, &row.call_key)).await?;
         }
         if end {
             self.cursor = 0;
             self.failed.retain(|_, last_seen| *last_seen == self.pass);
+            self.open
+                .retain(|_, observation| observation.pass == self.pass);
             self.pass = self.pass.wrapping_add(1);
+            answers::forget_closed(db).await?;
         }
         Ok(())
     }
@@ -409,8 +463,27 @@ mod tests {
         }
         let mut sweep = Sweep::default();
         let now = Instant::now();
+        let wall_ms = IDLE_MS + 2;
         sweep
-            .run(&db, None, 2, SWEEP_BUDGET, IDLE_MS + 2, || now)
+            .run(
+                &db,
+                None,
+                2,
+                SWEEP_BUDGET,
+                SweepTime {
+                    wall_ms,
+                    awake: Duration::ZERO,
+                },
+                || now,
+            )
+            .await
+            .unwrap();
+        let time = SweepTime {
+            wall_ms,
+            awake: RETURN_GRACE,
+        };
+        sweep
+            .run(&db, None, 2, SWEEP_BUDGET, time, || now)
             .await
             .unwrap();
         assert!(
@@ -420,7 +493,7 @@ mod tests {
 
         discard_card(&db.lock().unwrap(), &key, "call").unwrap();
         sweep
-            .run(&db, None, 2, SWEEP_BUDGET, IDLE_MS + 2, || now)
+            .run(&db, None, 2, SWEEP_BUDGET, time, || now)
             .await
             .unwrap();
         assert!(
@@ -489,7 +562,10 @@ pub fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
                         transport.as_deref(),
                         ROW_LIMIT,
                         SWEEP_BUDGET,
-                        wall_now(),
+                        SweepTime {
+                            wall_ms: wall_now(),
+                            awake: process_elapsed(),
+                        },
                         Instant::now,
                     )
                     .await

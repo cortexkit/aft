@@ -122,8 +122,7 @@ mod tests {
         let args = json!({"command":"cat stdout.txt; cat stderr.txt >&2", "compressed":false, "wait":true});
         let mut call = subc_protocol::tool_call::ToolCallRequest::new("bash", args.clone());
         call.call_key = Some(name.into());
-        call.schema_pin = crate::subc::tool_views::SHIPPED
-            .keys()
+        call.schema_pin = crate::subc::tool_views::legacy_pins()
             .find(|pin| crate::subc::tool_views::has_bash_tail(pin))
             .cloned();
         assert!(call.schema_pin.is_some());

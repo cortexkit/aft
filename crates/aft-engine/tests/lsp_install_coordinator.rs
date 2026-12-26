@@ -54,34 +54,6 @@ fn project(file: &str) -> (tempfile::TempDir, PathBuf) {
     (temp, root)
 }
 
-#[test]
-#[ignore = "manual rebind timing"]
-fn measure_100_lsp_rebinds() {
-    let (_project, root) = project("main.py");
-    for entry in 0..199 {
-        let dir = root.join(format!("dir-{entry}"));
-        fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("fixture.txt"), "fixture\n").unwrap();
-    }
-    let installer =
-        InstallCoordinator::start(None, Installers::default, PASS_WINDOW, Arc::new(now));
-    let state = installer.handle();
-    let rebind = || {
-        let ticket = installer.bind(root.clone()).unwrap();
-        snapshot(&state, &ticket);
-        installer.unbind(root.clone());
-    };
-    rebind();
-    let start = Instant::now();
-    for _ in 0..100 {
-        rebind();
-    }
-    eprintln!(
-        "100 settled rebinds of a 200-directory fixture: {:?}",
-        start.elapsed()
-    );
-}
-
 fn discovery_coordinator() -> Coordinator {
     Coordinator::new(
         Arc::new(InstallerStateWriter::new()),
@@ -456,6 +428,7 @@ mod unix {
     use aft_lsp_install::validate::GithubFailureMarker;
     use github_fixture::{Fixture, Reply, ASSET};
     use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::oneshot;
 
     fn npm(root: &Path, body: &str) -> NpmInstaller {
@@ -489,7 +462,7 @@ mod unix {
             Some(cache.to_owned()),
             move || Installers {
                 npm: Some(npm),
-                github: None,
+                ..Installers::default()
             },
             PASS_WINDOW,
             clock,
@@ -528,7 +501,7 @@ mod unix {
                         chmod +x node_modules/.bin/pyright-langserver
                     "#,
                 )),
-                github: None,
+                ..Installers::default()
             },
             PASS_WINDOW,
             clock,
@@ -556,7 +529,9 @@ mod unix {
         *time.lock() += LOCK_POLL;
         coordinator.drive();
         let event = next_task(&mut coordinator).await;
-        assert!(matches!(event, Event::Validated(s, _, Ok(CacheStatus::Busy)) if s.id == spec.id));
+        assert!(
+            matches!(event, Event::Validated(s, _, Ok(CacheStatus::Busy), None) if s.id == spec.id)
+        );
         coordinator.complete(event);
         coordinator.drive();
         assert!(coordinator.tasks.is_empty(), "must wait for the next poll");
@@ -565,7 +540,9 @@ mod unix {
         *time.lock() += LOCK_POLL;
         coordinator.drive();
         let event = next_task(&mut coordinator).await;
-        assert!(matches!(event, Event::Validated(s, _, Ok(CacheStatus::Miss)) if s.id == spec.id));
+        assert!(
+            matches!(event, Event::Validated(s, _, Ok(CacheStatus::Miss), None) if s.id == spec.id)
+        );
         coordinator.complete(event);
         assert!(
             coordinator.due(spec, *time.lock()),
@@ -578,7 +555,7 @@ mod unix {
         coordinator.complete(event);
         let event = next_task(&mut coordinator).await;
         assert!(
-            matches!(event, Event::Validated(s, _, Ok(CacheStatus::Hit(_))) if s.id == spec.id)
+            matches!(event, Event::Validated(s, _, Ok(CacheStatus::Hit(_)), None) if s.id == spec.id)
         );
         coordinator.complete(event);
         coordinator.drive();
@@ -658,8 +635,8 @@ mod unix {
             let coordinator = InstallCoordinator::start(
                 Some(cache.path().into()),
                 move || Installers {
-                    npm: None,
                     github: Some(github),
+                    ..Installers::default()
                 },
                 PASS_WINDOW,
                 Arc::new(now),
@@ -814,6 +791,106 @@ mod unix {
         wait_finished(&state).await;
         install.assert_no_payload();
         install.fixture.assert_no_request();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_installer_uses_a_server_on_path_and_downloads_once_it_is_gone() {
+        let cache = tempfile::tempdir().unwrap();
+        let (project, root) = project("main.tex");
+        let binary = project.path().join(TEXLAB);
+        std::fs::write(&binary, b"external server").unwrap();
+        let program = PathProgram::read(binary).unwrap();
+        let mut fixture = Fixture::new().await;
+        let github = GithubInstaller::new(fixture.client.clone(), None).unwrap();
+        let present = Arc::new(AtomicBool::new(true));
+        let seen = Arc::clone(&present);
+        let coordinator = InstallCoordinator::start(
+            Some(cache.path().into()),
+            move || Installers {
+                github: Some(github),
+                on_path: Arc::new(move |binary: &str| {
+                    (binary == TEXLAB && seen.load(Ordering::Relaxed)).then(|| program.clone())
+                }),
+                ..Installers::default()
+            },
+            PASS_WINDOW,
+            Arc::new(now),
+        );
+        coordinator.settings(1, &Config::default());
+        let state = coordinator.handle();
+        let found = snapshot(&state, &coordinator.bind(root.clone()).unwrap());
+        assert!(found.inflight_by_root.is_empty(), "nothing to download");
+        assert!(found.folders.is_empty());
+        fixture.assert_no_request();
+
+        present.store(false, Ordering::Relaxed);
+        coordinator.bind(root.clone()).unwrap();
+        fixture.next(TEXLAB_LIST).await.respond(Reply::ok(
+            serde_json::json!([texlab_release("1")]).to_string(),
+        ));
+        fixture
+            .next("/download")
+            .await
+            .respond(Reply::ok(texlab_archive()));
+        let published = || {
+            let current = state.snapshot();
+            current.folders.len() == 1 && current.inflight_by_root.is_empty()
+        };
+        wait_for(Duration::from_secs(15), published);
+
+        // Keep the managed copy ready as a fallback without replacing PATH.
+        present.store(true, Ordering::Relaxed);
+        let back = snapshot(&state, &coordinator.bind(root.clone()).unwrap());
+        assert_eq!(back.folders.len(), 1);
+        assert!(back.path_first_binaries.contains(TEXLAB));
+        fixture.assert_no_request();
+
+        coordinator.settings(2, &config(&[(REPO, "v1")]));
+        fixture
+            .next(TEXLAB_V1)
+            .await
+            .respond(Reply::ok(texlab_release("1").to_string()));
+        wait_for(Duration::from_secs(15), published);
+        assert!(!state.snapshot().path_first_binaries.contains(TEXLAB));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_installer_downloads_after_path_start_failure_without_a_rebind() {
+        let cache = tempfile::tempdir().unwrap();
+        let (project, root) = project("main.tex");
+        let binary = project.path().join(TEXLAB);
+        std::fs::write(&binary, b"unusable external server").unwrap();
+        let program = PathProgram::read(binary).unwrap();
+        let observed = program.clone();
+        let mut fixture = Fixture::new().await;
+        let github = GithubInstaller::new(fixture.client.clone(), None).unwrap();
+        let coordinator = InstallCoordinator::start(
+            Some(cache.path().into()),
+            move || Installers {
+                github: Some(github),
+                on_path: Arc::new(move |binary| (binary == TEXLAB).then(|| observed.clone())),
+                ..Installers::default()
+            },
+            PASS_WINDOW,
+            Arc::new(now),
+        );
+        coordinator.settings(1, &Config::default());
+        let state = coordinator.handle();
+        let found = snapshot(&state, &coordinator.bind(root).unwrap());
+        assert!(found.folders.is_empty() && found.inflight_by_root.is_empty());
+        fixture.assert_no_request();
+
+        state.record_path_failure(TEXLAB, program);
+        fixture.next(TEXLAB_LIST).await.respond(Reply::ok(
+            serde_json::json!([texlab_release("1")]).to_string(),
+        ));
+        fixture
+            .next("/download")
+            .await
+            .respond(Reply::ok(texlab_archive()));
+        wait_for(Duration::from_secs(15), || {
+            !state.snapshot().folders.is_empty()
+        });
     }
 
     #[test]
@@ -1033,7 +1110,7 @@ mod unix {
         let busy = snapshot(&state, &reloaded.bind(root.clone()).unwrap());
         assert!(busy.inflight_by_root[&root].contains(NPM_BIN));
         assert!(busy.folders.is_empty());
-        *time.lock() += TimeDelta::minutes(10);
+        *time.lock() += TimeDelta::minutes(20);
         wait_for(Duration::from_secs(5), || {
             state.snapshot().inflight_by_root.is_empty()
         });

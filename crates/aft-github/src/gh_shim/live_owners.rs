@@ -413,6 +413,8 @@ struct State {
     describe_applied: u64,
     /// The newest `role.describe` call that brought no usable answer.
     describe_failed: u64,
+    /// The first failure in the current run of unanswered descriptions.
+    describe_failed_since: Option<Instant>,
     /// When a shell start last asked for a description again.
     described_again: Option<Instant>,
     /// Counts the answers that did not offer the list. A list read that began
@@ -461,6 +463,34 @@ pub(crate) fn for_root(root: &Path) -> Arc<LiveOwners> {
 /// The daemon's owners for the state directory this process uses.
 pub(crate) fn for_daemon() -> Arc<LiveOwners> {
     for_root(&StatePaths::process_root())
+}
+
+/// A health probe only reads bot ownership already loaded by this process.
+pub fn bot_writes_unavailable() -> bool {
+    let owners = OWNERS
+        .try_lock()
+        .ok()
+        .and_then(|owners| owners.get(&StatePaths::process_root()).cloned());
+    owners.is_some_and(|owners| {
+        owners
+            .state
+            .try_lock()
+            .is_ok_and(|state| state.bot_writes_unavailable(Instant::now()))
+    })
+}
+
+impl State {
+    fn bot_writes_unavailable(&self, now: Instant) -> bool {
+        // An unread first list can protect a possible bot, but does not mean
+        // this computer has used one. A damaged record may hold known bots.
+        if self.known == known::Known::Never || !known::any(&self.view, &self.known) {
+            return false;
+        }
+        !matches!(self.view, OwnerView::Live(Some(_)))
+            || self.describe_failed_since.is_some_and(|since| {
+                now.saturating_duration_since(since) > Duration::from_secs(120)
+            })
+    }
 }
 
 /// Drop the daemon's memory of a state directory, as a restart does.
@@ -543,6 +573,9 @@ impl LiveOwners {
             return false;
         }
         state.describe_applied = number;
+        if number >= state.describe_failed {
+            state.describe_failed_since = None;
+        }
         if !offered {
             state.withdrawals += 1;
             if state.view.is_live() {
@@ -564,8 +597,15 @@ impl LiveOwners {
 
     /// Note a `role.describe` call that brought no usable answer.
     pub(crate) fn describe_failed(&self, number: u64) {
+        self.describe_failed_at(number, Instant::now());
+    }
+
+    fn describe_failed_at(&self, number: u64, now: Instant) {
         let mut state = self.state();
-        state.describe_failed = state.describe_failed.max(number);
+        if number > state.describe_failed.max(state.describe_applied) {
+            state.describe_failed = number;
+            state.describe_failed_since.get_or_insert(now);
+        }
     }
 
     /// Whether a start of a command should ask for a description: the newest

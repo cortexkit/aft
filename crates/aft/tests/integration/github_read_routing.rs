@@ -28,15 +28,18 @@ fi
 if [ -n "${AFT_TEST_GH_DELAY_SECONDS:-}" ] && [ "$1" != "api" ]; then
   sleep "$AFT_TEST_GH_DELAY_SECONDS"
 fi
-case "$1" in
-  issue)
+case "$1:$2" in
+  issue:view)
     printf '%s\n' '{"number":7,"title":"Fixture issue","state":"OPEN","body":"one\ntwo\nthree\nhttps://github.com/user-attachments/files/7/screenshot.png","url":"https://github.com/owner/repo/issues/7","comments":[]}'
     ;;
-  pr)
+  pr:view)
     printf '%s\n' '{"number":9,"title":"Fixture pull request","state":"OPEN","body":"pull request body","url":"https://github.com/owner/repo/pull/9","comments":[],"files":[],"reviews":[]}'
     ;;
-  api)
+  api:graphql)
     printf '%s\n' '{"data":{"repository":{"nameWithOwner":"owner/repo","pullRequest":{"number":9,"title":"Fixture pull request","state":"OPEN","body":"pull request body","comments":[],"files":[],"reviews":[]}}}}'
+    ;;
+  api:repos/*/timeline*)
+    printf '%s\n' '[]'
     ;;
   *)
     exit 1
@@ -102,6 +105,12 @@ fn write_timeline_fake_gh(bin_dir: &Path) {
     link_cached_executable(
         &script,
         br#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --json|-R|--paginate|-f|-F) ;;
+    -*) printf 'unknown flag: %s\n' "$arg" >&2; exit 1 ;;
+  esac
+done
 case "$1:$2" in
   pr:view)
     cat <<'JSON'
@@ -113,9 +122,10 @@ JSON
 {"data":{"repository":{"nameWithOwner":"cortexkit/aft","pullRequest":{"number":999,"reviews":{"nodes":[{"author":{"login":"reviewer-one"},"body":"Looks good","state":"APPROVED","submittedAt":"2026-09-03T05:20:00Z","comments":{"totalCount":2,"nodes":[{"author":{"login":"inline-one"},"body":"Inline comment one","createdAt":"2026-09-03T05:40:00Z","path":"src/timeline.rs","line":12},{"author":{"login":"inline-two"},"body":"Inline comment two","createdAt":"2026-09-03T05:45:00Z","path":"src/timeline.rs","line":24}]}}]}}}}}
 JSON
     ;;
-  api:repos/*)
+  api:repos/*/timeline*)
+    [ "$3" = --paginate ] || exit 1
     cat <<'JSON'
-[[{"event":"labeled","created_at":"2026-09-03T05:05:00Z","actor":{"login":"maintainer"},"label":{"name":"bug"}},{"event":"closed","created_at":"2026-09-03T06:57:00Z","actor":{"login":"aft-alfonso[bot]"},"commit_id":"0123456789abcdef"},{"event":"reopened","created_at":"2026-09-03T07:00:00Z","actor":{"login":"maintainer"}}]]
+[{"event":"labeled","created_at":"2026-09-03T05:05:00Z","actor":{"login":"maintainer"},"label":{"name":"bug"}}][{"event":"closed","created_at":"2026-09-03T06:57:00Z","actor":{"login":"aft-alfonso[bot]"},"commit_id":"0123456789abcdef"},{"event":"reopened","created_at":"2026-09-03T07:00:00Z","actor":{"login":"maintainer"}}]
 JSON
     ;;
   *)
@@ -306,35 +316,47 @@ fn github_diff_recorded_gh_reads_and_pages_through_protocol() {
     let project = tempfile::tempdir().expect("create diff fixture project");
     let bin = project.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
-    let metadata =
-        include_str!("../../../aft-github/src/github_read/fixtures/pr-42-diff-metadata.json");
+    let mut metadata: Value = serde_json::from_str(include_str!(
+        "../../../aft-github/src/github_read/fixtures/pr-42-diff-metadata.json"
+    ))
+    .unwrap();
+    let view = json!({"url": metadata["html_url"]});
     // `gh api --paginate --jq` applies the filter to each page and prints one
     // compact JSON value per line, so the double answers with what the real
     // projection prints, not with the raw page.
-    let files = serde_json::from_str::<Value>(metadata).unwrap()["files"]
+    let files = metadata["files"]
         .as_array()
         .unwrap()
         .iter()
         .map(|file| json!({"path": file["path"], "previousPath": null}).to_string())
         .collect::<Vec<_>>()
         .join("\n");
+    metadata.as_object_mut().unwrap().remove("files");
     let patch = include_str!("../../../aft-github/src/github_read/fixtures/pr-42.diff");
     let script = format!(
         r#"#!/bin/sh
-# Real gh refuses --slurp together with --jq or --template.
-slurp=0; filter=0
 for arg in "$@"; do
   case "$arg" in
-    --slurp) slurp=1 ;;
-    --jq|--template) filter=1 ;;
+    --json|--repo|--paginate|--jq) ;;
+    -*) printf 'unknown flag: %s\n' "$arg" >&2; exit 1 ;;
   esac
 done
-if [ $slurp = 1 ] && [ $filter = 1 ]; then
-  echo 'the `--slurp` option is not supported with `--jq` or `--template`' >&2
-  exit 1
-fi
 case "$1:$2" in
-  pr:view) cat <<'JSON'
+  pr:view)
+    case "$*" in
+      *'--json headRefOid,changedFiles,url')
+        [ ! -e "$0.probed" ] || {{ echo 'unsupported fields probed twice' >&2; exit 1; }}
+        : > "$0.probed"
+        echo 'Unknown JSON field: "headRefOid"' >&2
+        exit 1
+        ;;
+    esac
+    [ "$*" = 'pr view 42 --json url' ] || exit 1
+    cat <<'JSON'
+{view}
+JSON
+    ;;
+  api:repos/owner/repo/pulls/42) cat <<'JSON'
 {metadata}
 JSON
     ;;
@@ -638,7 +660,7 @@ case "$1:$2" in
     printf '%s\n' '{"data":{"repository":{"nameWithOwner":"owner/repo","pullRequest":{"number":410,"title":"Counted discussion","state":"OPEN","body":"Fixture body","comments":[],"files":[],"reviews":[]}}}}'
     ;;
   api:repos/*)
-    printf '%s\n' '[[]]'
+    printf '%s\n' '[]'
     ;;
   *) exit 1 ;;
 esac

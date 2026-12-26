@@ -78,6 +78,28 @@ fn totals(examined: u64, removed: u64) -> PassTotals {
 }
 
 #[test]
+fn clock_pass_undo_retention_skips_a_large_jump_then_resumes() {
+    let storage = tempfile::tempdir().unwrap();
+    let store = open_store(storage.path());
+    let dir = store.session_dir("recent-before-jump").unwrap();
+    let baseline = 90 * 24 * HOUR;
+    mark(&dir, baseline);
+    let db = database(storage.path());
+    let mut sweep = SessionSweep::default();
+    let run = |sweep: &mut SessionSweep, secs| {
+        sweep
+            .run_at(&db, storage.path(), UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap()
+    };
+    assert_eq!(run(&mut sweep, baseline), Some(totals(1, 0)));
+    let future = baseline + 31 * 24 * HOUR;
+    assert_eq!(run(&mut sweep, future), None);
+    assert!(dir.is_dir());
+    assert_eq!(run(&mut sweep, future), Some(totals(1, 1)));
+    assert!(!dir.exists());
+}
+
+#[test]
 fn fresh_missing_and_unreadable_ages_never_open_session_gates_or_leases() {
     let storage = tempfile::tempdir().unwrap();
     let store = open_store(storage.path());

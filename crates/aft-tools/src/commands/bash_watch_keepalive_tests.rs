@@ -181,3 +181,50 @@ fn bash_watch_cancel_stops_waiting_but_leaves_silent_child_running() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// AFT restarts while the watch waits: the command goes on, so the reply is
+/// the one of a wait that ended, not an error.
+#[test]
+fn bash_watch_interrupted_by_a_restart_says_still_running() {
+    let mut h = QuietWatch::start(Duration::from_secs(20));
+    h.tick(30_000);
+    h.token.request_cancel();
+    let mut shutdown = h
+        .pending
+        .on_shutdown
+        .take()
+        .expect("a watch answers a restart");
+    let task = h.ctx.bash_background().test_task(&h.task).unwrap();
+    let response = {
+        // The task saves its state, and the reply is due on the loop that
+        // serves every other call.
+        let _saving = task.test_state().lock().unwrap();
+        let _no_task_locks = aft_engine::test_bridge::bash_remote::bash_background::registry::forbid_task_state_locks_for_test();
+        shutdown(&h.ctx)
+    };
+    assert!(response.success, "{response:?}");
+    assert_eq!(response.data["status"], "running", "{response:?}");
+    assert_eq!(response.data["waited"]["reason"], "timeout", "{response:?}");
+    let text = response.data["output"].as_str().unwrap();
+    assert!(text.contains("Still running after"), "{text}");
+    assert!(
+        text.contains("Call bash_watch again to keep waiting"),
+        "{text}"
+    );
+    // The watch looked at the command without reading its output.
+    assert!(!text.contains("No output yet"), "{text}");
+}
+
+/// What the watch saw while the command ran says nothing about its end, so the
+/// call must be repeated to get the result.
+#[test]
+fn bash_watch_of_a_finished_command_is_repeated_after_a_restart() {
+    let mut h = QuietWatch::start(Duration::from_secs(20));
+    h.tick(30_000);
+    std::fs::write(h.dir.path().join("release"), "").unwrap();
+    assert_eq!(h.result().data["exit_code"], 7);
+    let mut shutdown = h.pending.on_shutdown.take().unwrap();
+    let response = shutdown(&h.ctx);
+    assert_eq!(response.data["code"], "module_reloading", "{response:?}");
+    assert_eq!(response.data["retryable"], true, "{response:?}");
+}

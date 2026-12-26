@@ -201,7 +201,8 @@ impl ApplicabilityCache {
                 .result
                 .as_ref()
                 .map_or(0, ApplicabilityWalk::retained_answer_bytes)
-            + state.marker_names.heap_bytes(&mut seen)
+            + state.markers.names.heap_bytes(&mut seen)
+            + state.markers.suffixes.heap_bytes(&mut seen)
             + state.trigger_path.heap_bytes(&mut seen)
             + state.config_bytes
             + state

@@ -122,6 +122,11 @@ plainly that the chat cannot receive it and suggests rendering its pages to imag
 large for the 3 MiB tool-result limit gets the same recovery with its size. Output is capped at
 50KB.
 
+If the file does not exist, the reply names the nearest folder that exists and up to three similar
+names in it, but only when a read of that folder needs no question. It looks at the first 2,000
+entries of the folder. As in the listing of a folder, a name can appear whose file an OpenCode
+`read` rule denies.
+
 For symbol inspection with call-graph annotations, use `aft_zoom`.
 
 On OpenCode 1 and 2, `read` rules govern `read`, `aft_outline` and `aft_zoom`.
@@ -340,9 +345,22 @@ For calls admitted under the `worker` catalog preset, AFT sets `NEXTEST_TEST_THR
 
 **Timeout model:** `timeout` is a hard-kill cap, never a polling parameter, and starts after
 process spawn (setup time does not count). Expiry sends SIGTERM to the Unix process group, then
-SIGKILL after up to 2 seconds (Windows uses `taskkill /T /F`) and reports exit 124. Unix processes
-that leave the group (`setsid`, `setpgid`, Python `start_new_session=True`) survive; macOS has no
-tree kill. AFT cannot signal a process owned by another user, such as one started with `sudo`; on
+SIGKILL after up to 2 seconds (on Windows AFT ends the command's Job Object, or uses
+`taskkill /T /F` if there is none) and reports exit 124. `bash_kill`, a person's Stop and the end of a
+session stop a command the same way.
+
+Some programs leave the process group (`setsid`, `setpgid`, Python `start_new_session=True`, or a
+background job in a terminal). On Linux, a systemd user scope ends them too; without one they
+survive. macOS has no such scope. There AFT lists the command's descendants right before any stop,
+and after the group has ended it sends SIGKILL to each one outside the group whose process ID still
+has the start time from the list. `nohup` and `disown` don't exempt a program. AFT leaves alone what
+it can't trace back to the command: a program whose parent had already exited, one started through
+`launchctl`, a program in another group that a command left running when it finished by itself, and
+the descendants of a command that an earlier AFT process started. If the list could not be completed, or a listed process still
+runs, the result says "AFT could not confirm that all child processes stopped; some may still be
+running."
+
+AFT cannot signal a process owned by another user, such as one started with `sudo`; on
 Linux and macOS the task's `live_descendants` and text name any such survivor by pid, owner and executable
 name (never its arguments, which can hold credentials; a null list comes with
 `live_descendants_unavailable`, the reason AFT could not check), so bound `sudo` commands yourself:
@@ -405,7 +423,7 @@ Default schemas and unavailable sessions contain neither the parameter nor remot
 instructions. Standalone NDJSON sessions and Windows never advertise it, whatever the user
 setting says.
 
-On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build.
+On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`.
 AFT rejects requests that specify memory before sending them if the build server does not support
 explicit memory requests. macOS jobs have fixed memory and do not accept a size.
 
@@ -415,8 +433,7 @@ remote runner (`this session has no remote runner`), the demand is not one AFT k
 (`unknown runner demand`; AFT only runs Linux, macOS, and Windows jobs), an option is malformed (for example,
 `runon "linux,4" is not valid: options are net, a vCPU count like 4c and a whole number of GiB like 16gb, for example "linux,2c,16gb"`),
 or the call also sets `pty: true`, a
-PowerShell shell, or `escape_sandbox`. On Windows `runon` is refused by name: remote dispatch
-needs AFT on macOS or Linux. If no `exec-remote/v1` provider answers, or daemon discovery fails before dispatch,
+PowerShell shell, or `escape_sandbox`. If no `exec-remote/v1` provider answers, or daemon discovery fails before dispatch,
 the task is refused by name and the command is not run locally. `background: true` works as
 for local commands, and a background remote task re-attaches after a restart.
 
@@ -648,6 +665,10 @@ For a Git command with options before the subcommand, such as `git -C sub reset 
 sends the text as Git runs it (`git reset --hard`), so a rule for `git reset *` matches. "Always"
 saves `git reset *` and `git -C sub reset *`: this subcommand, in this folder.
 
+**Commands AFT can't read** — with a "deny" or "ask" rule for shell commands, AFT asks about every
+command that has a part it can't read, such as `git stash $x`. OpenCode 1 can't always ask; see
+[Shell commands AFT cannot read](config.md#shell-commands-aft-cannot-read).
+
 **Text for a terminal** — a shell in a PTY runs what `bash_write` types, and your rules for shell
 commands can't check it. So when OpenCode has a "deny" or "ask" rule for shell commands, AFT asks
 before it sends text, and the question has the whole text. Control keys alone, such as
@@ -713,6 +734,10 @@ Groovy replacements use the same `lang: "groovy"` path rules as `ast_grep_search
 
 Meta-variables captured in `pattern` are available in `rewrite`. Returns unified diffs per file
 in dry-run mode, or writes changes with backups when applied.
+
+If the rewrite would break the syntax of one file, no file is written. A file that didn't parse
+before is changed like the others, and the reply names it. A file that isn't valid UTF-8 is
+listed as skipped.
 
 ---
 
@@ -1319,6 +1344,14 @@ Under the temporary directory, AFT refuses to change SQLite files (including nam
 may be live in another program, another link may be outside the directory, and scratch belongs
 to its owning session. These access checks apply even when no backup is made.
 
+On Linux, this tool deletes a SQLite file there when it finds no process that uses the requested
+files. It looks for processes that have a file of the request open or mapped, work in one of its
+folders, or hold a lock on it. If there is one, the reply names the process. If the check fails or
+takes too long, or the database belongs to a different user, the file is not deleted. The check
+examines a full batch before the first deletion, and each later member again. It cannot see each
+use: Linux hides the open files of other users' processes, and AFT in a container does
+not see the processes outside it.
+
 ```json
 { "files": ["build/cache"], "recursive": true }
 ```
@@ -1400,8 +1433,8 @@ Backup and recovery for risky edits.
 |----|-------------|
 | `undo` | Undo the entire last tool call (omit `path`), or the last edit to one file (pass `path`) |
 | `history` | List all edit snapshots for a file |
-| `checkpoint` | Save a named snapshot; explicit files may be untracked or gitignored. Omit `files` to snapshot only files already edited in this session |
-| `restore` | Restore files to a named checkpoint |
+| `checkpoint` | Save a named snapshot; explicit files may be untracked or gitignored. If you name a link to a file, that file is saved too. Omit `files` to snapshot only files already edited in this session |
+| `restore` | Restore files to a named checkpoint. Naming a link also restores the file it leads to |
 | `list` | List all available checkpoints |
 | `purge` | Permanently delete this session's undo backups and checkpoint copies of `path` (a file, or everything under a directory, up to the project root); asks edit permission for the path and cannot be undone |
 
@@ -1415,7 +1448,9 @@ Backup and recovery for risky edits.
 
 > **Note:** Backups are persisted to disk (SQLite-backed) and survive bridge and host restarts.
 > Named checkpoints are stored on disk across bridge and daemon restarts, expire after 14 days, and
-> may contain secrets.
+> may contain secrets. Each session keeps its 20 newest named checkpoints, and separately the 20
+> newest that AFT made itself. When undo saves a changed file and an older checkpoint goes for it,
+> the reply names that checkpoint in `evicted`.
 > Undo is operation-scoped: a single multi-file delete, directory delete, file move, symbol move,
 > or AST replace is reverted atomically by one `undo` with no `path`. Per-file undo stack is
 > capped at 20 entries — oldest snapshots are evicted when exceeded. History, undo, and

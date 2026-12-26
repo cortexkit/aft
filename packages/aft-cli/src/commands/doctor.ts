@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import {
   clearMigrationNotices,
   hasPendingWindowsUserConfigMove,
+  NPM_INSTALL_TIMEOUT_MS,
   npmInvocation,
   npmSpawnEnv,
   type ResolvedNpm,
@@ -936,13 +937,20 @@ export function hostToolDoctorLine(
   const { disableEntry, aftTool } = OPENCODE_HOST_TOOLS[hostTool];
   const state = adapter.hostToolState(hostTool);
   if (state === "not_applicable") return null;
+  const replacementOn = adapter.aftHostReplacementEnabled(hostTool);
   if (state === "disabled") {
+    if (!replacementOn) {
+      return {
+        level: "warn",
+        text: `OpenCode's own ${hostTool} tool: disabled (${disableEntry} is set), and AFT's ${aftTool} is disabled too, so agents have neither — run \`${CLI} setup\` to enable OpenCode's ${hostTool} again, or enable AFT's ${aftTool} in ${adapter.detectConfigPaths().aftConfig}`,
+      };
+    }
     return {
       level: "info",
       text: `OpenCode's own ${hostTool} tool: disabled (${disableEntry} is set); agents use AFT's ${aftTool}`,
     };
   }
-  if (!adapter.aftHostReplacementEnabled(hostTool)) {
+  if (!replacementOn) {
     return {
       level: "info",
       text: `OpenCode's own ${hostTool} tool: enabled (AFT's ${aftTool} is disabled, so it stays)`,
@@ -1058,7 +1066,8 @@ function findSchemaFixTargets(adapters: HarnessAdapter[]): SchemaFixTarget[] {
   return targets;
 }
 
-async function runDoctorNpmInstall(npm: ResolvedNpm, installDir: string): Promise<void> {
+/** Runs the plugin's `npm install` for `doctor --fix`; exported for its test. */
+export async function runDoctorNpmInstall(npm: ResolvedNpm, installDir: string): Promise<void> {
   const invocation = npmInvocation(npm, [
     "install",
     "--no-audit",
@@ -1105,13 +1114,13 @@ async function runDoctorNpmInstall(npm: ResolvedNpm, installDir: string): Promis
       if (settled) return;
       terminating = true;
       void terminateNpmProcessTree(child, invocation).then(
-        () => finish(new Error("npm install timed out after 120000ms")),
+        () => finish(new Error("npm install did not finish within 15 minutes")),
         (error) =>
           finish(
             new Error(`npm install timed out and termination outcome is unknown: ${String(error)}`),
           ),
       );
-    }, 120_000);
+    }, NPM_INSTALL_TIMEOUT_MS);
   });
 }
 
@@ -1199,6 +1208,9 @@ async function applyPluginUpdates(
 
   for (const target of npmTargets) {
     const name = target.adapter.displayName;
+    log.info(
+      `${name}: npm is installing the plugin. On a slow connection this can take several minutes; AFT stops it after 15.`,
+    );
     try {
       // `npm install` in the plugin's cache dir reinstalls against the
       // package.json dependency spec OpenCode wrote for the configured entry

@@ -32,8 +32,9 @@ pub const APPROVAL_REQUIRED: &str = "Sandbox escape needs approval on an approvi
 pub const EXPIRES_IN_MS: u64 = 600_000;
 
 /// Set beside the plan of an escape whose card also stands for a question
-/// about a folder outside the project. Such an escape always gets its card,
-/// even when the settings let escapes run without one.
+/// about a folder outside the project, or for one about a command that AFT
+/// can't read and that may use such a folder. Such an escape always gets its
+/// card, even when the settings let escapes run without one.
 pub const CARD_COVERS_OUTSIDE: &str = "card_covers_outside";
 
 #[cfg(unix)]
@@ -192,6 +193,8 @@ pub(super) struct EscapeCardApproval {
     /// Targets outside the project that the scan found when the card was
     /// filed. The approved launch may touch only these without a question.
     outside: Vec<aft_db::access_policy::AccessGrant>,
+    /// The card was filed for a command that AFT couldn't read.
+    unread: bool,
     #[cfg(unix)]
     pub(super) programs: Option<OfferBasis>,
     #[cfg(unix)]
@@ -207,6 +210,7 @@ impl EscapeCardApproval {
             worker_minted: super::worker_jail_active(),
             approved_escape_card: false,
             outside: Vec::new(),
+            unread: false,
             #[cfg(unix)]
             programs: None,
             #[cfg(unix)]
@@ -335,36 +339,42 @@ pub fn retain_host_escalation_for_escape(
     Ok(())
 }
 
-/// Record the targets outside the project that this grant's card stands for.
+/// Record the targets outside the project that this grant's card stands for,
+/// and whether it stands for a command that AFT couldn't read.
 #[cfg(any(unix, windows))]
 pub fn cover_outside_targets(
     ctx: &dyn super::SandboxHost,
     grant_id: &str,
     targets: Vec<aft_db::access_policy::AccessGrant>,
+    unread: bool,
 ) {
     let mut store = ctx.escalation_grants().inner_lock();
     if let Some(grant) = store.grants.get_mut(grant_id) {
         grant.escape_card.outside = targets;
+        grant.escape_card.unread = unread;
     }
 }
 
-/// Whether the grant's card stood for every one of `targets`. A folder link
-/// changed while the card waited leads to a target the card never covered.
+/// Whether the grant's card stood for every one of `targets`, and for a
+/// command that AFT can't read if it is `unread` now. A folder link changed
+/// while the card waited leads to a target the card never covered.
 #[cfg(any(unix, windows))]
 pub fn outside_targets_covered(
     ctx: &dyn super::SandboxHost,
     grant_id: &str,
     targets: &[aft_db::access_policy::AccessGrant],
+    unread: bool,
 ) -> bool {
     let store = ctx.escalation_grants().inner_lock();
     store.grants.get(grant_id).is_some_and(|grant| {
-        targets.iter().all(|target| {
-            grant
-                .escape_card
-                .outside
-                .iter()
-                .any(|covered| covered.covers_kind(target.operation, &target.path, target.kind))
-        })
+        (grant.escape_card.unread || !unread)
+            && targets.iter().all(|target| {
+                grant
+                    .escape_card
+                    .outside
+                    .iter()
+                    .any(|covered| covered.covers_kind(target.operation, &target.path, target.kind))
+            })
     })
 }
 
@@ -410,6 +420,10 @@ pub struct EscapePlan {
     pub escapes_level: SandboxMode,
     pub background: bool,
     pub reason: String,
+    /// The scanner couldn't read every part of `command`. A mark for
+    /// Approvals only; never changes what the card asks or allows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partly_read: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

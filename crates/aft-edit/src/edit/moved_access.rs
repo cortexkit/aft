@@ -7,15 +7,28 @@
 
 use std::fs::File;
 use std::io;
-use std::path::Path;
+
+#[cfg(unix)]
+use aft_base::held_entry::EntryKind;
+use aft_base::held_entry::HeldEntry;
+
+/// Open the file that a move takes its content from. A move can name a link and
+/// then takes the content of the link's target, which is judged like a read.
+#[cfg(unix)]
+pub(super) fn open(source: &HeldEntry) -> io::Result<File> {
+    if source.kind()? == Some(EntryKind::Link) {
+        return aft_base::call_places::open(source.shown());
+    }
+    source.open(true, false)
+}
 
 /// The permission bits of `source` that a moved copy gets. Set-user-ID and
 /// set-group-ID are left off, because the content may have changed and the
 /// new file may belong to another user or group.
 #[cfg(unix)]
-pub(super) fn mode(source: &Path) -> io::Result<u32> {
+pub(super) fn mode(source: &File) -> io::Result<u32> {
     use std::os::unix::fs::PermissionsExt;
-    Ok(std::fs::metadata(source)?.permissions().mode() & 0o777)
+    Ok(source.metadata()?.permissions().mode() & 0o777)
 }
 
 /// Give `file`, the still empty temporary for `destination`, the group,
@@ -25,17 +38,17 @@ pub(super) fn mode(source: &Path) -> io::Result<u32> {
 /// What cannot be copied does not stop the move; a warning names it instead.
 #[cfg(unix)]
 pub(super) fn copy(
-    source: &Path,
-    destination: &Path,
-    _temporary: &Path,
+    source: &HeldEntry,
+    destination: &HeldEntry,
+    _temporary: &HeldEntry,
     file: &File,
     warnings: &mut Vec<String>,
 ) -> io::Result<Option<u32>> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let source_file = File::open(source)?;
+    let source_file = open(source)?;
     let gid = source_file.metadata()?.gid();
-    let wanted = mode(source)?;
+    let wanted = mode(&source_file)?;
     let same_group =
         file.metadata()?.gid() == gid || std::os::unix::fs::fchown(file, None, Some(gid)).is_ok();
     // Attributes can only be written while the owner may write the file.
@@ -45,8 +58,8 @@ pub(super) fn copy(
     if !attributes_copied || mode != wanted {
         warnings.push(format!(
             "access_not_kept: {} could not get the group, extended attributes or ACL of {}; its mode is {mode:o}",
-            destination.display(),
-            source.display()
+            destination.shown().display(),
+            source.shown().display()
         ));
     }
     Ok(Some(mode))
@@ -81,17 +94,19 @@ fn copy_attributes(_source: &File, _file: &File) -> io::Result<()> {
 /// decides who may use it.
 #[cfg(windows)]
 pub(super) fn copy(
-    source: &Path,
-    destination: &Path,
-    temporary: &Path,
+    source: &HeldEntry,
+    destination: &HeldEntry,
+    temporary: &HeldEntry,
     _file: &File,
     warnings: &mut Vec<String>,
 ) -> io::Result<Option<u32>> {
-    if let Err(error) = super::windows_dacl::copy_protected(source, temporary) {
+    if let Err(error) =
+        super::windows_dacl::copy_protected(&source.location(), &temporary.location())
+    {
         warnings.push(format!(
             "access_not_kept: {} could not get the access list of {}: {error}",
-            destination.display(),
-            source.display()
+            destination.shown().display(),
+            source.shown().display()
         ));
     }
     Ok(None)
@@ -99,9 +114,9 @@ pub(super) fn copy(
 
 #[cfg(not(any(unix, windows)))]
 pub(super) fn copy(
-    _source: &Path,
-    _destination: &Path,
-    _temporary: &Path,
+    _source: &HeldEntry,
+    _destination: &HeldEntry,
+    _temporary: &HeldEntry,
     _file: &File,
     _warnings: &mut Vec<String>,
 ) -> io::Result<Option<u32>> {

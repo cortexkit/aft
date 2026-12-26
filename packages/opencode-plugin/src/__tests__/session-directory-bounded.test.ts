@@ -7,6 +7,7 @@ import {
   _resetSessionDirectoryCacheForTest,
   getSessionDirectory,
   getSessionDirectoryCached,
+  verifySessionDirectory,
   warmSessionDirectory,
 } from "../shared/session-directory.js";
 import { _resetSubagentCacheForTest } from "../shared/subagent-detect.js";
@@ -171,3 +172,76 @@ for (const version of [1, 2]) {
     });
   });
 }
+
+describe("session directory caches with timestamps from the future", () => {
+  test("a failed lookup cached under a clock that was later turned back is not trusted", async () => {
+    const savedAt = 1_700_000_000_000;
+    let time = savedAt;
+    const clock = spyOn(Date, "now").mockImplementation(() => time);
+    try {
+      let failingCalls = 0;
+      const failingHost = {
+        session: {
+          get: async () => {
+            failingCalls++;
+            throw new Error("host unavailable");
+          },
+        },
+      };
+      expect(await getSessionDirectory(failingHost, "clock-back", "/first")).toBeNull();
+      expect(failingCalls).toBe(1);
+
+      // 30s ahead is within clock jitter: negative cache still holds briefly.
+      time = savedAt - 30_000;
+      expect(getSessionDirectoryCached("clock-back")).toBeNull();
+
+      // Five minutes earlier than recorded: saved time is over a minute in the
+      // future, so its age is unknown and the negative entry must not stick.
+      time = savedAt - 5 * 60_000;
+      expect(getSessionDirectoryCached("clock-back")).toBeUndefined();
+      let retryCalls = 0;
+      const recoveredHost = {
+        session: {
+          get: async () => {
+            retryCalls++;
+            return { directory: "/recovered" };
+          },
+        },
+      };
+      expect(await getSessionDirectory(recoveredHost, "clock-back", "/second")).toBe("/recovered");
+      expect(retryCalls).toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("a verification memo stamped in the future is re-verified with the host", async () => {
+    const savedAt = 1_700_000_000_000;
+    let time = savedAt;
+    const clock = spyOn(Date, "now").mockImplementation(() => time);
+    try {
+      let calls = 0;
+      const host = {
+        session: {
+          get: async () => {
+            calls++;
+            return { directory: "/verified" };
+          },
+        },
+      };
+      expect(await verifySessionDirectory(host, "verify-future")).toBe("/verified");
+      expect(calls).toBe(1);
+
+      // Within 15s TTL on the same clock: memo is served without a lookup.
+      expect(await verifySessionDirectory(host, "verify-future")).toBe("/verified");
+      expect(calls).toBe(1);
+
+      // Clock moved back so the memo stamp is 2 minutes in the future.
+      time = savedAt - 120_000;
+      expect(await verifySessionDirectory(host, "verify-future")).toBe("/verified");
+      expect(calls).toBe(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});

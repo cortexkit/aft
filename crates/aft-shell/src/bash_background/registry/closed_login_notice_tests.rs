@@ -140,6 +140,7 @@ fn a_login_file_that_stayed_open_does_not_count() {
         let enforced = Enforced {
             mounts: Some(false),
             open_reads: open,
+            ..Enforced::default()
         };
         let found = Found::search(&metadata, Some(1), &buffer, &enforced);
         assert_eq!(found.login.is_some(), expected, "{enforced:?}");

@@ -29,7 +29,11 @@ import type {
   ToolCallOptions,
   ToolCallResult,
 } from "./transport.js";
-import { HOST_TOOL_NAMES_FIELD, WORKER_SESSION_FIELD } from "./transport.js";
+import {
+  EDIT_REGISTRATION_FIELD,
+  HOST_TOOL_NAMES_FIELD,
+  WORKER_SESSION_FIELD,
+} from "./transport.js";
 import {
   abortedRequestError,
   DEADLINE_POLL_MS,
@@ -1233,12 +1237,21 @@ export class BinaryBridge implements AftProjectTransport {
   ): Promise<ToolCallResult> {
     const params: Record<string, unknown> = { name, arguments: rawArgs };
     if (sessionId) params.session_id = sessionId;
+    const { preview, workerSession, hostToolNames, editRegistration, ...sendOptions } =
+      options ?? {};
     const editSlotSurvives = this.editSlotSurvives;
-    if (this.editSlotSurvivesCaptured && typeof editSlotSurvives === "boolean") {
+    if (editRegistration) {
+      const hashline = editRegistration.format === "hashline";
+      params[EDIT_REGISTRATION_FIELD] = editRegistration;
+      // A 0.75.0 program reads only the boolean on each tool_call. Send it beside
+      // the registration with the same value; newer programs bind the session
+      // from the registration and ignore the boolean when one is present.
+      params.edit_slot_survives = hashline;
+      this.logHashlineRegistrationCarrier("tool_call", sessionId, hashline);
+    } else if (this.editSlotSurvivesCaptured && typeof editSlotSurvives === "boolean") {
       params.edit_slot_survives = editSlotSurvives;
       this.logHashlineRegistrationCarrier("tool_call", sessionId, editSlotSurvives);
     }
-    const { preview, workerSession, hostToolNames, ...sendOptions } = options ?? {};
     if (preview === true) params.preview = true;
     if (workerSession === true) params[WORKER_SESSION_FIELD] = true;
     if (hostToolNames) params[HOST_TOOL_NAMES_FIELD] = hostToolNames;
@@ -1432,6 +1445,7 @@ export class BinaryBridge implements AftProjectTransport {
           "lsp_hints",
           WORKER_SESSION_FIELD,
           HOST_TOOL_NAMES_FIELD,
+          EDIT_REGISTRATION_FIELD,
         ] as const) {
           if (Object.hasOwn(nested, key)) {
             reserved[key] = nested[key];
@@ -2272,8 +2286,15 @@ export class BinaryBridge implements AftProjectTransport {
         return;
       }
       if (response.type === "bash_pattern_match") {
+        // AFT sends no bash_completed frame for a task whose watch reports its
+        // end. A match alone does not end the task: it can still be running.
+        const frame = response as unknown as BashPatternMatchFrame;
+        if (frame.reason === "task_exit" || frame.batch?.terminal_summary) {
+          this.outstandingBackgroundTaskIds.delete(frame.task_id);
+          this.syncEventLoopHold();
+        }
         this.dispatchHostCallback("bash pattern-match", () =>
-          this.onBashPatternMatch?.(response as unknown as BashPatternMatchFrame, this),
+          this.onBashPatternMatch?.(frame, this),
         );
         return;
       }
@@ -2394,6 +2415,13 @@ export class BinaryBridge implements AftProjectTransport {
   }
 
   private accountForBashTaskResponse(command: string, response: Record<string, unknown>): void {
+    // A task that exits while its watch match waits for the host to confirm it
+    // gets no exit frame at all. The confirmation's reply says that it ended.
+    if (command === "bash_ack_completions" && Array.isArray(response.acked_matches)) {
+      for (const match of response.acked_matches) {
+        if (match?.task_settled === true) this.outstandingBackgroundTaskIds.delete(match.task_id);
+      }
+    }
     const taskId = bashTaskIdFrom(response);
     if (!taskId) return;
 

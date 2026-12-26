@@ -17,8 +17,7 @@ mod build_path_independence;
 
 #[path = "../fake_helper_cache_test.rs"]
 mod fake_helper_cache_test;
-#[path = "../helpers/fake_lsp.rs"]
-mod fake_lsp;
+use test_helpers::fake_lsp;
 
 #[path = "../compress_spike.rs"]
 mod compress_spike;
@@ -34,8 +33,8 @@ mod gh_shim_wire_goldens_test;
 mod grep_paging;
 #[path = "../health_digest.rs"]
 mod health_digest;
-#[path = "../launch_nonce_source_scan_test.rs"]
-mod launch_nonce_source_scan_test;
+#[path = "../launch_nonce_source_guard_test.rs"]
+mod launch_nonce_source_guard_test;
 #[path = "../logging_test.rs"]
 mod logging_test;
 #[path = "../lsp_fresh_worktree_test.rs"]
@@ -52,8 +51,6 @@ mod outline_producer_bounds_test;
 mod read_producer_bounds_test;
 #[path = "../scope_end_kill.rs"]
 mod scope_end_kill;
-#[path = "../slice_fence.rs"]
-mod slice_fence;
 #[path = "../standing_roots_acceptance_test.rs"]
 mod standing_roots_acceptance_test;
 #[path = "../status_counts_inspect_seams.rs"]
@@ -67,5 +64,3 @@ mod subc_release_compat;
 mod tool_provider_conformance;
 #[path = "../tool_provider_subc_e2e.rs"]
 mod tool_provider_subc_e2e;
-#[path = "../views_lazy_navigation_profile.rs"]
-mod views_lazy_navigation_profile;

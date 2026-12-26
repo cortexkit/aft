@@ -51,16 +51,6 @@ fn cpu_ns() -> u128 {
     }
 }
 
-/// Produce immutable per-file payloads for offline codec measurements. No live
-/// database is opened, and each extraction is dropped before reading the next.
-#[test]
-#[ignore = "requires AFT_EXTRACT_CORPUS and AFT_EXTRACT_OUTPUT snapshots"]
-fn payload_corpus_measurement() {
-    let root = std::path::PathBuf::from(std::env::var_os("AFT_EXTRACT_CORPUS").unwrap());
-    let output = std::path::PathBuf::from(std::env::var_os("AFT_EXTRACT_OUTPUT").unwrap());
-    measure_corpus(&root, &output);
-}
-
 fn measure_corpus(root: &Path, output: &Path) {
     std::fs::create_dir_all(&output).unwrap();
     let mut paths = ignore::WalkBuilder::new(&root)

@@ -666,7 +666,7 @@ fn sandbox_level_policy_linux_standard_defers_only_checkout_covering_broad_binds
     )
     .unwrap();
     profile.mode = SandboxMode::Standard;
-    linux_mount_policy::permissive(&mut profile, &ctx, home).unwrap();
+    linux_mount_policy::permissive(&mut profile, &ctx, home, &[]).unwrap();
     let mounts = profile.linux_mounts.unwrap();
     assert_eq!(mounts.deferred_read_only, [work]);
     assert_eq!(mounts.read_only, [hooks, sibling]);

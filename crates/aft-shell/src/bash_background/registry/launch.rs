@@ -537,11 +537,7 @@ impl BgTaskRegistry {
         let mut scope = self
             .inner
             .task_scopes
-            .policy(
-                linux_scope && !host_sudo,
-                None,
-                spawn_plan.is_native_launcher(),
-            )
+            .policy(linux_scope && !host_sudo, None)
             .map(|policy| {
                 self.inner.task_scopes.prepare(
                     policy,
@@ -759,6 +755,7 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
             changed_files: crate::bash_changed_files::current(),
+            settings_watch: aft_base::settings_notes::take_command(),
             #[cfg(target_os = "linux")]
             control_rollback: Mutex::new(project_controls),
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
@@ -818,6 +815,7 @@ impl BgTaskRegistry {
                 child_exit_observed: false,
                 descendant_sampling_started: false,
                 descendant_sample_pending: false,
+                launcher_stays: false,
                 launch_failure_written: false,
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
@@ -881,6 +879,9 @@ impl BgTaskRegistry {
         drop(_admission);
         #[cfg(test)]
         self.wait_before_bootstrap_release_for_test(&task_id);
+        if let Some(watch) = &task.settings_watch {
+            watch.starts();
+        }
         let released = {
             let mut state = task
                 .lock_state()
@@ -1119,7 +1120,10 @@ impl BgTaskRegistry {
         let mut scope = self
             .inner
             .task_scopes
-            .policy(linux_scope, None, spawn_plan.is_native_launcher())
+            // AFT holds the controlling end of the terminal, so a terminal
+            // command ends with AFT, and a scope can't carry a sandboxed one
+            // over a restart.
+            .policy(linux_scope && !spawn_plan.is_native_launcher(), None)
             .map(|policy| {
                 let root = super::super::persistence::task_store_root(&paths.session_dir)
                     .ok_or("task store root is unavailable")?;
@@ -1171,6 +1175,10 @@ impl BgTaskRegistry {
         layout_cleanup.disarm();
         self.dual_write_task(&paths, &metadata);
 
+        let settings_watch = aft_base::settings_notes::take_command();
+        if let Some(watch) = &settings_watch {
+            watch.starts();
+        }
         let mut spawned_pgid = None;
         let spawned = loop {
             // Attach may choose sampling; publish that policy before opening the gate.
@@ -1288,6 +1296,7 @@ impl BgTaskRegistry {
             metadata.mark_running(child_pid, child_pid as i32);
         } else {
             metadata.status = BgTaskStatus::Running;
+            metadata.restart_time_used();
             metadata.pgid = None;
         }
         if let Err(error) = self.persist_task(&paths, &metadata) {
@@ -1328,6 +1337,7 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
             changed_files: crate::bash_changed_files::current(),
+            settings_watch,
             #[cfg(target_os = "linux")]
             control_rollback: Mutex::new(project_controls),
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
@@ -1388,6 +1398,7 @@ impl BgTaskRegistry {
                 child_exit_observed: false,
                 descendant_sampling_started: false,
                 descendant_sample_pending: false,
+                launcher_stays: false,
                 launch_failure_written: false,
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
@@ -1437,6 +1448,10 @@ impl BgTaskRegistry {
 
         drop(_admission);
         if defer_bootstrap {
+            // The command itself starts only now.
+            if let Some(watch) = &task.settings_watch {
+                watch.starts();
+            }
             let released = {
                 let mut state = task
                     .lock_state()

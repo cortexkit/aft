@@ -8,8 +8,9 @@ use super::{
 use crate::access_policy::AccessOperation;
 use crate::bash_permissions::path_resolution;
 use crate::bash_permissions::scan::escape_arguments::{
-    collect_redirect, collect_resolved_escape_path, collect_written, file_scheme, file_url_path,
-    mark_unplaced_relative, option_key, remote_url, short_option_value_offsets,
+    collect_redirect, collect_resolved_escape_path, collect_unplaced_text, collect_written,
+    file_scheme, file_url_path, mark_unplaced_relative, option_key, remote_url,
+    short_option_value_offsets,
 };
 
 /// Collect literal argument paths. A computed or splatted argument, a method
@@ -33,6 +34,18 @@ pub(super) fn collect(scan: &Scan, cwd: &Path, project_root: Option<&Path>, lega
         |command, head, folders| {
             if command.method {
                 return;
+            }
+            if folders.exact().is_none() {
+                // Both spellings: a computed word still shows its fixed part.
+                for word in &command.words {
+                    collect_unplaced_text(&String::from_utf16_lossy(word));
+                }
+                for raw in &command.raw_words {
+                    collect_unplaced_text(raw);
+                }
+                for redirect in &command.redirects {
+                    collect_unplaced_text(&String::from_utf16_lossy(&redirect.word));
+                }
             }
             collect_command(command, head, legacy, folders.exact());
             for guess in folders.guesses() {

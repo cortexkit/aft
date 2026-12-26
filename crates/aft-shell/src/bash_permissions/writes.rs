@@ -32,6 +32,9 @@ enum Shape {
 pub(crate) struct LiteralWriteTarget {
     pub path: PathBuf,
     pub allows_returned_descendants: bool,
+    /// Whether the command creates the file when it doesn't exist. Editing a
+    /// file in place, moving and removing need an existing file.
+    pub creates: bool,
 }
 
 // All command-shape classification lives here. Commands not listed, and
@@ -505,6 +508,7 @@ fn inline_paths(code: &str, javascript: bool, cwd: Option<&Path>) -> Vec<Literal
                     out.push(LiteralWriteTarget {
                         path,
                         allows_returned_descendants: false,
+                        creates: true,
                     });
                 }
             }
@@ -625,6 +629,7 @@ fn command_writes(
             .map(|path| LiteralWriteTarget {
                 path,
                 allows_returned_descendants: false,
+                creates: true,
             })
             .collect();
     };
@@ -822,13 +827,29 @@ fn command_writes(
         _ => Vec::new(),
     };
     let descendant_eligible = copy_or_move_directory || matches!(shape, Some(Shape::Formatter));
+    let creates = match shape {
+        Some(Shape::Tee | Shape::Touch) => true,
+        // A copy of a folder can hold any number of files.
+        Some(Shape::Destination) => {
+            head == "cp" && !copy_or_move_directory && !args.iter().any(|arg| copies_folders(arg))
+        }
+        _ => false,
+    };
     paths
         .iter()
-        .map(|path| (path, false))
-        .chain(targets.iter().map(|path| (path, descendant_eligible)))
-        .filter_map(|(path, descendant_eligible)| {
-            let path = literal(path).and_then(|path| resolve(&path, cwd))?;
+        .map(|path| (path, false, true))
+        .chain(
+            targets
+                .iter()
+                .map(|path| (path, descendant_eligible, creates)),
+        )
+        .filter_map(|(path, descendant_eligible, creates)| {
+            let word = literal(path)?;
+            // This names a folder.
+            let creates = creates && !word.ends_with(['/', '\\']);
+            let path = resolve(&word, cwd)?;
             Some(LiteralWriteTarget {
+                creates,
                 allows_returned_descendants: descendant_eligible
                     && (copy_or_move_directory || path.is_dir()),
                 path,
@@ -862,6 +883,7 @@ pub(crate) fn runon_targets(
             if let Some(existing) = paths.iter_mut().find(|entry| entry.path == target.path) {
                 // Every write to a path must qualify for the directory exemption.
                 existing.allows_returned_descendants &= target.allows_returned_descendants;
+                existing.creates &= target.creates;
             } else {
                 paths.push(target);
             }
@@ -941,6 +963,7 @@ pub(crate) fn runon_targets(
             .map(|path| LiteralWriteTarget {
                 path,
                 allows_returned_descendants: false,
+                creates: true,
             })
             .collect());
     }
@@ -965,8 +988,17 @@ fn compound_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<Lite
         .map(|path| LiteralWriteTarget {
             path,
             allows_returned_descendants: false,
+            creates: true,
         })
         .collect()
+}
+
+/// Whether an argument of `cp` lets it copy folders.
+fn copies_folders(arg: &str) -> bool {
+    match arg.strip_prefix("--") {
+        Some(long) => matches!(long, "recursive" | "archive" | "parents"),
+        None => arg.starts_with('-') && arg.contains(['r', 'R', 'a', 'd']),
+    }
 }
 
 /// Commands written after a heredoc opener on its line, which bash runs in

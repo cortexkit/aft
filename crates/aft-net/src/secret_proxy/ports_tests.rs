@@ -256,7 +256,7 @@ async fn a_key_without_the_port_refuses_the_request_in_an_opened_tunnel() {
     assert!(server.seen.lock().is_empty());
     assert_eq!(
         proxy.saved_key_lines(),
-        ["The saved key `test` wasn't filled in for nas.home.example:8443: the key isn't allowed for this port. The request wasn't sent. Ask the person to add the port to the key."]
+        ["The saved key `test` wasn't filled in for nas.home.example:8443: the key isn't allowed for this port. The request wasn't sent. Ask the person to save the key for this port too, under another name."]
     );
 }
 

@@ -7,7 +7,11 @@ use std::sync::Arc;
 use crate::protocol::Response;
 use serde_json::Value;
 
+mod argument_notes;
 mod denied_note;
+pub(crate) use argument_notes::prepend_argument_notes;
+pub use argument_notes::ArgumentNotes;
+use argument_notes::*;
 use denied_note::{prepend_callgraph_skipped_denied, with_denied_note};
 
 const MAX_UNCHECKED_FILES_IN_FOOTER: usize = 10;
@@ -78,6 +82,7 @@ pub struct FormatContext {
     pub bash_code_search_hint: Option<BashCodeSearchHint>,
     #[doc(hidden)]
     pub runner_notice: Option<Arc<dyn CodeSearchNotice>>,
+    pub argument_notes: ArgumentNotes,
 }
 
 /// Native shell guidance facts carried with a deferred call's render context.
@@ -178,6 +183,7 @@ impl Default for FormatContext {
             host_tool_names: None,
             bash_code_search_hint: None,
             runner_notice: None,
+            argument_notes: Default::default(),
         }
     }
 }
@@ -198,6 +204,7 @@ impl FormatContext {
         context.host_tool_names = self.host_tool_names.clone();
         context.bash_code_search_hint = self.bash_code_search_hint.clone();
         context.runner_notice = self.runner_notice.clone();
+        context.argument_notes = self.argument_notes.for_call(bare_name, arguments);
         if bare_name == "move" {
             context.move_file_arg = move_string_arg_for_call(bare_name, arguments, "path");
         }
@@ -230,41 +237,8 @@ impl FormatContext {
             host_tool_names: None,
             bash_code_search_hint: None,
             runner_notice: None,
+            argument_notes: Default::default(),
         }
-    }
-}
-
-fn bash_output_mode_for_call(bare_name: &str, arguments: &Value) -> Option<String> {
-    if bare_name != "bash_status" {
-        return None;
-    }
-    let obj = arguments.get("params").unwrap_or(arguments).as_object()?;
-    obj.get("output_mode")
-        .or_else(|| obj.get("outputMode"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
-fn agent_specified_read_range(arguments: &Value) -> bool {
-    let Some(obj) = arguments.as_object() else {
-        return false;
-    };
-    obj.contains_key("startLine")
-        || obj.contains_key("endLine")
-        || obj.contains_key("offset")
-        || obj.contains_key("limit")
-}
-
-fn outline_mode_for_call(bare_name: &str, arguments: &Value, _project_root: &Path) -> OutlineMode {
-    if bare_name == "outline"
-        && arguments
-            .get("files")
-            .and_then(crate::subc_translate::model_boolean)
-            == Some(true)
-    {
-        OutlineMode::Files
-    } else {
-        OutlineMode::Text
     }
 }
 
@@ -284,78 +258,6 @@ fn executed_outline_mode(data: &Value) -> OutlineMode {
     } else {
         OutlineMode::Text
     }
-}
-
-fn callgraph_op_for_call(bare_name: &str, arguments: &Value) -> Option<String> {
-    if bare_name != "callgraph" {
-        return None;
-    }
-    arguments
-        .as_object()
-        .and_then(|obj| obj.get("op"))
-        .and_then(Value::as_str)
-        .filter(|op| !op.is_empty())
-        .map(str::to_string)
-}
-
-fn callgraph_include_unresolved_for_call(bare_name: &str, arguments: &Value) -> bool {
-    if bare_name != "callgraph" {
-        return false;
-    }
-    arguments
-        .as_object()
-        .and_then(|obj| obj.get("includeUnresolved"))
-        .is_some_and(coerce_boolean)
-}
-
-fn zoom_target_label_for_call(bare_name: &str, arguments: &Value) -> Option<String> {
-    if bare_name != "zoom" {
-        return None;
-    }
-    let obj = arguments.as_object()?;
-    obj.get("batch")
-        .and_then(Value::as_array)
-        .filter(|entries| entries.len() == 1)
-        .and_then(|entries| entries[0].get("target"))
-        .or_else(|| obj.get("target"))
-        .or_else(|| obj.get("path"))
-        .or_else(|| obj.get("filePath"))
-        .or_else(|| obj.get("url"))
-        .and_then(Value::as_str)
-        .filter(|label| !label.is_empty())
-        .map(str::to_string)
-}
-
-fn ast_replace_dry_run_for_call(bare_name: &str, arguments: &Value) -> bool {
-    if bare_name != "ast_replace" {
-        return false;
-    }
-    arguments
-        .as_object()
-        .and_then(|obj| obj.get("dryRun").or_else(|| obj.get("dry_run")))
-        .is_some_and(coerce_boolean)
-}
-
-fn move_string_arg_for_call(bare_name: &str, arguments: &Value, key: &str) -> Option<String> {
-    if bare_name != "move" {
-        return None;
-    }
-    arguments
-        .as_object()
-        .and_then(|obj| obj.get(key))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
-fn safety_string_arg_for_call(bare_name: &str, arguments: &Value, key: &str) -> Option<String> {
-    if bare_name != "safety" {
-        return None;
-    }
-    arguments
-        .as_object()
-        .and_then(|obj| obj.get(key))
-        .and_then(Value::as_str)
-        .map(str::to_string)
 }
 
 fn coerce_boolean(value: &Value) -> bool {
@@ -462,8 +364,12 @@ pub(crate) fn format_response_unbounded(
         "ast_search" => format_ast_search(data),
         "ast_replace" => {
             let mut text = format_ast_replace(data, ctx.ast_dry_run);
+            append_already_broken_files(&mut text, data);
             append_skipped_folders(&mut text, data);
-            text
+            if data.get("skipped_files").is_some() {
+                pop_line_ends(&mut text);
+            }
+            append_ast_skipped_files(text, data.get("skipped_files"))
         }
         "delete" => format_delete(data),
         "move" => format_move(data, ctx),
@@ -846,6 +752,10 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                         .filter_map(Value::as_str)
                         .map(|warning| format!("warning {warning}")),
                 );
+                lines.extend(
+                    evicted_checkpoints(response)
+                        .map(|names| format!("removed older checkpoint to make room: {names}")),
+                );
                 lines.join("\n")
             } else {
                 // Prefer the agent's own path spelling: translate resolves a
@@ -867,6 +777,10 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                 if let Some(warning) = json_string_field(response, "warning") {
                     lines.push(format!("warning {warning}"));
                 }
+                lines.extend(
+                    evicted_checkpoints(response)
+                        .map(|names| format!("removed older checkpoint to make room: {names}")),
+                );
                 lines.join("\n")
             }
         }
@@ -994,20 +908,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                 });
             }
             lines.push(skipped_text);
-            let evicted = response
-                .get("evicted")
-                .and_then(Value::as_array)
-                .map(|names| {
-                    names
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .filter(|names| !names.is_empty());
-            if let Some(evicted) = evicted {
-                lines.push(format!("evicted {evicted}"));
-            }
+            lines.extend(evicted_checkpoints(response).map(|names| format!("evicted {names}")));
             if let Some(durability) = json_string_field(response, "durability") {
                 lines.push(durability);
             }
@@ -1164,6 +1065,12 @@ fn format_safety_purge(response: &serde_json::Map<String, Value>) -> String {
         aft_base::host_tool_names::reply_tool_name("aft_safety")
     ));
     lines.join("\n")
+}
+
+/// The older checkpoints that went because of this call.
+fn evicted_checkpoints(response: &serde_json::Map<String, Value>) -> Option<String> {
+    let names = string_array(response.get("evicted")).join(", ");
+    (!names.is_empty()).then_some(names)
 }
 
 /// Most paths a checkpoint or restore result lists before summarising the rest.
@@ -1448,7 +1355,10 @@ fn format_bash_kill(data: &Value) -> String {
     let task_id = bash_task_id(data);
     let status = data.get("status").and_then(Value::as_str);
     let remote_cancel = data.get("remote_cancel").and_then(Value::as_str);
-    let mut outcome = if data.get("kill_signaled").and_then(Value::as_bool) == Some(true) {
+    let cancel_pending = data.get("cancel_pending").and_then(Value::as_str);
+    let mut outcome = if let Some(pending) = cancel_pending {
+        pending.to_owned()
+    } else if data.get("kill_signaled").and_then(Value::as_bool) == Some(true) {
         let reached = data
             .get("kill_reached")
             .and_then(Value::as_u64)
@@ -1568,6 +1478,9 @@ fn format_edit_response(data: &Value) -> String {
             .unwrap_or_default()
             .to_string();
     }
+    if data.get("nothing_written").and_then(Value::as_bool) == Some(true) {
+        return "No change: the new text equals the old one. Nothing was written.".to_string();
+    }
     let mut result = format_edit_summary(data);
     append_ignored_files(&mut result, data);
 
@@ -1599,12 +1512,11 @@ fn format_edit_response(data: &Value) -> String {
     result
 }
 
-/// A posted or edited GitHub comment carries its own rendered text (comment
-/// URL, ordinal, and the no-undo notice). The file summaries ("Created new
-/// file.", "File updated.") would tell the agent the opposite of what
-/// happened, so that text is shown as-is.
+/// A posted or edited GitHub comment carries its own text: the URL and ordinal
+/// when known, and the no-undo notice. The file summaries ("Created new file.",
+/// "File updated.") would tell the agent the opposite of what happened.
 fn github_comment_text(data: &Value) -> Option<String> {
-    data.get("comment_url").and_then(Value::as_str)?;
+    data.get("comment_url")?;
     data.get("text").and_then(Value::as_str).map(str::to_string)
 }
 
@@ -2646,12 +2558,34 @@ fn append_scope_warnings(output: &mut String, data: &Value) {
     }
 }
 
+fn pop_line_ends(output: &mut String) {
+    while output.ends_with('\n') {
+        output.pop();
+    }
+}
+
+/// Name the files that a rewrite changed although they didn't parse before it.
+fn append_already_broken_files(output: &mut String, data: &Value) {
+    let files: Vec<_> = data
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|file| file.get("syntax_valid").and_then(Value::as_bool) == Some(false))
+        .filter_map(|file| file.get("file").and_then(Value::as_str))
+        .map(|file| format!("  {file}"))
+        .collect();
+    if !files.is_empty() {
+        pop_line_ends(output);
+        output.push_str("\n\nAlready had invalid syntax before this rewrite:\n");
+        output.push_str(&files.join("\n"));
+    }
+}
+
 fn append_skipped_folders(output: &mut String, data: &Value) {
     let folders = string_array(data.get("skipped_folders"));
     if !folders.is_empty() {
-        while output.ends_with('\n') {
-            output.pop();
-        }
+        pop_line_ends(output);
         output.push_str("\n\nSkipped folders (name one in paths to include it):\n");
         output.push_str(
             &folders
@@ -5551,6 +5485,27 @@ mod safety_checkpoint_format_tests {
     }
 
     #[test]
+    fn undo_names_the_checkpoints_that_went_for_its_own() {
+        for (mut response, restored) in [
+            (
+                json!({ "path": "/repo/a.txt", "backup_id": "backup-1" }),
+                "restored /repo/a.txt\nbackup backup-1",
+            ),
+            (
+                json!({ "operation": true, "op_id": "op-1", "restored_count": 1 }),
+                "restored operation op-1\nfiles 1",
+            ),
+        ] {
+            assert_eq!(render("undo", response.clone()), restored);
+            response["evicted"] = json!(["old-1", "old-2"]);
+            assert_eq!(
+                render("undo", response),
+                format!("{restored}\nremoved older checkpoint to make room: old-1, old-2")
+            );
+        }
+    }
+
+    #[test]
     fn empty_tracked_file_checkpoint_says_nothing_was_snapshotted() {
         let text = render(
             "checkpoint",
@@ -6284,6 +6239,18 @@ mod bash_companion_format_tests {
         assert_eq!(
             format_bash_kill(&json!({"task_id": "bash-4230508d41777fb1", "status": "fate_unknown"})),
             "Task bash-4230508d41777fb1: fate_unknown\nTermination not confirmed. Check bash_status before starting a replacement."
+        );
+    }
+
+    #[test]
+    fn bash_kill_pending_stop_reads_as_before_without_being_an_error() {
+        let pending = "remote cancellation pending for job 1; the job may still run until the build server confirms it stopped; inspect bash_status (never rerun)";
+        assert_eq!(
+            format_bash_kill(&json!({
+                "task_id": "bash-1", "status": "running", "cancel_pending": pending,
+                "bot_write_revocation_warning": "a warning",
+            })),
+            format!("{pending}\na warning")
         );
     }
 

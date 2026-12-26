@@ -22,6 +22,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -73,11 +75,12 @@ def dependency_digest(lockfile: str, packages: list[dict]) -> str:
 
 def compiler_digest() -> str:
     # The root manifest holds the build profiles; .cargo/config.toml holds the
-    # flags. Version lines change with every release and select nothing.
+    # flags. LIBSQLITE3_FLAGS changes the SQLite that is compiled. Version lines
+    # are left out: they change with every release, but not how crates compile.
     profiles = re.sub(r"^version = .*\n", "", Path("Cargo.toml").read_text(encoding="utf-8"), flags=re.M)
     settings = [command("rustc", "-vV"), command("cargo", "-V"), profiles,
                 Path(".cargo/config.toml").read_text(encoding="utf-8")]
-    settings += [os.environ.get(name, "") for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")]
+    settings += [os.environ.get(name, "") for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "LIBSQLITE3_FLAGS")]
     if os.environ["RUNNER_OS"] != "Linux":
         # C code compiled against another SDK may not link. On Linux one folder
         # serves two images on purpose: it is written on the older one, whose C
@@ -179,8 +182,18 @@ def github(method: str, endpoint: str, **params) -> bytes:
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    with build_opener(DropAuthorization).open(req, timeout=60) as response:
-        return response.read()
+    tries = 3 if method == "GET" else 1
+    for left in reversed(range(tries)):
+        try:
+            with build_opener(DropAuthorization).open(req, timeout=60) as response:
+                return response.read()
+        except (HTTPError, URLError, TimeoutError) as error:
+            # GitHub now and then answers a read with 502. That says nothing
+            # about the stored folders, so it must not turn the check red.
+            if left == 0 or (isinstance(error, HTTPError) and error.code < 500):
+                raise
+            time.sleep(10)
+    raise AssertionError("unreachable")
 
 
 def replace(folder: str, key: str, api=github) -> None:
@@ -228,12 +241,15 @@ def run_results(run_id: int, api=github) -> list[dict]:
 
 
 def health(api=github) -> int:
-    """Fail when the last main runs all got nothing out of the stored folders."""
-    runs = json.loads(api("GET", "/actions/workflows/tests.yml/runs", branch="main",
-                          status="completed", per_page=20))["workflow_runs"]
+    """Fail when the last main and train runs all got nothing out of the stored folders."""
+    runs = json.loads(api("GET", "/actions/workflows/tests.yml/runs", event="push",
+                          status="completed", per_page=50))["workflow_runs"]
     useful = []
     for run in runs:
         if run["conclusion"] not in ("success", "failure"):
+            continue
+        # Main builds nothing when a train run already tested its files.
+        if run["head_branch"] != "main" and not run["head_branch"].startswith("train/"):
             continue
         results = run_results(run["id"], api)
         if not results:
@@ -247,11 +263,11 @@ def health(api=github) -> int:
         if len(useful) == HEALTH_RUNS:
             break
     if len(useful) == HEALTH_RUNS and not any(useful):
-        print(f"::error title=Stored dependencies save nothing::In each of the last {HEALTH_RUNS} main runs, "
+        print(f"::error title=Stored dependencies save nothing::In each of the last {HEALTH_RUNS} full runs, "
               "fewer than half of the builds got their third-party crates from a stored folder. "
               "The lines above show each build; .github/workflows/dependency-cache.yml writes the folders.")
         return 1
-    print(f"Stored dependencies are useful in {sum(useful)} of {len(useful)} checked main runs")
+    print(f"Stored dependencies are useful in {sum(useful)} of {len(useful)} checked runs")
     return 0
 
 

@@ -13,6 +13,7 @@ pub(super) struct StartSignal {
     pub(super) replay_completion: parking_lot::Mutex<Option<StartupReplayResult>>,
     pub(super) replay_gate: parking_lot::Mutex<()>,
     pub(super) cancelled: AtomicBool,
+    pub(super) fallback_instance: parking_lot::Mutex<Option<ServerInstanceId>>,
     pub(super) request_deadline_exceeded: AtomicBool,
     pub(super) initialize_cancellation: Option<Arc<InitializeCancellation>>,
     #[cfg(test)]

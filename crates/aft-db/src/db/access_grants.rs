@@ -95,7 +95,9 @@ pub enum ScopeRole {
     Head,
     Worker,
     /// A session without an attested role, or a run of another scope. It gets
-    /// no built-in capability.
+    /// no built-in capability. A worker whose registration failed ends up here
+    /// too, so its limits come from its stamp (see
+    /// [`crate::access_policy::CallScope`]), never from this role alone.
     #[default]
     Other,
 }

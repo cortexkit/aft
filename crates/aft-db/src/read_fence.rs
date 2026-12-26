@@ -28,6 +28,8 @@ thread_local! {
             close_cortexkit_data: false,
             own_workspace: None,
             read_deny: None,
+            judged: None,
+            places: None,
             network_shares: None,
         })
     };
@@ -52,6 +54,12 @@ pub struct Fence {
     own_workspace: Option<AgentWorkspace>,
     /// The paths `sandbox.read_deny` keeps out of this call's results.
     read_deny: Option<ReadDeny>,
+    /// What this call's path checks decided, for the files it opens.
+    judged: Option<Arc<crate::judged_call::JudgedCall>>,
+    /// Who judges the files that are opened: `judged`, or the project alone for
+    /// work whose results every session gets. The thread's own value decides; a
+    /// fence only carries it to other threads.
+    places: Option<Arc<dyn aft_base::call_places::CallPlaces>>,
     /// The network shares this call may touch.
     network_shares: Option<Allowance>,
 }
@@ -72,6 +80,16 @@ impl PartialEq for Fence {
             && self.network_shares == other.network_shares
             && self.floor_filter_root == other.floor_filter_root
             && match (&self.floor_omissions, &other.floor_omissions) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+            && match (&self.judged, &other.judged) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+            && match (&self.places, &other.places) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
                 _ => false,
@@ -232,6 +250,8 @@ mod ignore_probe_tests {
             close_cortexkit_data: false,
             own_workspace: None,
             read_deny: None,
+            judged: None,
+            places: None,
             network_shares: None,
         };
         let detached = original.clone().without_floor_disclosure();
@@ -418,6 +438,7 @@ pub fn for_request(id: &str) -> bool {
 pub fn capture() -> Fence {
     let mut fence = FENCE.with(|fence| fence.borrow().clone());
     fence.own_workspace = own_agent_workspace();
+    fence.places = aft_base::call_places::current();
     fence
 }
 
@@ -444,9 +465,11 @@ fn replace_fence(fence: Fence) -> Fence {
         let check = ReadCheck::of(&fence);
         Arc::new(move |path: &Path| !check.refuses(path)) as aft_base::confined_read::Admits
     }));
+    let places = aft_base::call_places::replace_current(fence.places.clone());
     let own_workspace = replace_own_agent_workspace(fence.own_workspace.clone());
     let mut previous = FENCE.with(|current| current.replace(fence));
     previous.own_workspace = own_workspace;
+    previous.places = places;
     let restore = previous.clone();
     crate::bounded_io::replace_carry_factory(
         factory,
@@ -511,6 +534,66 @@ pub fn own_workspace_guard(own: Option<AgentWorkspace>) -> Option<OwnWorkspaceGu
     Some(OwnWorkspaceGuard {
         _fence: FenceScope::enter(fence),
     })
+}
+
+/// Ends the record of a call's path checks when dropped.
+#[doc(hidden)]
+pub struct JudgedCallGuard {
+    _fence: FenceScope,
+}
+
+/// Remember what the path checks of the call on this thread decide, until the
+/// guard is dropped. The files that the call opens afterwards, here and on the
+/// threads that work for it, are compared with that. `project` builds the
+/// policy for names that no check saw. Only the entry points of a call use this.
+#[doc(hidden)]
+#[must_use]
+pub fn judged_call_guard(
+    project: impl FnOnce() -> crate::access_policy::AccessPolicy + Send + 'static,
+) -> JudgedCallGuard {
+    enter_judged_call(crate::judged_call::JudgedCall::new(project))
+}
+
+/// The same for a call that is confined to the roots of `policy`, which judges
+/// its paths. What an earlier record of the call allowed ends here.
+#[doc(hidden)]
+#[must_use]
+pub fn confined_judged_call_guard(policy: crate::access_policy::AccessPolicy) -> JudgedCallGuard {
+    enter_judged_call(crate::judged_call::JudgedCall::confined(policy))
+}
+
+fn enter_judged_call(judged: crate::judged_call::JudgedCall) -> JudgedCallGuard {
+    enter_judged(Arc::new(judged))
+}
+
+/// Let `judged` judge the files that this thread and its helpers open.
+fn enter_judged(judged: Arc<crate::judged_call::JudgedCall>) -> JudgedCallGuard {
+    let mut fence = capture();
+    fence.places = Some(Arc::clone(&judged) as Arc<dyn aft_base::call_places::CallPlaces>);
+    fence.judged = Some(judged);
+    JudgedCallGuard {
+        _fence: FenceScope::enter(fence),
+    }
+}
+
+/// Keep the record of a call, which [`judged_call`] gave on the call's own
+/// thread, on a thread that works for it.
+#[doc(hidden)]
+#[must_use]
+pub fn carry_judged_call(
+    judged: Option<Arc<crate::judged_call::JudgedCall>>,
+) -> Option<JudgedCallGuard> {
+    let judged = judged?;
+    if judged_call().is_some_and(|current| Arc::ptr_eq(&current, &judged)) {
+        return None;
+    }
+    Some(enter_judged(judged))
+}
+
+/// The record that [`judged_call_guard`] started for the call on this thread.
+#[doc(hidden)]
+pub fn judged_call() -> Option<Arc<crate::judged_call::JudgedCall>> {
+    FENCE.with(|fence| fence.borrow().judged.clone())
 }
 
 /// Restores the thread's earlier denied paths when dropped.
@@ -1084,6 +1167,60 @@ mod tests {
         assert!(gate.admits(inside));
         assert!(gate.admits(inside));
         assert_eq!(*asked.lock(), [inside], "one path is resolved once");
+    }
+
+    /// Results that every session gets are read under the project's own rule,
+    /// whatever the call that started the work may read.
+    #[cfg(unix)]
+    #[test]
+    fn shared_work_keeps_the_rule_of_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("file"), "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("folder")).unwrap();
+        let path = root.join("folder/file");
+        let read = || {
+            let helper =
+                crate::bounded_io::run(&path, None, |path| aft_base::project_content::read(&path));
+            [
+                aft_base::project_content::read(&path).is_ok(),
+                helper.is_ok(),
+            ]
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut policy = crate::access_policy::AccessPolicy::from_config(
+                    &aft_base::config::Config {
+                        project_root: Some(root.clone()),
+                        ..Default::default()
+                    },
+                    Path::new("/storage-of-this-test"),
+                    vec![root.clone()],
+                    Path::new("/home-of-this-test"),
+                );
+                policy.outside = crate::access_policy::AccessDecision::Allow;
+                let _call = judged_call_guard(move || policy);
+                assert_eq!(read(), [true; 2], "the call may read outside");
+                {
+                    let _work = aft_base::call_places::project_work(&root).enter();
+                    assert_eq!(read(), [false; 2]);
+                    with_closed_cortexkit_data(true, || assert_eq!(read(), [false; 2]));
+                    assert_eq!(read(), [false; 2], "after a nested fence");
+                    let budget = crate::bounded_io::Budget::after(Duration::from_secs(20));
+                    let _io = crate::bounded_io::enter(Some(budget));
+                    assert_eq!(read(), [false; 2]);
+                    // The same on a thread that takes the fence over.
+                    let fence = capture();
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| inherit(fence, || assert_eq!(read(), [false; 2])));
+                    });
+                }
+                assert_eq!(read(), [true; 2], "after the shared work");
+            });
+        });
     }
 
     #[test]

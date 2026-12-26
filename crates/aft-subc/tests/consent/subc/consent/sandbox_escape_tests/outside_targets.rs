@@ -342,6 +342,7 @@ fn answered_card_of_a_lost_call(
         None,
         false,
         Some((&*f.ctx, false)),
+        false,
     )
     .unwrap() else {
         panic!("the first card was not opened");
@@ -546,14 +547,18 @@ async fn sandbox_escape_outside_written_out_line_still_refuses_protected_files()
             ("cp ~/.npmr* .".into(), ASK),
             ("cp ~/.{netrc,npmrc} .".into(), ASK),
             ("for f in ~/.npm*; do cat \"$f\"; done".into(), ASK),
-            // What the wildcard matches isn't known before the line runs.
-            (format!("tar xf x.tar && cp *.md {d}/notes/"), ASK),
-            (format!("sh ./x; cp *.md {d}/notes/"), ASK),
+            // What the wildcard matches isn't known before the line runs, so
+            // the card decides.
+            (format!("tar xf x.tar && cp *.md {d}/notes/"), CARD),
+            (format!("sh ./x; cp *.md {d}/notes/"), CARD),
             // Links that the line itself makes.
             (format!("ln -s ~/.ssh/k z.md; cp *.md {d}/notes/"), DENIED),
-            ("mkdir q; ln -s ~/.npmrc q/s; tar -chf t.tar q".into(), ASK),
-            ("mkdir q; ln -s ~/.npmrc q/a.md; cp q/*.md .".into(), ASK),
-            ("mkdir q; ln -s ~/.npmrc q/a.md; cp */a.md .".into(), ASK),
+            (
+                "mkdir q; ln -s ~/.npmrc q/s; tar -chf t.tar q".into(),
+                DENIED,
+            ),
+            ("mkdir q; ln -s ~/.npmrc q/a.md; cp q/*.md .".into(), DENIED),
+            ("mkdir q; ln -s ~/.npmrc q/a.md; cp */a.md .".into(), DENIED),
             // Reading the full path would do the same harm.
             ("rsync ~/.npmr* out".into(), DENIED),
             ("rsync ~/.npmrc out".into(), DENIED),
@@ -562,8 +567,11 @@ async fn sandbox_escape_outside_written_out_line_still_refuses_protected_files()
     );
 }
 
+/// Where a link inside a folder that the line moves leads isn't written in the
+/// text and can't be told before the line runs. Such a command is one that AFT
+/// can't read, and the person chose that the card decides about those.
 #[tokio::test]
-async fn sandbox_escape_outside_moved_folder_is_not_taken_for_an_empty_one() {
+async fn sandbox_escape_outside_moved_folder_leaves_its_links_to_the_card() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let (f, identity, notes) = notes_fixture();
     let _files = HomeFiles::with(LOGINS);
@@ -577,9 +585,9 @@ async fn sandbox_escape_outside_moved_folder_is_not_taken_for_an_empty_one() {
     check(
         &f,
         &[
-            (format!("mv {d}/ssh {d}/new && cp y {d}/new/"), ASK),
-            (format!("mv {d}/login {d}/new && cp y {d}/new/"), ASK),
-            (format!("mv {d}/login out && zip -r r.zip out"), ASK),
+            (format!("mv {d}/ssh {d}/new && cp y {d}/new/"), CARD),
+            (format!("mv {d}/login {d}/new && cp y {d}/new/"), CARD),
+            (format!("mv {d}/login out && zip -r r.zip out"), CARD),
             (format!("mv {d}/notes {d}/new"), CARD),
             (format!("mkdir -p {d}/new && cp y {d}/new/"), CARD),
         ],

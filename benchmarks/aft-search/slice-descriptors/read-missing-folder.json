@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "A read of a missing file names the nearest folder and similar names there. Search routing, candidates, scoring, and rendering do not change."
+}

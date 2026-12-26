@@ -13,11 +13,11 @@ crates/aft-subc/       `aft-subc`: Subc daemon integration and tool catalog asse
 crates/aft-engine/     Runtime composition: project contexts, lifecycle, coordination and compatibility paths
 crates/aft-edit/       Edits, formatting, hashline, patches, backups and checkpoints
 crates/aft-index/      Search, indexes, embeddings, list-envelope surfaces and file watchers
-crates/aft-inspect/    Inspection, language servers, alert state and process-group supervision
+crates/aft-inspect/    Inspection, language servers and alert state
 crates/aft-github/     GitHub reads, the gh shim, worker-jail canary and worker broker client/protocol
 crates/aft-shell/      Shell tasks, sandbox spawning, remote execution and worker broker provisioning
-crates/aft-base/       Shared foundation: protocol, config, executor and locks
-crates/aft-compress/   Shell output compression and declarative filters
+crates/aft-base/       Shared foundation: protocol, config, executor, locks and process-group supervision
+crates/aft-compress/   Shell output compression, declarative filters and the bash output list envelope
 crates/aft-net/        URL fetching (`url_fetch.rs`), secret consent (`secret/`), the secret proxy (`secret_proxy/`) and local-secret policy (`local_secret/`)
 crates/aft-db/         SQLite stores (`aft.db`), access policy, sandbox profile, write ledger
 crates/aft-parse/      Syntax parsing, grammars, imports, fuzzy/line matchers, call-graph resolution
@@ -101,7 +101,7 @@ Area implementations and their unit tests live below the engine, in:
 |---|---|
 | `crates/aft-edit/src/` | `edit/`, `format.rs`, `patch/`, `hashline/`, `backup/`, `checkpoint.rs` and `agent_data/` for session data; `imports/` re-exports the parser and keeps edit-side tests |
 | `crates/aft-index/src/` | `data_layer/` for checkout indexes; `grep_executor/`, `search_b2/` and `search_state/` for search; `semantic_index/`, `local_embed/` and `synapse_embed/` for embeddings; `watcher_backend/` and `watcher_filter/` for file changes. `callgraph_store/` and `grammar/` re-export the parser crate and keep index-side tests |
-| `crates/aft-inspect/src/` | `inspect/` for scanners and cross-file analysis; `lsp/` and `lsp_hints.rs` for language servers; `alert_state.rs` for accepted diagnostic snapshots; `process.rs` and `process/` for process-group supervision |
+| `crates/aft-inspect/src/` | `inspect/` for scanners and cross-file analysis; `lsp/` and `lsp_hints.rs` for language servers; `alert_state.rs` for accepted diagnostic snapshots |
 | `crates/aft-lsp-install/src/` | `tables.rs` and `relevance.rs` for server discovery, `version.rs` for release selection, `cache_paths.rs` and `digest.rs` for installed artifacts |
 | `crates/aft-github/src/` | `github_read/`, `gh_shim/`, `gh_shim_relay/`, `gh_shim_speech/`, `gh_shim_ticket.rs`, `worker_jail_canary.rs` and the broker client in `gh_shim_worker_broker.rs` |
 | `crates/aft-shell/src/` | `bash_background/`, `bash_rewrite/`, `bash_permissions/`, `bash_db_hints/`, `bash_changed_files/`, `agent_child_env.rs`, `sandbox_spawn/`, `exec_remote/`, `local_secret/`, `output_store/`, `late_result_bus/` and broker provisioning in `gh_shim_worker_broker.rs`. `secret_proxy/` re-exports the proxy from `aft-net` and adds the git adapter |
@@ -150,7 +150,7 @@ tests use the `.test.ts` suffix.
 - **Agent child environment, git hooks:** `crates/aft-shell/src/agent_child_env.rs`.
 - **`gh` shim routing:** `crates/aft-github/src/gh_shim.rs`. GitHub read rendering: `crates/aft-github/src/github_read/`.
 - **Alerts:** `crates/aft-base/src/alert_records.rs` (SQLite records); accepted diagnostic snapshots in `crates/aft-inspect/src/alert_state.rs`.
-- **List truncation surface:** add it under `crates/aft-index/src/list_surfaces/` and register it in `crates/aft-index/src/list_surfaces.rs`.
+- **List truncation surface:** add it under `crates/aft-index/src/list_surfaces/` and register it in `crates/aft-index/src/list_surfaces.rs`. The one for bash output is `crates/aft-compress/src/bash_list_surface.rs`.
 - **Search query classification:** `crates/aft-index/src/query_shape.rs`.
 - **Semantic embedding backend:** `crates/aft-index/src/semantic_index.rs`, `crates/aft-index/src/synapse_embed.rs`, and the backend config in `crates/aft-base/src/config.rs`.
 - **ONNX Runtime library pinning:** `crates/aft-index/src/ort_pin.rs`.

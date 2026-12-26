@@ -14,6 +14,11 @@
 #      success. A job marked continue-on-error can fail inside a run that still
 #      concludes success, so (2) alone does not cover the required set.
 #
+# A run on main skips checks when a green train run already tested the same
+# files. For those checks, this gate searches that train run itself
+# (scripts/lib/train_result.py) and requires each of them to be a successful job
+# there. It does not trust the decision main's run made.
+#
 # The required set is read from main's branch protection when the token can
 # read it. The release workflow's GITHUB_TOKEN cannot (that needs repository
 # administration access), so there it comes from the committed list in
@@ -162,17 +167,28 @@ for index in "${!green_ids[@]}"; do
     continue
   fi
   bad=()
+  skipped=()
   while IFS= read -r check; do
     results="$(awk -F'\t' -v name="$check" '$1 == name { print $2 }' <<< "$jobs")"
     if [ -z "$results" ]; then
       bad+=("'$check' missing from the run")
+    elif [ "$results" = skipped ] && [ "$on_main" -eq 1 ]; then
+      skipped+=(--check "$check")
     elif grep -qvx success <<< "$results"; then
       bad+=("'$check' $(paste -sd, - <<< "$results")")
     fi
   done <<< "$required"
-  if [ "${#bad[@]}" -eq 0 ]; then
+  if [ "${#bad[@]}" -eq 0 ] && [ "${#skipped[@]}" -eq 0 ]; then
     say "OK: $desc is green with all $required_count required checks success"
     exit 0
+  fi
+  if [ "${#bad[@]}" -eq 0 ]; then
+    if train="$(python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/train_result.py" \
+      covers "$sha" "$repo" "${skipped[@]}")"; then
+      say "OK: $desc skipped $((${#skipped[@]} / 2)) of $required_count required checks; they succeeded on the same files in $train"
+      exit 0
+    fi
+    bad+=("$((${#skipped[@]} / 2)) required checks were skipped, and no green train run proves them for the same files")
   fi
   detail="$(printf '%s; ' "${bad[@]}")"
   problems+=("$desc: ${detail%; }")

@@ -114,7 +114,7 @@ pub fn completion(value: &Value) -> String {
     {
         lines.push(changes.into());
     }
-    let tail = if value["output_truncated"] == true {
+    let tail = if value["output_truncated"] == true && !names_the_full_output(&raw) {
         "\n\nFor truncated tasks, use bash_status({ taskId: \"...\" }) to retrieve full output."
     } else {
         ""
@@ -123,6 +123,33 @@ pub fn completion(value: &Value) -> String {
         "BACKGROUND BASH COMPLETED",
         &format!("{}{tail}", lines.join("\n")),
     )
+}
+
+/// Whether the shortened output says itself where the rest is. The closing line
+/// about `bash_status` would then name a second way to the same text.
+fn names_the_full_output(preview: &str) -> bool {
+    preview
+        .lines()
+        .any(|line| super::registry::is_recovery_marker(line.trim()))
+}
+
+#[test]
+fn a_notice_names_one_way_to_the_full_output() {
+    let notice = |preview: &str| {
+        completion(&serde_json::json!({
+            "task_id": "bash-1", "status": "completed", "exit_code": 0,
+            "output_truncated": true, "output_preview": preview
+        }))
+    };
+    let status = "For truncated tasks, use bash_status(";
+    assert!(notice("last line").contains(status));
+    for marker in [
+        "[truncated output; full output: read \"/tmp/io/stdout\"]\nlast line",
+        "first line\n[retained output: read \"/tmp/io/stdout\"]",
+        "[JSON output 9 KB; full output: read \"/tmp/io/stdout\"]",
+    ] {
+        assert!(!notice(marker).contains(status), "{marker}");
+    }
 }
 
 #[test]
@@ -141,7 +168,10 @@ fn wrap(label: &str, body: &str) -> String {
 pub fn warning(value: &Value) -> String {
     let hint = string(value, "hint");
     let kind = string(value, "kind");
-    if matches!(kind, "config_key_dropped" | "config_migrated") {
+    if matches!(
+        kind,
+        "config_key_dropped" | "config_migrated" | "legacy_project_config_ignored"
+    ) {
         return format!("🔧 AFT: ⚠️ {hint}");
     }
     let title = match kind {

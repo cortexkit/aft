@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use secret_rules::audit::ScopeRef;
-use subc_protocol::scope::ScopeStamp;
+use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
 use super::wire::Coverage;
 
@@ -73,11 +73,15 @@ impl SecretScope {
         }
     }
 
-    /// The coverage a call asks the vault for. A head or worker call asks for
-    /// its own scope; a bound codemode run's authorization scope is its head's,
-    /// so it asks as that head.
-    pub fn coverage(&self) -> Coverage {
-        Coverage::Scope
+    /// Only a head can ask to share an approval with its workers. When the
+    /// daemon binds a code-mode program to a Fonso's chat, it uses the chat's
+    /// authorization stamp, not its own temporary run stamp.
+    pub fn coverage(stamp: &ScopeStamp, workers_choice: bool) -> Coverage {
+        if workers_choice && stamp.kind == ScopeKind::Head && stamp.attributes.flow_id.is_none() {
+            Coverage::AgentAndWorkers
+        } else {
+            Coverage::Scope
+        }
     }
 }
 

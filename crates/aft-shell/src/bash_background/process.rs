@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use std::path::Path;
 
-pub use aft_inspect::process::*;
+pub use aft_base::process::*;
 
 #[cfg(all(test, unix))]
 use std::{

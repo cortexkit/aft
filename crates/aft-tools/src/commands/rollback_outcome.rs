@@ -30,6 +30,11 @@ impl RollbackOutcome {
         }
     }
 
+    /// The outcome of a rollback that could not put back the files in `left`.
+    pub(super) fn from_left(left: &[(PathBuf, String)]) -> Self {
+        Self::from_restore(super::multi_file::describe_left(left).map_or(Ok(()), Err))
+    }
+
     pub(super) fn record_deletion(&mut self, path: &Path, result: std::io::Result<()>) {
         match result {
             Ok(()) => {
@@ -41,6 +46,12 @@ impl RollbackOutcome {
                     .push(format!("failed to delete {}: {error}", path.display()));
             }
         }
+    }
+
+    /// A created file that stays, because it isn't only AFT's any more. Unlike
+    /// after a failed deletion, nobody is told to remove it.
+    pub(super) fn record_kept(&mut self, path: &Path, reason: &str) {
+        self.errors.push(format!("{}: {reason}", path.display()));
     }
 
     pub(super) fn restored(&self) -> bool {

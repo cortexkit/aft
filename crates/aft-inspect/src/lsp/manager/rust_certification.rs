@@ -72,6 +72,10 @@ impl LspManager {
         manager: &parking_lot::Mutex<LspManager>,
         deadline: Instant,
     ) -> HashMap<ServerKey, SavedCheck> {
+        // A lookup runs the project's own toolchain.
+        if crate::lsp::server_start::refused() {
+            return HashMap::new();
+        }
         let (validations, inspect_checks) = {
             let lsp = manager.lock();
             if lsp.rust_cargo_disabled_for_worker() {

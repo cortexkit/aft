@@ -43,6 +43,49 @@ fn bash_changed_files_watcher_slot_keeps_the_capture_journal_after_one_context_d
     assert!(report.text.contains(OVERFLOW_TEXT));
 }
 
+/// The journal asks the watcher's own rules, so a report leaves out what the
+/// watcher leaves out.
+#[test]
+fn bash_changed_files_journal_applies_the_watcher_rules_of_the_project() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().canonicalize().unwrap();
+    let mut config = crate::config::Config::default();
+    config.project_root = Some(project.clone());
+    config.bash.changed_files = BashChangedFiles::List;
+    let ctx =
+        crate::context::AppContext::new(Box::new(crate::parser::TreeSitterProvider::new()), config);
+    let capture = bash_changed_files::start(&ctx).unwrap();
+    let counters = ctx.index_watcher_counters();
+    let sink = counters.bash_changes().get().unwrap();
+    let mut rules = ignore::gitignore::GitignoreBuilder::new(&project);
+    rules.add_line(None, "ignored.txt").unwrap();
+    rules.add_line(None, "folder/").unwrap();
+    let matcher = Arc::new(std::sync::RwLock::new(Some(Arc::new(
+        rules.build().unwrap().into(),
+    ))));
+    std::fs::create_dir(project.join("folder")).unwrap();
+    for name in [
+        "shown.txt",
+        "ignored.txt",
+        "permissions.txt",
+        "folder/child.txt",
+    ] {
+        std::fs::write(project.join(name), "").unwrap();
+        let kind = if name == "permissions.txt" {
+            notify::EventKind::Modify(notify::event::ModifyKind::Metadata(
+                notify::event::MetadataKind::Permissions,
+            ))
+        } else {
+            notify::EventKind::Create(CreateKind::File)
+        };
+        let event = notify::Event::new(kind).add_path(project.join(name));
+        sink.event_for_root(&event, &project, &matcher);
+    }
+    let report = capture.report_for_test();
+    let paths: Vec<_> = report.files.iter().map(|file| &file.path).collect();
+    assert_eq!(paths, ["shown.txt"]);
+}
+
 #[test]
 fn bash_changed_files_flush_inherits_reply_budget_before_spawn_and_clears_on_handoff() {
     let root = tempfile::tempdir().unwrap();

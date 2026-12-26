@@ -574,7 +574,7 @@ pub fn read_whole_file_at(
     site: crate::large_read::Site,
 ) -> io::Result<(Vec<u8>, Option<FileStat>)> {
     use std::io::Read as _;
-    let mut file = std::fs::File::open(path)?;
+    let mut file = aft_base::call_places::open(path)?;
     let stat = FileStat::of(&file.metadata()?);
     crate::large_read::allow_whole(site, path, stat.size)?;
     let mut bytes = Vec::new();

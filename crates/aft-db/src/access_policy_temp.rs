@@ -190,7 +190,15 @@ pub(crate) fn new(entry: &Path, reason: TempReason) -> Self {
     }
 }
 
-    pub fn message(&self, requested: &Path, canonical_requested: &Path) -> String {
+    /// The refusal of a read says how to go on, and it does not speak of a
+    /// change.
+    pub fn message(
+        &self,
+        requested: &Path,
+        canonical_requested: &Path,
+        operation: super::AccessOperation,
+    ) -> String {
+        let read = operation == super::AccessOperation::Read;
         let folder = requested.display();
         // Checks use canonical paths; render descendants under the caller's spelling.
         let rendered_entry = match self.entry.strip_prefix(canonical_requested) {
@@ -201,6 +209,8 @@ pub(crate) fn new(entry: &Path, reason: TempReason) -> Self {
         };
         let entry = rendered_entry.display();
         match self.reason {
+            TempReason::SqliteFile if read => format!("temporary path '{folder}' contains a SQLite file ('{entry}'); AFT does not open SQLite files under the temporary directory, because they can be another program's live database"),
+            TempReason::HardLink if read => format!("temporary path '{folder}' contains a file with more than one hard link ('{entry}'); AFT does not open a file with more than one hard link under the temporary directory, because another link can be outside it. Make a copy in your scratch folder with cp, and read the copy."),
             TempReason::SqliteFile => format!("temporary path '{folder}' contains a SQLite file ('{entry}'); AFT does not change SQLite files under the temporary directory, because they can be another program's live database"),
             TempReason::HardLink => format!("temporary path '{folder}' contains a file with more than one hard link ('{entry}'); AFT does not change hard-linked files under the temporary directory, because another link can be outside it"),
             TempReason::OtherSessionScratch => format!("temporary path '{folder}' is another session's scratch folder; AFT changes only this session's scratch folders"),
@@ -211,14 +221,30 @@ pub(crate) fn new(entry: &Path, reason: TempReason) -> Self {
     }
 }
 
-/// Checks run before a temp allowance, never after opening data for modification.
-pub(crate) fn safe_file(path: &Path) -> Result<(), TempDenial> {
-    let sqlite_name = path.file_name().is_some_and(|name| {
+/// Whether the temp guards handle `path` as a file of a SQLite database.
+pub fn is_sqlite_file(path: &Path) -> bool {
+    has_sqlite_name(path) || crate::project_content::is_sqlite_or_metadata(path)
+}
+
+/// Prefilter a recorded name without checking the current filesystem.
+#[cfg(target_os = "linux")]
+pub fn has_sqlite_file_name(path: &Path, is_dir: bool) -> bool {
+    has_sqlite_name(path) || aft_base::project_content::has_sqlite_or_metadata_name(path, is_dir)
+}
+
+fn has_sqlite_name(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
         name.to_string_lossy()
             .to_ascii_lowercase()
             .contains(".sqlite")
-    });
-    if sqlite_name || crate::project_content::is_sqlite_or_metadata(path) {
+    })
+}
+
+/// Checks run before a temp allowance, never after opening data for modification.
+/// `admit_sqlite` is [`super::AccessPolicy::delete_checks_open_files`].
+pub(crate) fn safe_file(path: &Path, admit_sqlite: bool) -> Result<(), TempDenial> {
+    let admitted = admit_sqlite && !aft_base::os_metadata::is_os_metadata_path(path);
+    if !admitted && is_sqlite_file(path) {
         return Err(TempDenial::new(path, TempReason::SqliteFile));
     }
     let metadata = match std::fs::symlink_metadata(path) {
@@ -296,9 +322,10 @@ pub(crate) fn safe_tree(
     path: &Path,
     managed_roots: &[PathBuf],
     owned: bool,
+    admit_sqlite: bool,
 ) -> Result<(), TempDenial> {
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return safe_file(path);
+        return safe_file(path, admit_sqlite);
     }
     let mut pending = vec![path.to_path_buf()];
     while let Some(path) = pending.pop() {
@@ -308,7 +335,7 @@ pub(crate) fn safe_tree(
         {
             return Err(TempDenial::new(&path, TempReason::OtherSessionScratch));
         }
-        safe_file(&path)?;
+        safe_file(&path, admit_sqlite)?;
         if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
             let Ok(entries) = std::fs::read_dir(&path) else {
                 return Err(TempDenial::new(&path, TempReason::Unreadable));
@@ -346,7 +373,7 @@ mod tests {
         let scratch = old.join("012345abcdef");
         std::fs::create_dir(&scratch).unwrap();
         assert_eq!(
-            safe_tree(&scratch, &roots(), false),
+            safe_tree(&scratch, &roots(), false, false),
             Err(TempDenial::new(&scratch, TempReason::OtherSessionScratch))
         );
         std::fs::remove_dir_all(&old).unwrap();
@@ -400,7 +427,11 @@ mod tests {
     fn temp_denial_message_keeps_entry_outside_canonical_request() {
         let denial = TempDenial::new(Path::new("outside/file.sqlite"), TempReason::SqliteFile);
         assert_eq!(
-            denial.message(Path::new("caller/folder"), Path::new("canonical/folder")),
+            denial.message(
+                Path::new("caller/folder"),
+                Path::new("canonical/folder"),
+                super::super::AccessOperation::Write,
+            ),
             "temporary path 'caller/folder' contains a SQLite file ('outside/file.sqlite'); AFT does not change SQLite files under the temporary directory, because they can be another program's live database"
         );
     }
@@ -423,14 +454,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("src");
         std::fs::create_dir(&src).unwrap();
-        assert!(safe_file(&src.join("*.ts")).is_ok());
+        assert!(safe_file(&src.join("*.ts"), false).is_ok());
         let compound = PathBuf::from(format!("{} {}", src.display(), temp.path().display()));
-        assert!(safe_file(&compound).is_ok());
+        assert!(safe_file(&compound, false).is_ok());
         let file = src.join("a.ts");
         std::fs::write(&file, "export {};\n").unwrap();
         std::fs::hard_link(&file, src.join("b.ts")).unwrap();
         assert_eq!(
-            safe_file(&file),
+            safe_file(&file, false),
             Err(TempDenial::new(&file, TempReason::HardLink))
         );
     }

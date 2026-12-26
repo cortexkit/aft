@@ -22,6 +22,8 @@ use crate::callgraph_store::dead_code_projection::{
     is_method_dispatch_callee, is_resolved_edge, symbol_kind_from_label,
     UNRESOLVED_VALUE_PATH_PROVENANCE,
 };
+use crate::callgraph_store::join::dispatch::declared::DeclaredMethods;
+use crate::callgraph_store::join::dispatch::Protected;
 use crate::callgraph_store::join::{BlobRef, BlobRefKind, ParseBlob, ResolutionStatus};
 use crate::callgraph_store::{
     lang_from_label, MACRO_BODY_CALL_REF_KIND, PROVENANCE_TREESITTER, PROVENANCE_VALUE_REF,
@@ -33,6 +35,7 @@ use crate::data_layer::dead_code_snapshot::{
     CallgraphExport, CallgraphOutboundCall, GoInitializerGroup, DISPATCHED_CALLEE_SEPARATOR,
 };
 
+pub(crate) mod method_lists;
 mod stream;
 
 /// A checkout view's call graph, which a dead-code snapshot carries so the
@@ -153,6 +156,20 @@ pub trait CallGraphFiles: Sync {
     ///
     /// When its stored fragment cannot be read.
     fn resolution(&self, path: &str) -> Result<Arc<FileResolution>, String>;
+    /// The rows of the methods `path` declares, read without the rest of its
+    /// resolution.
+    ///
+    /// # Errors
+    ///
+    /// When its stored fragment cannot be read.
+    fn declared_methods(&self, path: &str) -> Result<DeclaredMethods, String>;
+    /// Every file that declares a method `name`, in path order. May list a
+    /// few that declare none.
+    ///
+    /// # Errors
+    ///
+    /// When the stored terms cannot be read.
+    fn files_with_method(&self, name: &str) -> Result<Vec<String>, String>;
     /// The dead-code facts `path`'s content record holds, `None` when it
     /// holds none.
     ///
@@ -425,6 +442,15 @@ struct FileCell {
     target: std::sync::OnceLock<Option<TargetIndex>>,
 }
 
+/// The key [`Lookup::MethodsNamed`] files the methods `name` of `language`
+/// under.
+fn methods_key(language: &str, name: &str) -> String {
+    format!("{language}\t{name}")
+}
+
+/// A file's methods: the symbols under each [`Lookup::MethodsNamed`] key.
+pub type MethodsOf = BTreeMap<String, BTreeSet<String>>;
+
 /// Every parsed file's symbols, and what the dead-code snapshot derives
 /// from symbols alone. A file's symbols are read from its parse when first
 /// asked for, so a rollup that reads only a few files (a patched one) parses
@@ -438,6 +464,7 @@ pub struct DeadCodeGraph<'f> {
     /// Whether a file only called into is read into its [`TargetIndex`]
     /// alone (see [`Self::compact_targets`]).
     compact_targets: std::sync::atomic::AtomicBool,
+    methods: method_lists::MethodLists,
     stream_targets: std::sync::OnceLock<parking_lot::Mutex<stream::Targets>>,
     /// Go package directories to their files, in path order, once worked
     /// out (it reads every file's language).
@@ -627,6 +654,7 @@ impl<'f> DeadCodeGraph<'f> {
             compact_targets: std::sync::atomic::AtomicBool::new(false),
             stream_targets: std::sync::OnceLock::new(),
             go_packages: std::sync::OnceLock::new(),
+            methods: method_lists::MethodLists::default(),
             failure: parking_lot::Mutex::new(None),
             paths: parking_lot::Mutex::new(HashMap::new()),
             canonical_root: std::sync::OnceLock::new(),
@@ -868,32 +896,60 @@ impl<'f> DeadCodeGraph<'f> {
             return Ok(Vec::new());
         }
         let resolution = self.source.resolution(path)?;
-        Ok(self.live_seeds(&resolution, &|_| SeedClass::Production))
+        self.live_seeds(&resolution, &|_| SeedClass::Production)
+    }
+
+    /// The methods `path` declares, as [`MethodsOf`] tells versions of a file
+    /// apart.
+    ///
+    /// # Errors
+    ///
+    /// When its stored rows cannot be read.
+    #[doc(hidden)]
+    pub fn methods_of(&self, path: &str) -> Result<MethodsOf, String> {
+        let methods = self.methods.of_file(self.source, path)?;
+        Ok(methods
+            .names
+            .iter()
+            .map(|(name, symbols)| {
+                (
+                    methods_key(&methods.language, name),
+                    symbols.iter().cloned().collect(),
+                )
+            })
+            .collect())
     }
 
     fn live_seeds(
         &self,
         resolution: &FileResolution,
         classify: &dyn Fn(u32) -> SeedClass,
-    ) -> Vec<(PathBuf, String, SeedClass)> {
+    ) -> Result<Vec<(PathBuf, String, SeedClass)>, String> {
         let mut seen = HashSet::new();
         let mut live = BTreeSet::new();
         for kept in &resolution.sites {
-            if !kept.resolution.protected.is_empty() {
-                let class = classify(kept.site.line);
-                if seen.insert((Arc::as_ptr(&kept.resolution), class)) {
-                    live.extend(
-                        kept.resolution
-                            .protected
-                            .iter()
-                            .map(|(file, symbol)| (file, symbol, class)),
-                    );
-                }
+            let protected = &kept.resolution.protected;
+            if *protected == Protected::None {
+                continue;
             }
+            // The line decides whether the methods are alive for production
+            // or for tests only, so each class lists them.
+            let class = classify(kept.site.line);
+            if !seen.insert((protected, class)) {
+                continue;
+            }
+            if let Protected::AllNamed { language, name } = protected {
+                record(Lookup::MethodsNamed, &methods_key(language, name));
+            }
+            self.methods
+                .for_each(self.source, protected, |file, symbol| {
+                    live.insert((file.to_string(), symbol.to_string(), class));
+                })?;
         }
-        live.into_iter()
-            .map(|(file, symbol, class)| (self.resolve(file), symbol.clone(), class))
-            .collect()
+        Ok(live
+            .into_iter()
+            .map(|(file, symbol, class)| (self.resolve(&file), symbol, class))
+            .collect())
     }
 
     /// Projects caller file `path`.
@@ -931,7 +987,7 @@ impl<'f> DeadCodeGraph<'f> {
             keep_call_lines || &*file.language == "rust",
         );
         Ok(FileProjection {
-            unknown_live: self.live_seeds(&resolution, classify),
+            unknown_live: self.live_seeds(&resolution, classify)?,
             outbound_calls: self.outbound_calls(&rows),
             go_initializers: if &*file.language == "go" {
                 self.go_initializers(path, file, &rows, streaming)?

@@ -14,13 +14,18 @@ const APPROVED =
   "Commands that ask for a password or key (sudo, ssh, git over HTTPS) get it only after the user approves each use on their phone or desktop. The secret never enters the shell or its output. Put sudo as a plain word at the start of the command, with literal arguments; the shell cannot build a sudo command from variables or substitutions.";
 const digest = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
 
+function legacyArtifact(bytes: string): string {
+  // Hash the original fields so the checksum still catches changes to flat descriptions and arguments.
+  return `${JSON.stringify(JSON.parse(bytes), (key, value) => (key === "description_parts" ? undefined : value), 2)}\n`;
+}
+
 describe("local-secret bash tool text", () => {
   test("off catalog bytes match the committed main artifacts", () => {
     // Local secret delivery must not change the default artifacts.
-    expect(digest(buildSubcToolSchemasJson())).toBe(
-      "9e1e6766ec6ba724d17fe477b15f0a25d65893a67426fdffec8b89b9e69c86b8",
+    expect(digest(legacyArtifact(buildSubcToolSchemasJson()))).toBe(
+      "dc2d307203e3f1b0d53fee739ca77334eb17c1e6d60e21a6bc6ccce4e0ba033b",
     );
-    expect(digest(buildSubcToolPresetsJson())).toBe(
+    expect(digest(legacyArtifact(buildSubcToolPresetsJson()))).toBe(
       "fc923410e92322031a30745a5603c805bf56693899e1650c093011d04c07ad22",
     );
   });
@@ -36,7 +41,9 @@ describe("local-secret bash tool text", () => {
         "utf8",
       ),
     );
-    expect(digest(bytes)).toBe("a68b465cd95b9fc68540dbf0557add40b0c29ea98fbbacab56d876e67ecfdea0");
+    expect(digest(legacyArtifact(bytes))).toBe(
+      "563ad96538ad72a50f95a951b8aa08a756e8c3a81ca66259293e98b1ccc70726",
+    );
     const variants = JSON.parse(bytes);
     for (const [mode, presets] of Object.entries(variants)) {
       for (const schema of Object.values(

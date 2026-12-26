@@ -192,7 +192,9 @@ pub fn ensure_final_lines(input: &str, compressed: &str) -> String {
         .lines()
         .map(str::trim_end)
         .rfind(|line| !line.is_empty());
-    if compressed_last == Some(last) {
+    // A compressor may drop the indentation of a line that it keeps.
+    let same = |kept: &str, line: &str| kept.trim_start() == line.trim_start();
+    if compressed_last.is_some_and(|kept| same(kept, last)) {
         return compressed.to_string();
     }
     let mut window = Vec::with_capacity(FINAL_LINES_KEEP);
@@ -212,11 +214,11 @@ pub fn ensure_final_lines(input: &str, compressed: &str) -> String {
     let mut append_from = 0;
     let mut gap = None;
     if let Some(compressed_last) = compressed_last.filter(|line| !is_omitted_lines_marker(line)) {
-        if let Some(offset) = window.iter().rposition(|line| *line == compressed_last) {
+        if let Some(offset) = window.iter().rposition(|line| same(compressed_last, line)) {
             append_from = offset + 1;
             gap = Some(0);
         } else {
-            gap = earlier.position(|line| line == compressed_last);
+            gap = earlier.position(|line| same(compressed_last, line));
         }
     }
     let mut output = compressed.trim_end().to_string();
@@ -385,5 +387,16 @@ mod tests {
             "test result: ok\nwrapper done"
         );
         assert_eq!(ensure_final_lines("\n\n", "x"), "x");
+        // Not even when the compressor dropped the line's indentation.
+        let commit = "[main 1a2b3c4] fix\n 1 file changed\n";
+        let kept = "[main 1a2b3c4] fix\n1 file changed";
+        assert_eq!(ensure_final_lines(commit, kept), kept);
+        assert_eq!(
+            ensure_final_lines(
+                "[main 1a2b3c4] fix\n 1 file changed\n create mode 100644 a\n",
+                kept
+            ),
+            format!("{kept}\n create mode 100644 a")
+        );
     }
 }

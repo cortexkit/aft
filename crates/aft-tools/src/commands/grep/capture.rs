@@ -207,6 +207,10 @@ fn span(
         .chain([(content.len(), '\0')])
         .nth(column)?;
     let start = content.start + byte;
+    if row.match_full_bytes.is_some() {
+        // Such a match is longer than any shown line, so it has no end here.
+        return None;
+    }
     let end = start.checked_add(row.match_text.len())?;
     (end <= content.end && text.get(start..end) == Some(row.match_text.as_str()))
         .then_some([start, end])

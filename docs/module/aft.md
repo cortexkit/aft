@@ -93,6 +93,8 @@ The [Settings](#settings) part shows what each level writes for AFT. You can als
 - `/sandbox/profile/head` and `/sandbox/profile/worker`: how tight is the fence around commands?
 - `/sandbox/escape`: must a Fonso ask before a command leaves the sandbox?
 
+At Locked, Strict still lets commands write in allowed locations outside the project. On Linux, these include the CortexKit settings folder.
+
 ### Change settings
 
 In the Alfonso app, open Settings and choose Agent Foundational Toolkit. Or edit the settings file, which is JSON with comments. A name such as `/sandbox/escape` on this page is the setting `escape` inside `sandbox`.
@@ -138,13 +140,15 @@ The part after `vault:` is the credential's name in Credential Vault. AFT refuse
 
 ### Use a secret in a command
 
-An agent can use a secret from Credential Vault in a web request without ever seeing it. It writes a placeholder such as `{{ck-secret:weather-api}}` where the key belongs. When the command sends the request, AFT asks you if needed, and puts the real value in on the way out. This works on macOS and Linux, for `https` requests on the usual port 443, and only to the web address that the secret is meant for. If AFT couldn't put the value in, the agent sees that in the command's result.
+An agent can use a secret from Credential Vault in a web request without ever seeing it. It writes a placeholder such as `{{ck-secret:weather-api}}` where the key belongs. When the command sends the request, AFT asks you if needed, and puts the real value in on the way out. This works on macOS and Linux, only for `https` requests, and only to the web address that the secret is meant for. A secret can also be meant for a server at another port or at an IP address. The card stays open for up to a day, also when the command has ended or AFT restarts. If you allow it later, the agent gets a message and can run the command again. The same goes for SSH, Git and `sudo` with a secret from Credential Vault. If AFT couldn't put the value in, the agent sees that in the command's result.
 
 If your company inspects encrypted traffic, it can read these keys, too.
 
 ### Run commands on a build server
 
-If you use Remote Builds on macOS or Linux, set `/remote_exec/enabled` to `true`. An agent can then send a build or test to a Linux, Windows or macOS build computer. Nothing runs there unless an agent asks for it. The build computer works on a copy of the project. Only the output, the result and the files that the agent names come back.
+If you use Remote Builds, set `/remote_exec/enabled` to `true`. An agent can then send a build or test to a Linux, Windows or macOS build computer. Nothing runs there unless an agent asks for it. The build computer works on a copy of the project. Only the output, the result and the files that the agent names come back.
+
+Windows: agents can run commands on your build servers, as on macOS and Linux, if Remote Builds is installed and `remote_exec` is on. Projects on a network folder can't be used for this.
 
 ### Keep files out of the index
 
@@ -211,7 +215,7 @@ Unused code is a hint. Code that is reached only in an indirect way can appear i
 | Command sandbox | Built in | Best with bubblewrap | Needs a recent Windows 11 |
 | **Always allow these programs** | Yes | Yes | No; you approve each command |
 | Saved secrets in commands | Yes | Yes | No |
-| Send commands to a build server | Yes | Yes | No |
+| Send commands to a build server | Yes | Yes | Yes |
 | Shell | Your shell | Your shell | Git Bash, PowerShell or the Command Prompt |
 
 On the phone, you answer cards and remove permissions. AFT itself runs on your computers.
@@ -227,7 +231,7 @@ AFT runs in your user account, so AFT itself can open every file that you can op
 - **Saved logins are closed to sandboxed commands.** They can't open the usual places for passwords and keys. Examples are SSH and GPG keys, and the logins of the GitHub, cloud, Docker, npm, Python, Kubernetes and Cargo tools.
 - **File tools always refuse your saved logins, too:** those of SSH, GPG, AWS, Google Cloud, Azure, GitHub's `gh`, Git, npm, Docker, Kubernetes, Cargo and Python, and `.netrc`. This also counts if you chose `allow` for `/file_access/outside_project` or saved a permission. Searches leave these files out. Edit such a file yourself. Files with the same names inside a project, such as its own `.npmrc`, are not closed.
 - **The most sensitive CortexKit data is closed to file tools:** databases, keys, connection files, saved state and AFT's own storage. They can't change the Message Bus's files. For other files of a module, AFT asks you, as for any place outside the project. To close almost all of the CortexKit data folder, turn on `/sandbox/close_cortexkit_data`.
-- **The CortexKit settings folder needs your permission.** Agents may read and change settings there after you allow it, or without a question if `/file_access/outside_project` is `allow`. If you turned on approval for settings, a change to the settings of a CortexKit module waits for you instead. Keys and other secrets never belong there; use Credential Vault.
+- **The CortexKit settings folder.** File tools follow `/file_access/outside_project` and ask by default. Shell commands don't ask for file permission, even in the sandbox. On Linux, even `strict` lets commands write to the settings folder. If you turn on **Settings protection** in Alfonso's Settings, a change to a module's settings takes effect only after you approve it. Keys and other secrets never belong there; use Credential Vault.
 - **Secrets inside a project are not protected.** An agent can read a file such as `.env` in its own project. To close such a file, add it to `/sandbox/read_deny`. File tools then always refuse it. Commands can't read it either, except at the level Off.
 - **Apps that you connect with MCP Gateway get less.** Their file tools stay inside the project. They have no GitHub tools and no build server, and can never leave the sandbox. They can run a command only if the app itself can ask you and you agree. On macOS, such a command can still read most of your files, but not your saved logins.
 
@@ -251,13 +255,13 @@ On Linux with bubblewrap, a small program that hides files from a command:
 | `off` | No fence. | Everything that you can do yourself. |
 | `credentials` | Closes your saved logins, your SSH agent and the paths in `/sandbox/read_deny`. Protects the folders in `/sandbox/write_deny` from changes. | All other files, for reading and changing. |
 | `standard` | Also closes CortexKit's own data. Commands can't change your shell start-up files, your Git settings, or other checkouts that AFT knows. | Other files. A protected settings file that doesn't exist yet can be created in the project. |
-| `strict` | Commands can write only in the project, in folders that you added, in temporary folders and in the caches of build tools. They can read little more than that and the system's own files. Needs Linux 6.2 or newer; without it, AFT refuses the command. | Some connections to other programs on the computer. |
+| `strict` | Commands can write in the project, the CortexKit settings folder, folders that you added, temporary folders and the caches of build tools. They can read little more than that and the system's own files. Needs Linux 6.2 or newer; without it, AFT refuses the command. | Some connections to other programs on the computer. |
 
 On Linux without bubblewrap:
 
-- A command can't open your saved keys itself. But it can start a program outside its limits, and that program can open them.
+- A command can't open your saved keys itself, and it can't ask the system to start a program outside its limits. It reaches only programs that listen in the project's folder. So Docker, a database outside the project, your own SSH agent and desktop windows don't work. In some containers this protection can't work; `ck doctor` says so there.
 - At `credentials` and `standard`, nothing stops a command from changing files, not even in the folders in `/sandbox/write_deny`.
-- Agent sockets and CortexKit's own files aren't protected.
+- CortexKit's own files aren't protected.
 - `strict` still limits where a command can write, but doesn't protect settings files inside the project.
 
 So install bubblewrap. `ck doctor` tells you when it is missing or can't start. On Ubuntu 24.04, bubblewrap alone isn't enough, because the system blocks it. Run:
@@ -282,7 +286,7 @@ The Windows sandbox needs Windows 11, build 26100.9278 or a later 26100 build, o
 On every system:
 
 - **Protect your other projects.** Put the folder that holds them in `/sandbox/write_deny`. Then commands at `credentials` and `standard` can change only their own project in it, and folders that you approved.
-- **The sandbox isn't a network filter.** Commands can use the internet. On Windows, they can't reach other computers in your local network. If `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set for AFT, commands in the sandbox get the proxy's address without its name and password.
+- **The sandbox isn't a network filter.** Commands can use the internet. On Windows, they can't reach other computers in your local network. If `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set for AFT, commands in the sandbox get the proxy's address without its name and password. If none of them is set, they get the address of the proxy in the network settings of macOS or Windows.
 - **On macOS, and on Linux with bubblewrap, a command in a sandbox can't open apps, files or links on your desktop.**
 - **On macOS, `ps` and `top` don't work in a sandbox.** `pgrep` does.
 - **A project can choose a stricter level than you, never a looser one.**
@@ -448,7 +452,6 @@ A CortexKit safety level sets these AFT settings:
 - **Default:** empty
 - **Set in:** your user settings only
 - **Applies:** at once
-- **Works on:** macOS and Linux only
 
 ### `/sandbox/write_deny`
 
@@ -659,7 +662,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/bash/linux_scope`
 
-**Linux command scopes.** On Linux, group each shell command's processes so AFT can limit and stop them together. It needs systemd. Commands in a sandbox and interactive commands don't use it. Commands in such a group can keep running while AFT restarts.
+**Linux command scopes.** On Linux, group each shell command's processes so AFT can limit and stop them together. It needs systemd. Interactive commands in a sandbox don't use it. Commands in such a group can keep running while AFT restarts.
 
 - **Values:** `true` or `false`
 - **Default:** `true`
@@ -723,7 +726,6 @@ A CortexKit safety level sets these AFT settings:
 - **Default:** empty
 - **Set in:** your user settings only
 - **Applies:** at once
-- **Works on:** macOS and Linux only
 
 ### `/edit_mode`
 
@@ -736,7 +738,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/format_on_edit`
 
-**Format after edits.** Format each file with its language's formatter after an agent edits it. AFT waits until a file has had no more edits for about 90 seconds. It finds the formatter from your project's own files, such as `biome.json`, `.prettierrc`, `Cargo.toml` or `go.mod`.
+**Format after edits.** Format each file with its language's formatter after an agent edits it. It finds the formatter from your project's own files, such as `biome.json`, `.prettierrc`, `Cargo.toml` or `go.mod`.
 
 - **Values:** `true` or `false`
 - **Default:** `false`
@@ -825,10 +827,10 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/github/shim`
 
-**Managed gh command.** Give agent shell commands AFT's managed gh command, so GitHub commands follow your GitHub rules. See "GitHub commands" under Security for what this can and can't stop.
+**GitHub bots.** Not set: agents write on GitHub as a bot wherever one is connected, and use gh as usual everywhere else. On: they can write only where a bot is connected. Off: they always use your own sign-in. See "GitHub commands" under Security for what this can and can't stop.
 
 - **Values:** `true` or `false`
-- **Default:** not set: only repositories with a bot follow these rules
+- **Default:** not set
 - **Set in:** your user settings only
 - **Applies:** at once
 

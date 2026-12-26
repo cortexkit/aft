@@ -36,6 +36,9 @@ mod diagnostics;
 #[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
 #[path = "tool_provider_subc_e2e/hosted_meaning.rs"]
 mod hosted_meaning;
+#[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
+#[path = "tool_provider_subc_e2e/settings_protection.rs"]
+mod settings_protection;
 
 /// An embedded daemon with supervised children, all using fixture-only paths.
 /// Aborting its task drops the supervisor and its kill-on-drop children.
@@ -46,6 +49,15 @@ struct HermeticDaemon {
 
 impl HermeticDaemon {
     async fn start(home: &Path) -> Self {
+        Self::start_with(home, |config| config).await
+    }
+
+    async fn start_with(
+        home: &Path,
+        adjust: impl FnOnce(
+            subc_daemon::bootstrap::BootstrapConfig,
+        ) -> subc_daemon::bootstrap::BootstrapConfig,
+    ) -> Self {
         diagnostics::phase("daemon_start");
         diagnostics::install_daemon_trace();
         let connection_file = home.join("runtime/subc-connection.json");
@@ -54,7 +66,7 @@ impl HermeticDaemon {
             .expect("isolated daemon config")
             .with_capture_logs_dir(home.join("logs"))
             .with_terminal_journal_path(home.join("terminals.jsonl"));
-        let task = tokio::spawn(subc_daemon::bootstrap::run_with_config(config));
+        let task = tokio::spawn(subc_daemon::bootstrap::run_with_config(adjust(config)));
         let deadline = Instant::now() + Duration::from_secs(60);
         while !connection_file.exists() {
             if task.is_finished() {
@@ -756,6 +768,13 @@ async fn request(
 
 #[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
 #[tokio::test]
+#[ignore = "opt-in real-daemon settings test; Linux only, needs test-scope-owner"]
+async fn settings_real_daemon_refused_file_counts_while_protection_is_off() {
+    settings_protection::refused_file_counts_while_protection_is_off().await;
+}
+
+#[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
+#[tokio::test]
 #[ignore = "opt-in real-daemon index test; needs test-scope-owner"]
 async fn hosted_meaning_serves_daemon_head_routes() {
     for harness in ["runner", "opencode2", "claude-code", "antigravity"] {
@@ -872,8 +891,8 @@ async fn tool_provider_subc_e2e_role_versions_select_v1_and_leave_legacy_routes_
         .as_str()
         .is_some_and(|d| !d.is_empty()));
 
-    // The v1 grammar runs: a plain call succeeds, and an argument outside the
-    // served schema is refused before anything runs.
+    // The v1 grammar runs: a plain call succeeds, and a tool that changes files
+    // refuses an argument outside the served schema before anything runs.
     let glob = request(
         &consumer,
         &v1,
@@ -885,7 +904,7 @@ async fn tool_provider_subc_e2e_role_versions_select_v1_and_leave_legacy_routes_
     let refused = request(
         &consumer,
         &v1,
-        json!({"name": "glob", "arguments": {"pattern":"*", "not_served": true}}),
+        json!({"name": "write", "arguments": {"path":"a", "content":"x", "not_served": true}}),
     )
     .await
     .expect_err("v1 admission refuses an unserved argument");
@@ -1225,10 +1244,11 @@ fn assert_ordered_completion_expiry(params: &Value, fixture_started_at: u64) {
     let expires_at = params["expires_at_ms"]
         .as_u64()
         .expect("ordered completion expiry");
+    const SEVEN_DAYS: u64 = 7 * 86_400_000;
     assert!(
-        (fixture_started_at + 86_400_000..=notice_fixture_now_ms() + 86_400_000)
+        (fixture_started_at + SEVEN_DAYS..=notice_fixture_now_ms() + SEVEN_DAYS)
             .contains(&expires_at),
-        "a newly completed fixture task expires 24 hours after it finished: {params}"
+        "a notice expires seven days after it is offered: {params}"
     );
 }
 

@@ -11,9 +11,36 @@ impl PreparedTask {
             .unwrap_or_else(|p| p.into_inner())
             .take()
     }
+
+    /// The channel's end that the call's sandbox launcher must inherit. Without a
+    /// sandbox the call's ssh reaches the agent itself, and a saved launcher doesn't
+    /// know the option.
+    #[cfg(target_os = "linux")]
+    pub(super) fn agent_channel(&self, profile: &SandboxProfile) -> Option<std::os::fd::OwnedFd> {
+        if profile.mode == SandboxMode::Off || self.1 != LauncherWireMode::Current {
+            return None;
+        }
+        let runtime = self.secret_runtime()?;
+        let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
+        runtime.agent_channel()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn agent_channel(&self, _: &SandboxProfile) -> Option<std::os::fd::OwnedFd> {
+        None
+    }
 }
 
 impl SpawnPlan {
+    /// What a piped launch of this plan hands over as [`CHILD_CHANNEL_FD`].
+    #[cfg(unix)]
+    pub(crate) fn agent_channel(&self) -> Option<std::os::fd::OwnedFd> {
+        match self.policy() {
+            Self::Launcher { profile, .. } => self.prepared_task()?.agent_channel(profile),
+            _ => None,
+        }
+    }
+
     /// The files and folders that a strict sandbox lets the call write. `None` means
     /// that no strict sandbox limits its writes.
     pub(crate) fn local_secret_strict_write_roots(&self) -> Option<Vec<PathBuf>> {

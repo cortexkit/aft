@@ -21,6 +21,7 @@ pub mod names;
 pub mod postings;
 pub mod scan;
 pub mod segment;
+pub mod shared_list;
 pub mod spill;
 pub mod stat;
 pub mod sync;
@@ -33,6 +34,7 @@ mod fold;
 mod fs;
 mod io_error;
 mod le;
+mod member_file;
 mod packed;
 #[cfg(test)]
 mod test_rng;

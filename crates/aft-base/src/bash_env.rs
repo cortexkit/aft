@@ -295,9 +295,9 @@ pub const CREDENTIAL_LOCATION_ENV_VARS: &[(&str, CredentialLocation)] = &[
     ("KUBECONFIG", CredentialLocation::PathList),
 ];
 
-/// Other settings that point a program at a credential or trust file. A head's
-/// one-time run outside the sandbox refuses these and the names above.
-const CREDENTIAL_FILE_ENV_VARS: &[&str] = &[
+/// Other settings that point a program at a credential, a certificate or a
+/// key agent. Nothing in the place they name runs.
+const CREDENTIAL_DATA_ENV_VARS: &[&str] = &[
     "GOOGLE_APPLICATION_CREDENTIALS",
     "SSH_AUTH_SOCK",
     "SSL_CERT_FILE",
@@ -305,19 +305,33 @@ const CREDENTIAL_FILE_ENV_VARS: &[&str] = &[
     "NODE_EXTRA_CA_CERTS",
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
-    "PIP_CONFIG_FILE",
     "NETRC",
-    "CURL_HOME",
-    "NPM_CONFIG_USERCONFIG",
 ];
 
-/// Whether setting `key` points a program at a credential or trust file,
-/// compared without case.
+/// Other settings that name a file with a program's options: `.npmrc` can
+/// choose the shell and Node's options, pip's file the package source whose
+/// setup code runs, and `.curlrc` more addresses, uploads and output files.
+const OPTION_FILE_ENV_VARS: &[&str] = &["PIP_CONFIG_FILE", "CURL_HOME", "NPM_CONFIG_USERCONFIG"];
+
+/// Whether setting `key` points a program at a credential, trust or options
+/// file, compared without case.
 pub fn points_to_credential_file(key: &str) -> bool {
+    can_choose_programs(key)
+        || CREDENTIAL_DATA_ENV_VARS
+            .iter()
+            .any(|name| matches_name(key, name))
+}
+
+/// Whether the place that `key` names can choose what runs, and not only which
+/// login or certificate is used. Every tool with a movable credential store
+/// also reads programs, aliases or extensions from there, for example a
+/// kubeconfig's `exec`, AWS's `credential_process`, Docker's `cli-plugins`
+/// and Git's settings in `XDG_CONFIG_HOME`.
+pub fn can_choose_programs(key: &str) -> bool {
     CREDENTIAL_LOCATION_ENV_VARS
         .iter()
         .map(|(name, _)| name)
-        .chain(CREDENTIAL_FILE_ENV_VARS)
+        .chain(OPTION_FILE_ENV_VARS)
         .any(|name| matches_name(key, name))
 }
 

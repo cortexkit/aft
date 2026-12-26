@@ -1,9 +1,12 @@
 import {
   coerceBoolean,
   coerceTargetParam,
+  type DescriptionParts,
   formatZoomText,
+  outlineDescriptionParts,
   REVISION_REF_TOOL_NOTE,
   reachesNetworkShare,
+  renderDescription,
   revisionReadsOffered,
   revisionRefArg,
 } from "@cortexkit/aft-bridge";
@@ -68,50 +71,25 @@ interface ZoomBatchResult {
   text: string;
 }
 
-/**
- * Tool definitions for code reading commands: outline + zoom.
- */
-/**
- * The outline description's steer toward focused reading. It names
- * `aft_search`, `aft_zoom` and `aft_callgraph` only when each is registered,
- * falling back to `read` for symbol reading.
- */
-function outlineFocusSteer(config: PluginContext["config"]): string {
-  const zoomEnabled = toolEnabled(config, "aft_zoom");
-  const reader = zoomEnabled ? "aft_zoom" : "read";
-  const locate = toolEnabled(config, "aft_search") ? `aft_search + ${reader}` : reader;
-  const callgraph = zoomEnabled
-    ? toolEnabled(config, "aft_callgraph")
-      ? " aft_zoom with `callgraph:true` gives one-level forward calls-out; use aft_callgraph only for reverse callers or multi-level traces."
-      : " aft_zoom with `callgraph:true` gives one-level forward calls-out."
-    : "";
-  return `For understanding a specific feature, prefer ${locate} on named symbols; use aft_outline on a whole directory only for high-level structure mapping.${callgraph}`;
+export function openCodeOutlineParts(ctx: PluginContext, catalog = false): DescriptionParts {
+  const githubOutlineDescription = whenGhReadEnabled(
+    resolveGithubConfig(ctx.config).read,
+    "GitHub issues and pull requests can be outlined with `issue://NUMBER` or `pr://NUMBER` (including `OWNER/REPO` forms).",
+  );
+  return outlineDescriptionParts(
+    catalog,
+    githubOutlineDescription,
+    revisionReadsOffered(ctx.config)
+      ? `${REVISION_REF_TOOL_NOTE} Only a single file can be outlined at a revision.`
+      : "",
+  );
 }
 
 export function readingTools(ctx: PluginContext): Record<string, ToolDefinition> {
-  const zoomEnabled = toolEnabled(ctx.config, "aft_zoom");
-  const ghReadEnabled = resolveGithubConfig(ctx.config).read;
-  const githubOutlineDescription = whenGhReadEnabled(
-    ghReadEnabled,
-    "GitHub issues and pull requests can be outlined with `issue://NUMBER` or `pr://NUMBER` (including `OWNER/REPO` forms).",
-  );
   const githubZoomDescription = whenGhReadEnabled(
-    ghReadEnabled,
+    resolveGithubConfig(ctx.config).read,
     "Batch targets may use `issue://NUMBER` or `pr://NUMBER` (including `OWNER/REPO` forms) to inspect GitHub discussion ordinals.",
   );
-  const outlineDescription =
-    "Structural outline of source code, documentation files, or remote URLs. For code, returns symbols (functions, classes, types) with line ranges. For Markdown and HTML, returns heading hierarchy. Use this to explore structure before reading specific sections with " +
-    (zoomEnabled ? "aft_zoom" : "read") +
-    ". With `files: true`, the outline is breadth-first with directory rollups; drill in by outlining a subdirectory. Rows show language, symbol count, and line count.\n\n" +
-    outlineFocusSteer(ctx.config) +
-    "\n\n" +
-    "Pass a single `target`:\n" +
-    "  • file path → outline that file (with signatures)\n" +
-    "  • directory path → outline source files under it\n" +
-    "  • URL (http:// or https://) → fetch and outline a remote HTML/Markdown document\n" +
-    "  • array of paths → outline files and directories in one call; with files:true, every path must be a directory" +
-    (githubOutlineDescription ? `\n\n${githubOutlineDescription}` : "") +
-    "\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.";
   const outlineArgs = {
     target: z
       .union([z.string(), z.array(z.string())])
@@ -164,9 +142,10 @@ export function readingTools(ctx: PluginContext): Record<string, ToolDefinition>
   const tools = prepareToolMap({
     aft_outline: {
       get description() {
-        return offered()
-          ? `${outlineDescription}\n\n${REVISION_REF_TOOL_NOTE} Only a single file can be outlined at a revision.`
-          : outlineDescription;
+        return renderDescription(openCodeOutlineParts(ctx), (name) => {
+          const spelling = name === "read" ? name : `aft_${name}`;
+          return toolEnabled(ctx.config, spelling) ? spelling : undefined;
+        });
       },
       get args() {
         return offered() ? { ...outlineArgs, ...revisionRefArgSchema } : outlineArgs;

@@ -1,5 +1,5 @@
-//! Tells the person when a chosen sandbox level refuses every command, because
-//! this Windows lacks something that AFT's sandbox needs.
+//! Reports when Windows cannot start the sandbox, whether commands are refused
+//! at a chosen level or run without the implicit worker sandbox.
 
 use aft_base::config_resolve::{resolve_config_for_maintenance, ConfigTier};
 use aft_base::harness::Harness;
@@ -14,8 +14,15 @@ enum Blocker {
     Shell,
     /// This Windows is too old for the sandbox.
     Windows,
-    /// The sandbox launcher is missing or doesn't answer.
-    Launcher,
+    LauncherMissing,
+    InvalidLauncher,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Level {
+    Default,
+    Off,
+    Active,
 }
 
 #[cfg(windows)]
@@ -25,44 +32,75 @@ pub(super) fn check(config_home: Option<&std::path::Path>) -> Vec<Finding> {
         let file = std::fs::File::open(home.join("cortexkit/aft.jsonc")).ok()?;
         aft_base::subc_config::read_bounded_config(file, 1024 * 1024).ok()
     });
-    if !level_chosen(settings.as_deref()) {
+    let level = selected_level(settings.as_deref());
+    if level == Level::Off {
         return Vec::new();
     }
-    match support() {
-        Support::Available => Vec::new(),
-        Support::LegacyPowerShellOnly | Support::ShellMissing => findings(Blocker::Shell),
-        Support::ProcessContainerUnavailable => findings(Blocker::Windows),
-        Support::LauncherMissing | Support::InvalidLauncher => findings(Blocker::Launcher),
-    }
+    let blocker = match support() {
+        Support::Available => None,
+        Support::LegacyPowerShellOnly | Support::ShellMissing => Some(Blocker::Shell),
+        Support::ProcessContainerUnavailable => Some(Blocker::Windows),
+        Support::LauncherMissing => Some(Blocker::LauncherMissing),
+        Support::InvalidLauncher => Some(Blocker::InvalidLauncher),
+    };
+    report(level, blocker)
 }
 
-/// Whether the person's settings name a sandbox level, for every program or for
-/// one of them. AFT refuses commands without a sandbox only then; its own
-/// default gives way.
-fn level_chosen(settings: Option<&str>) -> bool {
+/// A chosen active level takes precedence over an explicit Off in another
+/// harness or role, because at least one role cannot run its commands.
+fn selected_level(settings: Option<&str>) -> Level {
     use aft_base::config::SandboxMode::Off;
     let Some(doc) = settings else {
-        return false;
+        return Level::Default;
     };
     let tier = ConfigTier {
         tier: "user".into(),
         source: "aft.jsonc".into(),
         doc: doc.into(),
     };
-    [
+    let mut level = Level::Default;
+    for harness in [
         None,
         Some(Harness::Runner),
         Some(Harness::Opencode),
         Some(Harness::Pi),
-    ]
-    .iter()
-    .any(|harness| {
+    ] {
         let sandbox = resolve_config_for_maintenance(std::slice::from_ref(&tier), harness.as_ref())
             .config
             .sandbox;
-        (sandbox.profile_explicit.head && sandbox.profile.head != Off)
+        if (sandbox.profile_explicit.head && sandbox.profile.head != Off)
             || (sandbox.profile_explicit.worker && sandbox.profile.worker != Off)
-    })
+        {
+            return Level::Active;
+        }
+        if sandbox.profile_explicit.head || sandbox.profile_explicit.worker {
+            level = Level::Off;
+        }
+    }
+    level
+}
+
+fn report(level: Level, blocker: Option<Blocker>) -> Vec<Finding> {
+    match (level, blocker) {
+        (Level::Active, Some(blocker)) => findings(blocker),
+        (Level::Default, Some(blocker)) => vec![fallback_finding(blocker)],
+        _ => Vec::new(),
+    }
+}
+
+fn fallback_finding(blocker: Blocker) -> Finding {
+    let reason = match blocker {
+        Blocker::Shell => "PowerShell 7 and Git Bash are missing. Install one of them to turn the sandbox on.",
+        Blocker::Windows => "the Windows sandbox needs Windows 11 build 26100.9278 or 26200.9278 or later.",
+        Blocker::LauncherMissing => "the Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Install AFT from a release package to use it.",
+        Blocker::InvalidLauncher => "AFT couldn't verify the Windows sandbox launcher. Install a matching AFT release.",
+    };
+    super::finding(
+        "sandbox.worker_default_off",
+        Severity::Warning,
+        format!("Workers' commands run without a sandbox on this computer, because {reason}"),
+        Vec::new(),
+    )
 }
 
 fn findings(blocker: Blocker) -> Vec<Finding> {
@@ -75,7 +113,7 @@ fn findings(blocker: Blocker) -> Vec<Finding> {
             "Fonsos can't run commands on this computer yet. They need Windows 11 with its newest updates. Run Windows Update and restart the computer.",
             "windows_too_old",
         ),
-        Blocker::Launcher => (
+        Blocker::LauncherMissing | Blocker::InvalidLauncher => (
             "Fonsos can't run commands on this computer, because AFT's sandbox doesn't start. Restart the computer and run `ck doctor` again.",
             "launcher_failed",
         ),
@@ -109,7 +147,7 @@ mod tests {
 
     #[test]
     fn a_missing_shell_comes_with_its_command_and_setup_step() {
-        let found = findings(Blocker::Shell);
+        let found = report(Level::Active, Some(Blocker::Shell));
         let texts: Vec<_> = found.iter().map(Finding::summary).collect();
         assert_eq!(
             texts,
@@ -119,8 +157,12 @@ mod tests {
             ]
         );
         assert_eq!(found[0].setup_step().unwrap().to_string(), POWERSHELL_STEP);
-        for blocker in [Blocker::Windows, Blocker::Launcher] {
-            let found = findings(blocker);
+        for blocker in [
+            Blocker::Windows,
+            Blocker::LauncherMissing,
+            Blocker::InvalidLauncher,
+        ] {
+            let found = report(Level::Active, Some(blocker));
             assert_eq!(found.len(), 1);
             assert!(found[0].setup_step().is_none(), "{blocker:?}");
             assert!(found[0].summary().len() <= 200, "{blocker:?}");
@@ -129,17 +171,37 @@ mod tests {
 
     #[test]
     fn only_a_chosen_level_refuses_commands() {
-        assert!(!level_chosen(None));
-        assert!(!level_chosen(Some("{}")));
-        assert!(!level_chosen(Some(
-            r#"{"sandbox":{"profile":{"head":"off","worker":"off"}}}"#
-        )));
+        assert_eq!(selected_level(None), Level::Default);
+        assert_eq!(selected_level(Some("{}")), Level::Default);
+        assert_eq!(
+            selected_level(Some(r#"{"sandbox":{"profile":{"worker":"off"}}}"#)),
+            Level::Off
+        );
         for level in [
             r#"{"sandbox":{"profile":{"head":"credentials"}}}"#,
             r#"{"sandbox":{"profile":{"head":"off","worker":"strict"}}}"#,
             r#"{"harnesses":{"opencode":{"sandbox":{"profile":{"head":"strict"}}}}}"#,
         ] {
-            assert!(level_chosen(Some(level)), "{level}");
+            assert_eq!(selected_level(Some(level)), Level::Active, "{level}");
         }
+    }
+
+    #[test]
+    fn unavailable_default_worker_sandbox_reports_a_visible_warning_with_the_reason() {
+        for (blocker, summary) in [
+            (Blocker::Shell, "Workers' commands run without a sandbox on this computer, because PowerShell 7 and Git Bash are missing. Install one of them to turn the sandbox on."),
+            (Blocker::Windows, "Workers' commands run without a sandbox on this computer, because the Windows sandbox needs Windows 11 build 26100.9278 or 26200.9278 or later."),
+            (Blocker::LauncherMissing, "Workers' commands run without a sandbox on this computer, because the Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Install AFT from a release package to use it."),
+            (Blocker::InvalidLauncher, "Workers' commands run without a sandbox on this computer, because AFT couldn't verify the Windows sandbox launcher. Install a matching AFT release."),
+        ] {
+            let found = report(selected_level(Some("{}")), Some(blocker));
+            assert_eq!(found.len(), 1, "{blocker:?}");
+            assert_eq!(found[0].severity(), Severity::Warning);
+            assert_eq!(found[0].summary(), summary);
+            assert!(found[0].setup_step().is_none());
+            assert!(report(Level::Off, Some(blocker)).is_empty());
+            assert_eq!(report(Level::Active, Some(blocker))[0].severity(), Severity::Warning);
+        }
+        assert!(report(Level::Default, None).is_empty());
     }
 }

@@ -1043,6 +1043,9 @@ fn report_from(
     // waiting answers, so it is ready, with the edits counted.
     let callgraph = if !status.planes.callgraph {
         PlaneReport::of(OFF)
+    } else if status.callgraph_waits {
+        // As above: nothing is being built, and whoever asks for it gets it.
+        ready()
     } else if !status.callgraph_published {
         unpublished()
     } else if let Some(failure) = compare_failure {
@@ -2201,6 +2204,8 @@ pub(crate) mod tests {
                 }
             },
             callgraph_published,
+            records_published: callgraph_published,
+            callgraph_waits: false,
             callgraph_pending,
             building,
             unparsed: 1,
@@ -2750,7 +2755,9 @@ mod status_disk_tests {
         use aft_store::family::{Family, Publication, PublishSync};
         use std::fs;
 
-        const SEGMENT_COUNT: usize = 10_000;
+        // More segments than the walk may look at, so the published ones must
+        // be counted from the manifest.
+        const SEGMENT_COUNT: usize = DISK_ENTRY_CAP + 100;
         let dir = tempfile::tempdir().unwrap();
         let family = Family::open(dir.path(), family_id()).unwrap();
         let mut writer = family.try_write().unwrap().unwrap();

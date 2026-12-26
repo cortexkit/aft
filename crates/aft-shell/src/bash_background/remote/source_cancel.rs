@@ -457,6 +457,7 @@ impl BgTaskRegistry {
     #[cfg(test)]
     pub(super) fn kill_remote_task(&self, task: &Arc<BgTask>) -> Result<BgTaskSnapshot, String> {
         self.kill_remote_task_with_saves(task, KillStateSave::default(), false, false)
+            .map_err(|error| error.to_string())
     }
 
     pub(in crate::bash_background::registry) fn kill_remote_task_with_saves(
@@ -465,7 +466,7 @@ impl BgTaskRegistry {
         mut saves: KillStateSave,
         reply_kill: bool,
         person_stop: bool,
-    ) -> Result<BgTaskSnapshot, String> {
+    ) -> Result<BgTaskSnapshot, RegistryError> {
         let metadata = task
             .lock_state()
             .map_err(|_| "task lock poisoned")?
@@ -536,17 +537,15 @@ impl BgTaskRegistry {
             self.reserve_remote_cancel(task, false, &mut saves, reply_kill, true, person_stop)?
         else {
             if person_stop {
-                return self
-                    .kill_with_reply_intent(
-                        &task.task_id,
-                        &task.session_id,
-                        BgTaskStatus::Killed,
-                        Some(STOPPED_BY_PERSON_REASON.into()),
-                        reply_kill,
-                    )
-                    .map_err(|error| error.to_string());
+                return self.kill_with_reply_intent(
+                    &task.task_id,
+                    &task.session_id,
+                    BgTaskStatus::Killed,
+                    Some(STOPPED_BY_PERSON_REASON.into()),
+                    reply_kill,
+                );
             }
-            return self.kill(&task.task_id, &task.session_id);
+            return Ok(self.kill(&task.task_id, &task.session_id)?);
         };
         let mut bound = remote_kill_settle_bound();
         if person_stop && !first {
@@ -561,26 +560,31 @@ impl BgTaskRegistry {
             if reply_reserved {
                 state.awaited_runtime.kill_reply = false;
             }
-            if state
-                .metadata
-                .remote
-                .as_ref()
-                .is_some_and(|remote| remote.job_id.is_none())
-            {
-                return Err(format!(
-                    "remote cancellation pending for task {}; no job id was received, so the job may still run; AFT will cancel it when its job id arrives; inspect bash_status (never rerun)",
-                    task.task_id,
-                ));
-            }
             let job_id = state
                 .metadata
                 .remote
                 .as_ref()
-                .and_then(|remote| remote.job_id)
-                .unwrap();
-            return Err(format!(
-                "remote cancellation pending for job {job_id}; the job may still run until the build server confirms it stopped; inspect bash_status (never rerun)"
-            ));
+                .and_then(|remote| remote.job_id);
+            drop(state);
+            let message = match job_id {
+                None => format!(
+                    "remote cancellation pending for task {}; no job id was received, so the job may still run; AFT will cancel it when its job id arrives; inspect bash_status (never rerun)",
+                    task.task_id,
+                ),
+                Some(job_id) => format!(
+                    "remote cancellation pending for job {job_id}; the job may still run until the build server confirms it stopped; inspect bash_status (never rerun)"
+                ),
+            };
+            let mut snapshot = self.snapshot_with_terminal_cache(task, 8 * 1024);
+            snapshot.kill_state_warning = saves.into_warning();
+            // The job may have ended since the wait gave up.
+            if snapshot.info.status.is_terminal() {
+                return Ok(snapshot);
+            }
+            return Err(RegistryError::CancelPending {
+                message,
+                snapshot: Box::new(snapshot),
+            });
         }
         drop(state);
         let mut snapshot = self.snapshot_with_terminal_cache(task, 8 * 1024);

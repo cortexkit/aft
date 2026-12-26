@@ -13,7 +13,21 @@ pub fn update_task_at<F>(task: &ResolvedTask, update: F) -> io::Result<Persisted
 where
     F: FnOnce(&mut PersistedTask),
 {
-    let mut metadata = read_task_at(task)?;
+    let saved = read_task_at(task)?;
+    update_task_from(task, saved, update)
+}
+
+/// [`update_task_at`], starting from `metadata` instead of the saved record.
+/// It is for a finished task whose newest results are only in memory: what
+/// they say about the execution is as immutable as what the record says.
+pub(in crate::bash_background) fn update_task_from<F>(
+    task: &ResolvedTask,
+    mut metadata: PersistedTask,
+    update: F,
+) -> io::Result<PersistedTask>
+where
+    F: FnOnce(&mut PersistedTask),
+{
     let original_terminal = metadata.is_terminal();
     let original = metadata.clone();
     update(&mut metadata);

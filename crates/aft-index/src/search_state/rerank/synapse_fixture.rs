@@ -90,7 +90,9 @@ pub fn fake_daemon_gated(
                 subc_transport::authenticate_server(&mut stream, &key, &daemon_id, "0.39.0", Duration::from_secs(30)).await.unwrap();
                 let catalog = aft_base::subc_fake::read_frame(&mut stream).await.unwrap().unwrap();
                 let modules = if registered { json!([{"module_id":"synapse","module_version":"1","roles":[{"role":"management_surface","operations":[{"name":"models.list","kind":"query"},{"name":"rerank.score","kind":"query"}],"config_schema":{"type":"object"},"observability":[],"identity_scope":[]}],"control_ops":[]}]) } else { json!([]) };
-                respond(&mut stream, &catalog, json!({"op":"catalog.list","generation":1,"modules":modules,"subc_ops":["catalog.list","route.open"]})).await;
+                let asked: Value = serde_json::from_slice(&catalog.body).unwrap();
+                assert_eq!(asked["module_id"], "synapse", "AFT asked for every module");
+                respond(&mut stream, &catalog, aft_base::subc_fake::catalog_reply(&asked, 1, &modules)).await;
                 if !registered { return Vec::new(); }
                 let route = aft_base::subc_fake::read_frame(&mut stream).await.unwrap().unwrap();
                 let route_body: Value = serde_json::from_slice(&route.body).unwrap();

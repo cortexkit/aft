@@ -143,6 +143,7 @@ pub struct Version {
     stat: Option<crate::backup::DiskFileVersion>,
     identity: Option<FileIdentity>,
     modified: Option<std::time::SystemTime>,
+    len: Option<u64>,
     bytes: Option<std::sync::Arc<[u8]>>,
 }
 
@@ -178,8 +179,21 @@ impl Version {
             resolved: resolved(path),
             stat: crate::backup::DiskFileVersion::of_path(path),
             identity: metadata.as_ref().map(|(_, identity)| *identity),
-            modified: metadata.and_then(|(metadata, _)| metadata.modified().ok()),
+            modified: metadata
+                .as_ref()
+                .and_then(|(metadata, _)| metadata.modified().ok()),
+            len: metadata.map(|(metadata, _)| metadata.len()),
             bytes: Some(bytes),
+        }
+    }
+
+    /// The version of the file at `path` without its content, for a file that
+    /// can be too large to keep in memory.
+    #[doc(hidden)]
+    pub fn without_content(path: &Path) -> Self {
+        Self {
+            bytes: None,
+            ..Self::existing(path, std::sync::Arc::from([]))
         }
     }
 
@@ -191,19 +205,34 @@ impl Version {
             stat: None,
             identity: None,
             modified: None,
+            len: None,
             bytes: None,
         }
     }
 
     #[doc(hidden)]
     pub fn check(&self, path: &Path) -> Result<(), AftError> {
+        self.compare(path, true)
+    }
+
+    /// Like [`Self::check`], but compares only the size, the times and the file's
+    /// identity. It runs right before the file is replaced, where reading a large
+    /// file would give someone else time to save it.
+    pub(crate) fn check_without_reading(&self, path: &Path) -> Result<(), AftError> {
+        self.compare(path, false)
+    }
+
+    fn compare(&self, path: &Path, may_read: bool) -> Result<(), AftError> {
         let same = if self.exists {
             let metadata = crate::file_identity::metadata(path).ok();
+            let info = metadata.as_ref().map(|(info, _)| info);
             self.resolved == resolved(path)
                 && self.stat == crate::backup::DiskFileVersion::of_path(path)
                 && self.identity == metadata.as_ref().map(|(_, identity)| *identity)
-                && self.modified == metadata.and_then(|(metadata, _)| metadata.modified().ok())
+                && self.modified == info.and_then(|info| info.modified().ok())
+                && self.len == info.map(|info| info.len())
                 && (self.stat.is_some()
+                    || !may_read
                     || self.bytes.as_ref().is_none_or(|bytes| {
                         read_regular(path).is_ok_and(|current| current.as_slice() == bytes.as_ref())
                     }))
@@ -224,15 +253,30 @@ impl Version {
 #[cfg(any(test, feature = "test-support"))]
 type BeforeCheck = std::sync::Arc<dyn Fn() + Send + Sync>;
 #[cfg(any(test, feature = "test-support"))]
-static BEFORE_CHECK: LazyLock<Mutex<HashMap<PathBuf, BeforeCheck>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type Hooks = LazyLock<Mutex<HashMap<PathBuf, BeforeCheck>>>;
+#[cfg(any(test, feature = "test-support"))]
+static BEFORE_CHECK: Hooks = LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(any(test, feature = "test-support"))]
+static BEFORE_LAST_LOOK: Hooks = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Hooks are keyed by the resolved path, so a hook set for a test's path
 /// fires however a tool spells it (on Windows, `apply_patch` and the test can
 /// differ by the `\\?\` prefix).
 #[cfg(any(test, feature = "test-support"))]
 pub fn set_before_check(path: &Path, hook: Option<BeforeCheck>) {
-    let mut hooks = BEFORE_CHECK.lock();
+    set_hook(&BEFORE_CHECK, path, hook);
+}
+
+/// Like [`set_before_check`], for the look right before a single file is
+/// replaced, when the new content already waits in a temporary file.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_before_last_look(path: &Path, hook: Option<BeforeCheck>) {
+    set_hook(&BEFORE_LAST_LOOK, path, hook);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn set_hook(hooks: &Hooks, path: &Path, hook: Option<BeforeCheck>) {
+    let mut hooks = hooks.lock();
     if let Some(hook) = hook {
         hooks.insert(resolved(path), hook);
     } else {
@@ -243,12 +287,22 @@ pub fn set_before_check(path: &Path, hook: Option<BeforeCheck>) {
 #[doc(hidden)]
 pub fn before_check(path: &Path) {
     #[cfg(any(test, feature = "test-support"))]
-    {
-        let hook = BEFORE_CHECK.lock().get(&resolved(path)).cloned();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
+    run_hook(&BEFORE_CHECK, path);
     #[cfg(not(any(test, feature = "test-support")))]
     let _ = path;
+}
+
+pub(crate) fn before_last_look(path: &Path) {
+    #[cfg(any(test, feature = "test-support"))]
+    run_hook(&BEFORE_LAST_LOOK, path);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = path;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn run_hook(hooks: &Hooks, path: &Path) {
+    let hook = hooks.lock().get(&resolved(path)).cloned();
+    if let Some(hook) = hook {
+        hook();
+    }
 }

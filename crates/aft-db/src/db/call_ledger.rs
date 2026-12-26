@@ -302,6 +302,17 @@ impl ScopeIdentity {
             && self.scope_ref == recorded.scope_ref
             && self.scope_epoch >= recorded.scope_epoch
     }
+
+    /// Whether a route under `route` may withdraw a call made under `recorded`:
+    /// see [`ScopeIdentity::continues`]. `None` is a route or call without a
+    /// scope, and those only go with each other.
+    pub fn may_withdraw(route: Option<&Self>, recorded: Option<&Self>) -> bool {
+        match (route, recorded) {
+            (Some(route), Some(recorded)) => route.continues(recorded),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1694,22 +1705,35 @@ pub fn withdraw(
     withdraw_with_waiter(conn, key, stamp, now, max_body, None).map(|(withdrawal, _)| withdrawal)
 }
 
+/// A call that still waits for its turn in its step, so it has no row yet.
+#[derive(Clone, Copy, Debug)]
+pub struct WaitingCall<'a> {
+    pub digest: &'a str,
+    pub scope: Option<&'a ScopeIdentity>,
+}
+
 /// A pending step has not entered durable admission. Claim its key and settle
-/// the same way as a prepared call, in one transaction. If a durable row
-/// already owns the key, its scope and outcome still govern withdrawal.
+/// the same way as a prepared call, in one transaction. The new row keeps the
+/// scope the call was made under, which can be older than `stamp`. If a durable
+/// row already owns the key, its scope and outcome still govern withdrawal.
+/// Either way, [`ScopeIdentity::may_withdraw`] decides whether `stamp` may.
 pub fn withdraw_with_waiter(
     conn: &Connection,
     key: &Key,
     stamp: Option<&ScopeIdentity>,
     now: i64,
     max_body: usize,
-    waiter_digest: Option<&str>,
+    waiter: Option<WaitingCall<'_>>,
 ) -> rusqlite::Result<(Withdrawal, bool)> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     reduce_expired(&tx, key, now)?;
-    let (row, inserted) = match (get(&tx, key)?, waiter_digest) {
-        (None, Some(digest)) => {
-            insert_call(&tx, key, digest, stamp, State::Prepared)?;
+    let (row, inserted) = match (get(&tx, key)?, waiter) {
+        (None, Some(waiter)) => {
+            if !ScopeIdentity::may_withdraw(stamp, waiter.scope) {
+                tx.commit()?;
+                return Ok((Withdrawal::NotPermitted, false));
+            }
+            insert_call(&tx, key, waiter.digest, waiter.scope, State::Prepared)?;
             (get(&tx, key)?, true)
         }
         (row, _) => (row, false),
@@ -1719,7 +1743,7 @@ pub fn withdraw_with_waiter(
         tx.commit()?;
         return Ok((Withdrawal::UnknownCall, false));
     };
-    if row.scope.as_ref() != stamp {
+    if !ScopeIdentity::may_withdraw(stamp, row.scope.as_ref()) {
         tx.commit()?;
         return Ok((Withdrawal::NotPermitted, false));
     }
@@ -1946,6 +1970,21 @@ pub fn late_results_for_consumer(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
+    // Bodies are read one row at a time, so a page that stops at `max_body`
+    // never loads the rows after it.
+    let read_entry = |key: &Key| -> rusqlite::Result<Option<(Value, Option<i64>)>> {
+        tx.prepare_cached(
+            "SELECT late_entry,settled_at FROM call_ledger WHERE carrier=?1 AND call_key=?2",
+        )?
+        .query_row(params![key.carrier, key.call_key], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get(1)?))
+        })
+        .optional()?
+        .map(|(entry, settled_at)| {
+            Ok((parse_entry(entry.as_deref().unwrap_or("null"))?, settled_at))
+        })
+        .transpose()
+    };
     // The largest wrapper a page can have: the longest seq and `false`.
     let overhead = serde_json::to_vec(&json!({
         "entries": [],
@@ -1955,13 +1994,15 @@ pub fn late_results_for_consumer(
     .expect("late results reply is JSON")
     .len();
     let mut more = rows.len() > cap;
-    let mut size = overhead;
     let mut last = since_seq;
-    let mut entries = Vec::new();
+    // The page's entries as JSON, separated by commas.
+    let mut entries: Vec<u8> = Vec::new();
     let mut converted = false;
     for (key, seq, update) in rows.into_iter().take(cap) {
         if update {
-            let (raw, effective_at): (String, i64) = tx.query_row("SELECT entry,settled_at FROM call_ledger_updates WHERE carrier=?1 AND call_key=?2 AND seq=?3", params![key.carrier,key.call_key,bind_u64(seq)?], |row| Ok((row.get(0)?,row.get(1)?)))?;
+            let (raw, effective_at): (String, i64) = tx
+                .prepare_cached("SELECT entry,settled_at FROM call_ledger_updates WHERE carrier=?1 AND call_key=?2 AND seq=?3")?
+                .query_row(params![key.carrier,key.call_key,bind_u64(seq)?], |row| Ok((row.get(0)?,row.get(1)?)))?;
             let update: cortexkit_role_tool_provider::late_results::LateEntry =
                 serde_json::from_str(&raw)
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -1969,56 +2010,46 @@ pub fn late_results_for_consumer(
                 .validate()
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             let entry = serde_json::to_value(update).expect("validated held update is JSON");
-            let len = serde_json::to_vec(&entry)
-                .expect("held entry is JSON")
-                .len();
-            if effective_at.saturating_add(RETENTION_MS) <= now || overhead + len > max_body {
+            let encoded = serde_json::to_vec(&entry).expect("held entry is JSON");
+            if effective_at.saturating_add(RETENTION_MS) <= now
+                || overhead + encoded.len() > max_body
+            {
                 tx.execute("UPDATE call_ledger_updates SET entry=NULL WHERE carrier=?1 AND call_key=?2 AND seq=?3", params![key.carrier,key.call_key,bind_u64(seq)?])?;
                 last = seq;
                 continue;
             }
-            let added = len + usize::from(!entries.is_empty());
-            if size + added > max_body {
+            if !append_entry(&mut entries, &encoded, max_body.saturating_sub(overhead)) {
                 more = true;
                 break;
             }
-            size += added;
             last = seq;
-            entries.push(entry);
             continue;
         }
-        let Some(mut row) = get(&tx, &key)? else {
+        let Some((mut entry, settled_at)) = read_entry(&key)? else {
             continue;
         };
-        let due = row.settled_at.is_some_and(|at| at + RETENTION_MS <= now);
-        let entry_kind = |row: &Row| -> rusqlite::Result<Option<String>> {
-            row.late_entry
-                .as_deref()
-                .map(|entry| Ok(parse_entry(entry)?["kind"].as_str().map(str::to_owned)))
-                .transpose()
-                .map(Option::flatten)
-        };
-        if due && entry_kind(&row)?.as_deref() != Some("expired") {
+        let due = settled_at.is_some_and(|at| at + RETENTION_MS <= now);
+        if due && entry["kind"] != "expired" {
             reduce_expired(&tx, &key, now)?;
             converted = true;
-            row = get(&tx, &key)?.expect("the row read above still exists");
+            entry = read_entry(&key)?
+                .expect("the row read above still exists")
+                .0;
         }
-        let mut entry = parse_entry(row.late_entry.as_deref().unwrap_or("null"))?;
-        let mut len = serde_json::to_vec(&entry).expect("entry is JSON").len();
-        if overhead + len > max_body {
+        let mut encoded = serde_json::to_vec(&entry).expect("entry is JSON");
+        if overhead + encoded.len() > max_body {
+            let row = get(&tx, &key)?.expect("the row read above still exists");
             reduce_payload(&tx, &row)?;
-            row = get(&tx, &key)?.expect("the row read above still exists");
-            entry = parse_entry(row.late_entry.as_deref().unwrap_or("null"))?;
-            len = serde_json::to_vec(&entry).expect("entry is JSON").len();
+            entry = read_entry(&key)?
+                .expect("the row read above still exists")
+                .0;
+            encoded = serde_json::to_vec(&entry).expect("entry is JSON");
         }
-        let added = len + usize::from(!entries.is_empty());
-        if size + added > max_body {
+        if !append_entry(&mut entries, &encoded, max_body.saturating_sub(overhead)) {
             more = true;
             break;
         }
-        size += added;
         last = seq;
-        entries.push(entry);
     }
     // Finish the page before trimming so retention cannot remove a row while
     // the page is still reading it or move its cursor back.
@@ -2026,14 +2057,37 @@ pub fn late_results_for_consumer(
         drop_expired_entries_over_bound(&tx, custodian)?;
     }
     tx.commit()?;
-    let reply = json!({
-        "entries": entries,
+    let mut reply = serde_json::to_string(&json!({
+        "entries": [],
         "cursor": {"provider_incarnation": incarnation, "seq": last},
         "more": more,
-    });
-    Ok(Ok(
-        serde_json::to_vec(&reply).expect("late results reply is JSON")
-    ))
+    }))
+    .expect("late results reply is JSON")
+    .into_bytes();
+    // Put the encoded entries in without encoding them a second time. A quote
+    // inside a JSON string is escaped, so only the member itself matches.
+    let member = br#""entries":["#;
+    let at = reply
+        .windows(member.len())
+        .position(|window| window == member)
+        .expect("the reply has an entries member")
+        + member.len();
+    reply.splice(at..at, entries);
+    Ok(Ok(reply))
+}
+
+/// Adds one encoded entry to a page's comma-separated entries, or returns
+/// `false` when the entries would then take more than `limit` bytes.
+fn append_entry(entries: &mut Vec<u8>, encoded: &[u8], limit: usize) -> bool {
+    let comma = usize::from(!entries.is_empty());
+    if entries.len() + comma + encoded.len() > limit {
+        return false;
+    }
+    if comma == 1 {
+        entries.push(b',');
+    }
+    entries.extend_from_slice(encoded);
+    true
 }
 
 /// `late_results.ack {through}` for `custodian`: refuses a cursor from another
@@ -2341,10 +2395,13 @@ pub fn observe_task_with_tool_result_source(
             if delivered_held_result {
                 // Commit the late call result and its completion acknowledgement
                 // together, so restart cannot replay a second delivery lane.
-                super::bash_tasks::record_store_write(tx.execute(
-                    "UPDATE bash_tasks SET completion_delivered=1 WHERE task_id=?1",
-                    [task_id],
-                ))?;
+                super::bash_tasks::record_task_write(
+                    tx.execute(
+                        "UPDATE bash_tasks SET completion_delivered=1 WHERE task_id=?1",
+                        [task_id],
+                    ),
+                    task_id,
+                )?;
             }
             tx.commit()?;
             settled();
@@ -4566,82 +4623,15 @@ pub mod tests {
             assert_eq!(count(&format!("seq > ?1 AND coalesce({reduced},0)")), 0);
         }
     }
-
-    #[cfg(any(test, feature = "test-support"))]
-    /// Wall-clock settle time on ledgers of 20 KB results, printed for a
-    /// manual before-and-after comparison. Run it with
-    /// `cargo test -p agent-file-tools --lib -- --ignored --nocapture settle_time_on_large_ledgers`.
-    #[test]
-    #[ignore = "manual settle-time measurement"]
-    fn settle_time_on_large_ledgers() {
-        // Plain padding, and source-like text whose stored JSON has escapes
-        // as tool output does.
-        let line = "    let value = map.get(\"key\").unwrap_or(&default);\t// \u{2192} cached\n";
-        let mut escaped = String::new();
-        while serde_json::to_string(&escaped).unwrap().len() < 20_000 {
-            escaped.push_str(line);
-        }
-        let dir = tempfile::tempdir().unwrap();
-        for (kind, text) in [("padded", "x".repeat(20_000)), ("escaped", escaped)] {
-            for (results, expired) in [(1_000, 0), (1_000, 1_000), (2_000, 0)] {
-                settle_timing(dir.path(), kind, &text, results, expired);
-            }
-        }
-    }
-
-    /// Times 20 settles after a first one on a ledger of `results` results
-    /// carrying `text` and `expired` expired entries, and prints the result.
-    fn settle_timing(
-        dir: &std::path::Path,
-        kind: &str,
-        text: &str,
-        results: usize,
-        expired: usize,
-    ) {
-        let path = dir.join(format!("bench-{kind}-{results}-{expired}.db"));
-        eprintln!("building {}", path.display());
-        build_ledger_file(&path, results, expired, text);
-        let conn = crate::db::open(&path).unwrap();
-        let entry_bytes: i64 = conn
-            .query_row(
-                "SELECT max(octet_length(late_entry)) FROM call_ledger WHERE custodian='owner'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let mut times = Vec::new();
-        for i in 0..21 {
-            let next = Key {
-                carrier: "carrier".into(),
-                call_key: format!("next-{i}"),
-            };
-            admit(
-                &conn,
-                &next,
-                "digest",
-                Some(&scope("owner")),
-                State::DispatchStarted,
-            )
-            .unwrap();
-            let started = std::time::Instant::now();
-            settle(&conn, &next, &text_result(text), "ok", None, 100).unwrap();
-            times.push(started.elapsed());
-        }
-        let first = times.remove(0);
-        times.sort();
-        eprintln!(
-                "{kind}: settle on {results} results ({entry_bytes}-byte late entries) + {expired} expired: \
-                 first {first:?}, then median {:?}, max {:?} over {} settles",
-                times[times.len() / 2],
-                times[times.len() - 1],
-                times.len()
-            );
-    }
 }
 
 #[cfg(test)]
 #[path = "call_ledger_held_release_tests.rs"]
 mod held_release_tests;
+
+#[cfg(test)]
+#[path = "call_ledger_late_page_tests.rs"]
+mod late_page_tests;
 
 #[cfg(test)]
 #[path = "call_ledger_call_cost_tests.rs"]

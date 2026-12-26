@@ -24,6 +24,8 @@ const ALWAYS_PROGRAMS: &str = "always_programs";
 const LIVE_ESCAPE_ONLY: &str = "_live_escape_only";
 #[cfg(unix)]
 pub(super) const ALWAYS_CAPABILITY: &str = "sandbox-escape-always/v1";
+pub(super) const PARTLY_READ_CAPABILITY: &str = "sandbox-escape-partly-read/v1";
+const PARTLY_READ: &str = "partly_read";
 
 #[cfg(unix)]
 #[path = "sandbox_escape/program_offer.rs"]
@@ -54,6 +56,14 @@ pub struct CardFields {
     pub background: bool,
     pub reason: String,
     pub expires_in_ms: u64,
+    /// Approvals' partly-read mark. Only `Some(true)` is ever sent; the reader
+    /// also accepts `Some(false)` back and refuses `null`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_partly_read"
+    )]
+    pub partly_read: Option<bool>,
     #[cfg(unix)]
     #[serde(
         default,
@@ -68,6 +78,10 @@ fn present_offer<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<AlwaysPrograms>, D::Error> {
     AlwaysPrograms::deserialize(d).map(Some)
+}
+
+fn present_partly_read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -114,6 +128,10 @@ impl CardFields {
             .is_some_and(|offer| !offer.is_valid())
         {
             return Err("always_programs is not a valid program offer");
+        }
+        #[cfg(unix)]
+        if self.partly_read == Some(true) && self.always_programs.is_some() {
+            return Err("partly_read cannot be combined with always_programs");
         }
         Ok(())
     }
@@ -440,6 +458,7 @@ pub fn requested_permission(response: &Response) -> Option<Permission> {
         escapes_level: plan.escapes_level.as_str().to_owned(),
         background: plan.background,
         reason: plan.reason,
+        partly_read: plan.partly_read,
     })
 }
 
@@ -510,6 +529,7 @@ fn fields(call_key: &str, permission: &Permission) -> CardFields {
         background: *background,
         reason: reason.clone(),
         expires_in_ms: aft_engine::sandbox_spawn::sandbox_escape::EXPIRES_IN_MS,
+        partly_read: None,
         #[cfg(unix)]
         always_programs: None,
     }
@@ -672,6 +692,7 @@ pub(in crate::subc) async fn resume_live_escape(call: &HeldCall) -> Option<(Resp
         escapes_level,
         background,
         reason,
+        partly_read,
     } = grant
     else {
         return None;
@@ -684,6 +705,7 @@ pub(in crate::subc) async fn resume_live_escape(call: &HeldCall) -> Option<(Resp
         escapes_level: serde_json::from_value(json!(escapes_level)).ok()?,
         background,
         reason,
+        partly_read,
     };
     use aft_engine::sandbox_spawn::sandbox_escape::{APPROVAL_REQUIRED, REQUIRED_CODE};
     Some((
@@ -729,6 +751,7 @@ pub fn prepare(
     own_holder: Option<&str>,
     everyday: bool,
     offer_context: Option<(&AppContext, bool)>,
+    partly_read_capability: bool,
 ) -> Result<Prep, String> {
     // Key the ask to the caller so a codemode retry keeps approvals for paths
     // flagged by the shell scanner, even though its session owns the card.
@@ -753,6 +776,7 @@ pub fn prepare(
         everyday,
         offer_context.map(|(ctx, _)| ctx),
         drafts,
+        partly_read_capability,
     )
     .map_err(|error| error.to_string())
 }
@@ -767,6 +791,7 @@ fn prepare_locked(
     everyday: bool,
     ctx: Option<&AppContext>,
     drafts: OfferDrafts,
+    partly_read_capability: bool,
 ) -> rusqlite::Result<Prep> {
     let stamp =
         consent_stamp(identity).expect("sandbox escape preflight requires an approval scope");
@@ -779,11 +804,19 @@ fn prepare_locked(
         // card has been displayed for it yet.
         if let (Some(call_key), Some(grant)) = (&record.call_key, &record.pending) {
             if let Some(origin) = record.request.as_ref().and_then(head_route::retry_origin) {
+                let stored_partly = record.request.as_ref().is_some_and(request_has_partly_read);
                 let mut request = request_params(call_key, grant);
                 presence::mark_everyday(&mut request, everyday);
                 let grant =
                     refreshed_grant(conn, &key, call_key, &request, grant.clone(), permission)?;
-                let request = offered_request(conn, request, &grant, ctx, drafts);
+                let request = offered_request(
+                    conn,
+                    request,
+                    &grant,
+                    ctx,
+                    drafts,
+                    partly_read_capability && stored_partly,
+                );
                 return Ok(Prep::Ask(Prepared {
                     key,
                     call_key: call_key.clone(),
@@ -853,6 +886,9 @@ fn prepare_locked(
             };
             #[cfg(not(unix))]
             let grant = refreshed_grant(conn, &key, &call_key, &request, grant, permission)?;
+            if !partly_read_capability {
+                write_partly_read(&mut request, false);
+            }
             return Ok(Prep::Ask(Prepared {
                 key,
                 call_key,
@@ -872,12 +908,14 @@ fn prepare_locked(
         }
     }
     let call_key = new_call_key();
+    let partly_read = partly_read_capability && permission_partly_read(permission);
     let mut request = offered_request(
         conn,
         request_params(&call_key, permission),
         permission,
         ctx,
         drafts,
+        partly_read,
     );
     presence::mark_everyday(&mut request, everyday);
     let mut stored = stored_request(&request);
@@ -933,10 +971,11 @@ fn prepare_locked(
 
 fn offered_request(
     conn: &rusqlite::Connection,
-    #[cfg_attr(not(unix), allow(unused_mut))] mut request: Value,
+    mut request: Value,
     permission: &Permission,
     ctx: Option<&AppContext>,
     drafts: OfferDrafts,
+    partly_read: bool,
 ) -> Value {
     #[cfg(unix)]
     if let Some(offer) = ctx.and_then(|ctx| program_offer::freeze(conn, ctx, permission, drafts)) {
@@ -944,7 +983,61 @@ fn offered_request(
     }
     #[cfg(not(unix))]
     let _ = (conn, permission, ctx, drafts);
+    // A card that carries a program offer never carries the mark as well.
+    if partly_read && request["sandbox_escape"].get("always_programs").is_none() {
+        write_partly_read(&mut request, true);
+    }
     request
+}
+
+fn request_has_partly_read(request: &Value) -> bool {
+    request["sandbox_escape"]
+        .get(PARTLY_READ)
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// Set `partly_read` to `true`, or remove it so `false` is never sent.
+fn write_partly_read(request: &mut Value, partly_read: bool) {
+    let Some(fields) = request
+        .get_mut("sandbox_escape")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    if partly_read {
+        fields.insert(PARTLY_READ.to_owned(), json!(true));
+    } else {
+        fields.remove(PARTLY_READ);
+    }
+}
+
+/// Whether the grant `permission` was carded for a command whose parts the
+/// scanner didn't all read.
+fn permission_partly_read(permission: &Permission) -> bool {
+    matches!(
+        permission,
+        Permission::SandboxEscape { partly_read, .. } if *partly_read
+    )
+}
+
+async fn offers_partly_read(transport: &dyn ConsentTransport) -> bool {
+    tokio::time::timeout(UNARY_TIMEOUT, transport.sandbox_escape_partly_read())
+        .await
+        .unwrap_or(false)
+}
+
+/// The card body to send on `transport`: an Approvals that does not provide
+/// `sandbox-escape-partly-read/v1` refuses `partly_read` as an unknown member,
+/// so leave it out then.
+pub(super) async fn wire_request(request: Value, transport: &dyn ConsentTransport) -> Value {
+    if !request_has_partly_read(&request) || offers_partly_read(transport).await {
+        request
+    } else {
+        let mut request = request;
+        write_partly_read(&mut request, false);
+        request
+    }
 }
 
 pub(super) fn stored_request(request: &Value) -> Value {
@@ -978,6 +1071,47 @@ pub(super) fn refuse_token(call: &HeldCall, grant: &Permission) {
     }
     #[cfg(not(unix))]
     let _ = (call, grant);
+}
+
+/// What a card offered to save when AFT withdrew it.
+#[cfg(unix)]
+pub(super) type WithdrawnOffer =
+    Option<Arc<aft_engine::sandbox_spawn::sandbox_escape::ProgramOffer>>;
+#[cfg(not(unix))]
+pub(super) type WithdrawnOffer = ();
+
+/// Refuse the card's token before its withdrawal, so nothing can start with it
+/// any more. The save offer goes with the token, so hand it out first.
+pub(super) fn refuse_for_withdrawal(call: &HeldCall, grant: &Permission) -> WithdrawnOffer {
+    #[cfg(unix)]
+    let offer = is_escape(grant)
+        .then(|| call.executor.actor_context(&call.identity.root))
+        .flatten()
+        .and_then(|ctx| program_offer::existing(&ctx, grant));
+    refuse_token(call, grant);
+    #[cfg(unix)]
+    offer
+}
+
+/// Save the programs if the person chose "always" just before the withdrawal.
+/// "Run once" is not kept: its token is refused, so a repeat asks again.
+pub(super) async fn save_withdrawn(
+    call: &HeldCall,
+    prep: &Prepared,
+    elicitation: &str,
+    offer: WithdrawnOffer,
+    record: &Value,
+) {
+    #[cfg(unix)]
+    if let (Some(offer), Ok((Settlement::Allow { .. }, Some(include)))) =
+        (offer, decode_for_prep(prep, record, elicitation))
+    {
+        if presence::accepts(&prep.request, record) {
+            program_offer::save_offer(call, prep, elicitation, include, offer, true).await;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (call, prep, elicitation, offer, record);
 }
 
 pub(super) fn watch_offer(
@@ -1076,13 +1210,8 @@ pub(super) async fn withdraw_replaced(call: &HeldCall, prep: &Prepared, card: &R
     if elicitation.is_none() && resendable {
         // The connection may have ended before the card's id arrived. The
         // same request again returns that card's id.
-        let request = consent_call(
-            call,
-            prep,
-            "consent.request",
-            card.request.clone(),
-            UNARY_TIMEOUT,
-        );
+        let request = wire_request(card.request.clone(), transport.as_ref()).await;
+        let request = consent_call(call, prep, "consent.request", request, UNARY_TIMEOUT);
         elicitation = presence::file(&*transport, request).await.ok();
     }
     let Some(elicitation) = elicitation else {
@@ -1127,6 +1256,12 @@ fn refreshed_grant(
         shown["require_presence"] = json!(true);
     }
     presence::mark_everyday(&mut shown, presence::is_everyday(request));
+    if let Some(partly) = request
+        .get("sandbox_escape")
+        .and_then(|fields| fields.get(PARTLY_READ))
+    {
+        shown["sandbox_escape"][PARTLY_READ] = partly.clone();
+    }
     if shown != *request {
         return Ok(saved);
     }

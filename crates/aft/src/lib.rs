@@ -152,6 +152,6 @@ pub use aft_parse::callgraph_extractor;
 pub use aft_parse::fuzzy_match;
 pub use aft_subc::subc;
 pub use aft_tools::{
-    commands, data_layer, response_finalize, run_tool_call, subc_format, subc_translate,
-    tool_output,
+    commands, data_layer, edit_registration, response_finalize, run_tool_call, subc_format,
+    subc_translate, tool_output,
 };

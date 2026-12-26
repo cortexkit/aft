@@ -260,6 +260,51 @@ fn lifecycle_replay_killing_terminates_live_group_after_daemon_crash() {
     );
 }
 
+/// Nine hours have passed by the wall clock, and by `Instant` on Windows, but
+/// the computer slept for all of them except five minutes.
+#[test]
+fn sleep_does_not_count_towards_a_recovered_commands_time_limit() {
+    const MINUTE: Duration = Duration::from_secs(60);
+    let dir = tempfile::tempdir().unwrap();
+    let id = "bash-0000000000000009";
+    let layout = create_task_layout(dir.path(), "session", id).unwrap();
+    let mut metadata = PersistedTask::starting(
+        id.into(),
+        "session".into(),
+        "build".into(),
+        dir.path().into(),
+        Some(dir.path().into()),
+        Some((60 * MINUTE).as_millis() as u64),
+        false,
+        false,
+    );
+    metadata.status = BgTaskStatus::Running;
+    metadata.started_at -= (9 * 60 * MINUTE).as_millis() as u64;
+    metadata.time_used = Some(aft_base::awake_time::AwakeTime::with_used(5 * MINUTE));
+    write_task(&layout.paths.json, &metadata).unwrap();
+
+    let registry = BgTaskRegistry::default();
+    let saved = read_task(&layout.paths.json).unwrap();
+    registry
+        .insert_rehydrated_task(saved, layout.paths, true)
+        .unwrap();
+    let task = registry.task_for_session(id, "session").unwrap();
+    assert!(!super::super::watchdog::check_and_schedule_timeout_kill(
+        &registry,
+        &task,
+        BgTask::time_used
+    ));
+    let left = registry.hard_kill_remaining(id, "session").unwrap();
+    assert!(left > 54 * MINUTE && left <= 55 * MINUTE, "{left:?}");
+    #[cfg(unix)]
+    {
+        let armed = super::super::hard_kill_timer::armed_remaining_for_test(&task).unwrap();
+        assert!(armed > 54 * MINUTE && armed <= 55 * MINUTE, "{armed:?}");
+    }
+    // What people see still comes from the wall clock.
+    assert!(task.snapshot(0).elapsed_ms >= Some((9 * 60 * MINUTE).as_millis() as u64));
+}
+
 #[test]
 fn concurrent_watch_recovery_keeps_the_first_registered_task() {
     let registry = BgTaskRegistry::default();
@@ -832,10 +877,12 @@ fn project_replay_examined_across_new_binds() {
 
     let conn = db.lock().unwrap();
     let tx = conn.unchecked_transaction().unwrap();
+    // More folders than two scan budgets hold, so the first bind needs two
+    // continuations.
     for owner in 0..4 {
         let session = format!("replay-history-{owner}");
-        for index in 0..600 {
-            let task_id = format!("bash-{:016x}", owner * 600 + index);
+        for index in 0..300 {
+            let task_id = format!("bash-{:016x}", owner * 300 + index);
             let layout = create_task_layout(storage.path(), &session, &task_id).unwrap();
             let mut metadata = PersistedTask::starting(
                 task_id,
@@ -857,7 +904,7 @@ fn project_replay_examined_across_new_binds() {
                 metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
                 metadata.completion_delivered = true;
             }
-            write_task_at(&layout, &metadata).unwrap();
+            fs::write(&layout.paths.json, serde_json::to_vec(&metadata).unwrap()).unwrap();
             let row = metadata.to_bash_task_row("opencode", &layout.paths).unwrap();
             crate::db::bash_tasks::upsert_bash_task(&tx, &row).unwrap();
         }
@@ -886,8 +933,8 @@ fn project_replay_examined_across_new_binds() {
         let total = registry.inner.project_replay_examined.load(Ordering::Relaxed) - before;
         measurements.push((initial, total, continuations));
     }
-    eprintln!("2400 task folders; (initial examined, total examined, continuations) per bind: {measurements:?}");
-    assert_eq!(measurements[0], (512, 2409, 4));
+    eprintln!("1200 task folders; (initial examined, total examined, continuations) per bind: {measurements:?}");
+    assert_eq!(measurements[0], (512, 1209, 2));
     assert_eq!(measurements[1..], [(5, 5, 0); 4]);
     registry.detach();
 }
@@ -1107,7 +1154,10 @@ fn project_replay_row_query_failure_does_not_skip_db_owned_bundles() {
         .unwrap()
         .execute("UPDATE bash_tasks SET pid = 'unreadable'", [])
         .unwrap();
-    assert_eq!(registry.replay_database_task_ids(session).unwrap().len(), 1);
+    let recorded = registry
+        .replay_recorded_task_ids(session, &[task_id.to_string()], None)
+        .unwrap();
+    assert_eq!(recorded.1.unwrap().len(), 1);
     registry.set_project_replay_scan_budget_for_test(1, Duration::from_secs(60));
     registry
         .replay_session_for_project(storage.path(), session, project.path())
@@ -1222,61 +1272,6 @@ fn project_replay_failed_recording_is_reported_and_retried() {
         false,
     );
     assert!(next.bundle_reads.is_empty());
-    registry.detach();
-}
-
-#[test]
-#[ignore = "manual replay bind-path benchmark: 5,000 tasks in 300 sessions"]
-fn measure_project_replay_5000_tasks_300_sessions() {
-    let project = tempfile::tempdir().unwrap();
-    let storage = tempfile::tempdir().unwrap();
-    let (registry, db, _) = registry_with_db_and_frames(storage.path());
-    let mut rows = Vec::new();
-    let mut task_index = 0usize;
-
-    for session_index in 0..300 {
-        let session = format!("replay-benchmark-session-{session_index:03}");
-        let session_tasks = if session_index < 200 { 17 } else { 16 };
-        for task_in_session in 0..session_tasks {
-            let task_id = format!("bash-{task_index:016x}");
-            write_running_project_task(storage.path(), project.path(), &session, &task_id);
-            if task_in_session == 0 {
-                let paths = task_paths(storage.path(), &session, &task_id).unwrap();
-                let metadata = read_task(&paths.json).unwrap();
-                rows.push(metadata.to_bash_task_row("opencode", &paths).unwrap());
-            }
-            task_index += 1;
-        }
-    }
-    assert_eq!(task_index, 5_000);
-
-    let conn = db.lock().unwrap();
-    let tx = conn.unchecked_transaction().unwrap();
-    for row in rows {
-        crate::db::bash_tasks::upsert_bash_task(&tx, &row).unwrap();
-    }
-    tx.commit().unwrap();
-    drop(conn);
-
-    let started = Instant::now();
-    let (result, logs) = crate::logging::capture_log_lines(|| {
-        registry.replay_session_for_project(storage.path(), "replay-benchmark-bind", project.path())
-    });
-    result.unwrap();
-    let elapsed = started.elapsed();
-    let recovered = registry.inner.tasks.lock().unwrap().len();
-    let examined = registry
-        .project_replay_scan_total_examined_for_test()
-        .unwrap_or_default();
-    let incomplete = logs
-        .iter()
-        .find(|line| line.contains("replay merged ") && line.contains("scan incomplete"))
-        .cloned()
-        .unwrap_or_else(|| "complete".to_string());
-    println!(
-            "REPLAY_BENCHMARK sessions=300 task_dirs=5000 recovered={recovered} examined={examined} elapsed_ms={} scan={incomplete}",
-            elapsed.as_millis()
-        );
     registry.detach();
 }
 
@@ -2458,4 +2453,112 @@ fn gc_quarantines_an_unreadable_record_only_after_the_undelivered_retention() {
     age(8);
     with_unreadable_task_records(|| registry.maybe_gc_persisted(storage.path()).unwrap());
     assert!(!record.exists());
+}
+
+/// Rows outlive their folders by weeks. A scan asks the database only about
+/// the names it finds in the folder, and a scan that finds neither the folder
+/// nor any task row changed since the last one asks nothing.
+#[test]
+fn project_replay_asks_only_for_names_in_the_folder_and_only_after_a_change() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let (registry, db, _) = registry_with_db_and_frames(storage.path());
+    let owner = "busy-session";
+    let in_folder = PROJECT_REPLAY_LOOKUP_GROUP + 5;
+    let task_name = |index: usize| format!("bash-{index:016x}");
+    for index in 0..in_folder * 3 {
+        let task_id = task_name(index);
+        write_running_project_task(storage.path(), project.path(), owner, &task_id);
+        let paths = task_paths(storage.path(), owner, &task_id).unwrap();
+        // Finished: a restored running task that is past its time limit is
+        // killed, and this fixture names the test process as its child.
+        let mut metadata = read_task(&paths.json).unwrap();
+        metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+        metadata.completion_delivered = true;
+        metadata.child_pid = None;
+        write_task(&paths.json, &metadata).unwrap();
+        let row = metadata.to_bash_task_row("opencode", &paths).unwrap();
+        crate::db::bash_tasks::upsert_bash_task(&db.lock().unwrap(), &row).unwrap();
+        // Two thirds of the rows have no folder any more.
+        if index >= in_folder {
+            fs::remove_file(&paths.json).unwrap();
+            for left in [&paths.stdout, &paths.stderr] {
+                let _ = fs::remove_file(left);
+            }
+        }
+    }
+    // Small batches, so that names wait for their lookup across batches.
+    registry.set_project_replay_scan_budget_for_test(64, Duration::from_secs(60));
+    std::thread::sleep(replay_memo::DIRECTORY_SETTLE_TIME);
+    let scan = || {
+        let before = registry
+            .inner
+            .project_replay_names_asked
+            .load(Ordering::Relaxed);
+        let mut read = Vec::new();
+        loop {
+            let batch = registry.replay_session_from_disk_for_project(
+                storage.path(),
+                project.path(),
+                [owner.to_string()],
+                &HashSet::new(),
+                false,
+            );
+            read.extend(batch.bundle_reads);
+            if !registry.project_replay_pending(storage.path(), project.path()) {
+                break;
+            }
+        }
+        let asked = registry
+            .inner
+            .project_replay_names_asked
+            .load(Ordering::Relaxed)
+            - before;
+        (asked, read)
+    };
+    assert_eq!(scan(), (in_folder, vec![]), "each name in the folder, once");
+
+    // Other tests in this process may write task rows of their own, which
+    // counts as a change. Only an unchanged stamp promises silence.
+    let quiet = (0..200).any(|_| {
+        let revision = crate::db::bash_tasks::store_revision();
+        let (asked, read) = scan();
+        assert_eq!(read, Vec::<String>::new());
+        crate::db::bash_tasks::store_revision() == revision && asked == 0
+    });
+    assert!(quiet, "an unchanged folder with unchanged rows asks nothing");
+
+    let missing = task_name(3);
+    crate::db::bash_tasks::delete_bash_task(
+        &db.lock().unwrap(),
+        "opencode",
+        owner,
+        &missing,
+    )
+    .unwrap();
+    assert_eq!(scan().1, [missing], "a deleted row is noticed");
+    registry.detach();
+}
+
+/// The lookup by name seeks each name in the key of the table instead of
+/// walking all rows of the session.
+#[test]
+fn recorded_task_ids_are_found_by_their_key() {
+    let storage = tempfile::tempdir().unwrap();
+    let (registry, db, _) = registry_with_db_and_frames(storage.path());
+    let plan: String = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT task_id FROM bash_tasks
+             WHERE harness = ? AND session_id = ? AND task_id IN (?, ?)",
+            ["opencode", "session", "bash-1", "bash-2"],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(
+        plan.contains("harness=? AND session_id=? AND task_id=?"),
+        "{plan}"
+    );
+    registry.detach();
 }

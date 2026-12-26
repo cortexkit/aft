@@ -86,7 +86,8 @@ fn handed_down_code_search_notice_preserves_equality_and_debug() {
             "output_offset: \"outputOffset\", stderr_offset: \"stderrOffset\", timeout_ms: \"timeoutMs\" }}, ",
             "host_tool_names: None, bash_code_search_hint: Some(BashCodeSearchHint {{ command: \"rg needle\", ",
             "workdir: None, search_tool: Some(\"search\"), grep_tool: None, shell_tool: \"bash\", ",
-            "runner_notice: Some({0}) }}), runner_notice: Some({0}) }}",
+            "runner_notice: Some({0}) }}), runner_notice: Some({0}), ",
+            "argument_notes: ArgumentNotes {{ ignored: [], read_count: None }} }}",
         ), route_debug),
     );
 }
@@ -1092,13 +1093,16 @@ fn runner_notices_shared_send_samples_follow_until_receipt_or_not_delivered() {
                     "{name}"
                 );
                 capture.reply(delivered.clone());
+                let new_generation_at = clock.load(Ordering::Relaxed);
                 next = advance_notice(&scheduler, &clock, &mut due, Duration::from_millis(250));
                 let resent = capture.receiver.try_recv().unwrap();
                 let mut expected_request = first.request.clone();
                 expected_request["params"]["send_id"] = json!(task.frozen().send_id);
+                expected_request["params"]["expires_at_ms"] =
+                    json!(new_generation_at + MAX_ACCOUNT_AGE_MS);
                 assert_eq!(
                     resent.request, expected_request,
-                    "{name}: only send_id may change"
+                    "{name}: only the send ID and its delivery deadline may change"
                 );
             }
             assert!(matches!(next, Next::Done), "{name}");
@@ -1349,7 +1353,7 @@ fn runner_notices_optional_member_fallback_accepts_plain_active_reply() {
         assert!(first.request["params"]["dedupe_key"].is_string());
         assert_eq!(
             first.request["params"]["expires_at_ms"],
-            task.finished + MAX_AGE_MS
+            task.finished + MAX_ACCOUNT_AGE_MS
         );
         let fallback = capture.receiver.try_recv().unwrap();
         let mut expected = first.request;
@@ -1383,21 +1387,17 @@ fn runner_notices_optional_member_fallback_accepts_plain_active_reply() {
 }
 
 #[test]
-fn runner_notices_completion_expiry_uses_finish_or_start_and_saturates() {
+fn runner_notices_completion_wire_expiry_uses_offer_time_and_saturates() {
     let policy = crate::bash_background::persistence::RunnerNoticePolicy {
         dedupe: true,
         reminder_interval_ms: 600_000,
     };
-    for (finished, expected) in [
-        (Some(500), 500 + MAX_AGE_MS),
-        (None, 100 + MAX_AGE_MS),
-        (Some(u64::MAX - 1), u64::MAX),
-    ] {
+    for (offered_at, expected) in [(500, 500 + MAX_ACCOUNT_AGE_MS), (u64::MAX - 1, u64::MAX)] {
         let request = task_request(
             request("notice".into(), "completion".into(), true, true),
             "bash-1",
             100,
-            finished,
+            offered_at,
             None,
             policy,
         );
@@ -1409,7 +1409,43 @@ fn runner_notices_completion_expiry_uses_finish_or_start_and_saturates() {
 }
 
 #[test]
-fn runner_notices_expired_and_superseded_completions_settle_without_resend() {
+fn runner_notices_only_count_reachable_awake_time_and_keep_account_refusals_longer() {
+    let hours = |hours: u64| Duration::from_secs(hours * 60 * 60);
+    let mut window = CompletionWindow::default();
+    assert_eq!(window.observe(hours(0), &Outcome::Pending), Some(hours(24)));
+    assert_eq!(window.observe(hours(3), &Outcome::Pending), Some(hours(21)));
+    assert_eq!(
+        window.observe(hours(4), &retry(FailureClass::Connect, "offline")),
+        None
+    );
+    assert_eq!(
+        window.observe(hours(70), &Outcome::Pending),
+        Some(hours(21))
+    );
+    let account = Outcome::NotDelivered(ROUTING_REFUSED.into());
+    assert_eq!(window.observe(hours(71), &account), Some(hours(168)));
+    assert_eq!(window.observe(hours(110), &account), Some(hours(129)));
+    assert_eq!(window.observe(hours(239), &account), Some(Duration::ZERO));
+    assert_eq!(
+        window.observe(hours(240), &Outcome::Pending),
+        Some(hours(21))
+    );
+}
+
+#[test]
+fn runner_notices_account_retries_get_unique_ids_after_the_saved_generation_saturates() {
+    let request = SendRequest::new("complete", "aft:bash:task:254");
+    let first = next_notice_send(request, "aft:bash:task", 254, 1);
+    assert_eq!(first.send_id, "aft:bash:task:255");
+    let second = next_notice_send(first, "aft:bash:task", 255, 1);
+    assert_eq!(second.send_id, "aft:bash:task:255:1");
+    let third = next_notice_send(second, "aft:bash:task", 255, 1);
+    assert_eq!(third.send_id, "aft:bash:task:255:2");
+}
+
+#[test]
+fn runner_notices_renews_a_wire_expired_send_but_never_a_superseded_send() {
+    let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
     for (index, state) in ["expired", "superseded"].into_iter().enumerate() {
         for (mode, following) in [false, true].into_iter().enumerate() {
             let task = Completion::new(&format!("bash-00000000003{index:03x}{mode:02x}"), 0);
@@ -1428,13 +1464,34 @@ fn runner_notices_expired_and_superseded_completions_settle_without_resend() {
             let first = capture.receiver.try_recv().unwrap();
             assert_eq!(
                 first.request["params"]["expires_at_ms"],
-                task.finished + MAX_AGE_MS
+                task.finished + MAX_ACCOUNT_AGE_MS
             );
             if following {
                 assert!(matches!(next, Next::Retry(delay) if delay == Duration::from_secs(5)));
                 assert!(!task.delivered());
                 next = advance_notice(&scheduler, &clock, &mut due, Duration::from_secs(5));
                 assert_sample_followup(&capture.receiver.try_recv().unwrap(), &first, true, state);
+            }
+            if state == "expired" {
+                let Next::Retry(delay) = next else {
+                    panic!("the wire expiry did not spend the local budget");
+                };
+                assert!(!task.delivered());
+                assert!(matches!(
+                    advance_notice(&scheduler, &clock, &mut due, delay),
+                    Next::Done
+                ));
+                let fresh = capture.receiver.try_recv().unwrap();
+                assert_eq!(
+                    fresh.request["params"]["send_id"],
+                    format!("aft:bash:{}:2", task.task)
+                );
+                assert!(
+                    fresh.request["params"]["expires_at_ms"].as_u64().unwrap()
+                        >= task.finished + MAX_ACCOUNT_AGE_MS
+                );
+                assert!(task.delivered());
+                continue;
             }
             assert!(matches!(next, Next::Done), "{state}");
             assert!(task.delivered(), "{state}");
@@ -1752,13 +1809,26 @@ impl Completion {
     }
 
     fn offer(&self, scheduler: &Scheduler, now: Arc<AtomicU64>) {
-        assert!(offer(
+        let awake = now.clone();
+        self.offer_with_awake(scheduler, now, move || {
+            Duration::from_millis(awake.load(Ordering::Relaxed))
+        });
+    }
+
+    fn offer_with_awake(
+        &self,
+        scheduler: &Scheduler,
+        now: Arc<AtomicU64>,
+        awake: impl Fn() -> Duration + Send + 'static,
+    ) {
+        assert!(offer_with_clock(
             scheduler,
             self.registry.clone(),
             self.frame(),
             PathBuf::new(),
             false,
-            move || now.load(Ordering::Relaxed)
+            move || now.load(Ordering::Relaxed),
+            awake,
         ));
     }
 
@@ -1981,6 +2051,149 @@ fn undelivered(reason: &str) -> SendReply {
 
 // Serialize the tests that assert process-wide not_delivered counter deltas.
 static DELIVERY_COUNTER_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn runner_vector(name: &str) -> Value {
+    serde_json::from_str(cortexkit_role_llm_runner::vectors::file(name).unwrap()).unwrap()
+}
+
+#[test]
+fn runner_notices_refusals_that_the_person_can_end_count_as_not_delivered() {
+    let errors = runner_vector("errors.json");
+    let spending = runner_vector("on-spend-limit.json");
+    let sample = |code: &str| {
+        errors["codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|sample| sample["code"] == code)
+            .unwrap()
+    };
+    for (code, refusal) in [
+        ("model_unknown", sample("model_unknown")),
+        ("provider_not_signed_in", sample("provider_not_signed_in")),
+        ("spend_limit_reached", &spending["refusal"]),
+    ] {
+        let body = serde_json::to_vec(&json!({"error": refusal})).unwrap();
+        assert!(
+            matches!(
+                decode_send_reply(&body, true),
+                Outcome::NotDelivered(reason) if reason == code
+            ),
+            "{code}"
+        );
+    }
+
+    let mut switched_off = sample("harness_broken").clone();
+    switched_off["detail"]["cause"] = json!("switched_off");
+    let body = serde_json::to_vec(&json!({"error": switched_off})).unwrap();
+    let Outcome::Retry(failure) = decode_send_reply(&body, true) else {
+        panic!("switching the harness back on can let this notice continue");
+    };
+    let kept: Value = serde_json::from_str(&failure.detail).unwrap();
+    assert_eq!(kept["detail"]["cause"], "switched_off");
+}
+
+/// What follows when a queued notice's own run was refused before its first step.
+#[test]
+fn runner_notices_refused_start_follows_its_cause() {
+    #[derive(Debug, PartialEq)]
+    enum Then {
+        Retired,
+        SentAgain,
+        QueuedOnce,
+    }
+    let held = runner_vector("session-hold.json");
+    let spending = runner_vector("on-spend-limit.json");
+    let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
+    let run_error = |class: &str, code: &str| {
+        Some(json!({"state": "error", "error": {
+            "class": class, "message": "no run", "provider_code": code,
+        }}))
+    };
+    let start = &held["start_refused"];
+    let signed_out = "provider_not_signed_in";
+    for (index, (refused, run, then)) in [
+        (start, run_error("permanent", signed_out), Then::QueuedOnce),
+        (
+            start,
+            run_error("permanent", "model_unknown"),
+            Then::QueuedOnce,
+        ),
+        (
+            start,
+            run_error("transient", "provider_error"),
+            Then::SentAgain,
+        ),
+        (
+            start,
+            run_error("permanent", "provider_error"),
+            Then::Retired,
+        ),
+        (start, None, Then::Retired),
+        (&spending["send_status"], None, Then::SentAgain),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Only a main agent's notice may start a run.
+        let task = Completion::new_runner(
+            &format!("bash-00000000000f008{index}"),
+            0,
+            "reserved:thalamus-harness",
+            "opencode2",
+        );
+        let capture = test_endpoint::capture(&task.task, false);
+        capture.send_status(true);
+        capture.reply(serde_json::from_value(held["hold_wait"].clone()).unwrap());
+        capture.reply(serde_json::from_value(refused.clone()).unwrap());
+        if let Some(run) = &run {
+            capture.run_status(run.clone());
+        }
+        let scheduler = Scheduler::default();
+        let clock = Arc::new(AtomicU64::new(task.finished));
+        task.offer(&scheduler, clock.clone());
+        let mut due = std::time::Instant::now();
+        let Next::Retry(delay) = step(&scheduler, due) else {
+            panic!("waiting for the person is not delivery");
+        };
+        let sends = || {
+            capture
+                .receiver
+                .try_iter()
+                .filter(|received| received.request["method"] == "session.send")
+                .map(|received| received.request["params"].clone())
+                .collect::<Vec<_>>()
+        };
+        let starts_a_run = |params: &Value| {
+            let modes = params["delivery"].as_array().unwrap();
+            modes.contains(&json!("idle_start"))
+        };
+        let first = sends();
+        assert_eq!(first.len(), 1);
+        assert!(starts_a_run(&first[0]));
+        assert!(first[0].get("on_spend_limit").is_none());
+
+        let next = advance_notice(&scheduler, &clock, &mut due, delay);
+        assert!(sends().is_empty());
+        let Next::Retry(delay) = next else {
+            assert_eq!(then, Then::Retired, "{run:?}");
+            continue;
+        };
+        assert_ne!(then, Then::Retired, "{run:?}");
+        if let (Then::QueuedOnce, Some(run)) = (&then, &run) {
+            capture.reply(serde_json::from_value(refused.clone()).unwrap());
+            capture.run_status(run.clone());
+        }
+        let next = advance_notice(&scheduler, &clock, &mut due, delay);
+        let again = sends();
+        assert_eq!(again.len(), 1);
+        assert_ne!(again[0]["send_id"], first[0]["send_id"]);
+        assert_eq!(starts_a_run(&again[0]), then == Then::SentAgain, "{run:?}");
+        if then == Then::QueuedOnce {
+            assert!(matches!(next, Next::Done), "a second refusal ends it");
+        }
+    }
+}
 
 #[test]
 fn runner_notices_host_refused_retires_completion_without_new_generation() {
@@ -2210,6 +2423,106 @@ fn runner_notices_not_delivered_cap_is_five_and_is_retired_durably() {
         .is_empty());
 }
 
+/// A used-up account lasts for hours, far longer than the five tries that a broken
+/// handover gets. The words must reach the Fonso once an account is free again.
+#[test]
+fn runner_notices_without_a_free_account_are_offered_until_one_is_free() {
+    let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
+    let task = Completion::new("bash-00000000000f0031", 0);
+    let capture = test_endpoint::capture(&task.task, false);
+    capture.delivery_order(Some(true));
+    let refusals = 40;
+    for turn in 0..refusals {
+        capture.reply(if turn % 2 == 0 {
+            undelivered("routing_refused")
+        } else {
+            // Model Runner up to 0.4.290 says it this way, with no receipt.
+            SendReply::new("finished").with_reason("error")
+        });
+    }
+    // Another reason after so many tries must not end them.
+    capture.reply(undelivered("handover_failed"));
+    let scheduler = Scheduler::default();
+    let clock = Arc::new(AtomicU64::new(task.finished));
+    task.offer(&scheduler, clock.clone());
+    let mut due = std::time::Instant::now();
+    let mut waited = Duration::ZERO;
+    let mut next = step(&scheduler, due);
+    for turn in 1..=refusals + 1 {
+        let Next::Retry(delay) = next else {
+            panic!("the notice was given up after {turn} refusals")
+        };
+        assert!(
+            delay <= Duration::from_secs(10 * 60),
+            "try {turn}: {delay:?}"
+        );
+        let call = capture.receiver.try_recv().unwrap();
+        assert!(!task.delivered(), "a refused notice counted as delivered");
+        assert!(call.request["params"]["send_id"].is_string());
+        waited += delay;
+        next = advance_notice(&scheduler, &clock, &mut due, delay);
+    }
+    assert!(waited > Duration::from_secs(5 * 60 * 60), "{waited:?}");
+    assert!(matches!(next, Next::Done));
+    let last = capture.receiver.try_recv().unwrap();
+    assert_eq!(
+        last.request["params"]["send_id"],
+        format!("aft:bash:{}:{}", task.task, refusals + 2)
+    );
+    assert!(task.delivered());
+}
+
+#[test]
+fn a_finished_run_counts_as_undelivered_only_for_an_error_without_a_receipt() {
+    let bytes = |reply: serde_json::Value| serde_json::to_vec(&json!({ "result": reply })).unwrap();
+    let refused = bytes(json!({"state": "finished", "run_id": "r", "reason": "error"}));
+    assert!(matches!(
+        decode_send_reply(&refused, true),
+        Outcome::NotDelivered(reason) if reason == ROUTING_REFUSED
+    ));
+    // Without a delivery list the runner never sends receipts, so it proves nothing.
+    assert!(matches!(
+        decode_send_reply(&refused, false),
+        Outcome::Accepted
+    ));
+    for delivered in [
+        json!({"state": "finished", "run_id": "r"}),
+        json!({"state": "finished", "run_id": "r", "reason": "error", "delivered": {"as": "turn"}}),
+    ] {
+        assert!(
+            matches!(
+                decode_send_reply(&bytes(delivered.clone()), true),
+                Outcome::Accepted
+            ),
+            "{delivered}"
+        );
+    }
+}
+
+/// Model Runner's recorded answers about a message whose account was refused,
+/// in the form up to 0.4.288 and in the later one.
+#[test]
+fn both_recorded_forms_of_a_refused_account_count_as_routing_refused() {
+    let samples = Path::new(crate::test_support::manifest_dir())
+        .join("../aft/tests/fixtures/llm-runner/broca-refused-start-v1");
+    for form in ["old", "new"] {
+        for case in ["busy", "cooldown", "empty", "held"] {
+            let path = samples
+                .join(form)
+                .join(format!("{case}.session.send_status.json"));
+            let reply = std::fs::read(&path).unwrap();
+            assert!(
+                matches!(
+                    decode_send_reply(&reply, true),
+                    Outcome::NotDelivered(reason) if reason == ROUTING_REFUSED
+                ),
+                "{}",
+                path.display()
+            );
+        }
+    }
+}
+
 #[test]
 fn runner_notices_not_delivered_reminder_drops_once_without_resend() {
     let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
@@ -2292,14 +2605,18 @@ fn runner_notices_pending_check_not_delivered_sends_exactly_one_new_generation()
 }
 
 #[test]
-fn runner_notices_pending_stays_durable_until_24h_without_new_send() {
+fn runner_notices_pending_stays_durable_until_24_reachable_hours_and_checks_at_limit() {
     let task = Completion::new("bash-00000000000f0020", 0);
     let capture = test_endpoint::capture(&task.task, false);
     capture.send_status(true);
     capture.reply(SendReply::new("pending"));
     let scheduler = Scheduler::default();
     let clock = Arc::new(AtomicU64::new(task.finished));
-    task.offer(&scheduler, clock.clone());
+    let awake = Arc::new(AtomicU64::new(0));
+    task.offer_with_awake(&scheduler, clock.clone(), {
+        let awake = awake.clone();
+        move || Duration::from_millis(awake.load(Ordering::Relaxed))
+    });
     let before = PENDING_UNRESOLVED.load(Ordering::Relaxed);
     let mut due = std::time::Instant::now();
     let mut next = step(&scheduler, due);
@@ -2307,11 +2624,13 @@ fn runner_notices_pending_stays_durable_until_24h_without_new_send() {
         capture.receiver.try_recv().unwrap().request["method"],
         "session.send"
     );
+    clock.fetch_add(3 * MAX_AGE_MS, Ordering::Relaxed);
     let mut delays = Vec::new();
     let mut logs = Vec::new();
     while let Next::Retry(delay) = next {
         assert!(!task.delivered());
         delays.push(delay.as_secs());
+        awake.fetch_add(delay.as_millis() as u64, Ordering::Relaxed);
         let (result, lines) = crate::logging::capture_log_lines(|| {
             advance_notice(&scheduler, &clock, &mut due, delay)
         });
@@ -2319,18 +2638,20 @@ fn runner_notices_pending_stays_durable_until_24h_without_new_send() {
         logs.extend(lines);
     }
     assert_eq!(&delays[..4], &[5, 30, 120, 600]);
-    assert_eq!(clock.load(Ordering::Relaxed), task.finished + MAX_AGE_MS);
+    assert_eq!(awake.load(Ordering::Relaxed), MAX_AGE_MS);
     let calls: Vec<_> = capture.receiver.try_iter().collect();
-    assert_eq!(calls.len(), 146);
+    assert_eq!(calls.len(), 147);
     assert!(calls
         .iter()
         .all(|call| call.request["method"] == "session.send_status"
             && call.request["params"]["send_id"] == format!("aft:bash:{}", task.task)));
     assert_eq!(PENDING_UNRESOLVED.load(Ordering::Relaxed) - before, 1);
     assert_eq!(
-        logs,
-        vec![format!(
-            "INFO runner notice task={} session={} send still pending after 24 hours",
+        logs.iter()
+            .filter(|line| line.contains("send still pending"))
+            .collect::<Vec<_>>(),
+        vec![&format!(
+            "INFO runner notice task={} session={} send still pending after 24 reachable hours",
             task.task, task.task
         )]
     );
@@ -2493,24 +2814,22 @@ fn runner_notices_completion_survives_long_outage_and_acks_only_acceptance() {
 }
 
 #[test]
-fn runner_notices_completion_expires_from_finish_even_with_exhausted_old_budget() {
+fn runner_notices_old_completion_gets_a_first_offer_after_an_outage() {
     let task = Completion::new("bash-00000000000b0002", 100);
     let capture = test_endpoint::capture(&task.task, false);
     let scheduler = Scheduler::default();
-    let before = EXPIRED.load(Ordering::Relaxed);
     task.offer(
         &scheduler,
-        Arc::new(AtomicU64::new(task.finished + MAX_AGE_MS)),
+        Arc::new(AtomicU64::new(task.finished + 3 * MAX_AGE_MS)),
     );
     assert!(matches!(
         step(&scheduler, std::time::Instant::now()),
         Next::Done
     ));
     assert!(task.delivered());
-    assert!(EXPIRED.load(Ordering::Relaxed) > before);
-    assert!(
-        capture.receiver.try_recv().is_err(),
-        "expired task must not be sent"
+    assert_eq!(
+        capture.receiver.try_recv().unwrap().request["method"],
+        "session.send"
     );
 }
 
@@ -3069,6 +3388,29 @@ fn runner_notices_distinguishes_queued_submission_from_delivered_notice() {
         ),
         Outcome::Accepted
     ));
+}
+
+/// A receipt can also say that the notice is not delivered yet. Taking it for
+/// a delivery ends the notice while the runner may still lose it.
+#[test]
+fn runner_notices_follow_a_receipt_that_is_not_a_delivery() {
+    for receipt_semantics in [true, false] {
+        let outcome = |receipt: &str| {
+            decode_send_reply(
+                &serde_json::to_vec(&json!({"result":{
+                    "state":"active", "run_id":"run-1", "delivered":{"as":receipt, "ref":"row-1"},
+                }}))
+                .unwrap(),
+                receipt_semantics,
+            )
+        };
+        for waiting in ["pending", "a_later_word"] {
+            assert!(matches!(outcome(waiting), Outcome::Pending), "{waiting}");
+        }
+        for last in ["step", "turn", "unknown"] {
+            assert!(matches!(outcome(last), Outcome::Accepted), "{last}");
+        }
+    }
 }
 
 #[test]
@@ -3970,7 +4312,7 @@ fn runner_notices_optional_members_are_gated_and_task_choice_is_frozen() {
             "notice":true,"delivery":["tool_result","steer"]});
         // A new send can use a capability that the first reminder could not confirm.
         expected["dedupe_key"] = json!(format!("aft:bash-task:{}", task.task));
-        expected["expires_at_ms"] = json!(task.finished + MAX_AGE_MS);
+        expected["expires_at_ms"] = json!(task.finished + MAX_ACCOUNT_AGE_MS);
         assert_eq!(
             completion.request,
             json!({"method":"session.send","params":expected})

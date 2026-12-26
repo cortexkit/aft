@@ -500,6 +500,7 @@ mod tests {
                     stderr: &output,
                     exit: output.as_raw_fd(),
                     failure: output.as_raw_fd(),
+                    channel: None,
                 },
             )
             .unwrap()

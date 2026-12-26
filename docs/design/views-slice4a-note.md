@@ -90,11 +90,14 @@ cannot pass an acquisition when the public metric is missing or false.
 
 ## Pins, identity and strict fallback
 
-`AFT_VIEWS_BASE_REF_PROTOTYPE=1` is honored only when the effective storage root
-contains `views-harness.marker`. The harness writes that marker into its own
-isolated storage and forwards exactly this variable. An invalid selection is
-ignored with one warning per process. There is no configuration key; ordinary
-views-on defaults never construct a reference.
+The `AFT_VIEWS_BASE_REF_PROTOTYPE=1` measurement arm is historical. To reproduce
+it, use the harness at revision `1a5084698de12bf74350464a4213b646a57866fb`
+with `target/release/aft` and `target/release/examples/views_perf_daemon` built
+from that same revision. The old harness wrote `views-harness.marker` into
+isolated storage and forwarded the variable; the binary honored the opt-in only
+with the marker present. An invalid selection logged one warning per process.
+There was no configuration key, and ordinary views-on defaults did not
+construct a reference.
 
 The in-process base has compatible storage/family/semantic-producer identity
 and a fully ready immutable manifest. An adopter walks current membership and

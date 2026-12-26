@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::super::scan::scan_with_project_root;
-use super::{scan, Active, Place, Reason, Report, Shell, MAX_ENTRIES};
+use super::{quietly, scan, unreadable_part_of, Active, Place, Reason, Report, Shell, MAX_ENTRIES};
 use crate::access_policy::AccessOperation::{self, Read, Write};
 
 const TIME: Duration = Duration::from_secs(60);
@@ -130,6 +130,26 @@ const LINES: &[&str] = &[
     "cp ../archive/$X .",
     "echo `rm \\$x`",
 ];
+
+#[test]
+fn a_scan_that_asks_names_the_first_part_it_cannot_read() {
+    let world = world();
+    let read = |line: &str| scan_with_project_root(line, &world.project, &world.project);
+    for (line, expected) in [
+        ("ls src && cat notes.txt", None),
+        ("ls; cat \"$FILE\"", Some("\"$FILE\"")),
+        ("ls; $TOOL x; $OTHER y", Some("$TOOL x")),
+        ("eval \"$CMD\" && git stash", Some("eval \"$CMD\"")),
+        // The syntax is wrong, so no single part is to blame.
+        ("if [ -f x ]; then", None),
+    ] {
+        let (_, part) = unreadable_part_of(|| read(line));
+        assert_eq!(part.as_deref(), expected, "{line}");
+    }
+    // A reading for another purpose doesn't count.
+    let (_, quiet) = unreadable_part_of(|| quietly(|| read("cat \"$FILE\"")));
+    assert_eq!(quiet, None);
+}
 
 #[test]
 fn a_report_changes_no_decision() {
@@ -464,3 +484,73 @@ fn powershell_lines_are_read_as_powershell() {
 
 mod commands;
 mod known_starts;
+
+#[test]
+fn partly_read_of_marks_only_what_the_scan_reports_unreadable() {
+    let world = world();
+    std::fs::write(world.project.join("build.sh"), "echo hi").unwrap();
+    for (line, expected) in [
+        // Ordinary commands and words/patterns the scanner's scan models.
+        ("git commit -m 'fix: x'", false),
+        ("cargo test mod::test", false),
+        ("curl -o out https://example.com/x", false),
+        ("git push origin HEAD:main", false),
+        ("git checkout HEAD~1", false),
+        ("ls src", false),
+        ("ls *.rs", false),
+        ("python3 -c 'print(1)'", false),
+        ("bash ./build.sh", false),
+        ("cd src && ls", false),
+        ("echo hello", false),
+        ("cat notes.txt", false),
+        ("bash -c 'echo hi'", false),
+        // Bare redirects are read; they only lack an always-pattern.
+        ("> notes.txt", false),
+        // Parts the scanner itself reports as unreadable.
+        ("docker build -t app:latest .", true),
+        ("cat \"$FILE\"", true),
+        ("eval \"$CMD\"", true),
+        ("cd \"$DIR\"; make test", true),
+        ("alias ll='ls -l'; ll src", true),
+        ("strace git stash", true),
+        ("sh -c \"$CMD\"", true),
+        ("echo sample '", true),
+        ("if [ -f x ]; then", true),
+    ] {
+        let partly = super::partly_read_of(
+            line,
+            &world.project,
+            &world.project,
+            Some(Shell::Posix),
+            TIME,
+        );
+        assert_eq!(partly, expected, "{line}");
+        // Running it changes neither the asks nor the report.
+        let asks = scan_with_project_root(line, &world.project, &world.project);
+        let plain = scan_with_project_root(line, &world.project, &world.project);
+        assert_eq!(format!("{asks:?}"), format!("{plain:?}"), "{line}");
+        let report = world.report(line);
+        let again = world.report(line);
+        assert_eq!(report.unreadable, again.unreadable, "{line}");
+    }
+    assert!(super::COLLECTOR.with(|slot| slot.borrow().is_none()));
+    assert!(super::DEADLINE.with(|slot| slot.get().is_none()));
+
+    for (line, expected) in [
+        ("Get-Date", false),
+        ("Write-Output hello", false),
+        ("Get-Content README.md", false),
+        ("Get-Content $file", true),
+        ("Invoke-Expression $cmd", true),
+        ("pwsh -c $cmd", true),
+    ] {
+        let partly = super::partly_read_of(
+            line,
+            &world.project,
+            &world.project,
+            Some(Shell::PowerShell),
+            TIME,
+        );
+        assert_eq!(partly, expected, "{line}");
+    }
+}

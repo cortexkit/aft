@@ -309,6 +309,7 @@ pub(crate) fn collect_facts_with_cache(
     let mut facts = Vec::with_capacity(files.len());
     let mut stamps = BTreeMap::new();
     let progress = crate::tool_progress::FileProgress::current();
+    let _work = aft_base::call_places::project_work(&project_root).enter();
 
     for (idx, path) in files.iter().enumerate() {
         if crate::inspect::scanners::source_text::graph_source_excluded(&project_root, path) {
@@ -383,6 +384,55 @@ pub(crate) fn analyze_collected_facts(
     }
 }
 
+/// The collected facts without any cross-file work: no import is resolved and
+/// no export is judged, so `files` and `edges` stay empty. For a scan that only
+/// stores each file's facts, because the project's answer is worked out later
+/// from every file's stored facts.
+pub(crate) fn unanalyzed_facts(collected: CollectedFacts) -> OxcEngineResult {
+    #[cfg(test)]
+    run_facts_read_hook();
+    let CollectedFacts {
+        project_root: _,
+        mut facts,
+        cache_stats,
+        mut errors,
+        skipped_outside_root,
+        stamps,
+    } = collected;
+    number_files_and_report_parse_errors(&mut facts, &mut errors);
+    OxcEngineResult {
+        files: Vec::new(),
+        resolver_config_inputs: Vec::new(),
+        resolver_config_fingerprint: String::new(),
+        edges: Vec::new(),
+        stats: OxcEngineStats {
+            files: facts.len(),
+            cache_hits: cache_stats.hits,
+            cache_misses: cache_stats.misses,
+            ..OxcEngineStats::default()
+        },
+        facts,
+        errors,
+        skipped_outside_root,
+        stamps,
+    }
+}
+
+/// Preserve dense FileId indexing when unreadable files were skipped or facts
+/// were reconstructed from contribution records, and report the files that did
+/// not parse.
+fn number_files_and_report_parse_errors(facts: &mut [FileFacts], errors: &mut Vec<OxcEngineError>) {
+    for (idx, fact) in facts.iter_mut().enumerate() {
+        fact.file_id = FileId(idx);
+        if let Some(parse_error) = &fact.parse_error {
+            errors.push(OxcEngineError {
+                file: fact.path.clone(),
+                message: format!("parse: {parse_error}"),
+            });
+        }
+    }
+}
+
 pub(crate) fn analyze_file_facts(
     project_root: &Path,
     facts: Vec<FileFacts>,
@@ -411,9 +461,20 @@ thread_local! {
     /// `analyze_file_facts` calls made on this thread.
     pub(crate) static ANALYZE_FILE_FACTS_CALLS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
-    /// Runs once on this thread when cross-file analysis starts.
-    pub(crate) static CROSS_FILE_ANALYSIS_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    /// The number of files in each cross-file analysis made on this thread.
+    pub(crate) static CROSS_FILE_ANALYSES: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Runs once on this thread, after a scan has read its files' facts and
+    /// before anything is done with them.
+    pub(crate) static FACTS_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_facts_read_hook() {
+    if let Some(hook) = FACTS_READ_HOOK.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
 }
 
 fn analyze_preparsed_facts(
@@ -425,20 +486,11 @@ fn analyze_preparsed_facts(
     skipped_outside_root: Vec<PathBuf>,
 ) -> OxcEngineResult {
     #[cfg(test)]
-    if let Some(hook) = CROSS_FILE_ANALYSIS_HOOK.with(|hook| hook.borrow_mut().take()) {
-        hook();
+    {
+        run_facts_read_hook();
+        CROSS_FILE_ANALYSES.with(|analyses| analyses.borrow_mut().push(facts.len()));
     }
-    // Preserve dense FileId indexing when unreadable files were skipped or facts
-    // were reconstructed from contribution records.
-    for (idx, fact) in facts.iter_mut().enumerate() {
-        fact.file_id = FileId(idx);
-        if let Some(parse_error) = &fact.parse_error {
-            errors.push(OxcEngineError {
-                file: fact.path.clone(),
-                message: format!("parse: {parse_error}"),
-            });
-        }
-    }
+    number_files_and_report_parse_errors(&mut facts, &mut errors);
     let resolved_files = facts
         .iter()
         .map(|fact| fact.path.clone())

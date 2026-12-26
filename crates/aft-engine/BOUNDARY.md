@@ -18,15 +18,23 @@ Local-secret output masks are shared by the shell registries under one `App`.
 The engine gives daemon startup an existing database handle for card recovery
 only when there may be pending cards. Card recovery, approval and process
 launch remain with their respective owners.
-`aft-compress` owns shell output compression and the filter registry. `aft-index`
-owns the list-envelope surface registry and adapters, query classification
+`aft-compress` owns shell output compression, the filter registry and the
+list-envelope adapter for bash output (`bash_list_surface`). `aft-index`
+owns the list-envelope surface registry and the other adapters, query classification
 (`query_shape`), and ONNX Runtime library pinning (`ort_pin`). `aft-net` owns
 `url_fetch`, `secret`, and `secret_proxy`. `aft-github` owns the worker-jail
 canary (`worker_jail_canary`). The engine re-exports these modules to preserve
 their public import paths; workspace callers use the owning crates directly.
-`aft-inspect` owns process-group supervision (`process`). The engine's existing
+`aft-base` owns process-group supervision (`process`). The engine's existing
 `bash_background::process` path exposes the shell module, which re-exports
-the shared process helpers from `aft-inspect`.
+the shared process helpers from `aft-base`.
+
+`aft-shell`'s library depends on neither `aft-index` nor `aft-inspect`, so the
+three compile side by side. Reports of changed files need the project's file
+watcher, which `aft-index` owns. The engine implements two shell interfaces with
+the watcher's own functions: `bash_changed_files::WatcherRules` (which paths and
+event kinds count) and `bash_changed_files::WatcherFlush` (waiting until the
+watcher caught up). A journal event and a capture can't be made without them.
 
 The engine owns `engram_catalog`, which describes the storage root for ENGRAM
 backup. Harness folder labels come from `aft-base::harness`, where cache

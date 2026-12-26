@@ -408,6 +408,7 @@ pub struct PendingResponse {
     pub on_shutdown: Option<PendingResponseShutdown>,
     poll_interval: Option<std::time::Duration>,
     admitted_config: Option<std::sync::Arc<crate::config::Config>>,
+    holds_validation_barrier: bool,
 }
 
 impl PendingResponse {
@@ -428,6 +429,7 @@ impl PendingResponse {
             on_shutdown: None,
             poll_interval: Some(std::time::Duration::from_millis(100)),
             admitted_config: None,
+            holds_validation_barrier: false,
         }
     }
 
@@ -456,6 +458,7 @@ impl PendingResponse {
             on_shutdown: None,
             poll_interval,
             admitted_config: None,
+            holds_validation_barrier: false,
         }
     }
 
@@ -473,6 +476,16 @@ impl PendingResponse {
     pub fn with_shutdown(mut self, on_shutdown: PendingResponseShutdown) -> Self {
         self.on_shutdown = Some(on_shutdown);
         self
+    }
+
+    /// Keep later standalone writes queued until this edit's checker finishes.
+    pub fn with_validation_barrier(mut self) -> Self {
+        self.holds_validation_barrier = true;
+        self
+    }
+
+    pub fn holds_validation_barrier(&self) -> bool {
+        self.holds_validation_barrier
     }
 
     /// A channel-backed request may also need an independent overall deadline.
@@ -1485,7 +1498,11 @@ fn callgraph_pending_notice(response: &Response) -> Option<String> {
 }
 
 pub fn attach_watcher_query_gap(response: &mut Response, pending: bool) {
-    if !pending || !response.success || response.notices.side_copy_callgraph {
+    if !pending
+        || !response.success
+        || response.notices.side_copy_callgraph
+        || response.notices.read_from_disk
+    {
         return;
     }
     if let Some(data) = response.data.as_object_mut() {

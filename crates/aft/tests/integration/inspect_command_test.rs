@@ -1315,56 +1315,6 @@ fn inspect_command_ignores_retired_tier2_deadline_overrides() {
 }
 
 #[test]
-#[ignore = "watcher force-path bookkeeping is retired from the blocking inspect path"]
-fn inspect_command_direct_forced_path_catches_mtime_preserved_same_size_edit() {
-    let (_temp_dir, root) = fixture_project();
-    let source = write_file(&root, "src/export.ts", "export function one() {}\n");
-    let fixed_mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
-    filetime::set_file_mtime(&source, fixed_mtime).expect("set fixed mtime");
-    let ctx = configured_context(&root);
-    let snapshot = InspectSnapshot::new(
-        root.clone(),
-        ctx.inspect_dir(),
-        ctx.config(),
-        ctx.symbol_cache(),
-    );
-    let initial = ctx.inspect_manager().tier2_run_with_reuse_result(
-        snapshot,
-        InspectCategory::UnusedExports,
-        None,
-    );
-    assert!(
-        initial.outcome.is_ok(),
-        "initial unused_exports scan: {initial:?}"
-    );
-
-    fs::write(&source, "export function two() {}\n").expect("same-size mutate");
-    filetime::set_file_mtime(&source, fixed_mtime).expect("restore mtime");
-    ctx.add_pending_tier2_paths([source.clone()]);
-
-    let response = inspect(
-        &ctx,
-        json!({
-            "id": "inspect-mtime-preserved-direct-fresh",
-            "command": "inspect",
-        }),
-    );
-
-    assert_eq!(response["success"], true, "inspect failed: {response:#}");
-    let top = response["summary"]["unused_exports"]["top"]
-        .as_array()
-        .expect("unused exports top");
-    assert!(
-        top.iter().any(|item| item["symbol"] == "two"),
-        "direct inspect must reflect the mtime-preserved content edit: {response:#}"
-    );
-    assert!(
-        !top.iter().any(|item| item["symbol"] == "one"),
-        "direct inspect must not reuse the stat-fresh stale contribution: {response:#}"
-    );
-}
-
-#[test]
 fn inspect_command_tier2_aggregate_hash_mismatch_is_cache_miss() {
     let (_temp_dir, root) = fixture_project();
     let file = write_file(&root, "src/foo.ts", duplicate_fixture_source());
@@ -2343,7 +2293,7 @@ fn rust_worker_inspect_is_partial_and_never_invokes_cargo_on_path() {
     );
 }
 
-#[path = "inspect_command_test/slot_reuse.rs"]
+mod server_start_callers;
 mod slot_reuse;
 #[path = "inspect_command_test/worker_capacity.rs"]
 mod worker_capacity;
@@ -2579,11 +2529,11 @@ fn rust_inspect_explicit_cargo_deadline_is_partial_and_kills_the_check() {
     // process a moment later; a loaded runner can take longer than one check.
     // A check that was never signalled stays alive for its full 30 s sleep.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while aft_inspect::process::is_process_alive(pid) && std::time::Instant::now() < deadline {
+    while aft_base::process::is_process_alive(pid) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(
-        !aft_inspect::process::is_process_alive(pid),
+        !aft_base::process::is_process_alive(pid),
         "timed-out check must be terminated"
     );
     ctx.lsp().shutdown_all();

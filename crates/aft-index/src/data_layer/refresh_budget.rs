@@ -81,16 +81,20 @@ pub(crate) enum Stage {
     Dispatch,
     /// Files whose method-call sites are resolved again (pass 4).
     Sites,
+    /// Files whose method rows are worked out again, before the sites that
+    /// read them are known.
+    Rows,
 }
 
 impl Stage {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Changed,
         Self::MethodReaders,
         Self::Rebind,
         Self::Resolve,
         Self::Dispatch,
         Self::Sites,
+        Self::Rows,
     ];
 
     fn name(self) -> &'static str {
@@ -101,13 +105,14 @@ impl Stage {
             Self::Resolve => "resolve",
             Self::Dispatch => "dispatch",
             Self::Sites => "sites",
+            Self::Rows => "rows",
         }
     }
 
     /// Whether the stage's files only get their method-call sites resolved
-    /// again.
+    /// again, or their method rows, which is less work still.
     fn sites_only(self) -> bool {
-        matches!(self, Self::MethodReaders | Self::Sites)
+        matches!(self, Self::MethodReaders | Self::Sites | Self::Rows)
     }
 }
 

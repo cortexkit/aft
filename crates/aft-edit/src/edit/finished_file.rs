@@ -2,6 +2,7 @@
 //! open, on Windows. The edit tools write their own temporary file; a caller
 //! that received a file, and recorded where it put it, brings one along.
 
+use aft_base::held_entry::HeldEntry;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -75,7 +76,7 @@ pub fn put_over(destination: &Path, finished: &Path) -> io::Result<Put> {
     }
     let mut source = File::open(finished)?;
     super::write_source_in_place(
-        destination,
+        &HeldEntry::of(destination)?,
         &original,
         &[],
         &mut |file, _| {
@@ -84,6 +85,7 @@ pub fn put_over(destination: &Path, finished: &Path) -> io::Result<Put> {
         },
         Vec::new(),
         None,
+        &super::expects_nothing,
     )
     // The rename's error names the cause: another program holds the file.
     .map_err(|error| if is_held(&error) { held } else { error })?;

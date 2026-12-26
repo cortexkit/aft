@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{canonicalize_key, hash_session, is_loadable_backup_path, BackupStore};
+use super::{canonicalize_key, hash_session, is_loadable_backup_path, BackupEntry, BackupStore};
 use crate::db::DbMutex;
 
 /// Management operation name for the purge request.
@@ -133,17 +133,17 @@ pub enum SavedPathMatch {
 ///
 /// A location resolves every parent directory through symlinks but keeps the
 /// final component as written: a symlink is its own entry, distinct from the
-/// file it points at, so purging the link never purges its target's copies.
+/// file it points at. `aft_safety` can also select the file the link leads to.
 #[derive(Debug, Clone)]
 pub struct PurgeTarget {
     /// The path as the caller gave it.
     given: PathBuf,
     /// The path's location: parents resolved, final component kept.
     location: PathBuf,
-    /// A final symlink is only the link entry, just as it is for undo and
-    /// checkpoint restore. Saved copies of its target or of paths beneath
-    /// the link require a separate purge naming their own location.
+    /// A final symlink selects entries, not a subtree.
     entry_only: bool,
+    /// The separately authorized file reached through a final symlink, if any.
+    linked_file: Option<PathBuf>,
     /// For an existing non-directory, its file name. A saved path with any
     /// other final name can be neither the purged file nor under it.
     existing_file_name: Option<std::ffi::OsString>,
@@ -165,8 +165,16 @@ impl PurgeTarget {
             given: path.to_path_buf(),
             location,
             entry_only,
+            linked_file: None,
             existing_file_name,
         }
+    }
+
+    /// Include the saved copies of a file reached through this link. Its exact
+    /// location is matched, even if the file no longer exists.
+    pub fn with_linked_file(mut self, file: &Path) -> Self {
+        self.linked_file = Some(canonicalize_key(file));
+        self
     }
 
     /// How `saved` relates to this target. `recorded_resolved` is true for
@@ -183,11 +191,18 @@ impl PurgeTarget {
     /// because that parent may have been a symlink to anywhere.
     pub fn classify(&self, saved: &Path, recorded_resolved: bool) -> SavedPathMatch {
         if self.entry_only {
-            return if saved == self.given
-                || saved == self.location
-                || (!recorded_resolved && canonicalize_key(saved) == self.location)
-            {
+            let file = self.linked_file.as_deref();
+            let matches =
+                |path: &Path| path == self.given || path == self.location || Some(path) == file;
+            return if matches(saved) || (!recorded_resolved && matches(&canonicalize_key(saved))) {
                 SavedPathMatch::Selected
+            } else if !recorded_resolved
+                && file.is_some_and(|file| file.file_name() == saved.file_name())
+                && !saved
+                    .parent()
+                    .is_some_and(|parent| std::fs::canonicalize(parent).is_ok())
+            {
+                SavedPathMatch::Unknown
             } else {
                 SavedPathMatch::Unrelated
             };
@@ -344,18 +359,19 @@ pub fn purge_backups(
     db: Option<Arc<DbMutex>>,
     live_stores: &[LiveStore<'_>],
 ) -> PurgeReport {
-    purge_backups_inner(request, db, live_stores, true, true)
+    let path_filter = request.path.as_deref().map(PurgeTarget::new);
+    purge_backups_inner(request, db, live_stores, path_filter.as_ref(), true, true)
 }
 
 fn purge_backups_inner(
     request: &PurgeRequest,
     db: Option<Arc<DbMutex>>,
     live_stores: &[LiveStore<'_>],
+    path_filter: Option<&PurgeTarget>,
     include_agent: bool,
     operator: bool,
 ) -> PurgeReport {
     let storage_dir = request.storage_dir.as_path();
-    let path_filter = request.path.as_deref().map(PurgeTarget::new);
     let mut report = PurgeReport {
         dry_run: request.dry_run,
         storage_dir: storage_dir.display().to_string(),
@@ -442,13 +458,7 @@ fn purge_backups_inner(
 
         let gated_agent = session.filter(|_| operator && is_agent && !request.dry_run);
         let collect = |examined: &mut PurgeExamined| {
-            collect_candidates(
-                &working,
-                &namespace_stores,
-                session,
-                path_filter.as_ref(),
-                examined,
-            )
+            collect_candidates(&working, &namespace_stores, session, path_filter, examined)
         };
         let skipped = report.examined.skipped;
         let discover_first = gated_agent.is_some() && path_filter.is_some();
@@ -482,18 +492,13 @@ fn purge_backups_inner(
             );
         }
 
+        let mut purged = BTreeSet::new();
         for (session, key) in candidates {
-            // Store mutexes first, then the disk lock: the order every store
-            // uses for its own reads and writes.
-            let mut guards = Vec::new();
-            if !request.dry_run {
-                for store in &namespace_stores {
-                    let guard = store.lock();
-                    if guard.uses_namespace(storage_dir, namespace.as_deref()) {
-                        guards.push(guard);
-                    }
-                }
-            }
+            let mut guards = if request.dry_run {
+                Vec::new()
+            } else {
+                lock_namespace_stores(&namespace_stores, storage_dir, namespace.as_deref())
+            };
             let _disk_lock = if request.dry_run {
                 None
             } else {
@@ -550,9 +555,11 @@ fn purge_backups_inner(
                         removed.add(&session, &measure);
                         report.removed_paths.push(key.display().to_string());
                     }
+                    purged.insert((session, key));
                 }
                 Err(failure) => {
                     if failure.hidden {
+                        purged.insert((session.clone(), key.clone()));
                         // Undo can no longer see the stack, so cached copies
                         // must go too or they would outlive it.
                         for guard in guards.iter_mut() {
@@ -569,12 +576,116 @@ fn purge_backups_inner(
                 }
             }
         }
+        drop_steps_of_moves_from(
+            &purged,
+            &mut working,
+            &namespace_stores,
+            storage_dir,
+            namespace.as_deref(),
+        );
+        if !request.dry_run {
+            let sessions: BTreeSet<_> = purged
+                .iter()
+                .map(|(session, _)| session.as_str())
+                .chain(session)
+                .collect();
+            for session in sessions {
+                working.forget_skips(session, |skip| {
+                    key_matches(&skip.path, path_filter)
+                        || purged
+                            .iter()
+                            .any(|(owner, key)| owner == session && *key == skip.path)
+                });
+            }
+        }
     }
 
     report.matched = matched.finish();
     report.removed = removed.finish();
     report.live_stores = live_store_count.len();
     report
+}
+
+/// Lock the live stores that still show this namespace. Always take them
+/// before a stack's disk lock: every store uses this order for its own reads
+/// and writes.
+fn lock_namespace_stores<'a>(
+    stores: &[LiveStore<'a>],
+    storage_dir: &Path,
+    namespace: Option<&str>,
+) -> Vec<parking_lot::MutexGuard<'a, BackupStore>> {
+    stores
+        .iter()
+        .map(|store| store.lock())
+        .filter(|guard| guard.uses_namespace(storage_dir, namespace))
+        .collect()
+}
+
+/// Whether undoing `entry` only deletes a file that was moved from a path whose
+/// history is in `purged`. A step that also puts an older file back is kept.
+fn moved_from_purged(
+    purged: &BTreeSet<(String, PathBuf)>,
+    session: &str,
+    entry: &BackupEntry,
+) -> bool {
+    entry.kind == super::BackupEntryKind::Tombstone
+        && super::moves::moved_from(entry)
+            .is_some_and(|source| purged.contains(&(session.to_owned(), source.clone())))
+}
+
+/// Undo can no longer bring back a moved file once the history of its old path
+/// is purged. Drop the steps that would then only delete it at its new path. A
+/// step that can't be dropped here is still safe: undo finds that the source's
+/// backup is gone and keeps a copy of the file (`deletes_the_only_copy`).
+fn drop_steps_of_moves_from(
+    purged: &BTreeSet<(String, PathBuf)>,
+    working: &mut BackupStore,
+    stores: &[LiveStore<'_>],
+    storage_dir: &Path,
+    namespace: Option<&str>,
+) {
+    let sessions: BTreeSet<&str> = purged.iter().map(|(session, _)| session.as_str()).collect();
+    for session in sessions {
+        let examined = &mut PurgeExamined::default();
+        for (_, key) in collect_candidates(working, stores, Some(session), None, examined) {
+            let mut guards = lock_namespace_stores(stores, storage_dir, namespace);
+            let dropped = working
+                .acquire_stack_disk_lock(session, &key)
+                .map_err(|error| error.to_string())
+                .and_then(|_disk_lock| {
+                    let mut stack = working
+                        .read_stack_from_disk_unlocked(session, &key)?
+                        .unwrap_or_default();
+                    let before = stack.len();
+                    stack.retain(|entry| !moved_from_purged(purged, session, entry));
+                    if stack.len() == before {
+                        return Ok(false);
+                    }
+                    if stack.is_empty() {
+                        working
+                            .purge_stack_locked(session, &key)
+                            .map_err(|failure| failure.message)?;
+                    } else {
+                        working
+                            .write_snapshot_to_disk_locked(session, &key, &stack)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(true)
+                });
+            match dropped {
+                Ok(false) => {}
+                Ok(true) => {
+                    for guard in &mut guards {
+                        guard.evict_purged_stack(session, &key);
+                    }
+                }
+                Err(error) => crate::slog_warn!(
+                    "undo step of a move to {} not dropped after its source was purged: {error}",
+                    key.display()
+                ),
+            }
+        }
+    }
 }
 
 // An authenticated import can create history before the first route write
@@ -695,7 +806,7 @@ pub fn purge_as_owner(
     Ok(purge_backups(&request, db, live_stores))
 }
 
-/// Remove one session's undo stacks at or under `path`, for the agent-facing
+/// Remove one session's undo stacks selected by `target`, for the agent-facing
 /// `aft_safety` purge op.
 ///
 /// Only `session` is matched, in every harness namespace of the store's
@@ -707,7 +818,7 @@ pub fn purge_as_owner(
 pub fn purge_session_path(
     store: &parking_lot::Mutex<BackupStore>,
     session: &str,
-    path: &Path,
+    target: &PurgeTarget,
     resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Result<PurgeReport, String> {
     let resolved =
@@ -721,10 +832,10 @@ pub fn purge_session_path(
         )
     };
     let Some(storage_dir) = storage_dir else {
-        return Ok(purge_session_path_in_memory(store, session, path));
+        return Ok(purge_session_path_in_memory(store, session, target));
     };
     let request = PurgeRequest {
-        path: Some(path.to_path_buf()),
+        path: Some(target.given.clone()),
         session: Some(session.to_string()),
         harness: resolved.as_ref().map(|ns| ns.segment.clone()),
         dry_run: false,
@@ -736,6 +847,7 @@ pub fn purge_session_path(
         &request,
         db,
         &[store],
+        Some(target),
         resolved
             .as_ref()
             .is_some_and(|ns| ns.segment == super::namespace::AGENT_SEGMENT),
@@ -748,17 +860,13 @@ pub fn purge_session_path(
 fn purge_session_path_in_memory(
     store: &parking_lot::Mutex<BackupStore>,
     session: &str,
-    path: &Path,
+    target: &PurgeTarget,
 ) -> PurgeReport {
-    let target = PurgeTarget::new(path);
     let mut guard = store.lock();
-    let keys = guard
-        .in_memory_stack_keys()
-        .into_iter()
-        .filter(|(owner, key)| owner == session && key_matches(key, Some(&target)))
-        .collect::<Vec<_>>();
+    let keys = in_memory_candidates(&guard, session, target);
     let mut removed = TotalsBuilder::default();
     let mut removed_paths = Vec::new();
+    let mut purged = BTreeSet::new();
     for (owner, key) in keys {
         let measure = StackMeasure {
             entries: guard.in_memory_entry_count(&owner, &key),
@@ -767,6 +875,13 @@ fn purge_session_path_in_memory(
         guard.evict_purged_stack(&owner, &key);
         removed.add(&owner, &measure);
         removed_paths.push(key.display().to_string());
+        purged.insert((owner, key));
+    }
+    if let Some(files) = guard.entries.get_mut(session) {
+        files.retain(|_, stack| {
+            stack.retain(|entry| !moved_from_purged(&purged, session, entry));
+            !stack.is_empty()
+        });
     }
     let removed = removed.finish();
     PurgeReport {
@@ -779,14 +894,14 @@ fn purge_session_path_in_memory(
     }
 }
 
-/// The keys of one session's undo stacks at or under `path`: what
+/// The keys of one session's undo stacks selected by `target`: what
 /// [`purge_session_path`] would remove, found the same way and with the same
 /// database rules, without changing anything. Plugins ask permission for
 /// each of these before they run the purge.
 pub fn session_path_keys(
     store: &parking_lot::Mutex<BackupStore>,
     session: &str,
-    path: &Path,
+    target: &PurgeTarget,
     resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Vec<PathBuf> {
     let Ok(resolved) = super::namespace::selected_request_namespace(session) else {
@@ -800,13 +915,9 @@ pub fn session_path_keys(
             guard.db_pool.read().ok().and_then(|slot| slot.clone()),
         )
     };
-    let target = PurgeTarget::new(path);
     let Some(storage_dir) = storage_dir else {
-        return store
-            .lock()
-            .in_memory_stack_keys()
+        return in_memory_candidates(&store.lock(), session, target)
             .into_iter()
-            .filter(|(owner, key)| owner == session && key_matches(key, Some(&target)))
             .map(|(_, key)| key)
             .collect();
     };
@@ -834,7 +945,7 @@ pub fn session_path_keys(
             &working,
             &live_stores,
             Some(session),
-            Some(&target),
+            Some(target),
             &mut examined,
         );
         keys.extend(candidates.into_iter().map(|(_, key)| key));
@@ -903,6 +1014,74 @@ fn key_matches(key: &Path, path_filter: Option<&PurgeTarget>) -> bool {
     path_filter.is_none_or(|target| target.selects(key, true))
 }
 
+/// The undo stacks that a purge selects, collected one by one.
+///
+/// A change of only the case of a file's name is saved under the old name, and
+/// undo by the new name finds it there. So a purge by the new name also has to
+/// select the old name's stack, and that of the name before it.
+struct Candidates<'a> {
+    path_filter: Option<&'a PurgeTarget>,
+    selected: BTreeSet<(String, PathBuf)>,
+    /// Stacks that the filter doesn't select by their own name, each with the
+    /// names that its steps gave the file.
+    renamed: Vec<((String, PathBuf), Vec<PathBuf>)>,
+}
+
+impl<'a> Candidates<'a> {
+    fn new(path_filter: Option<&'a PurgeTarget>) -> Self {
+        Self {
+            path_filter,
+            selected: BTreeSet::new(),
+            renamed: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, session: String, key: PathBuf, new_names: Vec<PathBuf>) {
+        if key_matches(&key, self.path_filter) {
+            self.selected.insert((session, key));
+        } else if !new_names.is_empty() {
+            self.renamed.push(((session, key), new_names));
+        }
+    }
+
+    fn finish(mut self) -> BTreeSet<(String, PathBuf)> {
+        loop {
+            let (found, rest): (Vec<_>, Vec<_>) =
+                self.renamed.into_iter().partition(|((session, _), names)| {
+                    names.iter().any(|name| {
+                        key_matches(name, self.path_filter)
+                            || self
+                                .selected
+                                .iter()
+                                .any(|(owner, key)| owner == session && key == name)
+                    })
+                });
+            if found.is_empty() {
+                return self.selected;
+            }
+            self.selected
+                .extend(found.into_iter().map(|(stack, _)| stack));
+            self.renamed = rest;
+        }
+    }
+}
+
+/// The stacks that `target` selects in a store that keeps them only in memory.
+fn in_memory_candidates(
+    store: &BackupStore,
+    session: &str,
+    target: &PurgeTarget,
+) -> BTreeSet<(String, PathBuf)> {
+    let mut candidates = Candidates::new(Some(target));
+    for (owner, key) in store.in_memory_stack_keys() {
+        if owner == session {
+            let new_names = store.in_memory_new_names(&owner, &key);
+            candidates.add(owner, key, new_names);
+        }
+    }
+    candidates.finish()
+}
+
 fn note_skipped(examined: &mut PurgeExamined, what: String) {
     examined.skipped += 1;
     if examined.skipped_samples.len() < SAMPLE_LIMIT {
@@ -948,7 +1127,7 @@ fn namespaces(
 }
 
 /// Every `(session, key)` in one namespace that matches the filters, from disk,
-/// database rows, and live caches.
+/// database rows, and live caches. See [`Candidates`] for older names of a file.
 fn collect_candidates(
     working: &BackupStore,
     live_stores: &[LiveStore<'_>],
@@ -956,7 +1135,7 @@ fn collect_candidates(
     path_filter: Option<&PurgeTarget>,
     examined: &mut PurgeExamined,
 ) -> BTreeSet<(String, PathBuf)> {
-    let mut candidates = BTreeSet::new();
+    let mut candidates = Candidates::new(path_filter);
 
     if let Some(backups_dir) = working.backups_dir().filter(|dir| dir.is_dir()) {
         let session_dirs: Vec<(PathBuf, Option<String>)> = match session_filter {
@@ -999,7 +1178,7 @@ fn collect_candidates(
                 if !path_dir.is_dir() || path_dir.file_name().is_some_and(|name| name == ".locks") {
                     continue;
                 }
-                let Some(key) = recorded_key(&path_dir) else {
+                let Some((key, new_names)) = recorded_names(&path_dir) else {
                     note_skipped(
                         examined,
                         format!("{}: no readable meta.json", path_dir.display()),
@@ -1008,9 +1187,7 @@ fn collect_candidates(
                 };
                 examined.disk_stacks += 1;
                 crate::tool_progress::report();
-                if key_matches(&key, path_filter) {
-                    candidates.insert((session.clone(), key));
-                }
+                candidates.add(session.clone(), key, new_names);
             }
         }
     }
@@ -1033,26 +1210,25 @@ fn collect_candidates(
             }
             examined.db_stacks += 1;
             crate::tool_progress::report();
-            if key_matches(&key, path_filter) {
-                candidates.insert((stack.session_id, key));
-            }
+            // The rows don't hold new names; the history's index file does.
+            candidates.add(stack.session_id, key, Vec::new());
         }
     }
 
     for store in live_stores {
-        for (session, key) in store.lock().in_memory_stack_keys() {
+        let store = store.lock();
+        for (session, key) in store.in_memory_stack_keys() {
             if session_filter.is_some_and(|filter| filter != session) {
                 continue;
             }
             examined.memory_stacks += 1;
             crate::tool_progress::report();
-            if key_matches(&key, path_filter) {
-                candidates.insert((session, key));
-            }
+            let new_names = store.in_memory_new_names(&session, &key);
+            candidates.add(session, key, new_names);
         }
     }
 
-    candidates
+    candidates.finish()
 }
 
 fn session_id_from_marker(session_dir: &Path) -> Option<String> {
@@ -1065,11 +1241,25 @@ fn session_id_from_marker(session_dir: &Path) -> Option<String> {
     (hash_session(&session) == dir_name).then_some(session)
 }
 
-fn recorded_key(path_dir: &Path) -> Option<PathBuf> {
+pub(super) fn recorded_key(path_dir: &Path) -> Option<PathBuf> {
+    recorded_names(path_dir).map(|(key, _)| key)
+}
+
+/// The path that the stack in `path_dir` belongs to, and the names that its
+/// steps gave the file by changing only their case.
+fn recorded_names(path_dir: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
     let content = std::fs::read_to_string(path_dir.join("meta.json")).ok()?;
     let meta: serde_json::Value = serde_json::from_str(&content).ok()?;
     let key = PathBuf::from(meta.get("path")?.as_str()?);
-    is_loadable_backup_path(&key, path_dir).then_some(key)
+    let new_names = meta
+        .get("entries")
+        .and_then(|entries| entries.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| super::meta_string(entry, "renamed_to"))
+        .map(PathBuf::from)
+        .collect();
+    is_loadable_backup_path(&key, path_dir).then_some((key, new_names))
 }
 
 fn dir_file_totals(dir: &Path) -> (usize, u64) {
@@ -1126,6 +1316,18 @@ impl BackupStore {
             }
         }
         keys.into_iter().collect()
+    }
+
+    /// The names that the loaded steps of `key` gave the file by changing only
+    /// their case.
+    fn in_memory_new_names(&self, session: &str, key: &Path) -> Vec<PathBuf> {
+        self.entries
+            .get(session)
+            .and_then(|files| files.get(key))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.renamed_to.clone())
+            .collect()
     }
 
     fn in_memory_entry_count(&self, session: &str, key: &Path) -> usize {

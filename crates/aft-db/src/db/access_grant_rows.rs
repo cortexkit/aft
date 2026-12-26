@@ -16,7 +16,8 @@
 //! lost.
 use crate::access_policy::{AccessOperation, GrantKind};
 use crate::db::access_grants::ScopeKey;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub(crate) const SCHEMA_VERSION: u32 = 27;
@@ -305,6 +306,64 @@ pub fn holder_for_scope(
     })
 }
 
+/// Scopes named in one statement. Each takes three parameters, and some SQLite
+/// builds allow no more than 999.
+const SCOPES_PER_STATEMENT: usize = 300;
+
+/// [`holder_for_scope`] for many scopes, asked in as few statements as SQLite's
+/// limit on parameters allows. A scope without a holder is left out.
+pub fn holders_for_scopes<'a>(
+    conn: &Connection,
+    scopes: impl IntoIterator<Item = &'a ScopeKey>,
+) -> rusqlite::Result<HashMap<ScopeKey, GrantHolder>> {
+    let scopes: Vec<_> = scopes.into_iter().collect();
+    let mut holders = HashMap::with_capacity(scopes.len());
+    for scopes in scopes.chunks(SCOPES_PER_STATEMENT) {
+        let wanted = (0..scopes.len())
+            .map(|position| format!("({position},?,?,?)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        // CROSS JOIN keeps the wanted scopes the outer loop, so each costs one
+        // key lookup per table however many scopes were ever registered. The
+        // inner query picks the parent's agent as `head_agent` does.
+        let mut statement = conn.prepare(&format!(
+            "WITH wanted(position,owner,scope_ref,epoch) AS (VALUES {wanted})
+             SELECT w.position,a.kind,a.agent_id,
+               CASE WHEN a.kind='worker' AND s.parent_epoch IS NOT NULL THEN (
+                 SELECT h.agent_id FROM access_scope_agents h
+                 WHERE h.owner=s.parent_owner AND h.scope_ref=s.parent AND h.kind='head' AND h.agent_id<>''
+                 ORDER BY h.epoch=s.parent_epoch DESC, length(h.epoch) DESC, h.epoch DESC LIMIT 1) END
+             FROM wanted w
+             CROSS JOIN access_scope_agents a ON a.owner=w.owner AND a.scope_ref=w.scope_ref AND a.epoch=w.epoch
+             CROSS JOIN access_scopes s ON s.owner=a.owner AND s.scope_ref=a.scope_ref AND s.epoch=a.epoch"
+        ))?;
+        let names = scopes.iter().flat_map(|scope| {
+            [
+                scope.owner.clone(),
+                scope.scope_ref.clone(),
+                scope.epoch.to_string(),
+            ]
+        });
+        let mut rows = statement.query(params_from_iter(names))?;
+        while let Some(row) = rows.next()? {
+            let scope = scopes[row.get::<_, i64>(0)? as usize];
+            let agent: String = row.get(2)?;
+            let holder = match row.get::<_, String>(1)?.as_str() {
+                "worker" => GrantHolder::Worker {
+                    agent_id: row.get(3)?,
+                    scope_ref: scope.scope_ref.clone(),
+                },
+                "head" => GrantHolder::Agent {
+                    agent_id: (!agent.is_empty()).then_some(agent),
+                },
+                _ => continue,
+            };
+            holders.insert(scope.clone(), holder);
+        }
+    }
+    Ok(holders)
+}
+
 pub fn known_agent_ids(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     conn.prepare("SELECT DISTINCT agent_id FROM access_scope_agents WHERE kind='head' AND agent_id<>'' ORDER BY agent_id")?
         .query_map([], |row| row.get(0))?.collect()
@@ -384,11 +443,23 @@ pub enum Revoke<T> {
 }
 
 /// Revoke the live row unless it was granted after the operator requested it.
-/// A grant written in the same millisecond is revoked.
+/// A grant written in the same millisecond is revoked. A `granted_at_ms` after
+/// AFT's own clock counts as granted before the request: the clock was ahead
+/// when it was saved, so treating it as newer would keep the grant until the
+/// clock catches up.
 pub fn revoke_live_through(
     conn: &Connection,
     grant_id: &str,
     requested_at_ms: Option<i64>,
+) -> rusqlite::Result<Revoke<GrantRow>> {
+    revoke_live_through_at(conn, grant_id, requested_at_ms, now_ms())
+}
+
+fn revoke_live_through_at(
+    conn: &Connection,
+    grant_id: &str,
+    requested_at_ms: Option<i64>,
+    now_ms: i64,
 ) -> rusqlite::Result<Revoke<GrantRow>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let raw = tx
@@ -401,7 +472,9 @@ pub fn revoke_live_through(
     let Some(raw) = raw else {
         return Ok(Revoke::NotFound);
     };
-    if requested_at_ms.is_some_and(|requested| raw.row.granted_at_ms > requested) {
+    if requested_at_ms
+        .is_some_and(|requested| granted_after_request(raw.row.granted_at_ms, requested, now_ms))
+    {
         return Ok(Revoke::KeptRegranted);
     }
     let row = resolve(&tx, raw)?;
@@ -419,12 +492,27 @@ pub(super) fn revoke_through(
     requested_at_ms: Option<i64>,
     delete: impl FnOnce() -> rusqlite::Result<bool>,
 ) -> rusqlite::Result<Revoke<()>> {
+    revoke_through_at(timestamp, requested_at_ms, now_ms(), delete)
+}
+
+pub(super) fn revoke_through_at(
+    timestamp: Option<i64>,
+    requested_at_ms: Option<i64>,
+    now_ms: i64,
+    delete: impl FnOnce() -> rusqlite::Result<bool>,
+) -> rusqlite::Result<Revoke<()>> {
     match (timestamp, requested_at_ms) {
-        (Some(granted), Some(requested)) if granted > requested => Ok(Revoke::KeptRegranted),
+        (Some(granted), Some(requested)) if granted_after_request(granted, requested, now_ms) => {
+            Ok(Revoke::KeptRegranted)
+        }
         (None, Some(_)) => Ok(Revoke::NotFound),
         _ if delete()? => Ok(Revoke::Revoked(())),
         _ => Ok(Revoke::NotFound),
     }
+}
+
+fn granted_after_request(granted_ms: i64, requested_ms: i64, now_ms: i64) -> bool {
+    granted_ms <= now_ms && granted_ms > requested_ms
 }
 
 #[cfg(test)]

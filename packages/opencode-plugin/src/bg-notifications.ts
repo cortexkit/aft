@@ -1706,11 +1706,20 @@ async function triggerWakeIfPending(
   );
 }
 
+function namesTheFullOutput(preview: string | undefined): boolean {
+  return /^\s*\[.*(?:(?:full|retained) output: read |use bash_status\(\{).*\]\s*$/m.test(
+    preview ?? "",
+  );
+}
+
 export function formatSystemReminder(completions: readonly BgCompletion[]): string {
   const bullets = completions.map((completion) => formatCompletion(completion)).join("\n");
   // Only point at bash_status when at least one completion is truncated;
   // for fully-captured short outputs the agent already has the full result.
-  const anyTruncated = completions.some((c) => c.output_truncated === true);
+  // A preview that says itself where the rest is needs no second way to it.
+  const anyTruncated = completions.some(
+    (c) => c.output_truncated === true && !namesTheFullOutput(c.output_preview),
+  );
   const tail = anyTruncated
     ? `\n\nFor truncated tasks, use bash_status({ taskId: "..." }) to retrieve full output.`
     : "";

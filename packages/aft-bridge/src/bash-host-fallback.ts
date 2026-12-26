@@ -17,7 +17,7 @@ export const BASH_DESCRIPTION =
 
 // Agent-visible text, approved by Ufuk; change it only with his approval.
 const BASH_RUNON_MEMORY_DESCRIPTION =
-  "On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build.";
+  "On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`.";
 
 /** The bash `runon` description shared by OpenCode, Pi and the module catalog. */
 export const BASH_RUNON_DESCRIPTION =
@@ -29,7 +29,7 @@ export const BASH_RUNON_DESCRIPTION =
  * Shared by the OpenCode and Pi tools and the module catalog.
  */
 export const BASH_RETURN_PATHS_DESCRIPTION =
-  "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason.";
+  "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path, unless that file changed after the job's copy was taken; then it is written beside it as NAME.returned-<job>. The result lists every path as returned or not returned, with the reason.";
 
 /** Guidance served only beside an available remote-run parameter. */
 export const BASH_RUNON_GUIDANCE =

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 const NOTICE: &str = "The saved key `test` wasn't filled in for localhost: the person hasn't answered the card yet. The request wasn't sent. You get a notice when they answer. If they allow it, run the command again.";
 const NO_NOTICE: &str = "The saved key `test` wasn't filled in for localhost: the person hasn't answered the card yet. The request wasn't sent. Once they allow it, run the command again.";
-const DECLINED: &str = "The saved key `test` wasn't filled in for localhost: the person declined. The request wasn't sent.";
+const DECLINED: &str = "The saved key `test` wasn't filled in for localhost: the person declined. The request wasn't sent. They can be asked again a minute after their answer.";
 const EXPIRED: &str = "The saved key `test` wasn't filled in for localhost: nobody answered the card in time. The request wasn't sent.";
 
 const CASES: &str = include_str!("../../fixtures/vault-late-answers-v1.1/cases.json");

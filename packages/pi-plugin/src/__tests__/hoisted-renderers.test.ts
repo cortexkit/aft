@@ -4,16 +4,24 @@
 
 /// <reference path="../bun-test.d.ts" />
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
+import * as piHost from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
+import { Text } from "@earendil-works/pi-tui/dist/components/text.js";
 import {
   buildMutationResult,
   registerHoistedTools,
   renderMutationCall,
   renderMutationResult,
 } from "../tools/hoisted.js";
-import { makeContext, makeResult, mockTheme, renderToString } from "./render-test-helpers.js";
+import {
+  makeContext,
+  makeResult,
+  mockTheme,
+  renderToString,
+  stripAnsi,
+} from "./render-test-helpers.js";
 import {
   executeTool,
   makeExtContext,
@@ -261,5 +269,101 @@ describe("hoisted renderers", () => {
     );
     expect(tiny).toContain("old");
     expect(tiny).toContain("new");
+  });
+
+  test("collapsed mutation keeps five physical rows and still probes short diffs that wrap", () => {
+    const render = (diff: string, expanded: boolean) =>
+      renderMutationResult(
+        { content: [], details: { diff, additions: 3, deletions: 0 } },
+        mockTheme,
+        makeContext({ path: "src/boundary.ts" }),
+        { expanded },
+      );
+    const boundary = "+1 first\r\n+2 \r\n\r\n+3 last\r";
+    const full = render(boundary, true).render(200);
+    expect(full).toHaveLength(5);
+    expect(full.join("\n")).not.toContain("\r");
+    expect(render(boundary, false).render(200)).toEqual(full);
+
+    const summary = "edited src/boundary.ts (+3/-0)";
+    expect(renderToString(render(`${boundary}\n 4 context`, false))).toBe(summary);
+    expect(renderToString(render(`+1 ${"word ".repeat(240)}`, false))).toBe(summary);
+  });
+
+  test("collapsed long mutation skips styling and line layout", () => {
+    const body = Array.from({ length: 5000 }, (_, i) => `+${i + 1} line`);
+    const diff = body.join("\n");
+    const result = {
+      content: [],
+      details: {
+        diff,
+        additions: 5001,
+        deletions: 0,
+        files: [
+          { path: "src/large.ts", diff, additions: 5000, deletions: 0 },
+          { path: "src/small.ts", diff: "+1 tail", additions: 1, deletions: 0 },
+        ],
+      },
+    };
+    let styleCalls = 0;
+    const theme = {
+      ...mockTheme,
+      fg(_color: string, text: string) {
+        styleCalls++;
+        return text;
+      },
+    } as typeof mockTheme;
+    let laidOutRows = 0;
+    let styledDiffs = 0;
+    const renderHostDiff = piHost.renderDiff;
+    const diffStyleSpy = spyOn(piHost, "renderDiff").mockImplementation((diffText: string) => {
+      styledDiffs++;
+      return renderHostDiff(diffText);
+    });
+    const originalRender = Text.prototype.render;
+    const renderSpy = spyOn(Text.prototype, "render").mockImplementation(function (
+      this: Text,
+      width: number,
+    ) {
+      const rows = originalRender.call(this, width);
+      laidOutRows += rows.length;
+      return rows;
+    });
+    try {
+      const expanded = renderMutationResult(result, theme, makeContext({}), { expanded: true });
+      expect(styleCalls).toBeGreaterThanOrEqual(4);
+      expect(styledDiffs).toBe(2);
+      expect(laidOutRows).toBeGreaterThanOrEqual(5000);
+      expect(
+        expanded
+          .render(200)
+          .map((row) => stripAnsi(row).trim())
+          .filter(Boolean),
+      ).toEqual(["src/large.ts (+5000/-0)", ...body, "src/small.ts (+1/-0)", "+1 tail"]);
+
+      styleCalls = 0;
+      styledDiffs = 0;
+      laidOutRows = 0;
+      const collapsed = renderMutationResult(
+        result,
+        theme,
+        makeContext({}, { lastComponent: expanded }),
+        { expanded: false },
+      );
+      const repeated = renderMutationResult(
+        result,
+        theme,
+        makeContext({}, { lastComponent: collapsed }),
+        { expanded: false },
+      );
+      expect(styleCalls).toBe(0);
+      expect(styledDiffs).toBe(0);
+      expect(laidOutRows).toBe(0);
+      expect(repeated).toBe(collapsed);
+      expect(renderToString(collapsed)).toBe("edited src/large.ts and 1 more (+5001/-0)");
+    } finally {
+      renderSpy.mockRestore();
+      diffStyleSpy.mockRestore();
+    }
   });
 });

@@ -9,6 +9,8 @@ mod closed_login;
 mod credentials;
 mod developer_tools;
 mod launch;
+#[cfg(target_os = "linux")]
+mod local_sockets;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "linux")]
@@ -326,12 +328,6 @@ fn linked_worktree_controls(root: &Path, expect_fallback: bool) {
         String::from_utf8_lossy(&tip.stdout).trim(),
         "linked worker commit"
     );
-}
-
-#[test]
-#[ignore = "run once the local-secrets git proxy lands"]
-fn production_per_call_git_proxy() {
-    panic!("the production git proxy is not yet available");
 }
 
 fn isolated(test_name: &str, credential_env: bool, run: impl FnOnce(&Path)) {

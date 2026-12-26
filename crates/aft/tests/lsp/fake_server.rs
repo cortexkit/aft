@@ -694,6 +694,13 @@ pub(crate) fn main() -> io::Result<()> {
         let method_log = std::env::var_os("AFT_FAKE_LSP_METHOD_LOG").map(|path| {
             std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap()
         });
+        // AFT_FAKE_LSP_PULL_GROUP=<n>: answer document pulls only n at a time,
+        // each held until n are waiting. A client that waits for one reply
+        // before it sends the next pull gets no reply at all.
+        let pull_group = std::env::var("AFT_FAKE_LSP_PULL_GROUP")
+            .ok()
+            .map(|value| value.parse::<usize>().unwrap());
+        let mut held_pulls = Vec::new();
         loop {
             let message = read_message(&mut reader);
             if let (Some(mut log), Ok(Some(ServerMessage::Request { method, .. } | ServerMessage::Notification { method, .. }))) =
@@ -701,6 +708,19 @@ pub(crate) fn main() -> io::Result<()> {
             {
                 use std::io::Write;
                 writeln!(log, "{method}").unwrap();
+            }
+            let is_pull = matches!(&message,
+                Ok(Some(ServerMessage::Request { method, .. })) if method == "textDocument/diagnostic");
+            if let Some(group) = pull_group.filter(|_| is_pull) {
+                held_pulls.push(message);
+                if held_pulls.len() >= group {
+                    for pull in held_pulls.drain(..) {
+                        if message_tx.send(pull).is_err() {
+                            return;
+                        }
+                    }
+                }
+                continue;
             }
             let freeze = freeze_release.is_some()
                 && matches!(&message,
@@ -740,6 +760,7 @@ pub(crate) fn main() -> io::Result<()> {
     // as rust-analyzer can send while applying a watched-file change.
     let pull_cancel_mode = std::env::var("AFT_FAKE_LSP_PULL_CANCEL").ok();
     let mut pull_cancelled_once = false;
+    let mut pull_failed_once = false;
     // Emulates rust-analyzer's check on save: with
     // AFT_FAKE_LSP_CHECK_ON_SAVE=<ms> the fake asks for save notifications
     // and runs a check <ms> after each trigger: becoming quiescent at
@@ -1600,8 +1621,13 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                     let force_unchanged =
                         std::env::var("AFT_FAKE_LSP_PULL_UNCHANGED").ok().as_deref() == Some("1");
-                    let force_error =
-                        std::env::var("AFT_FAKE_LSP_PULL_ERROR").ok().as_deref() == Some("1");
+                    // AFT_FAKE_LSP_PULL_ERROR=1 fails every pull, "once" only
+                    // the first one.
+                    let force_error = match std::env::var("AFT_FAKE_LSP_PULL_ERROR").ok().as_deref() {
+                        Some("1") => true,
+                        Some("once") => !std::mem::replace(&mut pull_failed_once, true),
+                        _ => false,
+                    };
                     let force_method_not_found =
                         std::env::var("AFT_FAKE_LSP_PULL_METHOD_NOT_FOUND")
                             .ok()
@@ -1899,17 +1925,33 @@ pub(crate) fn main() -> io::Result<()> {
                             }),
                         ]
                     };
-                    let mut changes = serde_json::Map::new();
-                    changes.insert(uri_key, Value::Array(edits));
-                    write_response(
-                        &mut writer,
-                        id,
-                        Value::Object(
-                            [("changes".to_string(), Value::Object(changes))]
-                                .into_iter()
-                                .collect(),
-                        ),
-                    )?;
+                    if new_name == "__saved_meanwhile__" {
+                        // Someone saves the file while the server still works
+                        // with the text it was sent.
+                        let path = url::Url::parse(&uri_key)
+                            .ok()
+                            .and_then(|uri| uri.to_file_path().ok())
+                            .expect("a file URI");
+                        let text = std::fs::read_to_string(&path)?;
+                        std::fs::write(&path, format!("log(1, 2, 3);\n{text}"))?;
+                    }
+                    // `__version_N__` names version N of the document.
+                    let version = new_name
+                        .strip_prefix("__version_")
+                        .and_then(|rest| rest.strip_suffix("__"))
+                        .and_then(|version| version.parse::<i32>().ok());
+                    let reply = match version {
+                        Some(version) => json!({"documentChanges": [{
+                            "textDocument": {"uri": uri_key, "version": version},
+                            "edits": edits,
+                        }]}),
+                        None => {
+                            let mut changes = serde_json::Map::new();
+                            changes.insert(uri_key, Value::Array(edits));
+                            json!({ "changes": changes })
+                        }
+                    };
+                    write_response(&mut writer, id, reply)?;
                 }
                 "aft/syncBarrier" if std::env::var("AFT_FAKE_LSP_REOPEN_BARRIER").as_deref() == Ok("silent") => {}
                 // In publish mode, hold the close-time request so tests can

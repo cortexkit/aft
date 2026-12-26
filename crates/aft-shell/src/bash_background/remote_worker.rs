@@ -111,11 +111,27 @@ pub(crate) fn remote_report(metadata: &PersistedTask) -> Option<String> {
         let returned = remote.returned_files.as_deref().unwrap_or_default();
         // Both the runner and the return report name files relative to the
         // checkout. Do not list a copied-back file as left on the server.
-        let copied_back: Vec<&str> = returned
+        let mut copied_back: Vec<&str> = returned
             .iter()
-            .filter(|entry| matches!(entry.outcome, ReturnOutcome::Returned { .. }))
+            .filter(|entry| {
+                matches!(entry.outcome, ReturnOutcome::Returned { .. }) || entry.beside.is_some()
+            })
             .filter_map(|entry| entry.checkout_path.as_deref())
             .collect();
+        let changes = terminal.workspace_changes.as_deref().unwrap_or_default();
+        for file in &remote.capture_notes.new_files {
+            // The names come from the command before it ran. Only the server's
+            // list of changes says that the file was really written.
+            if !changes.contains(&file.checkout_path) {
+                continue;
+            }
+            // This line already says that the file stayed on the server.
+            copied_back.push(&file.checkout_path);
+            reports.push(format!(
+                "{} was written on the build server only. Name it in return_paths if you need it here.",
+                file.path.escape_default()
+            ));
+        }
         if !returned.is_empty() {
             reports.push(return_files::render_report_with_cap(
                 returned,
@@ -536,6 +552,14 @@ fn run(
             .state
             .lock()
             .is_ok_and(|state| terminal_proof::record_cancel_job(&state.metadata).is_some());
+        let replayed_job = if fresh {
+            None
+        } else {
+            task.state
+                .lock()
+                .ok()
+                .and_then(|state| state.metadata.remote.as_ref()?.job_id)
+        };
         let result = runtime.as_ref().map_err(|e| e.to_string()).and_then(|rt| {
             rt.block_on(on_heap(|| async {
                 let follow_job = on_heap(|| async {
@@ -550,7 +574,7 @@ fn run(
                         biased;
                         result = on_heap(|| registry.run_remote_task(task.clone(), initial, timings, &mut active)) => WorkerEnd::Runner(result),
                         deadline = source_cancel::wait_kill_deadline(&task) => WorkerEnd::KillDeadline(deadline),
-                        job_id = admission::wait_admission(&task) => WorkerEnd::AdmissionExpired(job_id),
+                        job_id = admission::wait_admission(&task, replayed_job) => WorkerEnd::AdmissionExpired(job_id),
                     };
                     match result {
                         WorkerEnd::Runner(result) => return result,

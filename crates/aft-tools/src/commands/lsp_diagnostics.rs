@@ -1034,6 +1034,7 @@ impl ServerStatusEntry {
             ServerAttemptResult::ProjectClosed => {
                 "project closed; reopen the project and retry".into()
             }
+            ServerAttemptResult::NotStarted { reason } => reason.clone(),
             ServerAttemptResult::InProgress { .. } => {
                 crate::lsp::manager::START_IN_PROGRESS_STATUS.into()
             }

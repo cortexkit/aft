@@ -3,6 +3,7 @@
 //! instance, so paging can safely memoize outcomes under that identity.
 
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde_json::{json, Value};
@@ -21,6 +22,18 @@ pub struct SynapseReranker {
     fingerprint: RerankFingerprint,
     max_queue_ms: u64,
     transport: Mutex<SynapseRerankTransport>,
+    pin_refused: AtomicBool,
+}
+
+pub(super) enum DiscoveryError {
+    Absent(String),
+    Fault(RerankError),
+}
+
+impl From<RerankError> for DiscoveryError {
+    fn from(error: RerankError) -> Self {
+        Self::Fault(error)
+    }
 }
 
 impl SynapseReranker {
@@ -34,11 +47,34 @@ impl SynapseReranker {
         under_subc: bool,
         deadline: Instant,
     ) -> Result<Self, RerankError> {
+        Self::discover(
+            config,
+            model,
+            required_fingerprint,
+            max_queue_ms,
+            under_subc,
+            deadline,
+        )
+        .map_err(|error| match error {
+            DiscoveryError::Absent(reason) => RerankError::Unavailable(reason),
+            DiscoveryError::Fault(error) => error,
+        })
+    }
+
+    pub(super) fn discover(
+        config: &SemanticBackendConfig,
+        model: String,
+        required_fingerprint: Option<String>,
+        max_queue_ms: u64,
+        under_subc: bool,
+        deadline: Instant,
+    ) -> Result<Self, DiscoveryError> {
         if !under_subc {
             return Err(RerankError::Unavailable(
                 "Synapse reranking is daemon-only; run AFT under subc with Synapse registered"
                     .into(),
-            ));
+            )
+            .into());
         }
         if required_fingerprint
             .as_ref()
@@ -46,7 +82,8 @@ impl SynapseReranker {
         {
             return Err(RerankError::Refused(
                 "Synapse reranking requires a non-empty explicit fingerprint when provided".into(),
-            ));
+            )
+            .into());
         }
         let model = model.trim().to_owned();
         let mut transport = SynapseRerankTransport::new(config).map_err(transport_error)?;
@@ -57,9 +94,14 @@ impl SynapseReranker {
                 revision: pin,
             },
             None => {
-                let response = transport
-                    .call("models.list", json!({}), deadline)
-                    .map_err(transport_error)?;
+                let response = transport.call("models.list", json!({}), deadline).map_err(
+                    |error| match error {
+                        SynapseEmbeddingError::Off(off) => {
+                            DiscoveryError::Absent(off.reason().into())
+                        }
+                        other => transport_error(other).into(),
+                    },
+                )?;
                 discover_pin(&response, &model)?
             }
         };
@@ -68,6 +110,7 @@ impl SynapseReranker {
             fingerprint,
             max_queue_ms,
             transport: Mutex::new(transport),
+            pin_refused: AtomicBool::new(false),
         })
     }
 }
@@ -83,7 +126,7 @@ fn reranker_id(entry: &Value) -> Option<&str> {
 /// on a computer without any model.
 pub const MODEL_REQUIRED: &str = "synapse rerank model is required";
 
-fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, RerankError> {
+fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, DiscoveryError> {
     let envelope = response.get("result").unwrap_or(response);
     let entries = envelope
         .get("models")
@@ -95,11 +138,12 @@ fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, Rera
         });
         let entry = defaults
             .next()
-            .ok_or_else(|| RerankError::Unavailable(MODEL_REQUIRED.into()))?;
+            .ok_or_else(|| DiscoveryError::Absent(MODEL_REQUIRED.into()))?;
         if defaults.next().is_some() {
             return Err(RerankError::Failed(
                 "models.list marked multiple default reranking models".into(),
-            ));
+            )
+            .into());
         }
         entry
     } else {
@@ -107,7 +151,7 @@ fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, Rera
             .iter()
             .find(|entry| reranker_id(entry) == Some(model))
             .ok_or_else(|| {
-                RerankError::Unavailable(format!("Synapse does not serve reranker {model}"))
+                DiscoveryError::Absent(format!("Synapse does not serve reranker {model}"))
             })?
     };
     let model = reranker_id(entry)
@@ -136,6 +180,9 @@ impl RerankBackend for SynapseReranker {
     fn fingerprint(&self) -> RerankFingerprint {
         self.fingerprint.clone()
     }
+    fn needs_rebuild(&self) -> bool {
+        self.pin_refused.load(Ordering::Relaxed)
+    }
     fn max_batch(&self) -> usize {
         20
     }
@@ -159,7 +206,7 @@ impl RerankBackend for SynapseReranker {
             .try_lock_until(deadline)
             .ok_or(RerankError::Timeout)?;
         let pin = &self.fingerprint.revision;
-        let result = score_via(
+        score_via(
             &self.requested_model,
             pin,
             self.max_queue_ms,
@@ -172,22 +219,18 @@ impl RerankBackend for SynapseReranker {
                         aft_base::read_deny::NOT_SENT.into(),
                     ));
                 }
-                transport
+                let reply = transport
                     .call("rerank.score", params, deadline)
-                    .map_err(transport_error)
-            },
-        );
-        if matches!(&result, Err(RerankError::Refused(message)) if message.contains("substitution_rejected"))
-        {
-            if let Ok(response) = transport.call("models.list", json!({}), deadline) {
-                if let Ok(current) =
-                    discover_pin(&response, &self.requested_model).map(|pin| pin.revision)
-                {
-                    return Err(RerankError::Refused(format!("Synapse rerank fingerprint changed: pinned {pin}, served {current}; rebuild the backend to re-pin")));
+                    .map_err(transport_error)?;
+                if matches!(
+                    refusal_code(&reply),
+                    Some("substitution_rejected" | "model_not_installed")
+                ) {
+                    self.pin_refused.store(true, Ordering::Relaxed);
                 }
-            }
-        }
-        result
+                Ok(reply)
+            },
+        )
     }
 }
 
@@ -304,13 +347,17 @@ fn score_via(
     parse_response(&response, pin, docs.len())
 }
 
+fn refusal_code(response: &Value) -> Option<&str> {
+    let envelope = response.get("result").unwrap_or(response);
+    envelope
+        .get("error")
+        .map(|error| error["code"].as_str().unwrap_or("unknown"))
+        .or_else(|| envelope["code"].as_str())
+}
+
 fn parse_response(response: &Value, pin: &str, count: usize) -> Result<Vec<f32>, RerankError> {
     let envelope = response.get("result").unwrap_or(response);
-    if let Some(error) = envelope.get("error") {
-        let code = error
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
+    if let Some(code) = refusal_code(response) {
         return Err(match code {
             "deadline_exceeded" | "timeout" => RerankError::Timeout,
             "model_not_found" | "model_unavailable" | "not_certified" => {
@@ -599,7 +646,6 @@ pub(crate) mod tests {
                 Some(models("fp-old")),
                 Some(json!({"result":{"fingerprint":"fp-old","scores":[2.0]}})),
                 Some(json!({"result":{"error":{"code":"substitution_rejected"}}})),
-                Some(models("fp-new")),
             ],
             true,
         );
@@ -634,11 +680,12 @@ pub(crate) mod tests {
             )
             .unwrap_err();
         assert!(
-            matches!(error, RerankError::Refused(message) if message.contains("fp-old") && message.contains("fp-new"))
+            matches!(error, RerankError::Refused(message) if message.contains("substitution_rejected"))
         );
         assert_eq!(backend.fingerprint().revision, "fp-old");
+        assert!(backend.needs_rebuild());
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 3);
         assert_eq!(requests[0]["method"], "models.list");
         assert_eq!(requests[1]["params"]["required_fingerprint"], "fp-old");
         assert_eq!(requests[2]["params"]["required_fingerprint"], "fp-old");

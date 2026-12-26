@@ -23,8 +23,9 @@ use super::job::{
 use super::oxc_engine::LivenessVerdict;
 use super::oxc_engine::{
     analyze_collected_facts, analyze_file_facts, collect_facts_with_cache, normalize_input_path,
-    AnalyzeOptions, DynamicImportFact, ExportFact, FileFacts, FileId, ImportFact, OxcEngineResult,
-    OxcFactsCache, ReExportFact, FACTS_FORMAT_VERSION, OXC_PROVENANCE,
+    unanalyzed_facts, AnalyzeOptions, CollectedFacts, DynamicImportFact, ExportFact, FileFacts,
+    FileId, ImportFact, OxcEngineResult, OxcFactsCache, ReExportFact, FACTS_FORMAT_VERSION,
+    OXC_PROVENANCE,
 };
 use crate::cache_freshness::{self, FreshnessVerdict, SourceStamp};
 use crate::callgraph_store::{
@@ -37,6 +38,8 @@ use shared_flight::{builder_attempt_terminal, BuilderAttemptTerminal, DeferredRe
 
 #[cfg(test)]
 mod census_tests;
+#[cfg(test)]
+mod facts_scan_tests;
 mod reuse;
 mod shared_flight;
 #[cfg(test)]
@@ -2044,19 +2047,56 @@ impl InspectManager {
             entry_reachability: job.category == InspectCategory::DeadCode,
         };
 
-        // The cache lock covers reading per-file facts, not the graph work.
-        let collected = {
-            let mut cache = self
-                .oxc_facts_cache
-                .lock()
-                .map_err(|_| "inspect oxc facts cache lock poisoned".to_string())?;
-            let _files = self
-                .file_progress
-                .get(&job.category)
-                .map(|progress| progress.enter());
-            collect_facts_with_cache(&job.project_root, files, &options, &mut cache)
-        };
+        let collected = self.collect_oxc_facts(job, files, &options)?;
         Ok(Some(analyze_collected_facts(collected, options)))
+    }
+
+    /// What [`Self::scan_facts_with_file_progress`] needs of these files.
+    /// Unused exports stores facts that don't depend on any other file, and the
+    /// rollup analyzes every file's stored facts together, so resolving imports
+    /// and judging exports among only these files would be thrown away. Dead
+    /// code and cycles read resolved imports, so they get the full analysis.
+    fn oxc_facts_for_scan(
+        &self,
+        job: &InspectJob,
+        files: &[PathBuf],
+        force_reparse_files: &[PathBuf],
+    ) -> Result<Option<OxcEngineResult>, String> {
+        if job.category != InspectCategory::UnusedExports {
+            return self.oxc_result_for_scan(job, files, force_reparse_files);
+        }
+        self.source_scan_files
+            .fetch_add(files.len() as u64, Ordering::Relaxed);
+        let options = AnalyzeOptions {
+            force_reparse_files: force_reparse_files.to_vec(),
+            ..AnalyzeOptions::default()
+        };
+        self.collect_oxc_facts(job, files, &options)
+            .map(|collected| Some(unanalyzed_facts(collected)))
+    }
+
+    /// Reads `files`' facts. The facts cache is locked only for this, not for
+    /// the graph work that follows.
+    fn collect_oxc_facts(
+        &self,
+        job: &InspectJob,
+        files: &[PathBuf],
+        options: &AnalyzeOptions,
+    ) -> Result<CollectedFacts, String> {
+        let mut cache = self
+            .oxc_facts_cache
+            .lock()
+            .map_err(|_| "inspect oxc facts cache lock poisoned".to_string())?;
+        let _files = self
+            .file_progress
+            .get(&job.category)
+            .map(|progress| progress.enter());
+        Ok(collect_facts_with_cache(
+            &job.project_root,
+            files,
+            options,
+            &mut cache,
+        ))
     }
 
     fn scan_with_file_progress(
@@ -2072,22 +2112,35 @@ impl InspectManager {
     }
 
     /// [`Self::scan_with_file_progress`] for a scan whose files' facts are
-    /// stored and rolled up later with every other file's: dead code then
-    /// skips working out an aggregate of these files alone, which nothing
-    /// reads.
+    /// stored and rolled up later with every other file's. It skips working out
+    /// an aggregate of these files alone, which nothing reads: the aggregate it
+    /// returns is empty, except for complexity.
     fn scan_facts_with_file_progress(
         &self,
         job: &InspectJob,
         oxc: Option<&OxcEngineResult>,
     ) -> InspectResult {
-        if job.category != InspectCategory::DeadCode {
+        use super::scanners;
+
+        if job.category == InspectCategory::Complexity {
             return self.scan_with_file_progress(job, oxc);
         }
         let _files = self
             .file_progress
             .get(&job.category)
             .map(|progress| progress.enter());
-        super::scanners::dead_code::run_dead_code_facts_scan_with_oxc(job, oxc)
+        if job.category == InspectCategory::DeadCode {
+            return scanners::dead_code::run_dead_code_facts_scan_with_oxc(job, oxc);
+        }
+        let _work = aft_base::call_places::project_work(&job.project_root).enter();
+        match job.category {
+            InspectCategory::UnusedExports => {
+                scanners::unused_exports::run_unused_exports_facts_scan_with_oxc(job, oxc)
+            }
+            InspectCategory::Duplicates => scanners::duplicates::run_facts_scan(job),
+            InspectCategory::Cycles => scanners::cycles::run_cycles_facts_scan_with_oxc(job, oxc),
+            _ => run_tier2_scan(job, oxc),
+        }
     }
 
     pub fn tier2_run_with_reuse(
@@ -3463,6 +3516,7 @@ fn contribution_from_record(
 fn run_tier2_scan(job: &InspectJob, oxc_result: Option<&OxcEngineResult>) -> InspectResult {
     use super::scanners;
 
+    let _work = aft_base::call_places::project_work(&job.project_root).enter();
     let mut result = match job.category {
         InspectCategory::DeadCode => {
             scanners::dead_code::run_dead_code_scan_with_oxc(job, oxc_result)
@@ -6174,7 +6228,11 @@ mod guard_tests {
         job.callgraph_writer = false;
         let manager = InspectManager::new();
         manager.read_dead_code_from_data_layer(&root, &checkout);
+        // The hold keeps the graph from finishing however long the run waits.
+        let wait = &crate::inspect::data_sources::SNAPSHOT_WAIT_FOR_TEST;
+        wait.set(Some(Duration::from_secs(1)));
         let result = manager.tier2_run_with_reuse_job_result(job.clone());
+        wait.set(None);
         InspectManager::store_completion(
             &manager.caches,
             &manager.cache_writer_waits,
@@ -6763,7 +6821,7 @@ export function bannerUnused() {}
         let hook_manager = Arc::clone(&manager);
         let cache_free = Arc::new(Mutex::new(None));
         let hook_cache_free = Arc::clone(&cache_free);
-        super::super::oxc_engine::CROSS_FILE_ANALYSIS_HOOK.with(|hook| {
+        super::super::oxc_engine::FACTS_READ_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
                 let free = hook_manager.oxc_facts_cache.try_lock().is_ok();
                 *hook_cache_free.lock().unwrap() = Some(free);
@@ -6958,106 +7016,6 @@ export function bannerUnused() {}
         }
         assert!(!probe.paths().contains(&generated));
         assert!(!probe.paths().contains(&minified));
-    }
-
-    /// Capture uncapped scanner findings and importer evidence for a frozen
-    /// real-repository corpus. Storage and output are supplied by the caller.
-    #[test]
-    #[ignore = "real-repository graph admission measurement; requires AFT_GRAPH_MEASURE_SPEC and AFT_GRAPH_MEASURE_OUTPUT"]
-    fn measure_graph_source_admission_on_real_repositories() {
-        let specs: Value = serde_json::from_str(
-            &std::env::var("AFT_GRAPH_MEASURE_SPEC").expect("measurement spec"),
-        )
-        .unwrap();
-        let output =
-            PathBuf::from(std::env::var("AFT_GRAPH_MEASURE_OUTPUT").expect("measurement output"));
-        let storage = output.with_extension("storage");
-        let mut results = Vec::new();
-        for spec in specs.as_array().unwrap() {
-            let name = spec["name"].as_str().unwrap();
-            let root = std::fs::canonicalize(spec["root"].as_str().unwrap()).unwrap();
-            let prefix = spec["prefix"].as_str().unwrap_or("");
-            let files = crate::callgraph::walk_project_files(
-                &root,
-                if crate::data_layer::read_fence::active() {
-                    crate::project_walk::IgnoreFileAccess::Fenced
-                } else {
-                    crate::project_walk::IgnoreFileAccess::Allowed
-                },
-            )
-            .filter(|path| {
-                path.strip_prefix(&root)
-                    .is_ok_and(|path| path.starts_with(prefix))
-                    && crate::parser::detect_language(path).is_some_and(is_js_ts_language)
-            })
-            .collect::<Vec<_>>();
-            assert!(!files.is_empty(), "empty corpus: {name}");
-            let excluded = files
-                .iter()
-                .filter_map(|path| {
-                    let kind = crate::file_kind::classify(&root, path, None).content;
-                    matches!(
-                        kind,
-                        crate::file_kind::ContentKind::Generated
-                            | crate::file_kind::ContentKind::Minified
-                    )
-                    .then(|| json!({"file": relative_cache_key(&root, path), "kind": kind.label()}))
-                })
-                .collect::<Vec<_>>();
-            if name != "aft-packages" {
-                assert!(!excluded.is_empty(), "no generated/minified inputs: {name}");
-            }
-            let project_key = crate::root_identity::key::artifact_cache_key(&root);
-            crate::root_cache::configure_artifact_access(&root, &project_key, false);
-            let snapshot =
-                Arc::new(crate::inspect::test_support::callgraph_fixture::snapshot_for_test(&root));
-            let mut job = snapshot_job(&root, &storage.join("inspect").join(&project_key), true);
-            job.scope_files = files.clone();
-            job.callgraph_snapshot = Some(snapshot.clone());
-            let entries = super::super::entry_points::resolve_entry_points(&root);
-            let options = |entry_reachability| AnalyzeOptions {
-                entry_points: snapshot.entry_points.iter().cloned().collect(),
-                public_api_files: entries.public_api_files(),
-                executable_root_exports: entries.executable_root_exports(),
-                force_reparse_files: Vec::new(),
-                entry_reachability,
-            };
-            let dead_oxc =
-                super::super::oxc_engine::analyze_files(&root, &files, options(true)).unwrap();
-            let dead = super::super::scanners::dead_code::run_dead_code_scan_with_oxc(
-                &job,
-                Some(&dead_oxc),
-            )
-            .outcome
-            .unwrap()
-            .aggregate;
-            job.category = InspectCategory::UnusedExports;
-            job.key = JobKey::for_project_category(job.category);
-            let unused_oxc =
-                super::super::oxc_engine::analyze_files(&root, &files, options(false)).unwrap();
-            let unused = super::super::scanners::unused_exports::run_unused_exports_scan_with_oxc(
-                &job,
-                Some(&unused_oxc),
-            )
-            .outcome
-            .unwrap()
-            .aggregate;
-            let calls = snapshot.outbound_calls.iter().map(|call| json!({
-                "caller_file": relative_cache_key(&root, &call.caller_file), "caller_symbol": call.caller_symbol,
-                "target": call.target, "line": call.line,
-            })).collect::<Vec<_>>();
-            println!(
-                "GRAPH_MEASURE {name}: files={} excluded={} dead={} unused={}",
-                files.len(),
-                excluded.len(),
-                dead["count"],
-                unused["count"]
-            );
-            results.push(json!({"name": name, "root": root, "files": files.len(), "excluded": excluded,
-                "dead_code": dead, "unused_exports": unused, "oxc": unused_oxc, "snapshot_calls": calls}));
-        }
-        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
-        std::fs::write(output, serde_json::to_vec(&results).unwrap()).unwrap();
     }
 
     #[test]

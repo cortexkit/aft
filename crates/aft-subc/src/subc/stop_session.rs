@@ -493,13 +493,14 @@ async fn stop_shells_before_saved(
                 let _ = progress.send(Progress::Task(item.clone()));
                 let progress = progress.clone();
                 kills.push(runtime.spawn_blocking(move || {
-                    let outcome = match task.stop_with_remote_claim(preclaimed) {
+                    let (outcome, warning) = task.stop_with_remote_claim(preclaimed);
+                    let outcome = match outcome {
                         SessionStopOutcome::Stopped => outcomes::STOPPED,
                         SessionStopOutcome::AlreadyFinished => outcomes::ALREADY_FINISHED,
                         SessionStopOutcome::Unconfirmed => return,
                     };
                     item.outcome = outcome.into();
-                    item.reason = None;
+                    item.reason = warning.map(str::to_owned);
                     let _ = progress.send(Progress::Task(item));
                 }));
             }

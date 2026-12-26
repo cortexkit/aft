@@ -17,6 +17,10 @@
 
 use super::*;
 
+#[cfg(unix)]
+#[path = "settings_notes_route_tests.rs"]
+mod settings_notes;
+
 const SESSION: &str = "bash-grant-forgery";
 const COMMAND: &str = "touch forged-proof";
 
@@ -200,13 +204,27 @@ async fn call_bash(
     corr: u64,
     arguments: Value,
 ) -> Answer {
+    call_tool(executor, routes, corr, "bash", arguments, |request, ctx| {
+        crate::commands::bash::handle(&request, ctx)
+    })
+    .await
+}
+
+async fn call_tool(
+    executor: &Arc<Executor>,
+    routes: &HashMap<RouteChannel, RouteIdentity>,
+    corr: u64,
+    name: &str,
+    arguments: Value,
+    dispatch: DispatchFn,
+) -> Answer {
     let frame = Frame::build(
         FrameType::Request,
         control_flags(),
         41,
         1,
         corr,
-        serde_json::to_vec(&json!({"name": "bash", "arguments": arguments})).unwrap(),
+        serde_json::to_vec(&json!({"name": name, "arguments": arguments})).unwrap(),
     )
     .unwrap();
     let (writer, mut replies) = mpsc::channel(8);
@@ -242,7 +260,7 @@ async fn call_bash(
         &mut HashMap::new(),
         &mut HashMap::new(),
         &mut HashMap::new(),
-        |request, ctx| crate::commands::bash::handle(&request, ctx),
+        dispatch,
         &deferred_tx,
         false,
         1024 * 1024,

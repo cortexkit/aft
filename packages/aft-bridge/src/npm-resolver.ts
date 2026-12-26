@@ -355,6 +355,14 @@ function terminateDirectNpmChild(child: ChildProcess, gracePeriodMs: number): Pr
   });
 }
 
+/**
+ * How long one `npm install` of the plugin may take. It downloads about 60 MB,
+ * and npm doesn't tell its parent how far it is, so a slow download and a stuck
+ * one look the same from outside. This total has to be long enough for a slow
+ * connection.
+ */
+export const NPM_INSTALL_TIMEOUT_MS = 15 * 60 * 1000;
+
 export function terminateNpmProcessTree(
   child: ChildProcess,
   invocation: NpmInvocation,

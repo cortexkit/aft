@@ -11,10 +11,10 @@
 //! routed request, not a property of any token the shim can see or hold.
 
 use crate::process_spawn::CommandExt as _;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -69,6 +69,7 @@ use state_paths::{open_plain, write_plain, StatePaths};
 pub mod live_owners;
 mod local_text;
 mod native_guard;
+mod operator_refusal;
 mod origin_remote;
 mod prefrontal_route;
 #[doc(hidden)]
@@ -76,8 +77,10 @@ pub mod read_contract;
 mod real_gh;
 mod rename_guard;
 mod repo_scope;
+mod route_census;
 mod rung_cache;
 mod secret_list;
+mod security_advisories;
 mod speech_policy;
 mod thread_target;
 mod ticket_repository;
@@ -98,17 +101,25 @@ use api_rules::{
     api_invocation_writes, api_request_shape, api_rule_matches_path, api_tuple, command_head,
     is_api_tuple, nested_action, ApiRequestShape,
 };
+#[cfg(test)]
+use bypass_audit::read_bypass_audit;
 use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label_bypass_audit};
 use captured_dispatch::run_captured_protected;
 #[cfg(test)]
 use captured_dispatch::{captured_plan, captured_rung_refusal};
 use command_list::list_in_force;
 use governed_api::{governed_api_canonicalization, is_reviewed_governed_api_rule};
+#[cfg(test)]
+use operator_refusal::admin_refusal_text;
+use operator_refusal::{admin_tier_refusal_text, refuse_operator_command};
 use prefrontal_route::select_route_holder;
 use real_gh::{executing_image, executing_image_path_positions, resolve_real_gh};
 use repo_scope::{
     attached_repo_value, canonical_repository_key, explicit_repo, valid_repository_component,
 };
+#[cfg(test)]
+use route_census::record_unexpected_gh_route_advertisers;
+use route_census::unexpected_gh_route_advertisers;
 use rung_cache::{load_rung_record, write_rung_record_silently, RungRecord, RungRecordProvenance};
 pub(crate) use speech_policy::{
     capture_speech_policy, speech_start_classification, validate_speech_policy,
@@ -770,6 +781,10 @@ fn run_with_native(
     };
     let args = entered.args(args);
     if is_reserved_self_report(args) {
+        // AFT itself asks for `--shim-version` before each shell.
+        if args[0] == "--status" {
+            route_census::update(&paths);
+        }
         print_self_report(&paths, status_audit_requested(args));
         return 0;
     }
@@ -870,6 +885,9 @@ fn run_with_native(
         return workflow_approval::dispatch(args, &paths, now, native);
     }
     if let Some(status) = environment_admin::dispatch(args, &paths, &cwd, now, &mut delegate) {
+        return status;
+    }
+    if let Some(status) = security_advisories::dispatch(args, &paths, now, &mut delegate) {
         return status;
     }
     // Explicit operator administration keeps its audited path; worker writes
@@ -1359,29 +1377,6 @@ where
         );
     }
     delegate_to_upstream(args)
-}
-
-/// Refusal text for an administration-tier verb reached without the operator
-/// bypass: the `gh stack` writes explain why the extension cannot speak as the
-/// bot and name the route that can; every other verb gets the generic text.
-fn admin_tier_refusal_text(tuple: &str) -> String {
-    if V22_STACK_WRITE_TUPLES.contains(&tuple) {
-        return STACK_WRITE_REFUSAL_TEXT.replace("{command}", tuple);
-    }
-    admin_refusal_text(tuple)
-}
-
-/// Refusal text for an administration-tier verb reached without the operator
-/// bypass.
-///
-/// It names the verb and describes the tier rather than the mechanism. The
-/// bypass is the sanctioned, audited way to run these verbs, so the text must
-/// not read as a prohibition or as a bare instruction to set an environment
-/// variable: what actually changes is whose identity the call runs under.
-fn admin_refusal_text(tuple: &str) -> String {
-    format!(
-        "`{tuple}` is administration-tier — it runs under the operator's identity, not the bot's. Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line."
-    )
 }
 
 /// A write whose target is not a repository with a bot.
@@ -2474,7 +2469,7 @@ fn determine_rung_for_target(
 
     let provenance = RungRecordProvenance::for_target(target, cwd);
     let owners = live_owners::view(paths);
-    let cached = rung_cache::for_target(paths, &provenance, &owners);
+    let cached = rung_cache::for_target(paths, &provenance, &owners, now);
     if std::time::Instant::now() >= deadline {
         let budget_ms = DISCOVERY_BUDGET.as_millis();
         let stage = ProbeStage::Connect;
@@ -2657,7 +2652,6 @@ fn probe_governance(
         };
     }
     let connection_file = connection_file.to_path_buf();
-    let record_paths = paths.clone();
     let agent_id = agent_id.to_string();
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -2691,17 +2685,17 @@ fn probe_governance(
                 .map_err(|_| ProbeResult::Unreachable)?;
 
             *stage_handle.lock().unwrap() = ProbeStage::CatalogList;
-            let catalog = consumer
-                .catalog_list()
-                .await
-                .map_err(|_| ProbeResult::Unreachable)?;
-            let holder = route_holder(&catalog.modules);
-            record_unexpected_gh_route_advertisers(&record_paths, &holder.unexpected_advertisers);
+            let listed = aft_base::protocol::module_list::listed_module(
+                &consumer,
+                relay_client::RELAY_MODULE_ID,
+            )
+            .await
+            .map_err(|_| ProbeResult::Unreachable)?;
             // Governed writes now travel through the AFT daemon's relay, so
             // discovery asks whether `aft` serves it rather than who holds
             // `gh.route`. The management route opened below is the one each
             // governed write uses.
-            let Some(module_id) = relay_client::relay_holder(&catalog.modules) else {
+            let Some(module_id) = relay_client::relay_holder(listed.as_slice()) else {
                 return Err(ProbeResult::NoRoute);
             };
 
@@ -3414,6 +3408,9 @@ fn classify_api(args: &[OsString], manifest: &Manifest, platform: &str) -> Class
     }
     if let Some(classification) = environment_admin::classify_api(args, &shape, manifest, platform)
     {
+        return classification;
+    }
+    if let Some(classification) = security_advisories::classify_api(args, manifest, platform) {
         return classification;
     }
     // The method upstream `gh` sends: a field or `--input` payload without a
@@ -5698,24 +5695,12 @@ struct SelfReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     last_read_lookup: Option<worker_reads::LookupRecord>,
     #[serde(flatten)]
-    bypass_audit: BypassAuditReport,
+    bypass_audit: bypass_audit::BypassAuditReport,
     bypass_audit_error: Option<String>,
     executing_image: Option<String>,
     executing_image_error: Option<String>,
     real_gh_resolution: Option<RealGhResolution>,
     real_gh_resolution_error: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum BypassAuditReport {
-    Recent {
-        bypass_audit_count: Option<usize>,
-        bypass_audit_recent: Option<VecDeque<Value>>,
-    },
-    Full {
-        bypass_audit: Option<Vec<Value>>,
-    },
 }
 
 /// Which list of commands decides. Readers of `gh --status` know the slot by
@@ -5781,27 +5766,7 @@ fn build_self_report(paths: &StatePaths, full_audit: bool) -> SelfReport {
         },
         Err(error) => (None, Some(format!("executing image unavailable: {error}"))),
     };
-    let (bypass_audit, bypass_audit_error) = if full_audit {
-        let (bypass_audit, error) = read_bypass_audit(paths);
-        (BypassAuditReport::Full { bypass_audit }, error)
-    } else {
-        match summarize_bypass_audit(paths) {
-            Ok((count, recent)) => (
-                BypassAuditReport::Recent {
-                    bypass_audit_count: Some(count),
-                    bypass_audit_recent: Some(recent),
-                },
-                None,
-            ),
-            Err(error) => (
-                BypassAuditReport::Recent {
-                    bypass_audit_count: None,
-                    bypass_audit_recent: None,
-                },
-                Some(error),
-            ),
-        }
-    };
+    let (bypass_audit, bypass_audit_error) = bypass_audit::report(paths, full_audit);
     let seam_state = seam_state(paths);
     // When the operator hard-off is set, the shim is byte-transparent passthrough
     // and never probes the daemon or catalog, so the status report reflects that
@@ -5916,76 +5881,6 @@ fn unavailable_last_rung(error: String) -> LastRungReport {
         recorded_by_image_path: None,
         recorded_by_version: None,
         recorded_by_repo_key: None,
-    }
-}
-
-fn read_bypass_audit(paths: &StatePaths) -> (Option<Vec<Value>>, Option<String>) {
-    let mut records = Vec::new();
-    match visit_bypass_audit(paths, |record| records.push(record)) {
-        Ok(()) => (Some(records), None),
-        Err(error) => (None, Some(error)),
-    }
-}
-
-const BYPASS_AUDIT_RECENT_LIMIT: usize = 10;
-
-fn summarize_bypass_audit(paths: &StatePaths) -> Result<(usize, VecDeque<Value>), String> {
-    let mut count = 0;
-    let mut recent = VecDeque::with_capacity(BYPASS_AUDIT_RECENT_LIMIT);
-    visit_bypass_audit(paths, |record| {
-        count += 1;
-        // Count every record, but retain only the tail while reading the JSONL.
-        if recent.len() == BYPASS_AUDIT_RECENT_LIMIT {
-            recent.pop_front();
-        }
-        recent.push_back(record);
-    })?;
-    Ok((count, recent))
-}
-
-fn visit_bypass_audit(paths: &StatePaths, mut visit: impl FnMut(Value)) -> Result<(), String> {
-    let unavailable = |error| format!("bypass audit is unavailable: {error}");
-    let file = match open_plain(&paths.bypass_audit, fs::OpenOptions::new().read(true)) {
-        Ok(file) => file,
-        // The audit file is created on the first bypass, so absence means no entries yet.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(unavailable(error)),
-    };
-    for (line_number, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.map_err(unavailable)?;
-        let record = serde_json::from_str(&line).map_err(|error| {
-            format!(
-                "bypass audit is corrupt at line {}: {error}",
-                line_number + 1
-            )
-        })?;
-        visit(record);
-    }
-    Ok(())
-}
-
-fn unexpected_gh_route_advertisers(paths: &StatePaths) -> Option<Vec<String>> {
-    serde_json::from_slice(&read_plain(&paths.unexpected_gh_route_advertisers).ok()?)
-        .ok()
-        .filter(|advertisers: &Vec<String>| !advertisers.is_empty())
-}
-
-fn record_unexpected_gh_route_advertisers(paths: &StatePaths, advertisers: &[String]) {
-    if advertisers.is_empty() {
-        return;
-    }
-    let mut recorded = unexpected_gh_route_advertisers(paths)
-        .unwrap_or_default()
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    recorded.extend(advertisers.iter().cloned());
-    let Ok(bytes) = serde_json::to_vec(&recorded.into_iter().collect::<Vec<_>>()) else {
-        return;
-    };
-    let _ = crate::private_storage::open_root(&paths.root);
-    let temporary = paths.unexpected_gh_route_advertisers.with_extension("tmp");
-    if write_plain(&temporary, &bytes).is_ok() {
-        let _ = fs::rename(temporary, &paths.unexpected_gh_route_advertisers);
     }
 }
 
@@ -6588,13 +6483,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn status_corrupt_bypass_audit_does_not_report_a_partial_count_or_tail() {
+    fn status_bypass_audit_keeps_valid_records_and_counts_bad_lines() {
         let directory = tempfile::tempdir().unwrap();
         let paths = StatePaths::from_root(directory.path().to_path_buf());
-        fs::write(&paths.bypass_audit, "not JSON\n{}").unwrap();
-        assert_status_audit_error(&paths, "bypass audit is corrupt at line 1: ");
-        fs::write(&paths.bypass_audit, "{}\n{}\nnot JSON").unwrap();
-        assert_status_audit_error(&paths, "bypass audit is corrupt at line 3: ");
+        fs::write(&paths.bypass_audit, b"{\"tuple\":\"first\"}\n\xff\n{").unwrap();
+        append_bypass_audit(&paths, "issue close", Some("owner/repo"), 100).unwrap();
+        for full_audit in [false, true] {
+            let report: Value =
+                serde_json::from_str(&render_self_report(&paths, full_audit).unwrap()).unwrap();
+            assert_eq!(
+                report["bypass_audit_error"],
+                "bypass audit skipped 2 malformed lines"
+            );
+            let records = if full_audit {
+                &report["bypass_audit"]
+            } else {
+                assert_eq!(report["bypass_audit_count"], 2);
+                &report["bypass_audit_recent"]
+            };
+            assert_eq!(records.as_array().unwrap().len(), 2);
+            assert_eq!(records[0]["tuple"], "first");
+            assert_eq!(records[1]["tuple"], "issue close");
+            assert_eq!(records[1]["as_of_unix_secs"], 100);
+        }
     }
 
     #[test]
@@ -12559,10 +12470,8 @@ INHERITED FLAGS
                                                     // Governed writes are relayed by the AFT
                                                     // daemon, so discovery looks for `aft`
                                                     // serving the relay operation.
-                                                    let response_body = json!({
-                                                        "op": "catalog.list",
-                                                        "generation": 1,
-                                                        "modules": [{
+                                                    let asked: Value = serde_json::from_slice(&frame.body).expect("catalog request");
+                                                    let response_body = crate::subc_fake::catalog_reply(&asked, 1, &json!([{
                                                             "module_id": "aft",
                                                             "module_version": "0.1.0",
                                                             "roles": [{
@@ -12573,9 +12482,7 @@ INHERITED FLAGS
                                                                 "identity_scope": ["project"]
                                                             }],
                                                             "control_ops": []
-                                                        }],
-                                                        "subc_ops": ["catalog.list", "route.open"]
-                                                    });
+                                                        }]));
                                                     let resp = Frame::build_with_version(
                                                         frame.header.ver,
                                                         FrameType::Response,

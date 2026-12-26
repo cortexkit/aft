@@ -403,6 +403,14 @@ pub(super) async fn handle_route_bind_completion(
 
     if let Some(identity) = routes.get(&route_id) {
         persistence::register_bound_scope(executor, route_id, identity);
+        if let Some(ctx) = executor.actor_context(&completion.bind_root_id) {
+            notify_ignored_project_settings(
+                &ctx,
+                &completion.bind_root_id,
+                &identity.session,
+                &completion.configure_response,
+            );
+        }
     }
     queue_post_bind_configure_and_completion_maintenance(&completion.bind_root_id, live_roots);
     if let Some(ctx) = executor.actor_context(&completion.bind_root_id) {
@@ -445,6 +453,106 @@ pub(super) async fn handle_route_bind_completion(
         completion.bind_root_id.as_path().display()
     );
     Ok(())
+}
+
+fn notify_ignored_project_settings(
+    ctx: &AppContext,
+    root: &ProjectRootId,
+    session: &str,
+    response: &Response,
+) {
+    let Some(warning) = response.data["warnings"].as_array().and_then(|warnings| {
+        warnings
+            .iter()
+            .find(|warning| warning["kind"] == "legacy_project_config_ignored")
+    }) else {
+        return;
+    };
+    let Some(sender) = ctx.progress_sender_handle() else {
+        return;
+    };
+    if ctx
+        .app()
+        .claim_ignored_project_settings_notice(root.as_path())
+    {
+        let mut frame = crate::protocol::ConfigureWarningsFrame::new(
+            root.as_path().display().to_string(),
+            vec![warning.clone()],
+        );
+        frame.session_id = Some(session.to_owned());
+        sender(PushFrame::ConfigureWarnings(frame));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_bind_warns_once_per_project_about_unread_legacy_settings() {
+        use crate::subc::test_support::test_root;
+        use crate::subc_config::{with_prepared_bind_config, ApprovedUser, PreparedBindConfig};
+
+        let app = crate::test_app();
+        let approved = ApprovedUser::new(crate::config_resolve::ConfigTier {
+            tier: "user".into(),
+            source: "approved settings".into(),
+            doc: "{}".into(),
+        });
+        for harness in ["opencode", "pi"] {
+            let (_dir, root) = test_root(harness);
+            let legacy = root.as_path().join(format!(".{harness}")).join("aft.jsonc");
+            let canonical = root.as_path().join(".cortexkit").join("aft.jsonc");
+            std::fs::create_dir(legacy.parent().unwrap()).unwrap();
+            std::fs::write(&legacy, "this is not valid JSON").unwrap();
+            let prepare = || {
+                PreparedBindConfig::read_with_approved(
+                    None,
+                    Some(&approved),
+                    root.as_path(),
+                    &harness.parse().unwrap(),
+                )
+                .unwrap()
+            };
+            let snapshot = prepare();
+            assert!(snapshot.tiers().iter().all(|tier| tier.tier != "project"));
+            let req: RawRequest = serde_json::from_value(json!({
+                "id": "bind", "command": "configure", "project_root": root.as_path(),
+                "harness": harness, "session_id": "bound-session",
+            }))
+            .unwrap();
+            let ctx = AppContext::from_app(Arc::clone(&app), Default::default());
+            let response = with_prepared_bind_config(snapshot, || {
+                crate::commands::configure::handle_configure(&req, &ctx)
+            });
+            assert!(response.success, "{:?}", response.data);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let sender: crate::context::ProgressSender = Arc::new(Box::new(move |frame| {
+                tx.send(frame).unwrap();
+            }));
+            ctx.set_progress_sender(Some(sender.clone()));
+            notify_ignored_project_settings(&ctx, &root, "bound-session", &response);
+            let PushFrame::ConfigureWarnings(frame) =
+                rx.try_recv().expect("legacy settings notice")
+            else {
+                panic!("expected a configure warning");
+            };
+            assert_eq!(frame.session_id.as_deref(), Some("bound-session"));
+            assert_eq!(frame.warnings[0]["message"], format!(
+                "CortexKit doesn't read the project settings in {}. Move the file to {} to use them.",
+                legacy.display(), canonical.display(),
+            ));
+            let rebound = AppContext::from_app(Arc::clone(&app), Default::default());
+            rebound.set_progress_sender(Some(sender));
+            notify_ignored_project_settings(&rebound, &root, "next-session", &response);
+            assert!(rx.try_recv().is_err());
+
+            std::fs::create_dir(canonical.parent().unwrap()).unwrap();
+            std::fs::write(&canonical, "{}").unwrap();
+            assert!(prepare().ignored_legacy_notice().is_none());
+        }
+    }
 }
 
 pub(super) async fn expire_overdue_route_binds(

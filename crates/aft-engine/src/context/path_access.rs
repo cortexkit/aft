@@ -13,7 +13,10 @@ use crate::protocol::Response;
 use aft_base::cortexkit_data::AgentWorkspace;
 
 use super::confinement::read_deny::home_folder;
-use super::{revoke_policy::StoredPolicy, AppContext, ReadPathPurpose};
+use super::{
+    reject_escaping_symlink, revoke_policy::StoredPolicy, AppContext, PathRestrictionContext,
+    ReadPathPurpose,
+};
 use aft_base::task_temp_reads::{admit_saved_output, is_admitted_saved_output, GeneralTempScope};
 use aft_shell::saved_outputs::{self, Saved};
 
@@ -302,6 +305,20 @@ fn shell_escape_floor_refusal(
     )
 }
 
+/// What the approval card of a sandbox escape stands for beside the command it
+/// shows.
+#[derive(Debug, Default)]
+pub struct EscapeCardCover {
+    /// The known targets outside the project.
+    pub outside: Vec<access_policy::AccessGrant>,
+    /// AFT couldn't read a part of the command, so there can be other targets.
+    pub unread: bool,
+    /// The scanner's own scan couldn't read every part of the command's text.
+    /// Reported on Approvals' card only, and never beside a program offer;
+    /// never changes what the card asks or covers.
+    pub partly_read: bool,
+}
+
 impl super::AppContext {
     /// A preview for plugin prechecks, not a grant or an authorization to run
     /// the tool. The tool still resolves and checks the path at dispatch.
@@ -402,14 +419,16 @@ impl super::AppContext {
         }
         if rule == OutsideRoots::Allow
             && matches!(
-                access_policy::current_ask_route(),
-                AskRoute::Plugin { .. }
+                self.ask_route(),
+                AskRoute::Missing
+                    | AskRoute::Plugin { .. }
                     | AskRoute::Unavailable
                     | AskRoute::Fork { .. }
                     | AskRoute::Deny
             )
         {
-            // Plugin hosts must still see the external paths to apply their own rules.
+            // Plugin hosts must still see the external paths to apply their own
+            // rules, and nobody answers for a call that lost its route.
             return Ok(());
         }
         let policy = self.access_policy(req_id)?;
@@ -452,37 +471,57 @@ impl super::AppContext {
         Ok(())
     }
 
-    /// Remove the questions about folders outside the project that the
-    /// approval card of a sandbox escape stands for, and return their targets.
-    /// The card shows the exact command and says that it gets full access, so
-    /// a session with nobody to answer a separate folder question needs only
-    /// that one approval.
+    /// Remove the questions that the approval card of a sandbox escape stands
+    /// for: those about folders outside the project, and those about a command
+    /// that AFT can't read. The card shows the exact command and says that it
+    /// gets full access, so a session with nobody to answer a separate
+    /// question needs only that one approval.
     ///
-    /// Nothing is removed on a route that cannot show the card or when
-    /// `outside_project` is not `ask`. An ask stays, and refuses the call, if
-    /// a target is unknown, is denied by the access policy, or is one of the
-    /// login files that the sandbox protects or a folder holding one. For a
-    /// command, the access policy itself covers only some of those files.
+    /// Nothing is removed on a route that cannot show the card. Folder
+    /// questions stay when `outside_project` is not `ask`, and questions about
+    /// the command itself stay when the person set `bash_permissions`. An ask
+    /// also stays, and refuses the call, if a known target is denied by the
+    /// access policy, or is one of the login files that the sandbox protects
+    /// or a folder holding one. For a command, the access policy itself covers
+    /// only some of those files.
     ///
     /// `other` holds the scan's targets for which it asks nothing, such as
     /// where the links in a zipped folder lead. A login file among them keeps
     /// the questions too, and refuses the call when there are none. The ones
     /// outside the project join the returned targets, so that a link added
     /// while the card waits is new.
+    ///
+    /// `written` holds the paths found anywhere in the text. When AFT can't
+    /// read the command, it can't tell what the command does with a login file
+    /// written there, so such a file refuses the call.
     pub fn take_outside_asks_for_escape_card(
         &self,
         req_id: &str,
         asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
         other: &crate::bash_permissions::scan::EscapeTargets,
-    ) -> Result<Vec<access_policy::AccessGrant>, Response> {
+        written: &[access_policy::AccessGrant],
+    ) -> Result<EscapeCardCover, Response> {
         use crate::access_policy::AskRoute;
-        use crate::bash_permissions::PermissionKind::ExternalDirectory;
+        use crate::bash_permissions::PermissionAsk;
+        use crate::bash_permissions::PermissionKind::{Bash, ExternalDirectory};
         use aft_db::login_files::CredentialList;
 
-        if self.request_outside_roots(req_id) != OutsideRoots::Ask
-            || !matches!(access_policy::current_ask_route(), AskRoute::Consent { .. })
-        {
-            return Ok(Vec::new());
+        let nothing = EscapeCardCover::default;
+        if !matches!(access_policy::current_ask_route(), AskRoute::Consent { .. }) {
+            return Ok(nothing());
+        }
+        let covers_folders = self.request_outside_roots(req_id) == OutsideRoots::Ask;
+        let covers_commands = !self.config().bash_permissions;
+        // The plain question about a command that AFT read names a pattern
+        // that could be allowed always; the others tell that it couldn't.
+        let unread = |ask: &PermissionAsk| {
+            covers_commands
+                && ask.kind == Bash
+                && (ask.unreadable || ask.reason.is_some() || ask.always.is_empty())
+        };
+        let any_unread = asks.iter().any(unread);
+        if !covers_folders && !any_unread {
+            return Ok(nothing());
         }
         let policy = self.access_policy(req_id)?;
         let outside = |target: &&access_policy::AccessGrant| {
@@ -490,34 +529,48 @@ impl super::AppContext {
             !policy.roots.iter().any(|root| path.starts_with(root))
                 && !aft_base::system_temp::is_system_temp_path(&path)
         };
-        let elsewhere: Vec<_> = other.omitted.iter().filter(outside).collect();
+        let elsewhere: Vec<_> = other
+            .omitted
+            .iter()
+            .filter(|_| covers_folders)
+            .filter(outside)
+            .collect();
         let questions = asks.iter().any(|ask| ask.kind == ExternalDirectory);
-        if !questions && elsewhere.is_empty() {
-            return Ok(Vec::new());
+        if !questions && !any_unread && elsewhere.is_empty() {
+            return Ok(nothing());
         }
         let home = home_folder();
         let logins = match CredentialList::load(&home, &policy.roots) {
             Ok(logins) => logins,
             Err(error) => {
-                log::warn!("folder questions stay beside the escape card: {error}");
-                return Ok(Vec::new());
+                log::warn!("permission questions stay beside the escape card: {error}");
+                return Ok(nothing());
             }
         };
+        if let Some(login) = written
+            .iter()
+            .filter(|_| any_unread)
+            .find(|target| logins.holds(&shell_policy_path(&target.path)))
+        {
+            return Err(denied_path(req_id, &login.path));
+        }
         let login = elsewhere
             .iter()
             .find(|target| logins.touches(&shell_policy_path(&target.path)));
         if let Some(login) = login.filter(|_| !questions) {
             return Err(denied_path(req_id, &login.path));
         }
-        if login.is_some() || !questions {
-            return Ok(Vec::new());
+        if login.is_some() || !(questions || any_unread) {
+            return Ok(nothing());
         }
-        let mut taken = Vec::new();
+        let mut cover = nothing();
         asks.retain(|ask| {
-            let covered = ask.kind == ExternalDirectory
+            let folder = covers_folders
+                && ask.kind == ExternalDirectory
                 && !ask.unreadable
                 && ask.reason.is_none()
-                && !ask.targets.is_empty()
+                && !ask.targets.is_empty();
+            let covered = (folder || unread(ask))
                 && ask.targets.iter().all(|target| {
                     let path = shell_policy_path(&target.path);
                     matches!(
@@ -526,15 +579,18 @@ impl super::AppContext {
                     ) && !logins.touches(&path)
                 });
             if covered {
-                taken.extend(ask.targets.iter().cloned());
+                cover.outside.extend(ask.targets.iter().cloned());
+                cover.unread |= !folder;
             }
             !covered
         });
-        if !taken.is_empty() {
-            taken.extend(elsewhere.into_iter().cloned());
-            taken.extend(other.listed.iter().filter(outside).cloned());
+        if covers_folders && (cover.unread || !cover.outside.is_empty()) {
+            cover.outside.extend(elsewhere.into_iter().cloned());
+            cover
+                .outside
+                .extend(other.listed.iter().filter(outside).cloned());
         }
-        Ok(taken)
+        Ok(cover)
     }
 
     /// Escape approval is not file access approval. Refuse known policy denials
@@ -575,13 +631,16 @@ impl super::AppContext {
                     ));
                 }
             }
-            // Only workers whose sandbox protects project controls have
-            // this extra restriction. Keep ordinary working-directory
+            // Only policies that protect project controls have this extra
+            // restriction. Keep ordinary working-directory
             // checks out of the recursive write check.
             if captured && operation == AccessOperation::Write && kind == GrantKind::Subtree {
                 match policy.decide_command_tree_write(path, &identity) {
                     AccessDecision::Deny(AccessDenial::ProjectControl) => {
                         return Err(project_control_refusal(self, req_id, path));
+                    }
+                    AccessDecision::Deny(AccessDenial::ProjectControlTooLarge(folder)) => {
+                        return Err(control_too_large(req_id, path, &folder));
                     }
                     AccessDecision::Deny(reason @ AccessDenial::ProjectControlUnverified(..)) => {
                         return Err(Response::error(
@@ -622,6 +681,42 @@ impl super::AppContext {
                     target.operation,
                     &identity,
                     path,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a relative path in an escaping command that names a protected
+    /// place from some folder. For paths whose folder can't be known; the
+    /// others are resolved and go to `check_shell_escape_argument_targets`.
+    pub fn check_shell_escape_unplaced_paths(
+        &self,
+        req_id: &str,
+        written: &std::collections::BTreeSet<String>,
+    ) -> Result<(), Response> {
+        if written.is_empty() {
+            return Ok(());
+        }
+        let policy = self.access_policy(req_id)?;
+        let home = home_folder();
+        let mut spelled: Vec<PathBuf> =
+            aft_db::login_files::closed_to_escapes(&home, |key| std::env::var_os(key)).collect();
+        spelled.extend(
+            self.config()
+                .sandbox
+                .read_deny
+                .iter()
+                .map(|path| aft_base::read_deny::expand_home(path, &home)),
+        );
+        for text in written {
+            if let Some(place) = policy.place_named_by_tail(&spelled, Path::new(text)) {
+                return Err(shell_escape_floor_refusal(
+                    req_id,
+                    &policy,
+                    AccessOperation::Read,
+                    &place,
+                    &place,
                 ));
             }
         }
@@ -692,8 +787,13 @@ impl super::AppContext {
         // refusals that the admitted route applies.
         let guarded = standalone || self.missing_plugin_route();
         let temp_override = crate::access_policy::temp::roots_override();
-        let worker_control_mode =
-            worker_control_mode(self, role == crate::db::access_grants::ScopeRole::Worker);
+        let attested_worker = access_policy::called_by_attested_worker();
+        let project_control_mode = project_control_mode(
+            self,
+            force_restrict,
+            attested_worker || role == crate::db::access_grants::ScopeRole::Worker,
+        );
+        let route_missing = self.ask_route() == access_policy::AskRoute::Missing;
         let scope_grants_denial = crate::access_policy::scope_grants_denial();
         let head_session = access_policy::linked_worktree::head_session();
         let in_head_scope = head_session.is_some();
@@ -730,8 +830,21 @@ impl super::AppContext {
             }
             grants.extend(handed_over.resolve());
             policy.install_scope_grants(grants, role);
-            policy.set_worker_project_control_mode(worker_control_mode);
+            if attested_worker {
+                policy.limit_to_worker();
+            }
+            policy.set_project_control_mode(project_control_mode);
             policy.mode = mode;
+            if route_missing {
+                // Nobody knows who is calling, so what the person allowed
+                // main agents doesn't count.
+                if policy.mode == access_policy::ApprovalMode::FullAccess {
+                    policy.mode = access_policy::ApprovalMode::Ask;
+                }
+                if policy.outside == AccessDecision::Allow {
+                    policy.outside = AccessDecision::Ask;
+                }
+            }
             if standalone && outside_exemptions {
                 policy.standalone_temp_roots =
                     crate::access_policy::temp::allowed_roots(temp_override.as_deref());
@@ -760,6 +873,94 @@ impl super::AppContext {
             Ok(build())
         }
     }
+
+    /// [`AppContext::validate_write_location`], also returning the identity
+    /// the access policy judged: the canonical parent plus the final
+    /// component as spelled. A caller that holds the parent directory open
+    /// can check that the directory it holds is the one that was judged.
+    pub fn authorize_write_location(
+        &self,
+        req_id: &str,
+        path: &Path,
+    ) -> Result<(PathBuf, PathBuf), Response> {
+        self.authorize_location(req_id, path, ReadPathPurpose::File)
+    }
+
+    /// [`Self::authorize_write_location`] for a delete. On Linux this admits
+    /// SQLite files under the temporary directory. The caller must refuse the
+    /// delete when a process uses them.
+    pub fn authorize_delete_location(
+        &self,
+        req_id: &str,
+        path: &Path,
+    ) -> Result<(PathBuf, PathBuf), Response> {
+        self.authorize_location(req_id, path, ReadPathPurpose::Delete)
+    }
+
+    fn authorize_location(
+        &self,
+        req_id: &str,
+        path: &Path,
+        purpose: ReadPathPurpose,
+    ) -> Result<(PathBuf, PathBuf), Response> {
+        // Only mutations validate write locations (see `MutationScope`).
+        let _io = crate::bounded_io::enter_mutation();
+        refuse_by_name(self, req_id, path)?;
+        self.check_unrestored_path(
+            req_id,
+            &crate::path_identity::normalize_path(&self.resolve_relative_path(path)),
+            None,
+            true,
+        )?;
+        let _share = self.admit_write_on_network_share(req_id, path)?;
+        let Some(PathRestrictionContext {
+            raw_root,
+            resolved_root,
+            path_for_resolution,
+        }) = self.path_restriction_context(req_id, path)?
+        else {
+            // Root restriction is off, so the caller's spelling is kept, but a
+            // relative spelling is rooted at the project root (or the working
+            // directory when none is configured): that location
+            // is what gets checked, and the handler must touch the same one
+            // rather than resolve the spelling against the daemon's cwd.
+            let rooted = self.resolve_relative_path(path);
+            let identity =
+                self.check_path_access(req_id, path, &rooted, None, purpose, true, true, None)?;
+            return Ok((rooted, identity));
+        };
+        let Some(file_name) = path_for_resolution.file_name() else {
+            let location = self.validate_path(req_id, path)?;
+            let identity = crate::policy_path::policy_path(&location);
+            return Ok((location, identity));
+        };
+        let parent = path_for_resolution
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        let id = req_id.to_string();
+        let original = path.to_path_buf();
+        let resolved_parent = crate::bounded_io::run(parent, None, move |parent| {
+            Ok(match std::fs::canonicalize(&parent) {
+                Ok(resolved) => Ok(resolved),
+                Err(_) => {
+                    reject_escaping_symlink(&id, &original, &parent, &resolved_root, &raw_root)
+                        .map(|()| resolve_with_existing_ancestors(&parent))
+                }
+            })
+        })
+        .map_err(|error| {
+            Response::error(
+                req_id,
+                crate::bounded_io::timeout_code(&error),
+                error.to_string(),
+            )
+        })??;
+        let resolved = resolved_parent.join(file_name);
+
+        let identity =
+            self.check_path_access(req_id, path, &resolved, None, purpose, true, true, None)?;
+        Ok((resolved, identity))
+    }
 }
 
 /// Whether a path that nobody can be asked about needs a grant although the
@@ -780,7 +981,9 @@ pub(super) fn refusal_reason(denial: &AccessDenial) -> &'static str {
     match denial {
         AccessDenial::Floor => "denied_floor",
         AccessDenial::ProjectControl => PROJECT_CONTROL_CODE,
-        AccessDenial::ProjectControlUnverified(..) => "path_access_denied",
+        AccessDenial::ProjectControlUnverified(..) | AccessDenial::ProjectControlTooLarge(_) => {
+            "path_access_denied"
+        }
         AccessDenial::OutsideRoots => "outside_roots_denied",
         AccessDenial::ReadOnly => "access_read_only",
         AccessDenial::UnsafeTemp(_) => "unsafe_temp_path",
@@ -788,12 +991,17 @@ pub(super) fn refusal_reason(denial: &AccessDenial) -> &'static str {
     }
 }
 
-pub(super) fn route_missing_response(req_id: &str) -> Response {
-    Response::error(
-        req_id,
-        "access_route_missing",
-        "plugin filesystem access requires its admitted permission route",
-    )
+/// The refusal of a call that should name a permission route but has none.
+pub(super) fn route_missing_response(ctx: &super::AppContext, req_id: &str) -> Response {
+    let message = match ctx.app().call_host() {
+        access_policy::CallHost::Standalone => {
+            "plugin filesystem access requires its admitted permission route"
+        }
+        access_policy::CallHost::Daemon => {
+            "AFT can't tell who may allow this call to leave the project, so it was refused."
+        }
+    };
+    Response::error(req_id, "access_route_missing", message)
 }
 
 /// The refusal of a file tool's path that the access policy denies.
@@ -820,7 +1028,7 @@ pub(super) fn denial_response(
         AccessDenial::UnsafeTemp(denial) => Response::error(
             req_id,
             "unsafe_temp_path",
-            denial.message(original, identity),
+            denial.message(original, identity, operation),
         ),
         AccessDenial::Floor => Response::error(
             req_id,
@@ -833,6 +1041,9 @@ pub(super) fn denial_response(
             original,
             raw.map_or_else(|| kind.into(), std::io::Error::from_raw_os_error),
         ),
+        AccessDenial::ProjectControlTooLarge(folder) => {
+            control_too_large(req_id, original, &folder)
+        }
         AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_) => {
             let root = ctx
                 .config()
@@ -845,10 +1056,16 @@ pub(super) fn denial_response(
     }
 }
 
+/// Whether the call is a worker's. The daemon's stamp on the call says so (see
+/// [`access_policy::CallScope`]). The database row can be missing after a
+/// failed registration, so it never makes a worker anything else.
 pub(super) fn current_call_is_worker(ctx: &super::AppContext) -> bool {
     let Some(scope) = access_policy::current_scope() else {
         return false;
     };
+    if scope.is_attested_worker() {
+        return true;
+    }
     let Some(db) = ctx.db() else {
         return false;
     };
@@ -858,7 +1075,20 @@ pub(super) fn current_call_is_worker(ctx: &super::AppContext) -> bool {
     crate::db::access_grants::is_worker(&conn, &scope).unwrap_or(false)
 }
 
-pub(super) fn worker_control_mode(ctx: &super::AppContext, worker: bool) -> Option<SandboxMode> {
+/// The sandbox mode whose protection of project controls (see
+/// [`access_policy::project_controls`]) counts for the file tools of this
+/// request. `None` for a main agent, which may change these files.
+fn project_control_mode(
+    ctx: &super::AppContext,
+    force_restrict: bool,
+    worker: bool,
+) -> Option<SandboxMode> {
+    // A confined request comes from a connected app, an agent on another
+    // computer or a worker that may not leave its checkout. The person's
+    // sandbox level for workers must not relax it.
+    if force_restrict {
+        return Some(SandboxMode::Strict);
+    }
     worker.then(|| {
         let principal = crate::sandbox_spawn::current_authenticated_principal();
         if crate::sandbox_spawn::principal_requires_strict(&principal) {
@@ -914,10 +1144,28 @@ pub(super) fn project_control_refusal(
     let path = relative.to_string_lossy();
     #[cfg(windows)]
     let path = path.replace('\\', "/");
+    let who = if ctx.request_force_restrict(req_id) && !current_call_is_worker(ctx) {
+        "Connected apps and agents on other computers can't change it; ask the person to change it."
+    } else {
+        "Worker sessions can't change it; ask the agent that started you."
+    };
     Response::error(
         req_id,
         PROJECT_CONTROL_CODE,
-        format!("{path} is a project control file (editor, agent, shell or Git settings). Worker sessions can't change it; ask the agent that started you."),
+        format!("{path} is a project control file (editor, agent, shell or Git settings). {who}"),
+    )
+}
+
+fn control_too_large(req_id: &str, path: &Path, folder: &Path) -> Response {
+    let limit = access_policy::project_controls::MAX_CHECKED_ENTRIES;
+    Response::error(
+        req_id,
+        "path_access_denied",
+        format!(
+            "{} can't be changed: {} has more than {limit} entries, too many to check whether one of them is a link to this file. Ask the person to make that folder smaller.",
+            path.display(),
+            folder.display()
+        ),
     )
 }
 

@@ -22,35 +22,25 @@
  *
  * A question about text for a terminal (`terminal-text.ts`) uses the same
  * mechanism with its own resource.
+ *
+ * OpenCode 1 has no such hook; `unreadable-v1.ts` handles it.
  */
 
 /** Tags a permission request for an unreadable command. A symbol key, so it
  * is copied by object spread but never reaches the host or any JSON. */
 export const UNREADABLE_COMMAND: unique symbol = Symbol("aft.unreadableCommand");
-const KEEP_UNREADABLE_PROMPT: unique symbol = Symbol("aft.keepUnreadablePrompt");
 
 export interface UnreadableCommandTag {
   [UNREADABLE_COMMAND]?: true;
-  [KEEP_UNREADABLE_PROMPT]?: true;
 }
 
 /** Tag `request` as asking for a command the scanner could not parse. */
-export function tagUnreadableCommand<T extends object>(
-  request: T,
-  keepPrompt = false,
-): T & UnreadableCommandTag {
-  return Object.assign(request, {
-    [UNREADABLE_COMMAND]: true as const,
-    ...(keepPrompt ? { [KEEP_UNREADABLE_PROMPT]: true as const } : {}),
-  });
+export function tagUnreadableCommand<T extends object>(request: T): T & UnreadableCommandTag {
+  return Object.assign(request, { [UNREADABLE_COMMAND]: true as const });
 }
 
 export function isUnreadableCommandRequest(request: object): boolean {
   return (request as UnreadableCommandTag)[UNREADABLE_COMMAND] === true;
-}
-
-export function keepsUnreadablePrompt(request: object): boolean {
-  return (request as UnreadableCommandTag)[KEEP_UNREADABLE_PROMPT] === true;
 }
 
 /** Tool calls and the resource OpenCode is evaluating for them now. */

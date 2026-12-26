@@ -676,3 +676,22 @@ test("zoom refuses empty batch and names conflicting entry locations", () => {
     prepareCanonicalPathArguments("zoom", { target: "a.rs", url: "a.rs", symbols: "main" }),
   ).toEqual({ batch: [{ target: "a.rs", symbols: "main" }] });
 });
+
+test("a sister tool's name for an argument is taken as the right one", () => {
+  for (const [tool, sister, own] of [
+    ["aft_outline", "path", "target"],
+    ["aft_search", "limit", "topK"],
+    ["bash_status", "stdoutOffset", "outputOffset"],
+  ] as const) {
+    const value = own === "target" ? "src" : 5;
+    expect(prepareCanonicalPathArguments(tool, { [sister]: value })).toEqual({ [own]: value });
+    expect(prepareCanonicalPathArguments(tool, { [sister]: value, [own]: value })).toEqual({
+      [own]: value,
+    });
+    expect(() => prepareCanonicalPathArguments(tool, { [sister]: value, [own]: 7 })).toThrow(
+      `send only \`${own}\``,
+    );
+  }
+  // Another plugin's tool of the same short name keeps its own arguments.
+  expect(prepareCanonicalPathArguments("search", { limit: 5 })).toEqual({ limit: 5 });
+});

@@ -32,16 +32,21 @@ use image_encode::{
 };
 mod image_encode;
 mod image_resize;
+mod missing;
 mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
 mod raw_text;
+mod registered;
 mod saved_output;
 pub(crate) use raw_text::HASHLINE_MODE as HASHLINE_RAW_TEXT_MODE;
 mod unranged;
 
 const DEFAULT_LIMIT: u32 = 2000;
 const MAX_LINE_LENGTH: usize = 2000;
+// Past the display cut, keep enough bytes to distinguish a whole key-shaped
+// run from one longer than the line budget, plus room for a UTF-8 character.
+const LINE_CONTEXT_BYTES: usize = 2 * MAX_LINE_LENGTH + 4;
 const MAX_BYTES: usize = 50 * 1024; // 50KB output cap
 /// Lines a hashline read leaves free under the tool-result line limit for its
 /// paging footer and the reminders and status bar appended after it. The
@@ -964,162 +969,6 @@ fn start_past_end_error(id: &str, start_line: u64, total_lines: u32) -> Response
     )
 }
 
-fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response {
-    let byte_size = bytes.len();
-    crate::run_tool_call::read_trace::note_file(byte_size as u64);
-    if let Some(media) = sniff_media(&bytes[..bytes.len().min(MEDIA_MAGIC_BYTES)]) {
-        capture::media(media, byte_size as u64);
-        if byte_size as u64 > MAX_FILE_READ_BYTES {
-            return media_file_too_large_response(&req.id, byte_size as u64);
-        }
-        return match media {
-            SniffedMedia::Pdf => handle_pdf_media(&req.id, bytes),
-            SniffedMedia::Image(kind) => handle_image_media(&req.id, bytes, kind),
-        };
-    }
-    if is_binary(&bytes) {
-        return Response::success(
-            &req.id,
-            serde_json::json!({
-                "binary": true,
-                "complete": true,
-                "byte_size": byte_size,
-                "message": format!("Binary file ({} bytes), cannot display as text", byte_size),
-            }),
-        );
-    }
-    let content = match String::from_utf8(bytes) {
-        Ok(content) => content,
-        Err(_) => {
-            return Response::success(
-                &req.id,
-                serde_json::json!({
-                    "binary": true,
-                    "complete": true,
-                    "byte_size": byte_size,
-                    "message": format!("Binary file ({} bytes), not valid UTF-8", byte_size),
-                }),
-            );
-        }
-    };
-    let lines = content.lines().collect::<Vec<_>>();
-    let total_lines = lines.len() as u32;
-    let limit = req
-        .params
-        .get("limit")
-        .and_then(|value| value.as_u64())
-        .filter(|value| *value > 0)
-        .map(|value| value as u32)
-        .unwrap_or(DEFAULT_LIMIT);
-    let start_line = req
-        .params
-        .get("start_line")
-        .and_then(|value| value.as_u64())
-        .map(|value| value.max(1) as u32)
-        .unwrap_or(1);
-    let explicit_end_line = req
-        .params
-        .get("end_line")
-        .and_then(|value| value.as_u64())
-        .filter(|value| *value > 0);
-    if let Some(end_line) = explicit_end_line {
-        if u64::from(start_line) > end_line {
-            return inverted_range_error(&req.id, u64::from(start_line), end_line);
-        }
-    }
-    if start_line > total_lines && total_lines > 0 {
-        return start_past_end_error(&req.id, u64::from(start_line), total_lines);
-    }
-    let end_line = explicit_end_line
-        .map(|value| value as u32)
-        .unwrap_or_else(|| {
-            start_line
-                .saturating_add(limit)
-                .saturating_sub(1)
-                .min(total_lines)
-        });
-    let start = (start_line.saturating_sub(1) as usize).min(lines.len());
-    let end = (end_line as usize).min(lines.len()).max(start);
-    if start >= lines.len() {
-        return Response::success(
-            &req.id,
-            serde_json::json!({
-                "content": "",
-                "complete": true,
-                "total_lines": total_lines,
-                "lines_read": 0,
-                "start_line": start_line,
-                "end_line": start_line,
-                "truncated": false,
-                "byte_size": byte_size,
-            }),
-        );
-    }
-    let mut output = String::new();
-    let mut output_bytes = 0usize;
-    let mut lines_read = 0u32;
-    let mut truncated_by_size = false;
-    let mut clipped_lines = Vec::new();
-    let mut read_output_tail = None;
-    let width = end.to_string().len();
-    for (offset, line) in lines[start..end].iter().enumerate() {
-        let line_number = start + offset + 1;
-        let clipped = line.len() > MAX_LINE_LENGTH;
-        let display = if clipped {
-            let safe_end = line.floor_char_boundary(MAX_LINE_LENGTH);
-            format!(
-                "{:>width$}: {}... (truncated)\n",
-                line_number,
-                &line[..safe_end],
-                width = width
-            )
-        } else {
-            format!("{:>width$}: {}\n", line_number, line, width = width)
-        };
-        output_bytes = output_bytes.saturating_add(display.len());
-        if output_bytes > MAX_BYTES {
-            truncated_by_size = true;
-            read_output_tail = Some(output.len());
-            output.push_str(&format!(
-                "... (output truncated at {}KB, use startLine/endLine to read sections)\n",
-                MAX_BYTES / 1024
-            ));
-            break;
-        }
-        if clipped {
-            clipped_lines.push(line_number);
-        }
-        output.push_str(&display);
-        lines_read = lines_read.saturating_add(1);
-    }
-    let actual_end = start_line + lines_read - u32::from(lines_read > 0);
-    capture::text(&clipped_lines, truncated_by_size);
-    let missing_lines = truncated_by_size || (!has_requested_range(req) && end < lines.len());
-    append_clipped_line_notice(
-        &mut output,
-        &mut read_output_tail,
-        &clipped_lines,
-        (!missing_lines).then_some(lines_read),
-    );
-    let truncated = missing_lines || !clipped_lines.is_empty();
-    let mut response = Response::success(
-        &req.id,
-        serde_json::json!({
-            "content": output,
-            "complete": !truncated,
-            "total_lines": total_lines,
-            "lines_read": lines_read,
-            "start_line": start_line,
-            "end_line": actual_end,
-            "truncated": truncated,
-            "read_output_tail": read_output_tail,
-            "byte_size": byte_size,
-        }),
-    );
-    raw_text::attach_bytes(req, content.as_bytes(), &mut response);
-    response
-}
-
 pub(crate) fn is_github_read_target(file: &str) -> bool {
     file.starts_with("issue://") || file.starts_with("pr://")
 }
@@ -1410,21 +1259,25 @@ fn github_read_response(
         // A start past the end selects nothing. An empty success would read
         // as "those lines exist and are empty", as for file reads.
         if start_line > completion.total_lines && completion.total_lines > 0 {
-            return Response::error(
-                &req.id,
-                "invalid_range",
-                format!(
-                    "invalid_range: startLine {start_line} is past the end of the document ({total} lines); no lines selected. Use a start line between 1 and {total}.",
-                    total = completion.total_lines
-                ),
+            let mut message = format!(
+                "invalid_range: startLine {start_line} is past the end of the document ({total} lines); no lines selected. Use a start line between 1 and {total}.",
+                total = completion.total_lines
             );
+            if completion.notice_lines > 0 {
+                // The length is that of a stored copy; the live document may
+                // be longer. No line was selected, so only the notice is here.
+                message.push('\n');
+                message.push_str(completion.content.trim_end());
+            }
+            return Response::error(&req.id, "invalid_range", message);
         }
-        // A page cut at the byte ceiling ends with the truncation notice,
-        // which is not a document line.
+        // Neither the notice before a cached page nor the truncation notice
+        // after a page cut at the byte ceiling is a document line.
         let lines_read = completion
             .content
             .lines()
             .count()
+            .saturating_sub(completion.notice_lines)
             .saturating_sub(usize::from(completion.page_cut_by_size));
         let actual_end = start_line.saturating_add(lines_read.saturating_sub(1));
         (
@@ -2282,7 +2135,7 @@ fn handle_read_file(
     let path = match ctx.validate_read_path(&req.id, req.session(), requested) {
         Ok(path) => path,
         Err(resp) if resp.data["code"] == "path_not_found" => {
-            return read_file_not_found(&req.id, &ctx.resolve_relative_path(requested));
+            return missing::response(req, ctx, &ctx.resolve_relative_path(requested));
         }
         Err(resp) => return resp,
     };
@@ -2290,29 +2143,33 @@ fn handle_read_file(
     #[cfg(test)]
     opened_checks::authorized();
 
-    if let Some(result) = ctx.output_files().read(req.session(), &path) {
-        return match result {
-            Ok(bytes) => handle_registered_artifact_read(req, bytes),
-            Err(error) => Response::error(
-                &req.id,
-                "artifact_refused",
-                format!("read: tool result refused: {error}"),
-            ),
-        };
+    if let Some(opened) = ctx.output_files().open(req.session(), &path) {
+        return opened
+            .and_then(|file| registered::read(req, file))
+            .unwrap_or_else(|error| {
+                Response::error(
+                    &req.id,
+                    "artifact_refused",
+                    format!("read: tool result refused: {error}"),
+                )
+            });
     }
 
-    if let Some(result) = ctx
+    if let Some(opened) = ctx
         .bash_background()
-        .read_artifact_path(req.session(), path.as_path())
+        .open_artifact_path(req.session(), path.as_path())
     {
-        return match result {
-            Ok(bytes) => handle_registered_artifact_read(req, bytes),
-            Err(error) => Response::error(
-                &req.id,
-                "artifact_refused",
-                format!("read: task artifact refused: {error}"),
-            ),
-        };
+        return opened
+            .and_then(|file| {
+                registered::read(req, file).map_err(|error| format!("artifact_refused: {error}"))
+            })
+            .unwrap_or_else(|error| {
+                Response::error(
+                    &req.id,
+                    "artifact_refused",
+                    format!("read: task artifact refused: {error}"),
+                )
+            });
     }
 
     // The helper owns only request data and file bytes, never the actor or its
@@ -2374,18 +2231,14 @@ fn handle_read_file(
             // Decoding, resizing and base64 encoding are CPU work, not OS access.
             // Run them after the filesystem helper returns so a slow image uses
             // the image-processing timeout rather than the filesystem deadline.
-            response.into_response(&req.id)
+            let response = response.into_response(&req.id);
+            if response.data["code"] == "not_found" {
+                return missing::response(req, ctx, &path);
+            }
+            response
         }
         Err(error) => Response::error(&req.id, "read_blocked", error.to_string()),
     }
-}
-
-fn read_file_not_found(id: &str, path: &Path) -> Response {
-    Response::error(
-        id,
-        "not_found",
-        format!("read: file not found: {}", path.display()),
-    )
 }
 
 fn handle_read_path(
@@ -2398,7 +2251,7 @@ fn handle_read_path(
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            return PreparedPathRead::Response(read_file_not_found(&req.id, path));
+            return PreparedPathRead::Response(missing::plain(&req.id, path));
         }
         Err(e) => {
             return PreparedPathRead::Response(Response::error(
@@ -2426,6 +2279,13 @@ fn handle_read_path(
         Ok(magic) => magic,
         Err(e) => {
             if let Some(alias) = aft_base::opened_floor::protected_alias(&e) {
+                if alias.is_location_unknown() {
+                    return PreparedPathRead::Response(Response::error(
+                        &req.id,
+                        "denied_floor",
+                        alias.to_string(),
+                    ));
+                }
                 return PreparedPathRead::Floor {
                     protected: alias.protected().map(Path::to_path_buf),
                     fallback: alias.to_string(),
@@ -2570,7 +2430,7 @@ fn handle_text_or_binary_read(
     let skip_render = true;
     let response = render_text_read(
         req,
-        content,
+        content.lines().map(clip_read_line),
         unranged::count_lines(raw_bytes),
         byte_size,
         start_line,
@@ -2585,9 +2445,23 @@ fn handle_text_or_binary_read(
     response
 }
 
-fn render_text_read(
+fn clip_read_line(line: &str) -> (&str, bool) {
+    if line.len() <= MAX_LINE_LENGTH {
+        return (line, false);
+    }
+    let end = line.floor_char_boundary(MAX_LINE_LENGTH);
+    let end = aft_base::text_boundary::preserve_token_boundaries(
+        line.as_bytes(),
+        0..end,
+        MAX_LINE_LENGTH,
+    )
+    .end;
+    (&line[..end], true)
+}
+
+fn render_text_read<'a>(
     req: &RawRequest,
-    content: &str,
+    lines: impl Iterator<Item = (&'a str, bool)>,
     total_lines: u32,
     byte_size: usize,
     start_line: u32,
@@ -2634,21 +2508,10 @@ fn render_text_read(
 
     let line_num_width = format!("{}", end_idx).len();
 
-    for (i, line) in content
-        .lines()
-        .skip(start_idx)
-        .take(end_idx - start_idx)
-        .enumerate()
+    for (i, (display_text, truncated_line)) in
+        lines.skip(start_idx).take(end_idx - start_idx).enumerate()
     {
         let line_num = start_idx + i + 1; // 1-based
-        let (display_text, truncated_line) = if line.len() > MAX_LINE_LENGTH {
-            // Find a safe UTF-8 boundary at or before MAX_LINE_LENGTH to avoid
-            // panicking on multi-byte characters (e.g. emoji, CJK).
-            let safe_end = line.floor_char_boundary(MAX_LINE_LENGTH);
-            (&line[..safe_end], true)
-        } else {
-            (line, false)
-        };
         let display_size = line_num_width
             + 2
             + display_text.len()
@@ -2846,7 +2709,7 @@ fn handle_streaming_range_read(
             observed_lines = observed_lines.saturating_add(1);
             continue;
         }
-        let allowance = (MAX_LINE_LENGTH + 4).min(scan_ceiling.saturating_sub(scanned_bytes));
+        let allowance = LINE_CONTEXT_BYTES.min(scan_ceiling.saturating_sub(scanned_bytes));
         if allowance == 0 || retained_bytes >= MAX_BYTES {
             scan_gap = true;
             missing_lines = true;
@@ -2872,6 +2735,13 @@ fn handle_streaming_range_read(
         }
         scanned_bytes += len;
         let partial_line = bytes.last() != Some(&b'\n') && len == allowance;
+        if partial_line && allowance < LINE_CONTEXT_BYTES {
+            // Without enough bytes after the cutoff, displaying this line's
+            // prefix could expose part of a password or key.
+            scan_gap = true;
+            missing_lines = true;
+            break;
+        }
         if bytes.last() == Some(&b'\n') {
             bytes.pop();
             if bytes.last() == Some(&b'\r') {
@@ -2890,8 +2760,9 @@ fn handle_streaming_range_read(
         };
         observed_lines = observed_lines.saturating_add(1);
         if index >= requested_start_idx {
+            let (line, clipped) = clip_read_line(line);
             retained_bytes += line.len() + 16;
-            selected_lines.push(line.to_string());
+            selected_lines.push((line.to_owned(), clipped));
         }
         if partial_line {
             scan_gap = true;
@@ -2967,15 +2838,13 @@ fn handle_streaming_range_read(
     let mut read_output_tail = None;
     let line_num_width = format!("{}", requested_start_idx + selected_lines.len()).len();
 
-    for (i, line) in selected_lines.iter().enumerate() {
+    for (i, (line, clipped)) in selected_lines.iter().enumerate() {
         let line_num = requested_start_idx + i + 1;
-        let clipped = line.len() > MAX_LINE_LENGTH;
-        let display_line = if clipped {
-            let safe_end = line.floor_char_boundary(MAX_LINE_LENGTH);
+        let display_line = if *clipped {
             format!(
                 "{:>width$}: {}... (truncated)\n",
                 line_num,
-                &line[..safe_end],
+                line,
                 width = line_num_width
             )
         } else {
@@ -2993,7 +2862,7 @@ fn handle_streaming_range_read(
             break;
         }
 
-        if clipped {
+        if *clipped {
             clipped_lines.push(line_num);
         }
         output.push_str(&display_line);
@@ -3290,6 +3159,8 @@ mod tests {
         for name in [".aft-flush-123-1", ".aft-flush-not-private", "visible.rs"] {
             std::fs::write(root.path().join(name), "").unwrap();
         }
+        std::fs::create_dir(root.path().join(".aft-flush-123-2")).unwrap();
+        std::fs::create_dir(root.path().join(".aft-cookie-123-nonce")).unwrap();
         let request = serde_json::from_value(
             serde_json::json!({"id":"flush-list", "command":"read", "params":{}}),
         )
@@ -3309,6 +3180,43 @@ mod tests {
 
     use crate::config::Config;
     use crate::context::default_language_provider_factory;
+
+    #[test]
+    fn token_boundaries_are_preserved_by_all_read_line_previews() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("text.txt");
+        let req = serde_json::from_value(json!({"id":"read", "command":"read"})).unwrap();
+        let token = "Az-012345_6789+/=BCDef";
+        let prefix = " ".repeat(super::MAX_LINE_LENGTH - 10);
+        // Put the key over both the display cutoff and the streaming chunk edge.
+        let text = format!(
+            "{}\n{prefix}{token}\nlast\n",
+            "a".repeat(64 * 1024 - super::MAX_LINE_LENGTH - 1)
+        );
+        std::fs::write(&path, &text).unwrap();
+        let legacy = super::render_text_read(
+            &req,
+            text.lines().map(super::clip_read_line),
+            3,
+            text.len(),
+            1,
+            None,
+            2000,
+            false,
+        );
+        let ranged =
+            super::handle_streaming_range_read(&req, &path, text.len() as u64, 2, Some(3), 2);
+        let registered = super::registered::read(&req, text.as_bytes()).unwrap();
+        let streamed = super::unranged::read(&req, &path, 2000);
+        for reply in [legacy, ranged, registered, streamed] {
+            let shown = reply.data["content"].as_str().unwrap();
+            assert!(shown.contains(&format!("2: {prefix}... (truncated)\n")));
+            assert!(shown.contains("3: last"));
+            for piece in token.as_bytes().windows(8) {
+                assert!(!shown.as_bytes().windows(8).any(|bytes| bytes == piece));
+            }
+        }
+    }
 
     #[test]
     fn edit_review_opus_7_unranged_read_retains_only_the_rendered_window() {
@@ -3351,6 +3259,7 @@ mod tests {
             document: None,
             diff_page: None,
             page_cut_by_size,
+            notice_lines: 0,
             document_gap,
         };
 
@@ -3407,6 +3316,7 @@ mod tests {
             document: None,
             diff_page: None,
             page_cut_by_size: false,
+            notice_lines: 0,
             document_gap: false,
         };
 
@@ -3447,6 +3357,7 @@ mod tests {
                 document: None,
                 diff_page: None,
                 page_cut_by_size: false,
+                notice_lines: 0,
                 document_gap: false,
             },
             1,
@@ -3507,6 +3418,7 @@ mod tests {
             document: None,
             diff_page: None,
             page_cut_by_size: false,
+            notice_lines: 0,
             document_gap: false,
         };
         let legacy = github_read_response(&request, completion(), 1, None);
@@ -3565,6 +3477,7 @@ mod tests {
             document: None,
             diff_page: None,
             page_cut_by_size: false,
+            notice_lines: 0,
             document_gap: false,
         };
         assert!(github_read_response(&request, completion(), 1, None).success);
@@ -3599,6 +3512,7 @@ mod tests {
             document: None,
             diff_page: None,
             page_cut_by_size: false,
+            notice_lines: 0,
             document_gap: false,
         };
         let _budget = aft_net::secret::call_context::enter(true);
@@ -5361,6 +5275,110 @@ mod github_deferred_deadline_tests {
             Some("# Pull request cached by an older build\n"),
             false,
         );
+    }
+
+    #[test]
+    fn a_cached_page_holds_the_lines_of_the_live_page_below_its_notice() {
+        let config = crate::config::GithubConfig {
+            read: true,
+            ..Default::default()
+        };
+        for (resource, notice_lines) in [("issue://owner/repo/1", 1), ("pr://owner/repo/1", 2)] {
+            let storage = tempfile::tempdir().unwrap();
+            let database = storage.path().join("aft.db");
+            let document = GithubDocument {
+                kind: if notice_lines == 1 {
+                    crate::github_read::GithubDocumentKind::Issue
+                } else {
+                    crate::github_read::GithubDocumentKind::PullRequest
+                },
+                body: (1..=2_500).map(|row| format!("row {row}\n")).collect(),
+                ..fixture_pull_request()
+            };
+            let start = |result, range: Option<(usize, usize)>| {
+                let mut params = serde_json::json!({
+                    "id": "cached-page", "command": "read", "file": resource,
+                });
+                if let Some((start, end)) = range {
+                    params["start_line"] = start.into();
+                    params["end_line"] = end.into();
+                }
+                let req: RawRequest = serde_json::from_value(params).unwrap();
+                let engine = GithubReadEngine::new(
+                    sqlite_cache_store(&database),
+                    Arc::new(FixtureFetch(result)),
+                    Arc::new(NoImages),
+                    Arc::new(FixedClock),
+                );
+                let request =
+                    GithubReadRequest::parse(resource, "/fixture", "identity", None).unwrap();
+                let (selector, start_line) = github_read_selector(&req);
+                let GithubReadStart::Deferred(deferred) =
+                    engine.start(&config, request, selector).unwrap()
+                else {
+                    panic!("read must attempt a live fetch");
+                };
+                (req, start_line, deferred.into_parts())
+            };
+            let limit = Duration::from_secs(60);
+            // The first page of a long document, a page inside it, and a start
+            // past its end.
+            for range in [None, Some((10, 12)), Some((9_000, 9_010))] {
+                let (req, start_line, (receiver, _)) = start(Ok(document.clone()), range);
+                let live = receiver.recv_timeout(limit).unwrap().unwrap();
+                let live = github_read_response(&req, live, start_line, None);
+
+                let offline = GithubReadError::FetchFailed("offline".into());
+                let (req, start_line, (receiver, late)) = start(Err(offline), range);
+                for cached in [
+                    receiver.recv_timeout(limit).unwrap().unwrap(),
+                    late.answer(limit).unwrap(),
+                ] {
+                    assert_eq!(cached.notice_lines, notice_lines, "{resource} {range:?}");
+                    let cached = github_read_response(&req, cached, start_line, None);
+                    assert_eq!(cached.success, live.success);
+                    if !live.success {
+                        let message = cached.data["message"].as_str().unwrap();
+                        let live = live.data["message"].as_str().unwrap();
+                        assert!(message.starts_with(live), "{message}");
+                        assert!(message.contains("\n[cached copy from "), "{message}");
+                        continue;
+                    }
+                    let content = cached.data["content"].as_str().unwrap();
+                    let notice = content
+                        .strip_suffix(live.data["content"].as_str().unwrap())
+                        .unwrap_or_else(|| panic!("{resource} {range:?}: other lines: {content}"));
+                    assert!(notice.starts_with("[cached copy from "), "{notice}");
+                    assert_eq!(notice.lines().count(), notice_lines);
+                    for field in [
+                        "total_lines",
+                        "lines_read",
+                        "start_line",
+                        "end_line",
+                        "truncated",
+                    ] {
+                        assert_eq!(cached.data[field], live.data[field], "{field}");
+                    }
+                    // The footer names the line to go on from.
+                    assert_eq!(
+                        crate::subc_format::format_read_footer(range.is_some(), &cached.data),
+                        crate::subc_format::format_read_footer(range.is_some(), &live.data),
+                    );
+                }
+                match range {
+                    None => {
+                        assert_eq!(live.data["end_line"], 2_000);
+                        assert!(crate::subc_format::format_read_footer(false, &live.data)
+                            .contains("(Showing lines 1-2000 of "));
+                    }
+                    Some((10, _)) => {
+                        assert_eq!(live.data["end_line"], 12);
+                        assert!(live.data["content"].as_str().unwrap().contains("row "));
+                    }
+                    Some(_) => assert!(!live.success),
+                }
+            }
+        }
     }
 
     #[test]

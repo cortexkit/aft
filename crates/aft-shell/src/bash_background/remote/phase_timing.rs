@@ -2,8 +2,8 @@ use super::RemoteTask;
 use crate::bash_background::notice_text::remote_running_duration;
 use crate::bash_background::persistence::{unix_millis, PersistedTask};
 use crate::exec_remote::types::{Progress, ProgressPhase};
-use crate::lsp::manager::format_retry_delay;
 use crate::protocol::BashRemoteTiming;
+use crate::shell_format::format_retry_delay;
 use std::path::Path;
 use std::time::Duration;
 
@@ -104,7 +104,7 @@ fn is_prepare(phase: &ProgressPhase) -> bool {
 }
 
 /// What a job that has not started its command is waiting for, as the runner
-/// last reported it. It is shown to the reader and decides nothing else.
+/// last reported it in this process.
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteAdmissionProgress {
     phase: ProgressPhase,
@@ -114,6 +114,13 @@ pub(crate) struct RemoteAdmissionProgress {
 }
 
 impl RemoteAdmissionProgress {
+    pub(super) fn is_waiting_for_placement(&self) -> bool {
+        matches!(
+            self.phase,
+            ProgressPhase::QueueWait | ProgressPhase::PlacementWait
+        )
+    }
+
     pub(super) fn from_frame(progress: &Progress, received_at_ms: u64) -> Option<Self> {
         let phase = progress.phase();
         let detail = progress

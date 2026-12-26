@@ -443,3 +443,215 @@ fn project_control_walk_cost_per_edit() {
         strict - off
     );
 }
+
+/// A request confined to the project comes from a connected app or from an
+/// agent on another computer. The person's own level for workers must not open
+/// the control files to it, and everything else in the project stays writable.
+#[test]
+fn project_control_files_are_closed_to_every_write_of_a_confined_request() {
+    const SESSION: &str = "app";
+    type Handler = fn(&RawRequest, &AppContext) -> Response;
+    let (_dir, root, ctx) = fixture();
+    ctx.update_config(|config| {
+        config.sandbox.profile.head = SandboxMode::Off;
+        config.sandbox.profile.worker = SandboxMode::Off;
+    });
+    let call = |handler: Handler, command: &str, params: Value, confined: bool| {
+        let id = format!("{command}-{confined}");
+        let _confined = confined.then(|| ctx.force_restrict_guard(&id));
+        handler(
+            &RawRequest {
+                id,
+                command: command.into(),
+                params,
+                lsp_hints: None,
+                session_id: Some(SESSION.into()),
+            },
+            &ctx,
+        )
+    };
+    let refused = |response: &Response, path: &str| {
+        assert_eq!(
+            response.data["code"], "access_project_control",
+            "{response:?}"
+        );
+        assert_eq!(response.data["message"], format!("{path} is a project control file (editor, agent, shell or Git settings). Connected apps and agents on other computers can't change it; ask the person to change it."));
+    };
+    let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+    let write: Handler = super::write::handle_write;
+
+    fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    fs::create_dir_all(root.join(".vscode")).unwrap();
+    for path in [
+        ".git/config",
+        ".git/hooks/pre-commit",
+        ".envrc",
+        ".vscode/tasks.json",
+    ] {
+        fs::write(root.join(path), "old\n").unwrap();
+        let reply = call(
+            write,
+            "write",
+            json!({"file": path, "content": "new\n"}),
+            true,
+        );
+        refused(&reply, path);
+        assert_eq!(read(path), "old\n");
+    }
+
+    // The person's own session leaves an undo step and a checkpoint behind.
+    let control = ".vscode/launch.ts";
+    fs::write(root.join(control), "old(1);\n").unwrap();
+    let saved = call(
+        super::checkpoint::handle_checkpoint,
+        "checkpoint",
+        json!({"name": "before", "files": [control]}),
+        false,
+    );
+    assert!(saved.success, "{saved:?}");
+    let changed = call(
+        write,
+        "write",
+        json!({"file": control, "content": "old(2);\n"}),
+        false,
+    );
+    assert!(changed.success, "{changed:?}");
+    fs::write(root.join("ordinary.txt"), "source\n").unwrap();
+
+    let operations: [(&str, Handler, Value); 9] = [
+        (
+            "edit",
+            super::edit_match::handle_edit_match,
+            json!({"file": control, "match": "old", "replacement": "new"}),
+        ),
+        (
+            "apply_patch",
+            super::apply_patch::handle_apply_patch,
+            json!({"patch_text": format!("*** Begin Patch\n*** Update File: {control}\n@@\n-old(2);\n+new(2);\n*** End Patch"), "validate": "off"}),
+        ),
+        (
+            "delete",
+            super::delete_file::handle_delete_file,
+            json!({"file": control}),
+        ),
+        (
+            "move in",
+            super::move_file::handle_move_file,
+            json!({"file": "ordinary.txt", "destination": ".vscode/moved.txt"}),
+        ),
+        (
+            "move out",
+            super::move_file::handle_move_file,
+            json!({"file": control, "destination": "moved.ts"}),
+        ),
+        ("undo", super::undo::handle_undo, json!({"file": control})),
+        ("undo last", super::undo::handle_undo, json!({})),
+        (
+            "restore",
+            super::restore_checkpoint::handle_restore_checkpoint,
+            json!({"name": "before"}),
+        ),
+        (
+            "ast_replace",
+            super::ast_replace::handle_ast_replace,
+            json!({"pattern": "old($A)", "rewrite": "new($A)", "lang": "typescript", "paths": [control], "dry_run": false}),
+        ),
+    ];
+    for (operation, handler, params) in operations {
+        let reply = call(handler, operation, params, true);
+        assert_eq!(
+            reply.data["code"], "access_project_control",
+            "{operation}: {reply:?}"
+        );
+        assert_eq!(read(control), "old(2);\n", "{operation}");
+        assert_eq!(read("ordinary.txt"), "source\n", "{operation}");
+        assert!(!root.join("moved.ts").exists(), "{operation}");
+        assert!(!root.join(".vscode/moved.txt").exists(), "{operation}");
+    }
+
+    for path in [
+        "src/main.ts",
+        "package.json",
+        "Makefile",
+        ".github/workflows/ci.yml",
+        ".gitignore",
+        "src/.vscode/tasks.json",
+    ] {
+        for content in ["first\n", "second\n"] {
+            let reply = call(
+                write,
+                "write",
+                json!({"file": path, "content": content, "create_dirs": true}),
+                true,
+            );
+            assert!(reply.success, "{path}: {reply:?}");
+            assert_eq!(read(path), content);
+        }
+    }
+
+    // The same undo works for the person's own session.
+    let undone = call(
+        super::undo::handle_undo,
+        "undo",
+        json!({"file": control}),
+        false,
+    );
+    assert!(undone.success, "{undone:?}");
+    assert_eq!(read(control), "old(1);\n");
+}
+
+/// A write must not get slow, or impossible, beside large agent settings.
+#[test]
+fn a_confined_write_beside_too_many_settings_names_the_large_folder() {
+    let (_dir, root, ctx) = fixture();
+    let packages = root.join(".pi/node_modules");
+    let write = |id: &str| {
+        let _confined = ctx.force_restrict_guard(id);
+        super::write::handle_write(
+            &RawRequest {
+                id: id.into(),
+                command: "write".into(),
+                params: json!({"file": "ordinary.txt", "content": format!("{id}\n")}),
+                lsp_hints: None,
+                session_id: None,
+            },
+            &ctx,
+        )
+    };
+    // About as many files per folder as installed packages have.
+    let fill = |files: std::ops::Range<usize>| {
+        for index in files {
+            let folder = packages.join((index / 10).to_string());
+            if index % 10 == 0 {
+                fs::create_dir_all(&folder).unwrap();
+            }
+            fs::write(folder.join((index % 10).to_string()), []).unwrap();
+        }
+    };
+    let mut from = 0;
+    for files in [7_000, 54_000] {
+        fill(from..files);
+        from = files;
+        let mut times: Vec<_> = (0..5)
+            .map(|round| {
+                let started = std::time::Instant::now();
+                let reply = write(&format!("{files}-{round}"));
+                assert!(reply.success, "{reply:?}");
+                started.elapsed()
+            })
+            .collect();
+        times.sort_unstable();
+        eprintln!(
+            "one write beside {} entries: median {:?}",
+            files + files / 10,
+            times[2]
+        );
+    }
+    fill(from..60_000);
+    let refused = write("too-many");
+    assert_eq!(refused.data["code"], "path_access_denied", "{refused:?}");
+    assert_eq!(
+        refused.data["message"],
+        format!("ordinary.txt can't be changed: {} has more than 65536 entries, too many to check whether one of them is a link to this file. Ask the person to make that folder smaller.", root.join(".pi").display().to_string().trim_start_matches(r"\\?\"))
+    );
+}

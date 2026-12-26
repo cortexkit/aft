@@ -198,23 +198,3 @@ export async function flushConfigureWarningsOnIdle(sessionId: string): Promise<v
     pending.warnings,
   );
 }
-
-/** @deprecated Use {@link enqueueConfigureWarningsForSession} + {@link flushConfigureWarningsOnIdle}. */
-export async function handleConfigureWarningsForSession(context: {
-  projectRoot: string;
-  sessionId?: string | null;
-  client?: unknown;
-  bridge: Pick<AftProjectTransport, "send">;
-  warnings: unknown[];
-  configDroppedKeys?: unknown;
-  fallbackClient: unknown;
-  storageDir: string;
-  pluginVersion: string;
-  serverUrl?: string;
-  delivery?: ConfigureWarningsDelivery;
-}): Promise<void> {
-  enqueueConfigureWarningsForSession(context);
-  if (context.sessionId) {
-    await flushConfigureWarningsOnIdle(context.sessionId);
-  }
-}

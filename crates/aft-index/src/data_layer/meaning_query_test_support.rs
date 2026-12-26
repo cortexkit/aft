@@ -40,6 +40,12 @@ impl Gate {
         self.opened.notify_all();
     }
 
+    /// Holds the requests that name the marker again.
+    #[cfg(feature = "test-support")]
+    pub fn close(&self) {
+        *self.open.lock().unwrap() = false;
+    }
+
     #[cfg(feature = "test-support")]
     pub fn texts_embedded(&self) -> usize {
         self.texts.load(Ordering::SeqCst)

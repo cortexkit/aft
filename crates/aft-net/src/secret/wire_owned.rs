@@ -342,8 +342,7 @@ mod classified_error_tests {
     }
 
     /// The vault's own recordings: every `reason` it gives, for AFT and for
-    /// other callers. AFT has no words of its own for `computer_removed` yet
-    /// and reads it as a refusal without a reason.
+    /// other callers.
     #[test]
     fn every_recorded_refusal_reason_is_read() {
         let samples: serde_json::Value = serde_json::from_str(include_str!(
@@ -357,7 +356,8 @@ mod classified_error_tests {
                 "unknown_name" => Some(NotFoundReason::UnknownName),
                 "other_destination" => Some(NotFoundReason::OtherDestination),
                 "no_fonso" => Some(NotFoundReason::NoFonso),
-                "another_caller" | "computer_removed" => None,
+                "computer_removed" => Some(NotFoundReason::ComputerRemoved),
+                "another_caller" => None,
                 case => panic!("a case this test doesn't know: {case}"),
             };
             let body = serde_json::to_vec(&sample["response"]).unwrap();

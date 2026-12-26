@@ -28,8 +28,9 @@ pub(crate) fn classification(name: &str) -> Option<bool> {
         | "undo_preview" | "edit_history" | "checkpoint" | "checkpoint_paths"
         | "list_checkpoints" | "restore_checkpoint" | "safety_purge" | "safety_purge_paths"
         | "snapshot" => Some(true),
-        // Subscriptions and request cancellation only touch transport state.
-        "bg_events" | "cancel_request" => Some(false),
+        // Subscriptions, request cancellation and closing a host registration
+        // only touch in-memory state.
+        "bg_events" | "cancel_request" | "release_edit_registration" => Some(false),
         "configure"
         | "ping"
         | "version"

@@ -50,6 +50,13 @@ pub enum Reply {
         started: oneshot::Sender<()>,
         closed: oneshot::Sender<()>,
     },
+    /// Sends as many bytes of the body as each step says, and all that is left
+    /// once the test drops the sender.
+    #[allow(dead_code)] // Used by the download tests.
+    Paced {
+        body: Vec<u8>,
+        steps: mpsc::UnboundedReceiver<usize>,
+    },
     #[allow(dead_code)] // Used by the coordinator tests.
     Gated {
         body: Vec<u8>,
@@ -293,6 +300,21 @@ async fn serve(
             let _ = started.send(());
             let _ = stream.read(&mut buffer).await;
             let _ = closed.send(());
+        }
+        Reply::Paced { body, mut steps } => {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).await?;
+            let mut rest = body.as_slice();
+            while let Some(count) = steps.recv().await {
+                let (now, later) = rest.split_at(count);
+                stream.write_all(now).await?;
+                stream.flush().await?;
+                rest = later;
+            }
+            stream.write_all(rest).await?;
         }
         Reply::Gated {
             body,

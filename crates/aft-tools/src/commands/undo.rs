@@ -8,6 +8,14 @@ use std::path::{Path, PathBuf};
 mod interrupted_tests;
 
 #[cfg(test)]
+#[path = "undo_concurrent_save_tests.rs"]
+mod concurrent_save_tests;
+
+#[cfg(test)]
+#[path = "undo_checkpoint_limit_tests.rs"]
+mod checkpoint_limit_tests;
+
+#[cfg(test)]
 mod audit_regressions {
     use super::*;
 
@@ -75,6 +83,81 @@ mod audit_regressions {
         assert!(response.success, "{:?}", response.data);
         assert_eq!(std::fs::read_to_string(first).unwrap(), "before");
         assert_eq!(std::fs::read_to_string(second).unwrap(), "after");
+    }
+
+    #[test]
+    fn undo_reports_an_external_rename_and_refuses_to_recreate_its_folder() {
+        use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+        use serde_json::json;
+
+        for by_file in [false, true] {
+            for rename_folder in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let folder = root.join("old");
+                let file = folder.join("file.txt");
+                std::fs::create_dir(&folder).unwrap();
+                std::fs::write(&file, "before").unwrap();
+                let ctx = crate::test_context(
+                    Box::new(crate::parser::TreeSitterProvider::new()),
+                    crate::config::Config {
+                        project_root: Some(root.clone()),
+                        ..Default::default()
+                    },
+                );
+                let mut params = json!({"id": "undo-missing", "command": "undo"});
+                if by_file {
+                    params["file"] = json!(file);
+                }
+                let request: RawRequest = serde_json::from_value(params).unwrap();
+                {
+                    let mut backup = ctx.backup().lock();
+                    backup.permit_temp_path_snapshots_for_test();
+                    backup
+                        .snapshot_with_op(request.session(), &file, "before", Some("edit"))
+                        .unwrap();
+                    std::fs::write(&file, "after").unwrap();
+                    backup.record_post_mutation_states();
+                }
+
+                let renamed = if rename_folder {
+                    let renamed_folder = root.join("new");
+                    std::fs::rename(&folder, &renamed_folder).unwrap();
+                    renamed_folder.join("file.txt")
+                } else {
+                    let renamed_file = folder.join("renamed.txt");
+                    std::fs::rename(&file, &renamed_file).unwrap();
+                    renamed_file
+                };
+
+                let undo = handle_undo(&request, &ctx);
+                assert_eq!(std::fs::read_to_string(&renamed).unwrap(), "after");
+                if rename_folder {
+                    assert!(!undo.success, "{undo:?}");
+                    assert!(!folder.exists());
+                    assert_eq!(undo.data["message"], format!(
+                        "Undo stopped: {} and its folder are gone, so the file was probably moved or renamed. Nothing was changed.",
+                        file.display()
+                    ));
+                    assert_eq!(
+                        ctx.backup().lock().history(request.session(), &file).len(),
+                        1
+                    );
+                } else {
+                    assert!(undo.success, "{undo:?}");
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+                    let warning = format!(
+                        "{} didn't exist any more; undo created it again. If it was renamed, the renamed file still has the newer content.",
+                        file.display()
+                    );
+                    if by_file {
+                        assert_eq!(undo.data["warning"], warning);
+                    } else {
+                        assert_eq!(undo.data["warnings"], json!([warning]));
+                    }
+                }
+            }
+        }
     }
 
     fn with_switched_undo_namespace(run: impl FnOnce(&AppContext, &Path, &Path)) {
@@ -220,16 +303,20 @@ fn external_change_checkpoint_name(paths: &[PathBuf]) -> String {
 
 /// Save `paths` as one session-scoped checkpoint. Every file must make it
 /// in; a partial checkpoint would let undo overwrite the file left out.
+/// `evicted` gets the names of the older checkpoints that went for it.
 fn save_external_change(
     ctx: &AppContext,
     session: &str,
     paths: &[PathBuf],
+    evicted: &mut Vec<String>,
 ) -> Result<String, AftError> {
     let name = external_change_checkpoint_name(paths);
-    let mut checkpoints = ctx.checkpoint().lock();
-    let info = checkpoints.create_for_files(session, &name, paths.to_vec())?;
+    let info = ctx
+        .checkpoint()
+        .lock()
+        .create_before_undo(session, &name, paths.to_vec())?;
+    evicted.extend(info.evicted);
     if let Some((path, error)) = info.skipped.first() {
-        checkpoints.delete(session, &name);
         return Err(AftError::IoError {
             path: path.display().to_string(),
             message: format!(
@@ -239,6 +326,23 @@ fn save_external_change(
         });
     }
     Ok(name)
+}
+
+/// Why there is nothing to restore for an edit that an older version made
+/// through a link: it saved the link instead of the text.
+const ONLY_A_LINK: &str = "link_only";
+const ONLY_A_LINK_SAVED: &str =
+    "an older version of AFT made it through a link and saved only the link, not the text";
+
+/// Check the location whose newest undo step the caller means with `named`,
+/// which was checked already. An edit through a link is saved for the file the
+/// link leads to, so undoing it writes there.
+fn step_location(ctx: &AppContext, req: &RawRequest, named: PathBuf) -> Result<PathBuf, Response> {
+    let step = ctx.backup().lock().newest_step_path(req.session(), &named);
+    if step == named {
+        return Ok(named);
+    }
+    ctx.validate_write_location(&req.id, &step)
 }
 
 /// How many times an operation undo re-plans after the operation changed
@@ -321,7 +425,9 @@ pub(super) fn authorization_hook_for_test(req_id: &str) {
 /// Params: `file` (string, optional) — path to a single file to undo.
 /// Returns: `{ path, backup_id }` on success, or `no_undo_history` error. When
 /// the file had changed outside AFT, its content is first saved as a
-/// checkpoint, named in `external_change_checkpoint` and in `warning`.
+/// checkpoint, named in `external_change_checkpoint` and in `warning`. If an
+/// older checkpoint went for it, `evicted` names that one, also when the undo
+/// then failed.
 ///
 /// Authorization can run bounded filesystem probes or return a request for user
 /// approval. Keep those probes outside the backup store and stack locks so
@@ -329,8 +435,17 @@ pub(super) fn authorization_hook_for_test(req_id: &str) {
 /// releases them, authorizes the plan, then restores only if the plan is
 /// still current, planning again (a bounded number of times) if not.
 pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
+    let mut evicted = Vec::new();
+    let mut response = undo(req, ctx, &mut evicted);
+    if !evicted.is_empty() {
+        response.data["evicted"] = serde_json::json!(evicted);
+    }
+    response
+}
+
+fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Response {
     let session = req.session();
-    let mut save = |paths: &[PathBuf]| save_external_change(ctx, session, paths);
+    let mut save = |paths: &[PathBuf]| save_external_change(ctx, session, paths, evicted);
 
     let Some(file) = req
         .params
@@ -343,11 +458,19 @@ pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
             .lock()
             .take_latest_skipped_reason_for_undo(req.session(), None)
         {
-            return backup_skipped_response(req, reason);
+            return backup_skipped_response(req, reason.as_str());
         }
+        let mut without_text = Vec::new();
         for _ in 0..MAX_UNDO_PLAN_ATTEMPTS {
-            let plan = match ctx.backup().lock().plan_last_operation(req.session()) {
-                Ok(plan) => plan,
+            let plan = {
+                let mut backup = ctx.backup().lock();
+                backup
+                    .plan_last_operation(session)
+                    .and_then(|plan| backup.drop_link_steps(session, plan, &mut without_text))
+            };
+            let plan = match plan {
+                Ok(Some(plan)) => plan,
+                Ok(None) => return backup_skipped_response(req, ONLY_A_LINK),
                 Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
             };
             if let Err(response) = authorize_stored_keys(ctx, &req.id, &plan.touched) {
@@ -365,8 +488,19 @@ pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
             match restored {
                 // The operation changed while it was being authorized: that
                 // decision was about something else, so plan and ask again.
-                Ok(None) => continue,
-                Ok(Some(operation)) => return operation_response(req, operation),
+                // After a step without text was dropped, though, a new plan
+                // could be for an earlier operation.
+                Ok(None) if without_text.is_empty() => continue,
+                Ok(None) => return backup_skipped_response(req, ONLY_A_LINK),
+                Ok(Some(mut operation)) => {
+                    operation.warnings.extend(without_text.iter().map(|path| {
+                        format!(
+                            "{}: undo unavailable for this change: {ONLY_A_LINK_SAVED}",
+                            path.display()
+                        )
+                    }));
+                    return operation_response(req, operation);
+                }
                 Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
             }
         }
@@ -385,8 +519,11 @@ pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
     // passed straight to `canonicalize_key` would be joined against the daemon's
     // cwd, missing the stack and reporting a false `no_undo_history`.
     let input = ctx.resolve_relative_path(Path::new(file));
-    let resolved = match ctx.validate_write_location(&req.id, &input) {
-        Ok(path) => path,
+    let resolved = match ctx
+        .validate_write_location(&req.id, &input)
+        .and_then(|path| step_location(ctx, req, path))
+    {
+        Ok(path) => crate::backup::keys::path_on_disk(&path),
         Err(resp) => return resp,
     };
 
@@ -394,7 +531,12 @@ pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
     if let Some(reason) =
         backup.take_latest_skipped_reason_for_undo(req.session(), Some(resolved.as_path()))
     {
-        return backup_skipped_response(req, reason);
+        return backup_skipped_response(req, reason.as_str());
+    }
+    match backup.drop_link_step(req.session(), &resolved) {
+        Ok(false) => {}
+        Ok(true) => return backup_skipped_response(req, ONLY_A_LINK),
+        Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
     }
 
     let _mutation = crate::runtime_drain::record_file_mutation(ctx, [resolved.as_path()]);
@@ -440,18 +582,30 @@ fn operation_response(req: &RawRequest, operation: crate::backup::RestoredOperat
     Response::success(&req.id, result)
 }
 
-fn backup_skipped_response(
-    req: &RawRequest,
-    reason: crate::backup::BackupSkippedReason,
-) -> Response {
+fn backup_skipped_response(req: &RawRequest, reason: &str) -> Response {
     Response::error_with_data(
         &req.id,
         "no_undo_history",
-        format!(
-            "undo is unavailable for this change because its backup snapshot was skipped ({})",
-            reason.as_str()
-        ),
-        serde_json::json!({ "backup_skipped_reason": reason.as_str() }),
+        if reason == ONLY_A_LINK {
+            format!("undo is unavailable for this change: {ONLY_A_LINK_SAVED}")
+        } else {
+            format!(
+                "undo is unavailable for this change because its backup snapshot was skipped ({reason})"
+            )
+        },
+        serde_json::json!({ "backup_skipped_reason": reason }),
+    )
+}
+
+fn undo_unavailable_preview(req: &RawRequest, paths: &[PathBuf], reason: &str) -> Response {
+    Response::success(
+        &req.id,
+        serde_json::json!({
+            "paths": paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+            "count": paths.len(),
+            "backup_skipped_reason": reason,
+            "undo_unavailable": true,
+        }),
     )
 }
 
@@ -471,7 +625,10 @@ pub fn handle_undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
             let input = ctx.resolve_relative_path(Path::new(file));
             #[cfg(test)]
             authorization_hook_for_test(&req.id);
-            match ctx.validate_write_location(&req.id, &input) {
+            match ctx
+                .validate_write_location(&req.id, &input)
+                .and_then(|path| step_location(ctx, req, path))
+            {
                 Ok(path) => Some(path),
                 Err(response) => return response,
             }
@@ -481,15 +638,7 @@ pub fn handle_undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let backup = ctx.backup().lock();
     if let Some(reason) = backup.latest_skipped_reason_for_undo(req.session(), path.as_deref()) {
-        return Response::success(
-            &req.id,
-            serde_json::json!({
-                "paths": path.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
-                "count": path.iter().count(),
-                "backup_skipped_reason": reason.as_str(),
-                "undo_unavailable": true,
-            }),
-        );
+        return undo_unavailable_preview(req, path.as_slice(), reason.as_str());
     }
 
     let preview = path
@@ -507,6 +656,13 @@ pub fn handle_undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
         });
 
     match preview {
+        Ok(paths)
+            if paths
+                .iter()
+                .all(|path| backup.newest_step_is_only_a_link(req.session(), path)) =>
+        {
+            undo_unavailable_preview(req, &paths, ONLY_A_LINK)
+        }
         Ok(paths) => Response::success(
             &req.id,
             serde_json::json!({

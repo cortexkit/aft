@@ -25,8 +25,10 @@ use tokio::sync::{watch, Semaphore};
 use crate::gh_shim_relay::{self as relay, RelayReply};
 use crate::gh_shim_relay::{GhRelay, ScopeStamp};
 #[cfg(unix)]
+use aft_github::gh_shim::read_contract::MAX_READ_REPLY_BYTES;
+#[cfg(unix)]
 use aft_github::gh_shim_worker_broker::{
-    decode, read_frame, refusal, write_reply, Operation, CALL_DEADLINE,
+    decode, operation_reply_body_cap, read_frame, refusal, write_reply, Operation, CALL_DEADLINE,
 };
 
 pub(crate) const SOCKET_ENV: &str = "AFT_GH_READ_SOCKET";
@@ -441,7 +443,7 @@ async fn serve(
                     Ok(permits) => permits,
                     Err(code) => {
                         // Do not allocate an unbounded rejection task under load.
-                        let _ = tokio::time::timeout(FRAME_DEADLINE, write_reply(&mut stream, refusal(code))).await;
+                        let _ = tokio::time::timeout(FRAME_DEADLINE, write_reply(&mut stream, refusal(code), MAX_READ_REPLY_BYTES)).await;
                         continue;
                     }
                 };
@@ -507,7 +509,13 @@ async fn connection(
     })
     .await;
     let response = response.unwrap_or_else(|_| refusal("broker_timeout"));
-    let _ = tokio::time::timeout(FRAME_DEADLINE, write_reply(&mut stream, response)).await;
+    // The request chose whether this reply is a 1 MiB job-log window or a bulk
+    // read of up to 3 MiB; apply that cap before writing the reply frames.
+    let body_cap = decode(&bytes)
+        .map(|envelope| operation_reply_body_cap(&envelope.operation))
+        .unwrap_or(MAX_READ_REPLY_BYTES);
+    let _ =
+        tokio::time::timeout(FRAME_DEADLINE, write_reply(&mut stream, response, body_cap)).await;
 }
 
 #[cfg(unix)]

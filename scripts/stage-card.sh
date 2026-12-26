@@ -45,7 +45,7 @@
 #                  release to target/release/aft.dSYM first. The app goes into
 #                  a folder of its own, with its checksum and format versions
 #                  beside it, as the service takes it from CortexKit core
-#                  0.25.36 on. ck-aft.current names single files only, so it
+#                  0.25.37 on. ck-aft.current names single files only, so it
 #                  stays as it is.
 #   --keep-current stage the card and its sidecars but leave ck-aft.current
 #                  naming the card it names now. Use it while a placement

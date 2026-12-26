@@ -81,6 +81,31 @@ pub(crate) fn run_unused_exports_scan_with_oxc(
     run_unused_exports_scan_with_oxc_started(job, oxc_result, Instant::now())
 }
 
+/// [`run_unused_exports_scan_with_oxc`] for a caller that keeps only each
+/// file's facts and judges the exports later over every file's: `oxc_result`
+/// needs no verdicts, and the returned aggregate is empty rather than worked out
+/// over these files alone.
+pub(crate) fn run_unused_exports_facts_scan_with_oxc(
+    job: &InspectJob,
+    oxc_result: Option<&OxcEngineResult>,
+) -> InspectResult {
+    let started = Instant::now();
+    let Some(oxc_result) = oxc_result else {
+        return run_unused_exports_legacy_scan(job, started);
+    };
+    let project_root = normalize_path(&job.project_root);
+    let contributions = oxc_contributions(job, &project_root, oxc_result).contributions;
+    let success = InspectScanSuccess {
+        scanned_files: contributions
+            .iter()
+            .map(|contribution| contribution.file_path.clone())
+            .collect(),
+        contributions,
+        aggregate: json!({}),
+    };
+    InspectResult::success(job, success, started.elapsed())
+}
+
 fn run_unused_exports_scan_with_oxc_started(
     job: &InspectJob,
     oxc_result: Option<&OxcEngineResult>,
@@ -99,10 +124,14 @@ fn run_unused_exports_legacy_scan(job: &InspectJob, started: Instant) -> Inspect
     let package_warnings = public_api_entries.warnings().to_vec();
     let progress = crate::tool_progress::FileProgress::current();
 
+    let work = aft_base::call_places::project_work(&project_root);
     let per_file = job
         .scope_files
         .par_iter()
-        .filter_map(|path| scan_file(path, &project_root))
+        .filter_map(|path| {
+            let _work = work.enter();
+            scan_file(path, &project_root)
+        })
         .inspect(|_| {
             if let Some(progress) = &progress {
                 progress.finished();
@@ -284,21 +313,20 @@ fn run_unused_exports_legacy_scan(job: &InspectJob, started: Instant) -> Inspect
     InspectResult::success(job, success, started.elapsed())
 }
 
-fn run_unused_exports_oxc_scan(
-    job: &InspectJob,
-    oxc_result: &OxcEngineResult,
-    started: Instant,
-) -> InspectResult {
-    let project_root = normalize_path(&job.project_root);
-    let public_api_entries = crate::inspect::entry_points::resolve_entry_points(&project_root);
-    let package_warnings = public_api_entries.warnings().to_vec();
-    let roles = crate::inspect::entry_points::resolve_project_roles(&project_root);
+/// Each scanned file's record, and the languages of the files that were not
+/// analyzed.
+struct OxcContributions {
+    contributions: Vec<FileContribution>,
+    languages_skipped: Vec<&'static str>,
+}
 
-    let oxc_paths = oxc_result
-        .files
-        .iter()
-        .map(|file| normalize_path(&file.file))
-        .collect::<BTreeSet<_>>();
+/// Builds the records from the files' own facts, never from verdicts: a verdict
+/// depends on which other files were scanned along with this one.
+fn oxc_contributions(
+    job: &InspectJob,
+    project_root: &Path,
+    oxc_result: &OxcEngineResult,
+) -> OxcContributions {
     let parse_errors_by_file = oxc_result.errors.iter().fold(
         BTreeMap::<PathBuf, Vec<String>>::new(),
         |mut errors, error| {
@@ -309,33 +337,25 @@ fn run_unused_exports_oxc_scan(
             errors
         },
     );
-    let skipped_files_payload = oxc_skipped_files_payload(&project_root, oxc_result);
-    let facts_by_file = oxc_result
-        .facts
-        .iter()
-        .map(|facts| (normalize_path(&facts.path), facts))
-        .collect::<BTreeMap<_, _>>();
-    let mut contributions = oxc_result
-        .files
-        .iter()
-        .filter_map(|file| {
-            let path = normalize_path(&file.file);
-            let facts = facts_by_file.get(&path)?;
-            oxc_unused_exports_contribution(
-                &project_root,
-                facts,
-                oxc_result.facts_stamp(facts),
-                parse_errors_by_file.get(&path),
-            )
-        })
-        .collect::<Vec<_>>();
+    let mut oxc_paths = BTreeSet::new();
+    let mut contributions = Vec::with_capacity(oxc_result.facts.len());
+    for facts in &oxc_result.facts {
+        let path = normalize_path(&facts.path);
+        contributions.extend(oxc_unused_exports_contribution(
+            project_root,
+            facts,
+            oxc_result.facts_stamp(facts),
+            parse_errors_by_file.get(&path),
+        ));
+        oxc_paths.insert(path);
+    }
     // Only the skipped file's own entry may name it: the entry goes when the
     // file goes, and with it the gap.
-    let outside_root = oxc_result.outside_root(&project_root, &job.scope_files);
+    let outside_root = oxc_result.outside_root(project_root, &job.scope_files);
     contributions.extend(
         outside_root
             .iter()
-            .map(|(file, target)| outside_root_contribution(&project_root, file, target)),
+            .map(|(file, target)| outside_root_contribution(project_root, file, target)),
     );
     let non_js_scans = job
         .scope_files
@@ -343,7 +363,7 @@ fn run_unused_exports_oxc_scan(
         .filter(|path| {
             !oxc_paths.contains(&normalize_path(path)) && !outside_root.contains_key(*path)
         })
-        .filter_map(|path| scan_non_js_empty_file(path, &project_root))
+        .filter_map(|path| scan_non_js_empty_file(path, project_root))
         .collect::<Vec<_>>();
     let languages_skipped = non_js_scans
         .iter()
@@ -352,6 +372,33 @@ fn run_unused_exports_oxc_scan(
         .into_iter()
         .collect::<Vec<_>>();
     contributions.extend(non_js_scans.into_iter().map(|scan| scan.contribution));
+    for error in &oxc_result.errors {
+        if oxc_paths.contains(&normalize_path(&error.file)) {
+            continue;
+        }
+        contributions.extend(oxc_read_error_contribution(project_root, oxc_result, error));
+    }
+    OxcContributions {
+        contributions,
+        languages_skipped,
+    }
+}
+
+fn run_unused_exports_oxc_scan(
+    job: &InspectJob,
+    oxc_result: &OxcEngineResult,
+    started: Instant,
+) -> InspectResult {
+    let project_root = normalize_path(&job.project_root);
+    let public_api_entries = crate::inspect::entry_points::resolve_entry_points(&project_root);
+    let package_warnings = public_api_entries.warnings().to_vec();
+    let roles = crate::inspect::entry_points::resolve_project_roles(&project_root);
+
+    let skipped_files_payload = oxc_skipped_files_payload(&project_root, oxc_result);
+    let OxcContributions {
+        contributions,
+        languages_skipped,
+    } = oxc_contributions(job, &project_root, oxc_result);
     let excluded_paths = contributions
         .iter()
         .filter(|contribution| contribution.contribution["excluded_from_graph"] == true)
@@ -500,15 +547,6 @@ fn run_unused_exports_oxc_scan(
                     }
                 }
             }
-        }
-    }
-
-    for error in &oxc_result.errors {
-        if facts_by_file.contains_key(&normalize_path(&error.file)) {
-            continue;
-        }
-        if let Some(contribution) = oxc_read_error_contribution(&project_root, oxc_result, error) {
-            contributions.push(contribution);
         }
     }
 

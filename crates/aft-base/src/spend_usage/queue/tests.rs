@@ -163,3 +163,33 @@ fn spend_usage_retries_transport_but_not_explicit_module_refusals() {
         Delivery::Retry
     );
 }
+
+#[tokio::test]
+async fn the_spending_tracker_is_found_without_the_whole_module_list() {
+    let module = |id: &str| {
+        json!({"module_id":id, "state":"running", "control_ops":[], "roles":[{
+            "role":"management_surface", "operations":[{"name":METHOD,"kind":"mutate"}],
+            "config_schema":{}, "observability":[], "identity_scope":[]}]})
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("connection.json");
+    let daemon =
+        crate::subc_fake::ListDaemon::start(&path, vec![module("other"), module(MODULE_ID)]).await;
+    let route = DaemonRoute { path, active: None };
+    for older_daemon in [false, true] {
+        if older_daemon {
+            daemon.ignore_the_named_module();
+        }
+        assert!(route.connect().await.is_ok(), "older: {older_daemon}");
+        assert_eq!(daemon.requests(), [Some(MODULE_ID.to_string())]);
+        assert_eq!(
+            daemon.opened().last().unwrap()["module_id"],
+            MODULE_ID,
+            "older: {older_daemon}"
+        );
+    }
+
+    // The other module's operation doesn't count.
+    daemon.publish(vec![module("other")]);
+    assert!(matches!(route.connect().await, Err(Delivery::Retry)));
+}

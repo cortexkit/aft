@@ -49,6 +49,22 @@ pub fn written_path_targets(text: &str, cwd: Option<&Path>) -> Vec<AccessGrant> 
     targets
 }
 
+/// Every relative path written in `text`, for text whose working folder nobody
+/// knows. Any word can be one. [`written_path_targets`] reads the absolute
+/// paths and those in the home folder in any case.
+pub fn relative_written_paths(text: &str) -> BTreeSet<String> {
+    let find = || {
+        let mut written = written_paths(text, None);
+        written.retain(|path| {
+            let drive = path.as_bytes().get(1) == Some(&b':');
+            !path.starts_with('/') && !(cfg!(windows) && (path.starts_with('\\') || drive))
+        });
+        written
+    };
+    // A text that takes too long already counts as naming the whole disk.
+    scan_limit::within(text, find).0
+}
+
 fn find_targets(text: &str, cwd: Option<&Path>) -> Vec<AccessGrant> {
     let home = std::env::home_dir().filter(|home| home.is_absolute());
     let mut targets = Vec::new();

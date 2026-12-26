@@ -1722,7 +1722,7 @@ pub(crate) fn test_target_tmpdir() -> PathBuf {
     // Archive runs can move to another drive, and nextest remaps the manifest
     // directory but does not set CARGO_TARGET_TMPDIR. Keep logs in the test
     // checkout so they survive cleanup of nextest's temporary extraction.
-    std::env::var_os("CARGO_TARGET_TMPDIR")
+    let folder = std::env::var_os("CARGO_TARGET_TMPDIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| {
@@ -1731,7 +1731,10 @@ pub(crate) fn test_target_tmpdir() -> PathBuf {
                 .and_then(Path::parent)
                 .expect("AFT package must be under the workspace's crates directory")
                 .join("target/tmp")
-        })
+        });
+    // Only cargo creates it, and only for a build on this computer.
+    std::fs::create_dir_all(&folder).expect("create the shared test folder");
+    folder
 }
 
 /// Resolve a fixture file path relative to the project root.

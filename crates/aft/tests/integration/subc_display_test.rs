@@ -144,13 +144,14 @@ async fn fake_display(
         );
         let body: Value = serde_json::from_slice(&frame.body).unwrap();
         let reply = match body["op"].as_str().or(body["name"].as_str()) {
-            Some("catalog.list") => json!({
-                "op":"catalog.list", "generation":1,
-                "modules":[{"module_id":"occipital", "ready":true, "roles":[], "control_ops":[], "capabilities": {
+            Some("catalog.list") => crate::subc_fake::catalog_reply(
+                &body,
+                1,
+                &json!([{"module_id":"occipital", "ready":true, "roles":[], "control_ops":[], "capabilities": {
                     "provides":[cortexkit_role_tool_display::TOOL_DISPLAY_CAPABILITY],
                     "requires":[], "must_never_reach":[]
-                }}], "subc_ops":["catalog.list","route.open"]
-            }),
+                }}]),
+            ),
             Some("route.open") => {
                 assert_eq!(
                     body["target"],
