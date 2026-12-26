@@ -1,1 +1,2 @@
 - **A task ID that doesn't exist no longer keeps an idle session open.** When an agent stopped, wrote to, waited for or watched a background task under a wrong ID, OpenCode and Pi held the connection of that chat until they were closed.
+- **More crashes on a build server keep the local file.** A returned file no longer replaces the local one when a program died of an unhandled .NET or C++ exception on Windows, or of a crash such as a segmentation fault or an abort on any system. Such a program can leave half a file.
