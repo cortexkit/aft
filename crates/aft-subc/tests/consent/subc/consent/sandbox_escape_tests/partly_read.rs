@@ -105,14 +105,17 @@ fn partly_read_sample_roundtrips_and_our_readers_accept_both_booleans() {
         let result = &cases[name]["reply"]["result"];
         assert_eq!(result["state"], "pending", "{name}");
         assert_roundtrip::<escape::AnswerRecord>(result);
-        assert_eq!(
-            escape::decode_record(result).unwrap(),
-            Settlement::Pending,
-            "{name}"
-        );
+        let decoded = serde_json::from_value::<escape::AnswerRecord>(result.clone()).unwrap();
         if name == "requester-get" {
+            assert!(matches!(decoded, escape::AnswerRecord::Requester(_)));
+            assert_eq!(
+                escape::decode_record(result).unwrap(),
+                Settlement::Pending,
+                "{name}"
+            );
             assert_eq!(result["sandbox_escape"][PARTLY], json!(true));
         } else {
+            assert!(matches!(decoded, escape::AnswerRecord::Phone(_)), "{name}");
             // Approvals renders its own sentence to the apps instead of the flag.
             assert!(result["sandboxEscape"].get(PARTLY).is_none(), "{name}");
             assert!(
@@ -475,7 +478,7 @@ async fn sandbox_escape_partly_read_belongs_to_first_filed_card_across_retries_a
 
         // Read back from the database after a simulated restart, with a fresh
         // token minted by the retrying process.
-        let row = crate::db::access_asks::get(&db.lock().unwrap(), &p1.key)
+        let row = aft_engine::db::access_asks::get(&db.lock().unwrap(), &p1.key)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -811,7 +814,7 @@ async fn sandbox_escape_partly_read_replaced_card_and_its_resend_keep_their_mark
             .unwrap()
             .unwrap();
         if id_arrived {
-            crate::db::access_asks::set_elicitation(
+            aft_engine::db::access_asks::set_elicitation(
                 &db.lock().unwrap(),
                 &p1.key,
                 &p1.call_key,
@@ -1001,7 +1004,7 @@ async fn sandbox_escape_partly_read_head_routed_requests_keep_their_mark() {
                 None
             }
         );
-        let row = crate::db::access_asks::get(&db.lock().unwrap(), &p1.key)
+        let row = aft_engine::db::access_asks::get(&db.lock().unwrap(), &p1.key)
             .unwrap()
             .unwrap();
         assert_eq!(

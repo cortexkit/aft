@@ -1030,8 +1030,9 @@ async fn offers_partly_read(transport: &dyn ConsentTransport) -> bool {
         .unwrap_or(false)
 }
 
-/// The card body to send on `transport`: an Approvals without the live
-/// capability refuses `partly_read` as an unknown member, so leave it out.
+/// The card body to send on `transport`: an Approvals that does not provide
+/// `sandbox-escape-partly-read/v1` refuses `partly_read` as an unknown member,
+/// so leave it out then.
 pub(super) async fn wire_request(request: Value, transport: &dyn ConsentTransport) -> Value {
     if !request_has_partly_read(&request) || offers_partly_read(transport).await {
         request

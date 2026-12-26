@@ -3454,6 +3454,7 @@ fn sandbox_escape_windows_card_accepts_absolute_windows_paths() {
         background: false,
         reason: "Windows request".into(),
         expires_in_ms: 10_000,
+        partly_read: None,
     };
     assert_eq!(fields.validate(), Ok(()));
     for shell in [

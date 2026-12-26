@@ -202,8 +202,8 @@ impl Drop for RestorePartly {
 }
 
 /// Note a part of the command that the scanner doesn't read, for
-/// `partly_read_of` alone. Does nothing unless `partly_read_of` is listening
-/// on this thread (or a quiet sub-read is running).
+/// `partly_read_of` alone. Only counts while `partly_read_of` is listening on
+/// this thread and `quietly` is not running.
 pub(super) fn note_partly_read() {
     PARTLY_READ.with_borrow_mut(|slot| {
         if let Some(noted) = slot.as_mut() {
@@ -215,11 +215,12 @@ pub(super) fn note_partly_read() {
 /// Whether the scanner can't read every part of `command` as the shell tool
 /// runs it (`shell` names the shell, or `None` for the tool's own shell), so an
 /// escape card for it should carry Approvals' partly-read mark. That covers
-/// the report's unreadable parts (without copy-tree budget-only asks, whose
-/// command text was read), script files whose commands the scan doesn't read,
-/// interpreter inline code it doesn't read, variable words and globs, and
-/// scans that hit a limit. Runs its own scan and changes no permission asks
-/// and no `shell.scan` report.
+/// parts the scanner reports as unreadable on the line (except an ask whose
+/// only problem is that walking a copied folder's links used up its budget,
+/// since the command's own words were read), script files whose commands the
+/// scan doesn't read, interpreter inline code it doesn't read, words with a
+/// variable expansion or a glob, and scans that hit a limit. Runs its own scan
+/// and changes no permission asks and no `shell.scan` report.
 pub fn partly_read_of(
     command: &str,
     project: &Path,
