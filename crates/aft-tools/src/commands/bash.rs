@@ -1709,7 +1709,6 @@ fn escape_card_required(
     }
     let mut plan = plan;
     plan.partly_read = cover.partly_read;
-    sandbox_escape::set_partly_read(ctx, &plan.grant_id, cover.partly_read);
     let mut response = Response::error_with_data(
         req_id,
         sandbox_escape::REQUIRED_CODE,

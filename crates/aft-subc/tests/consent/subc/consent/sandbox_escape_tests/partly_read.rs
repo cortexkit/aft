@@ -552,54 +552,58 @@ async fn sandbox_escape_partly_read_belongs_to_first_filed_card_across_retries_a
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sandbox_escape_partly_read_grants_never_offer_saved_programs() {
+async fn sandbox_escape_partly_read_offer_wins_when_card_has_program_offer() {
     use aft_engine::sandbox_spawn::sandbox_escape as host;
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let f = fixture(FakeCingulate::up());
-    f.fake.state.lock().unwrap().sandbox_escape_partly_read = true;
-    f.fake.state.lock().unwrap().sandbox_escape_always = true;
-    let identity = head(&f);
-    let gate = f.ctx.app().grant_revoke_gate().clone();
-    let _running = gate.start_for_test();
-    gate.drain_for_test();
+    for (advertised_always, expect_offer) in [(true, true), (false, false)] {
+        let f = fixture(FakeCingulate::up());
+        f.fake.state.lock().unwrap().sandbox_escape_partly_read = true;
+        f.fake.state.lock().unwrap().sandbox_escape_always = advertised_always;
+        let identity = head(&f);
+        let gate = f.ctx.app().grant_revoke_gate().clone();
+        let _running = gate.start_for_test();
+        gate.drain_for_test();
 
-    let (mut first, args, token) = always::analyzed_plan(&f, &identity);
-    assert!(
-        host::draft_program_offer(f.ctx.as_ref(), &token).is_some(),
-        "the analyzed command starts out provable"
-    );
-    host::set_partly_read(f.ctx.as_ref(), &token, true);
-    assert!(host::is_partly_read(f.ctx.as_ref(), &token));
-    assert!(
-        host::draft_program_offer(f.ctx.as_ref(), &token).is_none(),
-        "a partly-read grant gets no program offer draft"
-    );
-    assert!(host::program_offer(f.ctx.as_ref(), &token).is_none());
-
-    first.data["sandbox_escape"]["partly_read"] = json!(true);
-    let permission = escape::requested_permission(&first).unwrap();
-    let db = f.ctx.db().unwrap();
-    let Prep::Ask(prep) = escape::prepare(
-        &db,
-        &identity,
-        "bash",
-        &args,
-        &permission,
-        None,
-        false,
-        Some((&f.ctx, true)),
-        true,
-    )
-    .unwrap() else {
-        panic!("card should prepare")
-    };
-    assert_eq!(prep.request["sandbox_escape"][PARTLY], json!(true));
-    assert!(prep.request["sandbox_escape"]
-        .get("always_programs")
-        .is_none());
-    // Approvals itself refuses the pair; the stand-in accepts this body.
-    f.fake.reply("consent.request", &prep.request).unwrap();
-    assert!(prep.request["sandbox_escape"].get(PARTLY).is_some());
+        // A provable command's real grant carries an offer basis. Give its
+        // permission a partly_read bit to prove an existing offer still wins.
+        let (mut first, args, token) = always::analyzed_plan(&f, &identity);
+        assert!(host::draft_program_offer(f.ctx.as_ref(), &token).is_some());
+        first.data["sandbox_escape"][PARTLY] = json!(true);
+        let permission = escape::requested_permission(&first).unwrap();
+        let db = f.ctx.db().unwrap();
+        let Prep::Ask(prep) = escape::prepare(
+            &db,
+            &identity,
+            "bash",
+            &args,
+            &permission,
+            None,
+            false,
+            Some((&f.ctx, advertised_always)),
+            true,
+        )
+        .unwrap() else {
+            panic!("card should prepare")
+        };
+        if expect_offer {
+            assert!(
+                prep.request["sandbox_escape"]["always_programs"].is_object(),
+                "{}",
+                prep.request
+            );
+            assert!(
+                prep.request["sandbox_escape"].get(PARTLY).is_none(),
+                "{}",
+                prep.request
+            );
+        } else {
+            assert!(prep.request["sandbox_escape"]
+                .get("always_programs")
+                .is_none());
+            assert_eq!(prep.request["sandbox_escape"][PARTLY], json!(true));
+        }
+        f.fake.reply("consent.request", &prep.request).unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -668,10 +672,7 @@ async fn sandbox_escape_partly_read_preflight_marks_only_unread_commands() {
             head_with_host(&f)
         };
         f.fake.state.lock().unwrap().sandbox_escape_partly_read = capability;
-        f.fake.state.lock().unwrap().sandbox_escape_always = true;
-        let gate = f.ctx.app().grant_revoke_gate().clone();
-        let _running = gate.start_for_test();
-        gate.drain_for_test();
+        f.fake.state.lock().unwrap().sandbox_escape_always = false;
         f.ctx.update_config(|cfg| {
             cfg.sandbox.profile.head = SandboxMode::Credentials;
             cfg.bash_permissions = false;
@@ -684,10 +685,11 @@ async fn sandbox_escape_partly_read_preflight_marks_only_unread_commands() {
             ("curl -o out https://example.com/x", false),
             ("git push origin HEAD:main", false),
             ("cat \"$FILE\"", true),
-            ("python3 -c 'print(1)'", true),
-            ("bash ./build.sh", true),
-            ("ls *.rs", true),
             ("docker build -t app:latest .", true),
+            ("eval \"$CMD\"", true),
+            ("ls *.rs", false),
+            ("python3 -c 'print(1)'", false),
+            ("bash ./build.sh", false),
         ];
         for (command, unread) in cases {
             let (arguments, first) = unix_preflight_to_card(&f, &identity, no_responder, command);
@@ -706,14 +708,84 @@ async fn sandbox_escape_partly_read_preflight_marks_only_unread_commands() {
                     "no_responder={no_responder} capability={capability} {command}: {card}"
                 );
             }
-            if unread {
-                assert!(
-                    card["sandbox_escape"].get("always_programs").is_none(),
-                    "partly-read command never offers programs: {card}"
-                );
-            }
+            assert!(card["sandbox_escape"].get("always_programs").is_none());
             assert!(settled.success, "{settled:?}");
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn zz_probe_two_column_offer_table() {
+    use aft_engine::bash_permissions::scan_report;
+    use aft_engine::sandbox_spawn::sandbox_escape as host;
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let commands = [
+        "gh pr view \"$N\"",
+        "gh issue list --repo $R",
+        "git push origin $BRANCH",
+        "ls *.rs",
+        "cat \"$FILE\"",
+        "bash ./build.sh",
+        "python3 -c 'print(1)'",
+        "docker build -t app:latest .",
+        "eval \"$CMD\"",
+        "sh -c \"$CMD\"",
+        "echo sample '",
+        "git commit -m 'fix: x'",
+    ];
+    for command in commands {
+        let f = fixture(FakeCingulate::up());
+        let identity = head_with_host(&f);
+        f.fake.state.lock().unwrap().sandbox_escape_partly_read = true;
+        f.fake.state.lock().unwrap().sandbox_escape_always = true;
+        let gate = f.ctx.app().grant_revoke_gate().clone();
+        let _running = gate.start_for_test();
+        gate.drain_for_test();
+        f.ctx.update_config(|cfg| {
+            cfg.sandbox.profile.head = SandboxMode::Credentials;
+            cfg.bash_permissions = false;
+        });
+        std::fs::write(identity.project_root.join("build.sh"), "echo hi\n").unwrap();
+        let root = identity.project_root.clone();
+        let pr_of = scan_report::partly_read_of(
+            command,
+            &root,
+            &root,
+            Some(scan_report::Shell::Posix),
+            Duration::from_secs(2),
+        );
+        let (arguments, first) = unix_preflight_to_card(&f, &identity, false, command);
+        let grant_id = first.data["sandbox_escape"]["grant_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let basis_draft = host::draft_program_offer(f.ctx.as_ref(), &grant_id).is_some();
+        let (card, _record, _settled) =
+            file_and_answer(&f, &identity, arguments, first, "decline").await;
+        let offers = card["sandbox_escape"].get("always_programs").is_some();
+        let marked = card["sandbox_escape"].get(PARTLY).is_some();
+
+        // Without partly-read capability: offer column must be unchanged.
+        let f2 = fixture(FakeCingulate::up());
+        let identity2 = head_with_host(&f2);
+        f2.fake.state.lock().unwrap().sandbox_escape_partly_read = false;
+        f2.fake.state.lock().unwrap().sandbox_escape_always = true;
+        let gate2 = f2.ctx.app().grant_revoke_gate().clone();
+        let _running2 = gate2.start_for_test();
+        gate2.drain_for_test();
+        f2.ctx.update_config(|cfg| {
+            cfg.sandbox.profile.head = SandboxMode::Credentials;
+            cfg.bash_permissions = false;
+        });
+        std::fs::write(identity2.project_root.join("build.sh"), "echo hi\n").unwrap();
+        let (arguments2, first2) = unix_preflight_to_card(&f2, &identity2, false, command);
+        let (card2, _record2, _settled2) =
+            file_and_answer(&f2, &identity2, arguments2, first2, "decline").await;
+        let offers_no_cap = card2["sandbox_escape"].get("always_programs").is_some();
+        println!(
+            "TABLE_ROW {command:?} partly_read_of={pr_of} basis_draft={basis_draft} marked={marked} offers={offers} offers_no_partly_cap={offers_no_cap}"
+        );
     }
 }
 

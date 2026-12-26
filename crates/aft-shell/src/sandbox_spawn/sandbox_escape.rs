@@ -195,8 +195,6 @@ pub(super) struct EscapeCardApproval {
     outside: Vec<aft_db::access_policy::AccessGrant>,
     /// The card was filed for a command that AFT couldn't read.
     unread: bool,
-    /// The scanner couldn't read every part of the card's command.
-    partly_read: bool,
     #[cfg(unix)]
     pub(super) programs: Option<OfferBasis>,
     #[cfg(unix)]
@@ -213,7 +211,6 @@ impl EscapeCardApproval {
             approved_escape_card: false,
             outside: Vec::new(),
             unread: false,
-            partly_read: false,
             #[cfg(unix)]
             programs: None,
             #[cfg(unix)]
@@ -242,9 +239,7 @@ pub fn program_offer(
 ) -> Option<std::sync::Arc<ProgramOffer>> {
     let store = ctx.escalation_grants().inner_lock();
     let grant = store.grants.get(grant_id)?;
-    (!grant.consumed
-        && !grant.escape_card.partly_read
-        && std::time::Instant::now() < grant.expires_at)
+    (!grant.consumed && std::time::Instant::now() < grant.expires_at)
         .then(|| grant.escape_card.offer.clone())
         .flatten()
 }
@@ -267,9 +262,6 @@ pub fn draft_program_offer(
     let (root, basis) = {
         let store = ctx.escalation_grants().inner_lock();
         let grant = store.grants.get(grant_id)?;
-        if grant.escape_card.partly_read {
-            return None;
-        }
         (grant.root.clone(), grant.escape_card.programs.clone()?)
     };
     Some(ProgramOfferDraft {
@@ -360,32 +352,6 @@ pub fn cover_outside_targets(
     if let Some(grant) = store.grants.get_mut(grant_id) {
         grant.escape_card.outside = targets;
         grant.escape_card.unread = unread;
-    }
-}
-
-/// Whether the scanner couldn't read every part of the grant's command.
-#[cfg(any(unix, windows))]
-pub fn is_partly_read(ctx: &dyn super::SandboxHost, grant_id: &str) -> bool {
-    let store = ctx.escalation_grants().inner_lock();
-    store
-        .grants
-        .get(grant_id)
-        .is_some_and(|grant| grant.escape_card.partly_read)
-}
-
-/// Record that the grant's card is filed for a command whose parts the
-/// scanner didn't all read. Independent of `unread`, which decides what the
-/// card's answers cover.
-#[cfg(any(unix, windows))]
-pub fn set_partly_read(ctx: &dyn super::SandboxHost, grant_id: &str, partly_read: bool) {
-    let mut store = ctx.escalation_grants().inner_lock();
-    if let Some(grant) = store.grants.get_mut(grant_id) {
-        grant.escape_card.partly_read = partly_read;
-        #[cfg(unix)]
-        if partly_read {
-            grant.escape_card.programs = None;
-            grant.escape_card.offer = None;
-        }
     }
 }
 

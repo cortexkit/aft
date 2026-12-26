@@ -977,19 +977,16 @@ fn offered_request(
     drafts: OfferDrafts,
     partly_read: bool,
 ) -> Value {
-    if partly_read {
-        write_partly_read(&mut request, true);
-    }
     #[cfg(unix)]
-    if !partly_read {
-        if let Some(offer) =
-            ctx.and_then(|ctx| program_offer::freeze(conn, ctx, permission, drafts))
-        {
-            request["sandbox_escape"][ALWAYS_PROGRAMS] = json!(&offer.member);
-        }
+    if let Some(offer) = ctx.and_then(|ctx| program_offer::freeze(conn, ctx, permission, drafts)) {
+        request["sandbox_escape"][ALWAYS_PROGRAMS] = json!(&offer.member);
     }
     #[cfg(not(unix))]
     let _ = (conn, permission, ctx, drafts);
+    // A card that carries a program offer never carries the mark as well.
+    if partly_read && request["sandbox_escape"].get("always_programs").is_none() {
+        write_partly_read(&mut request, true);
+    }
     request
 }
 

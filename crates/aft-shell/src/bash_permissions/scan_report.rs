@@ -147,10 +147,6 @@ thread_local! {
     static PLACES: RefCell<Option<Vec<PathBuf>>> = const { RefCell::new(None) };
     /// The outer `Option` is empty when nobody listens.
     static UNREADABLE_PART: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
-    /// Set while `partly_read_of` listens, for parts that the report's
-    /// `unreadable` list doesn't count (script files, inline code, globs,
-    /// variable words). Separate so `shell.scan` reports nothing new.
-    static PARTLY_READ: RefCell<Option<bool>> = const { RefCell::new(None) };
 }
 
 /// Run `scan`, a scan that asks a person, and also return the places that it
@@ -193,34 +189,12 @@ impl Drop for RestorePart {
     }
 }
 
-struct RestorePartly(Option<bool>);
-
-impl Drop for RestorePartly {
-    fn drop(&mut self) {
-        PARTLY_READ.set(self.0.take());
-    }
-}
-
-/// Note a part of the command that the scanner doesn't read, for
-/// `partly_read_of` alone. Only counts while `partly_read_of` is listening on
-/// this thread and `quietly` is not running.
-pub(super) fn note_partly_read() {
-    PARTLY_READ.with_borrow_mut(|slot| {
-        if let Some(noted) = slot.as_mut() {
-            *noted = true;
-        }
-    });
-}
-
-/// Whether the scanner can't read every part of `command` as the shell tool
-/// runs it (`shell` names the shell, or `None` for the tool's own shell), so an
-/// escape card for it should carry Approvals' partly-read mark. That covers
-/// parts the scanner reports as unreadable on the line (except an ask whose
-/// only problem is that walking a copied folder's links used up its budget,
-/// since the command's own words were read), script files whose commands the
-/// scan doesn't read, interpreter inline code it doesn't read, words with a
-/// variable expansion or a glob, and scans that hit a limit. Runs its own scan
-/// and changes no permission asks and no `shell.scan` report.
+/// Whether the scanner's own permission scan says it couldn't read every
+/// part of `command` (`shell` names the shell, or `None` for the tool's own
+/// shell): the report has an unreadable part, a scan limit or the time ended
+/// the scan, or an ask is unreadable (other than a copy-link budget-only ask)
+/// or carries a reason. Runs its own scan and changes no permission asks and
+/// no `shell.scan` report.
 pub fn partly_read_of(
     command: &str,
     project: &Path,
@@ -234,7 +208,6 @@ pub fn partly_read_of(
     let _shares = network_share_scope(project);
     let project = scan::resolve_on_disk(project);
     let cwd = scan::resolve_on_disk(cwd);
-    let _partly = RestorePartly(PARTLY_READ.replace(Some(false)));
     let active = Active::start(project.clone(), Instant::now() + time);
     let asks = catch_unwind(AssertUnwindSafe(|| {
         if matches!(syntax, LaunchSyntax::Posix(_))
@@ -262,11 +235,10 @@ pub fn partly_read_of(
     let Some(collector) = active.finish() else {
         return true;
     };
-    let noted = PARTLY_READ.with_borrow(|slot| slot.unwrap_or(false));
     let ask_unread = asks
         .iter()
         .any(|ask| (ask.unreadable && !ask.copy_budget_only) || ask.reason.is_some());
-    collector.limited || noted || !collector.unreadable.is_empty() || ask_unread
+    collector.limited || !collector.unreadable.is_empty() || ask_unread
 }
 
 fn note_unreadable_part(text: &str) {
@@ -472,7 +444,6 @@ pub(super) fn quietly<T>(read: impl FnOnce() -> T) -> T {
     with(|report| report.quiet = true);
     let _restore = Restore;
     let _part = RestorePart(UNREADABLE_PART.take());
-    let _partly = RestorePartly(PARTLY_READ.take());
     read()
 }
 
