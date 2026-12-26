@@ -273,5 +273,36 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(self.health([bad, bad, [], bad])[0], 1)
 
 
+class GitHubRequests(unittest.TestCase):
+    def ask(self, method, *answers):
+        """Ask GitHub once, with these status codes as its answers in order."""
+        asked = []
+
+        class Opener:
+            def open(self, req, timeout):
+                asked.append(req)
+                code = answers[len(asked) - 1]
+                if code != 200:
+                    raise deps.HTTPError(req.full_url, code, "", None, io.BytesIO())
+                return io.BytesIO(b"read")
+
+        env = {"GITHUB_API_URL": "https://api.example", "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "t"}
+        with patch.object(deps, "build_opener", lambda _: Opener()), \
+                patch.object(deps.time, "sleep"), patch.dict(os.environ, env):
+            try:
+                return deps.github(method, "/x"), len(asked)
+            except deps.HTTPError as error:
+                error.close()
+                return error.code, len(asked)
+
+    def test_a_read_that_github_cannot_serve_is_tried_again(self):
+        self.assertEqual(self.ask("GET", 502, 200), (b"read", 2))
+        self.assertEqual(self.ask("GET", 502, 503, 502), (502, 3))
+        self.assertEqual(self.ask("GET", 404), (404, 1))
+
+    def test_a_delete_is_sent_once(self):
+        self.assertEqual(self.ask("DELETE", 502), (502, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

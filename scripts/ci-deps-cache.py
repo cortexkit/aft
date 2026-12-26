@@ -22,6 +22,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -180,8 +182,18 @@ def github(method: str, endpoint: str, **params) -> bytes:
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    with build_opener(DropAuthorization).open(req, timeout=60) as response:
-        return response.read()
+    tries = 3 if method == "GET" else 1
+    for left in reversed(range(tries)):
+        try:
+            with build_opener(DropAuthorization).open(req, timeout=60) as response:
+                return response.read()
+        except (HTTPError, URLError, TimeoutError) as error:
+            # GitHub now and then answers a read with 502. That says nothing
+            # about the stored folders, so it must not turn the check red.
+            if left == 0 or (isinstance(error, HTTPError) and error.code < 500):
+                raise
+            time.sleep(10)
+    raise AssertionError("unreachable")
 
 
 def replace(folder: str, key: str, api=github) -> None:
