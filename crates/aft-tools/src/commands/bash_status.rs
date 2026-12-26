@@ -1377,12 +1377,20 @@ mod tests {
 
     #[test]
     fn bash_status_renders_timeout_cleanup_warning_from_persisted_task() {
+        const STOPPED: &str =
+            "AFT could not confirm that all child processes stopped; some may still be running.";
         const WARNING: &str = "The command timed out. AFT could not confirm that all child processes stopped; some may still be running.";
         let fixture = RestoreFixture::new(Harness::Pi);
         let project = fixture.root.path().join("project");
-        for (task_id, survivors, expected_warning) in [
-            ("bash-0000000000000006", 1, Some(WARNING)),
-            ("bash-0000000000000007", 0, None),
+        use BgTaskStatus::{Completed, Failed, FateUnknown, Killed, TimedOut};
+        for (task_id, status, exit, survivors, expected_warning) in [
+            ("bash-0000000000000006", TimedOut, 124, 1, Some(WARNING)),
+            ("bash-0000000000000007", TimedOut, 124, 0, None),
+            ("bash-0000000000000008", Killed, 137, 1, Some(STOPPED)),
+            ("bash-0000000000000009", Killed, 137, 0, None),
+            ("bash-000000000000000a", Failed, 137, 1, Some(STOPPED)),
+            ("bash-000000000000000b", FateUnknown, 137, 1, None),
+            ("bash-000000000000000c", Completed, 0, 1, None),
         ] {
             let layout = create_task_layout(&fixture.task_storage(), SESSION, task_id).unwrap();
             let mut metadata = PersistedTask::starting(
@@ -1396,7 +1404,7 @@ mod tests {
                 false,
             );
             metadata.harness = Some(Harness::Pi.storage_segment());
-            metadata.mark_terminal(BgTaskStatus::TimedOut, Some(124), None);
+            metadata.mark_terminal(status.clone(), Some(exit), None);
             let mut metadata = serde_json::to_value(metadata).unwrap();
             metadata["timeout_cleanup"] = serde_json::json!({
                 "incomplete": false,
@@ -1407,8 +1415,8 @@ mod tests {
 
             let response = fixture.status(task_id, SESSION);
             assert!(response.success, "{:?}", response.data);
-            assert_eq!(response.data["status"], "timed_out");
-            assert_eq!(response.data["exit_code"], 124);
+            assert_eq!(response.data["status"], json!(status));
+            assert_eq!(response.data["exit_code"], exit);
             assert_eq!(
                 response
                     .data
@@ -1418,13 +1426,15 @@ mod tests {
             );
             let preview = response.data["output_preview"].as_str().unwrap();
             assert!(
-                preview.contains("output") && !preview.contains(WARNING),
+                preview.contains("output") && !preview.contains(STOPPED),
                 "{preview}"
             );
             let text = crate::subc_format::format_response("bash_status", &response, false);
             assert_eq!(
-                text.lines().filter(|line| *line == WARNING).count(),
-                usize::from(expected_warning.is_some()),
+                text.lines()
+                    .filter(|line| line.contains(STOPPED))
+                    .collect::<Vec<_>>(),
+                expected_warning.into_iter().collect::<Vec<_>>(),
                 "{text}"
             );
         }

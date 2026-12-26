@@ -629,7 +629,9 @@ pub struct PersistedTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_temp_delete_at: Option<u64>,
     pub status_reason: Option<String>,
-    /// Coverage of a local timeout kill, distinct from the command's exit status.
+    /// What a local stop could verify about the command's processes, distinct
+    /// from the command's exit status. Saved records already use this name, from
+    /// when only time limits checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) timeout_cleanup: Option<crate::bash_background::process::TimeoutCleanup>,
     /// Capture did not finish cleanly; independent of the command's exit status.
