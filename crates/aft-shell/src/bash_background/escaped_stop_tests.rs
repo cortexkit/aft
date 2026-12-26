@@ -174,11 +174,16 @@ fn macos_every_stop_ends_a_child_in_its_own_group() {
 }
 
 /// `nohup` and `disown` only guard against a hangup. Their programs are still
-/// the command's children, so a stop ends them as a time limit does.
+/// the command's children, so a stop ends them as a time limit does. Apple's
+/// `nohup` can refuse to run without a console, so the test ignores the hangup
+/// itself.
 #[test]
 fn macos_stop_ends_nohup_and_disowned_children() {
     for (name, start) in [
-        ("nohup", "nohup sleep 45 >/dev/null 2>&1 & child=$!;"),
+        (
+            "nohup",
+            "(trap \"\" HUP; exec sleep 45) >/dev/null 2>&1 & child=$!;",
+        ),
         ("disown", "sleep 45 & child=$!; disown;"),
     ] {
         let command =
