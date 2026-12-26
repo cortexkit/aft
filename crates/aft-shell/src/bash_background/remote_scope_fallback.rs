@@ -148,7 +148,6 @@ impl BgTaskRegistry {
             .policy(
                 local.linux_scope,
                 Some(Duration::from_secs(local.linux_scope_max_runtime_secs)),
-                local.plan.is_native_launcher(),
             )
             .map(|policy| {
                 self.inner.task_scopes.prepare(

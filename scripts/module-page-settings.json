@@ -148,7 +148,7 @@
     "note": "The command keeps running after the wait ends. The limit also applies when a main agent waits for a command to finish."
   },
   "/bash/linux_scope": {
-    "note": "It needs systemd. Commands in a sandbox and interactive commands don't use it. Commands in such a group can keep running while AFT restarts."
+    "note": "It needs systemd. Interactive commands in a sandbox don't use it. Commands in such a group can keep running while AFT restarts."
   },
   "/bash/memory_limit_mib": {
     "default": "not set: no limit",

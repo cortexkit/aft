@@ -49,11 +49,13 @@ impl BgTaskRegistry {
         pgid.is_some_and(|pgid| {
             live_process_group_members(pgid).is_ok_and(|listing| listing.is_clean())
         }) && (!scoped
+            // A command that ended while AFT was down left no registered
+            // scope, and usually none at all.
             || self
                 .inner
                 .task_scopes
-                .get(task_id)
-                .is_some_and(|scope| !scope.has_members()))
+                .resolve_handle(task_id, None)
+                .is_ok_and(|scope| scope.is_none_or(|scope| !scope.has_members())))
     }
 
     #[cfg(target_os = "linux")]

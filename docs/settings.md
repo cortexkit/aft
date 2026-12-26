@@ -292,7 +292,7 @@ Longest a delegated worker (subagent) waits on one command before control return
 
 ## bash.linux_scope
 
-Linux daemon scopes are on by default (user config only). User config can disable them. Standalone mode, PTY tasks, and native-sandbox launches use the usual spawn path. If systemd-run, the user manager, or cgroup access is unavailable, AFT uses the usual path.
+Linux daemon scopes are on by default (user config only). User config can disable them. They hold sandboxed commands too, but not sandboxed PTY tasks. Standalone mode uses the usual spawn path. If systemd-run, the user manager, or cgroup access is unavailable, AFT uses the usual path.
 
 ## bash.linux_scope_max_runtime_secs
 
