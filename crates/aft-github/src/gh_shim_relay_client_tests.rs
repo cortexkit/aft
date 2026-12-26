@@ -1150,6 +1150,7 @@ fn vendored_reply_contract_handles_every_native_plexus_outcome() {
                         .pointer("/detail/message")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
+                    comment: result.get("comment").cloned(),
                 },
             },
             "completed" => Reply::Completed {

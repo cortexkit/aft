@@ -1,0 +1,54 @@
+{
+  "github_reads": [
+    {
+      "request_body": null,
+      "request_line": "GET /repos/org/repo/issues/comments/123 HTTP/1.1",
+      "response": {
+        "author_association": "MEMBER",
+        "body": "Please read the report.",
+        "created_at": "2026-12-26T01:02:03Z",
+        "html_url": "https://github.com/org/repo/issues/42#issuecomment-123",
+        "id": 123,
+        "ignore": "x",
+        "updated_at": "2026-12-26T04:05:06Z",
+        "user": {
+          "ignore": "x",
+          "login": "ada",
+          "type": "User"
+        }
+      },
+      "status": 200
+    }
+  ],
+  "name": "delete-comment-author-has-ties",
+  "reply": {
+    "repo_binding_generation": 1,
+    "result": {
+      "code": "comment_author_has_ties",
+      "detail": {
+        "author_association": "MEMBER",
+        "author_login": "ada",
+        "message": "This command deletes only comments of people without ties to the repository. Comment 123 was written by ada (MEMBER). Its author or a maintainer can delete it on GitHub."
+      },
+      "refusal_code": "comment_author_has_ties",
+      "retry_same_nonce": false,
+      "status": "refused",
+      "transmission": "not_sent"
+    }
+  },
+  "request": {
+    "action": "api:DELETE:/repos/*/*/issues/comments/*",
+    "gh_route_schema": 1,
+    "manifest_version": 23,
+    "metadata": {
+      "agent_id": "agent-fixture",
+      "pid": 4242
+    },
+    "operation": "gh.route",
+    "repository": "org/repo",
+    "rung_as_of_unix_secs": 1793066213,
+    "target": {
+      "comment_id": "123"
+    }
+  }
+}

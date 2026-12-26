@@ -48,6 +48,7 @@ mod cache_delete;
 mod captured_dispatch;
 #[doc(hidden)]
 pub mod command_list;
+mod comment_delete;
 mod enable_gate;
 mod environment_admin;
 pub(crate) mod former_names;
@@ -108,7 +109,10 @@ use captured_dispatch::run_captured_protected;
 #[cfg(test)]
 use captured_dispatch::{captured_plan, captured_rung_refusal};
 use command_list::list_in_force;
-use governed_api::{governed_api_canonicalization, is_reviewed_governed_api_rule};
+use governed_api::{
+    governed_api_canonicalization, is_reviewed_governed_api_rule, own_comment_patch_payload,
+    own_comment_patch_target,
+};
 #[cfg(test)]
 use operator_refusal::admin_refusal_text;
 use operator_refusal::{admin_tier_refusal_text, refuse_operator_command};
@@ -124,6 +128,8 @@ use rung_cache::{load_rung_record, write_rung_record_silently, RungRecord, RungR
 pub(crate) use speech_policy::{
     capture_speech_policy, speech_start_classification, validate_speech_policy,
 };
+#[cfg(test)]
+use speech_policy::{mutation_semantics, wire_mutation_semantics};
 use thread_target::{governed_thread_target, invalid_thread_target, thread_url_repository};
 pub(crate) use unbound_safe::speech_protected_without_view;
 use unbound_safe::{help_requested, is_unbound_safe, shows_token};
@@ -888,6 +894,9 @@ fn run_with_native(
         return status;
     }
     if let Some(status) = security_advisories::dispatch(args, &paths, now, &mut delegate) {
+        return status;
+    }
+    if let Some(status) = comment_delete::dispatch(args, &paths, now, &mut delegate) {
         return status;
     }
     // Explicit operator administration keeps its audited path; worker writes
@@ -2080,6 +2089,12 @@ fn governed_outcome_status(
         ),
         RouteOutcome::RelayRefusal { text, .. } => refuse(RefusalCode::SeamRefusal, &text),
         RouteOutcome::OutcomeUndetermined(text) => {
+            refuse_outcome_unknown_with_text(paths, agent_binding, now, &text)
+        }
+        RouteOutcome::CommentOutcomeUnknown { text, comment } => {
+            if let Some(comment) = comment {
+                println!("{}", json!({"comment": comment}));
+            }
             refuse_outcome_unknown_with_text(paths, agent_binding, now, &text)
         }
     }
@@ -3602,87 +3617,6 @@ fn attach_invocation(
     Ok(request)
 }
 
-fn mutation_semantics(request: &GovernedRequest) -> Value {
-    json!({"action":request.action,"repository":request.repository,"target":request.target,"body":request.body,"edit_last":request.edit_last,"author_scope":request.author_scope})
-}
-
-fn wire_mutation_semantics(request: &Value) -> Option<Value> {
-    let object = request.as_object()?;
-    if object.get("operation").and_then(Value::as_str) != Some(ROUTING_OPERATION)
-        || object.get("gh_route_schema").and_then(Value::as_u64) != Some(1)
-    {
-        return None;
-    }
-    let metadata = object.get("metadata")?.as_object()?;
-    if metadata
-        .keys()
-        .any(|key| !matches!(key.as_str(), "agent_id" | "pid"))
-    {
-        return None;
-    }
-    let action = object
-        .get("action")
-        .or_else(|| object.get("verb"))?
-        .as_str()?;
-    let state = V12_GOVERNED_TUPLES.contains(&action) || action == "pr ready";
-    let allowed = if state {
-        &[
-            "operation",
-            "gh_route_schema",
-            "verb",
-            "repository",
-            "number",
-            "manifest_version",
-            "rung_as_of_unix_secs",
-            "metadata",
-            "undo",
-            "reason",
-            "comment",
-        ][..]
-    } else {
-        &[
-            "operation",
-            "gh_route_schema",
-            "action",
-            "repository",
-            "target",
-            "body",
-            "manifest_version",
-            "rung_as_of_unix_secs",
-            "metadata",
-            "author_scope",
-            "edit_last",
-        ][..]
-    };
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return None;
-    }
-    let edit_last = match object.get("edit_last") {
-        None => false,
-        Some(Value::Bool(value)) => *value,
-        _ => return None,
-    };
-    let (target, body) = if state {
-        let mut body = Map::new();
-        for field in ["undo", "reason", "comment"] {
-            if let Some(value) = object.get(field) {
-                body.insert(field.into(), value.clone());
-            }
-        }
-        (json!({"number":object.get("number")?}), Value::Object(body))
-    } else {
-        let body = match object.get("body") {
-            Some(body) => body.clone(),
-            None if actions_runs::omits_empty_body(action) => json!({}),
-            None => return None,
-        };
-        (object.get("target")?.clone(), body)
-    };
-    Some(
-        json!({"action":action,"repository":object.get("repository")?,"target":target,"body":body,"edit_last":edit_last,"author_scope":object.get("author_scope").cloned().unwrap_or(Value::Null)}),
-    )
-}
-
 /// The normalized GitHub resource changed by a structured governed request.
 #[derive(Debug, Eq, PartialEq)]
 struct GithubReadMutation {
@@ -4366,6 +4300,9 @@ fn canonicalize_governed_api_from<R: Read>(
     if actions_runs::is_api(tuple) {
         return actions_runs::canonicalize_api(args, tuple, manifest_version, stdin);
     }
+    if comment_delete::is_api(tuple) {
+        return comment_delete::canonicalize_api(args, tuple, canonical, manifest_version, stdin);
+    }
     let target_field = canonical
         .target_fields
         .first()
@@ -4397,44 +4334,6 @@ fn canonicalize_governed_api_from<R: Read>(
         author_scope: Some("own".to_string()),
         invocation: None,
     })
-}
-
-/// Split `/repos/<owner>/<repo>/issues/comments/<id>` into the canonical
-/// repository key and the comment id. Anything else - a full URL, a trailing
-/// segment, a non-numeric id - is not the declared endpoint.
-fn own_comment_patch_target(path: &str) -> Option<(String, String)> {
-    let mut segments = path.strip_prefix('/').unwrap_or(path).split('/');
-    (segments.next()? == "repos").then_some(())?;
-    let owner = segments.next()?;
-    let name = segments.next()?;
-    (segments.next()? == "issues").then_some(())?;
-    (segments.next()? == "comments").then_some(())?;
-    let comment_id = segments.next()?;
-    if segments.next().is_some() {
-        return None;
-    }
-    if comment_id.is_empty() || !comment_id.chars().all(|value| value.is_ascii_digit()) {
-        return None;
-    }
-    let repository = canonical_repository_key(&format!("{owner}/{name}"))?;
-    Some((repository, comment_id.to_string()))
-}
-
-fn own_comment_patch_payload<R: Read>(
-    args: &[OsString],
-    body_field: &str,
-    stdin: &mut R,
-) -> Result<String, CanonicalizeError> {
-    let mut fields =
-        v22_rows::api_fields_payload(args, &[body_field], "the governed comment PATCH", stdin)?;
-    fields
-        .remove(body_field)
-        .and_then(|value| value.as_str().map(str::to_string))
-        .ok_or_else(|| {
-            CanonicalizeError::unclassified(format!(
-                "the governed comment PATCH requires a {body_field}"
-            ))
-        })
 }
 
 fn declared_body_value<R: Read>(
@@ -5240,6 +5139,13 @@ enum RouteOutcome {
     /// The relay reached plexus but plexus could not tell whether the write
     /// happened. Never resent.
     OutcomeUndetermined(String),
+    /// A comment deletion whose outcome Plexus could not determine. The saved
+    /// comment text goes to stdout as JSON and `text` names the uncertainty on
+    /// stderr with the unknown-outcome exit status.
+    CommentOutcomeUnknown {
+        text: String,
+        comment: Option<Value>,
+    },
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -5393,6 +5299,10 @@ fn seam_state(paths: &StatePaths) -> SeamState {
         .unwrap_or_default()
 }
 
+fn omits_empty_body(action: &str) -> bool {
+    actions_runs::omits_empty_body(action) || comment_delete::is_api(action)
+}
+
 fn governed_wire_request(
     determination: &RungRecord,
     agent_id: &str,
@@ -5442,11 +5352,7 @@ fn governed_wire_request(
         "rung_as_of_unix_secs": determination.as_of_unix_secs,
         "metadata": metadata,
     });
-    if wire["body"] == json!({})
-        && wire["action"]
-            .as_str()
-            .is_some_and(actions_runs::omits_empty_body)
-    {
+    if wire["body"] == json!({}) && wire["action"].as_str().is_some_and(omits_empty_body) {
         wire.as_object_mut().expect("wire object").remove("body");
     }
     if let Some(author_scope) = author_scope {

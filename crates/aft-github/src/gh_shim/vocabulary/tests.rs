@@ -7,7 +7,11 @@ use std::collections::BTreeSet;
 fn pinned_vocabulary_matches_all_definition_digests() {
     assert_eq!(
         format!("{:x}", Sha256::digest(BYTES)),
-        "0c28061ded9c6217d032a0fcb8356bfa7b3852ae1807258ca4fa82c3cda5eab9"
+        "0ab1a79e3ea410beb61786353568f1359e33eb39d86efbaffc39a2d18611b3d7"
+    );
+    assert!(
+        !BYTES.ends_with(b"\n"),
+        "canonical vocabulary has no trailing newline"
     );
     assert!(available());
     let mut broken: Value = serde_json::from_slice(BYTES).unwrap();
@@ -188,4 +192,40 @@ fn repo_get_rejects_multiple_matching_kinds() {
         Some("github.issue.get")
     );
     assert_eq!(repo_get::selected_kind(&kinds, &args), None);
+}
+
+/// Both comment deletion tuples map to the v1.6 write actions with `change`
+/// effect and the pinned definition digests from the vocabulary file.
+#[test]
+fn comment_delete_actions_resolve_to_their_v1_6_digests() {
+    let vocabulary = loaded().unwrap();
+    for (tuple, id, digest) in [
+        (
+            "api:DELETE:/repos/*/*/issues/comments/*",
+            "comment_delete",
+            "ce584e262866b639bb02fdd50361907d795a9999f696825dc5417b657f2f057f",
+        ),
+        (
+            "api:DELETE:/repos/*/*/pulls/comments/*",
+            "review_comment_delete",
+            "1ebeef18ca3587075fc90d4f043c0ae7aaeb342054e1350213f064126b48ac6c",
+        ),
+    ] {
+        let request = json!({
+            "operation": "gh.route",
+            "gh_route_schema": 1,
+            "action": tuple,
+            "repository": "org/repo",
+            "target": {"comment_id": "123"},
+        });
+        assert_eq!(write_action::from_request(&request), Some(id), "{tuple}");
+        let action = &vocabulary.actions[id];
+        assert_eq!(action.effect, Effect::Change, "{id}");
+        assert_eq!(action.definition_digest, digest, "{id}");
+        assert_eq!(
+            write_digest(&request),
+            Some(digest),
+            "write_digest resolves {id}"
+        );
+    }
 }

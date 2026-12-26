@@ -50,7 +50,10 @@ impl Vocabulary {
             serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         let allows_fallback = match document.kind.as_str() {
             "github-vocabulary/v1.1" => false,
-            "github-vocabulary/v1.3" | "github-vocabulary/v1.4" | "github-vocabulary/v1.5" => true,
+            "github-vocabulary/v1.3"
+            | "github-vocabulary/v1.4"
+            | "github-vocabulary/v1.5"
+            | "github-vocabulary/v1.6" => true,
             _ => return Err("unexpected GitHub vocabulary format".into()),
         };
         check_fallback(&document.kinds, allows_fallback)?;
@@ -115,11 +118,22 @@ impl Vocabulary {
             return Ok(self.read_digest(id));
         }
         let kind = repo_get::selected_kind(&self.kinds, arguments).ok_or(())?;
-        let action = self.actions.get(kind).ok_or(())?;
-        if action.effect != Effect::Read || !action.definition.iter().any(|member| member == kind) {
-            return Err(());
+        if let Some(action) = self.actions.get(kind).filter(|action| {
+            action.effect == Effect::Read && action.definition.iter().any(|member| member == kind)
+        }) {
+            return Ok(Some(action.definition_digest.as_str()));
         }
-        Ok(Some(action.definition_digest.as_str()))
+        // A kind that exists only as a pre-read of a write (the collaborator
+        // permission and review-comment reads) has no standalone read action
+        // whose digest a `github.repo.get` call could carry. Such a read keeps
+        // the fallback action's digest, as it had before that kind existed.
+        let fallback = self
+            .kinds
+            .iter()
+            .find(|kind| kind.get("fallback") == Some(&Value::Bool(true)))
+            .ok_or(())?;
+        let id = fallback["kind"].as_str().ok_or(())?;
+        Ok(self.read_digest(id))
     }
 
     fn write_digest(&self, request: &Value) -> Option<&str> {

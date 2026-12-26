@@ -1,0 +1,1 @@
+- An agent can delete a harmful comment as the bot (strangers with no ties, at most ten per bot in 24 hours) or with your login (`GH_SHIM_BYPASS=operator`). AFT returns the saved text.

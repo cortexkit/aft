@@ -1,0 +1,35 @@
+{
+  "github_reads": [
+    {
+      "request_body": null,
+      "request_line": "GET /repos/org/repo/issues/comments/123 HTTP/1.1",
+      "response": null,
+      "status": 404
+    }
+  ],
+  "name": "delete-comment-not-present",
+  "reply": {
+    "repo_binding_generation": 1,
+    "result": {
+      "refusal_code": "not_present",
+      "retry_same_nonce": false,
+      "status": "refused",
+      "transmission": "not_sent"
+    }
+  },
+  "request": {
+    "action": "api:DELETE:/repos/*/*/issues/comments/*",
+    "gh_route_schema": 1,
+    "manifest_version": 23,
+    "metadata": {
+      "agent_id": "agent-fixture",
+      "pid": 4242
+    },
+    "operation": "gh.route",
+    "repository": "org/repo",
+    "rung_as_of_unix_secs": 1793066213,
+    "target": {
+      "comment_id": "123"
+    }
+  }
+}

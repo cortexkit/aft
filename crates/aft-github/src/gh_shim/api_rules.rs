@@ -155,6 +155,8 @@ pub(super) fn api_rule_matches_path(rule: &ApiRule, path: &str) -> bool {
             | super::environment_admin::POLICY_GLOB
             | super::security_advisories::LIST_GLOB
             | super::security_advisories::REPORT_GLOB
+            | super::comment_delete::ISSUE_COMMENT_GLOB
+            | super::comment_delete::PULL_COMMENT_GLOB
     ) || super::actions_runs::GLOBS.contains(&rule.path_glob.as_str())
     {
         // glob's `*` can span slashes. These reviewed endpoints need each `*`
@@ -230,6 +232,108 @@ impl ApiRequestShape {
 
 pub(super) fn api_request_shape(args: &[OsString]) -> Option<ApiRequestShape> {
     parse_api_request_shape(args, takes_a_value)
+}
+
+/// The flags that change only what `gh` prints. The second group takes a value.
+const OUTPUT_SWITCHES: &[&str] = &[
+    "--include",
+    "-i",
+    "--paginate",
+    "--slurp",
+    "--silent",
+    "--verbose",
+];
+const OUTPUT_VALUES: &[&str] = &["--jq", "-q", "--template", "-t"];
+const FIELDS: &[&str] = &["--field", "-F", "--raw-field", "-f", "--input"];
+/// Headers that change neither the method nor the login of the request.
+const HEADERS: &[&str] = &["accept", "x-github-api-version"];
+
+/// One `gh api` call whose every flag is known to `Invocation::parse`: its named
+/// method, its one endpoint and whether it carries a field or `--input`.
+pub(super) struct Invocation<'a> {
+    method: Option<String>,
+    pub(super) endpoint: &'a str,
+    pub(super) has_fields: bool,
+}
+
+impl<'a> Invocation<'a> {
+    /// `args` from `api` on, as far as every flag in it is known.
+    pub(super) fn parse(args: &'a [OsString]) -> Option<Self> {
+        let mut method = None;
+        let mut endpoint = None;
+        let mut has_fields = false;
+        let mut words = args[1..].iter();
+        while let Some(word) = words.next() {
+            let word = word.to_str()?;
+            if OUTPUT_SWITCHES.contains(&word) {
+                continue;
+            }
+            if !word.starts_with('-') {
+                if endpoint.replace(word).is_some() {
+                    return None;
+                }
+                continue;
+            }
+            let (flag, joined) = split_flag(word);
+            let value = match joined {
+                Some(value) => value,
+                None => words.next()?.to_str()?,
+            };
+            match flag {
+                "--method" | "-X" => {
+                    if method.replace(value.to_ascii_uppercase()).is_some() {
+                        return None;
+                    }
+                }
+                "--header" | "-H" => {
+                    let (name, _) = value.split_once(':')?;
+                    if !HEADERS.contains(&name.trim().to_ascii_lowercase().as_str()) {
+                        return None;
+                    }
+                }
+                flag if FIELDS.contains(&flag) => has_fields = true,
+                flag if OUTPUT_VALUES.contains(&flag) => {}
+                _ => return None,
+            }
+        }
+        Some(Self {
+            method,
+            endpoint: endpoint?,
+            has_fields,
+        })
+    }
+
+    /// The method `gh` sends: the named one, else POST with a body.
+    pub(super) fn effective_method(&self) -> &str {
+        match &self.method {
+            Some(method) => method,
+            None if self.has_fields => "POST",
+            None => "GET",
+        }
+    }
+}
+
+/// A flag and the value joined to it: `--method=PATCH`, `-XPATCH`, `-X=PATCH`.
+fn split_flag(word: &str) -> (&str, Option<&str>) {
+    if word.starts_with("--") {
+        return match word.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (word, None),
+        };
+    }
+    match word.char_indices().nth(2) {
+        Some((end, _)) => {
+            let (flag, value) = word.split_at(end);
+            (flag, Some(value.strip_prefix('=').unwrap_or(value)))
+        }
+        None => (word, None),
+    }
+}
+
+/// `args` from the word `api` on, or `None` for another command.
+pub(super) fn api_args(args: &[OsString]) -> Option<&[OsString]> {
+    let (verb, _, index) = command_head(args)?;
+    (verb == "api").then(|| &args[index..])
 }
 
 /// Flags whose next argument is their value and not the endpoint. The method
