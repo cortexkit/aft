@@ -60,6 +60,45 @@ mod tests {
     }
 
     #[test]
+    fn read_of_task_output_lines_does_not_load_the_whole_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::AppContext::from_app(
+            crate::test_app(),
+            crate::config::Config {
+                project_root: Some(dir.path().into()),
+                storage_dir: Some(dir.path().into()),
+                ..Default::default()
+            },
+        );
+        let output = "row\n".repeat(100_000);
+        let (_, task) =
+            insert_terminal_piped_task(ctx.bash_background(), &dir, "true", &output, "", false);
+        let read = |session: &str, start: u64| {
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "lines", "command": "read", "session_id": session,
+                "file": task.paths().stdout, "start_line": start, "end_line": start + 1,
+            }))
+            .unwrap();
+            crate::commands::read::handle_read(&request, &ctx)
+        };
+        reset_full_artifact_read_calls();
+        for (start, content) in [
+            (1, "1: row\n2: row\n"),
+            (99_999, " 99999: row\n100000: row\n"),
+        ] {
+            let response = read("session", start);
+            assert!(response.success, "{:?}", response.data);
+            assert_eq!(response.data["content"], content);
+            assert_eq!(response.data["total_lines"], 100_000);
+            assert_eq!(response.data["byte_size"], output.len());
+        }
+        assert_eq!(full_artifact_read_calls(), 0);
+
+        fs::hard_link(&task.paths().stdout, dir.path().join("second-name")).unwrap();
+        assert_eq!(read("session", 1).data["code"], "artifact_refused");
+    }
+
+    #[test]
     fn lifecycle_dropping_deferred_response_releases_wait_registration() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::context::AppContext::from_app(

@@ -89,9 +89,8 @@ fn with_canonical_paths<T>(paths: Option<Arc<CanonicalPaths>>, run: impl FnOnce(
 }
 
 fn with_job_canonical_paths<T>(run: impl FnOnce() -> T) -> T {
-    // Rayon can execute an independent job while a parent job is waiting.
-    // Only explicitly dispatched file items inherit the canonical-path memo;
-    // other Rayon jobs do not.
+    // Rayon can execute an independent job while a parent job is waiting. Only explicitly
+    // dispatched file items inherit the canonical-path memo; other Rayon jobs do not.
     with_canonical_paths(Some(Arc::default()), run)
 }
 
@@ -510,6 +509,7 @@ fn scan_dead_code_facts_body(
 
     let cancellation = crate::executor::current_job_cancellation();
     let canonical_paths = current_canonical_paths();
+    let work = aft_base::call_places::project_work(&job.project_root);
     let progress = crate::tool_progress::FileProgress::current();
     let contributions = job
         .scope_files
@@ -521,7 +521,7 @@ fn scan_dead_code_facts_body(
             {
                 return None;
             }
-            let mut file_analyzer = DeadCodeFileAnalyzer::default();
+            let _work = work.enter();
             Some(with_canonical_paths(canonical_paths.clone(), || {
                 gather_file_contribution(
                     job,
@@ -530,7 +530,7 @@ fn scan_dead_code_facts_body(
                     &oxc_facts_by_file,
                     &oxc_parse_errors_by_file,
                     &oxc_skipped_files,
-                    &mut file_analyzer,
+                    &mut DeadCodeFileAnalyzer::default(),
                     source,
                 )
             }))

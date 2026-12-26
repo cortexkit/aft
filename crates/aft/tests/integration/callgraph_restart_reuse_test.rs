@@ -233,3 +233,59 @@ fn legacy_callgraph_clone_opened_while_another_clone_runs_sees_its_own_files() {
          answer from its own files: {clone_answer:?}\nclone log:\n{clone_log}"
     );
 }
+
+/// While AFT can't look through a closed folder, it can't tell whether a file
+/// with several names is one of the closed files, and leaves it out. The index
+/// reads such a file as soon as AFT can tell, although nothing about the file
+/// changes.
+#[cfg(unix)]
+#[test]
+fn a_file_with_two_names_is_indexed_once_the_closed_folder_can_be_looked_through() {
+    use std::os::unix::fs::PermissionsExt;
+    // In the system's temporary folder, AFT refuses every file with a second
+    // name.
+    let fixture = tempfile::tempdir_in(crate::test_helpers::test_target_tmpdir()).unwrap();
+    let base = std::fs::canonicalize(fixture.path()).unwrap();
+    let root = project_named(&base, "project", 2);
+    std::fs::hard_link(root.join("caller1.ts"), base.join("second-name.ts")).unwrap();
+    let inner = base.join("closed/inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0)).unwrap();
+    if std::fs::read_dir(&inner).is_ok() {
+        eprintln!("skipped: this account can read every folder");
+        return;
+    }
+
+    let mut aft = AftProcess::spawn();
+    let request = json!({
+        "id": "configure",
+        "command": "configure",
+        "harness": "opencode",
+        "project_root": root,
+        "storage_dir": base.join("storage"),
+        "config": crate::test_helpers::user_config(json!({
+            "indexes": { "trigram": false, "semantic": false, "callgraph": true },
+            "sandbox": { "read_deny": [base.join("closed")] },
+        }))
+    });
+    let configured = aft.send(&request.to_string());
+    assert_eq!(configured["success"], true, "configure: {configured:?}");
+    let first = callers(&mut aft, &root);
+    assert_eq!(first["total_callers"], 1, "{first:?}");
+
+    std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let reply = callers(&mut aft, &root);
+        if reply["total_callers"] == 2 {
+            assert_ne!(reply["complete"], false, "{reply:?}");
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let (_, log) = aft.stderr_output();
+            panic!("{reply:?}\n{log}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    aft.shutdown();
+}

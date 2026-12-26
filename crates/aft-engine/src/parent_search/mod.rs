@@ -1025,7 +1025,25 @@ impl ParentSession {
 
     fn update_embedding(&self, config: &crate::config::SemanticBackendConfig, live: bool) {
         let mut current = write(&self.embedding);
-        if !self.planes.semantic || current.config.api_key == config.api_key {
+        // A search takes its time limit and its instruction from the settings
+        // of the app that asks, and `route_harness` only names that app. They
+        // differ between two apps that open the same folder, which is no
+        // reason to load the model again.
+        let mut config = config.clone();
+        config.query_timeout_ms = current.config.query_timeout_ms;
+        config
+            .query_instruction
+            .clone_from(&current.config.query_instruction);
+        config
+            .route_harness
+            .clone_from(&current.config.route_harness);
+        let config = &config;
+        let unchanged = if live {
+            current.config.api_key == config.api_key
+        } else {
+            current.config == *config
+        };
+        if !self.planes.semantic || unchanged {
             return;
         }
         let mut next = current.config.clone();

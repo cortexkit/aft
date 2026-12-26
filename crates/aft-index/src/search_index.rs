@@ -19,7 +19,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aft_db::path_filters::to_glob_path;
-pub use aft_db::path_filters::{build_path_filters, PathFilters};
+pub use aft_db::path_filters::{build_path_filters, NamedPath, PathFilters};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use regex_syntax::hir::{Hir, HirKind};
@@ -830,7 +830,31 @@ pub struct GrepMatch {
     pub line: u32,
     pub column: u32,
     pub line_text: String,
+    /// The matched text, or the start of it when `match_full_bytes` is set.
     pub match_text: String,
+    /// Byte length of the whole matched text when the scan kept only what the
+    /// grep tool prints of it.
+    pub match_full_bytes: Option<usize>,
+}
+
+impl GrepMatch {
+    /// A row that holds its whole match.
+    pub fn new(
+        file: impl Into<PathBuf>,
+        line: u32,
+        column: u32,
+        line_text: String,
+        match_text: String,
+    ) -> Self {
+        Self {
+            file: file.into(),
+            line,
+            column,
+            line_text,
+            match_text,
+            match_full_bytes: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -864,6 +888,11 @@ pub struct GrepResult {
     /// Why a fallback walk stopped before reaching every file, when it did.
     /// `None` for an index answer and for a walk that covered every file.
     pub walk_bound: Option<WalkBound>,
+    /// Kinds of the matching files that a path-ordered search read whole and
+    /// whose name leaves the kind to their content. A file that is missing
+    /// here (its name decides, or it was read in steps) has to be looked at
+    /// by whoever needs its kind.
+    pub file_kinds: HashMap<PathBuf, crate::file_kind::HeadKind>,
 }
 
 /// The limit that stopped a fallback directory walk early. Files the walk
@@ -1036,7 +1065,19 @@ pub enum GrepScanOrder {
     /// before the cut, so the same lines are kept whatever order files finish
     /// in; only a scan stopped early (its deadline, cancellation, or a
     /// caller's file limit) can keep different lines.
+    ///
+    /// This is the order of the grep tool, so a row holds no more of its match
+    /// than that tool prints.
     Path,
+}
+
+impl GrepScanOrder {
+    pub(crate) fn kept_text(self) -> crate::large_read::MatchTextKept {
+        match self {
+            Self::Arrival => crate::large_read::MatchTextKept::Whole,
+            Self::Path => crate::large_read::MatchTextKept::Printed,
+        }
+    }
 }
 
 /// Files per batch of a path-ordered grep scan. Each batch ends in a barrier
@@ -1098,8 +1139,28 @@ pub fn keep_path_ordered_batch<T>(
     max_results: usize,
     allowance: usize,
     per_file: Vec<(Vec<T>, bool)>,
+    search_again: impl FnMut(usize, usize) -> (Vec<T>, bool),
+    held: impl FnMut(usize),
+) -> bool {
+    keep_path_ordered_batch_with(
+        kept,
+        max_results,
+        allowance,
+        per_file,
+        search_again,
+        held,
+        |_| true,
+    )
+}
+
+fn keep_path_ordered_batch_with<T>(
+    kept: &mut Vec<T>,
+    max_results: usize,
+    allowance: usize,
+    per_file: Vec<(Vec<T>, bool)>,
     mut search_again: impl FnMut(usize, usize) -> (Vec<T>, bool),
     mut held: impl FnMut(usize),
+    mut admit: impl FnMut(&T) -> bool,
 ) -> bool {
     let mut not_taken: usize = per_file.iter().map(|(rows, _)| rows.len()).sum();
     held(kept.len() + not_taken);
@@ -1122,7 +1183,12 @@ pub fn keep_path_ordered_batch<T>(
             (rows, more)
         };
         lines_past |= more || rows.len() > need;
-        kept.extend(rows.into_iter().take(need));
+        for row in rows.into_iter().take(need) {
+            if !admit(&row) {
+                return true;
+            }
+            kept.push(row);
+        }
     }
     lines_past
 }
@@ -1157,6 +1223,16 @@ struct SharedGrepMatch {
     column: u32,
     line_text: String,
     match_text: String,
+    match_full_bytes: Option<usize>,
+}
+
+impl SharedGrepMatch {
+    fn answer_bytes(&self) -> usize {
+        std::mem::size_of::<GrepMatch>()
+            + self.file.as_os_str().len()
+            + self.line_text.capacity()
+            + self.match_text.capacity()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1612,12 +1688,17 @@ impl SearchIndexSnapshot {
             path_exclusion,
             order,
             PATH_ORDER_BATCH_ROW_BUDGET,
+            INDEXED_GREP_SCAN_BUDGET,
+            crate::executor::current_job_cancellation(),
+            None,
         )
     }
 
     /// [`Self::search_grep_profiled_with_filters_and_query_in_order`] with
-    /// the rows a path-ordered batch may hold set by the caller, for callers
-    /// that run several of these scans at once and share one budget.
+    /// the rows a path-ordered batch may hold and the time of the scan set by
+    /// the caller, for callers that run several of these scans for one call
+    /// and share both. `job_cancellation` is that call's: a pool thread does
+    /// not know which call it works for.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn search_grep_profiled_with_filters_and_query_in_order_with_row_budget(
         &self,
@@ -1629,38 +1710,9 @@ impl SearchIndexSnapshot {
         path_exclusion: Option<GrepPathExclusion>,
         order: GrepScanOrder,
         row_budget: usize,
-    ) -> std::io::Result<(GrepResult, GrepQueryPhaseTimings)> {
-        self.search_grep_profiled_with_filters_and_query_and_limits(
-            pattern,
-            query,
-            filters,
-            search_root,
-            max_results,
-            path_exclusion,
-            None,
-            INDEXED_GREP_SCAN_BUDGET,
-            order,
-            row_budget,
-        )
-    }
-
-    /// Indexed grep over `search_root`. `max_files` bounds how many candidate
-    /// files are read; `scan_budget` bounds the wall-clock time of the scan,
-    /// checked before each file and at each match occurrence inside it. A scan
-    /// that runs out of budget returns what it found with `engine_capped` and
-    /// `scan_deadline_reached` set, never an empty success.
-    fn search_grep_profiled_with_filters_and_query_and_limits(
-        &self,
-        pattern: &CompiledPattern,
-        query: &RegexQuery,
-        filters: &PathFilters,
-        search_root: &Path,
-        max_results: usize,
-        path_exclusion: Option<GrepPathExclusion>,
-        max_files: Option<usize>,
         scan_budget: Duration,
-        order: GrepScanOrder,
-        row_budget: usize,
+        job_cancellation: Option<crate::executor::JobCancellation>,
+        admit_answer_row: Option<&mut dyn FnMut(usize) -> bool>,
     ) -> std::io::Result<(GrepResult, GrepQueryPhaseTimings)> {
         self.search_grep_profiled_with_filters_and_query_and_limits_with_deadline(
             pattern,
@@ -1669,14 +1721,21 @@ impl SearchIndexSnapshot {
             search_root,
             max_results,
             path_exclusion,
-            max_files,
+            None,
             scan_budget,
-            || GrepScanDeadline::after_with_clock(scan_budget, Instant::now),
+            || GrepScanDeadline::after(scan_budget),
             order,
             row_budget,
+            job_cancellation,
+            admit_answer_row,
         )
     }
 
+    /// Indexed grep over `search_root`. `max_files` bounds how many candidate
+    /// files are read; `scan_budget` bounds the wall-clock time of the scan,
+    /// checked before each file and at each match occurrence inside it. A scan
+    /// that runs out of budget returns what it found with `engine_capped` and
+    /// `scan_deadline_reached` set, never an empty success.
     fn search_grep_profiled_with_filters_and_query_and_limits_with_deadline(
         &self,
         pattern: &CompiledPattern,
@@ -1690,6 +1749,8 @@ impl SearchIndexSnapshot {
         make_deadline: impl FnOnce() -> GrepScanDeadline,
         order: GrepScanOrder,
         row_budget: usize,
+        job_cancellation: Option<crate::executor::JobCancellation>,
+        mut admit_answer_row: Option<&mut dyn FnMut(usize) -> bool>,
     ) -> std::io::Result<(GrepResult, GrepQueryPhaseTimings)> {
         let _io_scope = crate::bounded_io::enter_if_absent(scan_budget);
         let matcher = match pattern {
@@ -1699,7 +1760,6 @@ impl SearchIndexSnapshot {
 
         let search_root = canonicalize_for_search_membership(search_root);
 
-        let job_cancellation = crate::executor::current_job_cancellation();
         let trigram_started = Instant::now();
         let fully_degraded = query.and_trigrams.is_empty() && query.or_groups.is_empty();
         let candidate_ids = self.candidates(query)?;
@@ -1733,6 +1793,8 @@ impl SearchIndexSnapshot {
         let files_with_matches = AtomicUsize::new(0);
         let bytes_verified = AtomicUsize::new(0);
         let missing_on_disk = IndexedGrepMisses::new(self.missing_source_repair.is_some());
+        // Only the grep tool, which searches in path order, asks for kinds.
+        let held_kinds = crate::file_kind::HeldKinds::default();
         let truncated = AtomicBool::new(false);
         let engine_capped = AtomicBool::new(false);
         let stop_after = max_results.saturating_mul(2);
@@ -1741,6 +1803,7 @@ impl SearchIndexSnapshot {
         let io_budget = crate::bounded_io::capture();
         let alloc_label = crate::alloc_trace::carry();
         let floor_disclosure = aft_db::read_fence::capture();
+        let judged = aft_db::read_fence::judged_call();
         let verification_claims = AtomicUsize::new(0);
         let claim_verification = || {
             let Some(max_files) = max_files else {
@@ -1777,6 +1840,7 @@ impl SearchIndexSnapshot {
                             (
                                 crate::bounded_io::enter(io_budget.clone()),
                                 alloc_label.enter(),
+                                aft_db::read_fence::carry_judged_call(judged.clone()),
                             )
                         },
                         |_scope, file| {
@@ -1803,6 +1867,8 @@ impl SearchIndexSnapshot {
                                 None,
                                 job_cancellation.as_ref(),
                                 &deadline,
+                                order.kept_text(),
+                                Some(&held_kinds),
                             );
                             total_matches
                                 .fetch_add(file_matches.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -1831,6 +1897,8 @@ impl SearchIndexSnapshot {
                         None,
                         job_cancellation.as_ref(),
                         &deadline,
+                        order.kept_text(),
+                        None,
                     );
                     // The batch counted `allowance + 1` matches for it.
                     total_matches.fetch_add(
@@ -1841,16 +1909,27 @@ impl SearchIndexSnapshot {
                     );
                     (rows, file_truncated.load(Ordering::Relaxed))
                 };
-                let lines_past = keep_path_ordered_batch(
+                let mut answer_full = false;
+                let lines_past = keep_path_ordered_batch_with(
                     &mut kept,
                     max_results,
                     allowance,
                     per_file,
                     search_again,
                     |rows| note_path_order_held_rows(&search_root, rows),
+                    |row| {
+                        answer_full = admit_answer_row
+                            .as_mut()
+                            .is_some_and(|admit| !admit(row.answer_bytes()));
+                        !answer_full
+                    },
                 );
                 if lines_past {
                     truncated.store(true, Ordering::Relaxed);
+                }
+                if answer_full {
+                    engine_capped.store(true, Ordering::Relaxed);
+                    break;
                 }
                 if kept.len() >= max_results {
                     if batch_index + 1 < batch_count {
@@ -1870,6 +1949,7 @@ impl SearchIndexSnapshot {
                         (
                             crate::bounded_io::enter(io_budget.clone()),
                             alloc_label.enter(),
+                            aft_db::read_fence::carry_judged_call(judged.clone()),
                         )
                     },
                     |_scope, file| {
@@ -1906,6 +1986,8 @@ impl SearchIndexSnapshot {
                             Some(&stop_scan),
                             job_cancellation.as_ref(),
                             &deadline,
+                            order.kept_text(),
+                            None,
                         )
                     },
                 )
@@ -1940,6 +2022,8 @@ impl SearchIndexSnapshot {
                     None,
                     job_cancellation.as_ref(),
                     &deadline,
+                    order.kept_text(),
+                    None,
                 ));
 
                 if should_stop_search(&truncated, &total_matches, stop_after) || deadline.reached()
@@ -1974,6 +2058,7 @@ impl SearchIndexSnapshot {
                 column: matched.column,
                 line_text: matched.line_text,
                 match_text: matched.match_text,
+                match_full_bytes: matched.match_full_bytes,
             })
             .collect();
 
@@ -1998,6 +2083,7 @@ impl SearchIndexSnapshot {
             scan_deadline_reached,
             files_read_directly: 0,
             walk_bound: None,
+            file_kinds: held_kinds.into_kinds(),
         };
         let post_filter = candidate_filter + post_filter_started.elapsed();
         let phases = GrepQueryPhaseTimings {
@@ -2107,6 +2193,7 @@ impl SearchIndexSnapshot {
             scan_deadline_reached: false,
             files_read_directly: 0,
             walk_bound: None,
+            file_kinds: HashMap::new(),
         }
     }
 
@@ -2358,6 +2445,8 @@ fn search_candidate_file(
     stop_scan: Option<&Arc<AtomicBool>>,
     job_cancellation: Option<&crate::executor::JobCancellation>,
     deadline: &GrepScanDeadline,
+    kept_text: crate::large_read::MatchTextKept,
+    held_kinds: Option<&crate::file_kind::HeldKinds>,
 ) -> Vec<SharedGrepMatch> {
     if grep_scan_should_stop(
         stop_scan,
@@ -2417,6 +2506,7 @@ fn search_candidate_file(
                 stop_scan,
                 job_cancellation,
                 deadline,
+                kept_text,
             )
             .unwrap_or_else(read_failed);
         }
@@ -2434,7 +2524,7 @@ fn search_candidate_file(
     }
     files_searched.fetch_add(1, Ordering::Relaxed);
 
-    let mut state = CandidateScan::new(file);
+    let mut state = CandidateScan::new(file, kept_text);
     let mut lines = crate::large_read::WholeLines::indexed(&content);
     matcher.scan_whole(
         &content,
@@ -2462,6 +2552,9 @@ fn search_candidate_file(
             )
         },
     );
+    if let Some(kinds) = held_kinds.filter(|_| state.matched_this_file) {
+        kinds.note(&file.path, &content);
+    }
     state.finish(files_with_matches)
 }
 
@@ -2469,6 +2562,7 @@ fn search_candidate_file(
 /// the whole-buffer and the streamed scan so both run the same per-match
 /// logic.
 struct CandidateScan {
+    kept_text: crate::large_read::MatchTextKept,
     shared_path: Arc<PathBuf>,
     matches: Vec<SharedGrepMatch>,
     // Grep reports one match per line: the first one. Occurrences arrive in
@@ -2482,8 +2576,9 @@ struct CandidateScan {
 }
 
 impl CandidateScan {
-    fn new(file: &FileEntry) -> Self {
+    fn new(file: &FileEntry, kept_text: crate::large_read::MatchTextKept) -> Self {
         Self {
+            kept_text,
             shared_path: Arc::new(file.path.clone()),
             matches: Vec::new(),
             reported_line_end: 0,
@@ -2532,12 +2627,14 @@ impl CandidateScan {
             return MatchVisit::Stop;
         }
 
+        let (match_text, match_full_bytes) = lines.kept_match(offset, end, self.kept_text);
         self.matches.push(SharedGrepMatch {
             file: self.shared_path.clone(),
             line,
             column,
             line_text,
-            match_text: lines.match_text(offset, end),
+            match_text,
+            match_full_bytes,
         });
         MatchVisit::Recorded { next_line_start }
     }
@@ -2590,9 +2687,10 @@ fn search_candidate_file_streamed(
     stop_scan: Option<&Arc<AtomicBool>>,
     job_cancellation: Option<&crate::executor::JobCancellation>,
     deadline: &GrepScanDeadline,
+    kept_text: crate::large_read::MatchTextKept,
 ) -> std::io::Result<Vec<SharedGrepMatch>> {
     let size = large.reader.size_at_open();
-    let mut state = CandidateScan::new(file);
+    let mut state = CandidateScan::new(file, kept_text);
     let mut read = 0u64;
     let scan = crate::large_read::scan_lines(
         crate::large_read::Site::GrepIndexed,
@@ -2737,13 +2835,8 @@ impl LineCollect {
         let (line, column, line_text, next_line_start) = lines.line_details(start);
         self.reported_line_end = next_line_start;
         self.matched_lines += 1;
-        let grep_match = GrepMatch {
-            file: path.to_path_buf(),
-            line,
-            column,
-            line_text,
-            match_text: lines.match_text(start, end),
-        };
+        let grep_match =
+            GrepMatch::new(path, line, column, line_text, lines.match_text(start, end));
         if self.matched_lines <= max_lines || keep_past_limit(&grep_match) {
             self.matches.push(grep_match);
         }
@@ -4235,13 +4328,30 @@ fn sort_paths_by_mtime_desc_with_key_normalization(
 /// the sort. Same fix, applied to grep matches that share files.
 #[doc(hidden)]
 pub fn sort_grep_matches_by_mtime_desc(matches: &mut [GrepMatch], project_root: &Path) {
+    sort_grep_matches_by_mtime_desc_with(matches, project_root, |path| {
+        match_file_modified(project_root, path)
+    });
+}
+
+/// [`sort_grep_matches_by_mtime_desc`] with the modification times supplied
+/// by a caller that sorts more than once and must see the same ones each time.
+pub(crate) fn sort_grep_matches_by_mtime_desc_with(
+    matches: &mut [GrepMatch],
+    project_root: &Path,
+    modified: impl Fn(&Path) -> Option<SystemTime>,
+) {
     sort_matches_by_file_rank(
         matches,
         project_root,
         |m| &m.file,
         |m| (m.line, m.column),
-        |path| path_modified_time(&resolve_match_path(project_root, path)),
+        modified,
     );
+}
+
+/// The modification time of the file a match names.
+pub(crate) fn match_file_modified(project_root: &Path, path: &Path) -> Option<SystemTime> {
+    path_modified_time(&resolve_match_path(project_root, path))
 }
 
 /// See `sort_paths_by_mtime_desc` for why mtimes are snapshotted ahead of
@@ -4916,31 +5026,44 @@ pub(crate) fn line_details_bytes_with_cr_policy(
 
 /// The text grep keeps for a matching line. A line of at most
 /// `GREP_MAX_LINE_CHARS` characters is kept whole. A longer line is kept as
-/// exactly what the grep renderer prints for it: its first
-/// `GREP_MAX_LINE_CHARS` characters and the truncation marker. Every renderer
-/// cuts at that length or shorter, so the printed output is the same as for
-/// the whole line, while a match on a multi-megabyte minified line no longer
-/// decodes and copies the whole line.
+/// a bounded prefix and the truncation marker, without decoding and copying
+/// a whole multi-megabyte minified line.
 pub(crate) fn bounded_grep_line_text(line: &str) -> String {
     match line.char_indices().nth(GREP_MAX_LINE_CHARS) {
         None => line.to_string(),
-        Some((cut, _)) => format!("{}{}", &line[..cut], GREP_LINE_TRUNCATED_MARKER),
+        Some((cut, _)) => {
+            let end = aft_base::text_boundary::preserve_token_boundaries(
+                line.as_bytes(),
+                0..cut,
+                GREP_MAX_LINE_CHARS,
+            )
+            .end;
+            format!("{}{}", &line[..end], GREP_LINE_TRUNCATED_MARKER)
+        }
     }
 }
 
 /// [`bounded_grep_line_text`] for raw line bytes, decoded lossily as the
 /// whole line would be. Only a prefix of the line is decoded: a UTF-8
 /// character is at most 4 bytes and an invalid byte decodes to one
-/// replacement character, so the first `(GREP_MAX_LINE_CHARS + 2) * 4` bytes
-/// hold at least `GREP_MAX_LINE_CHARS + 1` characters that decode exactly as
-/// in the whole line (only a sequence cut by the prefix end, at most its last
-/// 3 bytes, can decode differently). A line longer than that prefix therefore
-/// always has more than `GREP_MAX_LINE_CHARS` characters and is cut.
+/// replacement character. Leave enough bytes after the cut to tell whether a
+/// run crossing it is longer than the display window.
 #[doc(hidden)]
 pub fn bounded_grep_line_text_bytes(line: &[u8]) -> String {
-    const PREFIX_BYTES: usize = (GREP_MAX_LINE_CHARS + 2) * 4;
+    const PREFIX_BYTES: usize = GREP_MAX_LINE_CHARS * 5 + 4;
     let prefix = &line[..line.len().min(PREFIX_BYTES)];
     bounded_grep_line_text(&String::from_utf8_lossy(prefix))
+}
+
+#[cfg(test)]
+#[test]
+fn token_boundaries_protect_the_grep_prefix_even_with_multibyte_context() {
+    let prefix = format!("{} ", "🦀".repeat(GREP_MAX_LINE_CHARS - 11));
+    let line = format!("{prefix}Az-012345_6789+/=BCDef tail");
+    assert_eq!(
+        bounded_grep_line_text_bytes(line.as_bytes()),
+        format!("{prefix}{GREP_LINE_TRUNCATED_MARKER}")
+    );
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -5995,6 +6118,8 @@ mod tests {
                 make_deadline,
                 GrepScanOrder::Arrival,
                 PATH_ORDER_BATCH_ROW_BUDGET,
+                crate::executor::current_job_cancellation(),
+                None,
             )
             .unwrap()
             .0
@@ -6451,50 +6576,6 @@ mod tests {
         assert_eq!(paths, canonicalized);
     }
 
-    /// Manual release-mode probe for the sort paid by one fallback glob walk.
-    #[test]
-    #[ignore = "manual release-mode fallback glob sort performance probe"]
-    fn walked_path_sort_perf_probe() {
-        const DIRECTORIES: usize = 100;
-        const FILES_PER_DIRECTORY: usize = 100;
-        const SAMPLES: usize = 9;
-        const ITERATIONS: usize = 3;
-
-        let temp = tempfile::tempdir().expect("create tempdir");
-        let tied_mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
-        let mut paths = Vec::with_capacity(DIRECTORIES * FILES_PER_DIRECTORY);
-        for directory in 0..DIRECTORIES {
-            let path = temp.path().join(format!("package-{directory:03}/src"));
-            fs::create_dir_all(&path).expect("create package directory");
-            for file in 0..FILES_PER_DIRECTORY {
-                let file_path = path.join(format!("module-{file:03}.ts"));
-                fs::write(&file_path, b"export const value = 1;\n").expect("write fixture");
-                filetime::set_file_mtime(&file_path, tied_mtime).expect("pin fixture mtime");
-                paths.push(file_path);
-            }
-        }
-
-        let mut micros_per_operation = Vec::with_capacity(SAMPLES);
-        for _ in 0..SAMPLES {
-            let started = Instant::now();
-            for _ in 0..ITERATIONS {
-                let mut sample = paths.clone();
-                sort_walked_paths_by_mtime_desc(&mut sample, temp.path());
-                std::hint::black_box(sample);
-            }
-            micros_per_operation.push(started.elapsed().as_micros() / ITERATIONS as u128);
-        }
-        micros_per_operation.sort_unstable();
-        let median = micros_per_operation[SAMPLES / 2];
-
-        eprintln!(
-            "fallback glob sort: files={} samples={SAMPLES} iterations={ITERATIONS}",
-            paths.len()
-        );
-        eprintln!("microseconds per glob operation: {micros_per_operation:?}");
-        eprintln!("median: {median}us per glob operation");
-    }
-
     #[cfg(windows)]
     #[test]
     fn sort_paths_by_mtime_desc_normalizes_comparison_paths_without_rewriting_results() {
@@ -6604,13 +6685,13 @@ mod tests {
             } else {
                 dir.path().join(format!("missing-{i}.rs"))
             };
-            matches.push(GrepMatch {
+            matches.push(GrepMatch::new(
                 file,
-                line: u32::try_from(i).unwrap_or(0),
-                column: 0,
-                line_text: format!("match {i}"),
-                match_text: format!("match {i}"),
-            });
+                u32::try_from(i).unwrap_or(0),
+                0,
+                format!("match {i}"),
+                format!("match {i}"),
+            ));
         }
 
         for _ in 0..50 {
@@ -6643,6 +6724,7 @@ mod tests {
                         column,
                         line_text: String::new(),
                         match_text: String::new(),
+                        match_full_bytes: None,
                     });
                 }
             }
@@ -6715,76 +6797,6 @@ mod tests {
             serde_json::to_vec(&actual).expect("serialize candidates"),
             serde_json::to_vec(&expected).expect("serialize reference candidates"),
             "candidate IDs must match the full-sort reference byte-for-byte"
-        );
-    }
-
-    #[test]
-    #[ignore = "manual release-mode issue #219 delta insertion performance probe"]
-    fn issue_219_delta_insertion_perf_probe() {
-        const FILES: u32 = 1_024;
-        const SAMPLES: usize = 9;
-        const ITERATIONS: usize = 8;
-
-        let reference_once = || {
-            let mut postings = Vec::with_capacity(FILES as usize);
-            for file_id in (0..FILES).rev() {
-                insert_delta_posting_full_sort_reference(
-                    &mut postings,
-                    Posting {
-                        file_id,
-                        next_mask: 0,
-                        loc_mask: 0,
-                    },
-                );
-            }
-            std::hint::black_box(postings);
-        };
-        let optimized_once = || {
-            let mut postings = Vec::with_capacity(FILES as usize);
-            for file_id in (0..FILES).rev() {
-                insert_delta_posting(
-                    &mut postings,
-                    Posting {
-                        file_id,
-                        next_mask: 0,
-                        loc_mask: 0,
-                    },
-                );
-            }
-            std::hint::black_box(postings);
-        };
-
-        let mut reference_ns = Vec::with_capacity(SAMPLES);
-        let mut optimized_ns = Vec::with_capacity(SAMPLES);
-        for sample in 0..SAMPLES {
-            let measure = |operation: &dyn Fn()| {
-                let started = Instant::now();
-                for _ in 0..ITERATIONS {
-                    operation();
-                }
-                started.elapsed().as_nanos() / ITERATIONS as u128
-            };
-            if sample % 2 == 0 {
-                reference_ns.push(measure(&reference_once));
-                optimized_ns.push(measure(&optimized_once));
-            } else {
-                optimized_ns.push(measure(&optimized_once));
-                reference_ns.push(measure(&reference_once));
-            }
-        }
-        reference_ns.sort_unstable();
-        optimized_ns.sort_unstable();
-        let reference_median = reference_ns[SAMPLES / 2];
-        let optimized_median = optimized_ns[SAMPLES / 2];
-        let speedup = reference_median as f64 / optimized_median as f64;
-
-        eprintln!(
-            "issue #219 delta insertion: files={FILES} samples={SAMPLES} iterations={ITERATIONS}"
-        );
-        eprintln!("full-sort ns/refresh samples: {reference_ns:?}");
-        eprintln!("binary-insert ns/refresh samples: {optimized_ns:?}");
-        eprintln!(
-            "median: full-sort={reference_median}ns binary-insert={optimized_median}ns speedup={speedup:.2}x"
         );
     }
 }
@@ -6942,6 +6954,8 @@ mod streamed_scan_tests {
             None,
             job_cancellation,
             deadline,
+            Default::default(),
+            None,
         );
         (
             rows.into_iter()
@@ -6956,6 +6970,72 @@ mod streamed_scan_tests {
             ],
             [truncated.into_inner(), capped.into_inner()],
         )
+    }
+
+    #[test]
+    fn a_printed_scan_keeps_a_bounded_part_of_each_wide_match() {
+        use crate::large_read::{tests::WIDE_SCANS, MatchTextKept, MATCH_TEXT_BYTES};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wide.txt");
+        let entry = FileEntry {
+            path: path.clone(),
+            size: 0,
+            modified: UNIX_EPOCH,
+            content_hash: blake3::hash(b""),
+        };
+        for (pattern, invalid, large_from) in WIDE_SCANS {
+            let (bytes, expected) = crate::large_read::tests::wide_lines(40, invalid);
+            std::fs::write(&path, &bytes).unwrap();
+            let regex = match pattern_compile::compile(pattern, CompileOpts::default()) {
+                CompileResult::Ok(CompiledPattern::Regex { compiled, .. }) => compiled,
+                other => panic!("compile regex: {other:?}"),
+            };
+            let matcher = SearchMatcher::Regex(regex);
+            assert_eq!(matcher.line_matcher().is_some(), !invalid);
+            let scan = |kept_text| {
+                crate::large_read::with_test_steps(4096, large_from, || {
+                    search_candidate_file(
+                        &entry,
+                        &Default::default(),
+                        &matcher,
+                        100,
+                        200,
+                        &AtomicUsize::new(0),
+                        &AtomicUsize::new(0),
+                        &AtomicUsize::new(0),
+                        &AtomicUsize::new(0),
+                        &AtomicBool::new(false),
+                        &AtomicBool::new(false),
+                        &IndexedGrepMisses::new(false),
+                        None,
+                        None,
+                        &GrepScanDeadline::after_with_clock(Duration::from_secs(600), Instant::now),
+                        kept_text,
+                        None,
+                    )
+                })
+            };
+            let whole = scan(MatchTextKept::Whole);
+            assert!(whole.iter().all(|row| row.match_full_bytes.is_none()));
+            let whole_bytes: usize = whole.iter().map(|row| row.match_text.len()).sum();
+            assert!(whole_bytes >= bytes.len() - 40);
+
+            let printed = scan(GrepScanOrder::Path.kept_text());
+            let kept = printed
+                .iter()
+                .map(|row| (row.match_text.clone(), row.match_full_bytes))
+                .collect::<Vec<_>>();
+            assert_eq!(kept, expected);
+            let kept_bytes: usize = printed.iter().map(|row| row.match_text.capacity()).sum();
+            assert!(kept_bytes <= 40 * (MATCH_TEXT_BYTES + 16), "{kept_bytes}");
+
+            let place = |row: &SharedGrepMatch| (row.line, row.column, row.line_text.clone());
+            assert_eq!(
+                printed.iter().map(place).collect::<Vec<_>>(),
+                whole.iter().map(place).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

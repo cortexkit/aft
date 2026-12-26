@@ -1355,6 +1355,7 @@ mod tests {
                 document: None,
                 diff_page: None,
                 page_cut_by_size: false,
+                notice_lines: 0,
                 document_gap: false,
             };
             let _identity = task_identity_scope(Some(identity));
@@ -1395,6 +1396,7 @@ mod tests {
             document: None,
             diff_page: None,
             page_cut_by_size: false,
+            notice_lines: 0,
             document_gap: false,
         };
         let _identity = task_identity_scope(Some(broca_identity()));

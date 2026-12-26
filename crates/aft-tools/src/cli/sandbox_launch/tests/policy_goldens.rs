@@ -80,6 +80,7 @@ impl Case {
             data_policy: Default::default(),
             worker_gh_fence: self.worker.then_some(WorkerGhFence::Unenforced),
             linux_mounts: None,
+            saved_grants: Vec::new(),
         };
         if governed {
             profile.writable_roots.push(project.clone());

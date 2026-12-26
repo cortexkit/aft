@@ -18,7 +18,7 @@ pub use transport::build_display_metadata;
 
 pub use binding::{
     effective_for_capture, BindingGuard, BindingHandle, BindingRegistry, DowngradeWarning,
-    HashlineBinding, RegistrationOutcome, RegistrationRequest, SessionKey,
+    EditFormatConflict, HashlineBinding, RegistrationOutcome, RegistrationRequest, SessionKey,
 };
 pub use preflight::{
     hashline_preflight, hashline_preflight_from_args, permission_metadata, PermissionPhase,

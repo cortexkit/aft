@@ -84,7 +84,7 @@ fn two_checkouts_and_all_their_lists_share_names_and_stay_small() {
     for checkout in [&first, &second] {
         let view = checkout.view().unwrap();
         let graph = view.published.graph.list_bytes();
-        assert!(graph <= 78 * FILES, "slices: {} a file", graph / FILES);
+        assert!(graph <= 6 * FILES, "slices: {} a file", graph / FILES);
         let todos = checkout.todo_counts.heap_bytes(&mut Seen::new());
         assert!(todos <= 52 * FILES, "TODO counts: {} a file", todos / FILES);
         let state = view.state().heap_bytes(&mut Seen::new());
@@ -101,7 +101,7 @@ fn two_checkouts_and_all_their_lists_share_names_and_stay_small() {
         let cache = cache.read().unwrap();
         assert!(same(&cache.names_for_test(), &before[0]));
         let symbols = cache.estimated_memory().estimated_bytes.unwrap() as usize;
-        assert!(symbols <= 64 * FILES, "symbols: {} a file", symbols / FILES);
+        assert!(symbols <= 16 * FILES, "symbols: {} a file", symbols / FILES);
     }
 
     // An edit, a deletion and a rename in one checkout, before and after they

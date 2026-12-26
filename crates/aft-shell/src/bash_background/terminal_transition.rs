@@ -49,11 +49,13 @@ impl BgTaskRegistry {
         pgid.is_some_and(|pgid| {
             live_process_group_members(pgid).is_ok_and(|listing| listing.is_clean())
         }) && (!scoped
+            // A command that ended while AFT was down left no registered
+            // scope, and usually none at all.
             || self
                 .inner
                 .task_scopes
-                .get(task_id)
-                .is_some_and(|scope| !scope.has_members()))
+                .resolve_handle(task_id, None)
+                .is_ok_and(|scope| scope.is_none_or(|scope| !scope.has_members())))
     }
 
     #[cfg(target_os = "linux")]
@@ -125,25 +127,55 @@ impl BgTaskRegistry {
     }
 
     pub(super) fn sample_task_process_group(&self, task: &Arc<BgTask>) -> Option<GroupListing> {
-        let pgid = task.lock_state().ok().map(|state| state.metadata.pgid)?;
+        self.check_task_process_group(task, SaveResult::Now)
+    }
+
+    /// Check a task's process group and keep the result. A process that
+    /// outlived its command is saved at once whatever `when` says: the finish
+    /// first gives it a grace period, and if AFT stopped meanwhile, only the
+    /// record would tell which processes still belong to the task.
+    pub(super) fn check_task_process_group(
+        &self,
+        task: &Arc<BgTask>,
+        when: SaveResult,
+    ) -> Option<GroupListing> {
+        let (pgid, launcher_stays) = task.lock_state().ok().map(|mut state| {
+            // The report goes with the task's handles, before the last check.
+            let reported = state.io_handles.as_ref().map(TaskIoHandles::enforced);
+            state.launcher_stays |= reported.is_some_and(|enforced| enforced.makes_connections);
+            (state.metadata.pgid, state.launcher_stays)
+        })?;
         let sample = match pgid {
             Some(pgid) => {
                 #[cfg(test)]
                 self.inner
                     .process_group_sample_count
                     .fetch_add(1, Ordering::SeqCst);
-                live_process_group_members(pgid)
+                if launcher_stays {
+                    live_command_members(pgid)
+                } else {
+                    live_process_group_members(pgid)
+                }
             }
             None => Err(LiveDescendantsUnavailable::without_group()),
         };
         let mut db = DeferredDbWrites::new(self, task);
         if let Ok(mut state) = task.lock_state() {
-            record_group_check(&mut state.metadata, &sample);
-            if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
-                crate::slog_warn!(
-                    "failed to persist live descendants for {}: {error}",
-                    task.task_id
-                );
+            let changed = record_group_check(&mut state.metadata, &sample);
+            // Each scope census checks a finished command that left a process
+            // running, so a check that found nothing new writes nothing. A
+            // result whose write failed is still owed and is written again.
+            if changed || task.terminal_persist_dirty.load(Ordering::SeqCst) {
+                let survivors = sample
+                    .as_ref()
+                    .is_ok_and(|listing| !listing.shows_no_survivor());
+                let when = if survivors { SaveResult::Now } else { when };
+                if let Err(error) = self.save_result_locked(task, &state.metadata, when, &mut db) {
+                    crate::slog_warn!(
+                        "failed to persist live descendants for {}: {error}",
+                        task.task_id
+                    );
+                }
             }
             state.descendant_sample_pending = false;
         }

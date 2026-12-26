@@ -1,7 +1,7 @@
 //! A cached answer must follow its files: an edit during a scan, an edit that
 //! restores the old modification time, and a file that is gone.
 
-use super::super::oxc_engine::CROSS_FILE_ANALYSIS_HOOK;
+use super::super::oxc_engine::FACTS_READ_HOOK;
 use super::super::scanners::source_text::{break_during_next_read, replace_after_next_read};
 use super::*;
 use crate::config::Config;
@@ -47,7 +47,7 @@ impl Project {
     /// and before it stores what it found.
     fn write_during_next_scan(&self, file: &'static str, text: &'static str) {
         let root = self.snapshot.project_root.clone();
-        CROSS_FILE_ANALYSIS_HOOK.with(|hook| {
+        FACTS_READ_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || write(&root, file, text.as_bytes(), 2)));
         });
     }

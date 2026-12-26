@@ -9,6 +9,11 @@ use serde_json::{Map, Value};
 
 use crate::url_fetch::is_http_url;
 
+pub mod clear_meaning;
+mod grep_paths;
+
+pub use grep_paths::{grep_roots, GrepRoot};
+
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -376,6 +381,7 @@ fn trim_tool_argument_keys(
                 | "output_mode"
                 | "outputOffset"
                 | "output_offset"
+                | "stdoutOffset"
                 | "stderrOffset"
                 | "stderr_offset"
                 | "extend_timeout"
@@ -415,6 +421,7 @@ pub(crate) fn normalize_tool_arguments(
         .as_object_mut()
         .ok_or_else(|| invalid_request("tool arguments must be an object"))?;
     trim_tool_argument_keys(bare_name, map)?;
+    clear_meaning::rename_sister_arguments(bare_name, map)?;
 
     match bare_name {
         "read" | "write" | "move" => {
@@ -1828,6 +1835,15 @@ struct ReadRange {
     start_line: Option<u64>,
     end_line: Option<u64>,
     limit: Option<u64>,
+    /// Set when the end line was taken as a line count.
+    counted: Option<CountedRange>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CountedRange {
+    start_name: &'static str,
+    start: u64,
+    count: u64,
 }
 
 /// Resolve `startLine`/`endLine`/`offset`/`limit` into one line window.
@@ -1841,9 +1857,8 @@ struct ReadRange {
 /// - `startLine`/`endLine` take precedence over `offset`/`limit`, matching the
 ///   documented contract ("offset is ignored if startLine is provided").
 /// - `limit` still bounds the window whenever no end line was given.
-/// - A start after the end is refused by name. Clamping it (the old
-///   behaviour) returned an empty success, which a reader cannot tell apart
-///   from "those lines are empty".
+/// - An end line before the start is nearly always a count, so that many lines
+///   are read, and the reply says so.
 fn resolve_read_range(map_in: &Map<String, Value>) -> Result<ReadRange, TranslateError> {
     let int = |key: &str| coerce_optional_int_result(map_in.get(key), key, 1, MAX_SAFE_INTEGER);
     let start_line = int("startLine")?;
@@ -1852,7 +1867,7 @@ fn resolve_read_range(map_in: &Map<String, Value>) -> Result<ReadRange, Translat
     let limit = int("limit")?;
 
     let start = start_line.or(offset);
-    let end = end_line.or_else(|| {
+    let mut end = end_line.or_else(|| {
         // `limit` is a line count from `offset`; it only derives an end line
         // when `offset` is the start actually in use.
         match (start_line, offset, limit) {
@@ -1860,16 +1875,18 @@ fn resolve_read_range(map_in: &Map<String, Value>) -> Result<ReadRange, Translat
             _ => None,
         }
     });
-    if let (Some(start), Some(end)) = (start, end) {
-        if start > end {
-            let start_name = if start_line.is_some() {
-                "startLine"
-            } else {
-                "offset"
-            };
-            return Err(TranslateError {
-                code: "invalid_range",
-                message: crate::commands::read::inverted_range_message(start_name, start, end),
+    let mut counted = None;
+    if let (Some(first), Some(count)) = (start, end) {
+        if first > count {
+            end = Some(first.saturating_add(count) - 1);
+            counted = Some(CountedRange {
+                start_name: if start_line.is_some() {
+                    "startLine"
+                } else {
+                    "offset"
+                },
+                start: first,
+                count,
             });
         }
     }
@@ -1877,6 +1894,7 @@ fn resolve_read_range(map_in: &Map<String, Value>) -> Result<ReadRange, Translat
         start_line: start,
         end_line: end,
         limit: if end.is_none() { limit } else { None },
+        counted,
     })
 }
 
@@ -1909,6 +1927,10 @@ fn translate_read(args: Value, project_root: &Path) -> Result<Translated, Transl
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid_request("'path' is required"))?;
+
+    if is_http_url(file_path) {
+        return Err(clear_meaning::web_address_refusal());
+    }
 
     let mut out = Map::new();
     insert_file_or_github_target(&mut out, project_root, file_path);
@@ -2237,28 +2259,7 @@ fn translate_grep(args: Value, project_root: &Path) -> Result<Translated, Transl
     }
     if let Some(path_val) = map_in.get("path") {
         if !is_empty_param(path_val) {
-            let path = if let Some(path_str) = path_val.as_str() {
-                resolve_grep_path_arg(project_root, path_str)
-            } else if let Some(paths) = path_val.as_array() {
-                Value::Array(
-                    paths
-                        .iter()
-                        .map(|path| {
-                            let path = path_string(Some(path), "path")?;
-                            Ok(Value::String(
-                                resolve_path_from_project_root(project_root, path)
-                                    .to_string_lossy()
-                                    .into_owned(),
-                            ))
-                        })
-                        .collect::<Result<Vec<_>, TranslateError>>()?,
-                )
-            } else {
-                return Err(invalid_request(
-                    "grep: 'path' must be a string or an array of strings",
-                ));
-            };
-            out.insert("path".to_string(), path);
+            grep_paths::insert_grep_roots(&mut out, project_root, path_val)?;
         }
     }
     // No `max_results`: the grep command sizes its own pages (a 40-line
@@ -2610,55 +2611,6 @@ fn normalize_glob(pattern: &str) -> String {
     } else {
         format!("{exclusion}**/{glob}")
     }
-}
-
-fn search_path_exists(project_root: &Path, raw: &str) -> bool {
-    let path = resolve_path_from_project_root(project_root, raw);
-    // A network folder without permission is left alone. The path goes on as
-    // written, so that the tool asks for it.
-    aft_base::network_share::outside_allowance(&path) || path.exists()
-}
-
-/// Split search path arguments into their resolved root and path filter.
-pub fn split_search_path_arg(project_root: &Path, raw: &str) -> Vec<String> {
-    if search_path_exists(project_root, raw) || !raw.chars().any(char::is_whitespace) {
-        return vec![raw.to_string()];
-    }
-
-    let fragments = raw
-        .split_whitespace()
-        .filter(|fragment| !fragment.is_empty())
-        .collect::<Vec<_>>();
-    if fragments.len() < 2 {
-        return vec![raw.to_string()];
-    }
-
-    if fragments
-        .iter()
-        .any(|fragment| search_path_exists(project_root, fragment))
-    {
-        // Reaching one root is not a complete search if another is missing.
-        fragments.into_iter().map(str::to_owned).collect()
-    } else {
-        vec![raw.to_string()]
-    }
-}
-
-fn resolve_grep_path_arg(project_root: &Path, raw: &str) -> Value {
-    // Native grep accepts an array, so spaces in resolved root names cannot
-    // be confused with the separators in the original argument.
-    Value::Array(
-        split_search_path_arg(project_root, raw)
-            .into_iter()
-            .map(|target| {
-                Value::String(
-                    resolve_path_from_project_root(project_root, &target)
-                        .to_string_lossy()
-                        .into_owned(),
-                )
-            })
-            .collect(),
-    )
 }
 
 fn translate_search(args: Value, project_root: &Path) -> Result<Translated, TranslateError> {
@@ -5248,39 +5200,33 @@ mod placeholder_argument_tests {
         subc_translate_owned("read", args, Path::new("/project"))
     }
 
+    /// Readers send `endLine` as a line count (startLine 232 with endLine 125,
+    /// startLine 615 with endLine 90), so that many lines are read and the
+    /// reply says so.
     #[test]
-    fn read_refuses_the_recorded_inverted_range_by_name() {
-        let error = read(json!({
-            "filePath": "src/conversion-lane.ts",
-            "startLine": 245,
-            "endLine": 145,
-            "offset": 245,
-            "limit": 70
-        }))
-        .expect_err("an inverted range must not translate into an empty read");
-        assert_eq!(error.code, "invalid_range");
-        assert!(
-            error.message.contains("startLine 245 is after endLine 145"),
-            "{error:?}"
-        );
-    }
-
-    /// Readers have sent `endLine` as a line count (startLine 232 with
-    /// endLine 125, startLine 615 with endLine 90). The refusal names the end
-    /// line that reading would take, so the retry needs no guesswork.
-    #[test]
-    fn inverted_range_refusal_reads_end_line_as_a_count() {
-        for (start, end, suggested) in [(232, 125, 356), (615, 90, 704)] {
-            let error = read(json!({"path": "a.ts", "startLine": start, "endLine": end}))
-                .expect_err("an inverted range is refused");
-            assert_eq!(error.code, "invalid_range");
-            assert!(
-                error.message.contains(&format!(
-                    "endLine is a line number, not a count: to read {end} lines from line {start}, use endLine={suggested} (or offset={start}, limit={end})"
-                )),
-                "{error:?}"
-            );
+    fn an_end_line_before_the_start_line_is_read_as_a_count() {
+        for (args, start, end, note) in [
+            (
+                json!({"path":"a.ts", "startLine":160, "endLine":45, "offset":160, "limit":70}),
+                160,
+                204,
+                "endLine 45 is before startLine 160, so these are 45 lines from line 160.",
+            ),
+            (
+                json!({"path":"a.ts", "offset":"615", "endLine":1}),
+                615,
+                615,
+                "endLine 1 is before offset 615, so this is 1 line from line 615.",
+            ),
+        ] {
+            assert_eq!(clear_meaning::read_count_note(&args).unwrap(), note);
+            let translated = read(args).unwrap();
+            assert_eq!(translated.args["start_line"], start);
+            assert_eq!(translated.args["end_line"], end);
         }
+        let plain = json!({"path":"a.ts", "startLine":5, "endLine":5});
+        assert_eq!(clear_meaning::read_count_note(&plain), None);
+        assert!(read(json!({"path":"a.ts", "startLine":5, "endLine":-1})).is_err());
     }
 
     #[test]

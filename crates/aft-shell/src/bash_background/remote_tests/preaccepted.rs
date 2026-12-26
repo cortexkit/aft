@@ -55,7 +55,11 @@ struct EarlyStream {
 
 impl EarlyStream {
     async fn start(answers: &'static [EarlyAnswer]) -> Self {
-        let daemon = preaccepted_outage_daemon(SubmissionOutage::Early(answers)).await;
+        Self::after(SubmissionOutage::Early(answers)).await
+    }
+
+    async fn after(outage: SubmissionOutage) -> Self {
+        let daemon = preaccepted_outage_daemon(outage).await;
         let dir = tempfile::tempdir().unwrap();
         let clock = PausedReattachClock::new(dir.path());
         let pauses = clock.control_pauses();
@@ -374,19 +378,15 @@ async fn runon_preaccepted_never_accepted_resubmits_exactly_once_with_fresh_key(
 
 #[tokio::test]
 async fn runon_preaccepted_exhausted_recovery_is_fate_unknown() {
-    let daemon = preaccepted_outage_daemon(SubmissionOutage::NeverAccepted).await;
-    let dir = tempfile::tempdir().unwrap();
-    let registry = registry();
-    let mut launch = launch(daemon.connection.clone());
-    launch.explicit_runon = true;
-    let task_id = start_with_launch(
-        &registry,
-        dir.path(),
-        launch,
-        crate::bash_background::HardKill::After(Duration::from_secs(30)),
-    );
-    let done = terminal(&registry, &task_id).await;
+    let mut job = EarlyStream::after(SubmissionOutage::NeverAccepted).await;
+    let (done, pauses) = job.finish().await;
+    let (daemon, registry, task_id) = (&job.daemon, &job.registry, &job.task_id);
     assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
+    assert_eq!(
+        pauses,
+        [100, 200, 400, 800, 1_600, 3_200, 6_400, 12_800],
+        "a provider restart must get the whole window"
+    );
     assert!(
         *daemon.refused_connects.borrow() >= 4,
         "a restarting provider must get more than a single catalog probe"
@@ -398,7 +398,7 @@ async fn runon_preaccepted_exhausted_recovery_is_fate_unknown() {
     );
     assert_eq!(daemon.methods("exec.run").len(), 1);
     assert!(daemon.methods("exec.attach").is_empty());
-    assert_no_preaccepted_local_run(&registry, &task_id);
+    assert_no_preaccepted_local_run(registry, task_id);
 }
 
 #[tokio::test]

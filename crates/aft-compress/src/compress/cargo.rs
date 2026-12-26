@@ -729,8 +729,15 @@ fn bounded_failure_sections<'a>(
             let message = body[minimum - 1];
             let room = section_bytes.saturating_sub(minimum_bytes - message.len());
             let marker_len = "...<truncated  bytes>...".len() + message.len().ilog10() as usize + 1;
-            let end = floor_char_boundary(message, room.saturating_sub(marker_len));
+            let capacity = room.saturating_sub(marker_len);
+            let end = floor_char_boundary(message, capacity);
             if end > 0 {
+                let end = aft_base::text_boundary::preserve_token_boundaries(
+                    message.as_bytes(),
+                    0..end,
+                    capacity,
+                )
+                .end;
                 shortened = format!(
                     "{}...<truncated {} bytes>...",
                     &message[..end],

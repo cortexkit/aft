@@ -21,7 +21,9 @@ export type CanonicalPathTool =
   | "refactor"
   | "grep"
   | "search"
-  | "conflicts";
+  | "conflicts"
+  | "outline"
+  | "bash_status";
 
 export class InvalidRequestError extends AftToolError {
   constructor(message: string) {
@@ -129,6 +131,24 @@ function validateOptionalCanonicalPath(record: Record<string, unknown>, property
   pathValue(record, property);
 }
 
+/**
+ * Read the name that a sister tool uses for an argument as this tool's own.
+ * The engine does the same for calls that reach it directly.
+ */
+function normalizeSisterName(record: Record<string, unknown>, own: string, sister: string): void {
+  if (!hasOwn(record, sister)) return;
+  const value = record[sister];
+  delete record[sister];
+  if (isNullOrEmptyString(value)) return;
+  if (record[own] === undefined || isNullOrEmptyString(record[own])) {
+    record[own] = value;
+  } else if (JSON.stringify(record[own]) !== JSON.stringify(value)) {
+    throw new InvalidRequestError(
+      `both \`${own}\` and \`${sister}\` were sent with different values; they name the same argument, so send only \`${own}\``,
+    );
+  }
+}
+
 function normalizeZoomLocation(record: Record<string, unknown>, prefix = ""): void {
   let first: { key: string; value: string } | undefined;
   for (const key of ["target", "path", "filePath", "url"]) {
@@ -215,7 +235,9 @@ function bareToolName(toolName: string): CanonicalPathTool | undefined {
     bare === "refactor" ||
     bare === "grep" ||
     bare === "search" ||
-    bare === "conflicts"
+    bare === "conflicts" ||
+    bare === "outline" ||
+    bare === "bash_status"
   ) {
     return bare;
   }
@@ -239,6 +261,9 @@ export function prepareCanonicalPathArguments(
   const tool = bareToolName(toolName);
   const record = { ...(rawArguments as Record<string, unknown>) };
   if (!tool) return record;
+  // A host also passes other plugins' tools through here. Their `outline` or
+  // `search` can have its own `path` or `limit`.
+  const named = toolName.startsWith("aft_");
 
   switch (tool) {
     case "read":
@@ -259,8 +284,17 @@ export function prepareCanonicalPathArguments(
     case "safety":
       normalizeAliasPair(record, "path", "filePath", false);
       break;
-    case "grep":
+    case "outline":
+      if (named) normalizeSisterName(record, "target", "path");
+      break;
+    case "bash_status":
+      normalizeSisterName(record, "outputOffset", "stdoutOffset");
+      break;
     case "search":
+      if (named) normalizeSisterName(record, "topK", "limit");
+      validateOptionalCanonicalPath(record, "path");
+      break;
+    case "grep":
     case "conflicts":
       validateOptionalCanonicalPath(record, "path");
       break;

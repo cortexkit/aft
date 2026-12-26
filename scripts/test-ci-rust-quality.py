@@ -37,7 +37,7 @@ class RustWorkflowQualityTests(unittest.TestCase):
 
     def test_linux_unit_job_runs_rust_quality_checks(self):
         job = self.job("_unit-suite.yml", "unit-linux")
-        self.assertEqual(job["if"], "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
+        self.assertEqual(workflow_gates.landing_condition(job["if"]), "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         for command in (
             "cargo fmt --all -- --check",
             "python3 scripts/test-ci-rust-quality.py",
@@ -61,7 +61,7 @@ class RustWorkflowQualityTests(unittest.TestCase):
     def test_linux_cross_checks_all_windows_gnu_test_targets(self):
         job = self.job("_unit-suite.yml", "unit-linux-windows-gnu-check")
         self.assertTrue(job["runs-on"].startswith("ubuntu-"))
-        self.assertEqual(job["if"], "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
+        self.assertEqual(workflow_gates.landing_condition(job["if"]), "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         command = "cargo check --locked --target x86_64-pc-windows-gnu --tests --workspace --features test-hooks"
         self.required_command(job, command)
         step = next(step for step in job["steps"] if step.get("run") == command)

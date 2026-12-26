@@ -1,8 +1,16 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { reachesNetworkShare } from "@cortexkit/aft-bridge";
+import {
+  type DescriptionParts,
+  needsTools,
+  reachesNetworkShare,
+  renderDescription,
+  splitSearchPaths,
+  toolName,
+} from "@cortexkit/aft-bridge";
 import { type ToolDefinition, type ToolResult, tool } from "@opencode-ai/plugin";
 import { z } from "zod";
+import { toolEnabled } from "../config.js";
 import type { PluginContext } from "../types.js";
 import {
   callToolCall,
@@ -151,13 +159,17 @@ export function splitIncludeArg(raw: string): string[] {
   return out;
 }
 
-/**
- * Tool definitions for indexed search-backed grep and glob.
- */
+export const GREP_DESCRIPTION_PARTS: DescriptionParts = [
+  "Search file contents using regular expressions. Returns matching lines with file paths and line numbers",
+  needsTools("read", [" (no surrounding context lines — use `", toolName("read"), "` for that)"]),
+  ". Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+];
+
 export function searchTools(ctx: PluginContext): Record<string, ToolDefinition> {
   const grepTool: ToolDefinition = {
-    description:
-      "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+    description: renderDescription(GREP_DESCRIPTION_PARTS, (name) =>
+      toolEnabled(ctx.config, name) ? name : undefined,
+    ),
     args: {
       pattern: arg(z.string().describe("Regular expression pattern to search for")),
       include: arg(
@@ -185,8 +197,13 @@ export function searchTools(ctx: PluginContext): Record<string, ToolDefinition> 
       const pattern = String(args.pattern);
       const includeArg = args.include ? String(args.include) : undefined;
       const pathArg = args.path ? String(args.path) : undefined;
-      const pathSplit = pathArg ? splitSearchPathArg(projectRoot, pathArg) : undefined;
-      const bridgePaths = pathSplit?.all.map((target) => absoluteSearchPath(projectRoot, target));
+      const searchPaths = pathArg
+        ? splitSearchPaths(pathArg, {
+            resolve: (target) => absoluteSearchPath(projectRoot, target),
+            exists: (target) => searchPathExists(projectRoot, target),
+          })
+        : undefined;
+      const bridgePaths = searchPaths?.map((target) => target.path);
 
       // Match OpenCode native ordering: grep permission first (on the raw
       // pattern + path the agent typed), then external_directory check on
@@ -197,8 +214,9 @@ export function searchTools(ctx: PluginContext): Record<string, ToolDefinition> 
       });
       if (grepDenied) return permissionDeniedResponse(grepDenied, context);
 
-      if (pathSplit) {
-        for (const target of searchPathTargets(projectRoot, pathSplit.all, "file")) {
+      if (searchPaths) {
+        const folders = searchPaths.map((target) => target.folder);
+        for (const target of searchPathTargets(projectRoot, folders, "file")) {
           const externalDenied = await assertExternalDirectoryPermission(
             ctx,
             context,

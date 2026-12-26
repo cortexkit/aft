@@ -1,6 +1,6 @@
 [package]
 name = "aft-compress"
-version = "0.75.0"
+version = "0.76.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -12,12 +12,12 @@ autotests = false
 test-support = ["aft-base/test-support"]
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.75.0" }
+aft-base = { path = "../aft-base", version = "0.76.0" }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
-aft-base = { path = "../aft-base", version = "0.75.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.76.0", features = ["test-support"] }
 tempfile = "3"

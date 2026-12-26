@@ -485,13 +485,16 @@ export class OpenCodeAdapter implements HarnessAdapter {
     return hostToolPluginDisabled(value, hostTool) ? "disabled" : "enabled";
   }
 
-  /** Whether the user AFT config leaves AFT's bash registered and runnable. */
+  /** Whether the user AFT config leaves AFT's bash registered and runnable in OpenCode. */
   aftBashEnabled(): boolean {
     return this.aftHostReplacementEnabled("shell");
   }
 
   aftHostReplacementEnabled(hostTool: OpenCodeHostTool): boolean {
-    const { value } = readJsoncFile(this.detectConfigPaths().aftConfig);
+    const { value, error } = readJsoncFile(this.detectConfigPaths().aftConfig);
+    // The plugin registers no tools while its settings file cannot be read, so
+    // there is nothing to put in place of the host's tool.
+    if (error) return false;
     return aftHostReplacementEnabled(value as Record<string, unknown> | null, hostTool);
   }
 

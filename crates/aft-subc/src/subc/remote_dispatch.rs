@@ -76,6 +76,7 @@ pub(super) struct FileTool {
     operation: &'static str,
     mode: Mode,
     arguments: Value,
+    ignored_arguments: Vec<String>,
     write_paths: Vec<String>,
     context: ToolCallContext,
     usage_owner: aft_base::spend_usage::Owner,
@@ -104,6 +105,8 @@ impl FileTool {
         if operation == "edit" && call.arguments.get(HASHLINE_PATCH).is_some() {
             return Err(tool_unavailable());
         }
+        let mut arguments = call.arguments;
+        let ignored_arguments = tool_provider::settle_arguments(operation, &mut arguments)?;
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|_| admission_refusal())?;
         let request_id = format!("remote-{:032x}", u128::from_le_bytes(nonce));
@@ -119,7 +122,8 @@ impl FileTool {
         let tool = Self {
             operation,
             mode,
-            arguments: call.arguments,
+            arguments,
+            ignored_arguments,
             write_paths: Vec::new(),
             context,
             usage_owner: aft_base::spend_usage::Owner::from_stamp(Some(&scope)),
@@ -179,6 +183,7 @@ impl FileTool {
             &self.context.project_root,
         );
         format.reply_tool_names = crate::host_tool_names::ReplyToolNames::Bare;
+        format.argument_notes.ignored = self.ignored_arguments.clone();
         format
     }
 
@@ -203,8 +208,10 @@ impl FileTool {
         }
         if self.operation == "grep" {
             if let Some(path) = self.arguments["path"].as_str() {
-                let paths =
-                    crate::subc_translate::split_search_path_arg(&self.context.project_root, path);
+                let paths = crate::subc_translate::grep_roots(&self.context.project_root, path)
+                    .into_iter()
+                    .map(|root| root.path)
+                    .collect::<Vec<_>>();
                 confinement::preflight(ctx, id, session, &json!({"path": paths}))?;
             }
         }

@@ -2188,13 +2188,17 @@ fn sweep_logs_now() {
         .and_then(|control| control.storage_root.clone())
         .unwrap_or_else(|| crate::storage_path::storage_dir(None));
     let logs_dir = storage_root.join("logs");
+    let now = SystemTime::now();
     match sweep_logs(
         &logs_dir,
-        SystemTime::now(),
+        now,
         DEAD_PROCESS_LOG_MAX_AGE,
         LOG_DIRECTORY_BUDGET_BYTES,
     ) {
-        Ok(summary) => log_sweep_summary(summary),
+        Ok(summary) => {
+            crate::clock_pass::Pass::StandaloneLogs.succeeded(now);
+            log_sweep_summary(summary);
+        }
         Err(error) => crate::slog_warn!(
             "log retention sweep failed for {}: {}",
             logs_dir.display(),

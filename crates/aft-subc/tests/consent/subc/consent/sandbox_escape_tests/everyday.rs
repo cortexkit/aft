@@ -186,6 +186,7 @@ async fn card_check_escape_card_with_a_program_offer_is_everyday_too() {
             None,
             everyday,
             Some((&f.ctx, true)),
+            false,
         )
         .unwrap() else {
             panic!("card should file")

@@ -112,9 +112,9 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
             rendered.push(' ');
             rendered.push_str(reason);
         }
-        if let Some(warning) = snapshot.timeout_cleanup_warning() {
-            push_line(&mut rendered, warning);
-        }
+    }
+    if let Some(warning) = snapshot.timeout_cleanup_warning() {
+        push_line(&mut rendered, warning);
     }
     if let Some(exit) = snapshot.exit_code.filter(|exit| *exit != 0) {
         rendered.push_str(&format!("\n[exit code: {exit}]"));
@@ -1442,6 +1442,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
                 &mut output,
                 snapshot.app_launch_blocked,
                 snapshot.missed_login,
+                snapshot.saved_key_write_refused,
                 None,
             );
             push_line(&mut output, &task_line);
@@ -1460,6 +1461,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
                 &mut output,
                 snapshot.app_launch_blocked,
                 snapshot.missed_login,
+                snapshot.saved_key_write_refused,
                 None,
             );
             push_line(&mut output, &task_line);
@@ -1985,6 +1987,7 @@ mod tests {
             sudo_refusal: None,
             app_launch_blocked: false,
             missed_login: None,
+            saved_key_write_refused: false,
             changed_files: None,
             exit_marker_unavailable: None,
             info: BgTaskInfo {
@@ -2038,6 +2041,36 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_that_could_not_be_confirmed_says_so_in_the_commands_own_answer() {
+        const LINE: &str =
+            "AFT could not confirm that all child processes stopped; some may still be running.";
+        for (status, exit, expected) in [
+            (BgTaskStatus::Killed, 137, Some(LINE.to_string())),
+            (BgTaskStatus::Failed, 137, Some(LINE.to_string())),
+            (
+                BgTaskStatus::TimedOut,
+                124,
+                Some(format!("The command timed out. {LINE}")),
+            ),
+            (BgTaskStatus::Completed, 0, None),
+        ] {
+            let mut task = snapshot("output", false, None, status, Some(exit));
+            task.timeout_cleanup = Some(crate::bash_background::process::TimeoutCleanup {
+                incomplete: true,
+                observed_survivors: 0,
+            });
+            let response = foreground_result_response("stop", task);
+            let output = response.data["output"].as_str().unwrap();
+            let lines = output.lines().filter(|line| line.contains(LINE));
+            assert_eq!(
+                lines.collect::<Vec<_>>(),
+                expected.iter().map(String::as_str).collect::<Vec<_>>(),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
     fn sudo_refusal_renders_once_in_foreground_and_status_outside_command_output() {
         use crate::local_secret::refusal::SudoRefusal;
         let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
@@ -2067,6 +2100,19 @@ mod tests {
         assert!(output.contains(&format!("{NOTICE}\n[task bash-test]")));
         crate::commands::bash_status::append_ending_notices(&mut snapshot);
         assert_eq!(snapshot.output_preview, format!("command output\n{NOTICE}"));
+    }
+
+    #[test]
+    fn saved_key_write_notice_renders_once_in_foreground_and_status() {
+        const LINE: &str = "This command names a saved key, so it ran in a closed sandbox that may write in fewer places than other commands: mainly the project's folder and its own temporary folder.";
+        let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
+        snapshot.saved_key_write_refused = true;
+        let foreground = foreground_result_response("refused", snapshot.clone());
+        let output = foreground.data["output"].as_str().unwrap();
+        assert_eq!(output.matches(LINE).count(), 1);
+        assert!(output.contains(&format!("{LINE}\n[task bash-test]")));
+        crate::commands::bash_status::append_ending_notices(&mut snapshot);
+        assert_eq!(snapshot.output_preview, format!("command output\n{LINE}"));
     }
 
     #[test]

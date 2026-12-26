@@ -495,6 +495,33 @@ pub fn registered_files_under(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A prefilter for walkers that already recorded an inode. A hit still needs
+/// checking with current metadata, which can distinguish reused inodes.
+#[cfg(target_os = "linux")]
+pub struct RegisteredFiles {
+    paths: HashSet<PathBuf>,
+    identities: HashSet<FileIdentity>,
+}
+
+#[cfg(target_os = "linux")]
+impl RegisteredFiles {
+    pub fn snapshot() -> Self {
+        let files = live_files().read().unwrap_or_else(|p| p.into_inner());
+        Self {
+            paths: files.names.keys().cloned().collect(),
+            identities: files
+                .identities
+                .keys()
+                .map(|identity| identity.file)
+                .collect(),
+        }
+    }
+
+    pub fn contains(&self, path: &Path, (device, inode): (u64, u64)) -> bool {
+        self.paths.contains(path) || self.identities.contains(&FileIdentity { device, inode })
+    }
+}
+
 /// Source readers must also reject aliases to live databases and their
 /// sidecars. `stat` inspects the inode without opening a descriptor, so it does
 /// not release SQLite's process-wide file locks.

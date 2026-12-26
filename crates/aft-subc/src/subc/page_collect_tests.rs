@@ -480,6 +480,27 @@ fn page_collect_snapshot_round_trip_through_the_handlers() {
     assert_eq!(again.data, json!({"snapshot": snapshot, "released": false}));
 }
 
+/// The page names a file that is a second name of a file in a closed folder.
+#[test]
+fn page_collect_leaves_out_a_second_name_of_a_closed_file() {
+    let f = fixture(BindTrust::FirstParty);
+    let closed = tempfile::tempdir().unwrap();
+    let folder = closed.path().canonicalize().unwrap();
+    std::fs::write(folder.join("secret"), "closed").unwrap();
+    aft_base::opened_floor::register([folder.clone()], []);
+    std::fs::hard_link(folder.join("secret"), f.root.join("second.png")).unwrap();
+    std::fs::write(f.root.join("second.html"), r#"<img src="second.png">"#).unwrap();
+    let response = collect_with_hooks(
+        call(&f, core(), collect_params("second.html")),
+        ReadHooks::production(),
+    );
+    assert!(response.success, "{:?}", response.data);
+    assert_eq!(
+        omitted(&response),
+        vec![("second.png".to_string(), "denied".to_string())]
+    );
+}
+
 /// A symlink the page names is re-pointed at a database after its policy
 /// check and before it is resolved. The resolved-path storage floor must
 /// refuse it before the open: opening and closing a descriptor on a live

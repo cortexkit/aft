@@ -137,19 +137,19 @@ async fn runon_capture_recovered_terminal_status_omits_in_flight_warning() {
 
 #[tokio::test]
 async fn runon_explicit_timeout_prevents_a_hinted_retry_at_the_queue_deadline() {
-    let daemon = daemon(retry_backoff_script(true, 14_400_000), "exec-remote/v1").await;
+    let daemon = daemon(retry_backoff_script(true, 43_200_000), "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let mut clock = PausedDrainingClock::new(dir.path());
     let registry = registry();
     let task = start_runon_retry(&registry, dir.path(), daemon.connection().clone());
     let first = clock.now();
-    clock.expect_sleep(first, first + 14_400_000).await;
+    clock.expect_sleep(first, first + 43_200_000).await;
     let runs = exec_runs(&daemon);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["timeout"], 30);
-    assert_eq!(runs[0]["queue_wait_limit_s"], 14_400);
+    assert_eq!(runs[0]["queue_wait_limit_s"], 43_200);
 
-    clock.advance(14_399_999);
+    clock.advance(43_199_999);
     assert_eq!(exec_runs(&daemon).len(), 1, "must honour the runner's hint");
     clock.advance(1);
     let done = terminal(&registry, &task).await;
@@ -2187,6 +2187,8 @@ async fn runon_cd_sequences_use_existing_copied_directories() {
 async fn runon_write_python_heredoc_refusal_never_submits_or_spawns() {
     let daemon = daemon(Script::Plain, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
+    // A file that the project doesn't have may be created on the server.
+    std::fs::write(dir.path().join("source.rs"), "mine\n").unwrap();
     let ctx = remote_test_context(dir.path());
     let command = "python3 - <<'PY' && cargo nextest run\np = 'source.rs'\nt = 'source'\nopen(p, 'w').write(t)\nPY";
     let response = handle_with_policy(
@@ -2221,8 +2223,9 @@ async fn runon_write_python_heredoc_refusal_never_submits_or_spawns() {
         exec_runs(&daemon).is_empty(),
         "a refused edit must never submit"
     );
-    assert!(
-        !dir.path().join("source.rs").exists(),
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("source.rs")).unwrap(),
+        "mine\n",
         "a refused edit must never run locally"
     );
 }

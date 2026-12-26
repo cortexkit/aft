@@ -4,12 +4,12 @@
 //! grammar expects one, right after a `:` that opens a block. A line indented
 //! deeper anywhere else parses as one more statement of the current block, a
 //! dedent to a level no enclosing block uses parses as a statement of the
-//! outer block, and a header followed directly by a dedent parses as an empty
-//! block. CPython rejects all three ("unexpected indent", "unindent does not
-//! match any outer indentation level", "expected an indented block"), but the
-//! tree holds no ERROR or MISSING node, so `has_error()` alone accepts them and
-//! an edit that introduces one would be reported as valid. This module checks
-//! the parsed tree for those shapes.
+//! outer block, and a header with no statement before the next dedent parses as
+//! an empty block, even if it has a comment. CPython rejects all three
+//! ("unexpected indent", "unindent does not match any outer indentation level",
+//! "expected an indented block"), but the tree holds no ERROR or MISSING node,
+//! so `has_error()` alone accepts them. This module checks the parsed tree for
+//! those shapes.
 
 use tree_sitter::{Node, Tree};
 

@@ -7,9 +7,19 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use aft_base::call_places;
+use aft_base::held_entry::HeldEntry;
+
+use super::content_target::{language_link, validate_content_path};
 use crate::access_policy::AccessOperation;
 use crate::backup::CapturedRegularFile;
+use crate::commands::multi_file::{
+    broke_syntax, discard_undo_steps_except, report_skipped_files, SkipReason, SkippedFile,
+    UnwrittenSteps,
+};
+use crate::commands::rollback_outcome::RollbackOutcome;
 use crate::context::AppContext;
+use crate::edit::guarded::{ReplacedFiles, NOT_OURS};
 use crate::edit::{self, check_edited_file_syntax};
 use crate::format;
 
@@ -187,10 +197,12 @@ fn handle_append_with_open(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let path = match ctx.validate_path(&req.id, Path::new(file)) {
+    let path = match validate_content_path(ctx, &req.id, Path::new(file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
+    let link = language_link(ctx, Path::new(file), &path);
+    let language_path = link.as_deref().unwrap_or(&path);
 
     let existed = path.exists();
 
@@ -211,7 +223,7 @@ fn handle_append_with_open(
         }
 
         let before_content = if existed {
-            std::fs::read_to_string(path.as_path()).unwrap_or_default()
+            call_places::read_to_string(path.as_path()).unwrap_or_default()
         } else {
             String::new()
         };
@@ -252,7 +264,7 @@ fn handle_append_with_open(
     if create_dirs {
         if let Some(parent) = path.parent() {
             if !parent.exists() {
-                if let Err(error) = std::fs::create_dir_all(parent) {
+                if let Err(error) = HeldEntry::create_folders_above(path.as_path()) {
                     return Response::error(
                         &req.id,
                         "invalid_request",
@@ -286,15 +298,17 @@ fn handle_append_with_open(
     };
 
     // Capture the original text for the host's unified diff.
-    let before_content = if existed {
-        std::fs::read_to_string(path.as_path()).unwrap_or_default()
+    let before_bytes = if existed {
+        call_places::read(path.as_path()).unwrap_or_default()
     } else {
-        String::new()
+        Vec::new()
     };
-    let append_content = &*appended_with_file_endings(&before_content, append_content);
+    let before_content = std::str::from_utf8(&before_bytes).unwrap_or_default();
+    let append_content = &*appended_with_file_endings(before_content, append_content);
 
     // Opening creates a missing file, so the check belongs before it.
     let may_write = aft_base::settings_approval::before_write(path.as_path());
+    let watched = aft_base::settings_notes::watch(path.as_path());
     let (mut file_handle, read_access) = match may_write.and_then(|()| open(path.as_path())) {
         Ok(opened) => opened,
         Err(error) => {
@@ -346,6 +360,11 @@ fn handle_append_with_open(
     ) {
         let restored = restore_error.is_none();
         drop(file_handle);
+        // The file that this append created is removed below, as a step of
+        // its own.
+        if let Some(watched) = watched.filter(|_| restored) {
+            watched.left_as_it_was();
+        }
         let removal_error = if !existed && restored {
             edit::remote_links::unlink(path.as_path()).err()
         } else {
@@ -392,18 +411,23 @@ fn handle_append_with_open(
             data,
         );
     }
+    crate::backup::installed::appended(
+        path.as_path(),
+        existed.then_some(before_bytes.as_slice()),
+        append_content.as_bytes(),
+    );
+    if let Some(watched) = watched {
+        watched.appended(append_content.as_bytes());
+    }
     let bytes_written = append_content.len();
     let mut warnings = Vec::new();
 
     #[cfg(unix)]
     if !existed {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = if crate::context::confinement::remote_mutation() {
-            edit::remote_links::check_open(&file_handle, path.as_path())
-                .and_then(|()| file_handle.set_permissions(std::fs::Permissions::from_mode(0o644)))
-        } else {
-            std::fs::set_permissions(path.as_path(), std::fs::Permissions::from_mode(0o644))
-        } {
+        if let Err(error) = edit::remote_links::check_open(&file_handle, path.as_path())
+            .and_then(|()| file_handle.set_permissions(std::fs::Permissions::from_mode(0o644)))
+        {
             warnings.push(format!(
                 "Append wrote {} bytes to {}, but setting permissions failed: {}. Do not retry the append.",
                 bytes_written, file, error,
@@ -413,7 +437,7 @@ fn handle_append_with_open(
 
     drop(file_handle);
     // Read under the lock, so the formatter gets exactly what this append left.
-    let written_bytes = std::fs::read(path.as_path()).unwrap_or_default();
+    let written_bytes = call_places::read(path.as_path()).unwrap_or_default();
     drop(file_locks);
 
     // Appended text is formatted like any other edit. The call skips formatting
@@ -423,6 +447,7 @@ fn handle_append_with_open(
     let written = format::WrittenFile {
         bytes: &written_bytes,
         lock_held: false,
+        language_link: link.as_deref(),
     };
     let format::FormatOutcome {
         formatted,
@@ -439,7 +464,7 @@ fn handle_append_with_open(
     // on disk. Reading once and reusing for LSP + diff also avoids a TOCTOU
     // window where the formatter could rewrite the file between reads.
     let deleted = format_skipped_reason.as_deref() == Some("file_deleted");
-    let final_content = match std::fs::read_to_string(path.as_path()) {
+    let final_content = match call_places::read_to_string(path.as_path()) {
         Ok(content) => Some(content),
         // The reply says that the file was deleted, so it needs no warning.
         Err(_) if deleted => None,
@@ -457,7 +482,7 @@ fn handle_append_with_open(
     // LSP layer that the file changed but doesn't wait for diagnostics.
     let lsp_outcome = final_content
         .as_deref()
-        .and_then(|content| ctx.lsp_post_write(path.as_path(), content, &req.params));
+        .and_then(|content| ctx.lsp_post_write(language_path, content, &req.params));
     // Validate the observed post-format bytes, as the shared write pipeline does.
     // Path validation can cache a missing parent before append creates it; asking
     // the file parser to stat that parent again would reuse the stale failure.
@@ -468,14 +493,14 @@ fn handle_append_with_open(
     } else {
         final_content
             .as_deref()
-            .map(|content| edit::check_created_file_syntax(tool_policy, path.as_path(), content))
+            .map(|content| edit::check_created_file_syntax(tool_policy, language_path, content))
     };
     let (syntax_valid, syntax_skipped_reason) = match created_syntax {
         Some(check) => (check.valid, check.skipped_reason),
         None => {
             let check = final_content
                 .as_deref()
-                .map(|content| edit::check_edited_source_syntax(path.as_path(), content))
+                .map(|content| edit::check_edited_source_syntax(language_path, content))
                 .unwrap_or_default();
             (check.valid, check.skipped_reason)
         }
@@ -490,7 +515,7 @@ fn handle_append_with_open(
         "syntax_valid": syntax_valid,
         "formatted": formatted,
     });
-    if crate::parser::detect_language(path.as_path()) == Some(crate::parser::LangId::Markdown) {
+    if crate::parser::detect_language(language_path) == Some(crate::parser::LangId::Markdown) {
         result.as_object_mut().unwrap().remove("syntax_valid");
     }
     if !warnings.is_empty() {
@@ -526,7 +551,7 @@ fn handle_append_with_open(
     // formatter-normalized whitespace), surface `no_op: true` so UIs can
     // render a clear "matched but no net change" instead of bare +0/-0.
     // See GitHub #45.
-    if existed && final_content.as_deref() == Some(before_content.as_str()) {
+    if existed && final_content.as_deref() == Some(before_content) {
         result["no_op"] = serde_json::json!(true);
     }
 
@@ -556,30 +581,22 @@ fn handle_append_with_open(
     }
 
     if let Some(content) = final_content.as_deref().or(deleted.then_some("")) {
-        if let Some(advisory) = edit::markdown_table_advisory(path.as_path(), content) {
+        if let Some(advisory) = edit::markdown_table_advisory(language_path, content) {
             result["markdown_table_advisory"] = serde_json::json!(advisory);
         }
-        edit::attach_edit_diff(&mut result, &req.params, file, &before_content, content);
+        edit::attach_edit_diff(&mut result, &req.params, file, before_content, content);
     }
     Response::success(&req.id, result)
 }
 
 fn open_append_file(path: &Path) -> std::io::Result<(std::fs::File, bool)> {
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)
-    {
+    let entry = HeldEntry::for_content(path)?;
+    match entry.open_append(true) {
         Ok(file) => Ok((file, true)),
         // Read access enables verified rollback, but is not a prerequisite for
         // appending when the caller has chosen to proceed without a backup.
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map(|file| (file, false))
+            entry.open_append(false).map(|file| (file, false))
         }
         Err(error) => Err(error),
     }
@@ -794,28 +811,8 @@ fn handle_glob_edit_match(
     if ignored_files > 0 {
         response.data["ignored_files"] = serde_json::json!(ignored_files);
     }
-    if !skipped_files.is_empty() {
-        response.data["skipped_files"] = serde_json::json!(skipped_files);
-        response.data["complete"] = serde_json::json!(false);
-    }
+    report_skipped_files(&mut response.data, &skipped_files);
     response
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum GlobEditSkipReason {
-    DeniedFloor,
-    /// The searched text is in the file, but the file isn't valid UTF-8, so
-    /// it can't be edited as text.
-    NotUtf8,
-    /// The file couldn't be read, so whether it holds the text is unknown.
-    Unreadable,
-}
-
-#[derive(serde::Serialize)]
-struct SkippedGlobEditFile {
-    file: String,
-    reason: GlobEditSkipReason,
 }
 
 /// The spellings of a glob edit's searched text. Files matched by one glob can
@@ -860,39 +857,24 @@ fn literal_matches(source: &str, variants: &[Cow<'_, str>]) -> Vec<(usize, usize
     found
 }
 
-/// Undo a glob edit, except in files that changed after it. `written` pairs
-/// each written file with the text the edit left there, or `None` when the
-/// file had already changed by the time that was read. Returns the files left
-/// alone; their undo entries stay, so the original is still recoverable. The
-/// caller holds the files' locks and re-reads what it needs afterwards.
+/// Undo a glob edit of `files`, except in the ones that changed after it wrote
+/// them. Returns those, each with the reason. Their undo steps and the
+/// checkpoint stay, so the old text is still recoverable. The caller holds the
+/// files' locks.
 fn roll_back_glob_edit(
     ctx: &AppContext,
     session: &str,
     op_id: &str,
     checkpoint: &str,
-    written: &[(&Path, Option<&str>)],
-) -> Result<Vec<String>, String> {
-    let (ours, changed): (Vec<_>, Vec<_>) = written.iter().partition(|(path, left)| {
-        left.is_some_and(|left| {
-            edit::mutation::read_regular_text(path).is_ok_and(|current| current == left)
-        })
-    });
-    let paths: Vec<PathBuf> = ours.iter().map(|(path, _)| path.to_path_buf()).collect();
-    let restored = restore_glob_checkpoint(ctx, session, checkpoint, &paths);
-    delete_glob_checkpoint(ctx, session, checkpoint);
-    restored?;
-    let mut backup = ctx.backup().lock();
-    if changed.is_empty() {
-        backup.discard_operation_entries(session, op_id);
-    } else {
-        for path in &paths {
-            backup.discard_latest_operation_entry_for_path(session, op_id, path);
-        }
+    files: &[&Path],
+    replaced: ReplacedFiles<'_>,
+) -> Vec<(PathBuf, String)> {
+    let left = replaced.restore(|_, _| {});
+    discard_undo_steps_except(ctx, session, op_id, files.iter().copied(), &left);
+    if left.is_empty() {
+        delete_glob_checkpoint(ctx, session, checkpoint);
     }
-    Ok(changed
-        .iter()
-        .map(|(path, _)| path.display().to_string())
-        .collect())
+    left
 }
 
 /// Up to five file names for an error message, then how many more there are.
@@ -904,15 +886,37 @@ fn summarize_files(files: &[String]) -> String {
     }
 }
 
-/// The sentence naming files a rollback left alone, empty when it left none.
-fn not_rolled_back_note(changed: &[String]) -> String {
-    if changed.is_empty() {
+/// What a rollback left behind, and where the old text is: the end of the error
+/// message, empty when every file is back.
+fn not_rolled_back_note(left: &[(PathBuf, String)], checkpoint: &str) -> String {
+    if left.is_empty() {
         return String::new();
     }
-    format!(
-        ". Not rolled back, because they no longer hold what the edit wrote: {}",
-        summarize_files(changed)
-    )
+    // The rollback goes from the last file to the first.
+    let mut left: Vec<_> = left.iter().collect();
+    left.sort();
+    let (changed, failed): (Vec<_>, Vec<_>) =
+        left.into_iter().partition(|(_, reason)| reason == NOT_OURS);
+    let mut note = String::new();
+    if !changed.is_empty() {
+        let changed: Vec<_> = changed
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect();
+        note.push_str(". Not rolled back, because they no longer hold what the edit wrote: ");
+        note.push_str(&summarize_files(&changed));
+    }
+    if !failed.is_empty() {
+        let failed: Vec<_> = failed
+            .iter()
+            .map(|(path, reason)| format!("{} ({reason})", path.display()))
+            .collect();
+        note.push_str(". Rollback failed: ");
+        note.push_str(&summarize_files(&failed));
+    }
+    note.push_str("; recovery checkpoint: ");
+    note.push_str(checkpoint);
+    note
 }
 
 fn handle_glob_edit_match_inner(
@@ -922,7 +926,7 @@ fn handle_glob_edit_match_inner(
     match_str: &str,
     replacement: &str,
     op_id: &str,
-    skipped_files: &mut Vec<SkippedGlobEditFile>,
+    skipped_files: &mut Vec<SkippedFile>,
     ignored_files: &mut usize,
 ) -> Response {
     // Resolve glob relative to project root (or cwd)
@@ -984,6 +988,8 @@ fn handle_glob_edit_match_inner(
     // --- Phase 1: Bulk edit — backup + write all files (fast) ---
     struct PendingEdit {
         path: std::path::PathBuf,
+        /// See [`language_link`].
+        link: Option<std::path::PathBuf>,
         file_str: String,
         original_source: String,
         new_source: String,
@@ -991,39 +997,43 @@ fn handle_glob_edit_match_inner(
         version: edit::mutation::Version,
         count: usize,
     }
+    impl PendingEdit {
+        fn language_path(&self) -> &Path {
+            self.link.as_deref().unwrap_or(&self.path)
+        }
+    }
     let mut pending: Vec<PendingEdit> = Vec::new();
+    // A link and its target can both match. They are one file, so it is changed
+    // and saved for undo once, under the name that comes first.
+    let mut pending_locations = std::collections::HashSet::new();
     let needles = line_ending_variants(match_str);
 
+    let judged = crate::context::confinement::judged_call();
     for path in &paths {
         // Floors protect content reads too. Root and write authorization belong
         // after matching, so unrelated glob candidates do not require permission.
+        let location = crate::policy_path::policy_path(path);
         if policy
-            .file_floor(
-                AccessOperation::Write,
-                &crate::policy_path::policy_path(path),
-            )
+            .file_floor(AccessOperation::Write, &location)
             .is_some()
         {
-            skipped_files.push(SkippedGlobEditFile {
-                file: path.display().to_string(),
-                reason: GlobEditSkipReason::DeniedFloor,
-            });
+            skipped_files.push(SkippedFile::new(path, SkipReason::DeniedFloor));
             continue;
+        }
+        if let Some(judged) = &judged {
+            judged.record_candidate(path, location.clone());
         }
         let mut version = edit::mutation::Version::existing(path, std::sync::Arc::from([]));
         let read = match CapturedRegularFile::read(path) {
             Ok(Some(capture)) => Ok((capture.bytes().to_vec(), Some(capture))),
-            Ok(None) => std::fs::read(path).map(|bytes| (bytes, None)),
+            Ok(None) => call_places::read(path).map(|bytes| (bytes, None)),
             Err(error) => Err(error),
         };
         let (bytes, capture) = match read {
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
-                skipped_files.push(SkippedGlobEditFile {
-                    file: path.display().to_string(),
-                    reason: GlobEditSkipReason::Unreadable,
-                });
+                skipped_files.push(SkippedFile::new(path, SkipReason::Unreadable));
                 continue;
             }
         };
@@ -1035,10 +1045,7 @@ fn handle_glob_edit_match_inner(
                 if needles.iter().any(|needle| {
                     memchr::memmem::find(error.as_bytes(), needle.as_bytes()).is_some()
                 }) {
-                    skipped_files.push(SkippedGlobEditFile {
-                        file: path.display().to_string(),
-                        reason: GlobEditSkipReason::NotUtf8,
-                    });
+                    skipped_files.push(SkippedFile::new(path, SkipReason::NotUtf8));
                 }
                 continue;
             }
@@ -1052,14 +1059,14 @@ fn handle_glob_edit_match_inner(
         let validated_path = match validate_glob_edit_path(ctx, &req.id, path) {
             Ok(validated) => validated,
             Err(resp) if resp.data["code"] == "denied_floor" => {
-                skipped_files.push(SkippedGlobEditFile {
-                    file: path.display().to_string(),
-                    reason: GlobEditSkipReason::DeniedFloor,
-                });
+                skipped_files.push(SkippedFile::new(path, SkipReason::DeniedFloor));
                 continue;
             }
             Err(resp) => return resp,
         };
+        if !pending_locations.insert(location) {
+            continue;
+        }
         let count = matches.len();
         let replacement = edit::LineEnding::dominant(&source).normalize(replacement);
         let mut new_source = String::with_capacity(source.len());
@@ -1074,6 +1081,7 @@ fn handle_glob_edit_match_inner(
         version.set_bytes(std::sync::Arc::from(source.as_bytes()));
 
         pending.push(PendingEdit {
+            link: language_link(ctx, path, &validated_path),
             path: validated_path,
             file_str,
             original_source: source,
@@ -1150,7 +1158,7 @@ fn handle_glob_edit_match_inner(
         .iter()
         .all(|edit| edit.original_source == edit.new_source)
     {
-        return edit::no_change_response(&req.id);
+        return edit::unchanged_edit_response(&req.id, pattern);
     }
     pending.retain(|edit| edit.original_source != edit.new_source);
     crate::concurrent_change::add_write_paths(pending.iter().map(|edit| edit.path.as_path()));
@@ -1201,6 +1209,7 @@ fn handle_glob_edit_match_inner(
         name
     };
 
+    let undo_steps = UnwrittenSteps::new(ctx, req.session(), op_id);
     for edit in &pending {
         let description = format!("glob_edit_match: {}", match_str);
         let backup_result =
@@ -1224,37 +1233,38 @@ fn handle_glob_edit_match_inner(
         }
     }
 
-    // Write all changed files under a checkpoint-backed transaction. If any
-    // write fails, restore files already written so callers never observe a
-    // partially-applied glob edit.
-    for (index, edit) in pending.iter().enumerate() {
-        if let Err(e) = edit::atomic_write_source(&edit.path, edit.new_source.as_bytes()) {
-            let attempted_restored =
-                edit::atomic_write_source(&edit.path, edit.original_source.as_bytes());
-            if let Err(rollback_error) = &attempted_restored {
-                crate::slog_warn!(
-                    "glob edit_match rollback: failed to restore attempted file {}: {}",
-                    edit.path.display(),
-                    rollback_error
-                );
-            }
-            // The attempted file counts as changed when it could not be put
-            // back, so its undo entry stays and the error names it.
-            let attempted = attempted_restored
-                .is_ok()
-                .then_some(edit.original_source.as_str());
-            let written: Vec<_> = pending[..index]
-                .iter()
-                .map(|edit| (edit.path.as_path(), Some(edit.new_source.as_str())))
-                .chain(std::iter::once((edit.path.as_path(), attempted)))
-                .collect();
-            let note = roll_back_glob_edit(ctx, req.session(), op_id, &checkpoint_name, &written)
-                .map(|changed| not_rolled_back_note(&changed))
-                .unwrap_or_default();
-            return Response::error(
+    undo_steps.keep();
+
+    // If one file can't be written, put back the ones before it, so callers
+    // never observe a partially-applied glob edit. Saving the checkpoint and the
+    // undo steps took time, so every file is compared again right before it is
+    // replaced.
+    let mut replaced = ReplacedFiles::default();
+    for edit in &pending {
+        let result = replaced.replace(
+            &edit.path,
+            edit.original_source.as_bytes(),
+            edit.new_source.as_bytes(),
+            &edit.version,
+        );
+        if let Err(error) = result {
+            let left = roll_back_glob_edit(
+                ctx,
+                req.session(),
+                op_id,
+                &checkpoint_name,
+                &lock_paths,
+                replaced,
+            );
+            let outcome = RollbackOutcome::from_left(&left);
+            let message = format!("failed to write {}: {error}", edit.file_str);
+            let mut data = serde_json::json!({});
+            outcome.append_to(&mut data, &checkpoint_name);
+            return Response::error_with_data(
                 &req.id,
-                "write_error",
-                format!("failed to write {}: {}{}", edit.file_str, e, note),
+                error.code("write_error"),
+                outcome.failure_message(&message, &checkpoint_name),
+                data,
             );
         }
         crate::tool_progress::report();
@@ -1278,29 +1288,23 @@ fn handle_glob_edit_match_inner(
     let mut syntax_failures: Vec<String> = Vec::new();
     let mut format_skipped_count: usize = 0;
     let mut format_skip_reasons = std::collections::BTreeSet::new();
-    // The text this edit left in each file formatted so far. It comes from the
-    // formatter's own result, not from reading the file again: an editor may
-    // have saved newer text by then, which a rollback must keep.
-    let mut left: Vec<Cow<'_, str>> = Vec::with_capacity(pending.len());
-    let roll_back = |left: &[Cow<'_, str>]| {
+    let roll_back = |replaced: ReplacedFiles<'_>| {
         let _locks = edit::mutation::lock_files(&lock_paths);
-        let written: Vec<_> = pending
-            .iter()
-            .enumerate()
-            .map(|(index, edit)| {
-                let text = left
-                    .get(index)
-                    .map_or(edit.new_source.as_str(), AsRef::as_ref);
-                (edit.path.as_path(), Some(text))
-            })
-            .collect();
-        roll_back_glob_edit(ctx, req.session(), op_id, &checkpoint_name, &written)
+        roll_back_glob_edit(
+            ctx,
+            req.session(),
+            op_id,
+            &checkpoint_name,
+            &lock_paths,
+            replaced,
+        )
     };
     for edit in &pending {
         let file_str = edit.path.display().to_string();
         let written = format::WrittenFile {
             bytes: edit.new_source.as_bytes(),
             lock_held: false,
+            language_link: edit.link.as_deref(),
         };
         let format::FormatOutcome {
             formatted,
@@ -1312,27 +1316,26 @@ fn handle_glob_edit_match_inner(
             format_skipped_count += 1;
             format_skip_reasons.insert(reason.clone());
         }
-        left.push(formatted_text.map_or(Cow::Borrowed(edit.new_source.as_str()), Cow::Owned));
-        let syntax = match check_edited_file_syntax(&edit.path) {
+        // The formatter's own result, not the file read again: an editor may
+        // have saved newer text by now, which a rollback must keep.
+        if let Some(text) = formatted_text {
+            replaced.now_holds(&edit.path, text.as_bytes());
+        }
+        let syntax = match check_edited_file_syntax(edit.language_path()) {
             Ok(valid) => valid,
             Err(e) => {
-                let note = roll_back(&left)
-                    .map(|changed| not_rolled_back_note(&changed))
-                    .unwrap_or_default();
+                let note = not_rolled_back_note(&roll_back(replaced), &checkpoint_name);
                 return Response::error(&req.id, e.code(), format!("{e}{note}"));
             }
         };
 
-        if syntax.valid == Some(false)
-            && edit::check_edited_source_syntax(&edit.path, &edit.original_source).valid
-                != Some(false)
-        {
+        if broke_syntax(syntax.valid, edit.language_path(), &edit.original_source) {
             syntax_failures.push(file_str.clone());
         }
 
-        let markdown_advisory = if let Ok(final_content) = std::fs::read_to_string(&edit.path) {
-            ctx.lsp_notify_file_changed(&edit.path, &final_content);
-            edit::markdown_table_advisory(&edit.path, &final_content)
+        let markdown_advisory = if let Ok(final_content) = call_places::read_to_string(&edit.path) {
+            ctx.lsp_notify_file_changed(edit.language_path(), &final_content);
+            edit::markdown_table_advisory(edit.language_path(), &final_content)
         } else {
             None
         };
@@ -1346,7 +1349,7 @@ fn handle_glob_edit_match_inner(
         if let Some(reason) = syntax.skipped_reason {
             file_result.as_object_mut().unwrap().remove("syntax_valid");
             file_result["syntax_skipped_reason"] = serde_json::json!(reason);
-        } else if crate::parser::detect_language(&edit.path)
+        } else if crate::parser::detect_language(edit.language_path())
             == Some(crate::parser::LangId::Markdown)
         {
             file_result.as_object_mut().unwrap().remove("syntax_valid");
@@ -1365,41 +1368,36 @@ fn handle_glob_edit_match_inner(
     // batch back to the pre-edit checkpoint. Don't leave the project in a
     // partially-broken state across many files at once.
     if !syntax_failures.is_empty() {
-        let rollback = roll_back(&left);
+        let left = roll_back(replaced);
         // Re-notify LSP so any cached diagnostics for the rolled-back
         // files reflect the restored content, not the broken edits.
         for edit in &pending {
-            if let Ok(restored) = std::fs::read_to_string(&edit.path) {
-                ctx.lsp_notify_file_changed(&edit.path, &restored);
+            if let Ok(restored) = call_places::read_to_string(&edit.path) {
+                ctx.lsp_notify_file_changed(edit.language_path(), &restored);
             }
         }
-        let summary = summarize_files(&syntax_failures);
-        return match rollback {
-            Err(reason) => Response::error_with_data(
-                &req.id,
-                "syntax_invalid",
-                format!(
-                    "edit_match (glob): replacement would leave {} of {} file(s) syntax-invalid; rollback FAILED: {}. Files may be in inconsistent state. Affected: {}",
-                    syntax_failures.len(),
-                    pending.len(),
-                    reason,
-                    summary
-                ),
-                serde_json::json!({ "rollback_succeeded": false }),
+        let mut data = serde_json::json!({ "rollback_succeeded": left.is_empty() });
+        if !left.is_empty() {
+            data["recovery_checkpoint"] = serde_json::json!(checkpoint_name);
+        }
+        return Response::error_with_data(
+            &req.id,
+            "syntax_invalid",
+            format!(
+                "edit_match (glob): replacement would leave {} of {} file(s) syntax-invalid{}. Affected: {}{}",
+                syntax_failures.len(),
+                pending.len(),
+                // Not one file is back if none holds what was written.
+                if left.len() < pending.len() {
+                    "; rolled back"
+                } else {
+                    ""
+                },
+                summarize_files(&syntax_failures),
+                not_rolled_back_note(&left, &checkpoint_name),
             ),
-            Ok(changed) => Response::error_with_data(
-                &req.id,
-                "syntax_invalid",
-                format!(
-                    "edit_match (glob): replacement would leave {} of {} file(s) syntax-invalid; rolled back. Affected: {}{}",
-                    syntax_failures.len(),
-                    pending.len(),
-                    summary,
-                    not_rolled_back_note(&changed),
-                ),
-                serde_json::json!({ "rollback_succeeded": changed.is_empty() }),
-            ),
-        };
+            data,
+        );
     }
 
     delete_glob_checkpoint(ctx, req.session(), &checkpoint_name);
@@ -1425,7 +1423,8 @@ fn handle_glob_edit_match_inner(
     let mut budget = edit::DiffBudget::new(1);
     let mut diff = String::new();
     for edit in &pending {
-        let after = std::fs::read_to_string(&edit.path).unwrap_or_else(|_| edit.new_source.clone());
+        let after =
+            call_places::read_to_string(&edit.path).unwrap_or_else(|_| edit.new_source.clone());
         if let Some(patch) = budget.render(&edit.file_str, &edit.original_source, &after) {
             diff.push_str(&patch);
         }
@@ -1494,32 +1493,6 @@ mod checkpoint_name_tests {
     }
 }
 
-fn restore_glob_checkpoint(
-    ctx: &AppContext,
-    session: &str,
-    name: &str,
-    paths: &[PathBuf],
-) -> Result<(), String> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    match ctx
-        .checkpoint()
-        .lock()
-        .restore_validated(session, name, paths)
-    {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            crate::slog_warn!(
-                "edit_match glob rollback: failed to restore checkpoint {}: {}",
-                name,
-                e
-            );
-            Err(e.to_string())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1528,7 +1501,7 @@ mod tests {
     use crate::language::StubProvider;
     use crate::protocol::RawRequest;
 
-    use super::{handle_edit_match, restore_glob_checkpoint};
+    use super::handle_edit_match;
 
     #[test]
     fn edit_review_opus_1_undo_skips_failed_append_open() {
@@ -1562,140 +1535,6 @@ mod tests {
         let preview = ctx.backup().lock().history(req.session(), &file);
         assert_eq!(preview.len(), 1);
         assert_eq!(fs::read(&file).unwrap(), b"current");
-    }
-
-    /// Measures real edit handlers plus a 512 KiB request-side SQLite commit.
-    /// The payload forces many crossings of SQLite's default 1000-page limit
-    /// without relying on a concurrent writer or synthetic CPU/disk load.
-    #[test]
-    #[ignore = "manual before/after WAL checkpoint latency measurement"]
-    fn wal_checkpoint_edit_latency_probe() {
-        run_wal_checkpoint_edit_latency_probe(false);
-    }
-
-    #[test]
-    #[ignore = "manual WAL checkpoint measurement with concurrent fsync load"]
-    fn wal_checkpoint_edit_latency_probe_with_disk_writer() {
-        run_wal_checkpoint_edit_latency_probe(true);
-    }
-
-    fn run_wal_checkpoint_edit_latency_probe(disk_writer: bool) {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        use std::time::Instant;
-
-        let project = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        let path = project.path().join("edited.txt");
-        fs::write(&path, "value-0\n").unwrap();
-        let pool = Arc::new(crate::db::DbMutex::new(
-            crate::db::open(&storage.path().join("aft.db")).unwrap(),
-        ));
-        pool.lock()
-            .unwrap()
-            .execute_batch("CREATE TABLE checkpoint_probe (payload BLOB NOT NULL)")
-            .unwrap();
-        let ctx = crate::test_context(Box::new(StubProvider), Config::default());
-        {
-            let mut backup = ctx.backup().lock();
-            backup.set_storage_dir(storage.path().to_path_buf());
-            backup.set_db_pool(Arc::clone(&pool));
-            backup.set_db_harness(crate::harness::Harness::Opencode);
-            backup.set_db_project_key("checkpoint-probe".to_owned());
-        }
-        let checkpoint_stats = pool.lock().unwrap().checkpoint_stats();
-        let checkpoint_before = checkpoint_stats.snapshot();
-        let stop = Arc::new(AtomicBool::new(false));
-        let writer = disk_writer.then(|| {
-            let stop = Arc::clone(&stop);
-            let io_path = storage.path().join("checkpoint-io-load.bin");
-            let (started, ready) = std::sync::mpsc::sync_channel(1);
-            let writer = std::thread::spawn(move || {
-                let mut file = std::fs::File::create(io_path).unwrap();
-                let block = vec![0x5a; 1024 * 1024];
-                let mut rounds = 0;
-                let mut started = Some(started);
-                while !stop.load(Ordering::Relaxed) {
-                    file.set_len(0).unwrap();
-                    std::io::Seek::rewind(&mut file).unwrap();
-                    file.write_all(&block).unwrap();
-                    if let Some(started) = started.take() {
-                        started.send(()).unwrap();
-                    }
-                    for _ in 1..256 {
-                        file.write_all(&block).unwrap();
-                    }
-                    file.sync_all().unwrap();
-                    rounds += 1;
-                }
-                rounds
-            });
-            ready.recv().unwrap();
-            writer
-        });
-        let before = crate::db::lifecycle::inline_checkpoints_on_this_thread();
-        let mut durations = Vec::new();
-        const N: usize = 200;
-        const PAYLOAD: usize = 512 * 1024;
-        for index in 0..N {
-            let request: RawRequest = serde_json::from_value(serde_json::json!({
-                "id": format!("checkpoint-{index}"),
-                "command": "edit_match",
-                "file": path,
-                "match": format!("value-{index}"),
-                "replacement": format!("value-{}", index + 1),
-            }))
-            .unwrap();
-            let started = Instant::now();
-            let response = handle_edit_match(&request, &ctx);
-            assert!(response.success, "{:?}", response.data);
-            ctx.backup().lock().record_post_mutation_states();
-            pool.lock()
-                .unwrap()
-                .execute(
-                    "INSERT INTO checkpoint_probe VALUES (zeroblob(?1))",
-                    [aft_base::private_storage::sqlite_integer::bind_usize(PAYLOAD).unwrap()],
-                )
-                .unwrap();
-            durations.push(started.elapsed().as_secs_f64() * 1000.0);
-        }
-        stop.store(true, Ordering::Relaxed);
-        let writer_rounds = writer.map(|writer| writer.join().unwrap()).unwrap_or(0);
-        let checkpoint_after = checkpoint_stats.snapshot();
-        let checkpoint_attempts = checkpoint_after.0 - checkpoint_before.0;
-        let checkpoint_mutex_hold = checkpoint_after.1 - checkpoint_before.1;
-        assert!(checkpoint_attempts > 0);
-        assert_eq!(checkpoint_mutex_hold, std::time::Duration::ZERO);
-        if disk_writer {
-            assert!(writer_rounds > 0);
-        }
-        durations.sort_by(f64::total_cmp);
-        let page_size: usize = pool
-            .lock()
-            .unwrap()
-            .pragma_query_value(None, "page_size", |row| {
-                aft_base::private_storage::sqlite_integer::read_usize(row, 0)
-            })
-            .unwrap();
-        assert!(N * PAYLOAD / page_size > 1000);
-        let request_checkpoints =
-            crate::db::lifecycle::inline_checkpoints_on_this_thread() - before;
-        let sqlite = crate::db::lifecycle::connection_snapshot();
-        assert!(sqlite.wal_high_water_frames >= 1000);
-        assert_eq!(request_checkpoints, 0);
-        println!(
-            "wal_edit_probe n={N} disk_writer={disk_writer} fsynced_256mib_rounds={writer_rounds} payload_bytes={PAYLOAD} payload_pages={} p50_ms={:.3} p95_ms={:.3} max_ms={:.3} request_checkpoints={} wal_high_water_frames={} lag_events={} background_checkpoint_attempts={checkpoint_attempts} checkpoint_shared_mutex_hold_ms={:.6}",
-            N * PAYLOAD / page_size, durations[N / 2], durations[N * 95 / 100],
-            durations[N - 1], request_checkpoints, sqlite.wal_high_water_frames, sqlite.wal_checkpoint_lag_events,
-            checkpoint_mutex_hold.as_secs_f64() * 1000.0,
-        );
-        drop(ctx);
-        drop(pool);
-        assert!(crate::db::deferred_checkpoint::test_hooks::wait_closed(
-            &storage.path().join("aft.db"),
-            std::time::Duration::from_secs(10),
-        ));
     }
 
     /// A failed edit should name the miss, not paste the whole `match` text
@@ -1979,48 +1818,6 @@ mod tests {
             outside_modified
         );
     }
-
-    #[test]
-    fn restore_glob_checkpoint_reports_failures() {
-        // Isolate the checkpoint store's lock-file dir with a per-test
-        // configured storage_dir. This used to mutate the process-global
-        // AFT_CACHE_DIR env var instead, which raced parallel lib tests:
-        // resolve_manifest_dir prefers AFT_CACHE_DIR over configured storage,
-        // so a configure running in another test during this test's window
-        // looked for its artifact-owner manifest in OUR tempdir, found
-        // nothing, and claimed Owner where ReadOnly was expected (the
-        // Windows-CI sibling_clone flake).
-        let cache = tempfile::tempdir().unwrap();
-
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let a = root.join("a.ts");
-        let b = root.join("b.ts");
-        fs::write(&a, "const a = TARGET;\n").unwrap();
-
-        let ctx = crate::test_context(Box::new(StubProvider), Config::default());
-        ctx.checkpoint()
-            .lock()
-            .set_lock_path_for_test(cache.path().join("checkpoint.lock"));
-        let backup = ctx.backup().lock();
-        let checkpoint_name = ctx
-            .checkpoint()
-            .lock()
-            .create(
-                "default",
-                "__edit_match_glob_missing_path__",
-                vec![a.clone()],
-                &backup,
-            )
-            .unwrap()
-            .name;
-        drop(backup);
-
-        let result = restore_glob_checkpoint(&ctx, "default", &checkpoint_name, &[a, b]);
-        ctx.checkpoint().lock().delete("default", &checkpoint_name);
-
-        assert!(result.unwrap_err().contains("file not found"));
-    }
 }
 
 fn delete_glob_checkpoint(ctx: &AppContext, session: &str, name: &str) {
@@ -2032,7 +1829,7 @@ fn validate_glob_edit_path(
     req_id: &str,
     path: &Path,
 ) -> Result<std::path::PathBuf, Response> {
-    ctx.validate_path(req_id, path)
+    validate_content_path(ctx, req_id, path)
 }
 
 /// Fuzzy line matches include the final newline even when the needle omits it.
@@ -2187,7 +1984,7 @@ fn handle_single_file_edit_match(
         },
     };
 
-    let path = match ctx.validate_path(&req.id, Path::new(file)) {
+    let path = match validate_content_path(ctx, &req.id, Path::new(file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
@@ -2198,6 +1995,8 @@ fn handle_single_file_edit_match(
             format!("file not found: {}", file),
         );
     }
+    let link = language_link(ctx, Path::new(file), &path);
+    let language_path = link.as_deref().unwrap_or(&path);
 
     let (source, observation) = match edit::read_edit_source(&path) {
         Ok(s) => s,
@@ -2321,7 +2120,7 @@ fn handle_single_file_edit_match(
             &fuzzy_matches,
             match_str,
             replacement,
-            Some(path.as_path()),
+            Some(language_path),
             line_ending,
         ) {
             Ok(updated) => updated,
@@ -2336,7 +2135,7 @@ fn handle_single_file_edit_match(
             &source,
             match_str,
             replacement,
-            Some(path.as_path()),
+            Some(language_path),
             std::slice::from_ref(matched),
         );
         if let Err(e) = push_fuzzy_replacement(&mut effective_replacement, &plan, 0, line_ending) {
@@ -2379,7 +2178,7 @@ fn handle_single_file_edit_match(
     }
 
     if source == new_source {
-        return edit::no_change_response(&req.id);
+        return edit::unchanged_edit_response(&req.id, file);
     }
 
     let mut mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
@@ -2417,7 +2216,7 @@ fn handle_single_file_edit_match(
         tool_policy,
         path.as_path(),
         &new_source,
-        edit::WriteConfig::for_target(&ctx.config()),
+        edit::WriteConfig::for_target(&ctx.config()).with_language_of(link.as_deref()),
         &req.params,
         &source,
         &observation,
@@ -2439,7 +2238,7 @@ fn handle_single_file_edit_match(
     }
 
     if let Some(final_content) = write_result.final_content(path.as_path()) {
-        write_result.lsp_outcome = ctx.lsp_post_write(path.as_path(), final_content, &req.params);
+        write_result.lsp_outcome = ctx.lsp_post_write(language_path, final_content, &req.params);
     }
 
     log::debug!("edit_match: {} in {}", match_str, file);
@@ -2788,6 +2587,40 @@ mod audit_regressions {
                 .lock()
                 .preview_last_operation_paths(request.session())
                 .is_err());
+        }
+    }
+
+    #[test]
+    fn failed_append_to_a_settings_file_gives_no_note() {
+        struct NoNote;
+        impl aft_base::settings_notes::Reporter for NoNote {
+            fn report(&self, note: aft_base::settings_notes::Note) {
+                panic!("{note:?}");
+            }
+        }
+        for existed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("aft.jsonc");
+            if existed {
+                std::fs::write(&path, "{}").unwrap();
+            }
+            let ctx = crate::test_context(
+                Box::new(crate::parser::TreeSitterProvider::new()),
+                crate::config::Config::default(),
+            );
+            let request: RawRequest = serde_json::from_value(serde_json::json!({
+                "id": "failed-settings-append", "command": "edit_match", "op": "append",
+                "file": path, "append_content": "// end"
+            }))
+            .unwrap();
+            APPEND_FAILURE.with(|slot| *slot.borrow_mut() = Some((1, Box::new(|| {}))));
+            let _recording = aft_base::settings_notes::Recording::start(
+                std::sync::Arc::new(NoNote),
+                dir.path().to_path_buf(),
+            );
+            let response = handle_edit_match(&request, &ctx);
+            assert_eq!(response.data["rolled_back"], true, "{:?}", response.data);
+            assert_eq!(path.exists(), existed);
         }
     }
 

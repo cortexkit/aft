@@ -177,9 +177,15 @@ impl BgTaskRegistry {
     /// Updates task JSON under `task.state`, deferring SQLite as in [`Self::persist_task_locked`].
     /// The scope index relies on the scope being fixed at spawn or replay.
     /// A scope rewrite must also reindex the task.
+    ///
+    /// `update` starts from the saved record, and the caller replaces its
+    /// `current` metadata with the result. A finished task can be ahead of its
+    /// record for a moment (see [`SaveResult`]); then `update` starts from
+    /// `current`, and the write saves both.
     pub(super) fn update_task_metadata_locked<F>(
         &self,
         task: &BgTask,
+        current: &PersistedTask,
         db: &mut DeferredDbWrites<'_>,
         update: F,
     ) -> std::io::Result<PersistedTask>
@@ -189,7 +195,15 @@ impl BgTaskRegistry {
         self.check_attached_for_metadata_write()?;
         let layout = resolve_task_layout(&task.paths.session_dir, &task.paths.task_id)?;
         let mut json_writes = task.db_write_order.lock_json_writes();
-        let metadata = update_task_at(&layout, update)?;
+        let owed = current.is_terminal() && task.terminal_persist_dirty.load(Ordering::SeqCst);
+        let metadata = if owed {
+            super::super::persistence::update_task_from(&layout, current.clone(), update)?
+        } else {
+            update_task_at(&layout, update)?
+        };
+        if owed {
+            task.terminal_persist_dirty.store(false, Ordering::SeqCst);
+        }
         *json_writes += 1;
         db.capture(&metadata);
         task.drain_reply

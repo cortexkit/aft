@@ -1290,7 +1290,7 @@ impl DecoratorFrameworkCache {
             return frameworks.clone();
         }
         let frameworks =
-            rollup_reads::read_contents(&manifest, || crate::bounded_io::read(&manifest, None))
+            rollup_reads::read_contents(&manifest, || crate::bounded_io::read_config(&manifest))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .map(|manifest| detected_decorator_frameworks(&manifest))

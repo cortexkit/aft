@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use aft_base::lsp_install_state::{BindTicket, InstallerStateHandle, InstallerStateWriter};
+use aft_base::lsp_install_state::{
+    BindTicket, InstallerStateHandle, InstallerStateWriter, PathProgram,
+};
 use aft_lsp_install::{
     cache_paths::{self, CachePaths},
     github::GithubInstaller,
@@ -61,10 +63,28 @@ enum Request {
     Shutdown,
 }
 
-#[derive(Default)]
 struct Installers {
     npm: Option<NpmInstaller>,
     github: Option<GithubInstaller>,
+    on_path: OnPath,
+}
+
+type OnPath = Arc<dyn Fn(&str) -> Option<PathProgram> + Send + Sync>;
+
+impl Default for Installers {
+    /// Finds nothing on the search path, so that a test doesn't depend on the
+    /// language servers of the machine it runs on.
+    fn default() -> Self {
+        Self {
+            npm: None,
+            github: None,
+            on_path: Arc::new(|_| None),
+        }
+    }
+}
+
+fn on_search_path(binary: &str) -> Option<PathProgram> {
+    crate::lsp::registry::resolve_lsp_binary(binary, None, &[]).and_then(PathProgram::read)
 }
 
 impl Installers {
@@ -82,6 +102,7 @@ impl Installers {
         Self {
             npm: log_input_error(npm),
             github: log_input_error(github),
+            ..Self::default()
         }
     }
 
@@ -154,6 +175,7 @@ impl InstallCoordinator {
                     inputs.npm_candidates,
                 )?),
                 github: Some(GithubInstaller::new(inputs.client, inputs.github_token)?),
+                ..Installers::default()
             }
         };
         Ok(Self::start(
@@ -171,10 +193,15 @@ impl InstallCoordinator {
         let root = test_storage
             .map(|storage| storage.join("lsp-cache"))
             .or_else(cache_paths::cache_root);
-        let installers = if test_storage.is_some() || installs_disabled() || root.is_none() {
-            Installers::default
-        } else {
-            Installers::from_environment
+        let disabled = test_storage.is_some() || installs_disabled() || root.is_none();
+        let installers = move || {
+            let mut installers = if disabled {
+                Installers::default()
+            } else {
+                Installers::from_environment()
+            };
+            installers.on_path = Arc::new(on_search_path);
+            installers
         };
         Self::start(
             root,
@@ -337,6 +364,39 @@ mod tests {
     }
 
     #[test]
+    fn managed_lsp_discovery_extensions_match_builtin_registry() {
+        use aft_base::managed_lsp::{TYPESCRIPT, TYPESCRIPT_SDK_ID};
+        use aft_lsp_install::tables::SERVERS;
+        use std::collections::BTreeSet;
+
+        let builtins = crate::lsp::registry::builtin_servers();
+        for managed in SERVERS {
+            let id = if managed.id == TYPESCRIPT_SDK_ID {
+                assert!(builtins
+                    .iter()
+                    .all(|server| server.kind.id_str() != TYPESCRIPT_SDK_ID));
+                TYPESCRIPT.id
+            } else {
+                managed.id
+            };
+            let server = builtins
+                .iter()
+                .find(|server| server.kind.id_str() == id)
+                .unwrap_or_else(|| panic!("{} has no built-in server", managed.id));
+            assert_eq!(
+                managed.extensions.iter().copied().collect::<BTreeSet<_>>(),
+                server
+                    .extensions
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>(),
+                "{}",
+                managed.id,
+            );
+        }
+    }
+
+    #[test]
     fn app_installer_retries_peer_stamp_and_exempts_own_followup() {
         let cache = tempfile::tempdir().unwrap();
         let ts = tempfile::tempdir().unwrap();
@@ -366,7 +426,7 @@ mod tests {
             Some(cache.path().to_owned()),
             move || Installers {
                 npm: Some(npm),
-                github: None,
+                ..Installers::default()
             },
             PASS_WINDOW,
             clock,

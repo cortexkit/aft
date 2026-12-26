@@ -9,6 +9,13 @@ use crate::test_helpers::{hold_bash_until_release_command, AftProcess, ReleaseOn
 
 const SESSION: &str = "repeat-breaker-session";
 const TOOL: &str = "bash";
+/// The breaker fires only when the first and the third call are far enough
+/// apart. These tests check that each way of calling a tool reaches the
+/// breaker, so they shorten that span; the tests above that pass their own
+/// instants pin the real 30 seconds.
+pub(super) const REPEAT_SPAN: Duration = Duration::from_millis(1_500);
+/// Two pauses are longer than `REPEAT_SPAN`.
+pub(super) const REPEAT_PAUSE: Duration = Duration::from_millis(1_000);
 const STABLE_OUTPUT: &str = "still waiting";
 const IDENTICAL_DIAGNOSIS: &str = "This call has returned the same output several times in a row; it is not returning anything new.";
 pub(super) const DESCRIPTIONS: [&str; 3] = ["first poll", "second poll", "third poll"];
@@ -25,6 +32,23 @@ fn ndjson_glob_response_timeout(call_index: usize) -> Duration {
     // The first request after configure waits for the database to open and
     // session state to replay. Later glob calls reuse that initialization.
     Duration::from_secs(if call_index == 0 { 30 } else { 5 })
+}
+
+/// For an engine that runs inside the test process, once `root` is bound.
+pub(super) fn shorten_repeat_span(executor: &aft::executor::Executor, root: &Path) {
+    let root = aft::path_identity::ProjectRootId::from_path(root).expect("canonical root");
+    executor
+        .actor_context(&root)
+        .expect("the route bind created the context")
+        .repeat_breaker()
+        .set_min_span_for_test(REPEAT_SPAN);
+}
+
+fn spawn_with_short_repeat_span(envs: &[(&str, &std::ffi::OsStr)]) -> AftProcess {
+    let span = REPEAT_SPAN.as_millis().to_string();
+    let mut envs = envs.to_vec();
+    envs.push(("AFT_TEST_REPEAT_MIN_SPAN_MS", std::ffi::OsStr::new(&span)));
+    AftProcess::spawn_with_env(&envs)
 }
 
 /// File the rewritten-grep fixtures search; one line matches the needle.
@@ -273,7 +297,7 @@ fn repeat_breaker_ndjson_carries_the_worker_role_on_tool_call_and_raw_bash() {
     let project = tempfile::tempdir().expect("worker repeat project");
     std::fs::write(project.path().join("stable.repeat-fixture"), "stable")
         .expect("write repeat fixture");
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_with_short_repeat_span(&[]);
     aft.configure(project.path());
     let mut tool_texts = Vec::new();
     let mut bash_texts = Vec::new();
@@ -318,7 +342,7 @@ fn repeat_breaker_ndjson_carries_the_worker_role_on_tool_call_and_raw_bash() {
         assert_finished_in_foreground(output);
         bash_texts.push(output.to_string());
         if index < 2 {
-            std::thread::sleep(Duration::from_secs(16));
+            std::thread::sleep(REPEAT_PAUSE);
         }
     }
 
@@ -978,7 +1002,7 @@ fn repeat_breaker_ndjson_real_binary_uses_shared_transport_fixture() {
     let project = tempfile::tempdir().expect("repeat breaker NDJSON project");
     std::fs::write(project.path().join("stable.repeat-fixture"), "stable")
         .expect("write repeat fixture");
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_with_short_repeat_span(&[]);
     aft.configure(project.path());
     let mut texts = Vec::new();
 
@@ -1026,7 +1050,7 @@ fn repeat_breaker_ndjson_real_binary_uses_shared_transport_fixture() {
             "plumbing calls must not accumulate a repeat count: {drain:?}"
         );
         if index < 2 {
-            std::thread::sleep(Duration::from_secs(16));
+            std::thread::sleep(REPEAT_PAUSE);
         }
     }
 
@@ -1038,7 +1062,7 @@ fn repeat_breaker_ndjson_real_binary_uses_shared_transport_fixture() {
 fn repeat_breaker_ndjson_tool_call_steers_a_rewritten_bash_grep() {
     let project = tempfile::tempdir().expect("rewritten bash repeat project");
     write_rewritten_grep_fixture(project.path());
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_with_short_repeat_span(&[]);
     let configured = aft.send(
         &json!({
             "id": "cfg",
@@ -1074,7 +1098,7 @@ fn repeat_breaker_ndjson_tool_call_steers_a_rewritten_bash_grep() {
         assert_answered_by_rewrite(&text);
         texts.push(text);
         if index < 2 {
-            std::thread::sleep(Duration::from_secs(16));
+            std::thread::sleep(REPEAT_PAUSE);
         }
     }
 
@@ -1092,7 +1116,7 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
     let release = gate.path().join("release");
     write_rewritten_grep_fixture(project.path());
     let wait_ms = REPEAT_FOREGROUND_WAIT_MS.to_string();
-    let mut aft = AftProcess::spawn_with_env(&[(
+    let mut aft = spawn_with_short_repeat_span(&[(
         "AFT_TEST_FOREGROUND_WAIT_MS",
         std::ffi::OsStr::new(&wait_ms),
     )]);
@@ -1168,7 +1192,7 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
             }
         }
         if index < 2 {
-            std::thread::sleep(Duration::from_secs(16));
+            std::thread::sleep(REPEAT_PAUSE);
         }
     }
 
@@ -1202,10 +1226,11 @@ fn wait_for_raw_bash_completion(aft: &mut AftProcess, task_id: &str) {
 fn repeat_breaker_never_steers_previewed_mutations() {
     // Hoisted mutations send a preview and then the apply for one model call.
     // Neither half is polling, even after three identical applied writes span
-    // the breaker's time threshold.
+    // the breaker's time threshold. The tests above show that calls which do
+    // repeat are steered with the same span and pause.
     let project = tempfile::tempdir().expect("preview repeat project");
     let target = project.path().join("notes.txt");
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_with_short_repeat_span(&[]);
     aft.configure(project.path());
     let mut texts = Vec::new();
 
@@ -1235,7 +1260,7 @@ fn repeat_breaker_never_steers_previewed_mutations() {
             // Remove the file so the next identical write creates it again;
             // writing unchanged content is refused as `no_change`.
             std::fs::remove_file(&target).expect("remove written file");
-            std::thread::sleep(Duration::from_secs(31));
+            std::thread::sleep(REPEAT_PAUSE);
         }
     }
 

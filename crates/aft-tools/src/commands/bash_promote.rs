@@ -26,10 +26,20 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
-    match ctx
-        .bash_background()
-        .promote_typed(&params.task_id, req.session())
-    {
+    let promote = || {
+        ctx.bash_background()
+            .promote_typed(&params.task_id, req.session())
+    };
+    let promoted = match promote() {
+        Err(error)
+            if error.is_missing_task()
+                && super::unscanned_task::recover(ctx, req.session(), &params.task_id) =>
+        {
+            promote()
+        }
+        promoted => promoted,
+    };
+    match promoted {
         Ok(promoted) => Response::success(
             &req.id,
             json!({

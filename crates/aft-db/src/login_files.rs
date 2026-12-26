@@ -346,6 +346,17 @@ impl CredentialList {
         })
     }
 
+    /// Whether `target`, with its links resolved, is on the list or lies in a
+    /// listed folder.
+    pub fn holds(&self, target: &Path) -> bool {
+        let target = folded(target);
+        self.paths.iter().any(|path| target.starts_with(path))
+            || self
+                .prefixes
+                .iter()
+                .any(|prefix| target.to_string_lossy().starts_with(prefix.as_str()))
+    }
+
     /// Whether `target`, with its links resolved, is on the list, lies in a
     /// listed folder, or is a folder that holds a listed location.
     pub fn touches(&self, target: &Path) -> bool {

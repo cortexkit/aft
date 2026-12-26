@@ -112,39 +112,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "optimized micro-benchmark; run explicitly with --ignored --nocapture"]
-    fn benchmark_frame_loop_marks() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        const CALLS: u64 = 200_000;
-        for (kind, command) in [("entry_only", ""), ("tool", "read")] {
-            let step = WorkStep::default();
-            let mut samples = [0.0; 7];
-            for elapsed in &mut samples {
-                let start = Instant::now();
-                for request_id in 0..CALLS {
-                    // Keep the slot address opaque so publishing stores cannot
-                    // be elided just because the benchmark owns the slot.
-                    black_box(&step).enter(
-                        black_box("handle_tool_call"),
-                        black_box(command),
-                        black_box(request_id),
-                        black_box(10),
-                    );
-                }
-                *elapsed = start.elapsed().as_nanos() as f64 / CALLS as f64;
-                black_box(step.snapshot(35));
-            }
-            samples.sort_by(f64::total_cmp);
-            eprintln!(
-                "frame_loop_mark kind={kind} calls_per_sample={CALLS} samples={} median_ns={:.2} best_ns={:.2}",
-                samples.len(), samples[3], samples[0],
-            );
-        }
-    }
-
-    #[test]
     fn stalled_publisher_never_blocks_snapshot() {
         let step = WorkStep::default();
         step.enter("poll_if_woken", "read", 891, 10);

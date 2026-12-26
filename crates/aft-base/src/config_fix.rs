@@ -92,8 +92,8 @@ impl Document {
             subc_jsonc::set_member(&mut self.0, path, value)
                 .map_err(|error| format!("set_member at {pointer}: {error}"))?;
         }
-        // The editor addresses the first occurrence of a duplicate key; the
-        // resolver uses the last. Refuse an edit that didn't reach its value.
+        // The editor and the resolver both use the last occurrence of a
+        // duplicate key. Refuse an edit that still didn't reach its value.
         if self.value()?.pointer(&pointer) != Some(value) {
             return Err(format!("verify set at {pointer}: edited value is shadowed"));
         }

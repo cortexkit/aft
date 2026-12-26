@@ -535,6 +535,9 @@ fn compare_engine(
         if ours.dispatch != theirs.dispatch {
             recordings.push("dispatch trace");
         }
+        if ours.methods != theirs.methods {
+            recordings.push("method rows");
+        }
         if !recordings.is_empty() {
             comparison.differing_recordings += 1;
             note(examples, format!("{path}: {}", recordings.join(", ")));

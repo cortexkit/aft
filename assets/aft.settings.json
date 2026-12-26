@@ -967,9 +967,9 @@
       "type": "object",
       "properties": {
         "shim": {
-          "description": "Give agent shell commands AFT's managed gh command, so GitHub commands follow your GitHub rules.",
+          "description": "Not set: agents write on GitHub as a bot wherever one is connected, and use gh as usual everywhere else. On: they can write only where a bot is connected. Off: they always use your own sign-in.",
           "type": "boolean",
-          "title": "Managed gh command",
+          "title": "GitHub bots",
           "x-ck-layers": [
             "user"
           ],
@@ -1154,7 +1154,7 @@
                 },
                 "locked": {
                   "value": "strict",
-                  "line": "Workers' commands write only inside the project"
+                  "line": "Workers' commands write only in the project and other allowed locations"
                 }
               },
               "x-ck-apply": "live",
@@ -1210,7 +1210,7 @@
                 },
                 "locked": {
                   "value": "strict",
-                  "line": "Main agents' commands write only inside the project"
+                  "line": "Main agents' commands write only in the project and other allowed locations"
                 }
               },
               "x-ck-apply": "live",
@@ -1258,10 +1258,6 @@
             "description": "List more absolute folders that commands may write to at the Strict level."
           },
           "title": "Extra writable folders",
-          "x-ck-platforms": [
-            "macos",
-            "linux"
-          ],
           "x-ck-layers": [
             "user"
           ],
@@ -1846,10 +1842,6 @@
             "description": "Choose which variables set in bash.env also go to commands on the remote build server."
           },
           "title": "Variables sent to remote runs",
-          "x-ck-platforms": [
-            "macos",
-            "linux"
-          ],
           "x-ck-layers": [
             "user"
           ],
@@ -2779,10 +2771,6 @@
       "title": "Remote runs",
       "x-ck-requires": [
         "exec-remote/v1"
-      ],
-      "x-ck-platforms": [
-        "macos",
-        "linux"
       ],
       "x-ck-layers": [
         "user",

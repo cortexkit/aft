@@ -1,6 +1,6 @@
 use super::*;
 use crate::protocol::{RawRequest, DEFAULT_SESSION_ID};
-use crate::subc::tool_views::{checker, view, SHIPPED};
+use crate::subc::tool_views::{checker, legacy_pins, view};
 use occipital_lang::{Profile, Tree, TreeNode, TreeValue};
 
 const PIN: &str = "tp2:edit:1b207fc7a048540b20fb1891e52cc9401ff322cb33d137783520ce3f70185b50:1";
@@ -333,8 +333,7 @@ fn hashline_display_keeps_the_normal_edit_pin_rendering_its_real_record() {
         json!({"path":"src/sample.txt","edits":[{"oldString":"an old example","newString":"a new example"}]}),
         |_, _| {},
     );
-    let pin = SHIPPED
-        .keys()
+    let pin = legacy_pins()
         .find(|pin| pin.starts_with("tp1:edit:"))
         .unwrap();
     assert_eq!(sample["record"]["modifiedCount"], 1);

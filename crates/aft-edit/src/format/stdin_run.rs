@@ -8,8 +8,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::{formatter_excluded_path, ignore_rules, FormatError};
+use crate::edit::guarded::{self, ReplaceError};
+use crate::edit::mutation;
 use crate::edit::tool_launcher::{ToolCommand, ToolLauncher, ToolStdin, ToolTimeout};
-use crate::edit::{atomic_write_source, mutation};
 
 /// What AFT has just saved to a file, which the formatter may replace.
 #[derive(Clone, Copy)]
@@ -18,6 +19,9 @@ pub struct WrittenFile<'a> {
     /// The caller still holds the file's write lock, so taking it again to
     /// install the result would deadlock.
     pub lock_held: bool,
+    /// A link to the file, if only the link's name tells the language, for
+    /// example `app.ts` that leads to `store/3f2a`.
+    pub language_link: Option<&'a Path>,
 }
 
 /// What formatting a saved file did.
@@ -168,6 +172,8 @@ pub(super) fn install(
     formatted: &str,
 ) -> std::io::Result<InstallOutcome> {
     let _lock = (!written.lock_held).then(|| mutation::lock_files(&[path]));
+    // Taken before the comparison, so that a save after it is noticed too.
+    let seen = mutation::Version::without_content(path);
     // Compare the bytes rather than file times: AFT releases the lock before
     // formatting, so a save can land before any version could be recorded.
     match mutation::read_regular(path) {
@@ -180,6 +186,9 @@ pub(super) fn install(
     if formatted.as_bytes() == written.bytes {
         return Ok(InstallOutcome::Installed(Vec::new()));
     }
-    atomic_write_source(path, formatted.as_bytes())
-        .map(|write| InstallOutcome::Installed(write.warnings))
+    match guarded::replace_seen(path, formatted.as_bytes(), &seen) {
+        Ok(write) => Ok(InstallOutcome::Installed(write.warnings)),
+        Err(ReplaceError::Changed(_)) => Ok(InstallOutcome::Changed),
+        Err(ReplaceError::Failed(error)) => Err(error),
+    }
 }

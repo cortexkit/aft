@@ -259,9 +259,8 @@ pub(super) fn submit(
             };
             let rx = approval.launch(|| {
                 let (tx, rx) = mpsc::channel(2);
-                let _scope = crate::access_policy::scope_guard(Some(
-                    access_grants::policy_scope_key(&identity),
-                ));
+                let _scope =
+                    crate::access_policy::scope_guard(Some(access_grants::call_scope(&identity)));
                 let _grants = crate::access_policy::scope_grants_guard(
                     access_grants::scope_grants_denial(&identity),
                 );

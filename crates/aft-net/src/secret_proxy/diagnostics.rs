@@ -18,6 +18,7 @@ pub(super) enum Reason {
     UpstreamTls,
     UpstreamHttp,
     VaultUnavailable,
+    TooManyOpen,
     LocationMismatch,
     MaterialInvalid,
     MaterialTooShort,
@@ -59,6 +60,7 @@ impl Reason {
             Self::UpstreamTls => "upstream_tls",
             Self::UpstreamHttp => "upstream_http",
             Self::VaultUnavailable => "vault_unavailable",
+            Self::TooManyOpen => "too_many_open",
             Self::LocationMismatch => "location_mismatch",
             Self::MaterialInvalid => "material_invalid",
             Self::MaterialTooShort => "material_too_short",
@@ -105,6 +107,10 @@ pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
         Reason::UpstreamHttp | Reason::UpstreamSend => "The request could not be sent to the host.",
         Reason::ResponseInvalid => "The host's reply could not be checked for the secret.",
         Reason::VaultUnavailable => "The vault did not release the secret.",
+        Reason::TooManyOpen => {
+            sentence = sentence_start(super::unfilled::TOO_MANY_OPEN);
+            &sentence
+        }
         Reason::LocationMismatch => "The placeholder is not in a place where this secret may go.",
         Reason::MaterialInvalid => "The saved secret cannot be used in this place.",
         Reason::MaterialTooShort => {
@@ -125,7 +131,7 @@ pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
         Reason::ApprovalDeclined => "The approval was declined.",
         Reason::ApprovalWithdrawn => "The approval request was withdrawn.",
         Reason::ApprovalNotGranted => "The approval was not granted.",
-        Reason::ApprovalPendingAtDeadline => "No answer to the approval arrived in time.",
+        Reason::ApprovalPendingAtDeadline => "The approval hasn't been answered yet.",
         Reason::KeyNotFilled(reason) => {
             sentence = sentence_start(super::unfilled::no_key_sentence(reason));
             &sentence

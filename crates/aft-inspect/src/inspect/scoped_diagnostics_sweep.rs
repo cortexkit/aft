@@ -22,7 +22,7 @@ use crate::lsp::diagnostics::StoredDiagnostic;
 use crate::lsp::manager::checker_crash_restart::{
     start_replacement_unlocked, RESTARTED_WHILE_PULLING_REASON,
 };
-use crate::lsp::manager::{PullFileOutcome, START_IN_PROGRESS_REASON};
+use crate::lsp::manager::{LspManager, PullFileOutcome, START_IN_PROGRESS_REASON};
 use crate::lsp::registry::{servers_for_file, ServerDef, ServerKind};
 use crate::lsp::roots::{RootPathMode, ServerKey};
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
@@ -43,6 +43,11 @@ pub(crate) const SCOPED_SWEEP_FILE_CAP: usize = 1000;
 const PULL_WINDOW: usize = 16;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Every how many polls the sweep looks again where the names of the files it
+/// waits for lead (once a second). A link moved to another file meanwhile is
+/// then waited for as that file.
+const NAME_CHECK_POLLS: usize = 20;
 
 /// Why a file the sweep opened still has no report when the budget ran out.
 use super::diagnostics_category::current_content_unverified_reason as no_publish_reason;
@@ -210,6 +215,10 @@ pub(crate) mod test_observer {
 
     static RUST_WAITS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, usize>>> =
         LazyLock::new(Default::default);
+    static PULL_WINDOWS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Vec<usize>>>> =
+        LazyLock::new(Default::default);
+    static WAIT_POLLS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Vec<usize>>>> =
+        LazyLock::new(Default::default);
 
     pub(super) fn note_rust_wait(root: &Path) {
         *RUST_WAITS.lock().entry(root.to_path_buf()).or_default() += 1;
@@ -218,6 +227,90 @@ pub(crate) mod test_observer {
     /// How many times a sweep found the Rust server at `root` still checking.
     pub(crate) fn rust_waits(root: &Path) -> usize {
         RUST_WAITS.lock().get(root).copied().unwrap_or_default()
+    }
+
+    pub(super) fn note_pull_window(root: &Path, requests: usize) {
+        PULL_WINDOWS
+            .lock()
+            .entry(root.to_path_buf())
+            .or_default()
+            .push(requests);
+    }
+
+    /// How many pulls each window sent to the server at `root` before it
+    /// waited for a reply.
+    pub(crate) fn pull_windows(root: &Path) -> Vec<usize> {
+        PULL_WINDOWS.lock().get(root).cloned().unwrap_or_default()
+    }
+
+    pub(super) fn note_wait_poll(project_root: &Path, lookups: usize) {
+        WAIT_POLLS
+            .lock()
+            .entry(project_root.to_path_buf())
+            .or_default()
+            .push(lookups);
+    }
+
+    /// How often each poll for the reports of the project at `project_root`
+    /// asked the filesystem where a waited-for file's name leads.
+    pub(crate) fn wait_polls(project_root: &Path) -> Vec<usize> {
+        WAIT_POLLS
+            .lock()
+            .get(project_root)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// An open document whose server is to push a report.
+struct AwaitedReport {
+    file: PathBuf,
+    key: ServerKey,
+    /// The path the report is kept under, as `file` led when it was opened.
+    report_path: PathBuf,
+    /// The epoch of the report stored before the file was opened. Only a
+    /// later one describes the opened text.
+    epoch_before: Option<u64>,
+}
+
+impl AwaitedReport {
+    fn new(lsp: &LspManager, file: PathBuf, key: ServerKey, epoch_before: Option<u64>) -> Self {
+        Self {
+            report_path: lsp.report_path(&file),
+            file,
+            key,
+            epoch_before,
+        }
+    }
+
+    /// Whether the report has yet to arrive, to settle (by `through`) or to be
+    /// certified. Resolving a name asks the filesystem while the manager is
+    /// locked, so while nothing new is kept under the known path, that happens
+    /// only with `check_name`. A report is always taken by the file's name, for
+    /// the document and the content that the name leads to now.
+    fn is_pending(&self, lsp: &LspManager, through: Instant, check_name: bool) -> bool {
+        let Self {
+            file,
+            key,
+            report_path,
+            epoch_before,
+        } = self;
+        let is_new = |epoch: Option<u64>| {
+            epoch.is_some_and(|epoch| epoch_before.is_none_or(|before| epoch > before))
+        };
+        if !lsp.has_client(key) {
+            return false;
+        }
+        if !check_name && !is_new(lsp.diagnostic_epoch_at(key, report_path)) {
+            return true;
+        }
+        lsp.push_settles_at(key, file)
+            .is_some_and(|at| at > through)
+            || !is_new(lsp.diagnostic_epoch(key, file))
+            || (!lsp.analysis_progress_certifies_file(key, file)
+                && lsp
+                    .failed_diagnostic_producer(file, |producer| producer == key)
+                    .is_none())
     }
 }
 
@@ -236,29 +329,68 @@ fn pulled_report(
     Some((rows, lsp.report_content_hash(key, file)))
 }
 
-/// Pull one server's diagnostics for an open document. The manager lock is
-/// held only to send the request and to store the reply, never while the
-/// server works on it, which can take seconds. Returns the outcome and, when
-/// a report was stored, that server's report for the file.
+type PullResult = Result<(PullFileOutcome, Option<PulledReport>), crate::lsp::LspError>;
+
+/// Pull one server's diagnostics for an open document. See
+/// [`pull_window_unlocked`].
 fn pull_unlocked(
     ctx: &dyn DiagnosticsHost,
     key: &ServerKey,
     file: &Path,
     deadline: Instant,
-) -> Result<(PullFileOutcome, Option<PulledReport>), crate::lsp::LspError> {
+) -> PullResult {
+    pull_window_unlocked(ctx, &[(file, key)], deadline)
+        .pop()
+        .expect("one request has one result")
+}
+
+/// Pull the diagnostics of several open documents together: send every
+/// request, then take the replies in the same order. Callers pass at most
+/// [`PULL_WINDOW`] requests. The manager lock is held only to send a request
+/// and to store a reply, never while a server works on one, which can take
+/// seconds. Returns each request's outcome and, when a report was stored, that
+/// server's report for the file.
+fn pull_window_unlocked(
+    ctx: &dyn DiagnosticsHost,
+    requests: &[(&Path, &ServerKey)],
+    deadline: Instant,
+) -> Vec<PullResult> {
     let manager = ctx.lsp_manager();
-    let pull = manager.lock().begin_document_pull(key, file, deadline)?;
-    let pull = pull.wait();
-    crate::tool_progress::report();
-    let mut lsp = manager.lock();
-    let outcome = lsp.finish_document_pull(pull);
-    let diagnostics = matches!(
-        outcome,
-        PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
-    )
-    .then(|| pulled_report(&lsp, key, file))
-    .flatten();
-    Ok((outcome, diagnostics))
+    let sent = requests
+        .iter()
+        .map(|(file, key)| manager.lock().begin_document_pull(key, file, deadline))
+        .collect::<Vec<_>>();
+    #[cfg(all(test, unix))]
+    if let Some((_, key)) = requests.first() {
+        test_observer::note_pull_window(&key.root, requests.len());
+    }
+    sent.into_iter()
+        .zip(requests)
+        .map(|(pull, (file, key))| -> PullResult {
+            let pull = pull?.wait();
+            crate::tool_progress::report();
+            let mut lsp = manager.lock();
+            let outcome = lsp.finish_document_pull(pull);
+            let report = matches!(
+                outcome,
+                PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
+            )
+            .then(|| pulled_report(&lsp, key, file))
+            .flatten();
+            Ok((outcome, report))
+        })
+        .collect()
+}
+
+/// Why a file whose pull failed with `failure` stays unknown.
+fn failed_pull_reason(failure: &str, deadline: Instant) -> String {
+    if Instant::now() >= deadline {
+        no_publish_reason().to_string()
+    } else {
+        format!(
+            "the server did not answer the diagnostics request within the inspect budget ({failure}); retry {}", reply_tool_name("aft_inspect")
+        )
+    }
 }
 
 /// The new server's answer for `file`: its diagnostics (`None` when the pull
@@ -532,8 +664,11 @@ pub(crate) fn sweep_scoped_files_in_pass(
     // files spend the whole budget on round trips. The manager lock is taken
     // per step and never held while a server works on a pull, so other
     // requests (a concurrent `read`, another tool call) are not held off.
-    let mut waiting: Vec<(PathBuf, ServerKey, Option<u64>)> = Vec::new();
+    let mut waiting: Vec<AwaitedReport> = Vec::new();
     let mut pulled: Vec<(PathBuf, ServerKey, PulledReport)> = Vec::new();
+    // First pulls that have to wait for a compiler check, each with what it
+    // waits for.
+    let mut deferred_pulls: Vec<(PathBuf, ServerKey, Option<u64>, String)> = Vec::new();
     let mut retry_pulls: Vec<(PathBuf, ServerKey, Option<u64>, String)> = Vec::new();
     let mut recheck: HashMap<ServerKey, PathBuf> = HashMap::new();
     let mut late_registrations = HashSet::new();
@@ -658,7 +793,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
                 {
                     late_registrations.insert((file.clone(), key.clone()));
                 }
-                waiting.push((file.clone(), key, epoch_before));
+                waiting.push(AwaitedReport::new(&lsp, file.clone(), key, epoch_before));
                 continue;
             }
             // The compiler errors rust-analyzer last pushed for this file
@@ -675,7 +810,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
                 if !lsp.rust_certification_pending(&key) {
                     recheck.entry(key.clone()).or_insert_with(|| file.clone());
                 }
-                retry_pulls.push((
+                deferred_pulls.push((
                     file.clone(),
                     key,
                     epoch_before,
@@ -688,7 +823,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
             // be cancelled. Request it after the current compiler check
             // settles, when the analyzer has processed the change/save.
             if needs_compiler && lsp.rust_check_state(&key) != RustCheckState::Current {
-                retry_pulls.push((
+                deferred_pulls.push((
                     file.clone(),
                     key,
                     epoch_before,
@@ -799,12 +934,12 @@ pub(crate) fn sweep_scoped_files_in_pass(
                 // The server declined the pull for this file; it pushes
                 // instead, which the wait below collects.
                 (PullFileOutcome::PullNotSupported | PullFileOutcome::PartialNotSupported, _) => {
-                    waiting.push((file, key, epoch_before));
+                    waiting.push(AwaitedReport::new(&manager.lock(), file, key, epoch_before));
                 }
                 (PullFileOutcome::RequestFailed { reason }, _)
                     if reason.starts_with("pull_rejected_push_fallback") =>
                 {
-                    waiting.push((file, key, epoch_before));
+                    waiting.push(AwaitedReport::new(&manager.lock(), file, key, epoch_before));
                 }
                 // Usually a timeout while the server is busy (for example
                 // compiling for `cargo check`). A server that answers pulls
@@ -820,32 +955,36 @@ pub(crate) fn sweep_scoped_files_in_pass(
         }
     }
 
+    let mut polls = 0usize;
     loop {
+        // The last poll checks every name again before a file is reported as
+        // having no report.
+        let out_of_time = Instant::now() >= deadline || cancellation_requested();
+        polls += 1;
+        let check_names = out_of_time || polls.is_multiple_of(NAME_CHECK_POLLS);
         let (checking, unreported, analysis_pending, newly_registered) = {
             let mut lsp = manager.lock();
             lsp.drain_events();
             let through = Instant::now().min(deadline);
             let mut newly_registered = Vec::new();
-            waiting.retain(|(file, key, before)| {
+            #[cfg(all(test, unix))]
+            let lookups_before = crate::lsp::manager::lookup_path::lookups_for_test();
+            waiting.retain(|awaited| {
+                let (file, key) = (&awaited.file, &awaited.key);
                 if late_registrations.contains(&(file.clone(), key.clone()))
                     && lsp.server_supports_pull_for_file(key, file)
                 {
                     late_registrations.remove(&(file.clone(), key.clone()));
-                    newly_registered.push((file.clone(), key.clone(), *before));
+                    newly_registered.push((file.clone(), key.clone(), awaited.epoch_before));
                     return false;
                 }
-                lsp.has_client(key)
-                    && (!lsp
-                        .diagnostic_epoch(key, file)
-                        .is_some_and(|epoch| before.is_none_or(|before| epoch > before))
-                        || (!lsp.analysis_progress_certifies_file(key, file)
-                            && lsp
-                                .failed_diagnostic_producer(file, |producer| producer == key)
-                                .is_none())
-                        || lsp
-                            .push_settles_at(key, file)
-                            .is_some_and(|at| at > through))
+                awaited.is_pending(&lsp, through, check_names)
             });
+            #[cfg(all(test, unix))]
+            test_observer::note_wait_poll(
+                project_root,
+                crate::lsp::manager::lookup_path::lookups_for_test() - lookups_before,
+            );
             let mut checking = Vec::new();
             let mut unreported = Vec::new();
             for key in &rust_needing_compiler {
@@ -878,30 +1017,39 @@ pub(crate) fn sweep_scoped_files_in_pass(
             // Registration may arrive after didOpen. Background refresh is
             // paused for this scope, so issue only these newly registered file
             // pulls here rather than waiting for a push that pull mode stopped.
-            for (file, key, before) in newly_registered {
-                sweep.requested_reports.insert(
-                    (file.clone(), key.clone()),
-                    Err(format!(
-                        "document diagnostics request has not completed; retry {}",
-                        reply_tool_name("aft_inspect")
-                    )),
-                );
-                match pull_unlocked(ctx, &key, &file, deadline) {
-                    Ok((
-                        PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged,
-                        diagnostics,
-                    )) => {
-                        if let Some(diagnostics) = diagnostics {
-                            pulled.push((file, key, diagnostics));
+            for window in newly_registered.chunks(PULL_WINDOW) {
+                for (file, key, _) in window {
+                    sweep.requested_reports.insert(
+                        (file.clone(), key.clone()),
+                        Err(format!(
+                            "document diagnostics request has not completed; retry {}",
+                            reply_tool_name("aft_inspect")
+                        )),
+                    );
+                }
+                let requests = window
+                    .iter()
+                    .map(|(file, key, _)| (file.as_path(), key))
+                    .collect::<Vec<_>>();
+                let results = pull_window_unlocked(ctx, &requests, deadline);
+                for ((file, key, before), result) in window.iter().cloned().zip(results) {
+                    match result {
+                        Ok((
+                            PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged,
+                            diagnostics,
+                        )) => {
+                            if let Some(diagnostics) = diagnostics {
+                                pulled.push((file, key, diagnostics));
+                            }
                         }
+                        Ok((_, _)) => retry_pulls.push((
+                            file,
+                            key,
+                            before,
+                            "document pull not ready after registration".into(),
+                        )),
+                        Err(error) => retry_pulls.push((file, key, before, error.to_string())),
                     }
-                    Ok((_, _)) => retry_pulls.push((
-                        file,
-                        key,
-                        before,
-                        "document pull not ready after registration".into(),
-                    )),
-                    Err(error) => retry_pulls.push((file, key, before, error.to_string())),
                 }
             }
             continue;
@@ -910,9 +1058,8 @@ pub(crate) fn sweep_scoped_files_in_pass(
             sweep.still_checking = unreported.into_iter().collect();
             break;
         }
-        let now = Instant::now();
-        if now >= deadline || cancellation_requested() {
-            for (file, key, _) in waiting {
+        if out_of_time {
+            for AwaitedReport { file, key, .. } in waiting {
                 let lsp = manager.lock();
                 if lsp
                     .push_settles_at(&key, &file)
@@ -943,7 +1090,59 @@ pub(crate) fn sweep_scoped_files_in_pass(
             }
             break;
         }
-        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+    }
+
+    // The compiler checks these first pulls waited for have settled, or the
+    // budget is over. They never waited for each other, so they go out together
+    // like the first pulls above. All of them are for rust-analyzer.
+    for window in deferred_pulls.chunks(PULL_WINDOW) {
+        let asked = {
+            let mut lsp = manager.lock();
+            lsp.drain_events();
+            window
+                .iter()
+                .filter(|(_, key, _, _)| lsp.has_client(key))
+                .collect::<Vec<_>>()
+        };
+        if Instant::now() >= deadline || cancellation_requested() {
+            for (file, key, _, waiting_for) in asked {
+                sweep.unanswered.insert(
+                    file.clone(),
+                    (key.clone(), failed_pull_reason(waiting_for, deadline)),
+                );
+            }
+            continue;
+        }
+        let requests = asked
+            .iter()
+            .copied()
+            .map(|(file, key, _, _)| (file.as_path(), key))
+            .collect::<Vec<_>>();
+        let results = pull_window_unlocked(ctx, &requests, deadline);
+        for ((file, key, epoch_before, _), result) in asked.into_iter().zip(results) {
+            let failure = match result {
+                Ok((PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged, diagnostics)) => {
+                    pulled.extend(diagnostics.map(|rows| (file.clone(), key.clone(), rows)));
+                    continue;
+                }
+                Ok((PullFileOutcome::RequestFailed { reason }, _)) => reason,
+                Ok((other, _)) => format!("{other:?}"),
+                Err(error) => error.to_string(),
+            };
+            sweep.failed_rust_pulls.insert(file.clone());
+            // One change to a file ends every pull in flight, and a slow server
+            // can time out on the last ones of a window. Asked one at a time,
+            // those files would have had their answer, so ask each once more.
+            if manager.lock().has_client(key) {
+                retry_pulls.push((file.clone(), key.clone(), *epoch_before, failure));
+            } else {
+                sweep.unanswered.insert(
+                    file.clone(),
+                    (key.clone(), failed_pull_reason(&failure, deadline)),
+                );
+            }
+        }
     }
 
     // Ask again for the pulls that failed, with whatever budget is left. A
@@ -1010,14 +1209,9 @@ pub(crate) fn sweep_scoped_files_in_pass(
         if retried && key.kind == ServerKind::Rust {
             sweep.failed_rust_pulls.insert(file.clone());
         }
-        let reason = if Instant::now() >= deadline {
-            no_publish_reason().to_string()
-        } else {
-            format!(
-                "the server did not answer the diagnostics request within the inspect budget ({failure}); retry {}", reply_tool_name("aft_inspect")
-            )
-        };
-        sweep.unanswered.insert(file, (key, reason));
+        sweep
+            .unanswered
+            .insert(file, (key, failed_pull_reason(&failure, deadline)));
     }
 
     // rust-analyzer answers pulls with its own analysis and pushes its

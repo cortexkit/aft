@@ -100,7 +100,12 @@ pub fn disclose(
     disclose_languages(response, state, &queried, &readable);
     // A path that was found is an answer; an unread file can't take it back.
     if !response.data["path"].is_array() {
-        disclose_unread_files(response, state, &queried, &readable);
+        // The record of a file that was deleted stays until the next refresh.
+        let is_gone = |path: &str| {
+            aft_base::bounded_io::metadata(&view.root().join(path))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        };
+        disclose_unread_files(response, state, &queried, &readable, &is_gone);
     }
 }
 
@@ -153,12 +158,14 @@ fn disclose_languages(
 }
 
 /// Names source files in the queried languages that the graph has nothing of,
-/// so their calls are unknown, not absent.
+/// so their calls are unknown, not absent. A file that is gone isn't named, but
+/// the answer stays incomplete until the refresh has seen that.
 fn disclose_unread_files(
     response: &mut Response,
     state: &CheckoutState,
     queried: &BTreeSet<&str>,
     readable: &impl Fn(&str) -> bool,
+    is_gone: &impl Fn(&str) -> bool,
 ) {
     let mut count = 0usize;
     let mut files = Vec::new();
@@ -179,6 +186,10 @@ fn disclose_unread_files(
             .any(|label| *label == language || family(label).contains(&language.as_str()));
         // A language without call extraction has its own gap.
         if !relevant || lacks_extraction(&language) || !readable(path) {
+            continue;
+        }
+        if is_gone(path) {
+            response.data["complete"] = false.into();
             continue;
         }
         count += 1;

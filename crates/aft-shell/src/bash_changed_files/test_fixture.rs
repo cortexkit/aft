@@ -29,6 +29,22 @@ pub fn repo() -> tempfile::TempDir {
     git(root.path(), &["commit", "-qm", "initial"]);
     root
 }
+/// A watcher that gives every wait this answer at once.
+#[derive(Debug)]
+pub struct FlushAnswer(pub bool);
+impl WatcherFlush for FlushAnswer {
+    fn wait(&self, _root: &Path, _deadline: Instant) -> bool {
+        self.0
+    }
+}
+
+/// A path-only report of a project without a running watcher.
+pub fn unwatched_capture(root: PathBuf, journal: &Arc<Journal>) -> Arc<Capture> {
+    let flush = Arc::new(FlushAnswer(false));
+    Capture::begin(root, journal.clone(), BashChangedFiles::List, false, flush)
+}
+
+/// Records an event as the watcher's rules would have admitted it.
 pub fn event(journal: &Journal, root: &Path, name: &str, kind: notify::EventKind) {
     journal.event(&notify::Event::new(kind).add_path(root.join(name)));
 }

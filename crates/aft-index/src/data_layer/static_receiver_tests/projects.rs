@@ -13,7 +13,7 @@ fn check_unknown(file: &FileResolution) {
         let result = answer(file, member);
         assert_eq!(result.unresolved, 1, "{member}: {result:#?}");
         assert_eq!(result.external, 0, "{member}: {result:#?}");
-        assert!(!result.protected.is_empty(), "{member}: {result:#?}");
+        assert!(result.protected != Protected::None, "{member}: {result:#?}");
         assert!(result
             .targets
             .iter()
@@ -127,7 +127,7 @@ fn csharp_unproven_alias_in_a_checkout_namespace_is_not_external() {
         (1, 0),
         "{startup:?}"
     );
-    assert!(!startup.protected.is_empty());
+    assert!(startup.protected != Protected::None);
     external(answer(caller, "Convert"));
 }
 

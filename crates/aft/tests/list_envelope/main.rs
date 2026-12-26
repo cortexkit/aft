@@ -7,6 +7,7 @@ use list_envelope_bash::test_helpers;
 #[path = "../helpers/manifest_dir.rs"]
 mod test_helpers;
 
+mod list_cut_guard;
 #[path = "../helpers/list_cut_item.rs"]
 mod list_cut_item;
 

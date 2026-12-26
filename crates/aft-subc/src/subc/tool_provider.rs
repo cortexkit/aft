@@ -30,6 +30,8 @@ mod late_results;
 pub(super) use late_results::project_free_custody;
 use late_results::{late_custody_request, run_late_custody};
 mod argument_checker;
+mod clear_meaning;
+pub(super) use clear_meaning::settle_arguments;
 mod attach;
 mod catalog_contract;
 #[cfg(test)]
@@ -40,6 +42,7 @@ pub(super) use catalog_contract::{
 };
 mod call_log;
 mod catalog_guides;
+pub(super) mod description_parts;
 mod offered_schemas;
 use offered_schemas::offered_tools;
 pub(super) use offered_schemas::tools_for_session;
@@ -362,6 +365,9 @@ pub(crate) struct HeadSettings {
     /// catalog, so that no runner saves a file for a caller whose `read`,
     /// `grep` and `bash` would refuse to open it.
     pub(crate) saved_outputs: bool,
+    /// Whether the catalog is for a code program. A head's program is offered
+    /// `bash_watch` like a runner head, although its request names no model.
+    pub(crate) program: bool,
 }
 
 impl HeadSettings {
@@ -373,6 +379,7 @@ impl HeadSettings {
             local_secrets: crate::local_secret::setting::enabled(config),
             escape_sandbox: false,
             saved_outputs: true,
+            program: false,
         }
     }
 }
@@ -658,10 +665,10 @@ fn catalog_entry(
     let digest = schema_digest(&schema).expect("embedded schema has a structural digest");
     let mut entry =
         CatalogTool::new(name, digest, semantics, schema).with_version(versions::version(name));
-    let mut modes = vec![cortexkit_role_tool_provider::CallMode::Classic];
-    if name != "bash_watch" {
-        modes.push(cortexkit_role_tool_provider::CallMode::Codemode);
-    }
+    let mut modes = vec![
+        cortexkit_role_tool_provider::CallMode::Classic,
+        cortexkit_role_tool_provider::CallMode::Codemode,
+    ];
     if matches!(
         name,
         "read" | "grep" | "glob" | "search" | "outline" | "zoom" | "callgraph"
@@ -801,6 +808,7 @@ impl HeadSettings {
         local_secrets: false,
         escape_sandbox: false,
         saved_outputs: true,
+        program: false,
     };
 }
 
@@ -950,148 +958,6 @@ pub(super) fn catalog_for_rich_ui_request(
     .map(|rendered| rendered.answer)
 }
 
-/// A prefix used by plugin descriptions and older catalog text, not by the
-/// current catalog's tool names.
-const TOOL_REFERENCE_PREFIX: &str = "aft_";
-
-/// The phrases a description uses to name a tool by its bare name, as
-/// (text before the name, text after it): "the `edit` tool", "the grep tool",
-/// "use `read` for that". A bare name anywhere else is not a tool reference:
-/// `callgraph` is also one of zoom's arguments, and "read" and "edit" are
-/// ordinary words.
-const BARE_TOOL_REFERENCE_FORMS: [(&str, &str); 4] = [
-    ("the `", "` tool"),
-    ("the ", " tool"),
-    ("use `", "`"),
-    ("Use `", "`"),
-];
-
-/// Rewrites every served description for the tool set this catalog serves.
-/// A reference to a served tool takes the name the tool is served under. A
-/// reference to a tool left out of the reply is removed with the smallest stretch
-/// of text that still reads on its own without it: a parenthetical, then a
-/// `;` clause, then a sentence, then the whole line. A model must never be
-/// steered to a tool it was not offered, or by a name it cannot call.
-fn render_tool_references(tools: &mut [CatalogTool]) {
-    let served: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
-    for tool in tools {
-        if let Some(description) = tool.description.as_mut() {
-            *description = if tool.name == "bash" {
-                manifest::render_bash_description(description, &served)
-            } else {
-                resolve_tool_references(description, &served)
-            };
-        }
-    }
-}
-
-/// One reference to an AFT tool: the byte range of its name in the text.
-struct ToolReference {
-    start: usize,
-    end: usize,
-    /// The name the tool is served under, or `None` when this catalog does
-    /// not serve it.
-    served: Option<String>,
-}
-
-/// Whether `at` is at the start of `text` or follows a character other than
-/// an ASCII letter, digit or underscore.
-fn starts_word(text: &str, at: usize) -> bool {
-    text[..at]
-        .chars()
-        .next_back()
-        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
-}
-
-/// Every reference in `text` to a tool AFT defines, in text order: an
-/// plugin spelling or a bare name in one of [`BARE_TOOL_REFERENCE_FORMS`].
-fn tool_references(text: &str, served: &[String]) -> Vec<ToolReference> {
-    let mut found = Vec::new();
-    for (name, _) in METADATA.iter().chain(PRESET_ONLY_METADATA) {
-        for (before, after) in BARE_TOOL_REFERENCE_FORMS {
-            for (at, _) in text.match_indices(&format!("{before}{name}{after}")) {
-                if !starts_word(text, at) {
-                    continue;
-                }
-                let start = at + before.len();
-                found.push(ToolReference {
-                    start,
-                    end: start + name.len(),
-                    served: served
-                        .iter()
-                        .find(|served| {
-                            served.as_str() == *name
-                                || served.strip_prefix(TOOL_REFERENCE_PREFIX) == Some(*name)
-                                || same_tool(served, name)
-                        })
-                        .cloned(),
-                });
-            }
-        }
-    }
-    for (start, _) in text.match_indices("ast_grep_") {
-        if !starts_word(text, start) {
-            continue;
-        }
-        let spelled = &text[start..];
-        for (alias, name) in [
-            ("ast_grep_search", "ast_search"),
-            ("ast_grep_replace", "ast_replace"),
-        ] {
-            if spelled.strip_prefix(alias).is_some_and(|rest| {
-                rest.chars()
-                    .next()
-                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
-            }) {
-                found.push(ToolReference {
-                    start,
-                    end: start + alias.len(),
-                    served: served
-                        .iter()
-                        .find(|served| served.as_str() == name || served.as_str() == alias)
-                        .cloned(),
-                });
-            }
-        }
-    }
-    for (start, _) in text.match_indices(TOOL_REFERENCE_PREFIX) {
-        if !starts_word(text, start) {
-            continue;
-        }
-        let name_start = start + TOOL_REFERENCE_PREFIX.len();
-        let end = text[name_start..]
-            .find(|c: char| !(c.is_ascii_lowercase() || c == '_'))
-            .map_or(text.len(), |len| name_start + len);
-        let name = &text[name_start..end];
-        if !METADATA
-            .iter()
-            .chain(PRESET_ONLY_METADATA)
-            .any(|(known, _)| *known == name)
-        {
-            continue;
-        }
-        let spelled = &text[start..end];
-        found.push(ToolReference {
-            start,
-            end,
-            served: served
-                .iter()
-                .find(|served| {
-                    served.as_str() == name || served.as_str() == spelled || same_tool(served, name)
-                })
-                .cloned(),
-        });
-    }
-    found.sort_by_key(|reference| reference.start);
-    found
-}
-
-/// Whether the served name `served` is the catalog tool `bare` under the name
-/// the plugins register it as (`ast_grep_search` for `ast_search`).
-fn same_tool(served: &str, bare: &str) -> bool {
-    legacy_head_tool_alias(bare) == Some(served)
-}
-
 /// The plugin spelling previously served in a model-aware head catalog.
 fn legacy_head_tool_alias(name: &str) -> Option<&'static str> {
     // The configuration key still names OpenCode 1's slot.
@@ -1099,207 +965,6 @@ fn legacy_head_tool_alias(name: &str) -> Option<&'static str> {
         return None;
     }
     crate::tool_gate::canonical_tool_name(name).filter(|alias| *alias != name)
-}
-
-fn names_absent_tool(text: &str, served: &[String]) -> bool {
-    tool_references(text, served)
-        .iter()
-        .any(|reference| reference.served.is_none())
-}
-
-/// [`render_tool_references`] for one description.
-pub(super) fn resolve_tool_references(text: &str, served: &[String]) -> String {
-    let mut out = String::with_capacity(text.len());
-    // Whether the line before was removed whole; a blank line right after it
-    // goes too when the text already ends in a blank line (or is still empty),
-    // so removing a paragraph leaves one paragraph break, not two.
-    let mut after_removed_line = false;
-    for line in text.split_inclusive('\n') {
-        let (body, newline) = match line.strip_suffix('\n') {
-            Some(body) => (body, "\n"),
-            None => (line, ""),
-        };
-        if after_removed_line && body.trim().is_empty() && (out.is_empty() || out.ends_with("\n\n"))
-        {
-            continue;
-        }
-        after_removed_line = false;
-        if !names_absent_tool(body, served) {
-            out.push_str(&rename_served_tools(body, served));
-            out.push_str(newline);
-            continue;
-        }
-        let kept = drop_absent_sentences(body, served);
-        let kept = kept.trim_end();
-        // A line left with only its indentation or list marker goes whole.
-        if kept
-            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '*' | '•'))
-            .is_empty()
-        {
-            after_removed_line = true;
-            continue;
-        }
-        out.push_str(&rename_served_tools(kept, served));
-        out.push_str(newline);
-    }
-    // A removed last line leaves the line break (or blank line) before it.
-    if after_removed_line {
-        let kept = out.trim_end_matches('\n').len();
-        out.truncate(kept);
-        if text.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    out
-}
-
-/// `line` without the sentences, clauses or parentheticals that name a tool
-/// this catalog does not serve. A sentence ends at ". ".
-fn drop_absent_sentences(line: &str, served: &[String]) -> String {
-    let mut sentences = Vec::new();
-    let mut start = 0;
-    for (at, separator) in line.match_indices(". ") {
-        sentences.push(&line[start..at + separator.len()]);
-        start = at + separator.len();
-    }
-    if start < line.len() {
-        sentences.push(&line[start..]);
-    }
-    let mut out = String::with_capacity(line.len());
-    for sentence in sentences {
-        if !names_absent_tool(sentence, served) {
-            out.push_str(sentence);
-            continue;
-        }
-        // The patch warning depends on the first clause to say what an edit
-        // result may omit. Drop both clauses when inspect is not served.
-        if sentence.trim() == "Call `aft_inspect` after a batch of edits to check diagnostics; don't assume an edit result includes them." {
-            continue;
-        }
-        let sentence = drop_absent_parentheticals(sentence, served);
-        let sentence = drop_absent_dash_lead(&sentence, served);
-        if !names_absent_tool(&sentence, served) {
-            out.push_str(&sentence);
-        } else if let Some(kept) = drop_absent_clauses(&sentence, served) {
-            out.push_str(&kept);
-        }
-    }
-    out
-}
-
-/// `sentence` without its lead when only the part before its first " — "
-/// names an absent tool: "To overwrite a file, use the `write` tool — `edit`
-/// requires an explicit mode." keeps what follows the dash. An absent tool
-/// after the dash removes nothing here, because the lead may depend on it
-/// ("STOP — use the grep tool instead.").
-fn drop_absent_dash_lead(sentence: &str, served: &[String]) -> String {
-    let Some(at) = sentence.find(" — ") else {
-        return sentence.to_string();
-    };
-    let (lead, tail) = (&sentence[..at], &sentence[at + " — ".len()..]);
-    if !names_absent_tool(lead, served) || names_absent_tool(tail, served) {
-        return sentence.to_string();
-    }
-    let indent = &lead[..lead.len() - lead.trim_start().len()];
-    let mut tail = tail.to_string();
-    if let Some(first) = tail.chars().next() {
-        if first.is_ascii_lowercase() && !tail.starts_with(TOOL_REFERENCE_PREFIX) {
-            tail.replace_range(..1, &first.to_ascii_uppercase().to_string());
-        }
-    }
-    format!("{indent}{tail}")
-}
-
-/// `sentence` without each parenthetical that names an absent tool, and the
-/// space before it.
-fn drop_absent_parentheticals(sentence: &str, served: &[String]) -> String {
-    let mut sentence = sentence.to_string();
-    loop {
-        let Some(reference) = tool_references(&sentence, served)
-            .into_iter()
-            .find(|reference| reference.served.is_none())
-        else {
-            return sentence;
-        };
-        let open = sentence[..reference.start].rfind('(');
-        let close = sentence[reference.end..]
-            .find(')')
-            .map(|at| reference.end + at);
-        let (Some(open), Some(close)) = (open, close) else {
-            return sentence;
-        };
-        if sentence[open..reference.start].contains(')')
-            || sentence[reference.end..close].contains('(')
-        {
-            return sentence;
-        }
-        let from = if sentence[..open].ends_with(' ') {
-            open - 1
-        } else {
-            open
-        };
-        sentence.replace_range(from..=close, "");
-    }
-}
-
-/// `sentence` without its `;` clauses that name an absent tool, keeping the
-/// sentence's own ending; `None` when no clause is left.
-fn drop_absent_clauses(sentence: &str, served: &[String]) -> Option<String> {
-    let body = sentence.trim_end_matches(['.', ' ']);
-    let ending = &sentence[body.len()..];
-    let indent = &body[..body.len() - body.trim_start().len()];
-    let clauses: Vec<&str> = body.trim_start().split("; ").collect();
-    let kept: Vec<&str> = clauses
-        .iter()
-        .copied()
-        .filter(|clause| !names_absent_tool(clause, served))
-        .collect();
-    if kept.is_empty() {
-        return None;
-    }
-    let mut joined = kept.join("; ");
-    // The sentence now starts at what was a later clause. Capitalize it,
-    // unless it starts with a tool name, which keeps its own spelling.
-    if names_absent_tool(clauses[0], served) && !joined.starts_with(TOOL_REFERENCE_PREFIX) {
-        if let Some(first) = joined.chars().next() {
-            if first.is_ascii_lowercase() {
-                joined.replace_range(..1, &first.to_ascii_uppercase().to_string());
-            }
-        }
-    }
-    Some(format!("{indent}{joined}{ending}"))
-}
-
-/// `text` with each reference to a served tool spelled as it is served.
-fn rename_served_tools(text: &str, served: &[String]) -> String {
-    render_tool_reference_names(text, tool_references(text, served))
-}
-
-fn render_tool_reference_names(text: &str, references: Vec<ToolReference>) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
-    for reference in references {
-        if let Some(name) = reference.served {
-            let before = &text[copied..reference.start];
-            // "an aft_safety checkpoint" becomes "a safety checkpoint".
-            let article = before
-                .strip_suffix("an ")
-                .or_else(|| before.strip_suffix("An "))
-                .filter(|rest| rest.is_empty() || rest.ends_with(' '));
-            match article {
-                Some(rest) if !name.starts_with(['a', 'e', 'i', 'o', 'u']) => {
-                    out.push_str(rest);
-                    out.push_str(&before[rest.len()..rest.len() + 1]);
-                    out.push(' ');
-                }
-                _ => out.push_str(before),
-            }
-            out.push_str(&name);
-            copied = reference.end;
-        }
-    }
-    out.push_str(&text[copied..]);
-    out
 }
 
 #[derive(Clone, Copy)]
@@ -1469,7 +1134,7 @@ fn render_catalog_answer(
     }
     // Only model-aware heads follow OpenCode's shell and edit settings.
     let runner_head = model.filter(|_| preset == CatalogPreset::Head);
-    if runner_head.is_some() {
+    if runner_head.is_some() || (options.head.program && preset == CatalogPreset::Head) {
         // As in the worker preset, `bash_watch` waits on the task ids `bash`
         // hands back, so it sits beside `bash_status` and is served only where
         // its own disable key and `bash` both leave it reachable.
@@ -1490,12 +1155,14 @@ fn render_catalog_answer(
     if request.preset.is_none() {
         answer = answer.with_presets(CatalogPreset::ALL.map(CatalogPreset::name));
     }
+    let mut worker_watch = false;
     if options.rich_ui {
         // Head catalogs normally omit the worker-only watch tool. A UI may
         // observe an existing task without gaining permission to start one.
         if preset == CatalogPreset::Head
             && !answer.tools.iter().any(|tool| tool.name == "bash_watch")
         {
+            worker_watch = true;
             answer.tools.extend(
                 tools_for_session(
                     CatalogPreset::Worker,
@@ -1612,26 +1279,40 @@ fn render_catalog_answer(
     } else {
         None
     };
-    render_tool_references(&mut answer.tools);
-    let tool_names = |tools: &[CatalogTool]| {
-        tools
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect::<Vec<_>>()
-    };
-    if let Some(text_override) = text_override {
-        let visible = tool_names(&answer.tools);
-        text_override.replace_tool_text(&mut answer.tools, &visible, legacy_name);
+    description_parts::CatalogDescriptions {
+        preset,
+        runon,
+        revision_reads,
+        local_secrets: options.head.local_secrets,
+        confined: options.confined,
+        hashline: hashline_enabled,
+        worker_watch,
     }
+    .render(&mut answer.tools);
     let selects_tools = request.params.contains_key("tools");
     if selects_tools && !select_before_text {
         narrowed |= select(&mut answer.tools)?;
     }
-    let served_names = text_override.map(|_| tool_names(&answer.tools));
+    let served_names = text_override.map(|_| {
+        answer
+            .tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>()
+    });
+    let served = served_names
+        .as_ref()
+        .map(|names| names.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut references = served
+        .as_deref()
+        .map(text_overrides::OverrideReferences::new);
+    if let (Some(text_override), Some(references)) = (text_override, references.as_mut()) {
+        text_override.replace_tool_text(&mut answer.tools, references, legacy_name);
+    }
     if selects_tools {
         let mut guides = catalog_guides::for_tools(&answer.tools, hashline_enabled);
-        if let (Some(selected), Some(served)) = (selection, &served_names) {
-            selected.replace_guides(&mut guides, served)?;
+        if let (Some(selected), Some(references)) = (selection, references.as_mut()) {
+            selected.replace_guides(&mut guides, references);
         }
         if options.confined {
             guides
@@ -1667,19 +1348,7 @@ fn render_catalog_answer(
                 .find(|served| **served == name)
                 .map(|name| name.to_string())
         };
-        let system_text = text_override
-            .zip(served_names.as_ref())
-            .map(|(text, served)| {
-                text.system_text
-                    .iter()
-                    .map(|(section, replacement)| {
-                        (
-                            section.clone(),
-                            resolve_tool_references(replacement, served),
-                        )
-                    })
-                    .collect()
-            });
+        let system_text = text_override.map(|text| &text.system_text);
         let mut text = guidance::render_with_overrides(
             preset,
             request.facts.as_ref(),
@@ -1690,10 +1359,18 @@ fn render_catalog_answer(
             } else {
                 hashline_tags.as_deref()
             },
-            system_text.as_ref(),
+            system_text,
         );
         if options.confined {
             confined::trim(&mut text);
+        }
+        if let (Some(system_text), Some(references)) = (system_text, references.as_mut()) {
+            for replacement in system_text
+                .values()
+                .filter(|replacement| text.contains(*replacement))
+            {
+                references.observe(replacement);
+            }
         }
         // The item digest is the SHA-256 hex of the exact UTF-8 text returned,
         // so a runner can check the text against it from this reply alone. The
@@ -1707,6 +1384,9 @@ fn render_catalog_answer(
             .with_tool_names(names.iter().copied());
         rendered.composition_digest = composition;
         answer.system_text = Some(rendered);
+    }
+    if let (Some(selected), Some(references)) = (selection, references) {
+        references.warn(selected);
     }
     Ok((answer, registration, omitted))
 }
@@ -2262,7 +1942,8 @@ enum Custody {
         /// The scope's owner named no carrier and is treated as the carrier;
         /// finding no record of its own is then a refusal, not `unknown_call`.
         owner_as_carrier: bool,
-        waiter_digest: Option<String>,
+        /// A call under this key that still waits for its turn in its step.
+        waiter: Option<super::step_order::LedgerCall>,
     },
     Late(LateCustody),
 }
@@ -2323,7 +2004,7 @@ fn custody_request(
                     call_key: arguments.call_key,
                 },
                 owner_as_carrier,
-                waiter_digest: None,
+                waiter: None,
             })
         }
         _ => late_custody_request(op, arguments()).map(Custody::Late),
@@ -2454,7 +2135,7 @@ fn run_custody(
         Custody::Withdraw {
             key,
             owner_as_carrier,
-            waiter_digest,
+            waiter,
         } => {
             let found = {
                 let conn = db
@@ -2466,7 +2147,10 @@ fn run_custody(
                     stamp,
                     now,
                     ROLE_REPLY_BODY_LIMIT,
-                    waiter_digest.as_deref(),
+                    waiter.as_ref().map(|call| ledger::WaitingCall {
+                        digest: &call.digest,
+                        scope: call.scope.as_ref(),
+                    }),
                 )
                 .map_err(|error| unavailable(error.to_string()))?;
                 *new_step_record = inserted;
@@ -3410,26 +3094,22 @@ impl LedgerEdge {
         };
         let custodian = route_principal(&identity);
         let stamp = identity.scope.as_ref().map(ledger_scope);
-        let claims = match &mut custody {
-            Custody::Withdraw {
-                key, waiter_digest, ..
-            } if !self.has_live_key(key, None, &metrics.step_order) => {
-                let pending = metrics
+        let mut claims = Vec::new();
+        if let Custody::Withdraw { key, waiter, .. } = &mut custody {
+            if !self.has_live_key(key, None, &metrics.step_order) {
+                claims = metrics
                     .step_order
                     .withdraw(key, &identity.root, stamp.as_ref());
-                *waiter_digest = pending.first().map(|call| call.digest.clone());
-                pending
+                // A waiting call that this route may not withdraw stays in the
+                // gate and still runs. The ledger job is told of it, so that it
+                // refuses the withdrawal instead of answering `unknown_call`.
+                *waiter = claims
+                    .first()
+                    .map(|claim| claim.call.clone())
+                    .or_else(|| metrics.step_order.waiting_call(key, &identity.root));
             }
-            _ => Vec::new(),
-        };
-        let effect = match &custody {
-            Custody::Withdraw {
-                key,
-                waiter_digest: Some(digest),
-                ..
-            } => Some((key.clone(), digest.clone())),
-            _ => None,
-        };
+        }
+        let effect = claims.first().map(|claim| claim.call.clone());
         // A retransmission of the withdrawal must queue behind the durable
         // claim, on the same ledger lane as a retransmission of the tool. Any
         // other withdrawal may kill a running task, which is no ledger work.
@@ -3473,9 +3153,11 @@ impl LedgerEdge {
         let custody_root = identity.root.clone();
         // Keep the frame charges until this task has answered custody. Any
         // attachments that need replay keep their charge in the ready queue.
-        let mut completion = effect
-            .as_ref()
-            .map(|(key, _)| metrics.step_order.custody_completion(&custody_root, key));
+        let mut completion = effect.as_ref().map(|call| {
+            metrics
+                .step_order
+                .custody_completion(&custody_root, &call.key)
+        });
         tokio::spawn(async move {
             let response = await_executor_response(rx, op.clone()).await;
             let (result, new_step_record) = result_rx.await.unwrap_or_else(|_| {
@@ -3503,11 +3185,16 @@ impl LedgerEdge {
             };
             match result {
                 Ok(reply) => {
-                    if let Some((key, digest)) = effect {
+                    if let Some(recorded) = effect {
                         for claim in claims {
-                            if new_step_record && claim.digest == digest {
-                                let frame =
-                                    step_order::not_started(&claim.request, &key, "withdrawn");
+                            // The new row stands for one call. A claim with other
+                            // content or another epoch gets the row's refusal.
+                            if new_step_record && claim.call == recorded {
+                                let frame = step_order::not_started(
+                                    &claim.request,
+                                    &recorded.key,
+                                    "withdrawn",
+                                );
                                 let _ = send_reliable_writer_frame(
                                     &writer,
                                     &metrics,
@@ -3516,8 +3203,9 @@ impl LedgerEdge {
                                 )
                                 .await;
                             } else {
-                                // A row won admission before the withdrawal transaction.
-                                // Replay that row normally, including digest and scope checks.
+                                // Another call owns the row, or one won admission before
+                                // the withdrawal transaction. Replay that row normally,
+                                // including digest and scope checks.
                                 completion
                                     .as_mut()
                                     .expect("step custody completion")
@@ -4146,13 +3834,20 @@ impl LedgerEdge {
                         // The shell still owns the durable result. For a call
                         // that already got a held reply, its task write must
                         // still settle the ledger, but no frame goes out again.
+                        // A call that is answered here is told that a notice
+                        // follows, so that is saved before the reply leaves.
+                        let notice_session = outgoing
+                            .bash_drain_notice_session
+                            .take()
+                            .filter(|_| !already_detached);
                         let ticket = order.reserve(route);
                         let rx = executor.submit_async(
                             root,
                             Lane::Mutating,
                             "ledger-detach".into(),
                             Box::new(move |ctx| {
-                                let (saved, task) = detach_shell_row(ctx, &key);
+                                let (saved, task) =
+                                    detach_shell_row(ctx, &key, notice_session.as_deref());
                                 Response::success(
                                     "ledger-detach",
                                     json!({"saved": saved, "task": task}),
@@ -4364,9 +4059,14 @@ fn publish_call_display(
     }
 }
 
+/// Leave the call's result to its task. `notice_session` is the session whose
+/// reply promises a completion notice: the command then becomes a background
+/// task here, because AFT may stop as soon as the reply is out, and a task
+/// saved as foreground owes nobody a notice after the restart.
 fn detach_shell_row(
     ctx: &crate::context::AppContext,
     key: &crate::db::call_ledger::Key,
+    notice_session: Option<&str>,
 ) -> (bool, Option<String>) {
     let (saved, task) = ctx.db().and_then(|db| {
         let conn = db.lock().ok()?;
@@ -4384,6 +4084,11 @@ fn detach_shell_row(
         Some((saved, task))
     }).unwrap_or_default();
     if let Some(task) = task.as_deref() {
+        if let Some(session) = notice_session.filter(|_| saved) {
+            if let Err(error) = ctx.bash_background().promote(task, session) {
+                log::warn!("completion notice of detached task {task} was not saved: {error}");
+            }
+        }
         ctx.bash_background()
             .capture_display_reply(&json!({"task_id":task,"status":"running"}));
         super::rich_ui::display::reply(key, true, false, Some("running"));
@@ -4581,7 +4286,11 @@ fn admit_as(
     if native_completion_ack(&call.name) {
         return Ok(());
     }
-    admit_arguments_for(call, role, true, hashline_route)
+    let settled = clear_meaning::settled(call, &call.name)?;
+    let (call, ignored) = settled
+        .as_ref()
+        .map_or((call, &[][..]), |(call, ignored)| (call, &ignored[..]));
+    admit_arguments_for(call, role, true, hashline_route, ignored)
 }
 
 /// Role admission is separate from served-argument validation because carrier
@@ -4637,7 +4346,7 @@ pub(super) fn admit_arguments(
     role: CallerRole,
     check_pin: bool,
 ) -> Result<(), ErrorBody> {
-    admit_arguments_for(call, role, check_pin, false)
+    admit_arguments_for(call, role, check_pin, false, &[])
 }
 
 /// [`admit_arguments`] for a route whose head catalog may have served the
@@ -4648,11 +4357,14 @@ pub(super) fn admit_arguments(
 /// with a `patch`, and the standard arm otherwise. The call is decoded with
 /// the recorded grammar when it runs (see `run_tool_call::prepare_tool_call`),
 /// which refuses the other arm.
+///
+/// `ignored` names the arguments that were already taken out of `call`.
 fn admit_arguments_for(
     call: &cortexkit_role_tool_provider::call::ToolCallRequest,
     role: CallerRole,
     check_pin: bool,
     hashline_route: bool,
+    ignored: &[String],
 ) -> Result<(), ErrorBody> {
     let hashline_edit = hashline_route
         && role == CallerRole::Head
@@ -4719,6 +4431,11 @@ fn admit_arguments_for(
         if properties[key].get("x-ck-audience").and_then(Value::as_str) == Some("host") {
             return Err(errors::invalid_request(key, "host-only argument"));
         }
+    }
+    if let Some(refusal) =
+        clear_meaning::missing_beside_unknown(&call.name, ignored, arguments, &tool.input_schema)
+    {
+        return Err(refusal);
     }
     prepare_admission();
     let validator = served
@@ -4920,7 +4637,11 @@ mod tests {
                 check_modes(&tool).unwrap();
                 assert!(serves_call_mode(&tool, &CallMode::Classic));
                 if tool.name == "bash_watch" {
-                    assert_eq!(tool.modes, Some(vec![CallMode::Classic]));
+                    // The head list above has no `bash_watch` to compare with.
+                    assert_eq!(
+                        tool.modes,
+                        Some(vec![CallMode::Classic, CallMode::Codemode])
+                    );
                 } else {
                     assert_eq!(
                         tool.modes,
@@ -5034,9 +4755,12 @@ mod tests {
     }
 
     #[test]
-    fn admission_refuses_arguments_outside_served_schema() {
+    fn admission_refuses_unknown_arguments_of_a_tool_that_changes_files() {
         let error = admit_plain(
-            &call("grep", json!({"pattern":"x", "not_served": true})),
+            &call(
+                "write",
+                json!({"path":"a.txt", "content":"x", "not_served": true}),
+            ),
             &[],
             true,
             "session",
@@ -5049,24 +4773,106 @@ mod tests {
 
     #[test]
     fn schema_argument_refusal_names_key_and_offers_served_spellings() {
-        for (arguments, field, message) in [
+        for (tool, arguments, field, message) in [
+            // With `extend_timeout` the status call moves a command's limit.
             (
-                json!({"stdoutOffset":0, "taskId":"bash-c1dd0f5b95c50e46"}),
-                "stdoutOffset",
-                "Argument \"stdoutOffset\" is not in the served schema; use \"outputOffset\".",
-            ),
-            (
-                json!({"compressed":false, "outputOffset":0, "taskId":"bash-dcad1ef2841853fa"}),
+                "bash_status",
+                json!({"compressed":false, "extend_timeout":1000, "taskId":"bash-dcad1ef2841853fa"}),
                 "compressed",
                 "Argument \"compressed\" is not in the served schema. Served arguments: extend_timeout, outputMode, outputOffset, stderrOffset, taskId.",
             ),
+            // Without its pattern the call can't run, so the unknown argument
+            // isn't ignored.
+            (
+                "grep",
+                json!({"query":"x"}),
+                "query",
+                "Argument \"query\" is not in the served schema. Served arguments: include, offset, path, pattern.",
+            ),
+            // Dropping a misspelled `path` would search the whole project.
+            (
+                "grep",
+                json!({"pattern":"x", " path":"src"}),
+                " path",
+                "Argument \" path\" is not in the served schema. Served arguments: include, offset, path, pattern.",
+            ),
         ] {
             let error =
-                admit_plain(&call("bash_status", arguments), &[], true, "session", true)
-                    .unwrap_err();
+                admit_plain(&call(tool, arguments), &[], true, "session", true).unwrap_err();
             assert_eq!(error.code, errors::INVALID_REQUEST);
             assert_eq!(error.message, message);
             assert_eq!(error.detail, Some(json!({"field":field})));
+        }
+    }
+
+    #[test]
+    fn reading_calls_are_admitted_with_unknown_and_sister_arguments() {
+        for (tool, sent, runs, ignored) in [
+            (
+                "grep",
+                json!({"pattern":"x", "limit":5, "raw_text":true}),
+                json!({"pattern":"x"}),
+                &["limit", "raw_text"][..],
+            ),
+            (
+                "outline",
+                json!({"path":"src"}),
+                json!({"target":"src"}),
+                &[],
+            ),
+            (
+                "search",
+                json!({"query":"x", "limit":5, "include":"*.rs"}),
+                json!({"query":"x", "topK":5}),
+                &["include"],
+            ),
+            (
+                "bash_status",
+                json!({"taskId":"bash-c1dd0f5b95c50e46", "stdoutOffset":0, "extend_timeout":1000}),
+                json!({"taskId":"bash-c1dd0f5b95c50e46", "outputOffset":0, "extend_timeout":1000}),
+                &[],
+            ),
+        ] {
+            admit_plain(&call(tool, sent.clone()), &[], true, "session", true).unwrap();
+            let mut settled = sent;
+            let names = settle_arguments(tool, &mut settled).unwrap();
+            assert_eq!(
+                (settled, &names[..]),
+                (
+                    runs,
+                    &ignored
+                        .iter()
+                        .map(|name| name.to_string())
+                        .collect::<Vec<_>>()[..]
+                )
+            );
+        }
+        let both = call("search", json!({"query":"x", "limit":5, "topK":6}));
+        let refused = admit_plain(&both, &[], true, "session", true).unwrap_err();
+        assert_eq!(refused.code, errors::INVALID_REQUEST);
+    }
+
+    /// The commands' own lists decide on routes without admission, so an
+    /// argument missing there would be dropped from a plugin's or MCP's call.
+    #[test]
+    fn every_served_argument_of_a_reading_tool_is_one_its_command_takes() {
+        use crate::subc_translate::clear_meaning::{call_only_reads, command_takes};
+        let mut reading = Vec::new();
+        for tool in versions::current_pin_tools() {
+            if !call_only_reads(&tool.name, &json!({})) {
+                continue;
+            }
+            reading.push(tool.name.as_str());
+            for argument in tool.input_schema["properties"].as_object().unwrap().keys() {
+                assert!(
+                    command_takes(&tool.name, argument),
+                    "{}: {argument}",
+                    tool.name
+                );
+            }
+        }
+        for tool in READER_TOOLS {
+            assert!(reading.contains(tool), "{tool}");
         }
     }
 
@@ -5979,6 +5785,7 @@ mod tests {
             local_secrets: flag("local_secrets", defaults.local_secrets),
             escape_sandbox: flag("escape_sandbox", defaults.escape_sandbox),
             saved_outputs: flag("saved_outputs", defaults.saved_outputs),
+            program: flag("program", defaults.program),
         }
     }
 
@@ -6047,7 +5854,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .filter_map(|tool| tool["name"].as_str())
-                .any(|name| name == "bash" || super::same_tool(name, "bash"));
+                .any(|name| name == "bash");
             let is_worker = fixture["request"]["preset"].as_str() == Some("worker");
             assert_eq!(
                 text.contains(super::guidance::MACOS_PS_NOTE),
@@ -6517,9 +6324,12 @@ mod tests {
         let mut unresolved = Vec::new();
         for tool in reply["tools"].as_array().unwrap() {
             let text = tool["description"].as_str().unwrap_or_default();
-            for reference in tool_references(text, &[]) {
-                let spelled = &text[reference.start..reference.end];
-                if !served.iter().any(|name| name == spelled) {
+            for spelled in text_overrides::explicit_tool_names(text) {
+                // A code span can name a parameter rather than a tool, such as
+                // `callgraph` in zoom's description.
+                if tool["input_schema"]["properties"].get(spelled).is_none()
+                    && !served.iter().any(|name| name == spelled)
+                {
                     unresolved.push(format!("{}: {spelled}", tool["name"]));
                 }
             }
@@ -6664,10 +6474,76 @@ mod tests {
         }
     }
 
-    /// Descriptions also name tools by their bare name, in two reference
-    /// forms: "the `edit` tool" / "the grep tool", and "use `read`". A
-    /// session that disabled `edit` but kept `write` must not be told to use
-    /// the `edit` tool; a call to it would be refused.
+    #[test]
+    fn stock_descriptions_are_well_formed_with_each_tool_missing() {
+        for request in [
+            preset_request("head"),
+            preset_request("worker"),
+            preset_request("reader"),
+            model_request("head", "gpt-5.5"),
+            model_request("head", "claude-opus-5-5"),
+        ] {
+            let full = catalog(request.clone(), &[], true).unwrap();
+            let offered = names(&full);
+            for dropped in &offered {
+                let selected: Vec<_> = offered.iter().filter(|name| *name != dropped).collect();
+                let mut request = request.clone();
+                request["params"]["tools"] = json!(selected);
+                request["params"]["direct"] = json!(selected);
+                let reply = catalog(request, &[], true).unwrap();
+                assert!(
+                    unresolved_references(&reply).is_empty(),
+                    "without {dropped}: {:?}",
+                    unresolved_references(&reply)
+                );
+                for name in selected {
+                    let entry = tool(&reply, name);
+                    assert_eq!(entry["schema_digest"], tool(&full, name)["schema_digest"]);
+                    assert!(entry.get(description_parts::FIELD).is_none());
+                    assert!(entry["input_schema"]
+                        .get(description_parts::FIELD)
+                        .is_none());
+                    let text = entry["description"].as_str().unwrap();
+                    let mut code = false;
+                    for line in text.lines() {
+                        if line.starts_with("```") {
+                            code = !code;
+                            continue;
+                        }
+                        if code {
+                            continue;
+                        }
+                        assert!(
+                            !line.trim_start().contains("  "),
+                            "{name} without {dropped}: {line}"
+                        );
+                        assert!(
+                            line.split('`')
+                                .step_by(2)
+                                .all(|prose| !prose.contains("()")),
+                            "{name} without {dropped}: {line}"
+                        );
+                        let without_abbreviations = line.replace("e.g. ", "e.g.");
+                        for sentence in without_abbreviations.split(". ") {
+                            let word = sentence
+                                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                .next()
+                                .unwrap();
+                            // `pty: true` is a literal option, not prose. Tool names
+                            // also keep their registered case at a sentence start.
+                            assert!(
+                                !word.starts_with(|c: char| c.is_ascii_lowercase())
+                                    || sentence.starts_with("pty: true ")
+                                    || (word != dropped && offered.iter().any(|name| name == word)),
+                                "{name} without {dropped}: {sentence}",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn bare_tool_references_follow_the_served_set() {
         const WRITE_ADVICE: &str =
@@ -6691,65 +6567,10 @@ mod tests {
         let reply = catalog(json!({}), &[], true).unwrap();
         assert!(description(&reply, "write").contains(WRITE_ADVICE));
         assert!(description(&reply, "grep").contains("use `read` for that"));
-        // A backticked tool name that is not in a reference form is an
-        // argument, not a tool: zoom's `callgraph` stays with callgraph off.
+        // The zoom parameter `callgraph` stays when the tool is turned off.
         let reply = catalog(json!({}), &["aft_callgraph".into()], true).unwrap();
         assert!(description(&reply, "zoom")
             .contains("Top-level `contextLines` and `callgraph` apply to every entry"));
-    }
-
-    #[test]
-    fn absent_tool_references_drop_the_smallest_readable_unit() {
-        let served = ["zoom".to_string(), "outline".to_string()];
-        let cases = [
-            // A parenthetical goes with the space before it.
-            (
-                "Existing files are backed up (undo via aft_safety). Then more.",
-                "Existing files are backed up. Then more.",
-            ),
-            // A `;` clause goes; a sentence that starts later is capitalized.
-            (
-                "prefer aft_search here; use aft_outline there.",
-                "Use outline there.",
-            ),
-            (
-                "aft_zoom gives calls-out; use aft_callgraph for callers.",
-                "zoom gives calls-out.",
-            ),
-            // A sentence with no clause left goes, and so does a line left
-            // empty, without leaving a run of blank lines.
-            (
-                "First.\n\nCall `aft_inspect` afterward.\n\nLast.",
-                "First.\n\nLast.",
-            ),
-            (
-                "- Keep\n- Backs up (via aft_safety undo)\n",
-                "- Keep\n- Backs up\n",
-            ),
-            ("- Keep\n- Use aft_inspect\n", "- Keep\n"),
-            // `aft_` before a name AFT does not define is plain text.
-            ("See aft_unknown_tool.", "See aft_unknown_tool."),
-            // The article follows the served name.
-            (
-                "Consider an aft_zoom pass, then an aft_outline.",
-                "Consider a zoom pass, then an outline.",
-            ),
-            // Bare names count only in their reference forms.
-            (
-                "Rewrite it; for edits, use the `edit` tool. Pass `edit` or `callgraph` as text.",
-                "Rewrite it. Pass `edit` or `callgraph` as text.",
-            ),
-            ("Lines only (use `read` for that).", "Lines only."),
-            ("STOP — use the grep tool instead. Next.", "Next."),
-            // An absent tool before a dash drops only the lead.
-            (
-                "To overwrite, use the `write` tool — `zoom` needs a mode. Next.",
-                "`zoom` needs a mode. Next.",
-            ),
-        ];
-        for (text, expected) in cases {
-            assert_eq!(resolve_tool_references(text, &served), expected, "{text}");
-        }
     }
 
     /// The catalog advertises `path` for read, write and edit, but a session
@@ -6820,7 +6641,10 @@ mod tests {
         }
         // Other tools take no `filePath`.
         let error = admit_plain(
-            &call("grep", json!({"pattern": "x", "filePath": "src"})),
+            &call(
+                "move",
+                json!({"path": "a", "destination": "b", "filePath": "src"}),
+            ),
             &[],
             true,
             "session",
@@ -7766,20 +7590,22 @@ mod tests {
             assert_eq!(error.code, errors::INVALID_REQUEST);
             assert_eq!(errors::invalid_request_field(&error), Some("preset"));
         }
-        // Arguments never carry the role: admission refuses them as unserved.
+        // Arguments never carry the role: a tool that changes something refuses
+        // them as unserved, and one that only reads runs without them.
+        let safety = call("safety", json!({"op":"list", "preset":"worker"}));
         assert_eq!(
             errors::invalid_request_field(
-                &admit_plain(
-                    &call("grep", json!({"pattern":"x", "preset": "worker"})),
-                    &[],
-                    true,
-                    "session",
-                    true
-                )
-                .unwrap_err()
+                &admit_plain(&safety, &[], true, "session", true).unwrap_err()
             ),
             Some("preset")
         );
+        let mut grep = call("grep", json!({"pattern":"x", "preset":"worker"}));
+        assert_eq!(
+            admit(&grep, false, &[], true, "session", true).unwrap(),
+            CallerRole::Head
+        );
+        settle_arguments("grep", &mut grep.arguments).unwrap();
+        assert_eq!(grep.arguments, json!({"pattern":"x"}));
         // Through admission, the call's own `preset` member decides.
         let with_preset = |preset: Option<&str>| {
             let mut request = call("safety", json!({"op":"list"}));
@@ -12297,26 +12123,38 @@ pub(in crate::subc) mod route_tests {
     }
 
     #[tokio::test]
-    async fn v1_zoom_alias_with_unknown_field_keeps_refusal() {
+    async fn v1_reading_call_runs_without_its_unknown_arguments_and_names_them() {
         let _guard = EXCHANGE_LOCK.lock().await;
         ACTIONS.store(0, Ordering::SeqCst);
-        let reply = exchange(
-            json!({"name":"zoom", "arguments":{
-                "bogus":true,"path":"module.ts","symbols":"parse"
-            }}),
-            RouteRole::ToolProviderV1,
-            "session",
-            vec![],
-        )
-        .await;
-        assert_eq!(reply.header.ty, FrameType::Error);
-        let error = error_body(&reply);
-        assert_eq!(error.code, errors::INVALID_REQUEST);
-        assert_eq!(error.detail, Some(json!({"field":"bogus"})));
-        assert!(error
-            .message
-            .starts_with("Argument \"bogus\" is not in the served schema."));
-        assert_eq!(ACTIONS.load(Ordering::SeqCst), 0);
+        for (name, arguments, line) in [
+            (
+                "zoom",
+                json!({"bogus":true,"path":"module.ts","symbols":"parse"}),
+                "Ignored: `bogus` isn't an argument of zoom.",
+            ),
+            // `case_sensitive` is for AFT's own hosts, so a runner's call must
+            // not reach the command with it.
+            (
+                "grep",
+                json!({"pattern":"x","case_sensitive":false}),
+                "Ignored: `case_sensitive` isn't an argument of grep.",
+            ),
+        ] {
+            let reply = exchange(
+                json!({"name":name, "arguments":arguments}),
+                RouteRole::ToolProviderV1,
+                "session",
+                vec![],
+            )
+            .await;
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+            let text = body["content"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with(line), "{text}");
+        }
+        assert_eq!(ACTIONS.load(Ordering::SeqCst), 2);
+        let last = LAST_DISPATCH.lock().unwrap().take().unwrap();
+        assert_eq!(last["params"]["case_sensitive"], true, "{last}");
     }
 
     #[tokio::test]

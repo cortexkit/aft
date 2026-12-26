@@ -1007,7 +1007,7 @@ pub struct SearchResult {
     pub report: SearchReport,
 }
 
-crate::heap_bytes_none!(UnitRef, PackedMember);
+crate::heap_bytes_none!(UnitRef, Member, PackedMember);
 crate::heap_bytes_of_fields!(SharedVectorIndex {
     token,
     model,

@@ -19,7 +19,7 @@ fn a_line_page_stops_at_the_file_read_byte_and_line_bounds() {
     assert!(content
         .ends_with("... (output truncated at 50KB, use start_line/end_line to read sections)\n"));
     let completion = complete(
-        canonical,
+        &canonical,
         page.clone(),
         Vec::new(),
         DocumentSource::Fetched(&GithubDocument::default()),

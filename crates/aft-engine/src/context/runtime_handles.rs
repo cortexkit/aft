@@ -1,5 +1,6 @@
 use super::*;
 use aft_base::settings_approval::SettingsApproval;
+use aft_base::settings_notes::Outlet;
 
 #[derive(Default)]
 pub(super) struct WatcherGap {
@@ -16,9 +17,19 @@ pub(super) struct WatcherGap {
 pub(super) struct SubcConnection {
     file: parking_lot::RwLock<Option<PathBuf>>,
     settings_approval: parking_lot::RwLock<Option<Arc<dyn SettingsApproval>>>,
+    settings_notes: parking_lot::RwLock<Option<Arc<dyn Outlet>>>,
+    ignored_project_settings: parking_lot::Mutex<HashSet<PathBuf>>,
 }
 
 impl App {
+    /// Keep the notice claimed even when a project actor is released and rebound.
+    pub fn claim_ignored_project_settings_notice(&self, root: &Path) -> bool {
+        self.subc_connection
+            .ignored_project_settings
+            .lock()
+            .insert(root.to_path_buf())
+    }
+
     /// Set by the module connection for as long as it lasts.
     #[doc(hidden)]
     pub fn set_settings_approval(&self, approval: Option<Arc<dyn SettingsApproval>>) {
@@ -30,6 +41,20 @@ impl App {
     #[doc(hidden)]
     pub fn settings_approval(&self) -> Option<Arc<dyn SettingsApproval>> {
         self.subc_connection.settings_approval.read().clone()
+    }
+
+    /// Set by the module connection for as long as it lasts, if the service
+    /// takes notes about who changed a settings file.
+    #[doc(hidden)]
+    pub fn set_settings_notes(&self, outlet: Option<Arc<dyn Outlet>>) {
+        *self.subc_connection.settings_notes.write() = outlet;
+    }
+
+    /// Where notes about changed settings files go. `None` when nobody takes
+    /// them.
+    #[doc(hidden)]
+    pub fn settings_notes(&self) -> Option<Arc<dyn Outlet>> {
+        self.subc_connection.settings_notes.read().clone()
     }
 
     #[doc(hidden)]
@@ -67,17 +92,6 @@ pub(super) fn new_background_registry(
     registry.set_local_secret_scrubbing(aft_net::local_secret::setting::enabled(config));
     configure_background_scope(&registry, app, config);
     registry
-}
-
-/// Background jobs save files they are about to replace in the same undo
-/// history as the project's own edits.
-pub(super) fn shared_backups(
-    registry: &BgTaskRegistry,
-    backup: BackupStore,
-) -> Arc<parking_lot::Mutex<BackupStore>> {
-    let backup = Arc::new(parking_lot::Mutex::new(backup));
-    registry.set_undo_store(Arc::clone(&backup));
-    backup
 }
 
 pub(super) fn history_stores(app: &App, config: &Config) -> (BackupStore, CheckpointStore) {

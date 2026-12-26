@@ -288,15 +288,10 @@ pub(super) fn spawn_pty_for_command(
                 .collect();
             let powershell = matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell);
             let posix = matches!(shell, WindowsShell::Posix(_));
-            let program = shell.binary();
+            let program = shell.launch_program();
             let overlong_environment = if powershell || (posix && job.is_some()) {
                 windows_waiter::exceeds_environment_limit(
-                    spawn_plan,
-                    std::ffi::OsStr::new(program.as_ref()),
-                    &args,
-                    paths,
-                    workdir,
-                    env,
+                    spawn_plan, &program, &args, paths, workdir, env,
                 )
                 .map_err(PtyAttemptError::Spawn)?
             } else {
@@ -313,7 +308,7 @@ pub(super) fn spawn_pty_for_command(
                 None
             } else if posix {
                 windows_waiter::posix_for_job(
-                    std::ffi::OsStr::new(program.as_ref()),
+                    &program,
                     &wrapper_path,
                     paths,
                     workdir,
@@ -324,7 +319,7 @@ pub(super) fn spawn_pty_for_command(
                 .map_err(PtyAttemptError::Refused)?
             } else if powershell {
                 windows_waiter::wrap(
-                    std::ffi::OsStr::new(program.as_ref()),
+                    &program,
                     &args,
                     paths,
                     workdir,
@@ -363,7 +358,7 @@ pub(super) fn spawn_pty_for_command(
             })?;
             let (program, args, waiter_environment) = match waiter {
                 Some(waiter) => (waiter.program, waiter.args, Some(waiter.environment)),
-                None => (OsString::from(shell.binary().as_ref()), args, None),
+                None => (program, args, None),
             };
             let mut waiter_env;
             let env = if let Some((key, value)) = waiter_environment {

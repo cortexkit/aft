@@ -93,21 +93,36 @@ fn retry_refusal_message(
     waited_ms: Option<u64>,
     can_reduce_cpus: bool,
 ) -> String {
-    let next_step = match reason {
-        "request_rejected" => "correct the request before retrying on the same platform",
-        "queue_wait_exceeded"
-            if can_reduce_cpus
-                && detail.is_some_and(|text| text.starts_with("waiting_on=permits;")) =>
+    let (separator, next_step) = match (reason, detail) {
+        (_, Some(text))
+            if text.split([':', ';', ' ']).next() != Some("hosted_account_transient")
+                && [
+                    "hosted_no_credit",
+                    "hosted_budget_exhausted",
+                    "hosted_account_",
+                    "hosted_clock_behind",
+                ]
+                .iter()
+                .any(|prefix| text.starts_with(prefix)) =>
         {
-            "retry on the same platform with fewer vCPUs"
+            (". ", "A person has to do this. Tell them, and don't retry.")
         }
-        _ => "retry on the same platform",
+        ("request_rejected", _) => (
+            "; ",
+            "correct the request before retrying on the same platform",
+        ),
+        ("queue_wait_exceeded", Some(text))
+            if can_reduce_cpus && text.starts_with("waiting_on=permits;") =>
+        {
+            ("; ", "retry on the same platform with fewer vCPUs")
+        }
+        _ => ("; ", "retry on the same platform"),
     };
     let reason = rendered_refusal_reason(reason, detail);
     let waited = waited_ms
         .map(|ms| format!(" after retrying for {}", retry_duration(ms)))
         .unwrap_or_default();
-    format!("runon refused: remote refused: {reason}{waited}; command was not run; {next_step}")
+    format!("runon refused: remote refused: {reason}{waited}; command was not run{separator}{next_step}")
 }
 
 /// Keeps the runner's refusal, timing and job ID unless a more specific
@@ -188,5 +203,40 @@ mod tests {
             retry_refusal_message("request_rejected", Some("invalid path"), None, true),
             "runon refused: remote refused: request_rejected (invalid path); command was not run; correct the request before retrying on the same platform"
         );
+    }
+
+    #[test]
+    fn remote_refusal_hosted_account_problems_need_a_person() {
+        for (reason, detail) in [
+            ("request_rejected", "hosted_no_credit: credit is used up"),
+            ("request_rejected", "hosted_budget_exhausted"),
+            (
+                "runner_authentication_failed",
+                "hosted_account_auth_required",
+            ),
+            (
+                "request_rejected",
+                "hosted_account_closed: hosted account closed",
+            ),
+            ("request_rejected", "hosted_clock_behind: check the clock"),
+        ] {
+            assert_eq!(
+                retry_refusal_message(reason, Some(detail), None, true),
+                format!("runon refused: remote refused: {reason} ({detail}); command was not run. A person has to do this. Tell them, and don't retry.")
+            );
+        }
+    }
+
+    #[test]
+    fn remote_refusal_transient_hosted_account_problem_keeps_retry_advice() {
+        for detail in [
+            "hosted_account_transient",
+            "hosted_account_transient: service unavailable",
+        ] {
+            assert_eq!(
+                retry_refusal_message("unreachable", Some(detail), None, true),
+                format!("runon refused: remote refused: unreachable ({detail}); command was not run; retry on the same platform")
+            );
+        }
     }
 }

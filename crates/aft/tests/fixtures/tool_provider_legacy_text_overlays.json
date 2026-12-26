@@ -11,5 +11,16 @@
     "pre_flip_source": "tool_provider_legacy_replies.json, a209fc15f4ac5866ad3afe5ea111d7ca44ae74e9, callgraph_off",
     "before": "callers: the callgraph index is off (indexes.callgraph: false); enable it with aft setup to use callgraph queries",
     "after": "The call-graph index is off. Use zoom or grep for a local check, or ask the person to enable call-graph indexing."
+  },
+  {
+    "tool": "read",
+    "arguments": {
+      "path": ".cortexkit/no-such-file.txt"
+    },
+    "code": "not_found",
+    "approved_row": "Read of a missing file names the nearest folder (crates/aft-tools/src/commands/read/missing.rs)",
+    "pre_flip_source": "tool_provider_legacy_replies.json, a209fc15f4ac5866ad3afe5ea111d7ca44ae74e9, not_found",
+    "before": "read: file not found: {PROJECT}/.cortexkit/no-such-file.txt",
+    "after": "read: file not found: {PROJECT}/.cortexkit/no-such-file.txt. The nearest folder that exists is `{PROJECT}/.cortexkit`. If a different call or agent writes this file, wait for its result."
   }
 ]

@@ -32,6 +32,7 @@ pub(crate) use aft_base::test_support::memory_walk::memory_walk_now_for_test;
 pub(crate) use aft_base::test_support::memory_walk::with_memory_walk_clock_for_test;
 
 mod database_retry;
+use database_retry::DatabaseRuntimeFailure;
 mod status_bar_todos;
 mod watcher_changes;
 mod watcher_drain_phase;
@@ -1477,6 +1478,8 @@ enum ReadPathPurpose {
     Search(WorkerSearchTool),
     IndexMember(WorkerSearchTool),
     Revision,
+    /// A write location of `delete_file`, which checks for open files itself.
+    Delete,
 }
 
 /// Per-context memo for the configured project root used by containment checks.
@@ -1496,11 +1499,12 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 mod checkout_suggestion;
+mod judged_paths;
 mod network_share;
 mod own_scratch;
 mod path_access;
 use path_access::resolve_with_existing_ancestors;
-pub use path_access::OpenSavedOutput;
+pub use path_access::{EscapeCardCover, OpenSavedOutput};
 #[doc(hidden)]
 pub mod path_approval;
 use path_approval::ReadAsk;
@@ -1713,29 +1717,6 @@ struct PolicyConfinementMemo {
     after_memory_miss_for_test: Option<Box<dyn FnOnce() + Send>>,
 }
 
-#[derive(Default)]
-struct DatabaseRuntimeFailure {
-    error: Option<String>,
-    retry_at: Option<Instant>,
-    backoff: Duration,
-}
-
-impl DatabaseRuntimeFailure {
-    fn record(&mut self, error: String, busy: bool) {
-        self.error = Some(error);
-        if !busy {
-            self.backoff = if self.backoff.is_zero() {
-                Duration::from_secs(2)
-            } else {
-                (self.backoff * 2).min(Duration::from_secs(60))
-            };
-            // Measure from completion: even a slow failed open gets a full
-            // pause before another call can attempt it.
-            self.retry_at = Some(Instant::now() + self.backoff);
-        }
-    }
-}
-
 /// Process-global services shared by all project actors in this AFT process.
 ///
 /// `App` owns only true process services. Per-root caches and the live
@@ -1761,6 +1742,7 @@ pub struct App {
     installer: InstallCoordinator,
     stdout_writer: SharedStdoutWriter,
     provider_factory: LanguageProviderFactory,
+    call_host: crate::access_policy::CallHost,
     /// Weak actor references let status attribute process RSS across roots
     /// without making the process-global App own per-root caches.
     memory_contexts: parking_lot::Mutex<BTreeMap<PathBuf, Weak<AppContext>>>,
@@ -1775,8 +1757,14 @@ impl App {
         Arc::new(Self::new(provider_factory))
     }
 
+    /// The services of the standalone process, a CLI command or a library
+    /// caller. The daemon's module uses [`Self::for_daemon`].
     pub fn default_shared() -> Arc<Self> {
         Self::shared(default_language_provider_factory)
+    }
+
+    pub fn call_host(&self) -> crate::access_policy::CallHost {
+        self.call_host
     }
 
     pub fn create_provider(&self) -> Box<dyn LanguageProvider> {
@@ -2445,6 +2433,7 @@ pub use lsp_applicability::{ProjectApplicabilityHold, ProjectWatcherStart};
 mod post_edit_diagnostics;
 mod revoke_policy;
 mod route_lifetime;
+mod worker_server_sandbox;
 pub use route_lifetime::MeaningOpenerGuard;
 #[path = "context/runtime_handles.rs"]
 mod runtime_handles;
@@ -2461,12 +2450,7 @@ impl AppContext {
     }
 
     pub(crate) fn status_completion_notifier(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let context = self
-            .status_emitter
-            .context
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let context = self.weak_handle();
         Arc::new(move || {
             if let Some(context) = context.upgrade() {
                 context.signal_status_changed();
@@ -2588,7 +2572,7 @@ impl AppContext {
         let context = AppContext {
             app: Arc::clone(&app),
             provider,
-            backup: runtime_handles::shared_backups(&bash_background, backup),
+            backup: Arc::new(parking_lot::Mutex::new(backup)),
             checkpoint: parking_lot::Mutex::new(checkpoint_store),
             checkpoint_namespace_request,
             config,
@@ -4641,15 +4625,6 @@ impl AppContext {
         }
     }
 
-    pub fn finish_database_runtime_error(&self, error: String, busy: bool) {
-        let mut failure = self.database_runtime_failure.lock();
-        failure.record(error, busy);
-        self.database_runtime_state
-            .store(if busy { 4 } else { 3 }, Ordering::Release);
-        drop(failure);
-        self.database_runtime_changed.notify_waiters();
-    }
-
     pub fn database_runtime_pending(&self, command: &str) -> bool {
         // Status can read finished task bundles if the store fails, but must
         // wait for an opening store to recover running tasks after a restart.
@@ -4868,60 +4843,6 @@ impl AppContext {
             ),
             _ => None,
         }
-    }
-
-    /// Persistence-dependent commands must not silently use a JSON fallback.
-    /// Read-only commands and unconfigured library contexts remain available.
-    pub fn database_runtime_refusal(
-        &self,
-        request_id: &str,
-        command: &str,
-    ) -> Option<crate::protocol::Response> {
-        if !crate::persistence_gate::requires_database(command) {
-            return None;
-        }
-        // Some library callers enter this gate without transport admission.
-        // They get the same bounded reopen as standalone and daemon calls,
-        // never the bind's longer deferred initialization retry loop.
-        self.retry_database_runtime_inline(command);
-        let failure;
-        let (code, message, retryable) = match self.database_runtime_state.load(Ordering::Acquire) {
-            1 => return Some(Self::database_initializing_refusal(request_id)),
-            4 | 5 => {
-                // Report exhaustion once before permitting another bounded attempt.
-                // Otherwise the waiter that exhausted the budget would reopen again.
-                let _ = self.database_runtime_state.compare_exchange(
-                    4,
-                    5,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                failure = format!(
-                    "Project persistence is busy after bounded initialization retries: {}. Retry the tool shortly; no rebind is needed. No tool operation was performed.",
-                    self.database_runtime_failure.lock().error.as_deref().unwrap_or("database busy")
-                );
-                ("database_unavailable", failure.as_str(), true)
-            }
-            3 => {
-                let state = self.database_runtime_failure.lock();
-                let remaining = state.retry_at.map_or(Duration::ZERO, |at| {
-                    at.saturating_duration_since(Instant::now())
-                });
-                failure = format!(
-                    "Project persistence could not be opened: {}. Read-only tools still work. AFT retries on the next persistence-requiring call after {} seconds; no rebind is needed. No tool operation was performed.",
-                    state.error.as_deref().unwrap_or("unknown database error"),
-                    remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0),
-                );
-                ("database_unavailable", failure.as_str(), true)
-            }
-            _ => return None,
-        };
-        Some(crate::protocol::Response::error_with_data(
-            request_id,
-            code,
-            message,
-            serde_json::json!({ "retryable": retryable }),
-        ))
     }
 
     pub fn database_initializing_refusal(request_id: &str) -> crate::protocol::Response {
@@ -5384,9 +5305,9 @@ impl AppContext {
             return None;
         }
         let planes = self.data_layer_planes();
+        self.register_closed_places();
         let mut slot = self.data_checkout.lock();
-        // The index switches take effect at the next bind, as they do for
-        // today's indexes; a checkout bound with other planes is replaced.
+        // Indexes turned on or off in the settings change at the next bind.
         if slot.as_ref().is_none_or(|checkout| {
             checkout.root() != root || checkout.checkout().planes() != planes
         }) {
@@ -7796,105 +7717,6 @@ impl AppContext {
         self.validate_path_with_artifact_session(req_id, path, None, ReadPathPurpose::File, true)
     }
 
-    /// Validate a write location without following its final path component.
-    ///
-    /// Checkpoint creation and restore use this mode because the final component
-    /// is the object being preserved or replaced. Following a symlink there would
-    /// authorize its target and change the stored snapshot key. Every ancestor is
-    /// still resolved so a symlinked parent cannot escape the project root.
-    pub fn validate_write_location(
-        &self,
-        req_id: &str,
-        path: &Path,
-    ) -> Result<std::path::PathBuf, crate::protocol::Response> {
-        self.authorize_write_location(req_id, path)
-            .map(|(location, _)| location)
-    }
-
-    /// [`AppContext::validate_write_location`], also returning the identity
-    /// the access policy judged: the canonical parent plus the final
-    /// component as spelled. A caller that holds the parent directory open
-    /// can check that the directory it holds is the one that was judged.
-    pub fn authorize_write_location(
-        &self,
-        req_id: &str,
-        path: &Path,
-    ) -> Result<(PathBuf, PathBuf), crate::protocol::Response> {
-        // Only mutations validate write locations (see `MutationScope`).
-        let _io = crate::bounded_io::enter_mutation();
-        path_access::refuse_by_name(self, req_id, path)?;
-        self.check_unrestored_path(
-            req_id,
-            &crate::path_identity::normalize_path(&self.resolve_relative_path(path)),
-            None,
-            true,
-        )?;
-        let _share = self.admit_write_on_network_share(req_id, path)?;
-        let Some(PathRestrictionContext {
-            raw_root,
-            resolved_root,
-            path_for_resolution,
-        }) = self.path_restriction_context(req_id, path)?
-        else {
-            // Root restriction is off, so the caller's spelling is kept, but a
-            // relative spelling is rooted at the project root (or the working
-            // directory when none is configured): that location
-            // is what gets checked, and the handler must touch the same one
-            // rather than resolve the spelling against the daemon's cwd.
-            let rooted = self.resolve_relative_path(path);
-            let identity = self.check_path_access(
-                req_id,
-                path,
-                &rooted,
-                None,
-                ReadPathPurpose::File,
-                true,
-                true,
-                None,
-            )?;
-            return Ok((rooted, identity));
-        };
-        let Some(file_name) = path_for_resolution.file_name() else {
-            let location = self.validate_path(req_id, path)?;
-            let identity = crate::policy_path::policy_path(&location);
-            return Ok((location, identity));
-        };
-        let parent = path_for_resolution
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        let id = req_id.to_string();
-        let original = path.to_path_buf();
-        let resolved_parent = crate::bounded_io::run(parent, None, move |parent| {
-            Ok(match std::fs::canonicalize(&parent) {
-                Ok(resolved) => Ok(resolved),
-                Err(_) => {
-                    reject_escaping_symlink(&id, &original, &parent, &resolved_root, &raw_root)
-                        .map(|()| resolve_with_existing_ancestors(&parent))
-                }
-            })
-        })
-        .map_err(|error| {
-            crate::protocol::Response::error(
-                req_id,
-                crate::bounded_io::timeout_code(&error),
-                error.to_string(),
-            )
-        })??;
-        let resolved = resolved_parent.join(file_name);
-
-        let identity = self.check_path_access(
-            req_id,
-            path,
-            &resolved,
-            None,
-            ReadPathPurpose::File,
-            true,
-            true,
-            None,
-        )?;
-        Ok((resolved, identity))
-    }
-
     /// Keep the live path policy check when reading at a Git ref, without requiring
     /// the file to exist in today's checkout.
     pub fn validate_revision_read_path(
@@ -8329,29 +8151,6 @@ impl AppContext {
         Ok(())
     }
 
-    pub fn mark_standalone_plugin_host(&self) {
-        self.standalone_plugin_host.store(true, Ordering::Release);
-    }
-
-    #[doc(hidden)]
-    pub fn missing_plugin_route(&self) -> bool {
-        matches!(
-            crate::access_policy::current_ask_route(),
-            crate::access_policy::AskRoute::Lowered
-        ) && (self.standalone_plugin_host.load(Ordering::Acquire)
-            || matches!(
-                self.config().harness,
-                Some(crate::harness::Harness::Opencode | crate::harness::Harness::Pi)
-            ))
-    }
-
-    pub(crate) fn standalone_approval_scope(
-        &self,
-        session: &str,
-    ) -> crate::access_policy::plugin::Scope {
-        crate::access_policy::plugin::Scope::new(&self.standalone_approval_route, session)
-    }
-
     /// Authorize `resolved` (the location for `original`) and return the
     /// identity the policy judged: the canonical path, or for a write
     /// location its canonical parent plus the final component as spelled.
@@ -8454,15 +8253,20 @@ impl AppContext {
                 owned_artifact,
             )
         };
+        let checks_open_files =
+            cfg!(target_os = "linux") && matches!(purpose, ReadPathPurpose::Delete);
         let implicit_ask = |policy: &crate::access_policy::AccessPolicy| {
             !allow_approval && path_access::needs_grant_under_allow(policy, &purpose)
         };
         let mut policy =
             self.policy_for_saved_path(req_id, operation, &identity, preserve_final, |policy| {
                 let mut restricted;
-                let policy = if implicit_ask(policy) {
+                let policy = if implicit_ask(policy) || checks_open_files {
                     restricted = policy.clone();
-                    restricted.outside = AccessDecision::Ask;
+                    if implicit_ask(policy) {
+                        restricted.outside = AccessDecision::Ask;
+                    }
+                    restricted.delete_checks_open_files = checks_open_files;
                     &restricted
                 } else {
                     policy
@@ -8474,13 +8278,17 @@ impl AppContext {
         if implicit_ask(&policy) {
             Arc::make_mut(&mut policy).outside = AccessDecision::Ask;
         }
+        if checks_open_files {
+            Arc::make_mut(&mut policy).delete_checks_open_files = true;
+        }
         path_access::check_read_link_floor(self, req_id, original, &links, &policy)?;
-        // A lost thread-local route must not turn a known plugin host into the
-        // legacy CLI allow path, even if that root's config has no harness yet.
+        // A lost thread-local route must not turn a call of the daemon or of a
+        // known plugin host into the legacy CLI allow path, even if that root's
+        // config has no harness yet.
         // It is reported after the policy decision so a path the policy denies
         // anyway (outside a restricted root, under a floor) keeps that answer.
-        let route_missing = self.missing_plugin_route()
-            && !policy.roots.iter().any(|root| identity.starts_with(root));
+        let route_missing =
+            self.missing_ask_route() && !policy.roots.iter().any(|root| identity.starts_with(root));
         let mut decision = decide(&policy);
         if self.acts_on_own_scratch(
             req_id,
@@ -8494,7 +8302,7 @@ impl AppContext {
             decision = decide(&policy);
         }
         if route_missing && !matches!(decision, AccessDecision::Deny(_)) {
-            return Err(path_access::route_missing_response(req_id));
+            return Err(path_access::route_missing_response(self, req_id));
         }
         if let AccessDecision::Deny(denial) = &decision {
             if let crate::access_policy::AskRoute::Plugin { scope, .. } =
@@ -8521,18 +8329,17 @@ impl AppContext {
             }
         }
         match decision {
-            AccessDecision::Allow => {
-                crate::bounded_io::probe_access(req_id, &identity).map(|()| identity)
-            }
+            AccessDecision::Allow => self.admit_checked_path(
+                req_id,
+                (resolved, identity),
+                &policy,
+                (operation, preserve_final),
+                purpose,
+            ),
             AccessDecision::Ask => {
                 if !allow_approval {
                     return self.check_existing_member_grant(req_id, original, identity, purpose);
                 }
-                let operation = if preserve_final {
-                    AccessOperation::Write
-                } else {
-                    operation
-                };
                 let read = (operation == AccessOperation::Read
                     && !matches!(purpose, ReadPathPurpose::Revision))
                 .then_some(ReadAsk {
@@ -8540,7 +8347,13 @@ impl AppContext {
                     search_tool,
                 });
                 self.answer_ask(req_id, original, &identity, operation, read, &policy)?;
-                crate::bounded_io::probe_access(req_id, &identity).map(|()| identity)
+                self.admit_checked_path(
+                    req_id,
+                    (resolved, identity),
+                    &policy,
+                    (operation, preserve_final),
+                    purpose,
+                )
             }
             AccessDecision::Deny(denial) => Err(path_access::denial_response(
                 self,

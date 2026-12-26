@@ -123,6 +123,66 @@ fn a_worker_root_without_a_published_index_builds_at_its_bind() {
     wait_until(|| handle.checkout().status().callgraph == PlaneStatus::Ready);
 }
 
+/// A known checkout whose graph another version of AFT published, as every one
+/// is after an update that changes the graph's version.
+fn after_an_update() -> Restarted {
+    let restarted = Restarted::new();
+    let old = restarted.open(false);
+    wait_until(|| !old.work.running());
+    old.checkout().publish_as_older_version_for_test();
+    restarted
+}
+
+fn cold_builds(handle: &DataCheckout) -> usize {
+    crate::data_layer::checkout::source_work_for_test(handle.root()).cold_builds
+}
+
+#[test]
+fn an_update_leaves_a_worker_roots_graph_alone_until_its_first_use() {
+    let restarted = after_an_update();
+    let handle = restarted.open(false);
+    let built = cold_builds(&handle);
+    wait_until(|| !handle.work.running());
+    bind_again(&handle);
+    restarted.change("found_by_the_bind");
+    bind_again(&handle);
+    assert_eq!(cold_builds(&handle), built, "a bind counted as a use");
+
+    // Everything that does not read the call graph is complete, and nothing
+    // says that a build is running.
+    let status = handle.checkout().status();
+    assert_eq!(status.text, PlaneStatus::Ready);
+    assert!(!status.callgraph_published && status.callgraph_waits);
+    assert!(status.records_published && handle.take_todos_readable());
+    let report = crate::data_layer::surfaces::report_of(&handle);
+    assert_eq!(report.callgraph.status, crate::data_layer::surfaces::READY);
+    let view = handle.view().unwrap();
+    assert!(view.outline_symbols(b"src/lib.rs").unwrap().is_some());
+
+    let Fresh::Ready(view) = handle.fresh_view(Duration::from_secs(60)) else {
+        panic!("the first use did not build the graph");
+    };
+    assert!(view.callgraph_has_file("src/found_by_the_bind.rs"));
+    assert_eq!(cold_builds(&handle), built + 1);
+    assert!(!handle.checkout().status().callgraph_waits);
+}
+
+#[test]
+fn an_update_builds_the_graph_of_a_session_other_than_a_workers_at_once() {
+    let ready = |handle: &DataCheckout| {
+        wait_until(|| handle.checkout().status().callgraph == PlaneStatus::Ready);
+    };
+    let restarted = after_an_update();
+    ready(&restarted.open(true));
+
+    let restarted = after_an_update();
+    let joined = restarted.open(false);
+    wait_until(|| !joined.work.running());
+    assert!(joined.checkout().needs_build());
+    joined.set_background_refresh(true);
+    ready(&joined);
+}
+
 /// A repository whose main folder is published, and a new worktree of it that
 /// adds a file, changes one and removes one.
 struct NewWorktree {

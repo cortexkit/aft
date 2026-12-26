@@ -1,8 +1,7 @@
+pub use aft_base::list_envelope::ReasonKind;
 use aft_base::list_envelope::{Reason, Unit};
 
-pub mod bash;
-#[cfg(test)]
-mod bash_compression_tests;
+pub use aft_compress::bash_list_surface as bash;
 pub mod call_tree;
 pub mod callers;
 pub mod callgraph;
@@ -35,16 +34,7 @@ mod tests {
     }
 
     #[test]
-    fn foreground_annotations_and_rendered_grep_rows_keep_their_counts() {
-        assert!(super::bash::is_foreground_task_line("[task bash-1]"));
-        assert!(super::bash::is_foreground_task_line(
-            "[task bash-1 (job job-2)]"
-        ));
-        assert!(!super::bash::is_foreground_task_line("[task ]"));
-        assert_eq!(
-            super::bash::count_output_lines("one\n[task bash-1]\ntwo\n"),
-            2
-        );
+    fn rendered_grep_rows_keep_their_counts() {
         let mut data = serde_json::json!({"matches": [1, 2, 3]});
         assert_eq!(super::grep::rendered_grep_match_count(&data), 3);
         data["rendered_matches"] = serde_json::json!(2);
@@ -71,14 +61,6 @@ pub fn ast_search_envelope(
         vec![Reason::Budget],
         &["paths", "globs", "pattern"],
     )
-}
-
-/// Classification of a reason: whether the traversal stopped (`Bounding`)
-/// or a selector chose which of an enumerated set to retain (`Selecting`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ReasonKind {
-    Bounding,
-    Selecting,
 }
 
 /// A registered reason on a surface with its kind and the name of the function or constant where the condition is evaluated.
@@ -426,7 +408,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::Walk,
                 kind: ReasonKind::Bounding,
-                predicate_name: "OutlineFileDiscovery, OutlineDirectoryDiscovery, directory_walk_incomplete, outline_many_files, discover_outline_files_with_options, discover_outline_files_unbounded, collect_outline_files_with_device_lookup, collect_outline_files_breadth_first_with_device_lookup, outline_walk_skips_and_reports_injected_foreign_mount, ITERATIONS, collection_truncated, walk_truncated, skipped_foreign_mounts",
+                predicate_name: "OutlineFileDiscovery, OutlineDirectoryDiscovery, directory_walk_incomplete, outline_many_files, discover_outline_files_with_options, discover_outline_files_unbounded, collect_outline_files_with_device_lookup, collect_outline_files_breadth_first_with_device_lookup, outline_walk_skips_and_reports_injected_foreign_mount, outline_walk_never_lists_or_enters_marker_folders_or_files, ITERATIONS, collection_truncated, walk_truncated, skipped_foreign_mounts",
             },
         ],
     },
@@ -489,7 +471,8 @@ pub struct ExclusionEntry {
     pub reason: &'static str,
 }
 
-/// Exclusions from the registry-free discovery scan with non-empty written reasons.
+/// Historical inventory of internal bounds and exemptions. The source guards
+/// use their own exact counted sites; no entry in this inventory exempts a cut.
 pub static EXCLUSIONS: &[ExclusionEntry] = &[
     ExclusionEntry {
         file: "inspect/scoped_diagnostics_sweep.rs",
@@ -859,10 +842,10 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "bounds encoded reply bytes, not a particular result list; oversized replies keep existing status and recovery fields in a transport fallback",
     },
     ExclusionEntry {
-        file: "gh_shim.rs",
-        enclosing_item: "summarize_bypass_audit",
-        location_or_primitive: "BYPASS_AUDIT_RECENT_LIMIT (10), VecDeque::pop_front",
-        reason: "gh --status audit preview, not an AFT tool result list; bypass_audit_count discloses the exact total and --status --audit returns the full audit",
+        file: "gh_shim/bypass_audit.rs",
+        enclosing_item: "report",
+        location_or_primitive: "RECENT_LIMIT (10), VecDeque::pop_front",
+        reason: "gh --status audit preview, not an AFT tool result list; bypass_audit_count counts every valid entry and --status --audit returns all valid entries, with a count of malformed lines when any were skipped",
     },
     ExclusionEntry {
         file: "gh_shim/read_contract.rs",
@@ -1019,12 +1002,6 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "bounded_members, safe_name, macos_argv, capped_identities",
         location_or_primitive: "LIVE_DESCENDANT_CAP .take(), LIVE_DESCENDANT_NAME_CAP .take(), MAX_ARGS, GROUP_IDENTITY_CAP .take()",
         reason: "a process-group check keeps at most 16 members and reports the exact omitted count in live_descendants_omitted; each member's name is shortened with an ellipsis and its arguments are never kept; the record keeps at most 1,024 member identities for recognising the group later and flags when more were found; this is task status detail, not a paginated result list",
-    },
-    ExclusionEntry {
-        file: "subc/consent.rs",
-        enclosing_item: "scope_reason_path",
-        location_or_primitive: "160-character reason limit, middle path-component elision, repository basename chars().take()",
-        reason: "consent-card display text, not a tool result list; the approved sentence stays intact while its path shows home as ~, keeps the repository basename before ancestor components, and visibly middle-elides a basename only when it alone cannot fit; the request path, scope pattern and stored grant retain the full path",
     },
     ExclusionEntry {
         file: "subc/health.rs",
@@ -1208,13 +1185,13 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "output_store.rs",
-        enclosing_item: "read, cleanup_expired, SCAN_ENTRIES",
+        enclosing_item: "read, sweep_expired_at, SCAN_ENTRIES",
         location_or_primitive: "saved tool result storage bounds",
         reason: "Saved-file byte limits and bounded artifact cleanup do not truncate response lists.",
     },
     ExclusionEntry {
         file: "hashline/snapshot/mod.rs",
-        enclosing_item: "read_body_limit, render_tagged_snapshot_with_options, render_tagless_snapshot_with_options",
+        enclosing_item: "read_body_limit, render_tagged_rows, render_tagless_rows",
         location_or_primitive: "hashline display and raw-text JSON byte budgets with reserved finalization headroom",
         reason: "source-text byte ceilings, not a result list; one contiguous selection is decided before publishing exactly the rendered seen-line set, and existing footers plus read continuation fields disclose elision; finalization preserves published rows and spends reserved headroom on notices",
     },
@@ -1587,7 +1564,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         file: "bash_background/registry/artifact_access.rs",
         enclosing_item: "read_artifact_page",
         location_or_primitive: "ARTIFACT_PAGE_BYTES",
-        reason: "raw artifact transport is paged in bytes, not output lines or list records; callers continue at the actual returned byte offset and has_more discloses a captured backlog rather than claiming exhaustion",
+        reason: "raw artifact transport is paged in bytes, not output lines or list records; callers continue at the actual returned byte offset, including when a cut moves to a token boundary",
     },
     ExclusionEntry {
         file: "commands/bash_status.rs",
@@ -1824,7 +1801,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "commands/semantic_search/nearest_names.rs",
-        enclosing_item: "nearest_names",
+        enclosing_item: "nearest_names, offer, every_name_located",
         location_or_primitive: "commands::semantic_search::nearest_names NEAREST_NAME_FILE_LIMIT, NEAREST_NAME_LIMIT",
         reason: "a not-found answer suggests a few nearest names: the scan reads a bounded number of files and keeps the most similar names; these are suggestions for a name that occurs nowhere, not a cut of matching results",
     },

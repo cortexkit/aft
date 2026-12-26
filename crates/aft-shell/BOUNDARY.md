@@ -1,5 +1,11 @@
 # Shell boundaries
 
+The library doesn't depend on `aft-index` or `aft-inspect`; only its tests do.
+Changed-file reports ask the file watcher through
+`bash_changed_files::WatcherRules` and `bash_changed_files::WatcherFlush`,
+which the engine implements with the watcher in `aft-index`. Both are required
+arguments, so a caller without a watcher has to say what the answer is.
+
 The shell owns the spawn plan, helper processes, environment and task output
 custody for local secret delivery. Its local-secret `approval::Provider`
 interface requests a decision from the daemon using the admitted scope and

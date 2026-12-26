@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::bash_permissions::scan::ScanShell;
-use crate::context::AppContext;
+use crate::context::{AppContext, EscapeCardCover};
 #[cfg(all(unix, test))]
 use crate::protocol::ERROR_PERMISSION_REQUIRED;
 use crate::protocol::{RawRequest, Response};
@@ -16,6 +16,7 @@ mod host_lane;
 mod network_shares;
 #[cfg(any(unix, windows))]
 pub mod run_once_check;
+mod settings_watch;
 
 // Foreground bash no longer has a 30s default kill cap. When `params.timeout`
 // is `None`, the spawn path passes `None` through and the registry applies
@@ -91,6 +92,8 @@ fn hard_kill_for(params: &BashParams) -> crate::bash_background::HardKill {
 }
 
 pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
+    // The permission check below reads the command in the shell that runs it.
+    let _same_shell = crate::bash_permissions::scan::same_shell_for_call();
     handle_with_preflight(
         req,
         ctx,
@@ -207,7 +210,10 @@ fn handle_with_preflight(
             },
         );
         match route {
-            Err(refusal) => return Response::error(&req.id, refusal.code(), refusal.render()),
+            Err(refusal) => {
+                let text = refusal.render_for(crate::local_secret::refusal::Program::Sudo);
+                return Response::error(&req.id, refusal.code(), text);
+            }
             #[cfg(unix)]
             Ok(SudoRoute::Managed(command)) => {
                 return handle_sudo(
@@ -720,7 +726,9 @@ fn handle_with_preflight(
         };
         let no_responder = crate::bash_permissions::no_shell_permission_responder();
         // Targets outside the project whose question the escape card answers.
-        let mut card_outside = Vec::new();
+        let mut card_cover = EscapeCardCover::default();
+        #[cfg(unix)]
+        let mut needs_card = false;
         if params.escape_sandbox.is_some() && (no_responder || host_grant_id.is_none()) {
             let check_arguments = host_grant_id.is_none() && !req.worker_session();
             let scanner_required = no_responder
@@ -787,22 +795,29 @@ fn handle_with_preflight(
             {
                 return response;
             }
+            // The folder of such an argument may be outside the project.
+            let unplaced = check_arguments && arguments.unplaced_relative;
+            let mut written = Vec::new();
             if check_arguments {
-                if let Err(response) = run_once_check::check_written(
+                #[cfg(unix)]
+                {
+                    needs_card = run_once_check::needs_card(
+                        &params.command,
+                        &request_env,
+                        arguments.unplaced_relative,
+                    );
+                }
+                written = match run_once_check::check_written(
                     ctx,
                     &req.id,
                     &params.command,
                     &request_env,
                     &[analysis_workdir, cwd.as_path()],
-                    arguments.written,
+                    arguments,
                 ) {
-                    return response;
-                }
-                if let Err(response) =
-                    run_once_check::refuse_unplaced(&req.id, arguments.unplaced_relative)
-                {
-                    return response;
-                }
+                    Ok(written) => written,
+                    Err(response) => return response,
+                };
             }
             if let Err(response) =
                 ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
@@ -810,17 +825,19 @@ fn handle_with_preflight(
                 return response;
             }
             if no_responder {
-                card_outside = match retain_escape_safety_asks(
+                card_cover = match retain_escape_safety_asks(
                     ctx,
                     &req.id,
                     host_grant_id.map(String::as_str),
                     &mut asks,
                     &scanned.borrow(),
+                    &written,
                 ) {
-                    Ok(targets) => targets,
+                    Ok(cover) => cover,
                     Err(response) => return response,
                 };
             }
+            card_cover.unread |= unplaced;
             if (no_responder && !asks.is_empty())
                 || !permissions_granted_cover(&asks, &params.permissions_granted)
             {
@@ -905,8 +922,9 @@ fn handle_with_preflight(
                 session: req.session(),
             };
             // Allowing a program for the project never approved other folders,
-            // so a command that names one always gets the card.
-            let matched = if card_outside.is_empty() {
+            // so a command that names one always gets the card. So does one
+            // with a part that only the person can judge.
+            let matched = if card_cover.outside.is_empty() && !card_cover.unread && !needs_card {
                 escape.mint_match(&prepared, &req.id, &params)
             } else {
                 Ok(None)
@@ -928,7 +946,9 @@ fn handle_with_preflight(
                     list_scanner_checked = true;
                 }
                 Ok(None) => {
-                    return escape.file_card(&req.id, &params, prepared, card_outside);
+                    card_cover.partly_read =
+                        escape_card_partly_read(analysis_command, analysis_workdir, &root, &params);
+                    return escape.file_card(&req.id, &params, prepared, card_cover);
                 }
                 Err(response) => return response,
             }
@@ -954,7 +974,7 @@ fn handle_with_preflight(
                 &crate::sandbox_spawn::HostEscalationAttempt {
                     grant_id: String::new(),
                     command: execution_command.as_bytes().to_vec(),
-                    root,
+                    root: root.clone(),
                     cwd: cwd.clone(),
                     shell_path: shell_path.clone(),
                     environment,
@@ -979,8 +999,11 @@ fn handle_with_preflight(
                     .escape_sandbox
                     .clone()
                     .expect("Windows escape reason"),
+                partly_read: false,
             };
-            return escape_card_required(ctx, &req.id, plan, card_outside);
+            card_cover.partly_read =
+                escape_card_partly_read(analysis_command, analysis_workdir, &root, &params);
+            return escape_card_required(ctx, &req.id, plan, card_cover);
         }
     }
     if host_requested && host_escalation.is_none() {
@@ -1006,22 +1029,27 @@ fn handle_with_preflight(
     let safe_locale = crate::agent_child_env::bash_launch_locale_is_safe(
         launch_names.as_ref().map(|_| &params.env),
     );
+    let unreadable_part = std::cell::Cell::new(None);
     let scan = || {
         if let Some(asks) = &shares.instead_of_scan {
             return asks.clone();
         }
-        scanner_permission_asks(
-            &params,
-            ctx,
-            analysis_command,
-            analysis_workdir,
-            req.session(),
-            defer_permission_asks,
-            launch_names.as_ref(),
-            safe_locale,
-            may_use_cdpath,
-            scan_shell,
-        )
+        let (asks, part) = crate::bash_permissions::scan_report::unreadable_part_of(|| {
+            scanner_permission_asks(
+                &params,
+                ctx,
+                analysis_command,
+                analysis_workdir,
+                req.session(),
+                defer_permission_asks,
+                launch_names.as_ref(),
+                safe_locale,
+                may_use_cdpath,
+                scan_shell,
+            )
+        });
+        unreadable_part.set(part);
+        asks
     };
     let mut escape_targets = crate::bash_permissions::scan::EscapeTargets::default();
     let mut permission_asks = if list_scanner_checked {
@@ -1053,6 +1081,7 @@ fn handle_with_preflight(
             Some(&escalation.grant_id),
             &mut permission_asks,
             &escape_targets,
+            &[],
         ) {
             return response;
         }
@@ -1060,11 +1089,17 @@ fn handle_with_preflight(
     let scanner_requires_approval = !permission_asks.is_empty()
         && !permissions_granted_cover(&permission_asks, &params.permissions_granted);
     if !defer_permission_asks && scanner_requires_approval {
-        return crate::bash_permissions::permission_required(
-            &req.id,
+        let part = unreadable_part
+            .take()
+            .filter(|_| permission_asks.iter().any(|ask| ask.unreadable));
+        let mut response =
+            crate::bash_permissions::permission_required(&req.id, &params.command, permission_asks);
+        crate::bash_permissions::name_unreadable_part(
+            &mut response,
             &params.command,
-            permission_asks,
+            part.as_deref(),
         );
+        return response;
     }
 
     // Rewrite (cat→read, grep→grep tool, append→edit, …) resolves relative
@@ -1218,6 +1253,9 @@ fn handle_with_preflight(
             db,
         ))
     });
+    if remote.is_none() {
+        settings_watch::expect(ctx, &params, &params.command, &requested_workdir);
+    }
     let mut response = crate::bash_background::spawn_with_secrets(
         &req.id,
         req.session(),
@@ -1279,8 +1317,11 @@ fn handle_sudo(
     command: crate::local_secret::sudo_shape::SudoCommand,
     eligible: &crate::local_secret::eligibility::EligibleCall,
 ) -> Response {
-    use crate::local_secret::{refusal::Refusal, statement, sudo, sudo_approval};
-    let fail = |refusal: Refusal<'_>| Response::error(&req.id, refusal.code(), refusal.render());
+    use crate::local_secret::refusal::{NothingGiven, Program, Refusal};
+    use crate::local_secret::{statement, sudo, sudo_approval};
+    let fail = |refusal: Refusal<'_>| {
+        Response::error(&req.id, refusal.code(), refusal.render_for(Program::Sudo))
+    };
     if let Err(error) = crate::local_secret::env_names::check_request(&params.env) {
         return fail(error);
     }
@@ -1336,9 +1377,7 @@ fn handle_sudo(
         return fail(Refusal::SecretApprovalUnavailable);
     }
     if crate::local_secret::authorization::for_call(&plan.authorization, &plan.lifetime).is_none() {
-        return fail(Refusal::SecretNotApproved {
-            program: crate::local_secret::refusal::Program::Sudo,
-        });
+        return fail(Refusal::nothing(Program::Sudo, NothingGiven::AskerEnded));
     }
     let Some(grant) = params
         .permissions_granted
@@ -1359,6 +1398,7 @@ fn handle_sudo(
         session: plan.session,
         mask_scope: plan.authorization,
     };
+    settings_watch::expect(ctx, params, &argv_text, &workdir);
     match sudo::with_handoff(handoff, || {
         crate::bash_background::spawn_with_secrets(
             &req.id,
@@ -1543,16 +1583,18 @@ fn scanner_permission_asks(
     if params.shell.is_powershell() {
         conservative_powershell_permission_asks(&params.command)
     } else if force_scan || params.permissions_requested || ctx.config().bash_permissions {
-        crate::bash_permissions::scan::scan_with_cwd_for_session_and_launch_env(
-            analysis_command,
-            ctx,
-            analysis_workdir,
-            session,
-            launch_names,
-            safe_locale,
-            may_use_cdpath,
-            scan_shell,
-        )
+        settings_watch::listen(&params.command, analysis_workdir, || {
+            crate::bash_permissions::scan::scan_with_cwd_for_session_and_launch_env(
+                analysis_command,
+                ctx,
+                analysis_workdir,
+                session,
+                launch_names,
+                safe_locale,
+                may_use_cdpath,
+                scan_shell,
+            )
+        })
     } else {
         Vec::new()
     }
@@ -1562,16 +1604,16 @@ fn scanner_permission_asks(
 /// questions. The server scans every escape requested by a top-level agent to
 /// apply host allow/ask/deny rules. The scanner emits a plain Bash pattern ask
 /// for any command, but the person's escape card approves the exact command,
-/// so drop those plain patterns unless `bash_permissions` is configured. Keep
-/// every other kind of ask, and Bash asks that carry a reason, cannot be read,
-/// have no reusable pattern, or name a target path.
+/// so drop those plain patterns unless `bash_permissions` is configured.
 ///
-/// Questions about folders outside the project are dropped too when the card
-/// can stand for them, and their targets returned. `grant_id` names the
+/// Questions about folders outside the project and about a command that AFT
+/// can't read are dropped too when the card can stand for them (see
+/// `take_outside_asks_for_escape_card`), and what the card then covers is
+/// returned. `grant_id` names the
 /// approval of a rerun: its card stands only for the targets found when it
 /// was filed, so a new one keeps its question. Only a new plain name that a
 /// wildcard matches in the same folder is no surprise. `other` holds what the
-/// scan found beside its asks.
+/// scan found beside its asks, `written` the paths found in the text.
 #[cfg(any(unix, windows))]
 fn retain_escape_safety_asks(
     ctx: &AppContext,
@@ -1579,12 +1621,15 @@ fn retain_escape_safety_asks(
     grant_id: Option<&str>,
     asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
     other: &crate::bash_permissions::scan::EscapeTargets,
-) -> Result<Vec<crate::access_policy::AccessGrant>, Response> {
+    written: &[crate::access_policy::AccessGrant],
+) -> Result<EscapeCardCover, Response> {
     use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
     use aft_engine::sandbox_spawn::sandbox_escape::outside_targets_covered;
 
     let mut remaining = asks.clone();
-    let mut outside = ctx.take_outside_asks_for_escape_card(req_id, &mut remaining, other)?;
+    let mut cover =
+        ctx.take_outside_asks_for_escape_card(req_id, &mut remaining, other, written)?;
+    let outside = &mut cover.outside;
     // The folders of matched names, each as itself and not with its contents.
     let matched: std::collections::HashSet<_> = other.matched.iter().collect();
     let mut folders: Vec<AccessGrant> = Vec::new();
@@ -1605,13 +1650,13 @@ fn retain_escape_safety_asks(
         folder.is_none() || grant_id.is_none()
     });
     outside.append(&mut folders);
-    if grant_id.is_none_or(|id| outside_targets_covered(ctx, id, &outside)) {
+    if grant_id.is_none_or(|id| outside_targets_covered(ctx, id, &cover.outside, cover.unread)) {
         *asks = remaining;
     } else {
-        outside.clear();
+        cover = EscapeCardCover::default();
     }
     if ctx.config().bash_permissions {
-        return Ok(outside);
+        return Ok(cover);
     }
     asks.retain(|ask| {
         ask.kind != crate::bash_permissions::PermissionKind::Bash
@@ -1620,24 +1665,50 @@ fn retain_escape_safety_asks(
             || ask.always.is_empty()
             || !ask.targets.is_empty()
     });
-    Ok(outside)
+    Ok(cover)
 }
 
-/// The reply that asks for the escape card. `outside` holds the targets
-/// outside the project that the card stands for.
+/// Whether AFT's scanner couldn't read every part of the command about to be
+/// carded. Computed at filing only, so it never runs on commands that saved
+/// programs already cover or that another question stops first.
+#[cfg(any(unix, windows))]
+fn escape_card_partly_read(
+    command: &str,
+    workdir: &Path,
+    root: &Path,
+    params: &BashParams,
+) -> bool {
+    let shell = if params.shell.is_powershell() {
+        Some(crate::bash_permissions::scan_report::Shell::PowerShell)
+    } else {
+        None
+    };
+    crate::bash_permissions::scan_report::partly_read_of(
+        command,
+        root,
+        workdir,
+        shell,
+        std::time::Duration::from_secs(2),
+    )
+}
+
+/// The reply that asks for the escape card. `cover` tells what the card stands
+/// for beside the command.
 #[cfg(any(unix, windows))]
 fn escape_card_required(
     ctx: &AppContext,
     req_id: &str,
     plan: aft_engine::sandbox_spawn::sandbox_escape::EscapePlan,
-    outside: Vec<crate::access_policy::AccessGrant>,
+    cover: EscapeCardCover,
 ) -> Response {
     use aft_engine::sandbox_spawn::sandbox_escape;
 
-    let covers_outside = !outside.is_empty();
+    let covers_outside = cover.unread || !cover.outside.is_empty();
     if covers_outside {
-        sandbox_escape::cover_outside_targets(ctx, &plan.grant_id, outside);
+        sandbox_escape::cover_outside_targets(ctx, &plan.grant_id, cover.outside, cover.unread);
     }
+    let mut plan = plan;
+    plan.partly_read = cover.partly_read;
     let mut response = Response::error_with_data(
         req_id,
         sandbox_escape::REQUIRED_CODE,
@@ -1938,6 +2009,38 @@ mod tests {
                 ..crate::config::Config::default()
             },
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_that_asks_names_the_part_it_cannot_read() {
+        use aft_engine::test_bridge::bash_remote::with_spawn_plan_for_test;
+
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = spawn_test_context(project.path(), storage.path());
+        ctx.update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+        for (command, unreadable, part) in [
+            ("git status; eval \"$CMD\"", true, json!("eval \"$CMD\"")),
+            ("git status; eval\t\"$CMD\"", true, json!("eval \"$CMD\"")),
+            // Naming the whole command as its own unreadable part helps nobody.
+            ("eval \"$CMD\"", true, json!(null)),
+            ("git status", false, json!(null)),
+        ] {
+            let mut request = spawn_test_request("unreadable-part", command, false);
+            request.params["params"]["permissions_requested"] = json!(true);
+            let response = with_spawn_plan_for_test(
+                crate::sandbox_spawn::SpawnPlan::refused_for_test("unexpected_spawn"),
+                || handle(&request, &ctx),
+            );
+            let asks = response.data["asks"].as_array().unwrap();
+            assert_eq!(
+                asks.iter().any(|ask| ask["unreadable"] == true),
+                unreadable,
+                "{response:?}"
+            );
+            assert_eq!(response.data["unreadable_part"], part, "{command:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -5060,6 +5163,10 @@ exec "$@"
     #[cfg(unix)]
     #[path = "bash_cd_tests.rs"]
     mod bash_cd_tests;
+
+    #[cfg(unix)]
+    #[path = "settings_watch_tests.rs"]
+    mod settings_watch_tests;
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[path = "bash_unsafe_kill_tests.rs"]

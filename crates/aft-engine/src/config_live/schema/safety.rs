@@ -19,7 +19,7 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
                     ("standard".into(), standard),
                     (
                         "strict".into(),
-                        "Workers' commands write only inside the project",
+                        "Workers' commands write only in the project and other allowed locations",
                     ),
                 ],
             )
@@ -34,7 +34,7 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
                     ("credentials".into(), credentials),
                     (
                         "strict".into(),
-                        "Main agents' commands write only inside the project",
+                        "Main agents' commands write only in the project and other allowed locations",
                     ),
                 ],
             )

@@ -470,7 +470,11 @@ fn session_callgraph_hides_a_deleted_alias_until_the_refresh() {
 #[cfg(unix)]
 fn replace_with_readable(alias: &Path) {
     std::fs::remove_file(alias).unwrap();
-    std::fs::write(alias, "pub fn replacement() -> u32 { 0 }\n").unwrap();
+    std::fs::write(
+        alias,
+        "pub fn replacement() -> u32 { crate::public::callee(3) }\n",
+    )
+    .unwrap();
 }
 
 /// A hard-link alias of a denied file replaced by a readable file before the
@@ -499,13 +503,33 @@ fn session_callgraph_hides_a_replaced_alias_until_the_refresh() {
     let after = callers(&ctx, &public);
     assert!(after.success, "{after:?}");
     assert!(!names(&after, "hidden_alias"), "{after:?}");
-    assert!(!names(&after, "alias.rs"), "{after:?}");
+    assert!(!names(&after, "replacement"), "{after:?}");
+    // The file may be read now, and the graph really has nothing of it yet.
+    assert_eq!(
+        after.data["skipped_files"],
+        json!([{"file": "src/alias.rs", "reason": "could not be read"}]),
+        "{after:?}"
+    );
     assert_eq!(after.data["complete"], false, "{after:?}");
+
+    ctx.data_note_paths(&[alias.clone()]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let refreshed = loop {
+        let reply = settled(|| callers(&ctx, &public));
+        if names(&reply, "replacement") {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "{reply:?}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_ne!(refreshed.data["complete"], false, "{refreshed:?}");
+    assert!(!names(&refreshed, "skipped_files"), "{refreshed:?}");
 }
 
-/// The same, when no answer has classified the alias yet: the first
-/// classification sees a readable regular file with one name, but not the
-/// file the record describes.
+/// The person closed the file after the graph had read it through its alias,
+/// and no answer has classified the alias since. The first classification sees
+/// a readable regular file with one name, but not the file the record
+/// describes.
 #[cfg(unix)]
 #[test]
 fn session_callgraph_cold_classification_hides_a_replaced_alias() {
@@ -517,29 +541,12 @@ fn session_callgraph_cold_classification_hides_a_replaced_alias() {
         "pub fn hidden_alias() -> u32 { crate::public::callee(1) }\n",
     )
     .unwrap();
-    let ctx = f.context();
-    deny(&ctx, &secret);
-    settled(|| callers(&ctx, &public));
-
-    // Record the alias in the view without any answer examining it.
     let alias = f.main.join("src/alias.rs");
     std::fs::hard_link(&secret, &alias).unwrap();
-    ctx.data_note_paths(&[alias.clone()]);
-    let checkout = ctx.data_checkout().expect("the session checkout is bound");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
-    loop {
-        if let crate::data_layer::runtime::Fresh::Ready(view) =
-            checkout.fresh_view(std::time::Duration::from_secs(5))
-        {
-            if view.callgraph_has_file("src/alias.rs") {
-                break;
-            }
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the alias was never recorded"
-        );
-    }
+    let ctx = f.context();
+    let before = settled(|| callers(&ctx, &public));
+    assert!(names(&before, "hidden_alias"), "{before:?}");
+    deny(&ctx, &secret);
 
     replace_with_readable(&alias);
     let after = callers(&ctx, &public);

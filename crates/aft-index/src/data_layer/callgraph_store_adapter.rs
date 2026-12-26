@@ -9,8 +9,9 @@ use tree_sitter::Node;
 use crate::callgraph::{self, TraceToSymbolCandidate};
 use crate::callgraph_store::access::CallgraphStoreAccess;
 use crate::callgraph_store::{
-    CallGraphRead, CallGraphStoreError, StoreCallSite, StoreNode, StoreUnresolvedCall,
-    MACRO_BODY_CALL_REF_KIND, MACRO_MENTION_REF_KIND, UNRESOLVED_CALL_SITE_COUNT_LIMIT,
+    call_is_named, CallGraphRead, CallGraphStoreError, StoreCallSite, StoreNode,
+    StoreUnresolvedCall, MACRO_BODY_CALL_REF_KIND, MACRO_MENTION_REF_KIND,
+    UNRESOLVED_CALL_SITE_COUNT_LIMIT,
 };
 use crate::data_layer::callgraph_query_host::CallgraphQueryHost;
 use crate::data_layer::callgraph_roots::{RootKind, RootTally, Roots};
@@ -27,6 +28,9 @@ use crate::protocol::Response;
 use crate::symbols::Symbol;
 
 pub type StoreAdapterResult<T> = Result<T, CallGraphStoreError>;
+
+mod tracked_bindings;
+use tracked_bindings::{declaration_scope, local_definition, luau_declared_names, TrackedBindings};
 
 pub use crate::list_surfaces::callgraph as callgraph_surface;
 pub use callgraph_surface::*;
@@ -1410,10 +1414,8 @@ fn impact_result_with_budget(
         budget_exhausted,
     );
     let target_signature = target.representative.signature.clone();
-    let target_parameters = target_signature
-        .as_deref()
-        .map(|signature| callgraph::extract_parameters(signature, target.representative.lang))
-        .unwrap_or_default();
+    let mut declarations = DeclarationSources::default();
+    let target_parameters = declarations.parameters(store, &target.representative)?;
 
     let mut callers = Vec::new();
     // Each caller file is read once, however many of its call sites are shown,
@@ -1456,12 +1458,7 @@ fn impact_result_with_budget(
             call_expression: lines
                 .and_then(|lines| lines.get(&(site.line.saturating_sub(1) as usize)))
                 .cloned(),
-            parameters: site
-                .caller
-                .signature
-                .as_deref()
-                .map(|signature| callgraph::extract_parameters(signature, site.caller.lang))
-                .unwrap_or_default(),
+            parameters: declarations.parameters(store, &site.caller)?,
             approximate: if stale {
                 Some(true)
             } else {
@@ -1919,25 +1916,30 @@ fn unresolved_calls_reached(
     // Ordered by file and position. A call is stored for every symbol around
     // it; one of them is its caller.
     let mut calls = BTreeMap::<(String, usize, usize), StoreUnresolvedCall>::new();
-    for (file, symbol) in reached {
+    let mut keep = |call: StoreUnresolvedCall| {
+        let kept = calls
+            .entry((call.caller.file.clone(), call.byte_start, call.byte_end))
+            .or_insert_with(|| call.clone());
+        if caller_rank(&call.caller) < caller_rank(&kept.caller) {
+            *kept = call;
+        }
+    };
+    let reached = reached.iter().cloned().collect::<Vec<_>>();
+    store
+        .unresolved_calls_named(&reached, name)?
+        .into_iter()
+        .for_each(&mut keep);
+    for (file, symbol) in &reached {
+        if !symbol.ends_with('!') {
+            continue;
+        }
         for node in store.nodes_for_stored(file, symbol)? {
-            if node.symbol != *symbol {
-                continue;
-            }
-            let unresolved = store
-                .unresolved_calls_of(&node)?
-                .into_iter()
-                .chain(macro_template_calls(store, &node)?.1);
-            for call in unresolved {
-                if unqualified_name(&call.symbol) != name {
-                    continue;
-                }
-                let kept = calls
-                    .entry((file.clone(), call.byte_start, call.byte_end))
-                    .or_insert_with(|| call.clone());
-                if caller_rank(&call.caller) < caller_rank(&kept.caller) {
-                    *kept = call;
-                }
+            if node.symbol == *symbol {
+                macro_template_calls(store, &node)?
+                    .1
+                    .into_iter()
+                    .filter(|call| call_is_named(&call.symbol, name))
+                    .for_each(&mut keep);
             }
         }
     }
@@ -1954,47 +1956,12 @@ fn unresolved_calls_reached(
     Ok(StoreUnresolvedCallers::new(name, total, sites))
 }
 
-#[derive(Debug, Default)]
-struct TrackedBindings {
-    approximate_by_name: HashMap<String, bool>,
-}
-
 struct AssignmentInfo {
     binding: String,
     hop_variable: String,
     line: u32,
     approximate: bool,
     stop_after_hop: bool,
-}
-
-impl TrackedBindings {
-    fn with_origin(name: &str, approximate: bool) -> Self {
-        let mut bindings = Self::default();
-        bindings.track(name.to_string(), approximate);
-        bindings
-    }
-
-    fn contains(&self, name: &str) -> bool {
-        self.approximate_by_name.contains_key(name)
-    }
-
-    fn approximation(&self, name: &str) -> Option<bool> {
-        self.approximate_by_name.get(name).copied()
-    }
-
-    fn track(&mut self, name: String, approximate: bool) {
-        self.approximate_by_name.insert(name, approximate);
-    }
-
-    fn kill(&mut self, name: &str) {
-        self.approximate_by_name.remove(name);
-    }
-
-    fn mark_approximate(&mut self, name: &str) {
-        if let Some(approximate) = self.approximate_by_name.get_mut(name) {
-            *approximate = true;
-        }
-    }
 }
 
 pub fn trace_data_result(
@@ -2064,7 +2031,7 @@ impl TraceFileFacts {
         if let Some(cached) = self.files.borrow().get(file) {
             return Ok(cached.clone());
         }
-        let source = std::fs::read_to_string(file)?;
+        let source = aft_base::call_places::read_to_string(file)?;
         let parsed = match detect_language_from_source(file, &source).or_else(|| {
             crate::parser::dynamic_language_for_extension(file, cfg!(feature = "wasm-grammars"))
         }) {
@@ -2146,7 +2113,13 @@ fn trace_data_inner(
     // can still trace the current body, but cannot claim exact attribution.
     let stale = !content_matches_store(store, &rel_file, facts.content_hash)?;
     let current_calls = if stale { Vec::new() } else { current_calls };
-    let mut tracked = TrackedBindings::with_origin(tracking_name, tracking_approximate || stale);
+    // Deeper in the trace the name is a parameter. The one asked for can be a
+    // local, whose declaration starts its life instead of ending it.
+    let definition = (current_depth == 0)
+        .then(|| local_definition(body_node, source, tracking_name))
+        .flatten();
+    let mut tracked =
+        TrackedBindings::with_origin(tracking_name, tracking_approximate || stale, definition);
     walk_for_data_flow(
         store,
         symbol_cache,
@@ -2221,13 +2194,15 @@ fn walk_for_data_flow(
             for (name, _) in crate::luau::assignment_pairs(node) {
                 tracked.kill(&trace_node_text(name, source));
             }
-        } else if let Some(bindings) = find_child_by_kind(node, "binding_list") {
-            for binding in bindings.named_children(&mut bindings.walk()) {
-                if let Some(name) = binding.child_by_field_name("name") {
-                    tracked.kill(&trace_node_text(name, source));
-                }
+        } else {
+            for name in luau_declared_names(node, source) {
+                tracked.shadow(&name);
             }
         }
+        tracked.pass(
+            node,
+            control_flow_uncertain && kind == "assignment_statement",
+        );
         return Ok(());
     }
     let is_var_decl = matches!(
@@ -2240,6 +2215,7 @@ fn walk_for_data_flow(
             | "short_var_declaration"
     );
 
+    let mut carried = None;
     if is_var_decl || luau_assignment {
         if let Some(assignment) = extract_assignment_info(node, source, tracked, luau_assignment) {
             let approximate = assignment.approximate || control_flow_uncertain;
@@ -2251,24 +2227,16 @@ fn walk_for_data_flow(
                 flow_type: "assignment".to_string(),
                 approximate,
             });
-            tracked.track(assignment.binding, approximate);
             if assignment.stop_after_hop {
+                tracked.assign(
+                    node,
+                    source,
+                    Some((assignment.binding, approximate)),
+                    control_flow_uncertain,
+                );
                 return Ok(());
             }
-        } else if let Some(overwritten_name) = if luau_assignment {
-            luau_assignment_pair(node).map(|(name, _)| trace_node_text(name, source))
-        } else {
-            plain_assignment_target(node, source)
-        } {
-            if tracked.contains(&overwritten_name) {
-                if control_flow_uncertain {
-                    // Because an assignment inside a conditional or loop may be skipped,
-                    // retain the previously tracked path and mark subsequent uses as approximate.
-                    tracked.mark_approximate(&overwritten_name);
-                } else {
-                    tracked.kill(&overwritten_name);
-                }
-            }
+            carried = Some((assignment.binding, approximate));
         }
     }
 
@@ -2302,6 +2270,10 @@ fn walk_for_data_flow(
         || conditional_flow_container(kind)
         || (is_function && origin_function_seen);
     let descendants_origin_function_seen = origin_function_seen || is_function;
+    let scoped = declaration_scope(kind);
+    if scoped {
+        tracked.enter_block();
+    }
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
         loop {
@@ -2329,6 +2301,14 @@ fn walk_for_data_flow(
             }
         }
     }
+    if scoped {
+        tracked.leave_block();
+    }
+    // The right side ran with the bindings from before this node.
+    if is_var_decl || luau_assignment {
+        tracked.assign(node, source, carried, control_flow_uncertain);
+    }
+    tracked.leave_function(node);
     Ok(())
 }
 
@@ -2446,22 +2426,19 @@ fn is_identifier_reference(node: Node<'_>) -> bool {
     let Some(parent) = node.parent() else {
         return true;
     };
+    // `config::load` names a module or a type and what is in it, even while a
+    // variable is called `config` or `load`.
+    if matches!(
+        parent.kind(),
+        "scoped_identifier" | "scoped_type_identifier"
+    ) {
+        return false;
+    }
     !["property", "attribute", "field"].iter().any(|field| {
         parent
             .child_by_field_name(field)
             .is_some_and(|child| child.id() == node.id())
     })
-}
-
-fn plain_assignment_target(node: Node<'_>, source: &str) -> Option<String> {
-    if node.kind() == "augmented_assignment_expression" {
-        return None;
-    }
-    let target = match node.kind() {
-        "assignment_expression" | "assignment" => node.child_by_field_name("left")?,
-        _ => return None,
-    };
-    is_identifier_reference(target).then(|| trace_node_text(target, source))
 }
 
 fn conditional_flow_container(kind: &str) -> bool {
@@ -2551,7 +2528,10 @@ fn check_call_for_data_flow(
                 Some(facts) => !content_matches_store(store, &target.file, facts.content_hash)?,
                 None => false,
             };
-            let params = target_parameters(&target, target_facts.as_deref());
+            let params = declared_parameters(
+                &target,
+                target_facts.as_deref().map(|facts| facts.source.as_str()),
+            );
             let passes_receiver = passes_receiver_as_argument(node, source, &target);
             for argument in &arguments {
                 let Some(param_name) = params
@@ -2734,20 +2714,61 @@ fn borrowed_value<'tree>(mut node: Node<'tree>, source: &str) -> Node<'tree> {
     }
 }
 
-/// The target's parameters. The stored signature is only the declaration's
-/// first line, so a list that continues below it is read from the source.
-fn target_parameters(
-    target: &StoreNode,
-    facts: Option<&TraceFile>,
-) -> Option<callgraph::ParameterList> {
-    let signature = target.signature.as_deref()?;
-    callgraph::parameter_list(signature, target.lang).or_else(|| {
+/// The parameters `node` declares. The stored signature is only the
+/// declaration's first line, so a list that continues below it is read from
+/// `source`, the node's file.
+fn declared_parameters(node: &StoreNode, source: Option<&str>) -> Option<callgraph::ParameterList> {
+    let signature = node.signature.as_deref()?;
+    callgraph::parameter_list(signature, node.lang).or_else(|| {
         let first_line = signature.lines().next_back()?.trim_end_matches('…');
-        let source = &facts?.source;
-        let from = line_col_to_byte(source, target.line.saturating_sub(1), 0);
+        let source = source?;
+        let from = line_col_to_byte(source, node.line.saturating_sub(1), 0);
         let declaration = from + source.get(from..)?.find(first_line)?;
-        callgraph::parameter_list(&source[declaration..], target.lang)
+        callgraph::parameter_list(&source[declaration..], node.lang)
     })
+}
+
+/// The files `impact` reads for parameter lists that continue below the stored
+/// first line of a declaration, each read once. A file whose content is not
+/// the one indexed is `None`: its stored lines may point elsewhere.
+#[derive(Default)]
+struct DeclarationSources {
+    by_file: HashMap<String, Option<String>>,
+}
+
+impl DeclarationSources {
+    /// The names of the parameters `node` declares; none when its list is
+    /// neither in the stored signature nor readable from the indexed source.
+    fn parameters(
+        &mut self,
+        store: &impl CallGraphRead,
+        node: &StoreNode,
+    ) -> StoreAdapterResult<Vec<String>> {
+        let continues = matches!(node.kind.as_str(), "function" | "method")
+            && node
+                .signature
+                .as_deref()
+                .is_some_and(|text| callgraph::parameters_continue_below(text, node.lang));
+        if continues && !self.by_file.contains_key(&node.file) {
+            let path = store.project_root().join(&node.file);
+            let source = match aft_base::call_places::read_to_string(&path) {
+                Ok(source) => {
+                    let hash = crate::cache_freshness::hash_bytes(source.as_bytes());
+                    content_matches_store(store, &node.file, hash)?.then_some(source)
+                }
+                Err(_) => None,
+            };
+            self.by_file.insert(node.file.clone(), source);
+        }
+        let source = self
+            .by_file
+            .get(&node.file)
+            .and_then(Option::as_deref)
+            .filter(|_| continues);
+        Ok(declared_parameters(node, source)
+            .map(|list| list.names)
+            .unwrap_or_default())
+    }
 }
 
 /// Whether the call passes the object a method is called on as its first
@@ -4040,7 +4061,7 @@ fn file_matches_store(
 fn read_source_lines_at(path: &Path, wanted: &BTreeSet<usize>) -> Option<HashMap<usize, String>> {
     use std::io::BufRead;
     let last = *wanted.last()?;
-    let reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let reader = std::io::BufReader::new(aft_base::call_places::open(path).ok()?);
     let mut lines = HashMap::with_capacity(wanted.len());
     for (index, line) in reader.lines().enumerate() {
         if index > last {

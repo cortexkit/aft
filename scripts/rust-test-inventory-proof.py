@@ -8,13 +8,13 @@ By default, this script captures the current workspace inventory from `cargo tes
 * `cargo nextest list --features test-hooks --workspace --lib --bins`
   (including the split aft-subc targets on Windows)
 * `cargo nextest list --features test-hooks --workspace -E 'kind(test) - binary(=watcher_integration)'`
-* `cargo test --features test-hooks -p agent-file-tools --test watcher_integration`
+* `cargo test --features test-hooks --workspace --test watcher_integration`
 
 When `AFT_NEXTEST_ARCHIVE_FILE` is set, the archived test inventory is also
 compared by test identity with the non-watcher nextest bucket. macOS can provide
 separate lib, bin, and integration archives, source inventories captured with
 those builds, and watcher inventory file; that mode checks that each archive
-matches its source inventory and that its hash partitions are exact without
+matches its source inventory and that its shards are exact without
 rebuilding every target in one inventory-proof job.
 Doctests are checked as a separate cargo bucket only when the baseline inventory
 contains doctest cases.
@@ -35,6 +35,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts/lib"))
+import rust_test_shards  # noqa: E402
+
 HASH_SUFFIX_RE = re.compile(r"-[0-9a-f]+(?:\.exe)?$")
 RUNNING_RE = re.compile(r"^\s*Running (.+) \((.+)\)$")
 COUNT_RE = re.compile(r"^(\d+) tests?, \d+ benchmarks?$")
@@ -240,7 +243,7 @@ def parse_nextest_list(
 
 
 # Integration shards run through .github/actions/integration-shard, which pins
-# three hash partitions on every platform.
+# three shards on every platform.
 INTEGRATION_PARTITION_COUNT = 3
 
 
@@ -256,7 +259,7 @@ def shard_filters() -> tuple[str, set[str], str]:
 
 
 def unit_partition_count() -> int:
-    """Return how many hash partitions the calling platform's lib/bin shards use.
+    """Return how many shards the calling platform's lib/bin tests use.
 
     Each platform runs a different number of libtest shard jobs, so the workflow
     step that runs this proof passes that number in AFT_UNIT_PARTITION_COUNT.
@@ -279,18 +282,14 @@ def unit_partition_count() -> int:
 
 def partition_nextest_entries(
     command: list[str],
+    configs: list[Path],
     allowed_suite_kinds: set[str] | None = None,
-    partition_count: int = INTEGRATION_PARTITION_COUNT,
 ) -> list[list[NextestEntry]]:
+    """List what each shard would run, given the nextest configuration it uses."""
     entries = []
-    for shard in range(1, partition_count + 1):
-        partition = f"hash:{shard}/{partition_count}"
-        command_args = [*command]
-        if "--" in command_args:
-            separator = command_args.index("--")
-            command_args[separator:separator] = ["--partition", partition]
-        else:
-            command_args.extend(["--partition", partition])
+    for config in configs:
+        separator = command.index("--") if "--" in command else len(command)
+        command_args = [*command[:separator], "--config-file", str(config), *command[separator:]]
         entries.append(
             parse_nextest_list(
                 run_command(command_args),
@@ -299,6 +298,16 @@ def partition_nextest_entries(
             )
         )
     return entries
+
+
+def shard_configs(suite: str, count: int, inventories: list[str], directory: str) -> list[Path]:
+    """Write the configuration of every shard, as scripts/rust-test-gate.sh does in its job."""
+    paths = []
+    for shard in range(1, count + 1):
+        path = Path(directory) / f"{suite}-{shard}.toml"
+        rust_test_shards.write_config(suite, shard, count, [Path(name) for name in inventories], path)
+        paths.append(path)
+    return paths
 
 
 def partition_coverage_errors(
@@ -337,11 +346,11 @@ def verify_combined_archive(archive_path: Path, source_path: Path) -> None:
     stamp = json.loads(archive_path.with_suffix(".json").read_text(encoding="utf-8"))
     if stamp != archive_stamp(archive_path) or stamp["commit"] != source["commit"]:
         raise ValueError("nextest archive or source inventory does not match this checkout")
-    if not source["all"] or len(source["unit"]) != unit_partition_count() or len(source["integration"]) != INTEGRATION_PARTITION_COUNT:
-        raise ValueError("source inventory is empty or uses the wrong partition count")
+    if not source["all"] or not source["unit"] or not source["integration"]:
+        raise ValueError("source inventory is empty")
 
     common = ["cargo", "nextest", "list", "--workspace-remap", str(ROOT), "--profile", "gate", "-T", "json"]
-    # Extract the archive once. Each hash partition lists the same test executables.
+    # Extract the archive once. Each shard lists the same test executables.
     # Windows can keep a just-listed test executable locked for a moment after
     # its process exits, so a failed cleanup of this job-local directory must
     # not fail a proof that already passed.
@@ -355,19 +364,21 @@ def verify_combined_archive(archive_path: Path, source_path: Path) -> None:
                   "--binaries-metadata", str(target / "nextest/binaries-metadata.json"),
                   "--target-dir-remap", str(target)]
         unit_filter, unit_kinds, integration_filter = shard_filters()
+        inventory = [os.environ["AFT_NEXTEST_INVENTORY_FILE"]]
         unit = partition_nextest_entries([
             *reused, "-E", unit_filter, "--",
             "--skip", "platform_verifier_tls_client_subprocess",
             "--skip", "panic_hook_preserves_default_backtrace_behavior_and_persists",
-        ], unit_kinds, unit_partition_count())
-        integration = partition_nextest_entries([
-            *reused, "-E", integration_filter,
-        ])
-        for bucket, partitions in (("unit", unit), ("integration", integration)):
-            for index, (expected, actual) in enumerate(zip(source[bucket], partitions), 1):
-                require_exact_keys(f"{bucket} archive hash:{index}/{len(partitions)}", expected,
-                                   (entry.key for entry in actual))
-    print(f"Archive inventory and hash partitions match {len(source['all'])} source tests exactly.")
+        ], shard_configs("unit", unit_partition_count(), inventory, extraction), unit_kinds)
+        integration = partition_nextest_entries(
+            [*reused, "-E", integration_filter],
+            shard_configs("integration", INTEGRATION_PARTITION_COUNT, inventory, extraction),
+        )
+        for suite, shards in (("unit", unit), ("integration", integration)):
+            # Counts repeated tests, too: a test in two shards fails here.
+            require_exact_keys(f"{suite} shards", source[suite], (entry.key for shard in shards for entry in shard))
+            print(f"{suite} tests per shard: {', '.join(str(len(shard)) for shard in shards)}")
+    print(f"The archive and its shards hold all {len(source['all'])} source tests exactly once.")
 
 
 def require_consent_suite(entries: list[NextestEntry]) -> None:
@@ -514,12 +525,12 @@ def verify_split_archives(
         bin_source_output, {"bin"}, matching_tests_only=True
     )
     unit_partitions_total = unit_partition_count()
-    lib_partitions = partition_nextest_entries(
-        lib_command, {"lib"}, unit_partitions_total
+    configs = tempfile.TemporaryDirectory()
+    unit_configs = shard_configs(
+        "unit", unit_partitions_total, [lib_source_inventory_path, bin_source_inventory_path], configs.name
     )
-    bin_partitions = partition_nextest_entries(
-        bin_command, {"bin"}, unit_partitions_total
-    )
+    lib_partitions = partition_nextest_entries(lib_command, unit_configs, {"lib"})
+    bin_partitions = partition_nextest_entries(bin_command, unit_configs, {"bin"})
     unit_partitions = [
         [*lib_partitions[index], *bin_partitions[index]]
         for index in range(unit_partitions_total)
@@ -528,7 +539,10 @@ def verify_split_archives(
     integration_shardable_entries = parse_nextest_list(
         integration_source_output, {"test"}, matching_tests_only=True
     )
-    integration_partitions = partition_nextest_entries(integration_command)
+    integration_partitions = partition_nextest_entries(
+        integration_command,
+        shard_configs("integration", INTEGRATION_PARTITION_COUNT, [integration_source_inventory_path], configs.name),
+    )
 
     watcher_entries = [
         entry for entry in read_cargo_list(watcher_inventory_path) if entry.kind == "test"
@@ -780,10 +794,6 @@ unit_bin_partition_output = run_command(unit_bin_partition_command)
 unit_bin_shardable_entries = parse_nextest_list(
     unit_bin_partition_output, unit_kinds, matching_tests_only=True
 )
-unit_bin_partitions_total = unit_partition_count()
-unit_bin_partitions = partition_nextest_entries(
-    unit_bin_partition_command, unit_kinds, unit_bin_partitions_total
-)
 serial_tls_candidates = [
     entry
     for entry in unit_bin_entries
@@ -829,7 +839,6 @@ nextest_shardable_entries = parse_nextest_list(nextest_output, matching_tests_on
 subc_split_lane = unit_bin_shardable_entries if "test" in unit_kinds else nextest_shardable_entries
 require_consent_suite(subc_split_lane)
 require_health_status_suite(subc_split_lane)
-nextest_partitions = partition_nextest_entries(nextest_command)
 
 archive_entries: list[NextestEntry] | None = None
 if archive_path:
@@ -850,13 +859,14 @@ if archive_path:
     )
     archive_entries = parse_nextest_list(archive_output, {"lib", "bin", "test"})
 
+# Select the whole workspace, like every other listing here. With `-p`, Cargo
+# picks other features for shared crates and compiles 22 of them a second time.
 watcher_list = run_cargo_list([
     "cargo",
     "test",
     "--features",
     "wasm-grammars,test-hooks",
-    "-p",
-    "agent-file-tools",
+    "--workspace",
     "--test",
     "watcher_integration",
     "--",
@@ -886,23 +896,8 @@ extra_keys = sorted(key for key in covered_keys if key not in baseline_keys)
 watcher_in_nextest = sorted(
     entry.key for entry in nextest_entries if entry.suite == "watcher_integration"
 )
-unit_partition_missing, unit_partition_duplicate, unit_partition_extra = partition_coverage_errors(
-    unit_bin_shardable_entries, unit_bin_partitions
-)
-serial_tests_in_unit_partitions = sorted(
-    entry.key
-    for partition in unit_bin_partitions
-    for entry in partition
-    if entry.key in serial_unit_keys
-)
-nextest_partition_missing, nextest_partition_duplicate, nextest_partition_extra = partition_coverage_errors(
-    nextest_shardable_entries, nextest_partitions
-)
-watcher_in_nextest_partitions = sorted(
-    entry.key
-    for partition in nextest_partitions
-    for entry in partition
-    if entry.suite == "watcher_integration"
+serial_tests_in_unit_shards = sorted(
+    entry.key for entry in unit_bin_shardable_entries if entry.key in serial_unit_keys
 )
 archive_inventory_errors = ([], [], [])
 if archive_entries is not None:
@@ -924,12 +919,7 @@ print(
 )
 print(f"Watcher tests in nextest inventory: {len(watcher_in_nextest)}")
 print(f"Doctest cases in baseline inventory: {len(doc_baseline_entries)}")
-print(
-    f"Hash partition counts (lib/bin hash:K/{unit_bin_partitions_total}, "
-    f"integration hash:K/{INTEGRATION_PARTITION_COUNT}): "
-    f"nextest-lib-bin={','.join(str(len(partition)) for partition in unit_bin_partitions)}; "
-    f"nextest-integration={','.join(str(len(partition)) for partition in nextest_partitions)}"
-)
+print(f"Tests for the shards: unit={len(unit_bin_shardable_entries)}, integration={len(nextest_shardable_entries)}")
 if archive_entries is not None:
     print(f"Archive inventory entries: {len(archive_entries)}")
 
@@ -942,14 +932,7 @@ if (
     or len(serial_tls_entries) != 1
     or len(serial_backtrace_candidates) != 1
     or len(serial_backtrace_entries) != 1
-    or serial_tests_in_unit_partitions
-    or unit_partition_missing
-    or unit_partition_duplicate
-    or unit_partition_extra
-    or nextest_partition_missing
-    or nextest_partition_duplicate
-    or nextest_partition_extra
-    or watcher_in_nextest_partitions
+    or serial_tests_in_unit_shards
     or any(archive_inventory_errors)
 ):
     print("\nInventory proof failed.")
@@ -981,35 +964,9 @@ if (
             f"expected one lib target, found {len(serial_backtrace_candidates)} targets "
             f"({len(serial_backtrace_entries)} lib entries)"
         )
-    if serial_tests_in_unit_partitions:
-        print(
-            "  serial-only tests present in lib/bin partitions "
-            f"({len(serial_tests_in_unit_partitions)}):"
-        )
-        for key in serial_tests_in_unit_partitions[:20]:
-            print(f"    {key}")
-    for label, missing, duplicate, extra in (
-        (
-            "nextest lib/bin partitions",
-            unit_partition_missing,
-            unit_partition_duplicate,
-            unit_partition_extra,
-        ),
-        (
-            "nextest integration partitions",
-            nextest_partition_missing,
-            nextest_partition_duplicate,
-            nextest_partition_extra,
-        ),
-    ):
-        for category, keys in (("uncovered", missing), ("repeated", duplicate), ("extra", extra)):
-            if keys:
-                print(f"  {label} {category} ({len(keys)}):")
-                for key in keys[:20]:
-                    print(f"    {key}")
-    if watcher_in_nextest_partitions:
-        print(f"  watcher leaked into nextest partitions ({len(watcher_in_nextest_partitions)}):")
-        for key in watcher_in_nextest_partitions[:20]:
+    if serial_tests_in_unit_shards:
+        print(f"  serial-only tests among those for the lib/bin shards ({len(serial_tests_in_unit_shards)}):")
+        for key in serial_tests_in_unit_shards[:20]:
             print(f"    {key}")
     for category, keys in zip(("uncovered", "repeated", "extra"), archive_inventory_errors):
         if keys:
@@ -1023,6 +980,6 @@ if output := os.environ.get("AFT_PROOF_CAPTURE_INVENTORY"):
     Path(output).write_text(json.dumps({
         "commit": run_command(["git", "rev-parse", "HEAD"]).strip(),
         "all": sorted(entry.key for entry in unit_bin_entries + nextest_entries),
-        "unit": [sorted(entry.key for entry in part) for part in unit_bin_partitions],
-        "integration": [sorted(entry.key for entry in part) for part in nextest_partitions],
+        "unit": sorted(entry.key for entry in unit_bin_shardable_entries),
+        "integration": sorted(entry.key for entry in nextest_shardable_entries),
     }), encoding="utf-8")

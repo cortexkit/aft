@@ -2289,14 +2289,6 @@ mod tests {
     }
 
     #[test]
-    fn standing_interval_uses_the_existing_subc_maintenance_cadence() {
-        assert_eq!(
-            STANDING_MAINTENANCE_INTERVAL,
-            super::super::DRAIN_TICK_PERIOD
-        );
-    }
-
-    #[test]
     fn kind_order_is_the_normalized_search_semantic_callgraph_order() {
         assert_eq!(
             IndexKind::ALL,

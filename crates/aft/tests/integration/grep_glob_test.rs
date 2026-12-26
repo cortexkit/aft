@@ -2276,6 +2276,28 @@ fn assert_explicit_dependency_dirs_searched(aft: &mut AftProcess, mode: &str) {
         "{mode}: {linked_glob:?}"
     );
 
+    // Naming the project as well must not lose the ignored directory: the
+    // answer is what the two separate searches find together.
+    let combined = grep_in(
+        aft,
+        &format!("grep-project-and-ignored-dir-{mode}"),
+        Some(". node_modules/pkg"),
+    );
+    let files = matched_file_names(&combined);
+    assert_eq!(files.len(), 2, "{mode}: {combined:?}");
+    assert_eq!(combined["total_matches"], 2, "{mode}: {combined:?}");
+    assert!(
+        files[0].ends_with("node_modules/pkg/index.js") && files[1].ends_with("src/app.js"),
+        "{mode}: {files:?}"
+    );
+    let combined_glob = glob_files(
+        aft,
+        &format!("glob-project-and-ignored-dir-{mode}"),
+        "**/*.js",
+        Some(". node_modules/pkg"),
+    );
+    assert_eq!(combined_glob.len(), 2, "{mode}: {combined_glob:?}");
+
     // Project-wide search keeps the ignored directory out.
     let project_wide = grep_in(aft, &format!("grep-project-wide-{mode}"), None);
     let files = matched_file_names(&project_wide);

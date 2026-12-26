@@ -214,7 +214,7 @@ class RecordingPool {
 }
 
 describe.serial("OpenCode 1 and OpenCode 2 share bridge bootstrap configuration", () => {
-  test("the first bridge differs only in the OpenCode 2 wake recovery opt-in", async () => {
+  test("the first bridge differs only in wake recovery and in who registers the edit tool", async () => {
     tempDir = mkdtempSync(join(tmpdir(), "aft-v1-v2-parity-"));
     const project = join(tempDir, "project");
     mkdirSync(project, { recursive: true });
@@ -287,7 +287,15 @@ describe.serial("OpenCode 1 and OpenCode 2 share bridge bootstrap configuration"
     );
 
     expect(v1Configure).not.toHaveProperty("retain_unrouted_completions");
-    expect(v2Configure).toEqual({ ...v1Configure, retain_unrouted_completions: true });
+    // OpenCode 1 registers its edit tool once for the process. OpenCode 2 does
+    // it per project, so there each request says it instead of the process start.
+    const { edit_slot_survives: v1EditSlot, ...sharedConfigure } = v1Configure;
+    expect(typeof v1EditSlot).toBe("boolean");
+    expect(v2Configure).toEqual({
+      ...sharedConfigure,
+      retain_unrouted_completions: true,
+      edit_registration_per_request: true,
+    });
     for (const key of ["lsp_paths_extra", "lsp_auto_install_binaries", "lsp_inflight_installs"]) {
       expect(v1Configure).not.toHaveProperty(key);
     }

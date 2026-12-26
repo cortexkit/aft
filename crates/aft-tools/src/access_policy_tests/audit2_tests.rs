@@ -103,6 +103,11 @@ fn audit2_temp_delete_sqlite_reason_names_first_failing_entry() {
         } else {
             std::fs::write(&entry, "not a database").unwrap();
         }
+        // Linux can see that no process uses the file and deletes it: see
+        // `delete_open_database_tests`.
+        if cfg!(target_os = "linux") {
+            continue;
+        }
         for (requested, recursive) in [(&entry, false), (&dir, true)] {
             assert_temp_delete_denial(&f, requested, recursive, &format!(
                 "temporary path '{}' contains a SQLite file ('{}'); AFT does not change SQLite files under the temporary directory, because they can be another program's live database",
@@ -467,6 +472,11 @@ fn audit2_temp_sqlite_files_refuse_before_read_write_or_delete() {
             &request("delete_file", json!({"file":path})),
             &f.ctx,
         );
+        if cfg!(target_os = "linux") {
+            assert!(response.success, "{name}: {:?}", response.data);
+            assert!(!path.exists());
+            continue;
+        }
         assert_eq!(
             response.data["code"], "unsafe_temp_path",
             "{name}: {:?}",
@@ -502,6 +512,46 @@ fn audit2_temp_hard_links_cannot_bypass_outside_authorization() {
     );
     assert_eq!(response.data["code"], "unsafe_temp_path");
     assert_eq!(std::fs::read_to_string(source).unwrap(), "shared inode");
+}
+
+/// A read changes nothing, so its refusal names the way to read the file. The
+/// refusal of a write or a delete keeps its text.
+#[test]
+fn audit2_temp_refusal_of_a_read_does_not_speak_of_a_change() {
+    let f = Fixture::new();
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.txt");
+    let link = temp.path().join("alias.txt");
+    std::fs::write(&source, "shared inode").unwrap();
+    std::fs::hard_link(&source, &link).unwrap();
+    let database = temp.path().join("a.sqlite");
+    std::fs::write(&database, "").unwrap();
+    let _route = f.plugin();
+    let text = |response: crate::protocol::Response| {
+        assert_eq!(response.data["code"], "unsafe_temp_path");
+        response.data["message"].as_str().unwrap().to_owned()
+    };
+    let read = |path: &std::path::Path| {
+        text(
+            f.ctx
+                .validate_read_path("audit2", "audit-session", path)
+                .unwrap_err(),
+        )
+    };
+    let write = |path: &std::path::Path| text(f.ctx.validate_path("audit2", path).unwrap_err());
+
+    let refusal = read(&link);
+    assert!(
+        refusal.contains("does not open a file with more than one hard link"),
+        "{refusal}"
+    );
+    assert!(
+        refusal.ends_with("Make a copy in your scratch folder with cp, and read the copy."),
+        "{refusal}"
+    );
+    assert!(read(&database).contains("does not open SQLite files"));
+    assert!(write(&link).contains("does not change hard-linked files"));
+    assert!(write(&database).contains("does not change SQLite files"));
 }
 
 #[test]
@@ -672,6 +722,53 @@ fn audit2_native_token_cannot_cross_sessions() {
         "wrong-session redemption must not consume the valid token: {:?}",
         own.data
     );
+}
+
+#[test]
+fn grep_asks_for_each_outside_folder_of_a_path_list_before_it_searches() {
+    let f = Fixture::new();
+    let second = f.outside.with_file_name("second");
+    for folder in [&f.root.join("src"), &f.outside.join("deep"), &second] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "a needle\n").unwrap();
+    }
+    f.ctx
+        .update_config(|config| config.harness = Some(crate::harness::Harness::Opencode));
+    let send = |path: &str, tokens: &[String]| {
+        let arguments = json!({"pattern":"needle", "path":path});
+        let native = crate::subc_translate::subc_translate_owned("grep", arguments, &f.root);
+        let mut params = Value::Object(native.unwrap().args);
+        params["permissions_granted"] = json!(tokens);
+        let mut req = request("grep", params);
+        req.session_id = Some("audit-session".into());
+        with_native_route(req, &f.ctx, |req, ctx| {
+            crate::commands::grep::handle_grep(&req, ctx)
+        })
+    };
+    // The `*` is asked for as the folder that holds all it can match.
+    let pattern = format!("src,{}/*,{}", f.outside.display(), second.display());
+    let plain = format!("src,{},{}", f.outside.display(), second.display());
+    for path in [plain, pattern] {
+        let mut tokens = Vec::new();
+        for folder in [&f.outside, &second] {
+            let ask = send(&path, &tokens);
+            assert_eq!(ask.data["code"], "permission_required", "{:?}", ask.data);
+            assert!(!ask.data.to_string().contains("needle"), "{:?}", ask.data);
+            let asked = Path::new(ask.data["asks"][0]["path"].as_str().unwrap());
+            assert_eq!(policy_path(asked), policy_path(folder), "{:?}", ask.data);
+            // A used approval comes back as a continuation for the next try.
+            let kept = ask.data["permissions_continuation"].as_array();
+            tokens = kept
+                .into_iter()
+                .flatten()
+                .chain([&ask.data["asks"][0]["grant_id"]])
+                .map(|token| token.as_str().unwrap().to_owned())
+                .collect();
+        }
+        let found = send(&path, &tokens);
+        assert!(found.success, "{:?}", found.data);
+        assert_eq!(found.data["total_matches"], 3, "{:?}", found.data);
+    }
 }
 
 /// Removes a registered task's scratch directory when the test ends.
@@ -1137,6 +1234,67 @@ fn audit4_pinned_unlink_refuses_a_held_directory_moved_after_authorization() {
     );
 }
 
+/// The folder and a link to an outside folder trade places all the time, so
+/// that each look at the path finds the one that would let the delete pass.
+/// The open folder itself says that it is outside.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_keeps_changing_places_never_leads_a_delete_out() {
+    use crate::commands::delete_file::{install_unlink_seam_for_test, UnlinkStage};
+    for delete_folder in [false, true] {
+        let s = AuthorizeSwap::new();
+        let _route = s.f.plugin();
+        for folder in [&s.sub, &s.outside_dir] {
+            std::fs::create_dir(folder.join("tree")).unwrap();
+            std::fs::write(folder.join("tree/leaf.txt"), "leaf").unwrap();
+        }
+        let (sub, outside) = (s.sub.clone(), s.outside_dir.clone());
+        let gone = s.f.root.join("sub-gone");
+        let mut is_link = false;
+        let mut show = move |link: bool| {
+            if link == is_link {
+                return;
+            }
+            if link {
+                std::fs::rename(&sub, &gone).unwrap();
+                std::os::unix::fs::symlink(&outside, &sub).unwrap();
+            } else {
+                std::fs::remove_file(&sub).unwrap();
+                std::fs::rename(&gone, &sub).unwrap();
+            }
+            is_link = link;
+        };
+        // The link is there when the folder is opened, the folder when its
+        // path is resolved or judged, and the link again when it is compared.
+        let mut looks = 0;
+        let _seam = install_unlink_seam_for_test(Box::new(move |stage| match stage {
+            UnlinkStage::BeforePin | UnlinkStage::AfterAuthorize => show(true),
+            UnlinkStage::BeforeAuthorize => show(false),
+            UnlinkStage::Pinned => {
+                looks += 1;
+                show(looks % 2 == 0);
+            }
+            UnlinkStage::BeforeUnlink => {}
+        }));
+        let target = s
+            .sub
+            .join(if delete_folder { "tree" } else { "victim.txt" });
+        let response = crate::commands::delete_file::handle_delete_file(
+            &request(
+                "delete_file",
+                json!({"file": target, "recursive": delete_folder}),
+            ),
+            &s.f.ctx,
+        );
+        assert!(!response.success, "{:?}", response.data);
+        assert_eq!(
+            std::fs::read_to_string(s.outside_dir.join("victim.txt")).unwrap(),
+            "outside"
+        );
+        assert!(s.outside_dir.join("tree/leaf.txt").exists());
+    }
+}
+
 /// On Windows the entry is deleted through a handle bound to the entry
 /// itself. A parent replaced by a junction to an outside directory after the
 /// caller's authorization makes the handle open the outside entry; its real
@@ -1521,7 +1679,7 @@ fn audit5_windows_location_names_the_opened_entry() {
     let link = f.root.join("link");
     junction(&link, &target);
     assert_eq!(
-        location(&open_entry(&link).unwrap()).unwrap(),
+        location(&open_entry(&link).unwrap(), &link).unwrap(),
         root.join("link")
     );
     let first = f.root.join("first.txt");
@@ -1529,17 +1687,17 @@ fn audit5_windows_location_names_the_opened_entry() {
     let second = f.root.join("second.txt");
     std::fs::hard_link(&first, &second).unwrap();
     assert_eq!(
-        location(&open_entry(&second).unwrap()).unwrap(),
+        location(&open_entry(&second).unwrap(), &second).unwrap(),
         root.join("second.txt")
     );
     assert_eq!(
-        location(&open_entry(&first).unwrap()).unwrap(),
+        location(&open_entry(&first).unwrap(), &first).unwrap(),
         root.join("first.txt")
     );
     let file_link = f.root.join("file-link.txt");
     create_windows_symlink(&first, &file_link);
     assert_eq!(
-        location(&open_entry(&file_link).unwrap()).unwrap(),
+        location(&open_entry(&file_link).unwrap(), &file_link).unwrap(),
         root.join("file-link.txt")
     );
 }
@@ -2600,3 +2758,7 @@ fn outside_retry_cannot_override_a_floor_and_logs_the_refusal() {
 }
 
 use crate::native_route::with_native_route;
+
+#[cfg(target_os = "linux")]
+#[path = "delete_open_database_tests.rs"]
+mod delete_open_database_tests;

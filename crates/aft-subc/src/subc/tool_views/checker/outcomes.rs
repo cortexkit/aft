@@ -95,7 +95,7 @@ pub(super) fn notice_samples(pin: &str) -> impl Iterator<Item = Value> {
 #[test]
 fn bash_tool_views_paint_stops_neutral_but_keep_errors_red() {
     let mut checked = 0;
-    for pin in SHIPPED.keys().chain(VERSIONED_VIEW_PINS.iter()) {
+    for pin in tool_view_pins() {
         let view = view(pin).unwrap();
         let tool = view.tool.as_ref().unwrap();
         if tool.name != "bash" {
@@ -125,31 +125,16 @@ fn bash_tool_views_paint_stops_neutral_but_keep_errors_red() {
 
 #[test]
 fn earlier_bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
-    let current_bash_pins = current_bash_view_pins();
-    for (pin, entry) in SHIPPED
-        .iter()
-        .filter(|(_, entry)| entry.tool.name == "bash")
-    {
-        let (_, history) = entry
-            .history
-            .split_last()
-            .expect("shortened-output revision");
-        let history = if current_bash_pins.contains_key(pin) {
-            // Argument help has its own revision but leaves the page unchanged.
-            history.split_last().unwrap().1
+    let historical: Value = fixture_json("tool_views/historical-bash-pages.json");
+    for pin in legacy_pins().filter(|pin| pin.starts_with("tp1:bash:")) {
+        let manifest = view(pin).unwrap();
+        let schema = &manifest.record_schema;
+        let has_tail = schema.completion_fields.contains_key("tail");
+        let pages = &historical[if has_tail {
+            "with-tail"
         } else {
-            history
-        };
-        let [.., previous, _, _, current, _retained_output] = history else {
-            panic!("expected a live shell output revision for {pin}");
-        };
-        let schema = &current.record_schema;
-        let mut previous_page = previous.template["page"].clone();
-        // Compare with the pre-live fallback without its old page line caps.
-        let source = previous_page["source"].as_str().unwrap();
-        previous_page["source"] = json!(source
-            .replace(" maxLines={1}", "")
-            .replace(" maxLines={40}", ""));
+            "without-tail"
+        }];
         let input = json!({"command":"printf ok", "description":"Print output"});
         for (fields, task) in [
             (json!({"callPhase":"running"}), None),
@@ -168,7 +153,7 @@ fn earlier_bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
         ] {
             let mut sample = fields;
             sample["input"] = input.clone();
-            if !schema.completion_fields.contains_key("tail") && sample["completion"].is_object() {
+            if !has_tail && sample["completion"].is_object() {
                 sample["completion"].as_object_mut().unwrap().remove("tail");
             }
             let page = |template: &Value| {
@@ -176,12 +161,12 @@ fn earlier_bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
                     pin,
                     template,
                     schema,
-                    &entry.tool.input_schema,
+                    &manifest.tool.as_ref().unwrap().input_schema,
                     &sample,
                     Profile::ToolPage,
                 )
             };
-            let rendered = page(&current.template["page"]);
+            let rendered = page(&pages["live"]);
             let (shell, fallback) = shell_output(&rendered);
             assert_eq!(
                 string_prop(shell, "ShellOutput", "task"),
@@ -192,7 +177,7 @@ fn earlier_bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
             without_live_shell.extend_from_slice(fallback);
             assert_eq!(
                 without_live_shell,
-                page(&previous_page).blocks,
+                page(&pages["before-live"]).blocks,
                 "{pin}: {sample}"
             );
         }
@@ -282,17 +267,17 @@ fn bash_page_uses_retained_output_when_shells_is_unavailable() {
 
 #[test]
 fn patch_row_keeps_the_file_label_and_status_in_fixed_space() {
-    let (pin, entry) = SHIPPED
-        .iter()
-        .find(|(_, entry)| entry.tool.name == "patch")
+    let pin = legacy_pins()
+        .find(|pin| pin.starts_with("tp1:patch:"))
         .unwrap();
     let manifest = view(pin).unwrap();
-    let samples = tool_samples("patch", &entry.tool.input_schema, &manifest.record_schema);
+    let input_schema = &manifest.tool.as_ref().unwrap().input_schema;
+    let samples = tool_samples("patch", input_schema, &manifest.record_schema);
     let row = evaluate(
         pin,
         &manifest.template["row"],
         &manifest.record_schema,
-        &entry.tool.input_schema,
+        input_schema,
         &samples[0],
         Profile::ToolRow,
     );
@@ -313,16 +298,15 @@ fn patch_row_keeps_the_file_label_and_status_in_fixed_space() {
 
 #[test]
 fn patch_page_removes_only_the_diff_line_prefix() {
-    let (pin, entry) = SHIPPED
-        .iter()
-        .find(|(_, entry)| entry.tool.name == "patch")
+    let pin = legacy_pins()
+        .find(|pin| pin.starts_with("tp1:patch:"))
         .unwrap();
     let manifest = view(pin).unwrap();
     let page = evaluate(
         pin,
         &manifest.template["page"],
         &manifest.record_schema,
-        &entry.tool.input_schema,
+        &manifest.tool.as_ref().unwrap().input_schema,
         &json!({"input":{"patchText":"*** Begin Patch\n*** End Patch"},
             "detail":{"files":[{"path":"a.txt","diff":"--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n   keep spaces\n--old-value\n++new+value\n"}]}}),
         Profile::ToolPage,
@@ -366,7 +350,7 @@ fn patch_page_removes_only_the_diff_line_prefix() {
 fn bash_page_says_when_retained_output_was_shortened() {
     const NOTICE: &str = "Output was shortened to fit; the end may be missing.";
     let mut checked = 0;
-    for pin in SHIPPED.keys().chain(VERSIONED_VIEW_PINS.iter()) {
+    for pin in tool_view_pins() {
         let manifest = view(pin).unwrap();
         let tool = manifest.tool.as_ref().unwrap();
         if tool.name != "bash" {
@@ -562,7 +546,7 @@ fn bash_terminal_notices_paint_stops_neutral_but_keep_errors_red() {
 
 fn assert_edit_page_says_the_diff_is_unavailable(record: Value) {
     let mut checked = 0;
-    for pin in SHIPPED.keys().chain(VERSIONED_VIEW_PINS.iter()) {
+    for pin in tool_view_pins() {
         let view = view(pin).unwrap();
         let tool = view.tool.as_ref().unwrap();
         // The Hashline edit takes a patch, and its page has no such line.

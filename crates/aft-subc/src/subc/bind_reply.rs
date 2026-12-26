@@ -185,14 +185,14 @@ pub(super) async fn send_cached_health_response(
     ownership_summary: Value,
     settings: Option<&settings::Session>,
 ) -> Result<(), SubcError> {
-    let mut report = build_health_report(
+    let mut report = health::build_module_health_report(
         health_rollup_cache,
         executor,
         pending_binds,
         metrics,
         shared_app,
+        settings,
     );
-    settings::note_health(&mut report, settings);
     health::with_route_ownership_summary(&mut report, ownership_summary);
     let body = serde_json::to_vec(&ModuleControlResponse::from(report)).map_err(SubcError::Json)?;
     let response = Frame::build_with_version(

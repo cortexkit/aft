@@ -71,6 +71,16 @@ use crate::parser::LangId;
 /// calls to the outline table.
 pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v15-callback-ownership+record-27";
 
+/// The version of what a resolution stores, apart from the records it is made
+/// from. A checkout's state names it with its call graph, so a graph of
+/// another version is built again from the records, which stay as they are:
+/// text and meaning are not touched. 2 stores the rows of the methods a file
+/// declares, and in place of the methods an unknown receiver keeps alive
+/// their name. 3 binds a JavaScript or TypeScript import to the file the
+/// module resolver prefers when several files share its stem, such as
+/// `user.service.ts` over `user.service.js`.
+const RESOLUTION_VERSION: u32 = 3;
+
 /// The language of a resolver configuration file the call graph reads raw,
 /// or the start of it. A configuration record also holds the TODO markers
 /// of the file's comments, read in the grammar the file's name calls for
@@ -136,32 +146,109 @@ pub fn record_key(
     aft_store::content::RecordKey::new(content, &keyed_language(language), EXTRACTOR_VERSION)
 }
 
-/// Keep old graph fragments from being paired with newer records another
-/// checkout wrote for a changed language in the shared store.
-pub(super) fn graph_version(
-    state: &aft_store::checkout::CheckoutState,
-) -> std::borrow::Cow<'static, str> {
-    let languages: std::collections::BTreeSet<_> = state
-        .paths()
-        .iter()
-        .filter_map(|record| {
-            if builtin_language_revision(&record.language).is_some() {
-                return Some(record.language.as_str());
-            }
-            let path = Path::new(std::str::from_utf8(&record.path).ok()?);
-            super::grammar::downloaded_language(path)
-        })
-        .collect();
-    if languages.is_empty() {
-        EXTRACTOR_VERSION.into()
-    } else {
-        let mut version = EXTRACTOR_VERSION.to_owned();
-        for language in languages {
+/// Graph version of a checkout whose languages have no revision of their own.
+pub(super) fn base_graph_version() -> String {
+    format!("{EXTRACTOR_VERSION}{GRAPH_PART}{RESOLUTION_VERSION}")
+}
+
+/// Stands before [`RESOLUTION_VERSION`] in a graph's version.
+const GRAPH_PART: &str = "+graph-";
+
+/// The version of the records that a graph of `version` was made from. A
+/// version without [`GRAPH_PART`] is from an AFT that had none yet.
+fn record_version(version: &str) -> String {
+    let Some((before, rest)) = version.split_once(GRAPH_PART) else {
+        return version.to_string();
+    };
+    let after = rest.find('+').map_or("", |at| &rest[at..]);
+    format!("{before}{after}")
+}
+
+/// The call graph a checkout's published state names, as this build sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StateGraph {
+    /// Made by this build's version, which is named.
+    Current(String),
+    /// Made by another version of AFT. This build cannot read it.
+    Other { theirs: String, ours: String },
+    /// None, or one that does not say what made it.
+    None,
+}
+
+impl StateGraph {
+    /// Whether the graph is of another version while the records it was made
+    /// from are the ones this build reads. Then outlines and TODO markers can
+    /// be read, and only the call graph has to be built.
+    pub(super) fn only_graph_differs(&self) -> bool {
+        matches!(self, Self::Other { theirs, ours }
+            if record_version(theirs) == record_version(ours))
+    }
+}
+
+/// Extractor dependencies gathered while processing the checkout's paths.
+#[derive(Default)]
+pub(super) struct GraphDependencies(std::collections::BTreeSet<&'static str>);
+
+impl GraphDependencies {
+    pub(super) fn observe(&mut self, record: &aft_store::checkout::PathRecord) {
+        #[cfg(test)]
+        GRAPH_PATH_VISITS.with(|visits| visits.set(visits.get() + 1));
+        let language = record.language.as_str();
+        if builtin_language_revision(language).is_some() {
+            self.0.insert(language);
+        } else if let Ok(path) = std::str::from_utf8(&record.path) {
+            // A downloaded grammar matters even if this file has no parse.
+            self.0
+                .extend(super::grammar::downloaded_language(Path::new(path)));
+        }
+    }
+
+    pub(super) fn version(self) -> String {
+        let mut version = base_graph_version();
+        for language in self.0 {
             version.push('+');
             version.push_str(&keyed_language(language));
         }
-        version.into()
+        version
     }
+
+    pub(super) fn validate(self, state: &aft_store::checkout::CheckoutState) -> Option<String> {
+        let version = self.version();
+        state.has_fragments_for(&version).then_some(version)
+    }
+
+    pub(super) fn graph_of(self, state: &aft_store::checkout::CheckoutState) -> StateGraph {
+        let ours = self.version();
+        match state.graph_extractor() {
+            Some(theirs) if theirs == ours => StateGraph::Current(ours),
+            Some(theirs) => StateGraph::Other {
+                theirs: theirs.to_string(),
+                ours,
+            },
+            None => StateGraph::None,
+        }
+    }
+}
+
+pub(super) fn stamp_fragments(
+    state: aft_store::checkout::CheckoutState,
+    mut fragment: impl FnMut(&aft_store::checkout::PathRecord) -> Option<aft_store::ids::Digest128>,
+) -> Result<aft_store::checkout::CheckoutState, aft_store::checkout::StateError> {
+    let mut dependencies = GraphDependencies::default();
+    let fragments = state
+        .paths()
+        .iter()
+        .map(|record| {
+            dependencies.observe(record);
+            fragment(record)
+        })
+        .collect();
+    state.with_fragments_for(fragments, &dependencies.version())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static GRAPH_PATH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `language` (as [`language_for`] chose it) is one the call graph
@@ -187,8 +274,11 @@ pub fn scan_policy() -> aft_store::scan::ScanPolicy {
                 .then_some(CSharpProjects::PROJECT_READ_LIMIT)
         }),
         // A marker exists for a moment, and the watcher never reports its
-        // removal, so a scan that recorded one would keep it for good.
+        // removal, so a scan that recorded one would keep it for good. Marker
+        // folders are skipped whole so the walk never enters them either.
         skip_file: Some(crate::watcher_markers::is_marker_path),
+        skip_dir: Some(crate::watcher_markers::is_marker_path),
+        check_opened: Some(aft_base::call_places::check_member),
         leaves_ignore_files: Some(aft_base::project_walk::leaves_ignore_files),
         ..aft_store::scan::ScanPolicy::default()
     }
@@ -1100,6 +1190,51 @@ fn blob_ref_kind(kind: RefKind) -> BlobRefKind {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn graph_version_includes_downloaded_extension_even_without_a_parse() {
+        use aft_store::checkout::{CheckoutState, PathKind, PathRecord, StatEvidence};
+        use aft_store::ids::{ContentKey, Digest128};
+
+        let state = |path: &str| {
+            CheckoutState::new(
+                Vec::new(),
+                Digest128::of(b""),
+                vec![PathRecord {
+                    path: path.into(),
+                    mode: 0o100_644,
+                    kind: PathKind::Text,
+                    content: ContentKey::of(b"empty recorded language"),
+                    link: Default::default(),
+                    stat: StatEvidence::default().into(),
+                    language: Default::default(),
+                }],
+            )
+            .unwrap()
+        };
+        let plain = super::base_graph_version();
+        let luau = if cfg!(feature = "wasm-grammars") {
+            format!("{plain}+{}", super::keyed_language("luau"))
+        } else {
+            plain.clone()
+        };
+        for (path, expected) in [("file.luau", &luau), ("file.txt", &plain)] {
+            let stamped = super::stamp_fragments(state(path), |_| None).unwrap();
+            let mut dependencies = super::GraphDependencies::default();
+            let decoded = CheckoutState::decode_payload_with_paths(&stamped.encode(), |record| {
+                dependencies.observe(record);
+            })
+            .unwrap();
+            assert_eq!(dependencies.validate(&decoded).as_ref(), Some(expected));
+            assert_eq!(
+                stamped.encode(),
+                state(path)
+                    .with_fragments_for(vec![None], expected)
+                    .unwrap()
+                    .encode()
+            );
+        }
+    }
+
+    #[test]
     fn grammar_unavailable_survives_the_content_record_boundary() {
         const CHILD: &str = "AFT_TEST_CONTENT_MISSING_GRAMMAR_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -1895,4 +2030,34 @@ mod tests {
             // passes whose cost grows with the square of the depth.
         }
     }
+}
+
+/// The index keeps nothing from a second name of a file in a closed folder.
+#[cfg(test)]
+#[test]
+fn a_scan_does_not_read_a_second_name_of_a_closed_file() {
+    use aft_store::scan::{scan, ContentKind, ContentSink};
+    #[derive(Default)]
+    struct Paths(std::sync::Mutex<Vec<Vec<u8>>>);
+    impl ContentSink for Paths {
+        fn read(&self, path: &[u8], _: aft_store::ids::ContentKey, _: ContentKind, _: &[u8]) {
+            self.0.lock().unwrap().push(path.to_vec());
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let (root, closed) = (base.join("root"), base.join("closed"));
+    for folder in [&root, &closed] {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join("own.rs"), "fn own() {}\n").unwrap();
+    }
+    std::fs::hard_link(root.join("own.rs"), root.join("copy.rs")).unwrap();
+    std::fs::hard_link(closed.join("own.rs"), root.join("second.rs")).unwrap();
+    aft_base::opened_floor::register([closed], []);
+    let paths = Paths::default();
+    let done = scan(&root, &scan_policy(), None, &paths).unwrap();
+    let mut read = paths.0.into_inner().unwrap();
+    read.sort();
+    assert_eq!(read, [b"copy.rs".to_vec(), b"own.rs".to_vec()]);
+    assert_eq!(done.counters.unreadable, 1);
 }

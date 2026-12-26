@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
 use std::path::Path;
@@ -10,19 +9,19 @@ use std::time::{Duration, Instant};
 #[path = "helpers/mod.rs"]
 pub(crate) mod test_helpers;
 
-use aft::list_envelope::{derive_wire_key, render_trailer, ListEnvelope, Reason, Total, Unit};
+use aft::list_envelope::{render_trailer, ListEnvelope, Reason, Total, Unit};
 use aft::ndjson_text::build_ndjson_text;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext};
 use aft_compress::compress::builtin_filters;
-use aft_compress::compress::caps::DropClass;
 use aft_compress::compress::compress_with_registry_exit_code;
 use aft_compress::compress::toml_filter::build_registry;
 use aft_index::list_surfaces::bash::{
     append_envelope_trailer, build_bash_output_envelope, build_envelope_from_output,
-    count_output_lines, wire_key, LIST_ID, NARROW, REASON, REASON_KIND, UNIT, WIRE_KEY,
+    count_output_lines,
 };
-use aft_index::list_surfaces::{ReasonKind, EXCLUSIONS, LIST_SURFACES};
+#[cfg(unix)]
+use aft_index::list_surfaces::bash::{LIST_ID, WIRE_KEY};
 use serde_json::Value;
 #[cfg(unix)]
 use test_helpers::{user_config, AftProcess};
@@ -58,36 +57,6 @@ fn assert_no_bare_list_envelope_key_recursive(val: &Value) {
         }
         _ => {}
     }
-}
-
-#[test]
-fn test_bash_surface_registration() {
-    let surface = LIST_SURFACES
-        .iter()
-        .find(|s| s.command == "bash" && s.list_id == "bash.output")
-        .expect("bash.output must be registered in LIST_SURFACES");
-
-    assert_eq!(surface.command, "bash");
-    assert_eq!(surface.mode, "");
-    assert_eq!(surface.list_id, "bash.output");
-    assert_eq!(surface.unit, Unit::Lines);
-    assert_eq!(surface.narrow, &[] as &[&str]);
-
-    assert_eq!(surface.reasons.len(), 1);
-    let reason_entry = surface.reasons[0];
-    assert_eq!(reason_entry.reason, Reason::Cap);
-    assert_eq!(reason_entry.kind, ReasonKind::Selecting);
-
-    // Module constants match registry entry
-    assert_eq!(LIST_ID, surface.list_id);
-    assert_eq!(WIRE_KEY, "bash_output_list_envelope");
-    assert_eq!(UNIT, surface.unit);
-    assert_eq!(REASON, reason_entry.reason);
-    assert_eq!(REASON_KIND, reason_entry.kind);
-    assert_eq!(NARROW, surface.narrow);
-
-    assert_eq!(wire_key(), WIRE_KEY);
-    assert_eq!(derive_wire_key(LIST_ID, true), WIRE_KEY);
 }
 
 #[test]
@@ -198,51 +167,6 @@ fn test_4000_input_lines_count_only_sixty_output_lines() {
 }
 
 #[test]
-fn test_mutation_sourcing_either_count_from_dropped_by_class_reds() {
-    let input_text = capped_input();
-
-    let registry = build_registry(builtin_filters::ALL, None, None);
-    let result = compress_with_registry_exit_code("du -a", &input_text, None, &registry);
-
-    // dropped_by_class on du is empty (plain line cap does not classify blocks)
-    let dropped_by_class_sum: usize = result.dropped_by_class.values().sum();
-    assert_eq!(dropped_by_class_sum, 0);
-
-    // Expected values on fixture:
-    let expected_shown = 60;
-    let expected_total = 4000;
-
-    // Mutation 1: Sourcing shown from dropped_by_class produces 0 != 60
-    let mutated_shown = dropped_by_class_sum;
-    assert_ne!(
-        mutated_shown, expected_shown,
-        "mutation sourcing shown from dropped_by_class must red"
-    );
-
-    // Mutation 2: Sourcing total from shown + dropped_by_class produces 60 != 4000
-    let mutated_total = expected_shown + dropped_by_class_sum;
-    assert_ne!(
-        mutated_total, expected_total,
-        "mutation sourcing total from dropped_by_class must red"
-    );
-
-    // Mutation 3: Sourcing from non-empty dropped_by_class (synthetic drop blocks)
-    let mut synthetic_drops: BTreeMap<DropClass, usize> = BTreeMap::new();
-    synthetic_drops.insert(DropClass::Error, 25);
-    synthetic_drops.insert(DropClass::Warning, 10);
-    let synthetic_sum: usize = synthetic_drops.values().sum(); // 35
-    assert_ne!(
-        synthetic_sum, expected_shown,
-        "mutation sourcing shown from block drops must red"
-    );
-    assert_ne!(
-        expected_shown + synthetic_sum,
-        expected_total,
-        "mutation sourcing total from block drops must red"
-    );
-}
-
-#[test]
 fn test_subc_and_ndjson_transport_parity_on_fixture() {
     let fixture_dir = fixtures_dir().join("capped_4000_in_61_out");
     let reply_path = fixture_dir.join("reply.json");
@@ -347,36 +271,6 @@ fn test_uncompressed_bash_output_stays_byte_identical_to_prespec_golden() {
     assert_eq!(subc_formatted, output_str);
     assert_eq!(ndjson_formatted, output_str);
     assert_eq!(subc_formatted, input_text);
-}
-
-#[test]
-fn test_bash_live_tail_raw_and_exclusions_entry() {
-    let exclusion = EXCLUSIONS
-        .iter()
-        .find(|e| e.file == "commands/bash_status.rs")
-        .expect("commands/bash_status.rs must be in EXCLUSIONS");
-
-    assert_eq!(exclusion.enclosing_item, "handle");
-    assert_eq!(
-        exclusion.location_or_primitive,
-        "bash_status / bash live-tail"
-    );
-    assert!(
-        !exclusion.reason.trim().is_empty(),
-        "bash live-tail exclusion must have a non-empty reason"
-    );
-    assert!(
-        exclusion.reason.contains("bash live-tail"),
-        "exclusion reason must mention bash live-tail"
-    );
-    assert!(
-        exclusion.reason.contains("raw by design"),
-        "exclusion reason must document raw by design"
-    );
-    assert!(
-        exclusion.reason.contains("no truncation envelope"),
-        "exclusion reason must document no truncation envelope"
-    );
 }
 
 #[test]

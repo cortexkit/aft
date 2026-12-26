@@ -12,7 +12,8 @@ use std::path::PathBuf;
 /// Returns: `{ name, file_count, changed_count, paths, unchanged, created_at,
 /// storage_path, durability }` on success. `paths` lists every file written;
 /// `unchanged` lists those that already matched the checkpoint, and
-/// `changed_count` counts the rest. A restore is all or nothing: if any file
+/// `changed_count` counts the rest. Naming a link also restores the file it led
+/// to, if the checkpoint holds that file. A restore is all or nothing: if any file
 /// cannot be written, the others are rolled back and the command fails naming it.
 /// If the requested checkpoint is missing, mention possible loss during a restart
 /// only when loading persisted checkpoints found none for this session.
@@ -63,7 +64,7 @@ fn handle_restore_checkpoint_impl(
                 ));
             }
         }
-        requested_paths
+        with_link_targets(req, ctx, name, requested_paths)?
     } else {
         validate_restore_paths(&req.id, ctx, &checkpoint_paths)?
     };
@@ -165,6 +166,29 @@ pub(crate) fn requested_restore_paths(
         }
     }
     Ok(Some(validated))
+}
+
+/// `requested`, and the files that the links among them led to when the
+/// checkpoint `name` was made. Each added file is checked like a named one.
+pub(crate) fn with_link_targets(
+    req: &RawRequest,
+    ctx: &AppContext,
+    name: &str,
+    mut requested: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>, Response> {
+    // The checks below can take long, so they run without the store's lock.
+    let targets = ctx
+        .checkpoint()
+        .lock()
+        .saved_link_targets(req.session(), name, &requested)
+        .map_err(|error| Response::error(&req.id, error.code(), error.to_string()))?;
+    for target in targets {
+        if !requested.contains(&target) {
+            ctx.validate_write_location(&req.id, &target)?;
+            requested.push(target);
+        }
+    }
+    Ok(requested)
 }
 
 fn checkpoint_not_found_response(

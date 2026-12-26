@@ -4,8 +4,8 @@ use std::sync::OnceLock;
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 use crate::run_tool_call::{
-    run_tool_call_with_reply_visibility, strip_agent_preview_arg_owned, DispatchFn,
-    ToolCallContext, ToolCallOutcome,
+    report_hashline_downgrade, run_tool_call_with_reply_visibility, strip_agent_preview_arg_owned,
+    DispatchFn, ToolCallContext, ToolCallOutcome,
 };
 
 type StandaloneDispatch = fn(RawRequest, &AppContext) -> Response;
@@ -94,6 +94,12 @@ pub fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn
         }
         None => None,
     };
+    let registration = match crate::edit_registration::bind(req, ctx) {
+        Ok(registration) => registration,
+        Err(refusal) => return refusal,
+    };
+    // A registration the request carried has decided the session's edit format.
+    let edit_slot_survives = edit_slot_survives.filter(|_| registration.is_none());
     ctx.retry_database_runtime_inline(name);
     let report_registration_downgrade = edit_slot_survives.is_some();
     let config = ctx.config();
@@ -151,7 +157,12 @@ pub fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn
         None,
         false,
     ) {
-        ToolCallOutcome::Unary(result) => response_with_text(result.response, result.text),
+        ToolCallOutcome::Unary(mut result) => {
+            if registration.is_some_and(|registration| registration.report_downgrade) {
+                report_hashline_downgrade(&mut result);
+            }
+            response_with_text(result.response, result.text)
+        }
     }
 }
 

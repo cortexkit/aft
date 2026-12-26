@@ -124,26 +124,6 @@ fn settle(ctx: &AppContext, what: &str, mut done: impl FnMut(&AppContext) -> boo
     );
 }
 
-fn assert_named(reason: &str, store: PersistedStore, path: &Path) {
-    assert!(
-        reason.contains(CODE),
-        "reason must carry the code: {reason}"
-    );
-    assert!(
-        reason.contains(store.name()),
-        "reason must name {store}: {reason}"
-    );
-    assert!(
-        reason.contains(&path.display().to_string()),
-        "reason must name {}: {reason}",
-        path.display()
-    );
-    assert!(
-        reason.contains(&FUTURE.to_string()),
-        "reason must carry the version: {reason}"
-    );
-}
-
 fn assert_status_lists(ctx: &AppContext, store: PersistedStore) -> Value {
     let status = ctx.build_status_snapshot();
     let reason = format!("{CODE}:{}", store.name());
@@ -418,7 +398,7 @@ fn future_index_store_segment_is_refused_by_name_and_left_byte_identical() {
     unchanged("by the foreground build");
 }
 
-/// As [`assert_named`], for the data layer's index store.
+/// The refusal names the code, the store's path and the version.
 fn assert_named_index_store(reason: &str, path: &Path) {
     assert_eq!(
         reason,
@@ -460,11 +440,14 @@ fn future_aft_db_is_refused_by_name_and_left_byte_identical() {
         .expect("persistence-dependent tools must be refused");
     let refused = serde_json::to_value(refused).unwrap();
     assert_eq!(refused["code"], "database_unavailable", "{refused}");
-    assert_named(
-        refused["message"].as_str().unwrap_or_default(),
-        PersistedStore::AftDb,
-        &db_path,
+    // The message says what to do. Which store it is stays in the status below.
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("A newer AFT has updated the data")),
+        "{refused}"
     );
+    assert_eq!(refused["db_version"], FUTURE, "{refused}");
     assert_status_lists(&ctx, PersistedStore::AftDb);
 }
 

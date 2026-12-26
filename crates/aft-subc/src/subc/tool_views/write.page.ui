@@ -1,8 +1,13 @@
 export const outcome = view.completion.outcome ?? view.record.outcome
+
 export const reason = view.completion.reason ?? view.record.reason
+
 export const added = view.completion.addedLines ?? view.record.addedLines
+
 export const removed = view.completion.removedLines ?? view.record.removedLines
+
 export const invalidSyntax = reason == "invalid_syntax" || reason == "syntax_error"
+
 export const applied = outcome == "success" && !invalidSyntax
 
 <CardHeader title="Write" subtitle={applied ? "Applied · 1 change" + (added != null && removed != null ? " · +" + Text(added) + " −" + Text(removed) : "") : null} />

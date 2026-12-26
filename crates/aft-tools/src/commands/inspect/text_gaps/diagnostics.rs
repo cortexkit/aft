@@ -78,6 +78,8 @@ enum Cause<'a> {
     DidNotFinish,
     OutsideProject,
     ExcludedByTsconfig,
+    /// The session's rights kept the checker from starting.
+    Rights(&'static str),
 }
 
 fn classify<'a>(kind: &str, code: &str, producer: &str, reason: &'a str) -> Cause<'a> {
@@ -92,6 +94,9 @@ fn classify<'a>(kind: &str, code: &str, producer: &str, reason: &'a str) -> Caus
         ("uncovered_file", EXCLUDED_BY_TSCONFIG_REASON_CODE) => return Cause::ExcludedByTsconfig,
         ("uncovered_file", XCODE_PROJECT_ONLY_REASON_CODE) => return Cause::XcodeProjectOnly,
         _ => {}
+    }
+    if let Some(gap) = crate::lsp::server_start::rights_gap(reason) {
+        return Cause::Rights(gap.text);
     }
     if code == "rust_analyzer_capacity_exhausted" || has("rust_analyzer_capacity_exhausted:") {
         Cause::Busy
@@ -311,6 +316,7 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                 String::new(),
             ),
             Cause::XcodeProjectOnly => (XCODE_PROJECT_ONLY_REASON.into(), String::new()),
+            Cause::Rights(text) => (text.into(), String::new()),
             Cause::OutsideProject => (OUTSIDE_PROJECT_REASON.into(), String::new()),
             Cause::ExcludedByTsconfig => ("their tsconfig excludes them".into(), String::new()),
             other => {

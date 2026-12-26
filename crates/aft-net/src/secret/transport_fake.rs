@@ -75,6 +75,10 @@ pub struct State {
     /// know the method.
     pub port_targets: Option<Value>,
     pub port_asks: usize,
+    pub hold_catalog: bool,
+    pub advertises_workers_choice: bool,
+    pub rejects_workers_choice: bool,
+    pub catalog_asks: usize,
     filed: HashSet<PendingKey>,
     approved: HashSet<PendingKey>,
     pub(super) pending: HashMap<PendingKey, Value>,
@@ -438,7 +442,19 @@ impl FakeClaustrum {
                                     }
                                     if request.header.ty != FrameType::Request { continue; }
                                     let value: Value = serde_json::from_slice(&request.body).unwrap();
-                                    let (reply, error) = if value["op"] == "route.open" {
+                                    let (reply, error) = if value["op"] == "catalog.list" {
+                                        assert_eq!(value["module_id"], "claustrum");
+                                        let mut state = state.lock().unwrap();
+                                        state.catalog_asks += 1;
+                                        if state.hold_catalog { continue; }
+                                        let provides = if state.advertises_workers_choice {
+                                            json!(["secret-workers-choice/v1"])
+                                        } else {
+                                            json!([])
+                                        };
+                                        let listed = json!([{"module_id":"claustrum", "state":"running", "roles":[], "control_ops":[], "capabilities":{"provides":provides, "requires":[], "must_never_reach":[]}}]);
+                                        (aft_base::subc_fake::catalog_reply(&value, 1, &listed), false)
+                                    } else if value["op"] == "route.open" {
                                         assert_eq!(value["target"], json!({"kind":"management_surface","module_id":"claustrum"}));
                                         assert!(value.get("scope").is_some());
                                         let (hold, error) = {
@@ -468,7 +484,14 @@ impl FakeClaustrum {
                                          state.params.push(value["params"].clone());
                                         if state.disconnect { break; }
                                         if state.hold_reply { continue; }
-                                        let mut reply = state.request_error.clone().unwrap_or_else(|| state.serve(&principal, value["params"].clone()));
+                                        let params = &value["params"];
+                                        let mut reply = if state.rejects_workers_choice && params["coverage"] == "agent_and_workers" {
+                                            invalid()
+                                        } else if principal == "aft" && params["target"]["scheme"] == "https" && params.get("name").is_none() {
+                                            refusal("not_found", "permanent")
+                                        } else {
+                                            state.request_error.clone().unwrap_or_else(|| state.serve(&principal, params.clone()))
+                                        };
                                         let error = reply.get("code").is_some();
                                         if error {
                                             if let Some(message) = &state.module_error_message {

@@ -61,6 +61,8 @@ mod local_secret_tables_tests;
 pub(crate) mod wal_credit_probe;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 29;
+/// First AFT plugin release with the current database schema (major, minor, patch).
+pub const FIRST_PLUGIN_VERSION_WITH_CURRENT_SCHEMA: [u64; 3] = [0, 65, 0];
 
 const MIGRATION_VERSIONS: &[u32] = &[
     1,

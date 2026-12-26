@@ -10,8 +10,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "7c60c9343b075ae80612965fadf85856aaf4619cfd9120b6c5d7e1c507406c82",
-      "catalog_digest": "7c60c9343b075ae80612965fadf85856aaf4619cfd9120b6c5d7e1c507406c82",
+      "generation": "c63922a10706cbfc6f35734b3ac8bb9100267bc12f14419a32d8d6eb576b4959",
+      "catalog_digest": "c63922a10706cbfc6f35734b3ac8bb9100267bc12f14419a32d8d6eb576b4959",
       "tools": [
         {
           "remote": true,
@@ -707,7 +707,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
+          "schema_digest": "c1d12b7998bce3283cb09789e102bfd8765a4997bc3ca17ce4c859306613171f",
           "semantics": 1,
           "modes": [
             "classic",
@@ -718,7 +718,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 29 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -737,10 +737,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -776,7 +792,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
+          "schema_digest": "756900d03e61f783a8c3bb2df9a694c157e378ac8bd0cbde3f283278277fb6f2",
           "semantics": 1,
           "modes": [
             "classic",
@@ -810,10 +826,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -1026,6 +1058,10 @@
           "name": "bash_watch",
           "schema_digest": "f311ed43521271004ef01a1c1a87c8bb7b0bb38985b3bf02410061681f7dc935",
           "semantics": 2,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
@@ -1222,8 +1258,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "463d3c0076a05d9fd99ada8387e2efaaed2a400b6081a3c658fb5a54c1f50c9e",
-      "catalog_digest": "463d3c0076a05d9fd99ada8387e2efaaed2a400b6081a3c658fb5a54c1f50c9e",
+      "generation": "5f173db6b2614954835f759febd8301d27a5048924e1e73d9513b65c945afdff",
+      "catalog_digest": "5f173db6b2614954835f759febd8301d27a5048924e1e73d9513b65c945afdff",
       "tools": [
         {
           "remote": true,
@@ -1989,7 +2025,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
+          "schema_digest": "c1d12b7998bce3283cb09789e102bfd8765a4997bc3ca17ce4c859306613171f",
           "semantics": 1,
           "modes": [
             "classic",
@@ -2000,7 +2036,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 29 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2019,10 +2055,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -2058,7 +2110,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
+          "schema_digest": "756900d03e61f783a8c3bb2df9a694c157e378ac8bd0cbde3f283278277fb6f2",
           "semantics": 1,
           "modes": [
             "classic",
@@ -2092,10 +2144,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -2308,6 +2376,10 @@
           "name": "bash_watch",
           "schema_digest": "f311ed43521271004ef01a1c1a87c8bb7b0bb38985b3bf02410061681f7dc935",
           "semantics": 2,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
@@ -3456,8 +3528,8 @@
     "powershell_available": false,
     "remote_runs": true,
     "reply": {
-      "generation": "4bffa4a1fdf4c089bad78691dd2eaced954c75eb072ff8588dfd886f56805fe4",
-      "catalog_digest": "4bffa4a1fdf4c089bad78691dd2eaced954c75eb072ff8588dfd886f56805fe4",
+      "generation": "3653ece6aa2da5fec5309d9cd612ebb3e6c8de2f03c71753a5a3862e41197339",
+      "catalog_digest": "3653ece6aa2da5fec5309d9cd612ebb3e6c8de2f03c71753a5a3862e41197339",
       "tools": [
         {
           "remote": true,
@@ -3507,7 +3579,7 @@
                   "type": "string"
                 },
                 "maxItems": 64,
-                "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason."
+                "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path, unless that file changed after the job's copy was taken; then it is written beside it as NAME.returned-<job>. The result lists every path as returned or not returned, with the reason."
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
@@ -3539,7 +3611,7 @@
               },
               "runon": {
                 "type": "string",
-                "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build."
+                "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`."
               }
             },
             "required": [
@@ -4165,7 +4237,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
+          "schema_digest": "c1d12b7998bce3283cb09789e102bfd8765a4997bc3ca17ce4c859306613171f",
           "semantics": 1,
           "modes": [
             "classic",
@@ -4176,7 +4248,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 29 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4195,10 +4267,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -4234,7 +4322,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
+          "schema_digest": "756900d03e61f783a8c3bb2df9a694c157e378ac8bd0cbde3f283278277fb6f2",
           "semantics": 1,
           "modes": [
             "classic",
@@ -4268,10 +4356,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -4484,6 +4588,10 @@
           "name": "bash_watch",
           "schema_digest": "f311ed43521271004ef01a1c1a87c8bb7b0bb38985b3bf02410061681f7dc935",
           "semantics": 2,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
@@ -4681,8 +4789,8 @@
     "powershell_available": true,
     "remote_runs": true,
     "reply": {
-      "generation": "a07813b823707a9420bbc6b55ae0d66cbdfd552b1496d44fa2d052d890a05407",
-      "catalog_digest": "a07813b823707a9420bbc6b55ae0d66cbdfd552b1496d44fa2d052d890a05407",
+      "generation": "e06cf61df52b8663cfa8fd646d657b6d1c90515fd031f41cad0e14715395f376",
+      "catalog_digest": "e06cf61df52b8663cfa8fd646d657b6d1c90515fd031f41cad0e14715395f376",
       "tools": [
         {
           "remote": true,
@@ -4732,7 +4840,7 @@
                   "type": "string"
                 },
                 "maxItems": 64,
-                "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason."
+                "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path, unless that file changed after the job's copy was taken; then it is written beside it as NAME.returned-<job>. The result lists every path as returned or not returned, with the reason."
               },
               "wait": {
                 "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
@@ -4764,7 +4872,7 @@
               },
               "runon": {
                 "type": "string",
-                "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build."
+                "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`."
               }
             },
             "required": [
@@ -5460,7 +5568,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
+          "schema_digest": "c1d12b7998bce3283cb09789e102bfd8765a4997bc3ca17ce4c859306613171f",
           "semantics": 1,
           "modes": [
             "classic",
@@ -5471,7 +5579,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 29 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5490,10 +5598,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -5529,7 +5653,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
+          "schema_digest": "756900d03e61f783a8c3bb2df9a694c157e378ac8bd0cbde3f283278277fb6f2",
           "semantics": 1,
           "modes": [
             "classic",
@@ -5563,10 +5687,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -5779,6 +5919,10 @@
           "name": "bash_watch",
           "schema_digest": "f311ed43521271004ef01a1c1a87c8bb7b0bb38985b3bf02410061681f7dc935",
           "semantics": 2,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
@@ -5976,8 +6120,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "58f84bee4ce3a4377543214aa298da5aca0ff3db9265d64f30032537a8c8e846",
-      "catalog_digest": "58f84bee4ce3a4377543214aa298da5aca0ff3db9265d64f30032537a8c8e846",
+      "generation": "e1b110342bfc9dd44624c486c6bdb1d255148a637f55c5e8683b6629fee7ddf2",
+      "catalog_digest": "e1b110342bfc9dd44624c486c6bdb1d255148a637f55c5e8683b6629fee7ddf2",
       "tools": [
         {
           "remote": true,
@@ -6673,7 +6817,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
+          "schema_digest": "c1d12b7998bce3283cb09789e102bfd8765a4997bc3ca17ce4c859306613171f",
           "semantics": 1,
           "modes": [
             "classic",
@@ -6684,7 +6828,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 29 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6703,10 +6847,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -6742,7 +6902,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
+          "schema_digest": "756900d03e61f783a8c3bb2df9a694c157e378ac8bd0cbde3f283278277fb6f2",
           "semantics": 1,
           "modes": [
             "classic",
@@ -6776,10 +6936,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -7121,8 +7297,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "98ac47bab468b0313e2aa65b40ece16e08b1ab3c627208e99e20af33cc71dd10",
-      "catalog_digest": "98ac47bab468b0313e2aa65b40ece16e08b1ab3c627208e99e20af33cc71dd10",
+      "generation": "8fd188e1a21c1403c83d13503b25f074712976c0ce1ba12a486d2efef5a0163b",
+      "catalog_digest": "8fd188e1a21c1403c83d13503b25f074712976c0ce1ba12a486d2efef5a0163b",
       "tools": [
         {
           "remote": true,
@@ -7888,7 +8064,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
+          "schema_digest": "c1d12b7998bce3283cb09789e102bfd8765a4997bc3ca17ce4c859306613171f",
           "semantics": 1,
           "modes": [
             "classic",
@@ -7899,7 +8075,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 29 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7918,10 +8094,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -7957,7 +8149,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
+          "schema_digest": "756900d03e61f783a8c3bb2df9a694c157e378ac8bd0cbde3f283278277fb6f2",
           "semantics": 1,
           "modes": [
             "classic",
@@ -7991,10 +8183,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -8343,8 +8551,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "cb104310fbdce1f487616bd86f43f3f665c31f8782d096afbb92a536c571975c",
-      "catalog_digest": "cb104310fbdce1f487616bd86f43f3f665c31f8782d096afbb92a536c571975c",
+      "generation": "d54041a304c12b6d17acdb05c0fd56796e9c013d278ad733e91b43d5450a4bd5",
+      "catalog_digest": "d54041a304c12b6d17acdb05c0fd56796e9c013d278ad733e91b43d5450a4bd5",
       "tools": [
         {
           "remote": true,
@@ -8921,7 +9129,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
+          "schema_digest": "c1d12b7998bce3283cb09789e102bfd8765a4997bc3ca17ce4c859306613171f",
           "semantics": 1,
           "modes": [
             "classic",
@@ -8932,7 +9140,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 29 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8951,10 +9159,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -8990,7 +9214,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
+          "schema_digest": "756900d03e61f783a8c3bb2df9a694c157e378ac8bd0cbde3f283278277fb6f2",
           "semantics": 1,
           "modes": [
             "classic",
@@ -9024,10 +9248,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -9240,6 +9480,10 @@
           "name": "bash_watch",
           "schema_digest": "202941276288174b9bf25cc1d7d47bd05db9a15471e0a26d09a1cc676afb179b",
           "semantics": 1,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
@@ -9427,8 +9671,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "1ee79c0ebbeb396d5d71d8a3172a138dee4efb6bef0cde2d9c46a4b0aa49d94e",
-      "catalog_digest": "1ee79c0ebbeb396d5d71d8a3172a138dee4efb6bef0cde2d9c46a4b0aa49d94e",
+      "generation": "e5d66de4b1bfa137e607b4e05d39a1b23a57d0e09d22f7b130834898fc317ce5",
+      "catalog_digest": "e5d66de4b1bfa137e607b4e05d39a1b23a57d0e09d22f7b130834898fc317ce5",
       "tools": [
         {
           "remote": true,
@@ -10095,7 +10339,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
+          "schema_digest": "c1d12b7998bce3283cb09789e102bfd8765a4997bc3ca17ce4c859306613171f",
           "semantics": 1,
           "modes": [
             "classic",
@@ -10106,7 +10350,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 29 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10125,10 +10369,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -10164,7 +10424,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
+          "schema_digest": "756900d03e61f783a8c3bb2df9a694c157e378ac8bd0cbde3f283278277fb6f2",
           "semantics": 1,
           "modes": [
             "classic",
@@ -10198,10 +10458,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -10414,6 +10690,10 @@
           "name": "bash_watch",
           "schema_digest": "202941276288174b9bf25cc1d7d47bd05db9a15471e0a26d09a1cc676afb179b",
           "semantics": 1,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
@@ -10605,8 +10885,8 @@
       "hashline": true
     },
     "reply": {
-      "generation": "c5d8c949ff5c25d83a98c4fef23e8aa2364859519ebe4c2f4d43b29ba1b76711",
-      "catalog_digest": "c5d8c949ff5c25d83a98c4fef23e8aa2364859519ebe4c2f4d43b29ba1b76711",
+      "generation": "25a2bd4fd9ac2be7a49dc2e8652b3671ec9a095cfb6cd7b45a1b6323f36b94da",
+      "catalog_digest": "25a2bd4fd9ac2be7a49dc2e8652b3671ec9a095cfb6cd7b45a1b6323f36b94da",
       "tools": [
         {
           "remote": true,
@@ -11218,7 +11498,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
+          "schema_digest": "c1d12b7998bce3283cb09789e102bfd8765a4997bc3ca17ce4c859306613171f",
           "semantics": 1,
           "modes": [
             "classic",
@@ -11229,7 +11509,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 29 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -11248,10 +11528,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -11287,7 +11583,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
+          "schema_digest": "756900d03e61f783a8c3bb2df9a694c157e378ac8bd0cbde3f283278277fb6f2",
           "semantics": 1,
           "modes": [
             "classic",
@@ -11321,10 +11617,26 @@
                   "python",
                   "rust",
                   "go",
+                  "c",
+                  "cpp",
                   "cuda",
                   "metal",
+                  "zig",
+                  "csharp",
+                  "solidity",
+                  "scss",
+                  "vue",
+                  "json",
+                  "java",
+                  "ruby",
+                  "kotlin",
+                  "swift",
+                  "php",
+                  "lua",
+                  "perl",
                   "pascal",
                   "r",
+                  "groovy",
                   "objc",
                   "nix",
                   "systemverilog"
@@ -11537,6 +11849,10 @@
           "name": "bash_watch",
           "schema_digest": "202941276288174b9bf25cc1d7d47bd05db9a15471e0a26d09a1cc676afb179b",
           "semantics": 1,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [

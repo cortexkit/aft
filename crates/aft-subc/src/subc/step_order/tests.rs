@@ -117,7 +117,7 @@ fn owner_census_step_order_counts_active_maps_and_custody_payload() {
         KeyCheck {
             frame: frame(4, json!({"b": 2})),
             owner: owner.clone(),
-            ledger,
+            ledger: ledger.clone(),
             until: now,
             job: false,
             outcome: Arc::default(),
@@ -129,7 +129,7 @@ fn owner_census_step_order_counts_active_maps_and_custody_payload() {
         job: false,
     };
     r.replays.push_back(Withdrawal {
-        digest: "digest".into(),
+        call: ledger,
         request: frame(5, json!({"c": 3})),
         charge: charge.clone(),
     });
@@ -946,6 +946,61 @@ async fn withdraw_claims_only_waiters_not_released_by_the_gate() {
         order.withdraw(&key, &owner.root, None).is_empty(),
         "released call belongs to the ledger path"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdraw_claims_a_call_under_its_own_epoch_or_an_older_one_than_the_route() {
+    let owner = identity("runner");
+    let key = super::super::tool_provider::LedgerEdge::key(&owner, "target");
+    let scope = |scope_ref: &str, scope_epoch| {
+        Some(ScopeIdentity {
+            owner: "reserved:owner".into(),
+            scope_ref: scope_ref.into(),
+            scope_epoch,
+        })
+    };
+    for (made_under, route, permitted) in [
+        (scope("ref", 7), scope("ref", 7), true),
+        (scope("ref", 7), scope("ref", 9), true),
+        (scope("ref", 7), scope("ref", 6), false),
+        (scope("ref", 7), scope("other", 9), false),
+        (scope("ref", 7), None, false),
+        (None, scope("ref", 7), false),
+        (None, None, true),
+    ] {
+        // One call waits for its step, the other for the lookup of its key.
+        for checked in [true, false] {
+            let case = format!("{made_under:?} on {route:?}, checked={checked}");
+            let order = StepOrder::default();
+            let mut call = body("edit", json!({}), &CallStep::new("msg", 1, vec![0], vec![]));
+            call["call_key"] = json!("target");
+            let ledger = LedgerCall {
+                key: key.clone(),
+                digest: "digest".into(),
+                scope: made_under.clone(),
+            };
+            let check = order
+                .begin_key_check(frame(2, call), &owner, ledger)
+                .ok()
+                .unwrap();
+            if checked {
+                order.key_checked(&check, Ok(None));
+            }
+            assert!(poll_ready(&order).is_pending());
+            assert_eq!(order.is_waiting(route_key(1, 1), 2), checked);
+
+            let claims = order.withdraw(&key, &owner.root, route.as_ref());
+            assert_eq!(claims.len(), usize::from(permitted), "{case}");
+            let left = order.waiting_call(&key, &owner.root);
+            assert_eq!(left.is_none(), permitted, "{case}");
+            let call = left.unwrap_or_else(|| claims[0].call.clone());
+            assert_eq!(call.scope, made_under, "{case}");
+
+            tokio::time::advance(MAX_WAIT).await;
+            order.key_checked(&check, Ok(None));
+            assert_eq!(poll_ready(&order).is_ready(), !permitted, "{case}");
+        }
+    }
 }
 
 #[test]

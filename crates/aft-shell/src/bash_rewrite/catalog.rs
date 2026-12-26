@@ -44,18 +44,6 @@ pub struct BypassInventoryEntry {
     pub reason: &'static str,
 }
 
-/// The seven production rules. `grep` and `rg` intentionally have separate
-/// rule IDs but share the `grep_request` builder.
-pub const RULE_INVENTORY: &[(&str, &str)] = &[
-    ("grep", "grep_request"),
-    ("rg", "grep_request"),
-    ("find", "find_request"),
-    ("cat", "cat_read_request"),
-    ("cat_append", "append_request"),
-    ("sed", "sed_request"),
-    ("ls", "ls_request"),
-];
-
 pub const DECISION_CLASSES: &[DecisionClass] = &[
     DecisionClass {
         id: "dc.grep.decline.v1",
@@ -93,6 +81,16 @@ pub const DECISION_CLASSES: &[DecisionClass] = &[
         baseline_source: "src/bash_rewrite/rules.rs::ls_request",
     },
     DecisionClass {
+        id: "dc.head.decline.v1",
+        rule_id: "head",
+        baseline_source: "src/bash_rewrite/rules.rs::head_tail_read_request_from_parsed",
+    },
+    DecisionClass {
+        id: "dc.tail.decline.v1",
+        rule_id: "tail",
+        baseline_source: "src/bash_rewrite/rules.rs::head_tail_read_request_from_parsed",
+    },
+    DecisionClass {
         id: "dc.grep.accept.v1",
         rule_id: "grep",
         baseline_source: "src/commands/grep.rs::handle_grep",
@@ -127,10 +125,20 @@ pub const DECISION_CLASSES: &[DecisionClass] = &[
         rule_id: "ls",
         baseline_source: "src/commands/read.rs::handle_read",
     },
+    DecisionClass {
+        id: "dc.head.accept.v1",
+        rule_id: "head",
+        baseline_source: "src/commands/read.rs::handle_read",
+    },
+    DecisionClass {
+        id: "dc.tail.accept.v1",
+        rule_id: "tail",
+        baseline_source: "src/commands/read.rs::handle_read",
+    },
 ];
 
-/// The generated branch table is deliberately explicit. A new production arm
-/// must add an entry here before a corpus change can claim coverage.
+/// The fixture inventory is independent of dispatch so a newly added rule
+/// cannot silently claim coverage.
 pub const BRANCH_INVENTORY: &[BranchInventoryEntry] = &[
     BranchInventoryEntry {
         id: "grep.accept",
@@ -203,6 +211,26 @@ pub const BRANCH_INVENTORY: &[BranchInventoryEntry] = &[
         role: ControlRole::Decline,
     },
     BranchInventoryEntry {
+        id: "head.accept",
+        rule_id: Some("head"),
+        role: ControlRole::Accept,
+    },
+    BranchInventoryEntry {
+        id: "head.decline",
+        rule_id: Some("head"),
+        role: ControlRole::Decline,
+    },
+    BranchInventoryEntry {
+        id: "tail.accept",
+        rule_id: Some("tail"),
+        role: ControlRole::Accept,
+    },
+    BranchInventoryEntry {
+        id: "tail.decline",
+        rule_id: Some("tail"),
+        role: ControlRole::Decline,
+    },
+    BranchInventoryEntry {
         id: "dispatch.native.no_rule",
         rule_id: None,
         role: ControlRole::Native,
@@ -223,7 +251,7 @@ pub const BYPASS_INVENTORY: &[BypassInventoryEntry] = &[
     BypassInventoryEntry {
         id: "bypass.unsupported_shape",
         rule_id: None,
-        reason: "the command is outside the seven-rule accepted shape surface",
+        reason: "no rewrite rule accepts the command shape",
     },
     BypassInventoryEntry {
         id: "bypass.external_path",
@@ -271,8 +299,10 @@ pub const COMPARISON_BASES: &[&str] = &[
 pub const PRESENTATION_NORMALIZATIONS: &[&str] = &["footer-removal", "gutter-removal"];
 pub const EXPECTATIONS: &[&str] = &["truncation-disclosed", "characterization-only"];
 
-pub fn rule_inventory() -> &'static [(&'static str, &'static str)] {
-    RULE_INVENTORY
+pub fn rule_inventory() -> impl Iterator<Item = &'static str> {
+    super::rules::PRODUCTION_RULES
+        .iter()
+        .map(|rule| rule.name())
 }
 
 pub fn branch_inventory() -> &'static [BranchInventoryEntry] {
@@ -284,7 +314,7 @@ pub fn bypass_inventory() -> &'static [BypassInventoryEntry] {
 }
 
 pub fn rule_exists(rule_id: &str) -> bool {
-    RULE_INVENTORY.iter().any(|(id, _)| *id == rule_id)
+    rule_inventory().any(|id| id == rule_id)
 }
 
 pub fn decision_class(id: &str) -> Option<&'static DecisionClass> {

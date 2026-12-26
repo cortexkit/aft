@@ -168,8 +168,7 @@ pub(super) fn arm(registry: &BgTaskRegistry, task: &Arc<BgTask>) {
         };
         match state.metadata.timeout_ms {
             Some(limit_ms) if state.metadata.remote.is_none() => Some(
-                Duration::from_millis(limit_ms)
-                    .saturating_sub(task.elapsed_for_metadata(&state.metadata)),
+                Duration::from_millis(limit_ms).saturating_sub(task.time_used(&state.metadata)),
             ),
             _ => None,
         }
@@ -318,8 +317,8 @@ fn check_deadline(registry: &BgTaskRegistry, task: &Arc<BgTask>) -> Option<Durat
         return None;
     }
     let limit_ms = state.metadata.timeout_ms?;
-    let remaining =
-        Duration::from_millis(limit_ms).saturating_sub(task.elapsed_for_metadata(&state.metadata));
+    // `Instant` counts sleep on Windows, so the timer can fire before the limit.
+    let remaining = Duration::from_millis(limit_ms).saturating_sub(task.time_used(&state.metadata));
     if remaining.is_zero() {
         (!super::watchdog::schedule_timeout_kill(registry, task, &state)).then_some(RETRY)
     } else {

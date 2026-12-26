@@ -33,6 +33,8 @@ pub(in crate::gh_shim) const NO_LIST_FOR_SECRET_LIST: &str = no_list!("`gh secre
 pub(in crate::gh_shim) const NO_LIST_FOR_VARIABLES: &str = no_list!("This `gh variable` command");
 pub(in crate::gh_shim) const NO_LIST_FOR_ENVIRONMENTS: &str =
     no_list!("Changing a deployment environment");
+pub(in crate::gh_shim) const NO_LIST_FOR_SECURITY_REPORTS: &str =
+    no_list!("Reading or changing a private security report");
 pub(in crate::gh_shim) const NO_LIST_FOR_RUN_APPROVAL: &str = no_list!("the approval");
 
 /// The refusal of a command that no list names, or not for this system.

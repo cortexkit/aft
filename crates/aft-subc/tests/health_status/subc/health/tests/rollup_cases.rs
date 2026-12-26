@@ -58,6 +58,7 @@ fn health_unavailable_rollup_reports_degraded_status_and_reason() {
     let metrics = DispatchPathMetrics::new();
     let report = build_health_report(&cache, &executor, &HashMap::new(), &metrics, &app);
     assert_eq!(report.status, HealthStatus::Degraded);
+    assert_eq!(report.summary.as_deref(), Some("Code Tools works, but its first health check isn't ready. Look again in a few minutes."));
     let detail = report.detail.unwrap();
     assert!(
         detail.contains("health diagnostic snapshot is being refreshed")
@@ -180,6 +181,7 @@ fn health_contention_waits_for_three_refresh_intervals_and_recovers() {
         &app,
     );
     assert_eq!(report.status, HealthStatus::Degraded);
+    assert!(report.summary.as_deref().is_some_and(|summary| summary.contains("too busy to check itself")));
     assert!(report
         .detail
         .as_deref()
@@ -3333,34 +3335,6 @@ fn cached_health_reply_exposes_snapshot_age_and_counter_coverage() {
     assert!(measured_zero["roots"][0]
         .get("callgraph_repair_entries_60s")
         .is_none());
-}
-
-#[test]
-#[ignore = "manual production-shape health profiling harness"]
-fn profile_fifty_root_cached_health_reply() {
-    let executor = Executor::with_config(crate::executor::ExecutorConfig {
-        pool_size: 1,
-        read_cap: 1,
-        actor_cap: 64,
-        heavy_permits: 1,
-        drr_quantum: 1,
-    });
-    let mut dirs = Vec::new();
-    for index in 0..50 {
-        let (dir, root) = test_root(&format!("health-profile-{index:02}"));
-        dirs.push(dir);
-        assert!(executor.register_actor(root, test_ctx()));
-    }
-    let app = crate::test_app();
-    let metrics = DispatchPathMetrics::new();
-    let cache = HealthRollupCache::new();
-    refresh_until_root_count(&cache, &executor, &app, 50);
-    let median = cached_reply_median(&cache, &executor, &metrics, &app);
-    std::hint::black_box(dirs);
-    eprintln!(
-        "health-profile roots=50 cached_health_check_reply_us={}",
-        median.as_micros()
-    );
 }
 
 fn standing_config(root: &std::path::Path, storage: &std::path::Path) -> crate::config::Config {

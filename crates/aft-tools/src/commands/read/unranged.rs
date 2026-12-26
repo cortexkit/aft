@@ -1,9 +1,11 @@
-use super::{is_binary, render_text_read, Path, RawRequest, Response, MAX_BYTES, MAX_LINE_LENGTH};
+use super::{
+    clip_read_line, is_binary, render_text_read, Path, RawRequest, Response, LINE_CONTEXT_BYTES,
+    MAX_BYTES,
+};
 
 const CHUNK_BYTES: usize = 16 * 1024;
 // Keep enough bytes past the display cutoff to recognize a truncated line,
 // even if the retained slice ends with CR or spans a four-byte character.
-const LINE_PREFIX_BYTES: usize = MAX_LINE_LENGTH + 5;
 
 pub(super) fn count_lines(bytes: &[u8]) -> u32 {
     memchr::memchr_iter(b'\n', bytes).count() as u32
@@ -33,6 +35,8 @@ fn scan(req: &RawRequest, path: &Path, limit: u32) -> std::io::Result<Response> 
         text: String::new(),
         lines: 0,
         line_start: 0,
+        clipped: Vec::new(),
+        line_prefix_full: false,
         limit,
     };
 
@@ -95,9 +99,16 @@ fn scan(req: &RawRequest, path: &Path, limit: u32) -> std::io::Result<Response> 
         ));
     }
     let total = newlines + u32::from(final_byte.is_some_and(|last| last != b'\n'));
+    if prefix.text.len() > prefix.line_start {
+        prefix.finish_line(false);
+    }
     Ok(render_text_read(
         req,
-        &prefix.text,
+        prefix
+            .text
+            .split_terminator('\n')
+            .enumerate()
+            .map(|(i, line)| (line, prefix.clipped.binary_search(&(i as u32)).is_ok())),
         total,
         byte_size,
         1,
@@ -111,6 +122,8 @@ struct WindowPrefix {
     text: String,
     lines: u32,
     line_start: usize,
+    clipped: Vec<u32>,
+    line_prefix_full: bool,
     limit: u32,
 }
 
@@ -120,23 +133,41 @@ impl WindowPrefix {
             return;
         }
         if self.text.capacity() == 0 && !text.is_empty() {
-            self.text.reserve_exact(MAX_BYTES + LINE_PREFIX_BYTES + 1);
+            self.text.reserve_exact(MAX_BYTES + LINE_CONTEXT_BYTES + 1);
         }
         for part in text.split_inclusive('\n') {
             let newline = part.ends_with('\n');
             let line = part.strip_suffix('\n').unwrap_or(part);
-            let room = LINE_PREFIX_BYTES - (self.text.len() - self.line_start);
-            let end = line.floor_char_boundary(room.min(line.len()));
-            self.text.push_str(&line[..end]);
+            if !self.line_prefix_full {
+                let room = LINE_CONTEXT_BYTES - (self.text.len() - self.line_start);
+                let end = line.floor_char_boundary(room.min(line.len()));
+                self.text.push_str(&line[..end]);
+                self.line_prefix_full = end < line.len();
+            }
             if newline {
-                self.text.push('\n');
-                self.lines += 1;
-                self.line_start = self.text.len();
+                self.finish_line(true);
                 if self.lines >= self.limit || self.line_start > MAX_BYTES {
                     break;
                 }
             }
         }
+    }
+
+    fn finish_line(&mut self, newline: bool) {
+        if newline && self.text[self.line_start..].ends_with('\r') {
+            self.text.pop();
+        }
+        let (shown, clipped) = clip_read_line(&self.text[self.line_start..]);
+        if clipped {
+            self.clipped.push(self.lines);
+            self.text.truncate(self.line_start + shown.len());
+        }
+        if newline {
+            self.text.push('\n');
+        }
+        self.lines += 1;
+        self.line_start = self.text.len();
+        self.line_prefix_full = false;
     }
 }
 
@@ -165,7 +196,7 @@ mod tests {
             let response = read(&req, &file, 2000);
             let reference = render_text_read(
                 &req,
-                &content,
+                content.lines().map(clip_read_line),
                 content.lines().count() as u32,
                 content.len(),
                 1,

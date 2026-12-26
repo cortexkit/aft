@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 pub(crate) mod capture;
+mod path_patterns;
 use std::path::{Path, PathBuf};
 
 use crate::commands::semantic_search::snippet_bounds::RenderedWindow;
@@ -212,9 +213,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             return Response::error_with_data(
                 &req.id,
                 "invalid_pattern",
-                format!(
-                    "Pattern uses regex syntax not supported by AFT's engine: {feature}. Use hint:'literal' or rewrite without {feature}."
-                ),
+                format!("AFT's search doesn't support {feature}. Rewrite the pattern without it."),
                 serde_json::json!({"pattern": pattern, "feature": feature}),
             );
         }
@@ -268,6 +267,16 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         Err(response) => return response,
     };
     let project_root = grep_executor::project_root(ctx);
+    let filters = match path_patterns::narrow(&req.params, &scope, filters) {
+        Ok(filters) => filters,
+        Err(error) => {
+            return Response::error(
+                &req.id,
+                "invalid_request",
+                format!("grep: invalid path pattern: {error}"),
+            );
+        }
+    };
     crate::context::confinement::set_floor_filter(&project_root, &filters);
     // Search roots that are files: naming a file as `path` prints its lines
     // whatever kind of file it is.
@@ -593,6 +602,8 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     let mut response = Response::success(&req.id, body);
+    response.notices.read_from_disk =
+        result.files_read_directly > 0 && result.files_read_directly == result.files_searched;
     if matches!(result.index_status, crate::search_index::IndexStatus::Ready) {
         let roots = scope
             .roots
@@ -905,20 +916,29 @@ fn walk_bound_phrase(bound: WalkBound) -> String {
 pub(crate) fn truncate_grep_line(text: &str) -> (String, bool) {
     match text.char_indices().nth(GREP_MAX_LINE_CHARS) {
         None => (text.to_string(), false),
-        Some((byte_index, _)) => (
-            format!("{}{}", &text[..byte_index], GREP_LINE_TRUNCATED_MARKER),
-            true,
-        ),
+        Some((byte_index, _)) => {
+            let end = aft_base::text_boundary::preserve_token_boundaries(
+                text.as_bytes(),
+                0..byte_index,
+                GREP_MAX_LINE_CHARS,
+            )
+            .end;
+            (
+                format!("{}{}", &text[..end], GREP_LINE_TRUNCATED_MARKER),
+                true,
+            )
+        }
     }
 }
 
 pub(crate) fn truncate_line_text(text: &str) -> String {
-    let char_count = text.chars().count();
-    if char_count <= MAX_LINE_CHARS {
+    let Some((end, _)) = text.char_indices().nth(MAX_LINE_CHARS) else {
         return text.to_string();
-    }
-    let truncated: String = text.chars().take(MAX_LINE_CHARS).collect();
-    format!("{}…", truncated)
+    };
+    let end =
+        aft_base::text_boundary::preserve_token_boundaries(text.as_bytes(), 0..end, MAX_LINE_CHARS)
+            .end;
+    format!("{}…", &text[..end])
 }
 
 /// Rows of the first page of a result too large to print whole.
@@ -1041,7 +1061,11 @@ fn render_grep_page<'a>(
     let mut files = group_by_file(&result.matches, request.project_root);
     let mut kinds = FileKindCache::new();
     for file in &mut files {
-        file.kind = kinds.classify(request.project_root, file.file, None);
+        file.kind = kinds.classify_searched(
+            request.project_root,
+            file.file,
+            result.file_kinds.get(file.file),
+        );
     }
 
     let mut shown = Vec::new();
@@ -1872,12 +1896,21 @@ fn expand_braces(pattern: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether the engine kept only the start of a long line: its first
-/// `GREP_MAX_LINE_CHARS` characters and the truncation marker.
+/// Whether the engine kept a bounded prefix and the truncation marker. A cut
+/// that moved back to the start of a key-shaped run leaves fewer characters,
+/// and none of that kind at the end; another short line only ends like this.
 fn line_text_was_cut(line_text: &str) -> bool {
     line_text
         .strip_suffix(GREP_LINE_TRUNCATED_MARKER)
-        .is_some_and(|kept| kept.chars().count() == GREP_MAX_LINE_CHARS)
+        .is_some_and(|kept| match kept.chars().count() {
+            GREP_MAX_LINE_CHARS => true,
+            fewer => {
+                fewer < GREP_MAX_LINE_CHARS
+                    && !kept.ends_with(|last: char| {
+                        u8::try_from(last).is_ok_and(aft_base::text_boundary::is_token_byte)
+                    })
+            }
+        })
 }
 
 /// The printed text of each row: the whole line when it is short, else a
@@ -1946,7 +1979,13 @@ fn read_line_windows(
 ) -> std::io::Result<HashMap<u32, RenderedWindow>> {
     let mut wanted = std::collections::BTreeMap::new();
     for row in rows {
-        wanted.insert(row.line, row.column);
+        wanted.insert(
+            row.line,
+            (
+                row.column,
+                row.match_full_bytes.unwrap_or(row.match_text.len()),
+            ),
+        );
     }
     let wanted = wanted.into_iter().peekable();
     let mut reader = crate::project_content::reader_bounded(file, None, false)?;
@@ -1963,7 +2002,7 @@ fn read_line_windows(
 fn line_windows_from(
     reader: &mut crate::bounded_io::Reader,
     read: &mut u64,
-    mut wanted: std::iter::Peekable<std::collections::btree_map::IntoIter<u32, u32>>,
+    mut wanted: std::iter::Peekable<std::collections::btree_map::IntoIter<u32, (u32, usize)>>,
 ) -> std::io::Result<HashMap<u32, RenderedWindow>> {
     use crate::commands::semantic_search::snippet_bounds::LineWindow;
     let mut windows = HashMap::new();
@@ -1980,9 +2019,9 @@ fn line_windows_from(
         loop {
             let newline = memchr::memchr(b'\n', &buffer[start..]).map(|index| start + index);
             let end = newline.unwrap_or(buffer.len());
-            if let Some(&(next, column)) = wanted.peek() {
+            if let Some(&(next, (column, match_bytes))) = wanted.peek() {
                 if line == next {
-                    let active = window.get_or_insert_with(|| LineWindow::new(column));
+                    let active = window.get_or_insert_with(|| LineWindow::new(column, match_bytes));
                     pending.extend_from_slice(&buffer[start..end]);
                     push_window_bytes(active, &mut pending, eof || newline.is_some());
                     if active.ready() || eof || newline.is_some() {
@@ -2025,7 +2064,7 @@ mod opened_size_window_tests {
                 .unwrap()
                 .write_all(b"-appended\nnew appended line\n")
                 .unwrap();
-            let wanted = std::collections::BTreeMap::from([(1, 1), (2, 1)]);
+            let wanted = std::collections::BTreeMap::from([(1, (1, 1)), (2, (1, 1))]);
             let mut read = 0;
             let windows =
                 line_windows_from(&mut reader, &mut read, wanted.into_iter().peekable()).unwrap();
@@ -2136,6 +2175,7 @@ fn index_status_label(status: IndexStatus) -> &'static str {
 pub(super) fn match_fields(grep_match: &GrepMatch) -> serde_json::Value {
     // Leave room for a full display window, including UTF-8 and its cut marker.
     const STRUCTURED_LINE_BYTES: usize = 2 * 1024;
+    use crate::large_read::MATCH_TEXT_BYTES;
     let mut row = serde_json::json!({
         "line": grep_match.line,
         "column": grep_match.column,
@@ -2147,13 +2187,20 @@ pub(super) fn match_fields(grep_match: &GrepMatch) -> serde_json::Value {
         &grep_match.line_text,
         STRUCTURED_LINE_BYTES,
     );
-    crate::tool_output::bounded_record_field(
-        &mut row,
-        "match_text",
-        "match",
-        &grep_match.match_text,
-        STRUCTURED_LINE_BYTES,
-    );
+    if let Some(full_bytes) = grep_match.match_full_bytes {
+        // The scan cut the text the way `bounded_record_field` does.
+        row["match_text"] = serde_json::json!(grep_match.match_text);
+        row["match_original_bytes"] = serde_json::json!(full_bytes);
+        row["match_truncated"] = serde_json::Value::Bool(true);
+    } else {
+        crate::tool_output::bounded_record_field(
+            &mut row,
+            "match_text",
+            "match",
+            &grep_match.match_text,
+            MATCH_TEXT_BYTES,
+        );
+    }
     row
 }
 
@@ -2200,12 +2247,6 @@ mod tests {
     #[test]
     fn external_grep_fallback_only_reads_admitted_members() {
         check_external_grep(0);
-    }
-
-    #[test]
-    #[ignore = "manual external grep timing comparison"]
-    fn external_grep_fenced_vs_unfenced_timing() {
-        check_external_grep(5);
     }
 
     fn check_external_grep(timing_runs: usize) {
@@ -2413,6 +2454,15 @@ mod tests {
             "{:?}",
             response.data
         );
+
+        // Changes that an index hasn't taken in can't be missing here.
+        let mut response = response;
+        let answer = response.data.clone();
+        crate::response_finalize::attach_watcher_query_gap(&mut response, true);
+        assert_eq!(response.data, answer);
+        response.notices.read_from_disk = false;
+        crate::response_finalize::attach_watcher_query_gap(&mut response, true);
+        assert_eq!(response.data["complete"], false);
     }
 
     #[test]
@@ -2469,14 +2519,153 @@ mod tests {
         assert_rendering("ready", "");
     }
 
-    fn grep_match(file: &str, line: u32, line_text: &str) -> GrepMatch {
-        GrepMatch {
-            file: PathBuf::from(file),
-            line,
-            column: 1,
-            line_text: line_text.to_string(),
-            match_text: "needle".to_string(),
+    /// Bytes read from each of `files` to name its kind, so far.
+    fn kind_reads(files: &[PathBuf]) -> Vec<usize> {
+        files
+            .iter()
+            .map(|file| crate::file_kind::read_probe::bytes_read(file))
+            .collect()
+    }
+
+    /// Every page of a grep lists the kinds of all matching files. The search
+    /// has just read those files, so no page may open them again for that.
+    #[test]
+    fn grep_names_the_kinds_of_matching_files_from_the_bytes_it_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut files = Vec::new();
+        let mut add = |name: String, body: String| {
+            let path = root.join(name);
+            std::fs::write(&path, body).unwrap();
+            files.push(path);
+        };
+        for index in 0..110 {
+            add(format!("src_{index:03}.rs"), "fn needle() {}\n".into());
         }
+        for index in 0..5 {
+            add(
+                format!("gen_{index}.ts"),
+                "// Code generated by protoc. DO NOT EDIT.\nconst needle = 1;\n".into(),
+            );
+            add(
+                format!("data_{index}.json"),
+                format!("{{\"needle\": \"{}\"}}\n", "a".repeat(300)),
+            );
+            add(
+                format!("bundle_{index}.js"),
+                format!("needle();{}", "b();".repeat(4096)),
+            );
+        }
+        std::fs::write(&files[0], "fn needle() {}\nfn rare_word() {}\n").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let grep = |pattern: &str, offset: usize| {
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "kinds", "command": "grep", "pattern": pattern, "offset": offset,
+            }))
+            .unwrap();
+            let response = handle_grep(&request, &ctx);
+            assert!(response.success, "{:?}", response.data);
+            response.data
+        };
+        let assert_answers = |index_status: &str| {
+            let before = kind_reads(&files);
+            for (offset, rows) in [(0, 40), (40, 70)] {
+                let reply = grep("needle", offset);
+                assert_eq!(reply["index_status"], index_status, "{reply:?}");
+                assert_eq!(reply["total_matches"], 125);
+                assert_eq!(reply["display_matches"], 110);
+                assert_eq!(reply["rendered_matches"], rows);
+                assert_eq!(reply["counted_matches"], 15);
+                let counted = reply["counted_files"].as_array().unwrap();
+                assert_eq!(counted.len(), 15);
+                for file in counted {
+                    let name = file["file"].as_str().unwrap();
+                    let kind = match name.split_once('_').unwrap().0 {
+                        "gen" => "generated",
+                        "data" => "JSON data",
+                        "bundle" => "minified",
+                        other => panic!("{other} files are source"),
+                    };
+                    assert_eq!(file["kind"], kind, "{name}");
+                }
+            }
+            let rare = grep("rare_word", 0);
+            assert_eq!(rare["index_status"], index_status);
+            assert_eq!(rare["rendered_matches"], 1);
+            assert_eq!(rare["counted_matches"], 0);
+            assert_eq!(kind_reads(&files), before, "{index_status}");
+        };
+        let hold =
+            aft_engine::test_bridge::display_data::data_layer::runtime::hold_builds_for_test(&root);
+        aft_engine::test_bridge::display_data::surfaces::bind_for_test(&ctx);
+        assert_answers("Building");
+        drop(hold);
+        aft_engine::test_bridge::display_data::data_layer::surfaces::serve_text_only_for_test(&ctx);
+        assert_answers("Ready");
+
+        // The counter does see a file that is opened for its kind.
+        let before = kind_reads(&files);
+        for (file, before) in files.iter().zip(before) {
+            crate::file_kind::classify(&root, file, None);
+            let length = std::fs::metadata(file).unwrap().len() as usize;
+            assert_eq!(
+                crate::file_kind::read_probe::bytes_read(file) - before,
+                length.min(crate::file_kind::HEAD_BYTES),
+                "{}",
+                file.display()
+            );
+        }
+    }
+
+    /// The kind belongs to the content that was searched: a file rewritten
+    /// between the search and the layout of its answer is not looked at again.
+    #[test]
+    fn grep_keeps_the_kind_of_the_searched_bytes_when_the_file_changes_afterwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let changed = root.join("api.ts");
+        std::fs::write(&changed, "const needle = 1;\n").unwrap();
+        std::fs::write(root.join("main.ts"), "const needle = 2;\n").unwrap();
+        // More lines than are printed for a file that is only counted.
+        let generated = format!(
+            "// Code generated by protoc. DO NOT EDIT.\n{}",
+            "const needle = 1;\n".repeat(HANDFUL_ROWS + 1)
+        );
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        ctx.update_config(|config| config.indexes.trigram = false);
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "changed", "command": "grep", "pattern": "needle",
+        }))
+        .unwrap();
+        AFTER_SEARCH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(changed, generated).unwrap()
+            }));
+        });
+        let reply = handle_grep(&request, &ctx);
+        assert_eq!(reply.data["rendered_matches"], 2, "{:?}", reply.data);
+        assert_eq!(reply.data["counted_matches"], 0);
+
+        let reply = handle_grep(&request, &ctx);
+        assert_eq!(reply.data["rendered_matches"], 1, "{:?}", reply.data);
+        assert_eq!(reply.data["counted_matches"], HANDFUL_ROWS + 1);
+        assert_eq!(reply.data["counted_files"][0]["kind"], "generated");
+    }
+
+    fn grep_match(file: &str, line: u32, line_text: &str) -> GrepMatch {
+        GrepMatch::new(file, line, 1, line_text.to_string(), "needle".to_string())
     }
 
     fn grep_result(
@@ -2504,6 +2693,7 @@ mod tests {
             scan_deadline_reached: false,
             files_read_directly: 0,
             walk_bound: None,
+            file_kinds: HashMap::new(),
         }
     }
 
@@ -3229,13 +3419,7 @@ mod tests {
         let spans = line_spans(&bytes, &[1, 2, 3]);
         for column in [1, 80, 81, 82, 500, 65_535, 67_500, 100_000] {
             let rows = (1..=3)
-                .map(|line| GrepMatch {
-                    file: file.clone(),
-                    line,
-                    column,
-                    line_text: String::new(),
-                    match_text: String::new(),
-                })
+                .map(|line| GrepMatch::new(&file, line, column, String::new(), String::new()))
                 .collect::<Vec<_>>();
             let refs = rows.iter().collect::<Vec<_>>();
             let windows = read_line_windows(&file, &refs).unwrap();

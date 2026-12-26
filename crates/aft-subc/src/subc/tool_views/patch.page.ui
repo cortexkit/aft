@@ -1,10 +1,17 @@
 export const outcome = view.completion.outcome ?? view.record.outcome
+
 export const count = view.completion.fileCount ?? view.record.fileCount ?? 0
+
 export const added = view.completion.addedLines ?? view.record.addedLines
+
 export const removed = view.completion.removedLines ?? view.record.removedLines
+
 export const changes = count > 1 ? Text(count) + " changes" : "1 change"
+
 export const failed = view.detail.patchFailureCount
+
 export const total = count + (failed ?? 0)
+
 export const files = view.detail.patchFileCount ?? total
 
 <CardHeader title="Patch" subtitle={outcome == "success" ? "Applied · " + changes + (added != null && removed != null ? " · +" + Text(added) + " −" + Text(removed) : "")

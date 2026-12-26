@@ -7,9 +7,36 @@ use std::time::{Duration, Instant};
 use super::{database_connection_busy, database_path_key, lock_database_slot, App, AppContext};
 use crate::database_open::{DatabaseFloorPhases, DatabaseOpenSlot};
 use crate::db::{DbMutex, OpenError, OpenMode};
+use crate::protocol::Response;
+use serde_json::json;
 
 type SharedConnection = Arc<DbMutex>;
 pub(super) type AppDbSlot = Option<(PathBuf, SharedConnection)>;
+
+#[derive(Default)]
+pub(super) struct DatabaseRuntimeFailure {
+    pub(super) error: Option<String>,
+    pub(super) retry_at: Option<Instant>,
+    pub(super) backoff: Duration,
+    newer_schema: Option<(u64, u32)>,
+}
+
+impl DatabaseRuntimeFailure {
+    fn record(&mut self, error: String, busy: bool, newer_schema: Option<(u64, u32)>) {
+        self.error = Some(error);
+        self.newer_schema = newer_schema;
+        if !busy {
+            self.backoff = if self.backoff.is_zero() {
+                Duration::from_secs(2)
+            } else {
+                (self.backoff * 2).min(Duration::from_secs(60))
+            };
+            // Measure from completion: even a slow failed open gets a full
+            // pause before another call can attempt it.
+            self.retry_at = Some(Instant::now() + self.backoff);
+        }
+    }
+}
 
 struct OpenSlotHold<'a> {
     path: &'a Path,
@@ -168,6 +195,93 @@ impl App {
 }
 
 impl AppContext {
+    pub fn finish_database_runtime_error(&self, error: String, busy: bool) {
+        self.record_database_runtime_error(error, busy, None);
+    }
+
+    pub fn finish_database_runtime_schema_refusal(
+        &self,
+        error: String,
+        found: u64,
+        supported: u32,
+    ) {
+        self.record_database_runtime_error(error, false, Some((found, supported)));
+    }
+
+    fn record_database_runtime_error(
+        &self,
+        error: String,
+        busy: bool,
+        newer_schema: Option<(u64, u32)>,
+    ) {
+        let mut failure = self.database_runtime_failure.lock();
+        failure.record(error, busy, newer_schema);
+        self.database_runtime_state
+            .store(if busy { 4 } else { 3 }, Ordering::Release);
+        drop(failure);
+        self.database_runtime_changed.notify_waiters();
+    }
+
+    /// Persistence-dependent commands must not silently use a JSON fallback.
+    /// Read-only commands and unconfigured library contexts remain available.
+    pub fn database_runtime_refusal(&self, request_id: &str, command: &str) -> Option<Response> {
+        if !crate::persistence_gate::requires_database(command) {
+            return None;
+        }
+        // Some library callers enter this gate without transport admission.
+        // They get the same bounded reopen as standalone and daemon calls,
+        // never the bind's longer deferred initialization retry loop.
+        self.retry_database_runtime_inline(command);
+        let message = match self.database_runtime_state.load(Ordering::Acquire) {
+            1 => return Some(Self::database_initializing_refusal(request_id)),
+            4 | 5 => {
+                // Report exhaustion once before permitting another bounded attempt.
+                // Otherwise the waiter that exhausted the budget would reopen again.
+                let _ = self.database_runtime_state.compare_exchange(
+                    4,
+                    5,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                format!(
+                    "Project persistence is busy after bounded initialization retries: {}. Retry the tool shortly; no rebind is needed. No tool operation was performed.",
+                    self.database_runtime_failure.lock().error.as_deref().unwrap_or("database busy")
+                )
+            }
+            3 => {
+                let state = self.database_runtime_failure.lock();
+                if let Some((db_version, supported)) = state.newer_schema {
+                    let advice = if self.is_daemon_mode() {
+                        "Update CortexKit: run ck upgrade in a terminal."
+                    } else {
+                        "Update the plugin: run npx @cortexkit/aft@latest doctor --fix in a terminal, then restart the coding app."
+                    };
+                    return Some(Response::error_with_data(
+                        request_id,
+                        "database_unavailable",
+                        format!("A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. {advice}"),
+                        json!({ "retryable": false, "db_version": db_version, "supported": supported }),
+                    ));
+                }
+                let remaining = state.retry_at.map_or(Duration::ZERO, |at| {
+                    at.saturating_duration_since(Instant::now())
+                });
+                format!(
+                    "Project persistence could not be opened: {}. Read-only tools still work. AFT retries on the next persistence-requiring call after {} seconds; no rebind is needed. No tool operation was performed.",
+                    state.error.as_deref().unwrap_or("unknown database error"),
+                    remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0),
+                )
+            }
+            _ => return None,
+        };
+        Some(Response::error_with_data(
+            request_id,
+            "database_unavailable",
+            message,
+            json!({ "retryable": true }),
+        ))
+    }
+
     /// Install a newly opened handle only if the configure epoch still owns
     /// publication. Otherwise discard the candidate and return `Ok(None)`.
     #[doc(hidden)]

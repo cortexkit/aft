@@ -14,7 +14,7 @@
 use crate::secret::SecretScope;
 
 mod late_answer;
-pub use late_answer::Detached;
+pub use late_answer::{CardHold, Detached};
 pub(crate) use late_answer::{CardNow, OpenCard};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -70,8 +70,8 @@ pub enum ConsentOutcome {
     /// The card was answered, but no trustworthy decision could be read.
     /// This must not be retained as a person's answer or a filing failure.
     Indeterminate,
-    /// Still pending when the call's hold ended: the call ends
-    /// `access_pending` and the retried call asks again.
+    /// Nobody has answered yet, but this wait is over: the call's hold ended, or
+    /// AFT let go of the card. The card stays open for the next call.
     Pending,
     /// The ask could not be filed or awaited: the call ends
     /// `access_unavailable`.
@@ -148,7 +148,7 @@ pub trait SecretConsentTransport: Send + Sync + 'static {
     /// File `request` and wait for the answer, or for the hold to end.
     fn file(&self, request: &SecretConsentRequest) -> ConsentOutcome;
 
-    /// File once and hold a proxy request for the full approval window.
+    /// File once and wait for the answer or for `cancel`.
     fn hold(&self, request: &SecretConsentRequest, cancel: &Cancellation) -> ConsentOutcome {
         if cancel.is_cancelled() {
             ConsentOutcome::Cancelled
@@ -160,8 +160,8 @@ pub trait SecretConsentTransport: Send + Sync + 'static {
     /// Settle a pending ask the call left behind.
     fn withhold(&self, request: &SecretConsentRequest) -> ConsentOutcome;
 
-    /// Discard transport state for an expired vault request.
-    fn forget_expired(
+    /// Discard the transport's state for a card that AFT no longer waits for.
+    fn forget(
         &self,
         _request: &SecretConsentRequest,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
@@ -169,8 +169,9 @@ pub trait SecretConsentTransport: Send + Sync + 'static {
     }
 
     /// Tell the approval service that no command waits for this card any more,
-    /// so that it writes a late answer into the chat. This is one attempt with
-    /// a time limit. A failure leaves the card as it is.
+    /// so that it writes a late answer into the chat, also when AFT isn't
+    /// running then. This is one attempt with a time limit. A failure leaves
+    /// the card as it is.
     fn detach(
         self: std::sync::Arc<Self>,
         _request: SecretConsentRequest,
@@ -208,19 +209,19 @@ fn replace_transport(transport: Option<std::sync::Arc<dyn SecretConsentTransport
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *installed = transport;
-    for card in cards
-        .values()
-        .filter(|card| card.outcome.borrow().is_none())
-    {
-        card.cancel.cancel();
+    for card in cards.values().filter(|card| card.is_pending()) {
+        card.let_go.notify_one();
     }
     std::mem::take(&mut *cards)
 }
 
+/// Let go of every open card before AFT stops. The cards stay open: the person's
+/// answer goes to the chat, and a command that asks again after AFT's start gets
+/// the same card, because the vault and the approval service both still know it.
 pub async fn shutdown() {
     let cards = replace_transport(None);
-    // Give all withdrawals the same bounded window, rather than waiting a
-    // separate RPC timeout for each card before the daemon exits.
+    // Give all the calls to the approval service the same bounded window, rather
+    // than waiting a separate RPC timeout for each card before the daemon exits.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         for card in cards.values() {
             let mut outcome = card.outcome.subscribe();
@@ -339,8 +340,33 @@ impl std::hash::Hash for CardKey {
 }
 
 type Cards = std::collections::HashMap<CardKey, std::sync::Arc<SharedCard>>;
+
+/// The most open cards that AFT keeps in memory while no command waits for them.
+/// AFT lets go of the oldest one above that, and the card itself stays open.
 const MAX_CLIENTLESS_CARDS: usize = 32;
-const MAX_CARD_LIFETIME_MS: u64 = 600_000;
+
+/// Says in AFT's manifest that a card may stay open for a day. The vault sets a
+/// longer time than ten minutes only when it sees this name: it gives the same
+/// request again until that time is over, and the approval service then returns
+/// the card it has. A card that AFT withdrew earlier would block the key until
+/// then, so AFT withdraws an open card only when its chat has ended.
+pub const CARD_DAY_CAPABILITY: &str = "secret-card-day/v1";
+
+/// The longest that a card stays open, whatever the vault says.
+pub const MAX_CARD_LIFETIME_MS: u64 = 86_400_000;
+/// How long a card stays open if the vault doesn't say it.
+const DEFAULT_CARD_LIFETIME_MS: u64 = 600_000;
+
+/// How long AFT remembers an answer. A command that asks again gets it from the
+/// vault, so this only serves the commands that waited for the same card.
+const ANSWER_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// When a card ends, for the end that the vault gave its request.
+pub fn card_end_ms(vault_end_ms: Option<u64>, now_ms: u64) -> u64 {
+    vault_end_ms
+        .unwrap_or(now_ms.saturating_add(DEFAULT_CARD_LIFETIME_MS))
+        .min(now_ms.saturating_add(MAX_CARD_LIFETIME_MS))
+}
 
 struct SharedCard {
     created: tokio::time::Instant,
@@ -349,7 +375,10 @@ struct SharedCard {
     deadline: tokio::time::Instant,
     outcome: tokio::sync::watch::Sender<Option<ConsentOutcome>>,
     outcome_code: std::sync::Mutex<Option<&'static str>>,
+    /// Withdraws the card.
     cancel: Cancellation,
+    /// Ends AFT's part in the card and leaves the card open.
+    let_go: tokio::sync::Notify,
     waiters: std::sync::atomic::AtomicUsize,
     late: late_answer::LateAnswer,
 }
@@ -465,19 +494,17 @@ fn locked_cards() -> std::sync::MutexGuard<'static, Cards> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-struct Waiter<'a> {
+/// One command that waits for a card.
+struct Waiter {
     card: std::sync::Arc<SharedCard>,
-    request_id: &'a str,
-    local_cancel: Option<&'a Cancellation>,
+    request_id: String,
 }
 
-impl Drop for Waiter<'_> {
+impl Drop for Waiter {
     fn drop(&mut self) {
-        // Joins and answer publication use the same lock as eviction, so a
-        // joining waiter or a recorded phone answer rules out eviction.
-        let cards = CARDS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Joins and answer publication use the same lock, so a joining waiter
+        // or a recorded answer rules out letting go of the card.
+        let mut cards = locked_cards();
         let last = self
             .card
             .waiters
@@ -486,47 +513,33 @@ impl Drop for Waiter<'_> {
         if !self.card.is_pending() {
             return;
         }
-        // A cancelled fetch tool call or its reply deadline still withdraws
-        // the last waiter's card. An HTTP client closing its proxy socket does not.
-        if let Some(reason) = self.local_cancel.and_then(Cancellation::reason) {
-            if last {
-                self.card.cancel.cancel_with_reason(reason);
-            }
-            return;
-        }
+        aft_base::slog_info!(
+            "secret consent waiter dropped; card kept until expiry: request_id={:?} expires_at_ms={}",
+            self.request_id,
+            self.card.expires,
+        );
         if last {
-            let mut clientless = cards.values().filter(|card| card.is_clientless());
-            if let Some(oldest) = clientless.next() {
-                let (count, oldest) = clientless.fold((1, oldest), |(count, oldest), card| {
-                    (
-                        count + 1,
-                        if card.created < oldest.created {
-                            card
-                        } else {
-                            oldest
-                        },
-                    )
-                });
-                if count > MAX_CLIENTLESS_CARDS {
-                    oldest
-                        .cancel
-                        .cancel_with_reason(CancellationReason::Expired);
-                }
-            }
-        }
-        if !self.card.cancel.is_cancelled() {
-            aft_base::slog_info!(
-                "secret consent waiter dropped; card kept until expiry: request_id={:?} expires_at_ms={}",
-                self.request_id,
-                self.card.expires,
-            );
-            if last {
-                let turn = late_answer::Turn::last_left(&self.card);
-                drop(cards);
-                turn.tell();
+            let turn = late_answer::Turn::last_left(&self.card);
+            let oldest = oldest_above_limit(&mut cards);
+            drop(cards);
+            turn.tell();
+            if let Some(oldest) = oldest {
+                oldest.let_go.notify_one();
             }
         }
     }
+}
+
+/// Take the oldest card without a waiting command out of the list if there are
+/// more of them than AFT keeps.
+fn oldest_above_limit(cards: &mut Cards) -> Option<std::sync::Arc<SharedCard>> {
+    let clientless = || cards.iter().filter(|(_, card)| card.is_clientless());
+    if clientless().count() <= MAX_CLIENTLESS_CARDS {
+        return None;
+    }
+    let (key, _) = clientless().min_by_key(|(_, card)| card.created)?;
+    let key = key.clone();
+    cards.remove(&key)
 }
 
 fn scope_inventory_changed() {
@@ -539,16 +552,34 @@ async fn run_card(
     transport: std::sync::Arc<dyn SecretConsentTransport>,
     request: SecretConsentRequest,
 ) {
-    let wait = transport.clone().wait(request.clone(), card.cancel.clone());
-    let expiry = tokio::time::sleep_until(card.deadline);
-    tokio::pin!(wait, expiry);
+    let mut wait = transport.clone().wait(request.clone(), card.cancel.clone());
     let answer = tokio::select! {
         biased;
-        () = &mut expiry => {
+        () = tokio::time::sleep_until(card.deadline) => {
             card.cancel.cancel_with_reason(CancellationReason::Expired);
             wait.await
         }
         answer = &mut wait => answer,
+        () = card.let_go.notified() => {
+            // The card may still be on its way to the approval service, so the
+            // wait goes on until the service knows that nobody waits.
+            let left = late_answer::Turn::last_left(&card).tell_that_all_left();
+            let answer = tokio::select! {
+                answer = &mut wait => answer,
+                () = left => ConsentOutcome::Pending,
+            };
+            drop(wait);
+            aft_base::slog_info!(
+                "secret consent card stays open without AFT: request_id={:?} expires_at_ms={}",
+                request.request_id,
+                card.expires,
+            );
+            card.settle(answer);
+            if !locked_cards().contains_key(&key) {
+                transport.forget(&request).await;
+            }
+            return;
+        }
     };
     // AFT withdraws a card when its time is over. To the command that waited,
     // that is a card nobody answered, not one that somebody took back.
@@ -559,16 +590,20 @@ async fn run_card(
     } else {
         answer
     });
-    expiry.await;
-    transport.forget_expired(&request).await;
-    let mut cards = CARDS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cards
-        .get(&key)
-        .is_some_and(|current| std::sync::Arc::ptr_eq(current, &card))
-    {
-        cards.remove(&key);
+    let forget = tokio::time::Instant::now() + ANSWER_KEPT;
+    tokio::time::sleep_until(forget.min(card.deadline)).await;
+    let is_listed = |cards: &Cards| {
+        cards
+            .get(&key)
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &card))
+    };
+    // A later card for the same request uses the same state of the transport.
+    if is_listed(&locked_cards()) {
+        transport.forget(&request).await;
+        let mut cards = locked_cards();
+        if is_listed(&cards) {
+            cards.remove(&key);
+        }
     }
 }
 
@@ -578,108 +613,103 @@ aft_base::test_support_visibility! {
 /// without blocking another vault lookup or counting another waiter's queue time.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn wait_consent(request: SecretConsentRequest) -> ConsentOutcome {
-    wait_consent_with_code(request, None).await.0
+    wait_consent_with_code(request).await.0
 }
 }
 
-pub(crate) async fn wait_consent_with_code(
-    mut request: SecretConsentRequest,
-    local_cancel: Option<&Cancellation>,
-) -> (ConsentOutcome, Option<&'static str>) {
-    let (card, back) = {
-        use std::collections::hash_map::Entry;
-        let installed = TRANSPORT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(transport) = installed.clone() else {
-            return (
-                ConsentOutcome::Unavailable {
-                    detail: "no secret consent transport is connected".into(),
-                },
-                None,
-            );
-        };
-        let now = super::vault::now_ms();
-        let expires = request
-            .expires_at_ms
-            .unwrap_or(u64::MAX)
-            .min(now.saturating_add(MAX_CARD_LIFETIME_MS));
-        if expires <= now {
-            return (ConsentOutcome::Expired, None);
+/// Wait for the card of `request` together with every other command that needs
+/// it. The card is filed if AFT doesn't hold it.
+fn join(mut request: SecretConsentRequest) -> Result<Waiter, ConsentOutcome> {
+    use std::collections::hash_map::Entry;
+    let unavailable = |detail: &str| ConsentOutcome::Unavailable {
+        detail: detail.into(),
+    };
+    let installed = TRANSPORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(transport) = installed.clone() else {
+        return Err(unavailable("no secret consent transport is connected"));
+    };
+    let now = super::vault::now_ms();
+    let expires = card_end_ms(request.expires_at_ms, now);
+    if expires <= now {
+        return Err(ConsentOutcome::Expired);
+    }
+    request.expires_at_ms = Some(expires);
+    let mut cards = locked_cards();
+    cards.retain(|_, card| {
+        card.waiters.load(std::sync::atomic::Ordering::Acquire) != 0
+            || !matches!(
+                &*card.outcome.borrow(),
+                Some(ConsentOutcome::Unavailable { .. } | ConsentOutcome::Indeterminate)
+            )
+    });
+    let key = CardKey(request.scope.clone(), request.request_id.clone());
+    let mut joined = false;
+    let card = match cards.entry(key.clone()) {
+        Entry::Occupied(entry) => {
+            let card = entry.get();
+            if card.statement != request.statement_b64url {
+                return Err(unavailable("Cingulate could not file the secret-use card"));
+            }
+            if tokio::time::Instant::now() >= card.deadline {
+                return Err(ConsentOutcome::Expired);
+            }
+            if card.is_pending() {
+                aft_base::slog_info!(
+                    "secret consent retry attached to existing card: request_id={:?}",
+                    request.request_id,
+                );
+                joined = true;
+            }
+            card.clone()
         }
-        request.expires_at_ms = Some(expires);
-        let mut cards = CARDS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cards.retain(|_, card| {
-            card.waiters.load(std::sync::atomic::Ordering::Acquire) != 0
-                || !matches!(
-                    &*card.outcome.borrow(),
-                    Some(ConsentOutcome::Unavailable { .. } | ConsentOutcome::Indeterminate)
-                )
-        });
-        let key = CardKey(request.scope.clone(), request.request_id.clone());
-        let mut joined = false;
-        let card = match cards.entry(key.clone()) {
-            Entry::Occupied(entry) => {
-                let card = entry.get();
-                if card.statement != request.statement_b64url {
-                    return (
-                        ConsentOutcome::Unavailable {
-                            detail: "Cingulate could not file the secret-use card".into(),
-                        },
-                        None,
-                    );
-                }
-                if tokio::time::Instant::now() >= card.deadline {
-                    return (ConsentOutcome::Expired, None);
-                }
-                if card.is_pending() {
-                    aft_base::slog_info!(
-                        "secret consent retry attached to existing card: request_id={:?}",
-                        request.request_id,
-                    );
-                    joined = true;
-                }
-                card.clone()
-            }
-            Entry::Vacant(entry) => {
-                let runtime = transport
-                    .runtime()
-                    .unwrap_or_else(tokio::runtime::Handle::current);
-                let created = tokio::time::Instant::now();
-                let card = std::sync::Arc::new(SharedCard {
-                    created,
-                    statement: request.statement_b64url.clone(),
-                    expires,
-                    deadline: created + std::time::Duration::from_millis(expires - now),
-                    outcome: tokio::sync::watch::channel(None).0,
-                    outcome_code: Default::default(),
-                    cancel: Default::default(),
-                    waiters: Default::default(),
-                    late: late_answer::LateAnswer::new(request.clone(), transport.clone()),
-                });
-                entry.insert(card.clone());
-                scope_inventory_changed();
-                runtime.spawn(run_card(key, card.clone(), transport, request.clone()));
-                card
-            }
-        };
-        let first = card
-            .waiters
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-            == 0;
-        let back = (joined && first).then(|| late_answer::Turn::first_back(&card));
-        (card, back)
+        Entry::Vacant(entry) => {
+            let runtime = transport
+                .runtime()
+                .unwrap_or_else(tokio::runtime::Handle::current);
+            let created = tokio::time::Instant::now();
+            let card = std::sync::Arc::new(SharedCard {
+                created,
+                statement: request.statement_b64url.clone(),
+                expires,
+                deadline: created + std::time::Duration::from_millis(expires - now),
+                outcome: tokio::sync::watch::channel(None).0,
+                outcome_code: Default::default(),
+                cancel: Default::default(),
+                let_go: Default::default(),
+                waiters: Default::default(),
+                late: late_answer::LateAnswer::new(request.clone(), transport.clone()),
+            });
+            entry.insert(card.clone());
+            scope_inventory_changed();
+            runtime.spawn(run_card(key, card.clone(), transport, request.clone()));
+            card
+        }
     };
-    let _waiter = Waiter {
-        card: card.clone(),
-        request_id: &request.request_id,
-        local_cancel,
-    };
+    let first = card
+        .waiters
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        == 0;
+    let back = (joined && first).then(|| late_answer::Turn::first_back(&card));
+    drop(cards);
     if let Some(back) = back {
         back.tell();
     }
+    Ok(Waiter {
+        card,
+        request_id: request.request_id,
+    })
+}
+
+pub(crate) async fn wait_consent_with_code(
+    request: SecretConsentRequest,
+) -> (ConsentOutcome, Option<&'static str>) {
+    let waiter = match join(request) {
+        Ok(waiter) => waiter,
+        Err(outcome) => return (outcome, None),
+    };
+    let card = &waiter.card;
     let mut receiver = card.outcome.subscribe();
     loop {
         if let Some(answer) = receiver.borrow_and_update().clone() {

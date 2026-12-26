@@ -383,11 +383,11 @@ async fn purge_via_daemon(connection_file: PathBuf, request: &PurgeRequest) -> O
         // daemon that exited; nothing holds the store.
         Err(error) => return OwnerReply::NotOwned(format!("no AFT daemon reachable: {error}")),
     };
-    let catalog = match consumer.catalog_list().await {
-        Ok(catalog) => catalog,
+    let listed = match aft_base::protocol::module_list::listed_module(&consumer, "aft").await {
+        Ok(listed) => listed,
         Err(error) => return OwnerReply::Failed(format!("daemon catalog failed: {error}")),
     };
-    if let Err(reply) = require_purge_owner(&catalog.modules) {
+    if let Err(reply) = require_purge_owner(listed.as_slice()) {
         return reply;
     }
 

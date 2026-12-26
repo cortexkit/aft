@@ -31,6 +31,7 @@ import {
   BASH_HOST_FALLBACK_REFUSAL,
   canonicalizeProjectRoot,
   decodeFileUrl,
+  EDIT_REGISTRATION_FIELD,
   HOST_TOOL_NAMES_FIELD,
   isBashTransportDeadError,
   refuseAftModuleOptionWithoutFallback,
@@ -318,6 +319,11 @@ export async function callBridge(
   if (ctx.hostToolNames) {
     merged[HOST_TOOL_NAMES_FIELD] = ctx.hostToolNames;
   }
+  // Of the commands sent this way only bash depends on the project's edit
+  // tool: a plain `cat` runs as a read, whose output may need tags.
+  if (command === "bash" && ctx.editRegistration) {
+    merged[EDIT_REGISTRATION_FIELD] = ctx.editRegistration;
+  }
   const timeoutMs = timeoutForCommand(command);
   const sendOptions = {
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -388,9 +394,11 @@ export async function callToolCall(
       ? { abortSignal: runtime.effectAbort ?? runtime.abort }
       : {}),
     // The caller's role travels in the tool_call envelope, beside the session,
-    // and so do the host's names for AFT's tools (OpenCode 2 only).
+    // and so do the host's names for AFT's tools and the edit tool the project
+    // registered (both OpenCode 2 only).
     ...(workerSession ? { workerSession: true } : {}),
     ...(ctx.hostToolNames ? { hostToolNames: ctx.hostToolNames } : {}),
+    ...(ctx.editRegistration ? { editRegistration: ctx.editRegistration } : {}),
     ...options,
   };
   markBridgeStart();

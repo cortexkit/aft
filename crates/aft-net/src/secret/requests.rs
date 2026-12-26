@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 aft_base::test_support_visibility! {
-/// The phone's approval window is independent of upstream network deadlines.
+/// How long one request waits for a person, independent of upstream network
+/// deadlines. The card can stay open longer than that.
 pub(crate) trait ApprovalClock: Send + Sync {
     fn deadline(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     /// Wall time, to compare with the expiry the vault gave its card.
@@ -36,10 +37,15 @@ pub(crate) enum Connection {
     /// The current one, unless it is closed or too old.
     Fresh,
 }
+
+/// How long one HTTP request waits for a person. The command's own time limit
+/// can end the wait earlier, and the card stays open after both.
+pub const PERSON_WAIT: Duration = Duration::from_secs(600);
+
 struct WallClock;
 impl ApprovalClock for WallClock {
     fn deadline(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(tokio::time::sleep(Duration::from_secs(600)))
+        Box::pin(tokio::time::sleep(PERSON_WAIT))
     }
 }
 
@@ -58,6 +64,11 @@ aft_base::test_support_visibility! {
 pub(crate) enum UseError {
     Declined,
     Expired,
+    /// The wait was over before the person answered. The card stays open.
+    StillOpen {
+        /// The person's answer will come into the chat as a notice.
+        notice: bool,
+    },
     Cancelled,
     Unavailable,
     Indeterminate,
@@ -71,6 +82,8 @@ pub(crate) enum UseError {
     HostNotReached,
     /// The vault asked for the same approval again after the person allowed it.
     NotReleased,
+    /// Too many of the vault's cards are open, so it asks no more.
+    TooManyOpen,
 }
 }
 
@@ -83,13 +96,15 @@ pub(crate) struct ApprovalMetadata {
     pub(crate) filed_by_vault: bool,
 }
 
-/// Why a fetch was refused. A person's no and a card nobody answered read like
-/// the lines below a command's output.
+/// Why a fetch was refused. A person's no and a missing answer read like the
+/// lines below a command's output.
 pub(crate) fn consent_failure_message(label: &str, host: &str, reason: UseError) -> String {
     use crate::secret_proxy::unfilled::{line, Cause};
     match reason {
         UseError::Declined => line(label, host, Cause::Declined, false),
         UseError::Expired => line(label, host, Cause::Expired, false),
+        UseError::TooManyOpen => line(label, host, Cause::TooManyOpen, false),
+        UseError::StillOpen { notice } => line(label, host, Cause::Open { notice }, false),
         UseError::Cancelled => format!("secret {label}: the request for {host} was cancelled; the request was not sent"),
         _ => format!("secret {label}: the approval request for {host} could not be filed; the request was not sent"),
     }
@@ -155,7 +170,6 @@ pub(crate) struct RequestSecrets {
     activity: Arc<RequestActivity>,
     once: Mutex<BTreeMap<String, bool>>,
     request_cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-    local_approval_cancel: Option<super::consent::Cancellation>,
 }
 }
 struct Waiting<'a> {
@@ -196,18 +210,10 @@ impl RequestSecrets {
             activity: Arc::default(),
             once: Mutex::default(),
             request_cancelled: None,
-            local_approval_cancel: None,
         }
     }
     }
 
-    pub(crate) fn with_local_approval_cancel(
-        mut self,
-        cancel: super::consent::Cancellation,
-    ) -> Self {
-        self.local_approval_cancel = Some(cancel);
-        self
-    }
     pub(crate) fn with_request_cancellation(
         mut self,
         cancelled: impl Fn() -> bool + Send + Sync + 'static,
@@ -391,8 +397,8 @@ impl RequestSecrets {
             return Err(UseError::Unavailable);
         };
         let _waiting = self.begin_waiting(label, target);
-        let (answer, outcome_code) = super::consent::wait_consent_with_code(
-            SecretConsentRequest {
+        let (answer, outcome_code) =
+            super::consent::wait_consent_with_code(SecretConsentRequest {
                 scope: self.scope.clone(),
                 project_root: project_root.clone(),
                 session: session.clone(),
@@ -400,10 +406,8 @@ impl RequestSecrets {
                 request_id: pending.request_id,
                 statement_b64url: pending.statement_b64url,
                 expires_at_ms: Some(pending.expires_at_ms),
-            },
-            self.local_approval_cancel.as_ref(),
-        )
-        .await;
+            })
+            .await;
         let granted = matches!(
             answer,
             ConsentOutcome::Answered | ConsentOutcome::AnsweredOnce
@@ -418,6 +422,7 @@ impl RequestSecrets {
             ConsentOutcome::Declined => Err(UseError::Declined),
             ConsentOutcome::Expired => Err(UseError::Expired),
             ConsentOutcome::Cancelled => Err(UseError::Cancelled),
+            ConsentOutcome::Pending => Err(UseError::StillOpen { notice: false }),
             ConsentOutcome::Indeterminate => Err(UseError::Indeterminate),
             _ => Err(UseError::Unavailable),
         }
@@ -437,26 +442,15 @@ impl RequestSecrets {
         F: FnMut(Connection) -> Fut,
         Fut: Future<Output = Result<(), UseError>>,
     {
-        self.use_planned_in_request(label, target, |_| Ok(()), |_| Ok(()), before_retry)
-            .await
-    }
-
-    pub(crate) async fn use_planned_in_request<F, Fut, P, O>(
-        &self,
-        label: &str,
-        target: &ApiKeyTarget,
-        plan: P,
-        observe: O,
-        before_retry: F,
-    ) -> Result<UseAnswer, UseError>
-    where
-        F: FnMut(Connection) -> Fut,
-        Fut: Future<Output = Result<(), UseError>>,
-        P: Fn(&str) -> Result<(), UseError>,
-        O: Fn(&[u8]) -> Result<(), UseError>,
-    {
-        self.use_planned_with_metadata(label, target, plan, observe, before_retry, |_| {})
-            .await
+        self.use_planned_with_metadata(
+            label,
+            target,
+            |_| Ok(()),
+            |_| Ok(()),
+            before_retry,
+            |_| {},
+        )
+        .await
     }
 
     /// `metadata` gets the card this use waits for, or `None` once no card

@@ -117,6 +117,10 @@ impl Publication {
         self.publish_folders(&folders);
     }
 
+    pub fn has_install(&self, server: Server) -> bool {
+        self.folders.lock().contains_key(server)
+    }
+
     pub fn busy(&self, spec: &ServerSpec, settings: &Settings) {
         let mut folders = self.folders.lock();
         if folders
@@ -152,6 +156,13 @@ impl Publication {
         draft.snapshot.disabled_install_binaries = SERVERS
             .iter()
             .filter(|spec| !settings.enabled(spec))
+            .map(|spec| spec.binary.to_owned())
+            .collect();
+        draft.snapshot.path_first_binaries = SERVERS
+            .iter()
+            .filter(|spec| {
+                matches!(spec.source, InstallSource::Github(_)) && settings.pin(spec).is_none()
+            })
             .map(|spec| spec.binary.to_owned())
             .collect();
         assert!(self.writer.publish(draft));

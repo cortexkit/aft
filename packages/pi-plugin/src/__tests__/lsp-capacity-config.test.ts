@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AftConfigSchema, loadAftConfig, resolveProjectOverridesForConfigure } from "../config";
+import { AftConfigSchema, loadAftConfig } from "../config";
 
 test("lsp.max_servers validates and projects can only lower the user ceiling", () => {
   const dir = mkdtempSync(join(tmpdir(), "aft-lsp-capacity-"));
@@ -26,7 +26,6 @@ test("lsp.max_servers validates and projects can only lower the user ceiling", (
       );
       const config = loadAftConfig(project);
       expect(config.lsp?.max_servers).toBe(expected);
-      expect(resolveProjectOverridesForConfigure(config).lsp_max_servers).toBe(expected);
     }
     for (const max_servers of [-1, 1.5, "8"]) {
       expect(AftConfigSchema.safeParse({ lsp: { max_servers } }).success).toBe(false);

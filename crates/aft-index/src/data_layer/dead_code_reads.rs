@@ -74,6 +74,9 @@ pub enum Lookup {
     /// call into another file looks only at the items named like the
     /// callee, so an item added under a new name redoes no caller.
     RustItemsNamed,
+    /// The methods of one name in files of one language, which a call on a
+    /// receiver of unknown type keeps alive.
+    MethodsNamed,
 }
 
 type Frame = HashMap<Lookup, HashSet<Box<str>>>;

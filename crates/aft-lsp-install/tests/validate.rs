@@ -368,7 +368,7 @@ async fn busy_wait_polls_after_a_second_and_validates_the_new_install() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn busy_wait_times_out_at_ten_minutes_without_touching_payload() {
+async fn busy_wait_times_out_at_twenty_minutes_without_touching_payload() {
     let temp = tempfile::tempdir().unwrap();
     let paths = CachePaths::new(temp.path());
     let validator = CacheValidator::new(paths.clone());
@@ -386,10 +386,10 @@ async fn busy_wait_times_out_at_ten_minutes_without_touching_payload() {
             .unwrap(),
         CacheStatus::LockTimeout
     );
-    assert!((Duration::from_secs(600)..Duration::from_secs(601)).contains(&started.elapsed()));
+    assert!((Duration::from_secs(1200)..Duration::from_secs(1201)).contains(&started.elapsed()));
     assert_eq!(
         LOCK_TIMEOUT_REASON,
-        "install lock held by another process for 10 minutes"
+        "install lock held by another process for 20 minutes"
     );
     assert_eq!(fs::read(binary).unwrap(), b"unverified payload");
     assert!(!paths.packages().join(".quarantine").exists());

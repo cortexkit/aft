@@ -43,6 +43,7 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
     let own_workspace = &crate::project_content::own_agent_workspace();
     // A confined call's fence covers its children's searches too.
     let fence = &crate::context::confinement::active().then(crate::context::confinement::capture);
+    let judged = &crate::context::confinement::judged_call();
     let reply_names = aft_base::host_tool_names::ReplyToolNames::current();
     std::thread::scope(|scope| {
         let run = &run;
@@ -57,6 +58,8 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
                             crate::context::confinement::own_workspace_guard(own_workspace.clone());
                         let _denied =
                             crate::context::confinement::carry_read_deny(read_deny.clone());
+                        let _judged =
+                            crate::context::confinement::carry_judged_call(judged.clone());
                         crate::context::confinement::with_closed_cortexkit_data(close_data, || {
                             run(child, checkout)
                         })
@@ -468,16 +471,26 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     // which reports the failure the way a direct search would.
     let (embedding, _embedding_key) = session.embedding_for_query();
     let semantic = embedding.semantic();
+    // The instruction and the time limit of a query apply without a new
+    // session, and two apps can each have their own, so they come from the
+    // caller's settings and not from the copy the shared session keeps.
+    let query_config = ctx.config();
+    let query_settings = &query_config.semantic;
+    let instruction = &query_settings.query_instruction;
     let mut model = query_for_embedding
         .and_then(|_| semantic.ready())
         .and_then(|semantic| lock(&semantic.model).take());
     let vector = model.as_mut().and_then(|model| {
-        model
+        let query = query_for_embedding?;
+        let mut handle = model.share_for_query(instruction);
+        let vector = handle
             .embed_query_cached(
-                query_for_embedding?,
-                crate::semantic_index::QueryBudget::from_config(&embedding.config),
+                query,
+                crate::semantic_index::QueryBudget::from_config(query_settings),
             )
-            .ok()
+            .ok()?;
+        model.adopt_query_dimension(&handle);
+        Some(vector)
     });
     if vector.is_some() {
         if let Some(semantic) = semantic.ready() {
@@ -529,11 +542,14 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
                vector: Option<&Vec<f32>>| {
         let mut engine = lock(&child.engine);
         let engine = engine.get_or_insert_with(|| ChildEngine::new(session, child, &embedding));
-        // A child retry must use the same credential as the parent model lent
-        // for this query, not the config from when the child engine was opened.
+        // A child retry must use the same credential, instruction and time
+        // limit as the parent query, not the config from when the child
+        // engine was opened.
         let _embedding_pin = query_for_embedding.map(|_| {
             let mut config = engine.ctx.config().as_ref().clone();
             config.semantic = embedding.config.clone();
+            config.semantic.query_instruction.clone_from(instruction);
+            config.semantic.query_timeout_ms = query_settings.query_timeout_ms;
             engine.ctx.pin_config_to(Arc::new(config))
         });
         if let Some(checkout) = checkout {

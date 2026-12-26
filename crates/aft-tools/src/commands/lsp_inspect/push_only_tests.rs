@@ -3,10 +3,8 @@ use crate::lsp::position::uri_for_path;
 use crate::lsp::registry::ServerKind;
 use crate::lsp::roots::ServerKey;
 use aft_engine::test_bridge::search_misc::lsp::manager::regression_tests::publish_after_document_sync_for_test;
+use aft_inspect::lsp::test_support::fake_lsp;
 use serde_json::json;
-
-#[path = "../../../../aft/tests/helpers/fake_lsp.rs"]
-mod fake_lsp;
 
 #[test]
 fn lsp_inspect_keeps_push_only_document_open_to_certify_a_later_push() {

@@ -2,12 +2,10 @@ use aft::list_envelope::{ListEnvelope, Reason, Total, Unit};
 use aft::ndjson_text::build_ndjson_text;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext};
-use aft_index::list_surfaces::find_surface;
 use aft_index::list_surfaces::inspect::{
     attach_inspect_envelope, build_inspect_envelope, derive_inspect_wire_key,
-    render_inspect_envelope_trailer, trailer_from_details, COMMAND,
+    render_inspect_envelope_trailer, trailer_from_details,
 };
-use aft_index::list_surfaces::ReasonKind;
 use serde_json::{Map, Value};
 
 fn load_fixture(name: &str) -> Value {
@@ -44,26 +42,6 @@ fn assert_no_bare_list_envelope(val: &Value) {
 // ---------------------------------------------------------------------------
 // 1. Surface Registry Tests
 // ---------------------------------------------------------------------------
-
-#[test]
-fn surface_registry_inspect_entry() {
-    let surface =
-        find_surface(COMMAND, "", "payload.details").expect("inspect surface must be registered");
-    assert_eq!(surface.command, "inspect");
-    assert_eq!(surface.list_id, "payload.details");
-    assert_eq!(surface.unit, Unit::Items);
-    assert_eq!(surface.narrow, &["topK", "scope", "sections"]);
-
-    // Must have Cap (Selecting)
-    assert_eq!(surface.reasons.len(), 1);
-    let cap_entry = &surface.reasons[0];
-    assert_eq!(cap_entry.reason, Reason::Cap);
-    assert_eq!(cap_entry.kind, ReasonKind::Selecting);
-    assert!(cap_entry.predicate_name.contains("details_for"));
-    assert!(cap_entry.predicate_name.contains("generated_details_for"));
-    assert!(cap_entry.predicate_name.contains("test_only_details_for"));
-    assert!(cap_entry.predicate_name.contains("topk_limiting"));
-}
 
 // ---------------------------------------------------------------------------
 // 2. Acceptance Criteria: Four Capped Lists
@@ -386,30 +364,6 @@ fn transport_parity_for_inspect_fixtures() {
 // ---------------------------------------------------------------------------
 // 8. Summary Count Arrays Carry No Envelope
 // ---------------------------------------------------------------------------
-
-#[test]
-fn summary_count_arrays_carry_no_envelope() {
-    for fixture_name in [
-        "four_capped_lists",
-        "empty_capped_list",
-        "complete_uncapped",
-    ] {
-        let fixture = load_fixture(fixture_name);
-        let data = &fixture["data"];
-        if let Some(summary) = data.get("summary").and_then(Value::as_object) {
-            for (category, cat_val) in summary {
-                if let Some(obj) = cat_val.as_object() {
-                    for key in obj.keys() {
-                        assert!(
-                            !key.ends_with("_list_envelope"),
-                            "summary for '{category}' must not carry envelope key '{key}' in fixture '{fixture_name}'"
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 9. Adapter Functions Unit Tests

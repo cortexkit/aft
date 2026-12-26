@@ -132,8 +132,7 @@ fn publications() -> (Vec<Written>, Vec<(usize, usize)>) {
     main.build().unwrap();
     all.push(written(&main));
 
-    // Reaches the callers of every method named `get`, and the files that
-    // import a changed one.
+    // Reaches the files that import a changed one.
     edit(
         &main,
         &[
@@ -192,8 +191,10 @@ fn a_publication_of_what_a_refresh_encoded_writes_the_same_bytes() {
         assert_eq!(kept.paths, again.paths, "{what}");
         assert!(kept == again, "{what}: a section differs");
     }
-    // Only the file whose recorded paths moved is built again.
-    let moved = usize::from(cfg!(unix));
+    // Only files whose answers hold and whose recorded paths moved are built
+    // again: `src/lib.rs`, whose module `src/helper.rs` changed, and the file
+    // importing through the moved link.
+    let moved = 1 + usize::from(cfg!(unix));
     assert_eq!(built[0].0, moved, "{built:?}");
     assert_eq!(all_built[0].0, all_built[0].1);
     assert!(all_built[0].1 > 5, "{all_built:?}");

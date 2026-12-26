@@ -142,6 +142,28 @@ for (const hook of ["context", "compaction", "generate"]) {
     expect(Object.keys(tools).sort()).toEqual(["apply_patch", "edit", "patch"]);
     expect(tools.edit).toBe(hostEdit);
   });
+
+  test(`V2 ${hook} keeps edit and write for GPT when no patch tool is offered`, async () => {
+    const runtime = await bootV2Runtime({ disabled_tools: ["apply_patch"] });
+    expect(runtime.tools.has("patch")).toBe(false);
+    expect(runtime.tools.has("edit")).toBe(true);
+    const callback = runtime.sessionHooks.get(hook);
+    expect(callback).toBeDefined();
+    const tools: Record<string, unknown> = { edit: {}, write: {}, shell: {} };
+    const event = {
+      sessionID: "s",
+      model: { providerID: "p", id: "gpt-5.5" },
+      system: [],
+      tools,
+    };
+    await Effect.runPromise(callback!(event));
+    expect(Object.keys(tools).sort()).toEqual(["edit", "shell", "write"]);
+
+    // The host's own patch tool is enough for the model to go without them.
+    tools.patch = {};
+    await Effect.runPromise(callback!(event));
+    expect(Object.keys(tools).sort()).toEqual(["patch", "shell"]);
+  });
 }
 
 test("V2 apply_patch, registered as patch, uses the host edit permission action", async () => {

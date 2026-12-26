@@ -23,6 +23,7 @@ import {
 
 import {
   type AftConfig,
+  deliverConfigLoadNotices,
   getConfigLoadNotices,
   getConfigValidationErrors,
   loadAftConfig,
@@ -68,9 +69,14 @@ let savedEnv: Record<string, string | undefined>;
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "aft-pi-feature-registration-"));
   previousCwd = process.cwd();
-  savedEnv = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+  savedEnv = {
+    HOME: process.env.HOME,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+  };
   process.env.HOME = join(root, "home");
   process.env.XDG_CONFIG_HOME = join(root, "xdg");
+  process.env.XDG_STATE_HOME = join(root, "state");
 });
 
 afterEach(() => {
@@ -92,6 +98,24 @@ function loadWithUserConfig(user: unknown): AftConfig {
   }
   return loadAftConfig(project);
 }
+
+test("the moved card check notice is delivered only once for tap_and_check", () => {
+  const messages: string[] = [];
+  const deliver = (message: string) => messages.push(message);
+  const indexes = { semantic: false };
+  loadWithUserConfig({ indexes, approvals: { card_check: "tap" } });
+  deliverConfigLoadNotices(deliver);
+  expect(messages).toEqual([]);
+
+  const harnesses = { pi: { approvals: { card_check: "tap_and_check" } } };
+  expect(loadWithUserConfig({ indexes, harnesses }).approvals).toBeUndefined();
+  deliverConfigLoadNotices(deliver);
+  loadWithUserConfig({ indexes, harnesses, format_on_edit: true });
+  deliverConfigLoadNotices(deliver);
+  expect(messages).toEqual([
+    "The check that it's you before an approval is a setting of Approvals now. AFT no longer reads approvals.card_check.",
+  ]);
+});
 
 function registeredNames(config: AftConfig, harness: "pi" | "omp"): string[] {
   const { api, tools } = makeMockApi();

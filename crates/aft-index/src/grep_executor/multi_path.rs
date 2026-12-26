@@ -109,6 +109,9 @@ fn missing_fragment(req_id: &str, root: &Path, count: usize) -> Response {
     )
 }
 
+/// Drops repeated paths, and directories that the search of another named
+/// directory covers. A directory which that search leaves out, for example
+/// because it is ignored, stays: naming it is what makes it searchable.
 pub(crate) fn dedupe_nested_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut keyed = Vec::new();
     for path in paths {
@@ -130,6 +133,7 @@ pub(crate) fn dedupe_nested_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
                 && *is_dir
                 && *other_is_dir
                 && path_is_nested_under(key, other_key)
+                && !super::walk_leaves_out_named_directory(other_key, key)
             {
                 continue 'outer;
             }
@@ -232,5 +236,36 @@ mod tests {
         assert_eq!(deduped.len(), 2);
         assert!(deduped.contains(&app));
         assert!(deduped.contains(&app_old));
+    }
+
+    #[test]
+    fn dedupe_nested_paths_keeps_a_named_directory_the_outer_search_leaves_out() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = crate::bounded_io::canonicalize(temp.path()).expect("canonical tempdir");
+        let package = root.join("node_modules/pkg");
+        let package_lib = package.join("lib");
+        let source = root.join("src/inner");
+        std::fs::create_dir_all(&package_lib).expect("create package");
+        std::fs::create_dir_all(&source).expect("create source folder");
+        std::fs::write(root.join(".gitignore"), "node_modules/\n").expect("write ignore file");
+
+        let deduped = dedupe_nested_paths(vec![
+            root.clone(),
+            source,
+            package.clone(),
+            package_lib.clone(),
+        ]);
+        assert_eq!(
+            deduped,
+            vec![root.clone(), package.clone()],
+            "only the package is outside the search of the root"
+        );
+
+        // The search of a named ignored directory covers what is inside it.
+        let modules = root.join("node_modules");
+        assert_eq!(
+            dedupe_nested_paths(vec![modules.clone(), package, package_lib]),
+            vec![modules]
+        );
     }
 }

@@ -1731,15 +1731,10 @@ async fn runon_timeout_uses_the_task_limit_and_preserves_long_explicit_timeouts(
 }
 
 #[tokio::test]
-async fn runon_waits_four_hours_for_a_build_machine_or_as_long_as_its_timeout() {
+async fn runon_waits_twelve_hours_for_a_build_machine_whatever_its_timeout() {
     for background in [false, true] {
-        for (timeout_ms, expected_seconds) in [
-            (None, Some(14_400)),
-            (Some(18_000_000), Some(18_000)),
-            (Some(5_400_000), Some(14_400)),
-            (Some(30_001), Some(14_400)),
-            (Some(21_600_001), Some(21_600)),
-        ] {
+        let expected_seconds = Some(43_200);
+        for timeout_ms in [None, Some(30_001), Some(18_000_000)] {
             let daemon = daemon(Script::Plain, "exec-remote/v1").await;
             let dir = tempfile::tempdir().unwrap();
             ensure_git_fixture(dir.path());

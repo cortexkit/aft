@@ -8,7 +8,7 @@
  */
 
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { BridgePool } from "@cortexkit/aft-bridge";
@@ -36,7 +36,22 @@ afterEach(() => {
   for (const fn of cleanup.splice(0).reverse()) fn();
 });
 
-async function fixture(user: string, project?: string) {
+/** The project settings file AFT reads while the shared one does not exist. */
+const LEGACY_PROJECT_FILE = join(".opencode", "aft.jsonc");
+
+async function waitUntil(condition: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+async function fixture(
+  user: string,
+  project?: string,
+  options: { legacyProject?: boolean; watch?: boolean } = {},
+) {
   const root = mkdtempSync(join(tmpdir(), "aft-oc-live-config-"));
   const xdg = join(root, "xdg");
   const projectDir = join(root, "project");
@@ -45,7 +60,19 @@ async function fixture(user: string, project?: string) {
   const userPath = join(xdg, "cortexkit", "aft.jsonc");
   const projectPath = join(projectDir, ".cortexkit", "aft.jsonc");
   writeFileSync(userPath, user);
-  if (project !== undefined) writeFileSync(projectPath, project);
+  const legacyPath = join(projectDir, LEGACY_PROJECT_FILE);
+  if (options.legacyProject) {
+    rmSync(join(projectDir, ".cortexkit"), { recursive: true });
+    mkdirSync(join(projectDir, ".opencode"));
+  }
+  if (project !== undefined) {
+    writeFileSync(options.legacyProject ? legacyPath : projectPath, project);
+  }
+  /** Move the project settings file from its old path to the shared one. */
+  const moveToSharedPath = () => {
+    mkdirSync(join(projectDir, ".cortexkit"));
+    renameSync(legacyPath, projectPath);
+  };
   const releaseEnv = await acquireEnv({ HOME: join(root, "home"), XDG_CONFIG_HOME: xdg });
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   cleanup.push(releaseEnv);
@@ -69,10 +96,10 @@ async function fixture(user: string, project?: string) {
       ctx.config = next;
     },
     notify: (message) => notices.push(message),
-    watch: false,
+    watch: options.watch ?? false,
   });
   cleanup.push(() => reload.stop());
-  return { ctx, reload, notices, userPath, projectPath };
+  return { ctx, reload, notices, userPath, projectPath, legacyPath, moveToSharedPath };
 }
 
 function sdkContext(): ToolContext {
@@ -217,6 +244,64 @@ describe.serial("OpenCode live config reload", () => {
     f.reload.reload();
     expect(f.ctx.config.file_access?.outside_project).toBe("refuse");
     expect(f.notices[0]).toContain("was deleted");
+  });
+
+  test("edits keep applying while the project file moves to the shared path", async () => {
+    const f = await fixture("{}", '{ "bash": { "watch_sync_max_ms": 2000 } }', {
+      legacyProject: true,
+      watch: true,
+    });
+    const watchMs = () => resolveBashConfig(f.ctx.config).watch_sync_max_ms;
+    expect(watchMs()).toBe(2_000);
+
+    writeFileSync(f.legacyPath, '{ "bash": { "watch_sync_max_ms": 3000 } }');
+    await waitUntil(() => watchMs() === 3_000, "the edit in place");
+
+    f.moveToSharedPath();
+    writeFileSync(f.userPath, '{ "revision_reads": true }');
+    await waitUntil(() => f.ctx.config.revision_reads === true, "the user edit after the move");
+    expect(watchMs()).toBe(3_000);
+
+    writeFileSync(f.projectPath, '{ "bash": { "watch_sync_max_ms": 4000 } }');
+    await waitUntil(() => watchMs() === 4_000, "the edit at the shared path");
+    expect(f.notices).toEqual([]);
+
+    // Losing the user file is still an error, not an empty config.
+    unlinkSync(f.userPath);
+    await waitUntil(() => f.notices.length > 0, "the deleted user file");
+    expect(f.notices[0]).toContain(`${f.userPath} was deleted`);
+    expect(f.ctx.config.revision_reads).toBe(true);
+  }, 90_000);
+
+  test("moving the project file unchanged changes nothing and reports nothing", async () => {
+    const f = await fixture("{}", '{ "bash": { "host_fallback": true } }', {
+      legacyProject: true,
+    });
+    f.moveToSharedPath();
+    expect(f.reload.reload()).toMatchObject({ applied: [], held: [] });
+    expect(resolveBashConfig(f.ctx.config).host_fallback).toBe(true);
+    expect(f.notices).toEqual([]);
+  });
+
+  test("a project file cannot loosen host fallback in place, by moving, or after", async () => {
+    const f = await fixture("{}", '{ "bash": { "host_fallback": false } }', {
+      legacyProject: true,
+    });
+    const hostFallback = () => resolveBashConfig(f.ctx.config).host_fallback;
+
+    writeFileSync(f.legacyPath, '{ "bash": { "host_fallback": true } }');
+    expect(f.reload.reload()?.held).toEqual(["bash.host_fallback"]);
+    expect(hostFallback()).toBe(false);
+
+    f.moveToSharedPath();
+    expect(f.reload.reload()?.held).toEqual(["bash.host_fallback"]);
+    expect(hostFallback()).toBe(false);
+
+    writeFileSync(f.userPath, '{ "revision_reads": true }');
+    const result = f.reload.reload();
+    expect(result?.applied).toEqual(["revision_reads"]);
+    expect(result?.held).toEqual(["bash.host_fallback"]);
+    expect(hostFallback()).toBe(false);
   });
 
   test("deleting a project file applies ordinary settings and holds security loosening", async () => {

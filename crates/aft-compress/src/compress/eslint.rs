@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use crate::compress::caps::{cap_classified_blocks, ClassifiedBlock, DropClass};
 use crate::compress::generic::{dedup_consecutive, strip_ansi, GenericCompressor};
+use crate::compress::json_shape::Key;
 use crate::compress::{CompressionResult, Compressor, OutputProbe};
 
 pub struct EslintCompressor;
@@ -44,7 +45,9 @@ impl Compressor for EslintCompressor {
             .lines()
             .any(|line| is_summary_line(line.trim_start()))
             || (probe.output().trim_start().starts_with('[')
-                && probe.json().is_some_and(is_eslint_json))
+                && probe
+                    .json_shape()
+                    .is_some_and(|shape| shape.an_element_has(&[Key::FilePath, Key::Messages])))
     }
 
     fn compress_with_output_probe(
@@ -80,10 +83,7 @@ fn looks_like_eslint_json_output(output: &str) -> bool {
         return false;
     }
 
-    super::record_output_probe_json_parse();
-    serde_json::from_str::<Value>(trimmed)
-        .ok()
-        .is_some_and(|value| is_eslint_json(&value))
+    super::parse_json_tree(trimmed).is_some_and(|value| is_eslint_json(&value))
 }
 
 fn compress_eslint(output: &str) -> CompressionResult {

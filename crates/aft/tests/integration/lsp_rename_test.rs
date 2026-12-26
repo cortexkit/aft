@@ -144,6 +144,61 @@ fn test_rename_applies_changes() {
     assert!(content.contains("\ngreet\n"), "content was: {content}");
 }
 
+/// The server's positions are for the text it was sent. Someone else's save
+/// moves that text, so the edits must not be applied to it.
+#[test]
+fn test_rename_refuses_edits_for_an_older_text() {
+    let (_temp_dir, main_rs) = rust_workspace_with_file();
+    let ctx = app_context_with_fake_lsp();
+    let rename = |new_name: &str| {
+        let req: RawRequest = serde_json::from_value(serde_json::json!({
+            "id": "rename-stale",
+            "command": "lsp_rename",
+            "file": main_rs.display().to_string(),
+            "line": 1,
+            "character": 5,
+            "new_name": new_name,
+        }))
+        .expect("request parses");
+        serde_json::to_value(handle_lsp_rename(&req, &ctx)).expect("response serializes")
+    };
+    let original = fs::read_to_string(&main_rs).expect("read file");
+
+    // The document was opened as version 1.
+    let refused = rename("__version_0__");
+    assert_eq!(refused["code"], "file_changed_since_read", "{refused:#}");
+    assert_eq!(fs::read_to_string(&main_rs).unwrap(), original);
+
+    let refused = rename("__saved_meanwhile__");
+    assert_eq!(refused["code"], "file_changed_since_read", "{refused:#}");
+    assert_eq!(
+        fs::read_to_string(&main_rs).unwrap(),
+        format!("log(1, 2, 3);\n{original}")
+    );
+}
+
+#[test]
+fn test_rename_accepts_edits_for_the_version_it_sent() {
+    let (_temp_dir, main_rs) = rust_workspace_with_file();
+    let ctx = app_context_with_fake_lsp();
+    let req: RawRequest = serde_json::from_value(serde_json::json!({
+        "id": "rename-versioned",
+        "command": "lsp_rename",
+        "file": main_rs.display().to_string(),
+        "line": 1,
+        "character": 5,
+        "new_name": "__version_1__",
+    }))
+    .expect("request parses");
+    let json = serde_json::to_value(handle_lsp_rename(&req, &ctx)).expect("response serializes");
+    assert_eq!(json["success"], true, "expected success: {json:#}");
+    let content = fs::read_to_string(&main_rs).expect("read renamed file");
+    assert!(
+        content.starts_with("let __version_1__ = 1;"),
+        "content was: {content}"
+    );
+}
+
 #[test]
 fn test_rename_rollback_on_failure() {
     let (_temp_dir, main_rs) = rust_workspace_with_file();

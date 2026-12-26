@@ -65,6 +65,7 @@ fn rust_client(
         env: HashMap::new(),
         options: None,
         launch_env: None,
+        sandbox: None,
         validation_gate: None,
     };
     client.completed_rust_check =
@@ -738,3 +739,6 @@ fn certification_past_its_expiry_counts_as_refused() {
     assert!(!fixture.certified_rows_applied(&fixture.owner.lock()));
     assert!(!fixture.record_saved());
 }
+
+#[path = "deferred_pull_window_tests.rs"]
+mod deferred_pull_windows;

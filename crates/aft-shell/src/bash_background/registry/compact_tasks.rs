@@ -227,18 +227,7 @@ impl CompactTask {
         let folder = requested.parent()?;
         let in_task_folder = match &self.artifact_root {
             Some(root) => folder == root,
-            None => match self.origin.layout {
-                TaskLayout::Flat => folder == self.origin.session_dir,
-                // Compare the parts first: this runs for every entry of the
-                // session, and only one of them can own the path.
-                TaskLayout::Directory => {
-                    folder
-                        .parent()
-                        .and_then(Path::file_name)
-                        .is_some_and(|name| name == self.task_id.as_str())
-                        && folder == self.paths().io_dir
-                }
-            },
+            None => folder == self.paths().io_dir,
         };
         let name = requested.file_name()?;
         among.find(|artifact| {
@@ -250,6 +239,13 @@ impl CompactTask {
                     .as_os_str()
                     == name
         })
+    }
+
+    /// Whether the captured output folder is named after the task.
+    pub(super) fn output_folder_names_task(&self) -> bool {
+        self.artifact_root
+            .as_ref()
+            .is_none_or(|root| task_records::output_folder_names_task(&self.paths(), root))
     }
 
     /// Heap bytes of this entry, without the origin it shares with others.

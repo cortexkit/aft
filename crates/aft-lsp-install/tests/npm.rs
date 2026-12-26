@@ -602,7 +602,11 @@ async fn npm_deadline_terminates_tree_before_releasing_lock() {
             .await
     });
     await_file(&dir.join("worker-started")).await;
-    shift_clock(120).await;
+    // A slow download still runs after 14 minutes; one more ends it.
+    shift_clock(14 * 60).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!dir.join("terminating").exists());
+    shift_clock(60).await;
     await_file(&dir.join("terminating")).await;
     await_file(&dir.join("worker-exited")).await;
     assert!(InstallLock::try_acquire(&paths, PKG, now())
@@ -615,7 +619,7 @@ async fn npm_deadline_terminates_tree_before_releasing_lock() {
         .unwrap()
         .unwrap();
     assert!(
-        matches!(result, NpmOutcome::Failed { reason, .. } if reason == "npm install exceeded its 120-second deadline")
+        matches!(result, NpmOutcome::Failed { reason, .. } if reason == "npm install exceeded its 15-minute deadline")
     );
     assert!(!paths.install_lock(PKG).exists());
     assert!(InstallLock::try_acquire(&paths, PKG, now())

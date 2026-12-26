@@ -150,7 +150,7 @@ impl AppContext {
         let policy = self.access_policy(request)?;
         let mut scratch_policy = policy.clone();
         scratch_policy.standalone_owned_scratch = true;
-        let route = crate::access_policy::current_ask_route();
+        let route = self.ask_route();
         let asks_nobody = matches!(route, AskRoute::Lowered);
         let once = match route {
             AskRoute::Plugin { once, .. }
@@ -585,12 +585,12 @@ struct PolicySlot {
 struct PolicyKey {
     policy: crate::access_policy::AccessPolicy,
     route: crate::access_policy::AskRoute,
-    scope: Option<crate::db::access_grants::ScopeKey>,
+    scope: Option<crate::access_policy::CallScope>,
     unrestored: Vec<super::launch_grants::UnrestoredGrant>,
     session: String,
     force_restrict: bool,
     confined: bool,
-    missing_plugin_route: bool,
+    missing_ask_route: bool,
     /// Saved tool results are refused by their location under this folder.
     results: PathBuf,
 }
@@ -650,7 +650,7 @@ impl ReadCountCache {
             session: session.to_owned(),
             force_restrict: ctx.request_force_restrict(req_id),
             confined: super::confinement::for_request(req_id),
-            missing_plugin_route: ctx.missing_plugin_route(),
+            missing_ask_route: ctx.missing_ask_route(),
             results: crate::bash_background::task_storage_dir(ctx),
         };
         const POLICY_SLOTS: usize = 4;
@@ -720,7 +720,7 @@ impl AppContext {
             return Some(AccessDecision::Deny(AccessDenial::Floor));
         }
         let in_roots = policy.roots.iter().any(|root| identity.starts_with(root));
-        if !in_roots && (self.missing_plugin_route() || super::confinement::for_request(req_id)) {
+        if !in_roots && (self.missing_ask_route() || super::confinement::for_request(req_id)) {
             return None;
         }
         policy.decide_read_by_path(identity)

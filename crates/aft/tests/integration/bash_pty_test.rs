@@ -983,24 +983,6 @@ fn pty_kill_terminates_sighup_ignoring_cat() {
 
 #[cfg(windows)]
 #[test]
-fn pty_kill_terminates_pwsh_infinite_loop() {
-    let project = tempfile::tempdir().unwrap();
-    let storage = tempfile::tempdir().unwrap();
-    let registry = registry();
-    let task_id = spawn_pty_task(
-        &registry,
-        storage.path(),
-        project.path(),
-        "pwsh -NoProfile -Command 'while ($true) { Start-Sleep -Milliseconds 100 }'",
-        Duration::from_secs(30),
-    );
-
-    registry.kill(&task_id, SESSION).unwrap();
-    wait_for_status(&registry, &task_id, BgTaskStatus::Killed);
-}
-
-#[cfg(windows)]
-#[test]
 fn pty_kill_terminates_pwsh_infinite_loop_within_bounded_time() {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();

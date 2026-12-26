@@ -8,8 +8,16 @@ import { tool } from "@opencode-ai/plugin";
 
 const z = tool.schema;
 
-import { coerceBoolean, requireStringArray } from "@cortexkit/aft-bridge";
+import {
+  AST_LANGUAGES,
+  AST_SAFETY_PART,
+  coerceBoolean,
+  type DescriptionParts,
+  renderDescription,
+  requireStringArray,
+} from "@cortexkit/aft-bridge";
 import type { ToolDefinition } from "@opencode-ai/plugin";
+import { toolEnabled } from "../config.js";
 import type { PluginContext } from "../types.js";
 import { callToolCall, optionalInt, resolvePathArg } from "./_shared.js";
 import {
@@ -50,26 +58,20 @@ async function checkAstPathsPermission(
   return undefined;
 }
 
-const SUPPORTED_LANGS = [
-  "typescript",
-  "tsx",
-  "javascript",
-  "python",
-  "rust",
-  "go",
-  "cuda",
-  "metal",
-  "pascal",
-  "r",
-  "objc",
-  "nix",
-  "systemverilog",
-] as const;
+export const AST_REPLACE_DESCRIPTION_PARTS: DescriptionParts = [
+  "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\n" +
+    "Use meta-variables in the rewrite pattern to preserve matched content from the pattern.\n" +
+    "IMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\n" +
+    "Example: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n" +
+    "SystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n" +
+    "**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB).",
+  AST_SAFETY_PART,
+];
 
 export function astTools(ctx: PluginContext): Record<string, ToolDefinition> {
   const searchTool: ToolDefinition = {
     description:
-      "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\n" +
+      `Search code patterns across filesystem using AST-aware matching. Supports ${AST_LANGUAGES.length} languages.\n\n` +
       "Use meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\n" +
       "IMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n" +
       "For functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\n" +
@@ -79,7 +81,7 @@ export function astTools(ctx: PluginContext): Record<string, ToolDefinition> {
       pattern: z
         .string()
         .describe("AST pattern with meta-variables ($VAR, $$$). Must be complete AST node."),
-      lang: z.enum(SUPPORTED_LANGS).describe("Target language"),
+      lang: z.enum(AST_LANGUAGES).describe("Target language"),
       paths: z.array(z.string()).optional().describe("Paths to search (default: ['.'])"),
       globs: z.array(z.string()).optional().describe("Include/exclude globs (prefix ! to exclude)"),
       contextLines: optionalInt(1, Number.MAX_SAFE_INTEGER).describe(
@@ -111,19 +113,15 @@ export function astTools(ctx: PluginContext): Record<string, ToolDefinition> {
   };
 
   const replaceTool: ToolDefinition = {
-    description:
-      "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\n" +
-      "Use meta-variables in the rewrite pattern to preserve matched content from the pattern.\n" +
-      "IMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\n" +
-      "Example: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n" +
-      "SystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n" +
-      "**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating an aft_safety checkpoint before bulk replacements.",
+    description: renderDescription(AST_REPLACE_DESCRIPTION_PARTS, (name) =>
+      toolEnabled(ctx.config, `aft_${name}`) ? `aft_${name}` : undefined,
+    ),
     args: {
       pattern: z
         .string()
         .describe("AST pattern with meta-variables ($VAR, $$$). Must be complete AST node."),
       rewrite: z.string().describe("Replacement pattern (can use $VAR from pattern)"),
-      lang: z.enum(SUPPORTED_LANGS).describe("Target language"),
+      lang: z.enum(AST_LANGUAGES).describe("Target language"),
       paths: z.array(z.string()).optional().describe("Paths to search (default: ['.'])"),
       globs: z.array(z.string()).optional().describe("Include/exclude globs (prefix ! to exclude)"),
       dryRun: z.boolean().optional().describe("Preview changes without applying (default: false)"),

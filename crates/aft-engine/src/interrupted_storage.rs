@@ -28,6 +28,8 @@ pub fn schedule_sweeps(storage: &Path) {
         .spawn(move || {
             sweep_semantic_temps(&worker_root, SystemTime::now());
             crate::lsp::sweep_typescript_temps(&worker_root);
+            #[cfg(unix)]
+            aft_shell::sandbox_spawn::sweep_server_folders(&worker_root);
         })
         .is_err()
     {

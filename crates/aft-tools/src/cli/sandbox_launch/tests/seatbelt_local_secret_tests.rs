@@ -190,6 +190,8 @@ fn local_secret_linux_does_not_drop_a_declared_loopback_deny() {
     assert!(native_profile(&profile, NativeBackend::Linux).is_ok());
     let mut expected = cortexkit_sandbox::SandboxOptionalRules::default();
     expected.deny_app_launch = true;
+    // Only the launcher's own option announces the agent's socket.
+    expected.local_sockets = Some(vec![profile.temp_dir.clone()]);
     assert_eq!(
         optional_rules(&profile, NativeBackend::Linux).unwrap(),
         expected

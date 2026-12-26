@@ -1,9 +1,8 @@
 /**
  * ast_grep_search + ast_grep_replace — AST-aware pattern search/rewrite.
- * 12 languages: typescript, tsx, javascript, python, rust, go, CUDA, Metal, pascal, R, Objective-C, Nix.
  */
 
-import { coerceBoolean, requireStringArray } from "@cortexkit/aft-bridge";
+import { AST_LANGUAGES, coerceBoolean, requireStringArray } from "@cortexkit/aft-bridge";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type {
   AgentToolResult,
@@ -39,26 +38,7 @@ import {
   shortenPath,
 } from "./render-helpers.js";
 
-const AstLang = StringEnum(
-  [
-    "typescript",
-    "tsx",
-    "javascript",
-    "python",
-    "rust",
-    "go",
-    "cuda",
-    "metal",
-    "pascal",
-    "r",
-    "objc",
-    "nix",
-    "systemverilog",
-  ] as const,
-  {
-    description: "Target language",
-  },
-);
+const AstLang = StringEnum(AST_LANGUAGES, { description: "Target language" });
 
 const SearchParams = Type.Object({
   pattern: Type.String({

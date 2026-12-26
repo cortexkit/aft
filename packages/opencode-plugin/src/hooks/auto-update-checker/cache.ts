@@ -1,7 +1,18 @@
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
+  NPM_INSTALL_TIMEOUT_MS,
   npmInvocation,
   npmSpawnEnv,
   resolveNpm,
@@ -67,15 +78,41 @@ function createAutoUpdateSnapshot(
 function restoreAutoUpdateSnapshot(snapshot: AutoUpdateSnapshot): void {
   try {
     if (snapshot.packageJson === null) rmSync(snapshot.packageJsonPath, { force: true });
-    else writeFileSync(snapshot.packageJsonPath, snapshot.packageJson);
+    else writeFileAtomically(snapshot.packageJsonPath, snapshot.packageJson);
     if (snapshot.lockfile === null) rmSync(snapshot.lockfilePath, { force: true });
-    else writeFileSync(snapshot.lockfilePath, snapshot.lockfile);
+    else writeFileAtomically(snapshot.lockfilePath, snapshot.lockfile);
     rmSync(snapshot.packageDir, { recursive: true, force: true });
     if (snapshot.stagedPackageDir) {
       cpSync(snapshot.stagedPackageDir, snapshot.packageDir, { recursive: true });
     }
   } finally {
     rmSync(snapshot.tempDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Write a manifest or lockfile through a temporary file in the same directory
+ * and a rename (as config-file-migration.ts does), so a full disk or a crash
+ * mid-write never truncates OpenCode's package.json or package-lock.json. A
+ * link stays a link: the file it leads to is replaced.
+ */
+function writeFileAtomically(path: string, content: string): void {
+  let targetPath = path;
+  try {
+    targetPath = realpathSync(path);
+  } catch {
+    // A file that doesn't exist yet is created under its own name.
+  }
+  const tmpPath = join(
+    dirname(targetPath),
+    `.${basename(targetPath)}.${process.pid}.${randomUUID()}.tmp`,
+  );
+  try {
+    writeFileSync(tmpPath, content, "utf-8");
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
   }
 }
 
@@ -123,7 +160,7 @@ function removeFromPackageLock(installDir: string, packageName: string): boolean
     }
 
     if (modified) {
-      writeFileSync(lockPath, JSON.stringify(lock, null, 2));
+      writeFileAtomically(lockPath, JSON.stringify(lock, null, 2));
       log(`[auto-update-checker] Removed from package-lock.json: ${packageName}`);
     }
 
@@ -151,7 +188,7 @@ function ensureDependencyVersion(
 
     dependencies[packageName] = version;
     nextPackageJson.dependencies = dependencies;
-    writeFileSync(packageJsonPath, JSON.stringify(nextPackageJson, null, 2));
+    writeFileAtomically(packageJsonPath, JSON.stringify(nextPackageJson, null, 2));
     log(`[auto-update-checker] Updated dependency in package.json: ${packageName} → ${version}`);
     return true;
   } catch (err) {
@@ -265,16 +302,16 @@ export function preparePackageUpdate(
  * `--no-audit --no-fund --no-progress` keeps the output minimal and avoids
  * noisy network calls during background auto-updates.
  *
- * The default timeout is 60s — long enough for a typical reinstall over a
- * mediocre network, short enough that a stuck install doesn't pin the plugin
- * process. Caller can override.
+ * The install runs in the background, so the long default limit makes nobody
+ * wait. Caller can override it. `timedOut` tells an install that ran out of
+ * time from one that npm gave up on.
  */
 const STDERR_TAIL_BYTES = 16 * 1024;
 
 export async function runNpmInstallSafe(
   installDir: string,
   options: { timeoutMs?: number; signal?: AbortSignal } = {},
-): Promise<{ ok: boolean; reason?: string; stderrTail?: string }> {
+): Promise<{ ok: boolean; reason?: string; stderrTail?: string; timedOut?: true }> {
   let timeout: ReturnType<typeof setTimeout> | null = null;
   let stderrTail = "";
 
@@ -334,7 +371,10 @@ export async function runNpmInstallSafe(
       );
     });
     const timeoutPromise = new Promise<"timeout">((resolveTimeout) => {
-      timeout = setTimeout(() => resolveTimeout("timeout"), options.timeoutMs ?? 60_000);
+      timeout = setTimeout(
+        () => resolveTimeout("timeout"),
+        options.timeoutMs ?? NPM_INSTALL_TIMEOUT_MS,
+      );
     });
     let resolveAbort!: (result: "abort") => void;
     const abortPromise = new Promise<"abort">((resolve) => {
@@ -349,6 +389,7 @@ export async function runNpmInstallSafe(
     options.signal?.removeEventListener("abort", onAbort);
 
     if (result === "timeout" || result === "abort") {
+      const timedOut = result === "timeout" ? { timedOut: true as const } : {};
       try {
         await abortProcess();
       } catch (error) {
@@ -362,12 +403,12 @@ export async function runNpmInstallSafe(
           : "; auto-update quarantined for this session";
         const reason = `termination outcome unknown: ${String(error)}${recoveryDetail}`;
         warnNpmInstallFailure(reason, stderrTail);
-        return { ok: false, reason, stderrTail: stderrTail || undefined };
+        return { ok: false, reason, stderrTail: stderrTail || undefined, ...timedOut };
       }
       restorePendingSnapshot(installDir);
       const reason = result === "abort" ? "aborted" : "timeout";
       warnNpmInstallFailure(reason, stderrTail);
-      return { ok: false, reason, stderrTail: stderrTail || undefined };
+      return { ok: false, reason, stderrTail: stderrTail || undefined, ...timedOut };
     }
     const snapshot = pendingSnapshots.get(installDir);
     pendingSnapshots.delete(installDir);

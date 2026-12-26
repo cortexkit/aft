@@ -252,12 +252,17 @@ impl Fixture {
             String::new()
         } else {
             // It holds the reports of the levels before, too, and this
-            // launch's own one can arrive after the command has ended.
+            // launch's own one can arrive after the command has ended. Only
+            // Linux has more than one backend and always names the one it
+            // used. On macOS most launches report nothing.
             let own = format!("sandbox-launch: profile={mode} ");
             let start = Instant::now();
             loop {
                 let report = crate::sandbox_spawn::launch_reports_for_test(None);
-                if report.contains(&own) || start.elapsed() > Duration::from_secs(20) {
+                if cfg!(target_os = "macos")
+                    || report.contains(&own)
+                    || start.elapsed() > Duration::from_secs(20)
+                {
                     break report;
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -269,6 +274,15 @@ impl Fixture {
         if std::env::var_os("AFT_TEST_REQUIRE_BWRAP").is_some() && mode != SandboxMode::Off {
             assert!(
                 output.contains(&format!("profile={mode} backend=bwrap")),
+                "{output}"
+            );
+        }
+        // The other way round for a run that must prove the way without bubblewrap.
+        if std::env::var_os("AFT_TEST_REQUIRE_LANDLOCK").is_some() && mode != SandboxMode::Off {
+            assert!(
+                output.contains(&format!("profile={mode} unenforced=["))
+                    && output.contains("using direct Landlock")
+                    && output.contains("sandbox-launch: local_sockets=served"),
                 "{output}"
             );
         }
@@ -383,6 +397,83 @@ fn sandboxed_ssh_and_git_log_in_to_a_known_server() {
             assert_eq!(fixture.server.logins(), logins + 4, "{mode}: {output}");
         }
     });
+}
+
+/// What AFT guarantees for a signature, whichever program of the approved command uses
+/// the connection: the person's card for that login, a server that the person's list of
+/// known servers has, and only the login that the card names.
+///
+/// AFT can't guarantee which program that is. A program can connect, hand the connection
+/// to another one and then become ssh, and ssh runs code of the command (`LD_PRELOAD`,
+/// `ProxyCommand`). So here a program that isn't ssh asks with valid requests over such a
+/// connection. A program that asks as itself gets nothing, not even the list of keys.
+#[cfg(target_os = "linux")]
+#[ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"]
+#[test]
+fn a_signature_needs_the_persons_card_a_known_server_and_the_cards_login() {
+    with_home(
+        "a_signature_needs_the_persons_card_a_known_server_and_the_cards_login",
+        |root| {
+            let fixture = Fixture::new(root);
+            let client = fixture.project.join("agent_client.py");
+            std::fs::write(&client, include_str!("agent_client.py")).unwrap();
+            let requests = ["NO SERVER ", "OTHER USER ", "OTHER DATA ", "LOGIN "];
+            let ask = |mode, program: &str| {
+                let cards = fixture.cards.0.lock().unwrap().len();
+                let signs = || {
+                    fixture
+                        ._upstream
+                        .signs
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                };
+                let before = signs();
+                let command = format!(
+                    "/usr/bin/python3 -I -B agent_client.py {program} {} {}",
+                    fixture.user, fixture.server.port
+                );
+                let output = fixture.admitted(mode, &command);
+                let answers = requests.map(|request| {
+                    let answer = output.lines().find_map(|line| line.strip_prefix(request));
+                    answer
+                        .unwrap_or_else(|| panic!("{mode} {program}: no {request:?} in {output}"))
+                        .trim_end()
+                        .to_owned()
+                });
+                let cards = fixture.cards.0.lock().unwrap()[cards..].to_vec();
+                (answers, cards, signs() - before)
+            };
+            for mode in [SandboxMode::Off].into_iter().chain(LEVELS) {
+                let (answers, cards, signs) = ask(mode, "other");
+                assert_eq!(answers, ["no keys"; 4], "{mode}");
+                assert_eq!((cards.len(), signs), (0, 0), "{mode}");
+
+                let (answers, cards, signs) = ask(mode, "exec");
+                let refused = "refused";
+                assert_eq!(answers, [refused, refused, refused, "signed"], "{mode}");
+                // One card, and it names the login that was signed.
+                assert_eq!((cards.len(), signs), (1, 1), "{mode}: {cards:?}");
+                let login = format!("-p {} {}@127.0.0.1", fixture.server.port, fixture.user);
+                assert!(cards[0].to_string().contains(&login), "{mode}: {cards:?}");
+            }
+
+            // The rest doesn't depend on how the connection reaches the agent.
+            for mode in [SandboxMode::Off, SandboxMode::Standard] {
+                let decline = ("answered_choice_id".to_owned(), json!("decline"));
+                fixture.cards.1.lock().unwrap().extend([decline]);
+                let (answers, cards, signs) = ask(mode, "exec");
+                assert_eq!(answers, ["refused"; 4], "{mode}");
+                assert_eq!((cards.len(), signs), (1, 0), "{mode}: {cards:?}");
+                fixture.cards.1.lock().unwrap().clear();
+
+                fixture.know("");
+                let (answers, cards, signs) = ask(mode, "exec");
+                let unknown = "unknown server";
+                assert_eq!(answers, ["refused", unknown, unknown, unknown], "{mode}");
+                assert_eq!((cards.len(), signs), (0, 0), "{mode}: {cards:?}");
+                fixture.know(&fixture.known_line());
+            }
+        },
+    );
 }
 
 /// Whether the sandbox that wrote `output` closes the person's folders. Without
@@ -531,7 +622,7 @@ fn a_command_cannot_make_its_own_server_known() {
 )]
 #[test]
 fn a_named_key_logs_in_although_its_folder_is_closed() {
-    use super::refusal::Refusal;
+    use super::refusal::{NothingGiven, Program, Refusal};
     with_home(
         "a_named_key_logs_in_although_its_folder_is_closed",
         |root| {
@@ -650,7 +741,7 @@ fn a_named_key_logs_in_although_its_folder_is_closed() {
                 *fixture.cards.2.lock().unwrap() = b"wrong passphrase".to_vec();
                 let output =
                     fixture.admitted(mode, &format!("ssh -i ~/.ssh/id_file {only} {login} true"));
-                let line = Refusal::SecretNotDelivered.render();
+                let line = Refusal::nothing(Program::Ssh, NothingGiven::KeyFileLocked).render();
                 assert_eq!(output.matches(&line).count(), 1, "{mode}: {output}");
                 assert_eq!(cards(), first + 5, "{mode}");
 

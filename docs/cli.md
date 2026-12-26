@@ -45,13 +45,15 @@ as well as their tools; AFT keeps its own tool names.
 
 Each default follows its AFT replacement: when `bash` or `apply_patch` is in
 `disabled_tools`, setup defaults to keeping the corresponding host tool. The
-shell default also respects `bash: false`, `bash.enabled: false`, and AFT being
-disabled as a whole. `--yes` and non-terminal runs apply these defaults without
+shell default also respects `bash: false` and `bash.enabled: false`. Settings under
+`harnesses.opencode` count as well, joined with the top level as they are when
+OpenCode runs; settings for other harnesses don't. `--yes` and non-terminal runs apply these defaults without
 asking. Answering no restores a previously removed host plugin.
 
 `doctor` reports each host tool separately. `doctor --fix` adds a missing removal
 entry only while AFT's replacement is enabled; it never restores a host plugin
-automatically. Rerun setup to restore one. OpenCode 1 is not changed.
+automatically. When a host tool and AFT's replacement are both off, `doctor` says
+so; rerun setup to restore the host tool. OpenCode 1 is not changed.
 
 With the host patch plugin disabled, AFT supplies the same model-specific
 editing surface: model IDs containing `gpt-`, but not `gpt-4` or `oss`, get

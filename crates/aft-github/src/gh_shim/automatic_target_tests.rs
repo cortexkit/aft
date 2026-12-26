@@ -244,8 +244,17 @@ fn every_spelling_of_the_bots_repository_is_read_or_refused() {
     computer.answers(list(1, &[REPO]));
     let dir = checkout("git@github.com:example/project.git");
     let write = os(&["issue", "comment", "7", "-b", "x"]);
-    for url in addresses(REPO) {
-        set_origin(dir.path(), &url);
+    // Git itself reads every 37th address back. The number shares no factor
+    // with the sizes of the lists in `addresses`, so each entry of them gets a turn.
+    let origin = |index: usize, url: &str| {
+        let by_git = index % 37 == 0;
+        if by_git {
+            set_origin(dir.path(), url);
+        }
+        target::ORIGIN_FOR_TEST.set((!by_git).then(|| (dir.path().into(), url.into())));
+    };
+    for (index, url) in addresses(REPO).into_iter().enumerate() {
+        origin(index, &url);
         let github = !url.contains("work");
         let expected = if github { "governed" } else { "refused" };
         assert_eq!(computer.route(&write, dir.path()), expected, "{url}");
@@ -258,10 +267,11 @@ fn every_spelling_of_the_bots_repository_is_read_or_refused() {
             "GH_REPO={url}"
         );
     }
-    for url in addresses(OTHER_REPO) {
-        set_origin(dir.path(), &url);
+    for (index, url) in addresses(OTHER_REPO).into_iter().enumerate() {
+        origin(index, &url);
         assert_eq!(computer.route(&write, dir.path()), "plain", "{url}");
     }
+    target::ORIGIN_FOR_TEST.set(None);
     // A folder is no repository on github.com, whatever its name is.
     for folder in ["/srv/mirror", "../mirror/copy"] {
         let text = format!(

@@ -1,25 +1,36 @@
 use super::{Duration, HashMap, Instant, Path, PathBuf};
+use crate::lsp::server_start::{confined_lookup, ServerSandbox};
 
 pub(super) fn rust_cargo_target_directory(
     root: &Path,
     env: &HashMap<String, String>,
+    sandbox: Option<&dyn ServerSandbox>,
 ) -> Result<PathBuf, String> {
     let binary = env
         .get("CARGO")
         .cloned()
         .or_else(|| std::env::var("CARGO").ok())
         .unwrap_or_else(|| "cargo".into());
-    let mut command = crate::effective_path::new_command(&binary)
-        .envs(env)
-        .build();
+    let args = [
+        "metadata",
+        "--offline",
+        "--no-deps",
+        "--format-version=1",
+        "--locked",
+    ]
+    .map(String::from);
+    let (mut command, _lease) =
+        match confined_lookup(sandbox, std::ffi::OsStr::new(&binary), &args, env)? {
+            Some(launch) => (launch.command, Some(launch.lease)),
+            None => {
+                let mut command = crate::effective_path::new_command(&binary)
+                    .envs(env)
+                    .build();
+                command.args(&args);
+                (command, None)
+            }
+        };
     command
-        .args([
-            "metadata",
-            "--offline",
-            "--no-deps",
-            "--format-version=1",
-            "--locked",
-        ])
         .current_dir(root)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

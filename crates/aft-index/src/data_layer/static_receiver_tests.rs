@@ -5,7 +5,7 @@ use aft_store::content::ContentRecord;
 use super::callgraph::FileResolution;
 use super::incremental_tests::{checkout as project_checkout, update_checked_bytes};
 use super::site_records_tests::records_match_files;
-use crate::callgraph_store::join::dispatch::{CSharpProjects, Resolution, Resolver};
+use crate::callgraph_store::join::dispatch::{CSharpProjects, Protected, Resolution, Resolver};
 use crate::callgraph_store::join::{BlobRefKind, CallgraphBlob, ParseBlob};
 
 #[path = "static_receiver_tests/bindings.rs"]
@@ -163,6 +163,28 @@ fn answer<'a>(file: &'a FileResolution, member: &str) -> &'a Resolution {
     &matches[0].resolution
 }
 
+/// Whether `resolution` keeps `symbol` of `file` alive, by the method rows of
+/// the files in `rows`.
+fn protects(
+    rows: &BTreeMap<String, FileResolution>,
+    resolution: &Resolution,
+    file: &str,
+    symbol: &str,
+) -> bool {
+    match &resolution.protected {
+        Protected::None => false,
+        Protected::Inline(methods) => methods.contains(&(file.into(), symbol.into())),
+        Protected::AllNamed { language, name } => {
+            let declared = &rows[file].methods;
+            declared.language == *language
+                && declared
+                    .rows
+                    .iter()
+                    .any(|row| row.name == *name && row.symbol == symbol)
+        }
+    }
+}
+
 fn exact(resolution: &Resolution, file: &str, symbols: &[&str]) {
     let expected = symbols
         .iter()
@@ -170,7 +192,7 @@ fn exact(resolution: &Resolution, file: &str, symbols: &[&str]) {
         .collect::<BTreeSet<_>>();
     assert_eq!(resolution.external, 0, "{resolution:?}");
     assert_eq!(resolution.unresolved, 0, "{resolution:?}");
-    assert_eq!(resolution.protected, expected);
+    assert_eq!(resolution.protected, Protected::Inline(expected.clone()));
     assert!(resolution
         .targets
         .iter()
@@ -230,8 +252,7 @@ fn csharp_static_receiver_resolves_qualified_overloads_and_not_open_hierarchies(
     let open = answer(&resolved["src/Open.cs"], "Add");
     assert_eq!(open.unresolved, 1, "{open:?}");
     assert!(
-        open.protected
-            .contains(&("src/Collections.cs".into(), "IList::Add".into())),
+        protects(&resolved, open, "src/Collections.cs", "IList::Add"),
         "{open:?}"
     );
 }
@@ -275,17 +296,13 @@ fn typescript_static_receiver_preserves_namespace_imports_and_local_shadowing() 
         "{package:?}"
     );
     assert!(
-        package
-            .protected
-            .contains(&("src/run.ts".into(), "Names::check".into())),
+        protects(&resolved, package, "src/run.ts", "Names::check"),
         "{package:?}"
     );
     let registry = answer(run, "register");
     assert_eq!(registry.unresolved, 1, "{registry:?}");
     assert!(
-        registry
-            .protected
-            .contains(&("src/registry.ts".into(), "Registry::register".into())),
+        protects(&resolved, registry, "src/registry.ts", "Registry::register"),
         "{registry:?}"
     );
     assert_eq!(answer(run, "recover").unresolved, 1);
@@ -293,9 +310,7 @@ fn typescript_static_receiver_preserves_namespace_imports_and_local_shadowing() 
     let shadowed = answer(run, "shadow");
     assert_eq!(shadowed.unresolved, 1, "{shadowed:?}");
     assert!(
-        shadowed
-            .protected
-            .contains(&("src/lib.ts".into(), "Real::shadow".into())),
+        protects(&resolved, shadowed, "src/lib.ts", "Real::shadow"),
         "{shadowed:?}"
     );
     let dotted = answer(run, "make");
@@ -345,9 +360,7 @@ fn typescript_bare_virtual_module_keeps_runtime_matches_and_protection() {
             "{value:?}"
         );
         assert!(
-            value
-                .protected
-                .contains(&("src/runtime.ts".into(), implementation.into())),
+            protects(&rows, value, "src/runtime.ts", implementation),
             "{value:?}"
         );
     }
@@ -386,9 +399,7 @@ fn typescript_bare_alias_does_not_prove_a_project_class() {
             "{file}: {value:?}"
         );
         assert!(
-            value
-                .protected
-                .contains(&("src/api.ts".into(), "Api::probe".into())),
+            protects(&rows, value, "src/api.ts", "Api::probe"),
             "{file}: {value:?}"
         );
     }
@@ -419,7 +430,7 @@ fn csharp_static_receiver_keeps_unknown_for_values_spelled_like_types() {
     ] {
         let value = answer(&resolved[path], "Add");
         assert_eq!(value.unresolved, 1, "{path}: {value:?}");
-        assert!(!value.protected.is_empty(), "{path}: {value:?}");
+        assert!(value.protected != Protected::None, "{path}: {value:?}");
     }
 }
 
@@ -482,9 +493,7 @@ fn csharp_static_receiver_refresh_matches_cold_on_type_and_hierarchy_changes() {
         let fallback = answer(&resolved[caller.0], "M");
         assert_eq!(fallback.unresolved, 1, "{fallback:?}");
         assert!(
-            fallback
-                .protected
-                .contains(&(unrelated.0.into(), "Names::M".into())),
+            protects(&resolved, fallback, unrelated.0, "Names::M"),
             "{fallback:?}"
         );
     }
@@ -517,9 +526,7 @@ fn typescript_rewritten_class_receiver_keeps_fallback() {
                 "{language}: {body}: {result:?}"
             );
             assert!(
-                result
-                    .protected
-                    .contains(&(path.clone(), "Other::run".into())),
+                protects(&rows, result, &path, "Other::run"),
                 "{language}: {body}: {result:?}"
             );
         }

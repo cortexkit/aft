@@ -185,12 +185,7 @@ impl approval::Consent for Cards {
             Ok(format!("ssh-wire-{}", requests.len()))
         })
     }
-    fn read<'a>(
-        &'a self,
-        id: &'a str,
-        _: bool,
-        _: &'a crate::local_secret::card_log::CardLog,
-    ) -> approval::ApprovalFuture<'a, serde_json::Value> {
+    fn read<'a>(&'a self, id: &'a str, _: bool) -> approval::ApprovalFuture<'a, serde_json::Value> {
         Box::pin(async move {
             let mut record = json!({"kind":"consent","state":"answered","elicitation_id":id,"round":0,"answered_choice_id":"once"});
             let number = id

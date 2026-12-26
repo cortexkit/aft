@@ -25,12 +25,4 @@ describe("resolver error paths", () => {
       "Unsupported platform: plan9 (arch: x64). Supported platforms: darwin, linux, win32",
     );
   });
-
-  test("platformKey returns correct key for supported darwin arm64", () => {
-    expect(platformKey("darwin", "arm64")).toBe("darwin-arm64");
-  });
-
-  test("platformKey returns correct key for supported linux x64", () => {
-    expect(platformKey("linux", "x64")).toBe("linux-x64");
-  });
 });

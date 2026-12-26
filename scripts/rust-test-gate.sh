@@ -601,32 +601,50 @@ if [[ "${AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS:-}" == "1" ]]; then
   integration_filter+=" - $subc_split"
 fi
 
+# Choose the tests of shard $AFT_NEXTEST_PARTITION (time:K/N) of a suite, from
+# the test lists that the archive jobs saved. The result is a copy of
+# .config/nextest.toml with a filter for exactly those tests.
+shard_config=""
+select_shard() {
+  local suite="$1"
+  shift
+  shard_config="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/aft-nextest-$suite-shard-$$.toml"
+  if ! python3 scripts/lib/rust_test_shards.py config --suite "$suite" \
+    --shard "$AFT_NEXTEST_PARTITION" --output "$shard_config" "$@"; then
+    gate_error "Could not choose the tests of $suite shard $AFT_NEXTEST_PARTITION"
+    exit 2
+  fi
+}
+
 if phase_enabled lib-shard; then
   if [[ "$unit_runner" != "nextest" ]]; then
     gate_error "The lib-shard phase requires AFT_UNIT_TEST_RUNNER=nextest"
     exit 2
   fi
-  if [[ -z "${AFT_NEXTEST_ARCHIVE_FILE:-}" || -z "${AFT_NEXTEST_PARTITION:-}" ]]; then
-    gate_error "The lib-shard phase requires AFT_NEXTEST_ARCHIVE_FILE and AFT_NEXTEST_PARTITION"
+  if [[ -z "${AFT_NEXTEST_ARCHIVE_FILE:-}" || -z "${AFT_NEXTEST_PARTITION:-}" || -z "${AFT_NEXTEST_INVENTORY_FILE:-}" ]]; then
+    gate_error "The lib-shard phase requires AFT_NEXTEST_ARCHIVE_FILE, AFT_NEXTEST_INVENTORY_FILE and AFT_NEXTEST_PARTITION"
     exit 2
   fi
   if [[ -n "${AFT_NEXTEST_ARCHIVE_BIN_FILE:-}" ]]; then
-    run_phase "cargo nextest run from library archive inventory -E kind(lib) --partition $AFT_NEXTEST_PARTITION --profile gate" \
-      gate_cargo nextest run "${lib_archive_args[@]}" --profile gate \
+    if [[ -z "${AFT_NEXTEST_INVENTORY_BIN_FILE:-}" ]]; then
+      gate_error "A separate binary archive requires AFT_NEXTEST_INVENTORY_BIN_FILE"
+      exit 2
+    fi
+    select_shard unit "$AFT_NEXTEST_INVENTORY_FILE" "$AFT_NEXTEST_INVENTORY_BIN_FILE"
+    run_phase "cargo nextest run from library archive inventory -E kind(lib), shard $AFT_NEXTEST_PARTITION --profile gate" \
+      gate_cargo nextest run "${lib_archive_args[@]}" --config-file "$shard_config" --profile gate \
         -E 'kind(lib)' \
-        --partition "$AFT_NEXTEST_PARTITION" \
         -- \
           --skip platform_verifier_tls_client_subprocess \
           --skip panic_hook_preserves_default_backtrace_behavior_and_persists
-    run_phase "cargo nextest run from binary archive inventory -E kind(bin) --partition $AFT_NEXTEST_PARTITION --profile gate" \
-      gate_cargo nextest run "${bin_archive_args[@]}" --profile gate \
-        -E 'kind(bin)' \
-        --partition "$AFT_NEXTEST_PARTITION"
+    run_phase "cargo nextest run from binary archive inventory -E kind(bin), shard $AFT_NEXTEST_PARTITION --profile gate" \
+      gate_cargo nextest run "${bin_archive_args[@]}" --config-file "$shard_config" --profile gate \
+        -E 'kind(bin)'
   else
-    run_phase "cargo nextest run from unit archive inventory -E '$unit_filter' --partition $AFT_NEXTEST_PARTITION --profile gate" \
-      gate_cargo nextest run "${lib_archive_args[@]}" --profile gate \
+    select_shard unit "$AFT_NEXTEST_INVENTORY_FILE"
+    run_phase "cargo nextest run from unit archive inventory -E '$unit_filter', shard $AFT_NEXTEST_PARTITION --profile gate" \
+      gate_cargo nextest run "${lib_archive_args[@]}" --config-file "$shard_config" --profile gate \
         -E "$unit_filter" \
-        --partition "$AFT_NEXTEST_PARTITION" \
         -- \
           --skip platform_verifier_tls_client_subprocess \
           --skip panic_hook_preserves_default_backtrace_behavior_and_persists
@@ -672,8 +690,13 @@ if phase_enabled nextest; then
   nextest_label+=" -E $integration_filter"
   nextest_args+=(-E "$integration_filter")
   if [[ -n "${AFT_NEXTEST_PARTITION:-}" ]]; then
-    nextest_label+=" --partition $AFT_NEXTEST_PARTITION"
-    nextest_args+=(--partition "$AFT_NEXTEST_PARTITION")
+    if [[ -z "${AFT_NEXTEST_INVENTORY_FILE:-}" ]]; then
+      gate_error "A shard of the integration suite requires AFT_NEXTEST_INVENTORY_FILE"
+      exit 2
+    fi
+    select_shard integration "$AFT_NEXTEST_INVENTORY_FILE"
+    nextest_label+=", shard $AFT_NEXTEST_PARTITION"
+    nextest_args+=(--config-file "$shard_config")
   fi
   run_phase "$nextest_label --profile gate" "${nextest_args[@]}"
 fi

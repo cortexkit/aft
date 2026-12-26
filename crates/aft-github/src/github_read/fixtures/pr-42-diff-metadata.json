@@ -1,7 +1,7 @@
 {
-  "headRefOid": "0123456789abcdef0123456789abcdef01234567",
-  "url": "https://github.com/owner/repo/pull/42",
-  "changedFiles": 3,
+  "head": { "sha": "0123456789abcdef0123456789abcdef01234567" },
+  "html_url": "https://github.com/owner/repo/pull/42",
+  "changed_files": 3,
   "files": [
     { "path": "src/main.rs", "additions": 1, "deletions": 1 },
     { "path": "src/new.rs", "previousPath": "src/old.rs", "additions": 1, "deletions": 1 },

@@ -89,6 +89,7 @@ async fn the_default_wait_passes_cancellation_to_hold_and_withdraws_a_failed_awa
 struct Held {
     filed: mpsc::UnboundedSender<(String, oneshot::Sender<ConsentOutcome>)>,
     withdrawn: mpsc::UnboundedSender<(String, CancellationReason)>,
+    detached: mpsc::UnboundedSender<String>,
 }
 impl SecretConsentTransport for Held {
     fn wait(
@@ -117,12 +118,20 @@ impl SecretConsentTransport for Held {
     fn withhold(&self, _: &SecretConsentRequest) -> ConsentOutcome {
         unreachable!("the test wait records its own withdrawal")
     }
+    fn detach(
+        self: Arc<Self>,
+        request: SecretConsentRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Detached> + Send>> {
+        self.detached.send(request.request_id).unwrap();
+        Box::pin(std::future::ready(Detached::Confirmed))
+    }
 }
 
 struct Fixture {
     _lock: MutexGuard<'static, ()>,
     filed: mpsc::UnboundedReceiver<(String, oneshot::Sender<ConsentOutcome>)>,
     withdrawn: mpsc::UnboundedReceiver<(String, CancellationReason)>,
+    detached: mpsc::UnboundedReceiver<String>,
 }
 
 impl Fixture {
@@ -132,11 +141,17 @@ impl Fixture {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (filed, filed_rx) = mpsc::unbounded_channel();
         let (withdrawn, withdrawn_rx) = mpsc::unbounded_channel();
-        install_transport(Some(Arc::new(Held { filed, withdrawn })));
+        let (detached, detached_rx) = mpsc::unbounded_channel();
+        install_transport(Some(Arc::new(Held {
+            filed,
+            withdrawn,
+            detached,
+        })));
         Self {
             _lock: lock,
             filed: filed_rx,
             withdrawn: withdrawn_rx,
+            detached: detached_rx,
         }
     }
 
@@ -260,53 +275,103 @@ async fn a_clientless_secret_card_is_withdrawn_at_the_vault_expiry_without_a_ret
     assert!(tokio::time::Instant::now() >= card.deadline);
 }
 
-#[tokio::test(start_paused = true)]
-async fn explicit_local_cancel_is_cached_as_cancelled_not_a_secret_decline_or_expiry() {
-    let mut f = Fixture::new();
-    let request = request(1, 600_000);
-    let cancel = Cancellation::default();
-    let caller = {
-        let request = request.clone();
-        let cancel = cancel.clone();
-        tokio::spawn(async move { wait_consent_with_code(request, Some(&cancel)).await })
-    };
-    let _phone = f.card(&request).await;
-    cancel.cancel();
-    hang_up(caller).await;
-    assert_eq!(
-        f.withdrawn.recv().await.unwrap(),
-        (request.request_id.clone(), CancellationReason::Cancelled)
-    );
-    assert_eq!(wait_consent(request).await, ConsentOutcome::Cancelled);
-    assert!(
-        f.filed.try_recv().is_err(),
-        "a withdrawn card is not silently refiled"
-    );
+const HOUR: Duration = Duration::from_secs(3_600);
+const DAY_MS: u64 = 86_400_000;
+
+fn is_listed(request: &SecretConsentRequest) -> bool {
+    locked_cards().contains_key(&CardKey(request.scope.clone(), request.request_id.clone()))
 }
 
 #[tokio::test(start_paused = true)]
-async fn shutdown_withdraws_clientless_secret_cards_before_returning() {
+async fn a_card_stays_open_for_its_day_and_a_repeat_after_hours_gets_its_answer() {
     let mut f = Fixture::new();
-    let request = request(1, 600_000);
+    let request = request(1, DAY_MS);
     let caller = tokio::spawn(wait_consent(request.clone()));
-    let _phone = f.card(&request).await;
+    let phone = f.card(&request).await;
     hang_up(caller).await;
-    assert!(f.withdrawn.try_recv().is_err());
+    assert_eq!(f.detached.recv().await.unwrap(), request.request_id);
+    tokio::time::sleep(23 * HOUR).await;
+    assert!(
+        f.withdrawn.try_recv().is_err(),
+        "nothing ends the card early"
+    );
+    let repeat = tokio::spawn(wait_consent(request.clone()));
+    tokio::task::yield_now().await;
+    assert!(
+        f.filed.try_recv().is_err(),
+        "the repeat waits for the same card"
+    );
+    phone.send(ConsentOutcome::Answered).unwrap();
+    assert_eq!(repeat.await.unwrap(), ConsentOutcome::Answered);
+    // The answer serves the commands that waited for it. A day of answers must
+    // not pile up in memory.
+    tokio::time::sleep(ANSWER_KEPT + Duration::from_secs(1)).await;
+    assert!(!is_listed(&request));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_card_ends_when_the_vault_says_after_a_day_at_most_and_after_ten_minutes_without_an_end()
+{
+    let mut f = Fixture::new();
+    for (index, vault_end, lifetime) in [
+        (1, Some(3 * 3_600_000), 3 * HOUR),
+        (2, Some(3 * DAY_MS), 24 * HOUR),
+        (3, None, Duration::from_secs(600)),
+    ] {
+        let mut request = request(index, 0);
+        request.expires_at_ms = vault_end.map(|end| crate::secret::vault::now_ms() + end);
+        let caller = tokio::spawn(wait_consent(request.clone()));
+        let _phone = f.card(&request).await;
+        tokio::time::sleep(lifetime - Duration::from_secs(5)).await;
+        assert!(
+            f.withdrawn.try_recv().is_err(),
+            "{index}: open until its end"
+        );
+        let (id, reason) = tokio::time::timeout(Duration::from_secs(10), f.withdrawn.recv())
+            .await
+            .expect("the card ends")
+            .unwrap();
+        assert_eq!(
+            (id, reason),
+            (request.request_id, CancellationReason::Expired)
+        );
+        assert_eq!(caller.await.unwrap(), ConsentOutcome::Expired);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_leaves_secret_cards_open_and_has_their_answers_reported() {
+    let mut f = Fixture::new();
+    let left = request(1, DAY_MS);
+    let caller = tokio::spawn(wait_consent(left.clone()));
+    let _left_phone = f.card(&left).await;
+    hang_up(caller).await;
+    assert_eq!(f.detached.recv().await.unwrap(), left.request_id);
+    let waiting = request(2, DAY_MS);
+    let caller = tokio::spawn(wait_consent(waiting.clone()));
+    let _waiting_phone = f.card(&waiting).await;
+
     shutdown().await;
-    assert_eq!(
-        f.withdrawn.try_recv().unwrap(),
-        (request.request_id, CancellationReason::Cancelled)
+    assert_eq!(caller.await.unwrap(), ConsentOutcome::Pending);
+    assert_eq!(f.detached.recv().await.unwrap(), waiting.request_id);
+    assert!(
+        f.detached.try_recv().is_err(),
+        "the service already knew that nobody waits for the first card"
+    );
+    assert!(
+        f.withdrawn.try_recv().is_err(),
+        "a withdrawn card would refuse every repeat until the vault's request ends"
     );
     assert!(CARDS.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
-async fn secret_card_cap_withdraws_only_the_oldest_unanswered_clientless_card() {
+async fn above_the_limit_aft_lets_go_of_the_oldest_unanswered_clientless_card_without_ending_it() {
     let mut f = Fixture::new();
-    let first = request(0, 600_000);
+    let first = request(0, DAY_MS);
     let live = tokio::spawn(wait_consent(first.clone()));
     let live_phone = f.card(&first).await;
-    let answered = request(1, 600_000);
+    let answered = request(1, DAY_MS);
     let done = tokio::spawn(wait_consent(answered.clone()));
     f.card(&answered)
         .await
@@ -314,26 +379,37 @@ async fn secret_card_cap_withdraws_only_the_oldest_unanswered_clientless_card() 
         .unwrap();
     assert_eq!(done.await.unwrap(), ConsentOutcome::Declined);
 
+    let oldest = request(2, DAY_MS);
     let mut phones = Vec::new();
     for index in 2..=MAX_CLIENTLESS_CARDS + 2 {
         tokio::time::advance(Duration::from_millis(1)).await;
-        let request = request(index, 600_000);
+        assert!(index == 2 || is_listed(&oldest), "32 cards are kept");
+        let request = request(index, DAY_MS);
         let caller = tokio::spawn(wait_consent(request.clone()));
         phones.push(f.card(&request).await);
         hang_up(caller).await;
-        if index <= MAX_CLIENTLESS_CARDS + 1 {
-            assert!(
-                f.withdrawn.try_recv().is_err(),
-                "at most 32 cards need no eviction"
-            );
-        }
     }
-    assert_eq!(
-        f.withdrawn.recv().await.unwrap(),
-        (request(2, 600_000).request_id, CancellationReason::Expired)
+    assert!(!is_listed(&oldest));
+    tokio::time::sleep(HOUR).await;
+    assert!(
+        f.withdrawn.try_recv().is_err(),
+        "the card itself stays open"
     );
-    assert!(f.withdrawn.try_recv().is_err());
-    assert_eq!(wait_consent(answered).await, ConsentOutcome::Declined);
+    let mut told = Vec::new();
+    while let Ok(id) = f.detached.try_recv() {
+        told.push(id);
+    }
+    assert_eq!(told.len(), MAX_CLIENTLESS_CARDS + 1, "each card once");
+    assert!(told.contains(&oldest.request_id));
+    assert!(phones[0].is_closed(), "AFT no longer waits for its answer");
+
+    let repeat = tokio::spawn(wait_consent(oldest.clone()));
+    f.card(&oldest)
+        .await
+        .send(ConsentOutcome::Answered)
+        .unwrap();
+    assert_eq!(repeat.await.unwrap(), ConsentOutcome::Answered);
+
     live_phone.send(ConsentOutcome::Answered).unwrap();
     assert_eq!(live.await.unwrap(), ConsentOutcome::Answered);
     assert_eq!(

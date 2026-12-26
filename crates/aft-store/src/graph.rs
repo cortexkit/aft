@@ -118,6 +118,13 @@ impl FragmentKey {
 }
 
 /// What a term names.
+///
+/// Do not add a kind for terms an update relies on. An older AFT sharing the
+/// store can fold a checkout whose graph this build wrote (see
+/// `write_folded`): it copies each fragment with the kinds it knows, so a
+/// new kind's terms are lost, and a later fold by this build turns "never
+/// filed" into "no fragment has it". File such terms under an existing kind
+/// with a prefix of their own.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum TermKind {
     /// A call target: a file and a symbol in it.
@@ -162,6 +169,13 @@ impl TermKind {
         Self::StaticType,
     ];
 
+    /// Whether every graph segment has this kind's sections. Segments written
+    /// before sections for static receiver types were added can still be
+    /// opened while their checkout rebuilds.
+    const fn required(self) -> bool {
+        !matches!(self, Self::StaticType)
+    }
+
     const fn key_space(self) -> KeySpace {
         KeySpace::new(match self {
             Self::CallTarget => 1,
@@ -178,6 +192,14 @@ impl TermKind {
             Self::StaticType => 12,
         })
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// The kinds folds on this thread leave out, as a build from before those
+    /// kinds does.
+    pub static KINDS_FOLDS_DO_NOT_KNOW: std::cell::RefCell<Vec<TermKind>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The stored hash of a term.
@@ -536,6 +558,10 @@ pub fn write_folded(
     writer.write_section(slice_spec(SLICE_INDEX), &slices.finish(), count)?;
     writer.write_section(spec(UNITS, UNIT_KEY_SPACE), &table, count)?;
     for kind in TermKind::ALL {
+        #[cfg(any(test, feature = "test-support"))]
+        if KINDS_FOLDS_DO_NOT_KNOW.with(|kinds| kinds.borrow().contains(&kind)) {
+            continue;
+        }
         let postings = sources
             .iter()
             .zip(&renumbered)
@@ -579,16 +605,19 @@ impl<'s> GraphSegment<'s> {
     ///
     /// When the segment has only some of them, or they are malformed.
     pub fn open(segment: &'s Segment) -> Result<Option<Self>, SegmentError> {
+        Self::open_kinds(segment, &TermKind::ALL)
+    }
+
+    /// [`Self::open`], for the term kinds `kinds`, in any order.
+    fn open_kinds(segment: &'s Segment, kinds: &[TermKind]) -> Result<Option<Self>, SegmentError> {
+        let required = || kinds.iter().copied().filter(|kind| kind.required());
         let section = |kind, key_space| segment.section(SectionId::new(kind, key_space));
         let mut handles = vec![
             section(UNITS, UNIT_KEY_SPACE),
             section(DATA, UNIT_KEY_SPACE),
             section(INDEX, UNIT_KEY_SPACE),
         ];
-        for kind in TermKind::ALL
-            .into_iter()
-            .filter(|kind| *kind != TermKind::StaticType)
-        {
+        for kind in required() {
             handles.push(section(TERM_LOOKUP, kind.key_space()));
             handles.push(section(TERM_POSTINGS, kind.key_space()));
         }
@@ -610,9 +639,10 @@ impl<'s> GraphSegment<'s> {
                 "the fragment index does not match the unit table",
             ));
         }
-        let mut terms = Vec::with_capacity(TermKind::ALL.len());
+        let mut terms = Vec::with_capacity(kinds.len());
+        // The handles were collected in this very order.
         let (pairs, _) = handles[3..].as_chunks::<2>();
-        for (kind, [lookup, postings]) in TermKind::ALL.into_iter().zip(pairs) {
+        for (kind, [lookup, postings]) in required().zip(pairs) {
             terms.push((kind, LookupTable::open(segment, *lookup)?, *postings));
         }
         match static_pair {
@@ -727,9 +757,17 @@ impl<'s> GraphSegment<'s> {
     ///
     /// # Errors
     ///
-    /// When a read fails or a posting block is malformed.
+    /// When a read fails, a posting block is malformed, or the segment lacks
+    /// the sections of a kind every graph segment has: an empty answer would
+    /// say that no fragment has the term.
     pub fn candidates(&self, kind: TermKind, term: &[u8]) -> Result<Vec<u32>, SegmentError> {
         let Some((_, lookup, postings)) = self.terms.iter().find(|(each, ..)| *each == kind) else {
+            if kind.required() {
+                return Err(malformed(
+                    self.segment,
+                    "a graph segment has no sections for a required term kind",
+                ));
+            }
             return Ok(Vec::new());
         };
         let Some(list) = lookup.get(term_hash(term))? else {
@@ -1070,6 +1108,64 @@ mod tests {
         assert!(
             graph
                 .candidates(TermKind::CallTarget, b"lib.rs\0other")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Term kinds are paired with their sections by position. A required
+    /// kind listed after the optional static types must still find its own.
+    #[test]
+    fn a_kind_after_the_optional_one_reads_its_own_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut builder = GraphSectionsBuilder::new();
+        builder.add(
+            key(1),
+            b"one".to_vec(),
+            [
+                (TermKind::MethodName, b"get".as_slice()),
+                (TermKind::StaticType, b"pkg.Type".as_slice()),
+            ],
+        );
+        let segment = write(&dir.path().join("graph"), Some(builder));
+        let mut kinds = TermKind::ALL.to_vec();
+        kinds.retain(|kind| *kind != TermKind::MethodName);
+        kinds.push(TermKind::MethodName);
+        assert!(
+            kinds.iter().position(|kind| *kind == TermKind::StaticType) < Some(kinds.len() - 1)
+        );
+        let graph = GraphSegment::open_kinds(&segment, &kinds).unwrap().unwrap();
+        assert_eq!(graph.candidates(TermKind::MethodName, b"get").unwrap(), [0]);
+        assert_eq!(
+            graph.candidates(TermKind::StaticType, b"pkg.Type").unwrap(),
+            [0]
+        );
+        assert!(
+            graph
+                .candidates(TermKind::StaticType, b"get")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_missing_required_kind_is_an_error_and_a_missing_optional_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut builder = GraphSectionsBuilder::new();
+        builder.add(
+            key(1),
+            b"one".to_vec(),
+            [(TermKind::MethodName, b"get".as_slice())],
+        );
+        let segment = write(&dir.path().join("graph"), Some(builder));
+        let mut graph = GraphSegment::open(&segment).unwrap().unwrap();
+        graph
+            .terms
+            .retain(|(kind, ..)| ![TermKind::MethodName, TermKind::StaticType].contains(kind));
+        assert!(graph.candidates(TermKind::MethodName, b"get").is_err());
+        assert!(
+            graph
+                .candidates(TermKind::StaticType, b"pkg.Type")
                 .unwrap()
                 .is_empty()
         );

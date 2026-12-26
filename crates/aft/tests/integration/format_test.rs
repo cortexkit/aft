@@ -1201,10 +1201,24 @@ fn validation_backlog_rejects_overflow_and_duplicate_without_hiding_status() {
 #[cfg(unix)]
 #[test]
 fn validate_on_edit_full_keeps_status_responsive_while_checker_runs() {
+    assert_checker_barrier(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_on_edit_full_keeps_status_responsive_for_both_patch_names() {
+    for name in ["apply_patch", "patch"] {
+        assert_checker_barrier(Some(name));
+    }
+}
+
+#[cfg(unix)]
+fn assert_checker_barrier(patch_tool: Option<&str>) {
     use std::time::{Duration, Instant};
 
-    let dir = format_test_dir("validate_full_status_responsive");
-    let target = dir.join("validate_full_status_responsive.ts");
+    let case = patch_tool.unwrap_or("write");
+    let dir = format_test_dir(&format!("validate_full_status_responsive_{case}"));
+    let target = dir.join("change.ts");
     let started = dir.join("checker-started");
     let release = dir.join("checker-release");
     let seen = dir.join("checker-seen");
@@ -1253,17 +1267,29 @@ exit 2
     );
     assert_eq!(cfg["success"], true, "configure should succeed: {cfg:?}");
 
-    let first = "const x: number = \"one\";\n";
     let second = "const x: number = \"two\";\n";
-    aft.send_silent(
-        &json!({ "id": "slow-edit", "command": "write", "file": target, "content": first })
-            .to_string(),
-    );
+    let (first, request) = if let Some(name) = patch_tool {
+        fs::write(&target, "function change() { return 1; }\n").unwrap();
+        (
+            "function change() { return 2; }\n",
+            json!({
+                "id": "slow-edit", "command": "tool_call", "name": name,
+                "arguments": {"patchText": "*** Begin Patch\n*** Update File: change.ts\n@@\n-function change() { return 1; }\n+function change() { return 2; }\n*** End Patch"}
+            }),
+        )
+    } else {
+        let first = "const x: number = \"one\";\n";
+        (
+            first,
+            json!({ "id": "slow-edit", "command": "write", "file": target, "content": first }),
+        )
+    };
+    aft.send_silent(&request.to_string());
     let wait_started = Instant::now();
     while !started.exists() {
         assert!(
             wait_started.elapsed() < Duration::from_secs(30),
-            "checker stub never started"
+            "checker stub never started for {case}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1279,7 +1305,7 @@ exit 2
         read_response_within(&mut aft, "status-during-check", Duration::from_secs(5));
     let status_latency = status_sent.elapsed();
     let status = status.unwrap_or_else(|| {
-        panic!("status was not answered within its 5s budget while the checker ran")
+        panic!("{case}: status was not answered within its 5s budget while the checker ran")
     });
     assert_eq!(status["success"], true, "status should succeed: {status:?}");
     assert!(
@@ -1310,8 +1336,13 @@ exit 2
     let (edit, before_edit) = read_response_within(&mut aft, "slow-edit", Duration::from_secs(30));
     let edit = edit.expect("edit response should arrive after the checker finishes");
     assert!(before_edit.is_empty(), "{before_edit:?}");
-    assert_eq!(edit["success"], true, "write should succeed: {edit:?}");
-    let errors = edit["validation_errors"]
+    assert_eq!(edit["success"], true, "{case} should succeed: {edit:?}");
+    let validated = if patch_tool.is_some() {
+        &edit["metadata"]["files"][0]
+    } else {
+        &edit
+    };
+    let errors = validated["validation_errors"]
         .as_array()
         .expect("the deferred edit response must carry validation_errors");
     assert_eq!(errors.len(), 1, "{edit:?}");

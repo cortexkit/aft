@@ -4,7 +4,7 @@ use std::path::Path;
 use aft::commands::glob::handle_glob;
 use aft::config::Config;
 use aft::context::AppContext;
-use aft::list_envelope::{derive_wire_key, render_trailer, ListEnvelope, Reason, Total, Unit};
+use aft::list_envelope::{derive_wire_key, render_trailer, Reason, Total, Unit};
 use aft::parser::TreeSitterProvider;
 use aft::protocol::{RawRequest, Response};
 use aft::subc_format::{format_response_with_context, report_rendered_row_count, FormatContext};
@@ -352,62 +352,6 @@ fn complete_glob_replies_byte_identical_to_prespec_goldens() {
 // -----------------------------------------------------------------------------
 // Mutation Test for JSON Array Length vs Rendered Count
 // -----------------------------------------------------------------------------
-
-#[test]
-fn mutation_shown_sourced_from_json_array_length_reds() {
-    // Verify that using the raw JSON array length instead of the seam's rendered-row count produces a mutant that fails test expectations.
-
-    // Control 1: display_files_per_dir
-    let fixture_str = include_str!("fixtures/glob/display_files_per_dir_r24.json");
-    let data: Value = serde_json::from_str(fixture_str).expect("valid fixture");
-    let seam_rendered = report_rendered_row_count("glob", &data).unwrap();
-    let array_length = data["files"].as_array().unwrap().len();
-    assert_eq!(seam_rendered, 5);
-    assert_eq!(array_length, 21);
-
-    // Mutated envelope using array length as `shown`
-    let mutated_env = ListEnvelope::new(
-        array_length, // <-- MUTATION: using JSON array length instead of seam count
-        Total::Exact(array_length),
-        Unit::Files,
-        vec![Reason::Cap],
-        &["path", "pattern"],
-    );
-    let mutated_trailer = render_trailer(&mutated_env).unwrap();
-    assert_eq!(
-        mutated_trailer,
-        "shown 21 of 21 files (cap) · narrow: path, pattern"
-    );
-    assert_ne!(
-        mutated_trailer, "shown 5 of 21 files (cap) · narrow: path, pattern",
-        "mutation must produce different trailer text that fails the contract"
-    );
-
-    // Control 2: display_directories
-    let fixture_str2 = include_str!("fixtures/glob/display_directories_r24.json");
-    let data2: Value = serde_json::from_str(fixture_str2).expect("valid fixture");
-    let seam_rendered2 = report_rendered_row_count("glob", &data2).unwrap();
-    let array_length2 = data2["files"].as_array().unwrap().len();
-    assert_eq!(seam_rendered2, 18);
-    assert_eq!(array_length2, 21);
-
-    let mutated_env2 = ListEnvelope::new(
-        array_length2, // <-- MUTATION
-        Total::Exact(array_length2),
-        Unit::Files,
-        vec![Reason::Cap],
-        &["path", "pattern"],
-    );
-    let mutated_trailer2 = render_trailer(&mutated_env2).unwrap();
-    assert_eq!(
-        mutated_trailer2,
-        "shown 21 of 21 files (cap) · narrow: path, pattern"
-    );
-    assert_ne!(
-        mutated_trailer2, "shown 18 of 21 files (cap) · narrow: path, pattern",
-        "mutation must produce different trailer text that fails the contract"
-    );
-}
 
 // -----------------------------------------------------------------------------
 // End-to-End Tests with handle_glob

@@ -1,8 +1,6 @@
 //! Route legacy native requests through the context's plugin approval scope.
 
-use crate::access_policy::{
-    ask_route_guard, current_ask_route, finish_plugin_response, plugin, AskRoute,
-};
+use crate::access_policy::{ask_route_guard, finish_plugin_response, plugin, AskRoute};
 
 /// Legacy stdin requests lack the session and actor identity authenticated by
 /// the daemon. Their private process context and configured harness supply an
@@ -22,12 +20,14 @@ pub fn with_native_route(
         .unwrap_or(false)
         || ["hashline_preflight", "undo_preview", "checkpoint_paths"]
             .contains(&request.command.as_str());
-    match current_ask_route() {
+    match ctx.ask_route() {
         AskRoute::Plugin { scope, once } => {
             ctx.mark_standalone_plugin_host();
             strip_native_approval_metadata(&mut request);
             return finish_plugin_response(&scope, &once, preview, run(request, ctx));
         }
+        // The daemon names the route of every call. One that lost it there must
+        // not get a new one from what the request itself says.
         AskRoute::Lowered => {}
         _ => return run(request, ctx),
     }

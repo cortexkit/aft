@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use cortexkit_role_tool_provider::catalog::{CapabilityGuide, CatalogTool, GuideSection};
 
-use super::{render_tool_reference_names, ToolReference};
 use crate::tool_gate::canonical_tool_name;
 
 pub(super) const MAX_GUIDE_BYTES: usize = 4096;
@@ -213,19 +212,16 @@ fn render_sentence(
     } else {
         text
     };
-    let mut references = Vec::new();
+    let mut rendered = text.to_owned();
     for spelling in required {
         let tool = find_tool(spelling)?;
-        for (at, _) in text.match_indices(&format!("`{spelling}`")) {
-            references.push(ToolReference {
-                start: at + 1,
-                end: at + 1 + spelling.len(),
-                served: Some(tool.name.clone()),
-            });
+        if tool.name != *spelling {
+            // Guide sentences already declare their required tools. Only the
+            // backticked spelling of one of those tools can change.
+            rendered = rendered.replace(&format!("`{spelling}`"), &format!("`{}`", tool.name));
         }
     }
-    references.sort_by_key(|reference| reference.start);
-    Some(render_tool_reference_names(text, references))
+    Some(rendered)
 }
 
 #[cfg(test)]

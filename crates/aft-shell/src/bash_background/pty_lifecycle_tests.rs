@@ -124,6 +124,20 @@ fn a_pty_exit_whose_marker_cannot_be_saved_still_completes_with_its_code() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_pty_command_ended_by_a_signal_reports_the_shells_code() {
+    let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
+    let dir = tempfile::tempdir().unwrap();
+    let task_id = spawn_gated_pty(&registry, dir.path(), "kill -TERM $$");
+    open_gate(dir.path());
+
+    let completion = wait_for_completion(&registry, &task_id);
+
+    assert_eq!(completion.exit_code, Some(128 + i64::from(libc::SIGTERM)));
+    assert_eq!(completion.status, BgTaskStatus::Failed);
+}
+
 #[test]
 fn a_pty_whose_capture_fails_reports_incomplete_output_and_keeps_its_exit_code() {
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));

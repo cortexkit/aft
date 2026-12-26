@@ -521,7 +521,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn bash_kill_registered_scope_error_has_error_outcome() {
+    fn bash_kill_of_a_finished_task_with_a_damaged_record_says_already_finished() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let ctx = context(root);
@@ -534,17 +534,14 @@ mod tests {
             TASK,
         )
         .unwrap();
-        // Keep the task loaded but make its persisted scope information unreadable.
+        // AFT remembers that the task ended, so it needs no saved record.
         std::fs::write(&paths.json, "not task metadata").unwrap();
-        let (reply, record, _) = registered_kill(&ctx, root, TASK, SESSION, "kill-failed");
+        let (reply, record, _) = registered_kill(&ctx, root, TASK, SESSION, "kill-damaged");
         write_task(&paths.json, &metadata).unwrap();
-        assert!(!reply.response.success);
-        assert_eq!(reply.response.data["code"], "kill_failed");
-        assert_eq!(record["outcome"], "error");
-        assert_eq!(record["reason"], "kill_failed");
+        assert!(reply.response.success, "{:?}", reply.response.data);
+        assert_eq!(record["outcome"], "success", "{record}");
         assert_eq!(record["taskId"], TASK);
-        assert!(record.get("state").is_none());
-        assert!(record.get("killResult").is_none());
+        assert_eq!(record["killResult"], "already_finished", "{record}");
         ctx.bash_background().shutdown();
     }
 }

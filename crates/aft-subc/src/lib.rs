@@ -205,13 +205,11 @@ pub(crate) use aft_tools::{
 };
 
 #[cfg(test)]
-pub(crate) use aft_tools::tools_test_support::{self, test_app, test_context};
-// The same fake LSP builder is used by the facade integration harness.
+pub(crate) use aft_inspect::lsp::test_support::fake_lsp as fake_lsp_test_helper;
 #[cfg(test)]
-use test_support as test_helpers;
-#[cfg(test)]
-#[path = "../../aft/tests/helpers/fake_lsp.rs"]
-pub(crate) mod fake_lsp_test_helper;
+pub(crate) use aft_tools::tools_test_support::{
+    self, daemon_test_app as test_app, daemon_test_context as test_context,
+};
 
 #[cfg(test)]
 mod allocator_tests {

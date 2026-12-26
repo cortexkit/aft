@@ -1,135 +1,33 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
-};
-
-use cortexkit_role_tool_provider::views::{ViewChange, ViewEntry, ViewTool};
+use cortexkit_role_tool_provider::views::{ViewChange, ViewTool};
 use serde_json::{json, Value};
 
-use super::{bus_snapshot, view, ToolVersion, ViewManifest};
+use super::{view, ViewManifest};
+use cortexkit_role_tool_provider::catalog::ToolVersion;
 
 const BASH_DIGEST: &str = "b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629";
-const BASELINE: &str = include_str!("published_manifests.json");
-// Keep the regeneration filter stable when replacing the old fingerprint fixture.
-const REGENERATE: &str =
-    "cargo test -p aft-subc --lib regenerate_tool_view_fingerprints -- --ignored";
 
-type Manifests = BTreeMap<String, Value>;
-
-fn published_manifests() -> Manifests {
-    bus_snapshot()
-        .iter()
-        .map(|(pin, bytes)| {
-            let reply: Value = serde_json::from_slice(bytes).unwrap();
-            let manifest = reply["views"].get(pin).expect("published view manifest");
-            (pin.clone(), manifest.clone())
-        })
-        .collect()
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum CompatibilityError {
-    ToolView(ViewChange),
-    NoticeRevisionNotRaised,
-    ViewKindChanged,
-}
-
-fn compatibility_error(kept: &Value, fetched: &Value) -> Option<CompatibilityError> {
-    if kept == fetched {
-        return None;
-    }
-    let decode = |value: &Value| serde_json::from_value::<ViewEntry>(value.clone()).unwrap();
-    match (decode(kept), decode(fetched)) {
-        (ViewEntry::Manifest(kept), ViewEntry::Manifest(fetched)) => {
-            match fetched.compare_with_kept(&kept) {
-                ViewChange::Same | ViewChange::NewerTemplate => None,
-                change => Some(CompatibilityError::ToolView(change)),
-            }
-        }
-        (ViewEntry::Notice(kept), ViewEntry::Notice(fetched)) => {
-            // The tool-view comparator does not handle notice manifests.
-            (fetched.template_revision <= kept.template_revision)
-                .then_some(CompatibilityError::NoticeRevisionNotRaised)
-        }
-        _ => Some(CompatibilityError::ViewKindChanged),
-    }
-}
-
-fn check_revisions(kept: &Manifests, current: &Manifests) {
-    let errors: Vec<_> = kept
-        .iter()
-        .filter_map(|(pin, kept)| {
-            let fetched = current.get(pin)?;
-            compatibility_error(kept, fetched).map(|error| {
-                format!(
-                    "{pin}: {error:?} (template_revision {} -> {})",
-                    kept["template_revision"], fetched["template_revision"]
-                )
-            })
-        })
-        .collect();
-    assert!(errors.is_empty(), "{}", errors.join("\n"));
-}
-
-#[test]
-fn published_views_match_compatible_manifests() {
-    let kept: Manifests = serde_json::from_str(BASELINE).unwrap();
-    let current = published_manifests();
-    check_revisions(&kept, &current);
-    let update: BTreeSet<_> = kept
-        .keys()
-        .chain(current.keys())
-        .filter(|&pin| kept.get(pin) != current.get(pin))
-        .collect();
-    assert!(
-        update.is_empty(),
-        "refresh the published view manifests for {update:?}: {REGENERATE}"
-    );
-}
-
-#[test]
-#[ignore = "explicit fixture regeneration after bumping a view revision or adding a view"]
-fn regenerate_tool_view_fingerprints() {
-    let kept = serde_json::from_str(BASELINE).unwrap();
-    let current = published_manifests();
-    check_revisions(&kept, &current);
-    // The build server mounts tracked fixtures read-only.
-    let path = std::env::var_os("AFT_TOOL_VIEW_MANIFESTS_OUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(crate::test_support::manifest_dir())
-                .join("src/subc/tool_views/published_manifests.json")
-        });
-    std::fs::write(
-        path,
-        format!("{}\n", serde_json::to_string_pretty(&current).unwrap()),
-    )
-    .unwrap();
+fn compare(kept: &Value, fetched: &Value) -> ViewChange {
+    let decode = |value: &Value| serde_json::from_value::<ViewManifest>(value.clone()).unwrap();
+    decode(fetched).compare_with_kept(&decode(kept))
 }
 
 fn sample_manifest() -> Value {
     serde_json::from_str(include_str!("kept_remote_bash.json")).unwrap()
 }
 
-const CONFLICT: Option<CompatibilityError> =
-    Some(CompatibilityError::ToolView(ViewChange::Conflict));
-
 #[test]
 fn template_changes_require_a_strictly_higher_revision() {
     let old = sample_manifest();
     let revision = old["template_revision"].as_u64().unwrap();
-    assert_eq!(compatibility_error(&old, &old), None);
+    assert_eq!(compare(&old, &old), ViewChange::Same);
 
     let mut new = old.clone();
     new["template"]["row"]["source"] = json!("New row");
-    assert_eq!(compatibility_error(&old, &new), CONFLICT);
+    assert_eq!(compare(&old, &new), ViewChange::Conflict);
     new["template_revision"] = json!(revision - 1);
-    assert_eq!(
-        compatibility_error(&old, &new),
-        Some(CompatibilityError::ToolView(ViewChange::Stale))
-    );
+    assert_eq!(compare(&old, &new), ViewChange::Stale);
     new["template_revision"] = json!(revision + 1);
-    assert_eq!(compatibility_error(&old, &new), None);
+    assert_eq!(compare(&old, &new), ViewChange::NewerTemplate);
 }
 
 #[test]
@@ -140,12 +38,12 @@ fn record_schema_changes_require_growth_and_a_higher_template_revision() {
     let mut new = old.clone();
     new["record_schema"]["fields"]["duration"] = json!("integer");
     new["template_revision"] = json!(template_revision + 1);
-    assert_eq!(compatibility_error(&old, &new), CONFLICT);
+    assert_eq!(compare(&old, &new), ViewChange::Conflict);
 
     new["record_schema"]["revision"] = json!(schema_revision + 1);
-    assert_eq!(compatibility_error(&old, &new), None);
+    assert_eq!(compare(&old, &new), ViewChange::NewerTemplate);
     new["template_revision"] = json!(template_revision);
-    assert_eq!(compatibility_error(&old, &new), CONFLICT);
+    assert_eq!(compare(&old, &new), ViewChange::Conflict);
 
     new["template_revision"] = json!(template_revision + 1);
     for (member, value) in [
@@ -156,8 +54,8 @@ fn record_schema_changes_require_growth_and_a_higher_template_revision() {
         let mut incompatible = new.clone();
         incompatible["record_schema"][member] = value;
         assert_eq!(
-            compatibility_error(&old, &incompatible),
-            CONFLICT,
+            compare(&old, &incompatible),
+            ViewChange::Conflict,
             "{member}"
         );
     }
@@ -171,20 +69,20 @@ fn higher_template_revision_allows_new_help_and_reads_but_not_an_older_tool_vers
     old["tool"]["version"] = json!(ToolVersion::new(1, 1, 0));
     let mut new = old.clone();
     new["tool"]["input_schema"]["properties"]["wait"]["description"] = json!("New help");
-    assert_eq!(compatibility_error(&old, &new), CONFLICT);
+    assert_eq!(compare(&old, &new), ViewChange::Conflict);
     new["template_revision"] = json!(revision + 1);
-    assert_eq!(compatibility_error(&old, &new), None);
+    assert_eq!(compare(&old, &new), ViewChange::NewerTemplate);
 
     // Since tool-provider 0.15.35 a view may declare new reads in a higher
     // template revision (a view filled when it opens), but not in the same one.
     new["reads"] = json!([{"op": "new-read"}]);
-    assert_eq!(compatibility_error(&old, &new), None);
+    assert_eq!(compare(&old, &new), ViewChange::NewerTemplate);
     new["template_revision"] = json!(revision);
-    assert_eq!(compatibility_error(&old, &new), CONFLICT);
+    assert_eq!(compare(&old, &new), ViewChange::Conflict);
     new["template_revision"] = json!(revision + 1);
     new["reads"] = old["reads"].clone();
     new["tool"]["version"] = json!(ToolVersion::new(1, 0, 0));
-    assert_eq!(compatibility_error(&old, &new), CONFLICT);
+    assert_eq!(compare(&old, &new), ViewChange::Conflict);
 }
 
 #[test]

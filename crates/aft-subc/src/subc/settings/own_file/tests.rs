@@ -1,4 +1,5 @@
-use super::super::tests::{frame, incoming, next};
+use super::super::approval::stand_in::{owner_required, ClientSide, Core};
+use super::super::tests::{frame, incoming};
 use super::*;
 
 /// What a person who used the plugins for months can have in the file.
@@ -32,7 +33,7 @@ fn read(text: &str) -> (Config, String) {
     let (_dir, path) = file(text);
     let own = own_view(&schema(), &path);
     let (_, config) = resolve_user(&own.view).expect("AFT accepts its own reading");
-    (config, own.notice)
+    (config, own.notice.detail)
 }
 
 #[test]
@@ -124,6 +125,27 @@ async fn start(
     approval: Option<bool>,
     views: Vec<Option<Value>>,
 ) -> (Arc<Session>, Arc<AppContext>, Vec<String>) {
+    start_with(Core::Older, path, Says::AtOnce(approval), views).await
+}
+
+/// How the service says whether settings approval is on.
+#[derive(Clone, Copy)]
+enum Says {
+    /// `None` is an answer that doesn't say it.
+    AtOnce(Option<bool>),
+    /// To the question, this long after it.
+    Late(Duration, bool),
+    /// By the watch alone. The question stays without an answer.
+    ByWatch(bool),
+    Never,
+}
+
+async fn start_with(
+    core: Core,
+    path: &Path,
+    says: Says,
+    views: Vec<Option<Value>>,
+) -> (Arc<Session>, Arc<AppContext>, Vec<String>) {
     let (writer, mut written) = mpsc::channel(16);
     let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
     let replies = readiness::PendingControlReplies::default();
@@ -137,6 +159,16 @@ async fn start(
         replies.clone(),
         2,
     );
+    let (questions, mut client_questions) = mpsc::unbounded_channel();
+    let client = ClientSide::start(questions);
+    control.approval_line.allow_client(&client.connection_file);
+    let modules = |approval: Option<bool>| {
+        let mut reply = json!({"op": "config.modules", "modules": []});
+        if let Some(on) = approval {
+            reply["stamped"] = json!(on);
+        }
+        reply
+    };
     let ctx = crate::subc::test_support::test_ctx();
     let declaration = ConfigDeclareRequest::new(
         crate::config_live::schema::settings_declaration(),
@@ -162,7 +194,26 @@ async fn start(
     let mut views = views.into_iter();
     let service = async {
         loop {
-            let (corr, request) = next(&mut written).await;
+            let (corr, request) = tokio::select! {
+                own = written.recv() => {
+                    let own = own.unwrap();
+                    // The end of a watch is a frame without a body.
+                    if own.header.ty != FrameType::Request {
+                        continue;
+                    }
+                    let body: Value = serde_json::from_slice(&own.body).unwrap();
+                    (own.header.corr, body)
+                }
+                Some(question) = client_questions.recv() => {
+                    assert_eq!(question.body["op"], "config.modules");
+                    asked.push("config.modules as a client".into());
+                    let Says::AtOnce(approval) = says else {
+                        panic!("only the own connection answers late here");
+                    };
+                    assert!(question.answer(FrameType::Response, modules(approval)));
+                    continue;
+                }
+            };
             let op = request["op"].as_str().unwrap().to_owned();
             let reply = match op.as_str() {
                 "config.get" => match views.next().expect("one more config.get than expected") {
@@ -194,12 +245,36 @@ async fn start(
                     ))
                     .unwrap(),
                 ),
-                "config.modules" => {
-                    let mut reply = json!({"op": "config.modules", "modules": []});
-                    if let Some(on) = approval {
-                        reply["stamped"] = json!(on);
+                "config.modules" => match (core, says) {
+                    (Core::Older, _) => frame(FrameType::Error, corr, owner_required()),
+                    (_, Says::AtOnce(approval)) => {
+                        frame(FrameType::Response, corr, modules(approval))
                     }
-                    frame(FrameType::Response, corr, reply)
+                    (_, Says::Late(after, on)) => {
+                        let (incoming_tx, reply) = (incoming_tx.clone(), modules(Some(on)));
+                        tokio::spawn(async move {
+                            tokio::time::sleep(after).await;
+                            let reply = frame(FrameType::Response, corr, reply);
+                            incoming(&incoming_tx, reply).await;
+                        });
+                        asked.push(op);
+                        continue;
+                    }
+                    (_, Says::ByWatch(_) | Says::Never) => {
+                        asked.push(op);
+                        continue;
+                    }
+                },
+                "config.watch" => {
+                    asked.push(op);
+                    if let Says::ByWatch(on) = says {
+                        let state = json!({
+                            "op": "config.watch", "event": "resync", "modules": [], "stamped": on
+                        });
+                        let state = frame(FrameType::StreamData, corr, state);
+                        incoming(&incoming_tx, state).await;
+                    }
+                    continue;
                 }
                 op => frame(FrameType::Response, corr, json!({"op": op})),
             };
@@ -220,7 +295,7 @@ async fn start(
 
 fn health(session: &Session) -> Option<String> {
     let mut report = subc_protocol::session::HealthReport::ok();
-    note_health(&mut report, Some(session));
+    let _ = note_health(&mut report, Some(session));
     assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
     report.detail
 }
@@ -248,9 +323,26 @@ async fn old_names_are_rewritten_and_the_service_is_asked_again() {
             "config.declare",
             "config.get",
             "config.modules",
-            "config.get"
+            "config.modules as a client",
         ]
     );
+    assert_eq!(asked[4], "config.get");
+}
+
+#[tokio::test]
+async fn a_service_that_answers_on_the_own_connection_gets_no_client_connection() {
+    let (_dir, path) = file(r#"{"my_note": 1, "format_on_edit": true}"#);
+    let (session, ctx, asked) = start_with(
+        Core::Since25_47,
+        &path,
+        Says::AtOnce(Some(false)),
+        vec![None],
+    )
+    .await;
+    assert!(ctx.config_unpinned().format_on_edit);
+    assert!(health(&session).unwrap().contains("my_note"));
+    assert!(asked.iter().any(|op| op == "config.modules"));
+    assert!(!asked.iter().any(|op| op == "config.modules as a client"));
 }
 
 #[tokio::test]
@@ -261,6 +353,24 @@ async fn aft_starts_with_a_file_that_the_service_refuses() {
     assert!(ctx.config_unpinned().format_on_edit);
     assert!(health(&session).unwrap().contains("my_note"));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+    let mut report = subc_protocol::session::HealthReport::ok();
+    report.metrics = Some(json!({}));
+    let notice = note_health(&mut report, Some(&session)).unwrap();
+    assert_eq!(notice, Reason::SettingsEntriesSkipped);
+    assert!(!notice.text().contains("my_note"));
+    assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
+    assert_eq!(
+        report.metrics.as_ref().unwrap()["settings"]["file_refused"],
+        true
+    );
+
+    report.status = subc_protocol::session::HealthStatus::Degraded;
+    report.detail = Some("index storage is full".into());
+    assert_eq!(note_health(&mut report, Some(&session)), Some(notice));
+    let detail = report.detail.unwrap();
+    assert!(detail.starts_with("index storage is full\n"), "{detail}");
+    assert!(detail.contains("my_note"));
 }
 
 /// The service's check lets some values pass that AFT refuses, such as a
@@ -304,6 +414,91 @@ async fn an_unapproved_file_is_not_read_while_approval_is_on_or_unknown() {
             crate::config::SandboxMode::Strict
         );
         assert!(health(&session).unwrap().contains("standard settings"));
+        let mut report = subc_protocol::session::HealthReport::ok();
+        assert_eq!(
+            note_health(&mut report, Some(&session)),
+            Some(Reason::SettingsFileUnread)
+        );
+        assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+/// On a busy computer the answer takes longer than usual. AFT then starts later
+/// but with every setting, also one that it applies only at its start.
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_at_the_start_still_counts() {
+    let (_dir, path) =
+        file(r#"{"my_note": 1, "format_on_edit": true, "disabled_tools": ["aft_move"]}"#);
+    for (says, seconds) in [
+        (Says::Late(Duration::from_secs(3), false), 3),
+        (Says::ByWatch(false), 2),
+    ] {
+        let started = tokio::time::Instant::now();
+        let (session, ctx, asked) = start_with(Core::Since25_47, &path, says, vec![None]).await;
+        assert_eq!(started.elapsed().as_secs(), seconds);
+        let config = ctx.config_unpinned();
+        assert!(config.format_on_edit);
+        assert_eq!(config.disabled_tools.len(), 1);
+        assert_eq!(config.sandbox.profile, Config::default().sandbox.profile);
+        assert!(health(&session).unwrap().contains("my_note"));
+        let questions = asked.iter().filter(|op| *op == "config.modules");
+        assert_eq!(questions.count(), 1, "{asked:?}");
+    }
+    let says = Says::Late(Duration::from_secs(3), true);
+    let (session, ctx, _) = start_with(Core::Since25_47, &path, says, vec![None]).await;
+    assert!(!ctx.config_unpinned().format_on_edit);
+    assert!(health(&session).unwrap().contains("standard settings"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_start_waits_ten_seconds_at_most_for_the_answer() {
+    let (_dir, path) = file(r#"{"my_note": 1, "format_on_edit": true}"#);
+    let started = tokio::time::Instant::now();
+    let (session, ctx, _) = start_with(Core::Since25_47, &path, Says::Never, vec![None]).await;
+    assert_eq!(started.elapsed().as_secs(), 10);
+    let config = ctx.config_unpinned();
+    assert!(!config.format_on_edit);
+    assert_eq!(
+        config.sandbox.profile.head,
+        crate::config::SandboxMode::Strict
+    );
+    assert!(health(&session).unwrap().contains("standard settings"));
+}
+
+#[test]
+fn a_refusal_names_the_setting_and_never_a_value() {
+    for (message, detail, named) in [
+        (
+            "aft: /semantic/api_key",
+            None,
+            "value_invalid: /semantic/api_key",
+        ),
+        (
+            "refused",
+            Some(json!({"pointer": "/my_note"})),
+            "value_invalid: /my_note",
+        ),
+        ("aft: ", None, "value_invalid"),
+        (
+            "aft: /my_note has the value sample-key",
+            None,
+            "value_invalid",
+        ),
+        (
+            "sample-key",
+            Some(json!({"value": "sample-key"})),
+            "value_invalid",
+        ),
+        ("", Some(json!({"pointer": "sample-key"})), "value_invalid"),
+    ] {
+        let mut refusal = ErrorBody::new("value_invalid", message);
+        refusal.detail = detail;
+        let error = readiness::ControlError::Refused {
+            message: refused_setting(&refusal).unwrap_or_default(),
+            code: refusal.code,
+            detail: refusal.detail,
+        };
+        assert_eq!(error.to_string(), named);
     }
 }

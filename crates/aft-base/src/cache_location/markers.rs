@@ -1,6 +1,7 @@
 //! Reader markers and process-local root residency for cache cleanup.
 
 use super::{canonical_root, pin_cache_path};
+use crate::clock::age_of_ms;
 use crate::fs_lock;
 use crate::process_identity::process_start_time_ms;
 use serde::{Deserialize, Serialize};
@@ -481,7 +482,7 @@ fn marker_file_is_protected(
             .map(system_time_ms)
             .unwrap_or(now);
         return Ok(
-            if now.saturating_sub(mtime_ms) <= READ_MARKER_CROSS_HOST_STALE_MS {
+            if age_of_ms(mtime_ms, now).is_some_and(|age| age <= READ_MARKER_CROSS_HOST_STALE_MS) {
                 MarkerProtection::Protected
             } else {
                 MarkerProtection::Stale
@@ -714,6 +715,56 @@ mod tests {
 
         let sweep = sweep_read_markers(dir.path(), "old");
 
+        assert!(!sweep.protected);
+        assert_eq!(sweep.removed_stale, 1);
+        assert!(!marker_path.exists());
+    }
+
+    #[test]
+    fn cross_host_marker_with_future_mtime_is_unknown_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker_path = read_marker_dir(dir.path(), "old").join("future-host.json");
+        let metadata = ReadMarkerMetadata {
+            pid: 123,
+            hostname: format!("other-{}", current_hostname()),
+            created_at_ms: 1_700_000_000_000,
+            nonce: None,
+        };
+        fs::create_dir_all(marker_path.parent().unwrap()).unwrap();
+        write_marker_file(&marker_path, &metadata).unwrap();
+
+        let now = 1_700_000_000_000;
+        // Windows sets a file's time only through a handle that may write.
+        let writable = || {
+            File::options()
+                .read(true)
+                .write(true)
+                .open(&marker_path)
+                .unwrap()
+        };
+        let file = writable();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(now + 60_000))
+            .unwrap();
+        assert_eq!(
+            marker_file_is_protected(file, now, &current_hostname(), &mut HashMap::new()).unwrap(),
+            MarkerProtection::Protected
+        );
+
+        let file = writable();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(now + 60_001))
+            .unwrap();
+        assert_eq!(
+            marker_file_is_protected(file, now, &current_hostname(), &mut HashMap::new()).unwrap(),
+            MarkerProtection::Stale,
+            "an mtime more than a minute in the future must not protect a cache"
+        );
+
+        let file = writable();
+        let far_ahead = SystemTime::now()
+            .checked_add(Duration::from_millis(READ_MARKER_CROSS_HOST_STALE_MS * 2))
+            .unwrap();
+        file.set_modified(far_ahead).unwrap();
+        let sweep = sweep_read_markers(dir.path(), "old");
         assert!(!sweep.protected);
         assert_eq!(sweep.removed_stale, 1);
         assert!(!marker_path.exists());

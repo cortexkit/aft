@@ -1,4 +1,4 @@
-import type { AftTransportPool, HostToolNames } from "@cortexkit/aft-bridge";
+import type { AftTransportPool, EditRegistration, HostToolNames } from "@cortexkit/aft-bridge";
 import type { PluginInput } from "@opencode-ai/plugin";
 import type { AftConfig } from "./config.js";
 
@@ -27,6 +27,12 @@ export interface PluginContext {
    * leaves AFT's own names.
    */
   hostToolNames?: HostToolNames;
+  /**
+   * The `edit` tool this project registered, sent on its requests so AFT reads
+   * its edits and tags its reads to match. Set by the OpenCode 2 runtime only,
+   * where projects with different edit settings share one process.
+   */
+  editRegistration?: EditRegistration;
   /** Absolute path to AFT's storage dir (e.g. ~/.local/share/opencode/storage/plugin/aft) */
   storageDir: string;
   /** Returns false when user and project config merge to `enabled: false` for this project. */

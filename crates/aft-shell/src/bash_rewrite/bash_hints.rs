@@ -18,7 +18,7 @@ pub fn split_reply_tail<'a>(output: &'a str, trailer: Option<&str>) -> (&'a str,
     }
     let before = output[..tail_start].trim_end_matches('\n');
     let last_line_start = before.rfind('\n').map_or(0, |index| index + 1);
-    if crate::list_surfaces::bash::is_foreground_task_line(&before[last_line_start..]) {
+    if aft_compress::bash_list_surface::is_foreground_task_line(&before[last_line_start..]) {
         tail_start = last_line_start;
     }
     (&output[..tail_start], &output[tail_start..])
@@ -40,11 +40,11 @@ pub fn is_terminal_native_reply(response: &crate::protocol::Response) -> bool {
 pub fn append_nudge(response: &mut crate::protocol::Response, nudge: &str) {
     let trailer = response
         .data
-        .get(crate::list_surfaces::bash::WIRE_KEY)
+        .get(aft_compress::bash_list_surface::WIRE_KEY)
         .and_then(|value| {
             serde_json::from_value::<crate::list_envelope::ListEnvelope>(value.clone()).ok()
         })
-        .map(|envelope| crate::list_surfaces::bash::envelope_trailer(&envelope));
+        .map(|envelope| aft_compress::bash_list_surface::envelope_trailer(&envelope));
     if let Some(text) = response.data["output"].as_str() {
         let (body, tail) = split_reply_tail(text, trailer.as_deref());
         let combined = format!(

@@ -521,6 +521,7 @@ fn copy_session_preserves_deep_undo_history_with_or_without_retry() {
             .snapshot("new-chat", &file, "next edit")
             .unwrap()
             .is_some());
+        target.record_post_mutation_states();
         assert_eq!(target.disk_history_count("new-chat", &file), target_depth);
         assert_eq!(source.disk_history_count("old-chat", &file), ENTRIES);
     }

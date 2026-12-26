@@ -118,16 +118,11 @@ mod linux {
             &self,
             enabled: bool,
             saved_max_runtime: Option<Duration>,
-            native_launcher: bool,
         ) -> Option<ScopePolicy> {
             #[cfg(target_os = "linux")]
             {
                 let daemon_mode = self.daemon_mode.load(Ordering::Acquire);
-                if daemon_mode && enabled && native_launcher {
-                    static LOGGED: std::sync::Once = std::sync::Once::new();
-                    LOGGED.call_once(|| crate::slog_info!("bash.linux_scope: native sandbox launcher cannot reach the user manager; spawning without a scope"));
-                }
-                if !daemon_mode || !enabled || native_launcher {
+                if !daemon_mode || !enabled {
                     return None;
                 }
                 Some(ScopePolicy {
@@ -138,7 +133,7 @@ mod linux {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (enabled, saved_max_runtime, native_launcher);
+                let _ = (enabled, saved_max_runtime);
                 None
             }
         }
@@ -1835,7 +1830,6 @@ mod unsupported {
             &self,
             _enabled: bool,
             _saved: Option<std::time::Duration>,
-            _native: bool,
         ) -> Option<ScopePolicy> {
             None
         }
@@ -2090,25 +2084,21 @@ mod tests {
         assert_eq!(scopes.max_runtime(), Duration::from_secs(86400));
         scopes.configure_runtime(false, Duration::from_secs(86400));
         assert!(
-            scopes.policy(true, None, false).is_none(),
+            scopes.policy(true, None).is_none(),
             "standalone acquired a task scope"
         );
         assert!(scopes
-            .policy(true, Some(Duration::from_secs(7200)), false)
+            .policy(true, Some(Duration::from_secs(7200)))
             .is_none());
         scopes.configure_runtime(true, Duration::from_secs(86400));
-        assert!(scopes.policy(true, None, false).is_some());
+        assert!(scopes.policy(true, None).is_some());
         assert_eq!(
             scopes
-                .policy(true, Some(Duration::from_secs(7200)), false)
+                .policy(true, Some(Duration::from_secs(7200)))
                 .unwrap()
                 .max_runtime,
             Duration::from_secs(7200)
         );
-        assert!(
-            scopes.policy(true, None, true).is_none(),
-            "native launcher must stay unscoped"
-        );
-        assert!(scopes.policy(false, None, false).is_none());
+        assert!(scopes.policy(false, None).is_none());
     }
 }

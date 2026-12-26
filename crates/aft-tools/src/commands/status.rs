@@ -253,26 +253,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "manual push snapshot timing with 200 registered projects"]
-    fn status_push_snapshot_time_with_200_projects() {
-        let (_dir, contexts) = registered_status_contexts(200);
-        let ctx = &contexts[0];
-        assert_eq!(ctx.app().try_memory_contexts().unwrap().len(), 200);
-        for _ in 0..5 {
-            std::hint::black_box(ctx.try_build_status_push_snapshot().unwrap());
-        }
-        let start = std::time::Instant::now();
-        for _ in 0..50 {
-            std::hint::black_box(ctx.try_build_status_push_snapshot().unwrap());
-        }
-        eprintln!(
-            "200 projects, 50 push snapshots: {:?} total, {:?}/push",
-            start.elapsed(),
-            start.elapsed() / 50
-        );
-    }
-
-    #[test]
     fn removal_status_reports_an_empty_storage_root_as_zero_state() {
         let storage = tempfile::tempdir().expect("create storage root");
         let request = RawRequest {

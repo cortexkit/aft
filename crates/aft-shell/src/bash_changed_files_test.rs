@@ -1,7 +1,35 @@
-use super::test_fixture::{event, git, repo, with_git_capture_budget};
+use super::test_fixture::{event, git, repo, with_git_capture_budget, FlushAnswer};
 use super::*;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use std::process::Command;
+
+/// The rules the engine passes to a journal, over the real watcher's filter.
+struct NativeRules<'a> {
+    root: &'a Path,
+    matcher: &'a crate::watcher_filter::SharedGitignore,
+}
+impl WatcherRules for NativeRules<'_> {
+    fn ignores(&self, path: &Path, is_dir: bool) -> bool {
+        crate::watcher_filter::watcher_path_is_ignored_by_matcher_with_kind(
+            self.matcher,
+            path,
+            self.root,
+            is_dir,
+        )
+    }
+    fn invalidates(&self, kind: &notify::EventKind) -> bool {
+        crate::watcher_filter::watcher_event_invalidates(kind)
+    }
+}
+
+/// The wait the engine passes to a capture, over the real flush marker.
+#[derive(Debug)]
+struct NativeFlush(Arc<crate::watcher_backend::flush::FlushControl>);
+impl WatcherFlush for NativeFlush {
+    fn wait(&self, root: &Path, deadline: Instant) -> bool {
+        self.0.wait(root, deadline)
+    }
+}
 
 fn filesystem_activity_lease() -> std::sync::MutexGuard<'static, ()> {
     // Keep quiet-project measurements separate from other large fixtures. The
@@ -25,7 +53,8 @@ fn capture_with_journal(
     // These tests check what the report says when git answers, not how fast
     // git starts; give the before-image capture an ample budget.
     let mut capture = with_git_capture_budget(Duration::from_secs(30), || {
-        Capture::begin(root.to_path_buf(), journal.clone(), mode, true)
+        let flush = Arc::new(FlushAnswer(true));
+        Capture::begin(root.to_path_buf(), journal.clone(), mode, true, flush)
     });
     if mode == BashChangedFiles::Diff {
         let config = crate::config::Config::default();
@@ -447,51 +476,6 @@ fn bash_changed_files_expired_git_capture_budget_starts_no_process() {
 }
 
 #[test]
-#[ignore = "manual 50k-file latency measurement; run cargo test -p agent-file-tools --lib -- bash_changed_files_50k_fixture_start_latency --ignored --nocapture --test-threads=1"]
-fn bash_changed_files_50k_fixture_start_latency() {
-    let _activity = filesystem_activity_lease();
-    let fixture_start = Instant::now();
-    let root = repo();
-    let many = root.path().join("many");
-    std::fs::create_dir(&many).unwrap();
-    for i in 0..50_000 {
-        std::fs::write(many.join(format!("file-{i}")), "fixture\n").unwrap();
-    }
-    git(root.path(), &["add", "."]);
-    git(root.path(), &["commit", "-qm", "50k files"]);
-    let fixture_elapsed = fixture_start.elapsed();
-    let start = Instant::now();
-    let (_, list) = capture(root.path(), BashChangedFiles::List);
-    let list_elapsed = start.elapsed();
-    let start = Instant::now();
-    let (_, diff) = capture(root.path(), BashChangedFiles::Diff);
-    let diff_elapsed = start.elapsed();
-    eprintln!("bash changed-files 50k fixture: fixture_build={fixture_elapsed:?}, list_start={list_elapsed:?}, git_capture_start={diff_elapsed:?}, git_available={}", diff.git.is_some());
-    assert!(list.git.is_none());
-}
-
-#[test]
-#[ignore = "manual tiny-repo Git startup measurement; run cargo test -p agent-file-tools --lib -- bash_changed_files_small_repo_git_capture_latency --ignored --nocapture --test-threads=1"]
-fn bash_changed_files_small_repo_git_capture_latency() {
-    let root = repo();
-    let mut times = Vec::new();
-    let mut captured = 0;
-    for _ in 0..10 {
-        let start = Instant::now();
-        captured += usize::from(GitStart::read(root.path()).is_some());
-        times.push(start.elapsed().as_secs_f64() * 1000.0);
-    }
-    eprintln!(
-        "tiny Git capture os={} samples={} captured={} mean_ms={:.3} max_ms={:.3}",
-        std::env::consts::OS,
-        times.len(),
-        captured,
-        times.iter().sum::<f64>() / times.len() as f64,
-        times.iter().copied().fold(0.0_f64, f64::max),
-    );
-}
-
-#[test]
 fn bash_changed_files_sealed_window_excludes_later_events_and_overflow() {
     let root = tempfile::tempdir().unwrap();
     let (journal, capture) = capture(root.path(), BashChangedFiles::List);
@@ -602,7 +586,13 @@ impl NativeWatcher {
                     if event.need_rescan() {
                         observed_journal.gap();
                     }
-                    observed_journal.event_for_root(&event, &observed_root, &observed_matcher);
+                    observed_journal.event_for_root(
+                        &event,
+                        &NativeRules {
+                            root: &observed_root,
+                            matcher: &observed_matcher,
+                        },
+                    );
                 }
             }
         });
@@ -620,14 +610,13 @@ impl NativeWatcher {
         }
     }
     fn capture(&self) -> Arc<Capture> {
-        let mut capture = Capture::begin(
+        Capture::begin(
             self.root.clone(),
             self.journal.clone(),
             BashChangedFiles::List,
             true,
-        );
-        Arc::get_mut(&mut capture).unwrap().flush = Some(self.counters.bash_flush.clone());
-        capture
+            Arc::new(NativeFlush(self.counters.bash_flush.clone())),
+        )
     }
     fn ready(&self) {
         // Quiet-project measurements begin after the native service has
@@ -702,9 +691,7 @@ fn bash_changed_files_production_marker_budget_reports_missing_ack() {
     let capture = Arc::get_mut(&mut capture).unwrap();
     // Nothing observes the marker, but a change already in the journal should
     // still appear in the report alongside the incomplete notice.
-    capture.flush = Some(Arc::new(
-        crate::watcher_backend::flush::FlushControl::default(),
-    ));
+    capture.flush = Arc::new(NativeFlush(Arc::default()));
     std::fs::write(root.path().join("observed.txt"), "contents").unwrap();
     event(
         &journal,
@@ -764,7 +751,7 @@ fn bash_changed_files_flush_timeout_and_remaining_call_budget() {
     let root = tempfile::tempdir().unwrap();
     let (journal, mut capture) = capture(root.path(), BashChangedFiles::List);
     let flush = Arc::new(crate::watcher_backend::flush::FlushControl::default());
-    Arc::get_mut(&mut capture).unwrap().flush = Some(flush.clone());
+    Arc::get_mut(&mut capture).unwrap().flush = Arc::new(NativeFlush(flush.clone()));
     let _budget = capture.budget(Some(Instant::now() + Duration::from_millis(20)));
     event(
         &journal,
@@ -899,8 +886,16 @@ fn bash_changed_files_flush_markers_are_excluded_from_project_walks() {
     for name in [".aft-flush-123-1", ".aft-flush-not-private", "visible.rs"] {
         std::fs::write(root.path().join(name), "pub const VALUE: usize = 1;\n").unwrap();
     }
+    // Folder form of both marker kinds, even with content inside: never walked.
+    let flush_folder = root.path().join(".aft-flush-123-2");
+    std::fs::create_dir(&flush_folder).unwrap();
+    std::fs::write(flush_folder.join("inside.rs"), b"pub fn hidden() {}\n").unwrap();
+    let cookie_folder = root.path().join(".aft-cookie-123-nonce");
+    std::fs::create_dir(&cookie_folder).unwrap();
     let marker = root.path().join(".aft-flush-123-1");
     assert!(crate::project_content::is_excluded(&marker));
+    assert!(crate::project_content::is_excluded(&flush_folder));
+    assert!(crate::project_content::is_excluded(&cookie_folder));
     assert!(!crate::project_content::is_excluded(
         &root.path().join(".aft-flush-not-private")
     ));
@@ -910,6 +905,9 @@ fn bash_changed_files_flush_markers_are_excluded_from_project_walks() {
         .map(|entry| entry.path().to_path_buf())
         .collect::<Vec<_>>();
     assert!(!paths.contains(&marker));
+    assert!(!paths
+        .iter()
+        .any(|p| p.starts_with(&flush_folder) || p.starts_with(&cookie_folder)));
     assert!(paths.contains(&root.path().join("visible.rs")));
 }
 
@@ -1369,6 +1367,29 @@ fn bash_changed_files_diff_never_reads_swapped_ancestor_git_hook() {
         .expect("path remains listed");
     assert!(file.diff.is_none(), "unsafe read produced a diff: {file:?}");
     assert_eq!(file.reason.as_deref(), Some(NOT_SHOWN));
+}
+
+/// A command gives a file of a closed folder a second name in the project.
+#[test]
+fn bash_changed_files_diff_leaves_out_a_second_name_of_a_closed_file() {
+    let root = repo();
+    let closed = tempfile::tempdir().unwrap();
+    let folder = closed.path().canonicalize().unwrap();
+    std::fs::write(folder.join("secret"), "CLOSED_MUST_NOT_APPEAR\n").unwrap();
+    aft_base::opened_floor::register([folder.clone()], []);
+    let (journal, capture) = capture(root.path(), BashChangedFiles::Diff);
+    std::fs::hard_link(folder.join("secret"), root.path().join("second.txt")).unwrap();
+    std::fs::write(root.path().join("plain.txt"), "SHOWN\n").unwrap();
+    for name in ["second.txt", "plain.txt"] {
+        let kind = notify::EventKind::Create(CreateKind::File);
+        event(&journal, root.path(), name, kind);
+    }
+    let report = capture.finish();
+    let text = serde_json::to_string(report).unwrap();
+    assert!(text.contains("SHOWN"), "{text}");
+    assert!(!text.contains("CLOSED_MUST_NOT_APPEAR"), "{text}");
+    let second = report.files.iter().find(|file| file.path == "second.txt");
+    assert_eq!(second.unwrap().reason.as_deref(), Some(NOT_SHOWN));
 }
 
 #[cfg(unix)]

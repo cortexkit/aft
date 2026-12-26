@@ -39,8 +39,9 @@ pub struct GithubDocument {
     pub review_decision: Option<String>,
     /// Timeline events selected from GitHub's issue timeline endpoint.
     pub timeline: Vec<GithubTimelineEvent>,
-    /// Set to the fetch ceiling when the timeline fetch stopped there; events
-    /// after the last whole page that arrived are missing.
+    /// The timeline request failed or its output could not be read.
+    pub timeline_unavailable: bool,
+    /// Set to the fetch ceiling when the timeline fetch stopped there.
     pub timeline_cut_at_bytes: Option<usize>,
     /// Set to the number of reviews fetched when later review pages, and the
     /// inline comments on those reviews, were not fetched.
@@ -51,7 +52,9 @@ impl GithubDocument {
     /// True when the fetch left out part of the resource, which the rendered
     /// document names. A read of such a document is never complete.
     pub fn has_fetch_gap(&self) -> bool {
-        self.timeline_cut_at_bytes.is_some() || self.review_pages_cut_after.is_some()
+        self.timeline_unavailable
+            || self.timeline_cut_at_bytes.is_some()
+            || self.review_pages_cut_after.is_some()
     }
 }
 

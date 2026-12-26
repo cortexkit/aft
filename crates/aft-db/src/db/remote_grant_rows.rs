@@ -226,6 +226,20 @@ pub fn revoke_through(
     id: &str,
     requested_at_ms: Option<i64>,
 ) -> rusqlite::Result<super::access_grant_rows::Revoke<()>> {
+    revoke_through_at(
+        conn,
+        id,
+        requested_at_ms,
+        super::access_grant_rows::now_ms(),
+    )
+}
+
+pub(super) fn revoke_through_at(
+    conn: &Connection,
+    id: &str,
+    requested_at_ms: Option<i64>,
+    now_ms: i64,
+) -> rusqlite::Result<super::access_grant_rows::Revoke<()>> {
     if !id.starts_with("aftrg_") || !present(conn)? {
         return Ok(super::access_grant_rows::Revoke::NotFound);
     }
@@ -239,7 +253,7 @@ pub fn revoke_through(
     } else {
         None
     };
-    super::access_grant_rows::revoke_through(timestamp, requested_at_ms, || {
+    super::access_grant_rows::revoke_through_at(timestamp, requested_at_ms, now_ms, || {
         conn.execute("DELETE FROM remote_folder_grants WHERE id=?1", [id])
             .map(|count| count != 0)
     })

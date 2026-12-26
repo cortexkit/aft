@@ -87,3 +87,43 @@ fn a_terminal_screen_and_a_restarted_daemon_show_the_same_refusal() {
         "a command without the rule"
     );
 }
+
+#[test]
+fn saved_key_write_notice_is_saved_and_shown_once_for_a_refused_write() {
+    const LINE: &str = "This command names a saved key, so it ran in a closed sandbox that may write in fewer places than other commands: mainly the project's folder and its own temporary folder.";
+    for (confined, code, output, expected) in [
+        (true, 1, "touch: /outside/file: Permission denied\n", true),
+        (
+            true,
+            1,
+            "ssh: connect to host host.test port 22: Permission denied\n",
+            false,
+        ),
+        (true, 0, "touch: /outside/file: Permission denied\n", false),
+        (false, 1, "touch: /outside/file: Permission denied\n", false),
+    ] {
+        let registry = BgTaskRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let task = lifecycle_running_fixture(&registry, &dir);
+        std::fs::write(&task.paths.stderr, output).unwrap();
+        {
+            let mut state = task.lock_state().unwrap();
+            state.metadata.sandbox_confines_saved_keys = confined;
+            state.metadata.notify_on_completion = true;
+            write_task(&task.paths.json, &state.metadata).unwrap();
+        }
+        registry
+            .finalize_from_marker(&task, ExitMarker::Code(code), None)
+            .unwrap();
+        let completion = registry.completion_snapshot_for_task(&task).unwrap();
+        assert_eq!(
+            completion.output_preview.matches(LINE).count(),
+            usize::from(expected)
+        );
+        assert_eq!(
+            read_task(&task.paths.json).unwrap().saved_key_write_refused,
+            expected
+        );
+        assert_eq!(task.snapshot(0).saved_key_write_refused, expected);
+    }
+}

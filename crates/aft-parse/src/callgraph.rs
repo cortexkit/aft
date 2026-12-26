@@ -24,7 +24,9 @@ mod live_cache;
 use live_cache::LiveCache;
 mod macro_body;
 mod parameters;
-pub use parameters::{extract_parameters, parameter_list, ParameterList};
+pub use parameters::{
+    extract_parameters, parameter_list, parameters_continue_below, ParameterList,
+};
 #[cfg(test)]
 mod macro_body_tests;
 

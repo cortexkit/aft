@@ -139,6 +139,7 @@ fn watchdog_cost_idle_cleanup_does_not_lock_retained_history() {
 fn metadata_persistence_running_task(storage: &Path, registry: &BgTaskRegistry) -> Arc<BgTask> {
     let (mut metadata, paths) = fixture(storage, "metadata-persistence", false, 0);
     metadata.status = BgTaskStatus::Running;
+    metadata.restart_time_used();
     metadata.mode = BgMode::Pty;
     metadata.finished_at = None;
     metadata.duration_ms = None;
@@ -818,19 +819,125 @@ fn metadata_persistence_equal_terminal_retry_clears_dirty_without_replacement() 
     assert_eq!(work_counts::get().renames, 0);
 }
 
+/// Tasks kept in the store while a test checks what one sweep pass looks at.
+/// Three passes can't cover them, so a pass that scanned the whole store would
+/// go over every limit below. More tasks only make the fixture slower: each one
+/// costs tens of milliseconds of file work on Windows.
+const RETAINED_HISTORY: usize = 400;
+
+#[test]
+fn clock_pass_command_gc_keeps_sweeping_after_one_record_write_fails() {
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let day = Duration::from_secs(86_400);
+    let now = SystemTime::UNIX_EPOCH + 100 * day;
+    let paths = [
+        fixture(storage.path(), "commands", false, 8).1,
+        fixture(storage.path(), "commands", false, 8).1,
+    ];
+    for path in &paths {
+        rewrite_fixture(path, |task| task.finished_at = Some(90 * 86_400_000));
+        filetime::set_file_mtime(
+            &path.json,
+            filetime::FileTime::from_system_time(now - 10 * day),
+        )
+        .unwrap();
+    }
+    BgTaskRegistry::fail_next_gc_task_write_for_test();
+    let (result, lines) = crate::logging::capture_log_lines(|| {
+        registry.gc_persisted_with_clock(storage.path(), || now, true)
+    });
+    let error = result.unwrap_err();
+    assert!(error.contains("test task record could not be written"));
+    assert_eq!(
+        gc_health(storage.path()).last_error.as_deref(),
+        Some(error.as_str())
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("WARN commands maintenance failed:"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        paths.iter().filter(|path| path.json.exists()).count(),
+        1,
+        "the other command should have been removed"
+    );
+    assert_eq!(
+        registry
+            .gc_persisted_with_clock(storage.path(), || now, true)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn clock_pass_quarantine_uses_the_set_aside_time_and_dates_an_entry_without_one() {
+    use super::super::persistence::quarantine_names_at;
+    let storage = tempfile::tempdir().unwrap();
+    let task_session = session_tasks_dir(storage.path(), "quarantine");
+    fs::create_dir_all(&task_session).unwrap();
+    let set_aside = SystemTime::UNIX_EPOCH + Duration::from_secs(100 * 86_400);
+    let day = Duration::from_secs(86_400);
+    let directory = crate::pinned_dir::PinnedDir::open(&task_session).unwrap();
+    for (name, at) in [("old", set_aside), ("future", set_aside + 60 * day)] {
+        let file = fs::File::create(task_session.join(name)).unwrap();
+        file.set_modified(set_aside - 60 * day).unwrap();
+        drop(file);
+        quarantine_names_at(
+            storage.path(),
+            &task_session,
+            &directory,
+            vec![name.into()],
+            "invalid",
+            at,
+        )
+        .unwrap();
+    }
+    let quarantine = storage
+        .path()
+        .join("bash-tasks-quarantine")
+        .join(task_session.file_name().unwrap());
+    fs::write(quarantine.join("unknown-age"), "unknown").unwrap();
+    let registry = BgTaskRegistry::default();
+    let pass = |now| {
+        registry
+            .gc_persisted_with_clock(storage.path(), || now, true)
+            .unwrap()
+    };
+    let count = || fs::read_dir(&quarantine).unwrap().count();
+    pass(set_aside);
+    assert_eq!(count(), 3);
+    assert!(
+        !quarantine.join("unknown-age").exists(),
+        "it has a date now"
+    );
+    pass(set_aside + 31 * day);
+    assert_eq!(count(), 3, "a large forward jump skips this deletion pass");
+    pass(set_aside + 31 * day);
+    assert_eq!(count(), 1);
+    assert!(fs::read_dir(&quarantine).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("future.")));
+}
+
 #[test]
 fn watchdog_cost_persisted_gc_selects_newly_eligible_history() {
     let storage = tempfile::tempdir().unwrap();
     let registry = BgTaskRegistry::default();
     let mut paths = Vec::new();
-    for _ in 0..4_000 {
+    for _ in 0..RETAINED_HISTORY {
         paths.push(fixture(storage.path(), "session", false, 2).1);
     }
     work_counts::reset();
     let start = Instant::now();
     registry.maybe_gc_persisted(storage.path()).unwrap();
     eprintln!(
-        "4000-task cold invocation: {:?}, {:?}",
+        "{RETAINED_HISTORY}-task cold invocation: {:?}, {:?}",
         start.elapsed(),
         work_counts::get()
     );
@@ -839,17 +946,17 @@ fn watchdog_cost_persisted_gc_selects_newly_eligible_history() {
     let start = Instant::now();
     registry.maybe_gc_persisted(storage.path()).unwrap();
     eprintln!(
-        "4000-task warm invocation: {:?}, {:?}",
+        "{RETAINED_HISTORY}-task warm invocation: {:?}, {:?}",
         start.elapsed(),
         work_counts::get()
     );
-    for path in paths.iter().step_by(397).take(10) {
+    for path in paths.iter().step_by(RETAINED_HISTORY / 10).take(10) {
         rewrite_fixture(path, |metadata| metadata.completion_delivered = true);
     }
     work_counts::reset();
     let deleted = registry.maybe_gc_persisted(storage.path()).unwrap();
     let counts = work_counts::get();
-    eprintln!("4000 tasks / 10 newly eligible: deleted={deleted}, {counts:?}");
+    eprintln!("{RETAINED_HISTORY} tasks / 10 newly eligible: deleted={deleted}, {counts:?}");
     assert_eq!(
         deleted, 10,
         "newly eligible tasks waited behind unrelated history"
@@ -948,7 +1055,7 @@ fn persisted_gc_expiration_work(task_count: usize) -> work_counts::Counts {
 #[test]
 fn watchdog_cost_persisted_gc_deadlines_bypass_paced_validation() {
     let control = persisted_gc_expiration_work(10);
-    let history = persisted_gc_expiration_work(4_000);
+    let history = persisted_gc_expiration_work(RETAINED_HISTORY);
     // Windows bundle removal performs more identity checks than Unix. Measure
     // the deadline gate separately, then compare the same ten expirations with
     // and without retained history instead of assuming a platform's stat cost.
@@ -1142,7 +1249,7 @@ fn persisted_gc_retires_stale_delivered_pipe_launches_but_not_ambiguous_starts()
 #[test]
 fn watchdog_cost_persisted_gc_many_roots_share_one_store_sweep() {
     let storage = tempfile::tempdir().unwrap();
-    for _ in 0..4_000 {
+    for _ in 0..RETAINED_HISTORY {
         fixture(storage.path(), "session", false, 2);
     }
     let registries: Vec<_> = (0..170).map(|_| BgTaskRegistry::default()).collect();
@@ -1163,7 +1270,7 @@ fn watchdog_cost_persisted_gc_many_roots_share_one_store_sweep() {
         .map(|registry| registry.inner.persisted_gc_runs.load(Ordering::SeqCst))
         .sum();
     eprintln!(
-        "170 roots / one 4000-task store: {runs} sweeps in {:?}",
+        "170 roots / one {RETAINED_HISTORY}-task store: {runs} sweeps in {:?}",
         start.elapsed()
     );
     assert_eq!(runs, 1, "project roots multiplied shared-store work");
@@ -1510,7 +1617,17 @@ fn watchdog_cost_undelivered_retention_collects_old_results_regardless_of_paths(
     rewrite_fixture(&root_live, |metadata| {
         metadata.project_root = Some(storage.path().to_path_buf());
     });
-    registry.maybe_gc_persisted(storage.path()).unwrap();
+    let wall = SystemTime::now();
+    registry
+        .gc_persisted_with_awake_clock(storage.path(), || wall, true, Duration::ZERO)
+        .unwrap();
+    assert!(
+        abandoned.json.exists() && workdir_live.json.exists() && root_live.json.exists(),
+        "AFT just started; even old results still need a chance for their sessions to bind"
+    );
+    registry
+        .gc_persisted_with_clock(storage.path(), || wall, true)
+        .unwrap();
     assert!(
         !abandoned.json.exists(),
         "deleted-worktree completion retained forever"
@@ -1543,7 +1660,9 @@ fn watchdog_cost_undelivered_retention_is_logged_only_when_nonzero() {
 
     let (_, abandoned) = fixture(storage.path(), "session", false, 8);
     let (_, lines) = crate::logging::capture_log_lines(|| {
-        registry.maybe_gc_persisted(storage.path()).unwrap();
+        registry
+            .gc_persisted_with_clock(storage.path(), SystemTime::now, true)
+            .unwrap();
     });
     assert!(!abandoned.json.exists());
     assert!(
@@ -1812,7 +1931,11 @@ fn watchdog_cost_gc_recovers_unobserved_exit_in_an_unloaded_worktree() {
     let old = filetime::FileTime::from_unix_time((unix_millis() / 1000) as i64 - 8 * 24 * 3600, 0);
     filetime::set_file_mtime(&paths.exit, old).unwrap();
     filetime::set_file_mtime(&paths.json, old).unwrap();
-    registry.maybe_gc_persisted(storage.path()).unwrap();
+    // Nobody was told of the end, so the record stays until the computer has
+    // been awake long enough for somebody to come back.
+    registry
+        .gc_persisted_with_clock(storage.path(), SystemTime::now, true)
+        .unwrap();
     assert!(
         !paths.json.exists(),
         "a dead task with an exit marker stayed running forever"
@@ -2161,98 +2284,6 @@ fn watchdog_cost_exit_marker_poll_rereads_replaced_marker() {
     );
 }
 
-/// Per-tick cost of the watchdog's exit-marker check for N running tasks,
-/// before (one full `read_exit_marker` per task, as `poll_task` did) and after
-/// (`poll_task` with the probe). Prints read syscalls and bytes from
-/// `/proc/self/io`, thread CPU time, and the module's own open/read counters.
-/// Run with `--ignored --nocapture --test-threads=1` so no other test shares
-/// the process-wide `/proc/self/io` counters.
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "measurement: prints per-tick exit-marker poll cost"]
-fn watchdog_cost_exit_marker_poll_measurement() {
-    fn proc_io() -> (u64, u64) {
-        let text = fs::read_to_string("/proc/self/io").unwrap();
-        let field = |name: &str| {
-            text.lines()
-                .find_map(|line| line.strip_prefix(name))
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .unwrap()
-        };
-        (field("syscr:"), field("rchar:"))
-    }
-    fn thread_cpu_micros() -> u64 {
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) },
-            0
-        );
-        let micros = |time: libc::timeval| time.tv_sec as u64 * 1_000_000 + time.tv_usec as u64;
-        micros(usage.ru_utime) + micros(usage.ru_stime)
-    }
-    fn measure(ticks: usize, mut tick: impl FnMut()) -> String {
-        tick();
-        work_counts::reset();
-        let (syscalls, bytes) = proc_io();
-        let cpu = thread_cpu_micros();
-        for _ in 0..ticks {
-            tick();
-        }
-        let cpu = thread_cpu_micros() - cpu;
-        let (syscalls_after, bytes_after) = proc_io();
-        let counts = work_counts::get();
-        let per = |value: u64| value as f64 / ticks as f64;
-        format!(
-            "read syscalls/tick={:.0} bytes read/tick={:.0} cpu/tick={:.0}us opens/tick={:.0} metadata reads/tick={:.0} marker reads/tick={:.0} stats/tick={:.0}",
-            per(syscalls_after - syscalls),
-            per(bytes_after - bytes),
-            per(cpu),
-            per(counts.opens as u64),
-            per(counts.metadata_reads as u64),
-            per(counts.marker_reads as u64),
-            per(counts.stats as u64),
-        )
-    }
-    const TICKS: usize = 20;
-    for count in [10usize, 100, 500] {
-        let storage = tempfile::tempdir().unwrap();
-        let registry = BgTaskRegistry::default();
-        let mut tasks = Vec::new();
-        for _ in 0..count {
-            // A PTY task restored after a restart has no runtime handle, so
-            // every tick reaches the marker check (as every task does on
-            // Windows). Its recorded child is this live test process.
-            let (mut metadata, paths) = fixture(storage.path(), "session", false, 0);
-            metadata.mode = BgMode::Pty;
-            metadata.mark_running(std::process::id(), std::process::id() as i32);
-            metadata.finished_at = None;
-            metadata.duration_ms = None;
-            write_task_at(
-                &resolve_task_layout(&paths.session_dir, &paths.task_id).unwrap(),
-                &metadata,
-            )
-            .unwrap();
-            registry
-                .insert_rehydrated_task(metadata, paths.clone(), true)
-                .unwrap();
-            tasks.push(registry.task(&paths.task_id).unwrap());
-        }
-        let before = measure(TICKS, || {
-            for task in &tasks {
-                assert_eq!(read_exit_marker(&task.paths).unwrap(), None);
-            }
-        });
-        let after = measure(TICKS, || {
-            for task in &tasks {
-                registry.poll_task(task).unwrap();
-            }
-        });
-        assert!(tasks.iter().all(|task| task.is_running()));
-        eprintln!("{count} running tasks, before: {before}");
-        eprintln!("{count} running tasks, after:  {after}");
-    }
-}
-
 /// Measure the current watchdog path, including terminal candidates retained
 /// for a live process group. Trace the BEGIN/END windows with strace to exclude
 /// fixture creation from syscall counts. Run alone with --ignored --nocapture
@@ -2331,81 +2362,6 @@ fn watchdog_cost_retained_terminal_poll_measurement() {
             }
         }
     }
-}
-
-/// Run alone with --ignored --nocapture --test-threads=1. Measure calling-thread
-/// CPU for one minute's timer work: 120 watchdog passes, one finished-task
-/// cleanup, and one persisted GC pass. Setup and final store teardown are excluded.
-#[cfg(unix)]
-#[test]
-#[ignore = "measurement: 20,000 finished bundles and 20 running tasks"]
-fn watchdog_cost_large_store_maintenance_measurement() {
-    fn cpu_us() -> u64 {
-        let mut time: libc::timespec = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) },
-            0
-        );
-        time.tv_sec as u64 * 1_000_000 + time.tv_nsec as u64 / 1_000
-    }
-    let base = tempfile::tempdir().unwrap();
-    let storage = base.path().join("opencode");
-    fs::create_dir(&storage).unwrap();
-    let (registry, db, _) = tests::registry_with_db_and_frames(base.path());
-    for index in 0..20_000 {
-        let (metadata, paths) = fixture(&storage, "history", true, 2);
-        crate::db::bash_tasks::upsert_bash_task(
-            &db.lock().unwrap(),
-            &metadata.to_bash_task_row("opencode", &paths).unwrap(),
-        )
-        .unwrap();
-        registry
-            .insert_rehydrated_task(metadata, paths, true)
-            .unwrap();
-        if index % 2_000 == 0 {
-            eprintln!("seeded {index}/20000 finished bundles");
-        }
-    }
-    for _ in 0..20 {
-        let (mut metadata, paths) = fixture(&storage, "running", false, 0);
-        metadata.mode = BgMode::Pty;
-        metadata.mark_running(std::process::id(), unsafe { libc::getpgrp() });
-        metadata.finished_at = None;
-        metadata.duration_ms = None;
-        write_task_at(
-            &resolve_task_layout(&paths.session_dir, &paths.task_id).unwrap(),
-            &metadata,
-        )
-        .unwrap();
-        registry
-            .insert_rehydrated_task(metadata, paths, true)
-            .unwrap();
-    }
-    assert_eq!(registry.running_tasks().len(), 20);
-    let mut awaiting = HashMap::new();
-    let start = cpu_us();
-    for _ in 0..120 {
-        super::super::watchdog::run_pass(&registry, WatchdogPassCause::Tick, &mut awaiting);
-    }
-    eprintln!("MAINTENANCE watchdog cpu_us/min={}", cpu_us() - start);
-    let start = cpu_us();
-    // Do not age out the registry history: this isolates periodic bookkeeping.
-    registry.cleanup_finished(Duration::from_secs(365 * 24 * 60 * 60));
-    eprintln!(
-        "MAINTENANCE aft-bash-cleanup cpu_us/min={}",
-        cpu_us() - start
-    );
-    work_counts::reset();
-    let start = cpu_us();
-    let removed = registry.maybe_gc_persisted(&storage).unwrap();
-    eprintln!(
-        "MAINTENANCE aft-bash-task-gc cpu_us/min={} removed={} counts={:?}",
-        cpu_us() - start,
-        removed,
-        work_counts::get()
-    );
-    // These fixtures use the harness PID for read-only liveness checks only.
-    registry.detach();
 }
 
 /// One scheduled minute has one cleanup pass. Measure that pass's calling-thread

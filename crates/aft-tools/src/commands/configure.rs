@@ -2016,20 +2016,37 @@ impl Drop for CacheKeyResolveProfile<'_> {
     }
 }
 
+/// What configure learned about the `edit` tool the host registered.
+#[derive(Clone, Copy)]
+enum EditSlotReport {
+    /// One registration serves the whole host process, and this is its answer.
+    Survives(bool),
+    /// The host has a registration layer but did not report it.
+    Missing,
+    /// The host has one registration per open project, and each request
+    /// carries its own. Configure runs for whichever session calls first, so
+    /// it has nothing to register or to warn about.
+    PerRequest,
+}
+
 fn register_hashline_for_configure(
     ctx: &AppContext,
     root: &Path,
     session: &str,
     configured_enabled: bool,
     read_slot_survives: bool,
-    edit_slot_survives: Option<bool>,
+    edit_slot: EditSlotReport,
     warnings: &mut Vec<Value>,
 ) {
-    let Some(edit_slot_survives) = edit_slot_survives else {
-        if configured_enabled {
-            warnings.push(hashline_downgrade_warning());
+    let edit_slot_survives = match edit_slot {
+        EditSlotReport::Survives(survives) => survives,
+        EditSlotReport::Missing => {
+            if configured_enabled {
+                warnings.push(hashline_downgrade_warning());
+            }
+            return;
         }
-        return;
+        EditSlotReport::PerRequest => return,
     };
     let registration = ctx.hashline_bindings().register(
         root,
@@ -2432,6 +2449,17 @@ fn handle_configure_inner(
             "message": notice,
         }));
     }
+    if let Some(notice) = bind_config
+        .as_ref()
+        .and_then(|snapshot| snapshot.ignored_legacy_notice())
+    {
+        configure_warnings.push(json!({
+            "kind": "legacy_project_config_ignored",
+            "tier": "project",
+            "hint": notice,
+            "message": notice,
+        }));
+    }
 
     // The resolver drops project-tier semantic.base_url; users may point their
     // own embedding configuration at a local, LAN, or remote server.
@@ -2444,8 +2472,13 @@ fn handle_configure_inner(
     // disabled list (registration only). The plugin-sent flag of the same name
     // is still accepted for older plugins but no longer trusted.
     let _legacy_aft_search_registered = params.get("aft_search_registered");
-    let edit_slot_survives = match params.get("edit_slot_survives") {
-        Some(Value::Bool(value)) => Some(*value),
+    let edit_slot = match params.get("edit_slot_survives") {
+        _ if params.get(aft_base::edit_registration::EDIT_REGISTRATION_PER_REQUEST)
+            == Some(&Value::Bool(true)) =>
+        {
+            EditSlotReport::PerRequest
+        }
+        Some(Value::Bool(value)) => EditSlotReport::Survives(*value),
         Some(_) => {
             return Response::error(
                 &req.id,
@@ -2455,8 +2488,8 @@ fn handle_configure_inner(
         }
         // OpenCode and Pi have a host pruning/schema layer, so absence means
         // no plugin registration. Direct harnesses have no such layer.
-        None if matches!(harness, Harness::Opencode | Harness::Pi) => None,
-        None => Some(true),
+        None if matches!(harness, Harness::Opencode | Harness::Pi) => EditSlotReport::Missing,
+        None => EditSlotReport::Survives(true),
     };
     if let Some(v) = params.get("bash_permissions").and_then(|v| v.as_bool()) {
         next_config.bash_permissions = v;
@@ -2648,7 +2681,7 @@ fn handle_configure_inner(
                 req.session(),
                 next_config.hashline_enabled,
                 next_config.read_slot_survives(),
-                edit_slot_survives,
+                edit_slot,
                 &mut configure_warnings,
             );
             if !session_already_bound || repair_artifacts {
@@ -2858,7 +2891,7 @@ fn handle_configure_inner(
             req.session(),
             next_config.hashline_enabled,
             next_config.read_slot_survives(),
-            edit_slot_survives,
+            edit_slot,
             &mut configure_warnings,
         );
         let first_session_bind = ctx.note_configure_session_binding(
@@ -3134,7 +3167,7 @@ fn handle_configure_inner(
         req.session(),
         next_config.hashline_enabled,
         next_config.read_slot_survives(),
-        edit_slot_survives,
+        edit_slot,
         &mut configure_warnings,
     );
     ctx.begin_configure_ack_step("log_root");
@@ -3614,16 +3647,44 @@ pub(crate) fn open_database_runtime(
     floor_phases.registry_gate = gate_started.elapsed();
     let floor_check = floor_started.elapsed();
     if let Err(refusal) = gate {
+        let supported = crate::db::CURRENT_SCHEMA_VERSION;
+        // The floor can win the gate even when the file itself is newer.
+        // Only the observed database version warrants the upgrade advice.
+        let newer_schema = schema
+            .as_ref()
+            .ok()
+            .and_then(|(version, _)| *version)
+            .filter(|version| *version > supported);
+        let reason = match newer_schema {
+            Some(db_version)
+                if refusal.source != crate::persisted_format::RefusalSource::Artifact =>
+            {
+                let schema_error = crate::db::OpenError::DowngradeRefused {
+                    db_version,
+                    supported,
+                };
+                format!("{refusal}; {schema_error}")
+            }
+            _ => refusal.to_string(),
+        };
         let published = ctx.publish_database_open(epoch, |slot| {
             slot.ready_for = None;
             // Keep any process-shared handle: other roots may still own its
             // pools, and evicting it would let a retry open a second descriptor.
             ctx.backup().lock().clear_db_pool();
             ctx.bash_background().clear_db_pool();
-            ctx.finish_database_runtime_error(refusal.to_string(), false);
+            if let Some(db_version) = newer_schema {
+                ctx.finish_database_runtime_schema_refusal(
+                    reason.clone(),
+                    u64::from(db_version),
+                    supported,
+                );
+            } else {
+                ctx.finish_database_runtime_error(reason.clone(), false);
+            }
         });
         if published {
-            slog_warn!("aft.db not opened: {refusal} — tools refused with database_unavailable");
+            slog_warn!("aft.db not opened: {reason} — tools refused with database_unavailable");
         }
         return DatabaseOpenReport {
             floor_check,
@@ -3631,7 +3692,7 @@ pub(crate) fn open_database_runtime(
             open: Duration::ZERO,
             reused_handle: false,
             outcome: if published {
-                DatabaseOpenOutcome::Refused(refusal.to_string())
+                DatabaseOpenOutcome::Refused(reason)
             } else {
                 DatabaseOpenOutcome::Superseded
             },
@@ -3673,7 +3734,19 @@ pub(crate) fn open_database_runtime(
                 slot.ready_for = None;
                 ctx.backup().lock().clear_db_pool();
                 ctx.bash_background().clear_db_pool();
-                ctx.finish_database_runtime_error(message.clone(), err.is_busy());
+                if let crate::db::OpenError::DowngradeRefused {
+                    db_version,
+                    supported,
+                } = &err
+                {
+                    ctx.finish_database_runtime_schema_refusal(
+                        message.clone(),
+                        u64::from(*db_version),
+                        *supported,
+                    );
+                } else {
+                    ctx.finish_database_runtime_error(message.clone(), err.is_busy());
+                }
             });
             if published {
                 slog_warn!(
@@ -3993,6 +4066,15 @@ pub fn drain_deferred_configure_maintenance(ctx: &AppContext) {
 /// `true`. The caller requeues the drain; it resumes where it stopped once the
 /// writer has run.
 ///
+/// It also returns after each batch of the scan of saved background commands,
+/// whether or not a writer waits. That scan can list tens of thousands of
+/// folders, and until the job returns, neither another project's call nor a
+/// reader of this one can have its worker. Two things keep a session from
+/// losing sight of its own command meanwhile: the tail never stops inside a
+/// session's own replay, which restores every command with a database row, and
+/// a tool asked for a command that the scan has not reached restores that one
+/// command itself.
+///
 /// Off an executor worker no writer can be observed, so this drains fully.
 pub(crate) fn drain_deferred_configure_maintenance_yielding(ctx: &AppContext) -> bool {
     drain_configure_tail(ctx, true)
@@ -4002,11 +4084,31 @@ fn drain_configure_tail(ctx: &AppContext, allow_step_aside: bool) -> bool {
     let mut state = ctx.take_parked_configure_tail().unwrap_or_default();
     drop_superseded_parked_continuations(ctx, &mut state);
     state.replay_retry_cutoff = Some(Instant::now());
-    while drain_deferred_configure_maintenance_unit(ctx, &mut state) {
-        if allow_step_aside
-            && crate::executor::current_actor_writer_waiting()
-            && state.can_step_aside()
-        {
+    loop {
+        if allow_step_aside {
+            state.absorb_enqueued(ctx);
+            state.put_scans_last();
+        }
+        if !drain_deferred_configure_maintenance_unit(ctx, &mut state) {
+            break;
+        }
+        if !allow_step_aside || !state.can_step_aside() {
+            continue;
+        }
+        let scan_waits = state.only_scan_left()
+            && state.jobs.iter().any(|continuation| {
+                ctx.bash_background().project_replay_pending(
+                    &continuation.job.harness_dir,
+                    &continuation.job.root_path,
+                )
+            });
+        if scan_waits && !state.root_bound_before_scan_ended {
+            // Indexing the root must not wait for the remaining batches.
+            state.root_bound_before_scan_ended = true;
+            aft_engine::data_layer::runtime::root_bound(ctx);
+            aft_engine::data_layer::outline::root_bound(ctx, ctx.subc_lifecycle_admission());
+        }
+        if scan_waits || crate::executor::current_actor_writer_waiting() {
             state.replay_retry_cutoff = None;
             ctx.park_configure_tail(state);
             return true;
@@ -5373,6 +5475,135 @@ mod tests {
         );
     }
 
+    fn scan_left(ctx: &TestContext) -> bool {
+        ctx.bash_background().project_replay_pending(
+            &crate::bash_background::task_storage_dir(ctx),
+            &ctx.canonical_cache_root(),
+        )
+    }
+
+    /// The daemon's maintenance job ends after each batch of the scan of saved
+    /// commands, so another call can have its worker. A session that binds
+    /// meanwhile has its own commands restored by the next job, not after the
+    /// whole scan.
+    #[test]
+    fn bash_background_scan_returns_after_each_batch_and_lets_a_new_session_go_first() {
+        use crate::bash_background::persistence::{create_task_layout, write_task, PersistedTask};
+        let _git_env = crate::test_env::hermetic_git_env_guard();
+        let (project, ctx, state, task_ids) = bash_background_replay_fixture(60, Some(8));
+        let registry = ctx.bash_background();
+        let examined = || registry.project_replay_scan_total_examined_for_test();
+        ctx.park_configure_tail(state);
+
+        let before = examined().unwrap();
+        assert!(super::drain_deferred_configure_maintenance_yielding(&ctx));
+        assert_eq!(examined(), Some(before + 8), "one batch for each job");
+        assert!(ctx.configure_tail_has_work(), "the next tick goes on");
+
+        let storage = crate::bash_background::task_storage_dir(&ctx);
+        let own = "bash-00000000feedface";
+        let layout = create_task_layout(&storage, "second-session", own).unwrap();
+        let mut metadata = PersistedTask::starting(
+            own.into(),
+            "second-session".into(),
+            "printf mine".into(),
+            project.path().into(),
+            Some(project.path().into()),
+            Some(30000),
+            true,
+            true,
+        );
+        metadata.mark_terminal(crate::protocol::BgTaskStatus::Completed, Some(0), None);
+        write_task(&layout.paths.json, &metadata).unwrap();
+        fs::write(&layout.paths.stdout, "mine\n").unwrap();
+        fs::write(&layout.paths.stderr, "").unwrap();
+        crate::db::bash_tasks::upsert_bash_task(
+            &ctx.db().unwrap().lock().unwrap(),
+            &metadata
+                .to_bash_task_row("opencode", &layout.paths)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            handle_configure_for_test(
+                &configure_request_with_session(
+                    json!({
+                        "project_root": project.path(),
+                        "storage_dir": ctx._storage.path(),
+                        "harness": "opencode",
+                        "config": [user_tier(json!({
+                            "indexes": {"trigram": false, "semantic": false, "callgraph": false},
+                        }))]
+                    }),
+                    "second-session",
+                ),
+                &ctx,
+            )
+            .success
+        );
+        assert!(super::drain_deferred_configure_maintenance_yielding(&ctx));
+        assert!(scan_left(&ctx), "the scan of the first session still runs");
+        assert!(
+            registry.task_for_test(own).is_some(),
+            "a new session waited for the scan of another one"
+        );
+
+        for _ in 0..100 {
+            if !super::drain_deferred_configure_maintenance_yielding(&ctx) {
+                break;
+            }
+        }
+        assert!(!scan_left(&ctx));
+        assert!(!ctx.configure_tail_has_work());
+        assert!(task_ids
+            .iter()
+            .all(|id| registry.task_for_test(id).is_some()));
+    }
+
+    /// Between two batches a session may name its own command before the scan
+    /// has reached it. No tool may answer that there is no such task.
+    #[test]
+    fn bash_background_scan_never_hides_a_sessions_own_task_from_a_tool() {
+        let _git_env = crate::test_env::hermetic_git_env_guard();
+        let (_project, ctx, state, task_ids) = bash_background_replay_fixture(60, Some(8));
+        ctx.park_configure_tail(state);
+        let call = |command: &str, task_id: &str| {
+            let request: crate::protocol::RawRequest = serde_json::from_value(json!({
+                "id": "own-task",
+                "command": command,
+                "session_id": "bounded-recovery",
+                "params": {"task_id": task_id, "input": "x", "pattern": "recovered"},
+            }))
+            .unwrap();
+            match command {
+                "bash_status" => crate::commands::bash_status::handle(&request, &ctx),
+                "bash_kill" => crate::commands::bash_kill::handle(&request, &ctx),
+                "bash_write" => crate::commands::bash_write::handle(&request, &ctx),
+                "bash_promote" => crate::commands::bash_promote::handle(&request, &ctx),
+                _ => crate::commands::bash_notify::handle(&request, &ctx),
+            }
+        };
+        for command in [
+            "bash_write",
+            "bash_promote",
+            "bash_notify",
+            "bash_status",
+            "bash_kill",
+        ] {
+            assert!(scan_left(&ctx), "{command} must be asked during the scan");
+            let unscanned = task_ids
+                .iter()
+                .find(|id| ctx.bash_background().task_for_test(id).is_none())
+                .expect("the scan has not reached every task");
+            let reply = call(command, unscanned);
+            assert!(
+                !reply.data.to_string().contains("task_not_found"),
+                "{command}: {:?}",
+                reply.data
+            );
+        }
+    }
+
     fn assert_admitted_replay_finishes_after_unbind(stage: ConfigureMaintenanceStage) {
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let (_project, ctx, mut state, _task_ids) = bash_background_replay_fixture(40, Some(8));
@@ -5675,7 +5906,6 @@ mod tests {
         assert!(response.success, "{}", response.data);
         super::drain_deferred_configure_maintenance(&ctx);
         assert!(!storage.path().join("views").exists());
-        assert!(true);
         assert!(ctx.build_status_snapshot().get("views").is_none());
         assert!(
             serde_json::to_value(ctx.try_health_snapshot(project.path()))
@@ -8891,13 +9121,11 @@ mod tests {
             assert!(!ctx.config().indexes.trigram);
             assert!(!ctx.config().indexes.semantic);
             assert!(!ctx.config().indexes.callgraph);
-            assert!(!false);
             assert!(ctx.semantic_index_rx().lock().is_none());
             assert!(
                 ctx.data_checkout().is_none(),
                 "broad root must bind no checkout"
             );
-            assert!(true);
             assert!(crate::parent_search::session_for_root(root).is_none());
             assert!(!ctx.watcher_runtime_active());
         };
@@ -10406,129 +10634,6 @@ mod tests {
         );
         assert_eq!(ctx.watcher_registry_count(), 1);
         ctx.stop_watcher_runtime();
-    }
-
-    /// Manual bind-path benchmark with a 5,120-source-file, 64-package repository.
-    /// Run with:
-    /// `cargo test --release -p agent-file-tools configure_bind_path_measurement -- --ignored --nocapture`
-    #[test]
-    #[ignore = "manual configure bind-path measurement"]
-    fn configure_bind_path_measurement() {
-        const RUNS: usize = 21;
-        const PACKAGES: usize = 64;
-        const FILES_PER_PACKAGE: usize = 80;
-
-        fn median(samples: &mut [Duration]) -> Duration {
-            samples.sort_unstable();
-            samples[samples.len() / 2]
-        }
-
-        let _env_guard = configure_env_lock();
-        let _git_env = crate::test_env::hermetic_git_env_guard();
-        let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
-        let fixture = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        init_git_fixture(fixture.path());
-        std::fs::create_dir_all(fixture.path().join(".cortexkit")).unwrap();
-        std::fs::write(
-            fixture.path().join(".cortexkit/aft.jsonc"),
-            r#"{
-                // A representative project config is reparsed by every bind.
-                "format_on_edit": false,
-                "validate_on_edit": "syntax",
-                "formatter": {"typescript": "biome", "rust": "rustfmt"},
-                "checker": {"typescript": "biome", "rust": "cargo"},
-                "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-                "inspect": {
-                    "enabled": false,
-                    "duplicates": {
-                        "expected_mirrors": [
-                            ["packages/opencode-plugin/**", "packages/pi-plugin/**"],
-                            ["packages/npm/darwin-*/**", "packages/npm/linux-*/**"]
-                        ]
-                    }
-                },
-                "backup": {"enabled": true, "max_depth": 20, "max_file_size": 1048576}
-            }"#,
-        )
-        .unwrap();
-        for package in 0..PACKAGES {
-            let package_root = fixture
-                .path()
-                .join("packages")
-                .join(format!("pkg-{package:02}"));
-            let source_root = package_root.join("src");
-            std::fs::create_dir_all(&source_root).unwrap();
-            std::fs::write(
-                package_root.join("package.json"),
-                format!(r#"{{"name":"@fixture/pkg-{package:02}","version":"1.0.0"}}"#),
-            )
-            .unwrap();
-            for file in 0..FILES_PER_PACKAGE {
-                std::fs::write(
-                    source_root.join(format!("module-{file:03}.ts")),
-                    format!("export const value{file} = {file};\n"),
-                )
-                .unwrap();
-            }
-        }
-
-        let params = json!({
-            "project_root": fixture.path(),
-            "harness": "opencode",
-            "storage_dir": storage.path(),
-        });
-        let measure_cold_bind = |session: &str| {
-            let ctx = test_context();
-            let req = configure_request_with_session(params.clone(), session);
-            let started = Instant::now();
-            let response = handle_configure_for_test(&req, &ctx);
-            let pre_ack = started.elapsed();
-            assert!(response.success, "cold configure failed: {response:?}");
-            ctx.mark_subc_bound();
-            let started = Instant::now();
-            super::drain_deferred_configure_maintenance(&ctx);
-            (pre_ack, started.elapsed())
-        };
-        let mut optimized_cold_pre_ack = Vec::with_capacity(RUNS);
-        let mut optimized_cold_post_ack = Vec::with_capacity(RUNS);
-        for run in 0..RUNS {
-            let (pre_ack, post_ack) = measure_cold_bind(&format!("cold-{run}"));
-            optimized_cold_pre_ack.push(pre_ack);
-            optimized_cold_post_ack.push(post_ack);
-        }
-
-        let ctx = test_context();
-        let initial = configure_request_with_session(params.clone(), "warm-initial");
-        assert!(handle_configure_for_test(&initial, &ctx).success);
-        ctx.mark_subc_bound();
-        super::drain_deferred_configure_maintenance(&ctx);
-        let measure_warm_bind = |req: &RawRequest| {
-            let started = Instant::now();
-            let response = handle_configure_for_test(req, &ctx);
-            let pre_ack = started.elapsed();
-            assert!(response.success, "warm configure failed: {response:?}");
-            let started = Instant::now();
-            super::drain_deferred_configure_maintenance(&ctx);
-            (pre_ack, started.elapsed())
-        };
-        let mut optimized_warm_pre_ack = Vec::with_capacity(RUNS);
-        let mut optimized_warm_post_ack = Vec::with_capacity(RUNS);
-        for run in 0..RUNS {
-            let request = configure_request_with_session(params.clone(), &format!("warm-{run}"));
-            let (pre_ack, post_ack) = measure_warm_bind(&request);
-            optimized_warm_pre_ack.push(pre_ack);
-            optimized_warm_post_ack.push(post_ack);
-        }
-
-        eprintln!(
-            "configure bind path: files={} packages={PACKAGES} runs={RUNS} cold_pre_ack_us={} cold_post_ack_us={} warm_pre_ack_us={} warm_post_ack_us={}",
-            PACKAGES * FILES_PER_PACKAGE,
-            median(&mut optimized_cold_pre_ack).as_micros(),
-            median(&mut optimized_cold_post_ack).as_micros(),
-            median(&mut optimized_warm_pre_ack).as_micros(),
-            median(&mut optimized_warm_post_ack).as_micros(),
-        );
     }
 
     #[cfg(test)]

@@ -207,8 +207,7 @@ mod tests {
     }
 
     fn shipped_bash(route: &RouteIdentity, name: &str) {
-        let pin = crate::subc::tool_views::SHIPPED
-            .keys()
+        let pin = crate::subc::tool_views::legacy_pins()
             .find(|pin| crate::subc::tool_views::has_bash_tail(pin))
             .unwrap()
             .clone();

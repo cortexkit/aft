@@ -1197,6 +1197,60 @@ jobs:
           path: e2e-artifacts/linux/aft-plugin.log
           if-no-files-found: warn
 
+  # Test the archives that publishing uses, after the native E2E jobs have
+  # verified and uploaded them. The tag and the publishing-only rehearsal both
+  # require these green jobs through the tested-run selector.
+  step-from-release:
+    name: Step from public release (${{ matrix.platform }})
+    needs: [e2e-darwin-arm64, e2e-win32-x64, e2e-linux-x64]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-latest
+            artifact: tested-linux-x64
+            target: x86_64-unknown-linux-gnu
+            program: aft
+          - platform: darwin-arm64
+            runner: macos-26
+            artifact: tested-darwin-arm64
+            target: aarch64-apple-darwin
+            program: aft
+          - platform: windows-x64
+            runner: windows-2025
+            artifact: tested-win32-x64
+            target: x86_64-pc-windows-msvc
+            program: aft.exe
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/download-artifact-retry
+        with:
+          name: ${{ matrix.artifact }}-${{ github.sha }}
+          path: ${{ runner.temp }}/aft-candidate
+      - name: Verify and unpack the publishing binary
+        shell: bash
+        run: >-
+          python scripts/native-release-artifact.py unpack-published
+          --target '${{ matrix.target }}' --archive "$RUNNER_TEMP/aft-candidate/release.tar"
+          --binary "$RUNNER_TEMP/aft-candidate/${{ matrix.program }}"
+      - name: Download the previous public installer
+        id: previous
+        shell: bash
+        run: |
+          tag="v$(node -p 'require("./packages/aft-bridge/package.json").version')"
+          python scripts/lib/previous_public_release.py --candidate "$tag" --target '${{ matrix.platform }}' "$RUNNER_TEMP/aft-previous"
+      - name: Check upgrade and rollback over the previous installation
+        shell: bash
+        env:
+          OLD_PROGRAM: ${{ steps.previous.outputs.program }}
+        # AFT deliberately does not keep undo backups for files in system temp.
+        run: python scripts/step-from-release.py "$OLD_PROGRAM" "$RUNNER_TEMP/aft-candidate/${{ matrix.program }}" target/step-from-public-release
+
   # Consume the same built/tested bytes as npm publishing, but never use registry
   # credentials or upload externally. The main-CI gate is only for tag releases.
   # Its trial version works on a source that is already released, too; the input
@@ -1228,6 +1282,7 @@ jobs:
       - e2e-win32-x64
       - e2e-linux-x64
       - installer-assets
+      - step-from-release
     steps:
       - uses: actions/checkout@v5
         with:
@@ -1236,6 +1291,10 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
+      # Publishing uses the newest npm, too. Its output changes between major
+      # versions, so an older one here would hide that.
+      - name: Use the same npm as publishing
+        run: npm install -g npm@latest
       - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version

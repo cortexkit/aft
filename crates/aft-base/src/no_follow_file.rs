@@ -74,6 +74,20 @@ fn open_error(error: io::Error) -> OpenError {
 /// component and still follow a swapped parent directory out of the checkout.
 #[cfg(unix)]
 pub fn open_contents(root: &Path, target: &Path) -> Result<File, OpenError> {
+    open_below(root, target, libc::O_RDONLY | libc::O_NONBLOCK)
+}
+
+/// Look up an entry's identity without opening it for content or following a link.
+#[cfg(target_os = "linux")]
+pub(crate) fn metadata_no_follow(path: &Path) -> Option<std::fs::Metadata> {
+    open_below(Path::new("/"), path, libc::O_PATH)
+        .ok()?
+        .metadata()
+        .ok()
+}
+
+#[cfg(unix)]
+fn open_below(root: &Path, target: &Path, final_access: libc::c_int) -> Result<File, OpenError> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -102,13 +116,8 @@ pub fn open_contents(root: &Path, target: &Path) -> Result<File, OpenError> {
         .map_err(open_error)?;
     for (index, name) in names.iter().enumerate() {
         let last = index + 1 == names.len();
-        let flags = libc::O_NOFOLLOW
-            | libc::O_CLOEXEC
-            | if last {
-                libc::O_RDONLY | libc::O_NONBLOCK
-            } else {
-                SEARCH_DIRECTORY
-            };
+        let flags =
+            libc::O_NOFOLLOW | libc::O_CLOEXEC | if last { final_access } else { SEARCH_DIRECTORY };
         // SAFETY: `handle` is an open directory and `name` is NUL-terminated.
         let fd = unsafe { libc::openat(handle.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {

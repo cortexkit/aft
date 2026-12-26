@@ -139,6 +139,110 @@ pub fn looked_up_identifiers(exact_input: &str) -> Option<Vec<String>> {
     Some(identifiers)
 }
 
+/// What the scan has settled about a name it met.
+#[derive(Clone, Copy)]
+struct Seen {
+    /// Its similarity to the target; `None` when it is never listed.
+    score: Option<u32>,
+    declared: bool,
+}
+
+/// One of the names listed if the scan ended now.
+struct Listed {
+    score: u32,
+    declared: bool,
+    name: String,
+    path: PathBuf,
+    line: u32,
+    /// Byte offset in the file at which that line starts.
+    line_start: usize,
+    /// Byte offset of the occurrence in its line. A declaration is shown
+    /// around the first place its line spells the name.
+    anchor: Option<usize>,
+    /// Read from the file at the end of its scan, for the names still listed.
+    line_text: Option<String>,
+}
+
+impl Listed {
+    /// Most similar first, then declared names, then by name.
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| other.declared.cmp(&self.declared))
+            .then_with(|| self.name.cmp(&other.name))
+    }
+
+    fn read_line(&mut self, text: &str) {
+        #[cfg(test)]
+        tests::SNIPPETS.with(|count| count.set(count.get() + 1));
+        let line = text[self.line_start..].lines().next().unwrap_or_default();
+        let anchor = self
+            .anchor
+            .unwrap_or_else(|| line.find(&self.name).unwrap_or(0));
+        self.line_text = Some(snippet_bounds::window_snippet_line(line, anchor));
+    }
+}
+
+/// The best [`NEAREST_NAME_LIMIT`] names so far, in the order they are listed.
+///
+/// A name found later can push another out, and nothing moves a name up again
+/// except its declaration in a later file, which is offered anew. So a name
+/// pushed out needs no line text.
+#[derive(Default)]
+struct BestNames(Vec<Listed>);
+
+impl BestNames {
+    /// Lists `found` if it is among the best, in place of an earlier
+    /// occurrence of the same name.
+    fn offer(&mut self, found: Listed) {
+        self.0.retain(|listed| listed.name != found.name);
+        let at = self
+            .0
+            .partition_point(|listed| listed.order(&found).is_lt());
+        if at < NEAREST_NAME_LIMIT {
+            self.0.insert(at, found);
+            self.0.truncate(NEAREST_NAME_LIMIT);
+        }
+    }
+}
+
+/// Finds the lines of offsets that only grow, reading the text once.
+struct LineCursor<'t> {
+    text: &'t str,
+    offset: usize,
+    line: usize,
+    line_start: usize,
+}
+
+impl<'t> LineCursor<'t> {
+    fn new(text: &'t str) -> Self {
+        Self {
+            text,
+            offset: 0,
+            line: 0,
+            line_start: 0,
+        }
+    }
+
+    /// The 0-based line holding byte `offset`, and where that line starts.
+    fn line_at(&mut self, offset: usize) -> (u32, usize) {
+        let offset = offset.clamp(self.offset, self.text.len());
+        let passed = &self.text.as_bytes()[self.offset..offset];
+        #[cfg(test)]
+        tests::NEWLINE_BYTES.with(|count| count.set(count.get() + passed.len()));
+        for newline in memchr::memchr_iter(b'\n', passed) {
+            self.line += 1;
+            self.line_start = self.offset + newline + 1;
+        }
+        self.offset = offset;
+        (
+            u32::try_from(self.line).unwrap_or(u32::MAX),
+            self.line_start,
+        )
+    }
+}
+
 /// Up to [`NEAREST_NAME_LIMIT`] names from `files` closest to `target`,
 /// most similar first. `files` is read in order and the scan stops at
 /// [`NEAREST_NAME_FILE_LIMIT`] files or [`NEAREST_NAME_MAX_OCCURRENCES`]
@@ -149,7 +253,13 @@ pub fn nearest_names<'a>(
 ) -> Vec<NearestName> {
     let target_lower = target.to_ascii_lowercase();
     let target_words = name_words(target);
-    let mut locations: HashMap<String, (bool, NearestName)> = HashMap::new();
+    let score_of = |name: &str| {
+        (!name.eq_ignore_ascii_case(&target_lower))
+            .then(|| similarity(&target_lower, &target_words, name))
+            .filter(|score| *score >= NEAREST_NAME_MIN_SIMILARITY)
+    };
+    let mut seen: HashMap<String, Seen> = HashMap::new();
+    let mut best = BestNames::default();
     let mut occurrences = 0usize;
 
     let request_files = super::request_files::current();
@@ -172,7 +282,7 @@ pub fn nearest_names<'a>(
                 let Ok(fetched) =
                     super::request_files::read_through(request_files.as_deref(), path, |path| {
                         use std::io::Read;
-                        let file = std::fs::File::open(path)?;
+                        let file = aft_base::call_places::open(path)?;
                         let stat = file
                             .metadata()
                             .ok()
@@ -200,77 +310,92 @@ pub fn nearest_names<'a>(
         // Declarations first, so a name's listed location is where it is
         // defined when the scanned files define it.
         if exact_lane::is_definition_source(path) {
+            let mut lines = LineCursor::new(&text);
             for (name, range) in exact_lane::scan_symbols_in_text(&text) {
                 if name.len() < NEAREST_NAME_MIN_LEN {
                     continue;
                 }
-                let replace = locations.get(&name).is_none_or(|(declared, _)| !*declared);
-                if replace {
-                    let (line, line_text) = line_of_offset(&text, range.start, &name);
-                    locations.insert(
-                        name.clone(),
-                        (
-                            true,
-                            NearestName {
-                                name,
-                                path: path.to_path_buf(),
-                                line,
-                                line_text,
-                            },
-                        ),
-                    );
+                let known = seen.get(&name).copied();
+                if known.is_some_and(|known| known.declared) {
+                    continue;
                 }
+                let score = known.map_or_else(|| score_of(&name), |known| known.score);
+                if let Some(score) = score {
+                    let (line, line_start) = lines.line_at(range.start);
+                    best.offer(Listed {
+                        score,
+                        declared: true,
+                        name: name.clone(),
+                        path: path.to_path_buf(),
+                        line,
+                        line_start,
+                        anchor: None,
+                        line_text: None,
+                    });
+                }
+                seen.insert(
+                    name,
+                    Seen {
+                        score,
+                        declared: true,
+                    },
+                );
             }
         }
 
-        for (line_index, line) in text.lines().enumerate() {
+        let mut line_start = 0;
+        for (line_index, segment) in text.split_inclusive('\n').enumerate() {
+            let line = segment.lines().next().unwrap_or_default();
             for found in NAME_RE.find_iter(line) {
                 occurrences += 1;
                 let name = found.as_str();
-                if name.len() < NEAREST_NAME_MIN_LEN || locations.contains_key(name) {
+                if name.len() < NEAREST_NAME_MIN_LEN || seen.contains_key(name) {
                     continue;
                 }
-                locations.insert(
+                let score = score_of(name);
+                if let Some(score) = score {
+                    best.offer(Listed {
+                        score,
+                        declared: false,
+                        name: name.to_string(),
+                        path: path.to_path_buf(),
+                        line: u32::try_from(line_index).unwrap_or(u32::MAX),
+                        line_start,
+                        anchor: Some(found.start()),
+                        line_text: None,
+                    });
+                }
+                seen.insert(
                     name.to_string(),
-                    (
-                        false,
-                        NearestName {
-                            name: name.to_string(),
-                            path: path.to_path_buf(),
-                            line: u32::try_from(line_index).unwrap_or(u32::MAX),
-                            line_text: snippet_bounds::window_snippet_line(line, found.start()),
-                        },
-                    ),
+                    Seen {
+                        score,
+                        declared: false,
+                    },
                 );
             }
             if occurrences >= NEAREST_NAME_MAX_OCCURRENCES {
                 break;
             }
+            line_start += segment.len();
+        }
+
+        // The file's text is at hand only now, and the names listed without a
+        // line are all in this file.
+        for listed in &mut best.0 {
+            if listed.line_text.is_none() {
+                listed.read_line(&text);
+            }
         }
     }
 
-    let mut scored = locations
-        .into_values()
-        .filter(|(_, name)| !name.name.eq_ignore_ascii_case(&target_lower))
-        .map(|(declared, name)| {
-            let score = similarity(&target_lower, &target_words, &name.name);
-            (score, declared, name)
-        })
-        .filter(|(score, _, _)| *score >= NEAREST_NAME_MIN_SIMILARITY)
-        .collect::<Vec<_>>();
-    scored.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| right.1.cmp(&left.1))
-            .then_with(|| left.2.name.cmp(&right.2.name))
-            .then_with(|| left.2.path.cmp(&right.2.path))
-            .then_with(|| left.2.line.cmp(&right.2.line))
-    });
-    scored
+    best.0
         .into_iter()
-        .take(NEAREST_NAME_LIMIT)
-        .map(|(_, _, name)| name)
+        .map(|listed| NearestName {
+            name: listed.name,
+            path: listed.path,
+            line: listed.line,
+            line_text: listed.line_text.unwrap_or_default(),
+        })
         .collect()
 }
 
@@ -347,25 +472,138 @@ fn levenshtein(left: &[u8], right: &[u8]) -> usize {
     previous[right.len()]
 }
 
-/// The 0-based line holding byte `offset` of `text`, and that line windowed
-/// around `name`.
-fn line_of_offset(text: &str, offset: usize, name: &str) -> (u32, String) {
-    let offset = offset.min(text.len());
-    let line_index = text.as_bytes()[..offset]
-        .iter()
-        .filter(|byte| **byte == b'\n')
-        .count();
-    let line = text.lines().nth(line_index).unwrap_or_default();
-    let anchor = line.find(name).unwrap_or(0);
-    (
-        u32::try_from(line_index).unwrap_or(u32::MAX),
-        snippet_bounds::window_snippet_line(line, anchor),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static SNIPPETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Bytes read to number the lines of declarations.
+        pub(super) static NEWLINE_BYTES: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// The plain way to the same answer: locate every name, then sort all of
+    /// them and keep the first few.
+    fn every_name_located(target: &str, files: &[&Path]) -> Vec<NearestName> {
+        let target_lower = target.to_ascii_lowercase();
+        let target_words = name_words(target);
+        let mut located = std::collections::BTreeMap::<String, (bool, NearestName)>::new();
+        for path in files {
+            let text = std::fs::read_to_string(path).unwrap();
+            let mut locate = |name: &str, declared: bool, line: usize, anchor: usize| {
+                let known = located.get(name).map(|(declared, _)| *declared);
+                if name.len() < NEAREST_NAME_MIN_LEN
+                    || known.is_some_and(|known| known || !declared)
+                {
+                    return;
+                }
+                let text = text.lines().nth(line).unwrap();
+                let nearest = NearestName {
+                    name: name.to_string(),
+                    path: path.to_path_buf(),
+                    line: u32::try_from(line).unwrap(),
+                    line_text: snippet_bounds::window_snippet_line(text, anchor),
+                };
+                located.insert(name.to_string(), (declared, nearest));
+            };
+            if exact_lane::is_definition_source(path) {
+                for (name, range) in exact_lane::scan_symbols_in_text(&text) {
+                    let line = text[..range.start].matches('\n').count();
+                    let anchor = text.lines().nth(line).unwrap().find(&name).unwrap_or(0);
+                    locate(&name, true, line, anchor);
+                }
+            }
+            for (index, line) in text.lines().enumerate() {
+                for found in NAME_RE.find_iter(line) {
+                    locate(found.as_str(), false, index, found.start());
+                }
+            }
+        }
+        let mut scored = located
+            .into_values()
+            .filter(|(_, name)| !name.name.eq_ignore_ascii_case(target))
+            .map(|(declared, name)| {
+                let score = similarity(&target_lower, &target_words, &name.name);
+                (std::cmp::Reverse(score), !declared, name)
+            })
+            .filter(|(score, ..)| score.0 >= NEAREST_NAME_MIN_SIMILARITY)
+            .collect::<Vec<_>>();
+        scored.sort_by(|a, b| (a.0, a.1, &a.2.name).cmp(&(b.0, b.1, &b.2.name)));
+        scored
+            .into_iter()
+            .take(NEAREST_NAME_LIMIT)
+            .map(|(_, _, name)| name)
+            .collect()
+    }
+
+    #[test]
+    fn dense_files_get_line_text_only_for_the_names_that_are_listed() {
+        const NAMES: usize = 300;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: String| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        // Uses on one long line, which a declaration in a later file replaces
+        // for some names. The accented text makes characters differ from bytes.
+        let uses = write(
+            "uses.txt",
+            (0..NAMES)
+                .map(|index| format!("é remote_index_fetch_{index:03}(1), Fetch{index}x; "))
+                .collect(),
+        );
+        // Declarations, on CRLF lines, that get closer to the target.
+        let declarations = write(
+            "declarations.rs",
+            (0..NAMES)
+                .map(|index| {
+                    format!(
+                        "// é\r\npub fn fetch_remote_inde_{:03}(é: u32) {{}}\r\n",
+                        NAMES - index
+                    )
+                })
+                .chain((0..3).map(|index| format!("fn remote_index_fetch_{index:03}() {{}}\n")))
+                .collect(),
+        );
+        let last = write(
+            "last.rs",
+            format!(
+                "{}fn fetch_remote_inde() {{}}\nfn FETCH_REMOTE_INDEX() {{}}\n\
+                 let fetch_remote_indexes = 1;",
+                "// filler\n".repeat(50)
+            ),
+        );
+        let mut texts = 0;
+        for files in [
+            vec![uses.as_path()],
+            vec![declarations.as_path()],
+            vec![uses.as_path(), declarations.as_path(), last.as_path()],
+            vec![last.as_path(), declarations.as_path(), uses.as_path()],
+        ] {
+            for target in ["fetch_remote_index", "remote_index_fetch", "Fetch7y"] {
+                SNIPPETS.with(|count| count.set(0));
+                NEWLINE_BYTES.with(|count| count.set(0));
+                let names = nearest_names(target, files.iter().copied());
+                let bytes = files
+                    .iter()
+                    .map(|path| std::fs::metadata(path).unwrap().len())
+                    .sum::<u64>();
+                assert!(
+                    SNIPPETS.with(std::cell::Cell::get) <= NEAREST_NAME_LIMIT * files.len(),
+                    "line texts were read for names that are not listed"
+                );
+                assert!(
+                    NEWLINE_BYTES.with(std::cell::Cell::get) as u64 <= bytes,
+                    "a file was read again to number a line"
+                );
+                assert_eq!(names, every_name_located(target, &files), "{target}");
+                texts += names.len();
+            }
+        }
+        assert!(texts > 30, "the files hold names close to the targets");
+    }
 
     #[test]
     fn name_words_split_snake_camel_and_acronyms() {

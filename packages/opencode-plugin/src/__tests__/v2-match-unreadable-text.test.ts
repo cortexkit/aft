@@ -400,13 +400,17 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
     expect(exit._tag).toBe("Failure");
   });
 
-  test("a runon command still gives a prompt", async () => {
-    const { prompts, ran } = await runShell(UNREADABLE, unreadable, [ALLOW_ALL], {
-      runon: "linux",
-    });
-    expect(prompts).toMatchObject([{ action: "shell", resources: ["*"], save: [] }]);
-    expect(prompts[0]?.metadata).toEqual({ input: { command: UNREADABLE } });
-    expect(ran).toBe(1);
+  test("a runon command asks only when a rule restricts the shell", async () => {
+    const options = { runon: "linux" };
+    const restricted = await runShell(UNREADABLE, unreadable, ALLOW_ALL_BUT_TAG, options);
+    expect(restricted.prompts).toMatchObject([{ action: "shell", resources: ["*"], save: [] }]);
+    expect(restricted.prompts[0]?.metadata).toEqual({ input: { command: UNREADABLE } });
+    expect(restricted.ran).toBe(1);
+    const open = await runShell(UNREADABLE, unreadable, [ALLOW_ALL], options);
+    expect(open.prompts).toHaveLength(0);
+    // The marker lets a managed policy of the host ask.
+    expect(open.calls[0]?.metadata).toEqual({ input: { command: UNREADABLE }, reason: "" });
+    expect(open.ran).toBe(1);
   });
 
   test("a readable command keeps the request of the scanner", async () => {

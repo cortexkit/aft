@@ -306,7 +306,6 @@ fn annotate_dependencies(node: &mut serde_json::Map<String, Value>, path: &str) 
     let platforms: &[&str] = match path {
         "bash.disclaim_privacy" | "durability.macos_full_sync" => &["macos"],
         "bash.linux_scope" | "bash.linux_scope_max_runtime_secs" => &["linux"],
-        "bash.runon_env" | "remote_exec" | "sandbox.write_allow" => &["macos", "linux"],
         _ => return,
     };
     node.insert("x-ck-platforms".into(), json!(platforms));

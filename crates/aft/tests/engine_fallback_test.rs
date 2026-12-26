@@ -317,20 +317,6 @@ fn test_bounded_exhaustion_c4() {
 }
 
 #[test]
-fn test_mutation_red_c4_omit_bounded_line() {
-    let bounded_line = "exact pass: bounded (15 files, file limit)";
-    let trailer = "shown 10 of 15 (exhausted)";
-
-    // Mutant reply: emits S2 without bounded line
-    let mutant_reply = trailer.to_string();
-    let has_bounded_line = mutant_reply.contains(bounded_line);
-    assert!(
-        !has_bounded_line,
-        "mutant reply omitting bounded line must fail assertion"
-    );
-}
-
-#[test]
 fn fallback_bounds_enumeration_of_ineligible_files() {
     let (dir, paths) = create_temp_corpus_with_files(2000);
     for name in &paths {

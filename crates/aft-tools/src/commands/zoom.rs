@@ -1,7 +1,11 @@
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(crate) mod capture;
+use std::ops::Range as Span;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -80,6 +84,78 @@ pub struct ZoomResponse {
     pub annotations: Annotations,
 }
 
+/// The text of a file and where its lines start. The table is built when lines
+/// are first shown, once for all the lookups in the file.
+struct ZoomSource<'a> {
+    text: Cow<'a, str>,
+    line_starts: OnceCell<Vec<usize>>,
+}
+
+impl<'a> ZoomSource<'a> {
+    fn new(text: impl Into<Cow<'a, str>>) -> Self {
+        Self {
+            text: text.into(),
+            line_starts: OnceCell::new(),
+        }
+    }
+
+    fn line_starts(&self) -> &[usize] {
+        self.line_starts.get_or_init(|| {
+            #[cfg(test)]
+            ZOOM_LINE_TABLES.with(|count| count.set(count.get() + 1));
+            // What follows the last line break is a line only when it holds
+            // text, as for `str::lines`.
+            std::iter::once(0)
+                .chain(memchr::memchr_iter(b'\n', self.text.as_bytes()).map(|at| at + 1))
+                .filter(|start| *start < self.text.len())
+                .collect()
+        })
+    }
+
+    fn line_count(&self) -> usize {
+        self.line_starts().len()
+    }
+
+    /// The lines at `span`, without their line breaks.
+    fn lines(&self, span: Span<usize>) -> Vec<&str> {
+        let starts = self.line_starts();
+        span.map(|index| {
+            let end = starts.get(index + 1).copied().unwrap_or(self.text.len());
+            let line = &self.text[starts[index]..end];
+            line.strip_suffix("\r\n")
+                .or_else(|| line.strip_suffix('\n'))
+                .unwrap_or(line)
+        })
+        .collect()
+    }
+
+    /// Up to `count` lines before line `start`.
+    fn lines_before(&self, start: usize, count: usize) -> Vec<String> {
+        let lines = self.lines(start.saturating_sub(count)..start);
+        lines.into_iter().map(str::to_string).collect()
+    }
+
+    /// Up to `count` lines after line `end`.
+    fn lines_after(&self, end: usize, count: usize) -> Vec<String> {
+        let last = (end + 1).saturating_add(count).min(self.line_count());
+        let lines = self.lines(end + 1..last);
+        lines.into_iter().map(str::to_string).collect()
+    }
+
+    /// The lines from `start` through `end`, or through the last line when the
+    /// file ends before.
+    fn body(&self, start: usize, end: usize) -> String {
+        self.lines(start..(end + 1).min(self.line_count()))
+            .join("\n")
+    }
+}
+
+/// A file that a re-export led to, as the call first read it.
+struct FollowedSource {
+    stat: crate::search_state::request_files::FileStat,
+    source: Rc<ZoomSource<'static>>,
+}
+
 fn zoom_line_starts(source: &str) -> Vec<usize> {
     #[cfg(test)]
     ZOOM_COORD_BYTES_SCANNED.with(|count| count.set(count.get() + source.len()));
@@ -121,6 +197,8 @@ thread_local! {
     static ZOOM_ENRICHMENT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ZOOM_JSON_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ZOOM_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ZOOM_FOLLOWED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ZOOM_LINE_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LEGACY_ZOOM_PARSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -128,7 +206,7 @@ thread_local! {
 /// `file` string, plus analyses shared by the selectors in one request.
 #[derive(Default)]
 struct ZoomTargetMemo<'a> {
-    files: HashMap<String, (PathBuf, String)>,
+    files: HashMap<String, (PathBuf, ZoomSource<'static>)>,
     analysis: ZoomAnalysisMemo,
     /// The git revision every target is read at, when the call passed `ref`.
     revision: Option<&'a RevisionSession>,
@@ -140,9 +218,41 @@ struct ZoomAnalysisMemo {
     // Use the same key as the read cache. Two aliases may have been read at
     // different times, so never use a tree from another source snapshot.
     json: HashMap<String, JsonZoomParse>,
+    url_json_keys: HashMap<String, super::url_output::JsonKeys>,
+    followed: HashMap<PathBuf, FollowedSource>,
     swift_trees: HashMap<String, tree_sitter::Tree>,
     batch_entry: Option<usize>,
     last_url_heading_misses: HashMap<String, (PathBuf, usize)>,
+}
+
+impl ZoomAnalysisMemo {
+    /// The text of the file at `path`, which a re-export led to. `None` when it
+    /// cannot be read. Every lookup opens the file, which checks that the call
+    /// may read it, but reads it again only when it changed since the last one:
+    /// the lines shown must be those of the file that names the symbol now.
+    fn followed_source(&mut self, path: &Path) -> Option<Rc<ZoomSource<'static>>> {
+        use crate::search_state::request_files::FileStat;
+        let opened = aft_base::call_places::open(path).ok()?;
+        let stat = opened
+            .metadata()
+            .ok()
+            .map(|metadata| FileStat::of(&metadata))
+            .filter(|stat| stat.modified.is_some());
+        if let Some(known) = self.followed.get(path) {
+            if Some(known.stat) == stat {
+                return Some(Rc::clone(&known.source));
+            }
+        }
+        #[cfg(test)]
+        ZOOM_FOLLOWED_READS.with(|count| count.set(count.get() + 1));
+        let source = Rc::new(ZoomSource::new(std::io::read_to_string(opened).ok()?));
+        if let Some(stat) = stat {
+            let source = Rc::clone(&source);
+            self.followed
+                .insert(path.to_path_buf(), FollowedSource { stat, source });
+        }
+        Some(source)
+    }
 }
 
 type JsonZoomParse = Result<(tree_sitter::Tree, LangId), crate::error::AftError>;
@@ -285,7 +395,7 @@ fn resolve_zoom_file(
     ctx: &AppContext,
     file: &str,
     revision: Option<&RevisionSession>,
-) -> Result<(PathBuf, String), Response> {
+) -> Result<(PathBuf, ZoomSource<'static>), Response> {
     let path = match revision {
         Some(revision) => {
             if is_http_url(file) {
@@ -334,7 +444,7 @@ fn resolve_zoom_file(
         )
     })?;
     crate::run_tool_call::read_trace::note_file(source.len() as u64);
-    Ok((path, source))
+    Ok((path, ZoomSource::new(source)))
 }
 
 fn zoom_file_not_found(id: &str, file: &str) -> Response {
@@ -372,7 +482,6 @@ fn zoom_one_target_response(
         }
     }
     let (path, source) = &memo.files[file];
-    let lines: Vec<&str> = source.lines().collect();
 
     zoom_one_symbol(
         req,
@@ -380,7 +489,6 @@ fn zoom_one_target_response(
         path,
         file,
         source,
-        &lines,
         symbol,
         context_lines,
         include_callgraph,
@@ -1006,8 +1114,6 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
             "JSON URL zoom requires a top-level key in symbols; line ranges can select the entire JSON body. Use outline to list available keys, or narrow the URL with server-side filters.");
     }
 
-    let lines: Vec<&str> = source.lines().collect();
-
     // Line-range mode: read arbitrary lines without requiring a symbol.
     match (start_line, end_line) {
         (Some(start), Some(end)) => {
@@ -1041,7 +1147,8 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
                     ),
                 );
             }
-            if lines.is_empty() {
+            let line_count = source.line_count();
+            if line_count == 0 {
                 return Response::error(
                     &req.id,
                     "invalid_request",
@@ -1054,16 +1161,15 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
 
             let start_idx = start - 1;
             // Clamp end_line to file length (same as batch edits)
-            let clamped_end = end.min(lines.len());
+            let clamped_end = end.min(line_count);
             let end_idx = clamped_end - 1;
-            if start_idx >= lines.len() {
+            if start_idx >= line_count {
                 return Response::error(
                     &req.id,
                     "invalid_request",
                     deterministic_zoom_refusal(
                         format!(
-                            "zoom: start_line {start} is past end of {file} ({} lines)",
-                            lines.len()
+                            "zoom: start_line {start} is past end of {file} ({line_count} lines)"
                         ),
                         "Choose a start line inside the file.",
                     ),
@@ -1071,27 +1177,12 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
             }
 
             capture::line_range(start, end);
-            let content = lines[start_idx..=end_idx].join("\n");
+            let lines = source.lines(start_idx..clamped_end);
+            let content = lines.join("\n");
             crate::run_tool_call::read_trace::note_symbols(0);
-            let ctx_start = start_idx.saturating_sub(context_lines);
-            let context_before: Vec<String> = if ctx_start < start_idx {
-                lines[ctx_start..start_idx]
-                    .iter()
-                    .map(|l| l.to_string())
-                    .collect()
-            } else {
-                vec![]
-            };
-            let ctx_end = (end_idx + 1 + context_lines).min(lines.len());
-            let context_after: Vec<String> = if end_idx + 1 < lines.len() {
-                lines[(end_idx + 1)..ctx_end]
-                    .iter()
-                    .map(|l| l.to_string())
-                    .collect()
-            } else {
-                vec![]
-            };
-            let end_col = lines[end_idx].chars().count() as u32;
+            let context_before = source.lines_before(start_idx, context_lines);
+            let context_after = source.lines_after(end_idx, context_lines);
+            let end_col = lines[lines.len() - 1].chars().count() as u32;
 
             let mut response = Response::success(
                 &req.id,
@@ -1158,7 +1249,6 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
             &path,
             file,
             &source,
-            &lines,
             &symbol_names[0],
             context_lines,
             include_callgraph,
@@ -1172,7 +1262,6 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
         &path,
         file,
         &source,
-        &lines,
         &symbol_names,
         context_lines,
         include_callgraph,
@@ -1562,8 +1651,7 @@ fn zoom_batch_symbols(
     ctx: &AppContext,
     path: &Path,
     file: &str,
-    source: &str,
-    lines: &[&str],
+    source: &ZoomSource<'_>,
     symbol_names: &[String],
     context_lines: usize,
     include_callgraph: bool,
@@ -1581,7 +1669,6 @@ fn zoom_batch_symbols(
             path,
             file,
             source,
-            lines,
             name,
             context_lines,
             include_callgraph,
@@ -1622,8 +1709,7 @@ fn zoom_one_symbol(
     ctx: &AppContext,
     path: &Path,
     file: &str,
-    source: &str,
-    lines: &[&str],
+    source: &ZoomSource<'_>,
     symbol_name: &str,
     context_lines: usize,
     include_callgraph: bool,
@@ -1631,7 +1717,13 @@ fn zoom_one_symbol(
 ) -> Response {
     let mut content_files = BTreeSet::from([path.to_path_buf()]);
     let mut response = if is_http_url(file) && detect_language(path) == Some(LangId::Json) {
-        super::url_output::json_preview(req, source, Some(symbol_name))
+        // The keys can be selected in a body that was cut off, so they are
+        // looked up in the text and not in a parsed document.
+        analysis
+            .url_json_keys
+            .entry(file.to_string())
+            .or_insert_with(|| super::url_output::JsonKeys::scan(&source.text))
+            .preview(req, &source.text, Some(symbol_name))
     } else {
         zoom_one_symbol_inner(
             req,
@@ -1639,7 +1731,6 @@ fn zoom_one_symbol(
             path,
             file,
             source,
-            lines,
             symbol_name,
             context_lines,
             include_callgraph,
@@ -1726,14 +1817,15 @@ fn zoom_one_symbol_inner(
     ctx: &AppContext,
     path: &Path,
     file: &str,
-    source: &str,
-    lines: &[&str],
+    source: &ZoomSource<'_>,
     symbol_name: &str,
     context_lines: usize,
     include_callgraph: bool,
     analysis: &mut ZoomAnalysisMemo,
     content_files: &mut BTreeSet<PathBuf>,
 ) -> Response {
+    let shown = source;
+    let source: &str = &shown.text;
     // Keep raw heading labels for outline display. Zoom resolves heading names in tiers:
     // exact raw text, normalized text, case-insensitive normalized text, then anchor slugs.
     // Code lookups start with the provider's symbol names.
@@ -1751,8 +1843,7 @@ fn zoom_one_symbol_inner(
             req,
             ctx,
             path,
-            source,
-            lines,
+            shown,
             symbol_name,
             context_lines,
             include_callgraph,
@@ -1911,18 +2002,15 @@ fn zoom_one_symbol_inner(
     let start = target.range.start_line as usize;
     let end = target.range.end_line as usize;
 
-    // When re-export following resolved to a different file, re-read that file's lines.
+    // When re-export following resolved to a different file, show that file's lines.
     let resolved_file_path = std::path::Path::new(&matches[0].file);
     capture::followed_path(path, resolved_file_path);
-    let resolved_source = if resolved_file_path != path {
-        std::fs::read_to_string(resolved_file_path).ok()
+    let followed = if resolved_file_path != path {
+        analysis.followed_source(resolved_file_path)
     } else {
         None
     };
-    let resolved_lines = resolved_source
-        .as_deref()
-        .map(|source| source.lines().collect::<Vec<_>>());
-    let effective_lines = resolved_lines.as_deref().unwrap_or(lines);
+    let effective = followed.as_deref().unwrap_or(shown);
 
     let resolved_lang =
         crate::parser::detect_language_any(resolved_file_path, cfg!(feature = "wasm-grammars"));
@@ -1979,43 +2067,11 @@ fn zoom_one_symbol_inner(
     }
 
     // Only join the body when the response actually displays it.
+    let content = effective.body(start, end);
     #[cfg(test)]
-    ZOOM_BODY_JOIN_BYTES.with(|bytes| {
-        bytes.set(
-            bytes.get()
-                + effective_lines[start..=end.min(effective_lines.len() - 1)]
-                    .iter()
-                    .map(|line| line.len())
-                    .sum::<usize>(),
-        )
-    });
-    let content = if end < effective_lines.len() {
-        effective_lines[start..=end].join("\n")
-    } else {
-        effective_lines[start..].join("\n")
-    };
-
-    // Context before
-    let ctx_start = start.saturating_sub(context_lines);
-    let context_before: Vec<String> = if ctx_start < start {
-        effective_lines[ctx_start..start]
-            .iter()
-            .map(|l| l.to_string())
-            .collect()
-    } else {
-        vec![]
-    };
-
-    // Context after
-    let ctx_end = (end + 1 + context_lines).min(effective_lines.len());
-    let context_after: Vec<String> = if end + 1 < effective_lines.len() {
-        effective_lines[(end + 1)..ctx_end]
-            .iter()
-            .map(|l| l.to_string())
-            .collect()
-    } else {
-        vec![]
-    };
+    ZOOM_BODY_JOIN_BYTES.with(|bytes| bytes.set(bytes.get() + content.len()));
+    let context_before = effective.lines_before(start, context_lines);
+    let context_after = effective.lines_after(end, context_lines);
 
     // The call annotations below come from this file's own syntax tree and
     // are always computed. When the callgraph index is not ready, zoom adds an
@@ -2045,7 +2101,7 @@ fn zoom_one_symbol_inner(
                     )
                 }
             };
-            let resolved_source = resolved_source.as_deref().unwrap_or(source).to_string();
+            let resolved_source = effective.text.to_string();
             let (tree, lang) = match zoom_parse_source(resolved_file_path, &resolved_source) {
                 Ok(parsed) => parsed,
                 Err(e) => {
@@ -2337,7 +2393,7 @@ mod unicode_tests {
     }
 }
 
-fn levenshtein_distance(s1: &str, s2: &str) -> usize {
+pub(crate) fn levenshtein_distance(s1: &str, s2: &str) -> usize {
     let s1_chars: Vec<char> = s1.chars().collect();
     let s2_chars: Vec<char> = s2.chars().collect();
     let len1 = s1_chars.len();
@@ -2742,13 +2798,14 @@ fn resolve_json_zoom(
     req: &RawRequest,
     ctx: &AppContext,
     path: &Path,
-    source: &str,
-    lines: &[&str],
+    source: &ZoomSource<'_>,
     symbol_name: &str,
     context_lines: usize,
     include_callgraph: bool,
     parsed: &JsonZoomParse,
 ) -> Response {
+    let shown = source;
+    let source: &str = &shown.text;
     let (tree, lang) = match parsed {
         Ok((tree, lang)) => (tree, *lang),
         Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
@@ -2819,8 +2876,7 @@ fn resolve_json_zoom(
             req,
             ctx,
             path,
-            source,
-            lines,
+            shown,
             symbol_name,
             &literal[0].symbol,
             context_lines,
@@ -2834,8 +2890,7 @@ fn resolve_json_zoom(
             req,
             ctx,
             path,
-            source,
-            lines,
+            shown,
             &resolved.path,
             &json_node_to_symbol(&resolved.node, &resolved.path),
             context_lines,
@@ -3062,8 +3117,7 @@ fn render_json_zoom(
     req: &RawRequest,
     ctx: &AppContext,
     path: &Path,
-    source: &str,
-    lines: &[&str],
+    source: &ZoomSource<'_>,
     name: &str,
     target: &Symbol,
     context_lines: usize,
@@ -3072,30 +3126,10 @@ fn render_json_zoom(
     let start = target.range.start_line as usize;
     let end = target.range.end_line as usize;
 
-    let content = if end < lines.len() {
-        lines[start..=end].join("\n")
-    } else {
-        lines[start..].join("\n")
-    };
-
-    let ctx_start = start.saturating_sub(context_lines);
-    let context_before: Vec<String> = if ctx_start < start {
-        lines[ctx_start..start]
-            .iter()
-            .map(|line| (*line).to_string())
-            .collect()
-    } else {
-        vec![]
-    };
-    let ctx_end = (end + 1 + context_lines).min(lines.len());
-    let context_after: Vec<String> = if end + 1 < lines.len() {
-        lines[(end + 1)..ctx_end]
-            .iter()
-            .map(|line| (*line).to_string())
-            .collect()
-    } else {
-        vec![]
-    };
+    let content = source.body(start, end);
+    let context_before = source.lines_before(start, context_lines);
+    let context_after = source.lines_after(end, context_lines);
+    let source: &str = &source.text;
 
     // The call annotations below come from this file's own syntax tree and
     // are always computed. When the callgraph index is not ready, zoom adds an
@@ -4290,7 +4324,6 @@ mod tests {
         let path = dir.path().join("converted.md");
         let url = "https://example.com/src/source.rs.html";
         let source = "# crate\\_name/\n\nsource.rs\n\n# crate\\_name/\n\nsecond section\n";
-        let lines = source.lines().collect::<Vec<_>>();
         std::fs::write(&path, source).unwrap();
         let req = make_zoom_request("heading-miss", url, "source.rs", None);
         let ask = |name: &str| {
@@ -4299,8 +4332,7 @@ mod tests {
                 &ctx,
                 &path,
                 url,
-                source,
-                &lines,
+                &ZoomSource::new(source),
                 name,
                 0,
                 false,
@@ -5014,7 +5046,6 @@ function helper(value: number): number {
                 .collect::<String>()
         );
         std::fs::write(&path, &source).unwrap();
-        let lines = source.lines().collect::<Vec<_>>();
         let names = (1..40).map(|i| format!("f{i}")).collect::<Vec<_>>();
         let req = make_zoom_request_cg("many", path.to_str().unwrap(), "f1");
         ZOOM_INDEXED_OFFSET_LOOKUPS.with(|count| count.set(0));
@@ -5028,8 +5059,7 @@ function helper(value: number): number {
                 &ctx,
                 &path,
                 path.to_str().unwrap(),
-                &source,
-                &lines,
+                &ZoomSource::new(&source),
                 name,
                 0,
                 true,
@@ -5055,8 +5085,7 @@ function helper(value: number): number {
                 &ctx,
                 &path,
                 path.to_str().unwrap(),
-                &source,
-                &lines,
+                &ZoomSource::new(&source),
                 name,
                 0,
                 true,
@@ -5219,8 +5248,7 @@ import { before, acquireRefreshFileLock, after } from './ops';
             &ctx,
             &path,
             file,
-            &source,
-            &source.lines().collect::<Vec<_>>(),
+            &ZoomSource::new(&source),
             "target",
             0,
             true,
@@ -5888,7 +5916,6 @@ def local():
         let url = "https://example.com/docs";
         let source = "# What Nuance Live is [#what-it-is]\n\nintro\n\n## FAQ [#faq]\n\nfaq body\n\n## Guide {#guide}\n\nguide body\n";
         std::fs::write(&path, source).unwrap();
-        let lines = source.lines().collect::<Vec<_>>();
         let req = make_zoom_request("heading-explicit-id", url, "FAQ", None);
         let ask = |name: &str| {
             zoom_one_symbol(
@@ -5896,8 +5923,7 @@ def local():
                 &ctx,
                 &path,
                 url,
-                source,
-                &lines,
+                &ZoomSource::new(source),
                 name,
                 0,
                 false,
@@ -5948,7 +5974,6 @@ def local():
         let url = "https://example.com/docs";
         let source = "## FAQ [#first]\n\nfirst body\n\n## FAQ [#second]\n\nsecond body\n";
         std::fs::write(&path, source).unwrap();
-        let lines = source.lines().collect::<Vec<_>>();
         let req = make_zoom_request("heading-explicit-ambiguous", url, "FAQ", None);
         let ask = |name: &str| {
             zoom_one_symbol(
@@ -5956,8 +5981,7 @@ def local():
                 &ctx,
                 &path,
                 url,
-                source,
-                &lines,
+                &ZoomSource::new(source),
                 name,
                 0,
                 false,
@@ -5981,7 +6005,6 @@ def local():
         let url = "https://example.com/docs";
         let source = "## FAQ [#first]\n\nfirst body\n\n## FAQ [#second]\n\nsecond body\n";
         std::fs::write(&path, source).unwrap();
-        let lines = source.lines().collect::<Vec<_>>();
         let req = make_zoom_request("heading-full-name", url, "FAQ", None);
         let ask = |name: &str| {
             zoom_one_symbol(
@@ -5989,8 +6012,7 @@ def local():
                 &ctx,
                 &path,
                 url,
-                source,
-                &lines,
+                &ZoomSource::new(source),
                 name,
                 0,
                 false,
@@ -6071,7 +6093,6 @@ def local():
         let url = "https://example.com/docs";
         let source = "## FAQ\n\nbare body\n\n## FAQ [#second]\n\nsecond body\n";
         std::fs::write(&path, source).unwrap();
-        let lines = source.lines().collect::<Vec<_>>();
         let req = make_zoom_request("heading-mixed-bare-id", url, "FAQ", None);
         let ask = |name: &str| {
             zoom_one_symbol(
@@ -6079,8 +6100,7 @@ def local():
                 &ctx,
                 &path,
                 url,
-                source,
-                &lines,
+                &ZoomSource::new(source),
                 name,
                 0,
                 false,
@@ -6132,7 +6152,6 @@ def local():
         let url = "https://example.com/docs";
         let source = "## #include\n\ninclude body\n\n## Other\n\nother body\n";
         std::fs::write(&path, source).unwrap();
-        let lines = source.lines().collect::<Vec<_>>();
         let req = make_zoom_request("heading-hash-text", url, "#include", None);
         let ask = |name: &str| {
             zoom_one_symbol(
@@ -6140,8 +6159,7 @@ def local():
                 &ctx,
                 &path,
                 url,
-                source,
-                &lines,
+                &ZoomSource::new(source),
                 name,
                 0,
                 false,
@@ -6181,7 +6199,6 @@ def local():
         let url = "https://example.com/docs";
         let source = "## FAQ [#faq]\n\nfaq body\n\n## FAQ [#other]\n\nother body\n";
         std::fs::write(&path, source).unwrap();
-        let lines = source.lines().collect::<Vec<_>>();
         let req = make_zoom_request("heading-anchor-slug", url, "FAQ", None);
         let ask = |name: &str| {
             zoom_one_symbol(
@@ -6189,8 +6206,7 @@ def local():
                 &ctx,
                 &path,
                 url,
-                source,
-                &lines,
+                &ZoomSource::new(source),
                 name,
                 0,
                 false,
@@ -6986,6 +7002,197 @@ def local():
             assert_eq!(same_file["symbols"][0]["response"], entries[0]["response"]);
             assert_eq!(same_file["symbols"][1]["response"], entries[2]["response"]);
         }
+    }
+
+    /// Lookups in one file show lines of the same text, so where its lines
+    /// start is worked out once, also in a file that a re-export leads to.
+    #[test]
+    fn zoom_batches_build_one_line_table_per_shown_file() {
+        const NAMES: usize = 40;
+        let ctx = make_ctx();
+        let root = tempfile::tempdir().unwrap();
+        let dir = crate::path_identity::canonicalize_normalized(root.path());
+        let functions = |prefix: &str| {
+            (0..NAMES)
+                .map(|index| {
+                    format!("export function {prefix}{index}() {{\r\n  return {index};\r\n}}\n\n")
+                })
+                .collect::<String>()
+        };
+        let named: Vec<String> = (0..NAMES).map(|index| format!("far{index}")).collect();
+        let local = dir.join("local.ts");
+        let barrel = dir.join("barrel.ts");
+        std::fs::write(&local, functions("near")).unwrap();
+        std::fs::write(dir.join("impl.ts"), functions("far")).unwrap();
+        std::fs::write(
+            &barrel,
+            format!("export {{ {} }} from './impl';\n", named.join(", ")),
+        )
+        .unwrap();
+
+        // The entries of the reply to `targets`, and how many files were read
+        // as targets, read behind a re-export, and split into lines.
+        let run = |targets: serde_json::Value| {
+            let req = serde_json::from_value(serde_json::json!({
+                "id": "line-tables", "command": "zoom", "targets": targets,
+                "context_lines": 2,
+            }))
+            .unwrap();
+            for count in [&ZOOM_FILE_READS, &ZOOM_FOLLOWED_READS, &ZOOM_LINE_TABLES] {
+                count.with(|count| count.set(0));
+            }
+            let reply = handle_zoom(&req, &ctx);
+            assert!(reply.success, "{:?}", reply.data);
+            let entries = reply.data["targets"].as_array().unwrap().clone();
+            let work = [&ZOOM_FILE_READS, &ZOOM_FOLLOWED_READS, &ZOOM_LINE_TABLES]
+                .map(|count| count.with(|count| count.get()));
+            (entries, work)
+        };
+        let alone = |file: &Path, name: &str, work: [usize; 3]| {
+            let (mut entries, counted) = run(serde_json::json!([{"file": file, "symbol": name}]));
+            assert_eq!(counted, work, "{name}");
+            assert_eq!(
+                entries[0]["response"]["success"], true,
+                "{name}: {entries:?}"
+            );
+            entries.remove(0)
+        };
+        for count in [1, 10, NAMES] {
+            let near: Vec<String> = (0..count).map(|index| format!("near{index}")).collect();
+            let (entries, work) = run(serde_json::json!([{"file": local, "symbols": near}]));
+            assert_eq!(work, [1, 0, 1], "{count} names");
+            assert_eq!(entries.len(), count);
+            for (entry, name) in entries.iter().zip(&near) {
+                assert_eq!(*entry, alone(&local, name, [1, 0, 1]));
+            }
+
+            let far = &named[..count];
+            let (entries, work) = run(serde_json::json!([{"file": barrel, "symbols": far}]));
+            assert_eq!(work, [1, 1, 1], "{count} names behind a re-export");
+            assert_eq!(entries.len(), count);
+            for (index, (entry, name)) in entries.iter().zip(far).enumerate() {
+                assert_eq!(*entry, alone(&barrel, name, [1, 1, 1]));
+                assert_eq!(
+                    entry["response"]["content"],
+                    format!("export function far{index}() {{\n  return {index};\n}}")
+                );
+            }
+        }
+
+        let interleaved: Vec<_> = (0..10)
+            .flat_map(|index| {
+                [
+                    serde_json::json!({"file": local, "symbol": format!("near{index}")}),
+                    serde_json::json!({"file": barrel, "symbol": format!("far{index}")}),
+                ]
+            })
+            .collect();
+        let (entries, work) = run(interleaved.into());
+        assert_eq!(work, [2, 1, 2]);
+        assert_eq!(entries.len(), 20);
+        for (index, pair) in entries.chunks(2).enumerate() {
+            assert_eq!(pair[0], alone(&local, &format!("near{index}"), [1, 0, 1]));
+            assert_eq!(pair[1], alone(&barrel, &format!("far{index}"), [1, 1, 1]));
+        }
+    }
+
+    #[test]
+    fn a_followed_file_is_read_again_only_when_it_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("impl.ts");
+        std::fs::write(&path, "one\n").unwrap();
+        let mut analysis = ZoomAnalysisMemo::default();
+        ZOOM_FOLLOWED_READS.with(|count| count.set(0));
+        for _ in 0..3 {
+            let source = analysis.followed_source(&path).unwrap();
+            assert_eq!(source.lines(0..1), ["one"]);
+        }
+        assert_eq!(ZOOM_FOLLOWED_READS.with(|count| count.get()), 1);
+
+        std::fs::write(&path, "another\ntext\n").unwrap();
+        let source = analysis.followed_source(&path).unwrap();
+        assert_eq!(source.lines(0..2), ["another", "text"]);
+        assert_eq!(ZOOM_FOLLOWED_READS.with(|count| count.get()), 2);
+
+        // Known bytes are no answer for a file that cannot be opened now.
+        std::fs::remove_file(&path).unwrap();
+        assert!(analysis.followed_source(&path).is_none());
+    }
+
+    #[test]
+    fn zoom_source_lines_are_those_of_the_text() {
+        for text in [
+            "",
+            "\n",
+            "a",
+            "a\n",
+            "a\r\n",
+            "a\r",
+            "\r\n\r\n",
+            "a\n\nb",
+            "a\r\r\nb\r",
+            "é\n界",
+        ] {
+            let source = ZoomSource::new(text);
+            let expected: Vec<&str> = text.lines().collect();
+            assert_eq!(source.line_count(), expected.len(), "{text:?}");
+            assert_eq!(source.lines(0..source.line_count()), expected, "{text:?}");
+        }
+    }
+
+    /// Finding the keys of a downloaded JSON document reads all of it, so the
+    /// lookups of one call share them and need no lines.
+    #[test]
+    fn json_url_zoom_batches_scan_the_document_once() {
+        use crate::commands::url_output::{JsonKeys, JSON_KEY_SCANS};
+        let url = "https://example.com/data";
+        let path = PathBuf::from("/cache/data.json");
+        let source = "{\"a\": 1, \"b\": {\"c\": [1, 2]}, \"a\": 3, \"cut\": [1, 2";
+        let ctx = make_ctx();
+        let req = make_zoom_request("url-keys", url, "a", None);
+        let names = ["a", "b", "cut", "absent", "a", "gone"];
+
+        JSON_KEY_SCANS.with(|count| count.set(0));
+        ZOOM_LINE_TABLES.with(|count| count.set(0));
+        let mut memo = ZoomTargetMemo::default();
+        memo.files
+            .insert(url.to_string(), (path.clone(), ZoomSource::new(source)));
+        let targets: Vec<_> = names
+            .iter()
+            .map(|name| zoom_one_target_response(&req, &ctx, url, name, 3, false, &mut memo))
+            .collect();
+        assert_eq!(JSON_KEY_SCANS.with(|count| count.replace(0)), 1);
+
+        let batch = zoom_batch_symbols(
+            &req,
+            &ctx,
+            &path,
+            url,
+            &ZoomSource::new(source),
+            &names.map(String::from),
+            3,
+            false,
+        );
+        assert_eq!(JSON_KEY_SCANS.with(|count| count.replace(0)), 1);
+        assert_eq!(ZOOM_LINE_TABLES.with(|count| count.get()), 0);
+
+        for (index, name) in names.iter().enumerate() {
+            let expected = JsonKeys::scan(source).preview(&req, source, Some(*name));
+            for shared in [
+                &targets[index].data,
+                &batch.data["symbols"][index]["response"],
+            ] {
+                assert_eq!(shared["content"], expected.data["content"], "{name}");
+                assert_eq!(shared["kind"], expected.data["kind"], "{name}");
+            }
+        }
+        assert_eq!(targets[0].data["content"], "1");
+        assert_eq!(targets[1].data["content"], "{\"c\": [1, 2]}");
+        assert!(targets[2].data["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Partial value"));
+        assert_eq!(targets[3].data["kind"], "json_keys");
     }
 
     #[test]

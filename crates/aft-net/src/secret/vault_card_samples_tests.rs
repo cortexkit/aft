@@ -178,3 +178,40 @@ async fn every_recorded_use_of_a_key_ends_as_the_vault_means_it() {
     }
     assert_eq!(keys, 6);
 }
+
+/// Cards that the person answers hours later. AFT must neither end such a card
+/// before the vault does nor take a repeated question for a new card.
+#[test]
+fn a_card_that_waits_for_a_day_keeps_the_end_that_the_vault_gave_it() {
+    use super::consent::card_end_ms;
+    use super::vault_card::{Step, VaultCardWait};
+    use super::wire::{parse_reply, SecretUseReply};
+    use sha2::{Digest, Sha256};
+
+    let text = include_str!("../../tests/fixtures/secret/secret-card-day-v1/cases.json");
+    let sums = include_str!("../../tests/fixtures/secret/secret-card-day-v1/SHA256SUMS");
+    assert_eq!(
+        sums.trim_end(),
+        format!("{:x}  cases.json", Sha256::digest(text))
+    );
+    let samples: Value = serde_json::from_str(text).unwrap();
+    let cases = samples["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for case in cases {
+        let name = &case["case"];
+        let mut wait = VaultCardWait::default();
+        for use_of_it in ["first_use", "repeat"] {
+            let step = &case[use_of_it];
+            let Ok(SecretUseReply::CardFiled(card)) = parse_reply(&step["reply"]) else {
+                panic!("{name} {use_of_it}: no card");
+            };
+            let now = step["at_ms"].as_u64().unwrap();
+            assert_eq!(wait.card(&card, now), Step::AskAgain, "{name} {use_of_it}");
+            assert_eq!(
+                Some(card_end_ms(card.expires_at_ms, now)),
+                step["reply"]["expires_at_ms"].as_u64(),
+                "{name} {use_of_it}"
+            );
+        }
+    }
+}

@@ -1,7 +1,9 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::checkpoint::checkpoint_durability;
-use crate::commands::restore_checkpoint::requested_restore_paths;
+use crate::commands::content_target::text_behind_link;
+use crate::commands::restore_checkpoint::{requested_restore_paths, with_link_targets};
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
@@ -15,7 +17,8 @@ use crate::protocol::{RawRequest, Response};
 /// Returns: `{ name, file_count, paths, created_at, storage_path, durability }`,
 /// plus `requested_count` when `files` was given. `paths` lists the snapshotted
 /// files. `storage_path` names the durable on-disk directory callers can inspect.
-/// Explicit files are read directly, including untracked or gitignored files. When any requested
+/// Explicit files are read directly, including untracked or gitignored files. For a named link to
+/// a file, that file is saved too and is counted like a named one. When any requested
 /// file cannot be read, `file_count` includes only restorable snapshots and the
 /// response adds `skipped: [{ file, error }, ...]` for every omitted path. When
 /// none of the requested files can be read, the command fails instead.
@@ -300,9 +303,13 @@ fn handle_checkpoint_impl(req: &RawRequest, ctx: &AppContext) -> Result<Response
         files
     };
 
-    let validated_files = validate_checkpoint_files(&req.id, ctx, file_list)?;
-    // Two spellings of one file count once, so `requested_count` compares
-    // like with like against the snapshot count.
+    let ValidatedSelection {
+        files: validated_files,
+        link_targets,
+    } = validate_checkpoint_files(&req.id, ctx, file_list, explicit_request)?;
+    // Two spellings of one file count once, and the file behind a named link
+    // counts too, so `requested_count` compares like with like against the
+    // snapshot count.
     let requested_count = validated_files.len();
 
     let mut checkpoint_store = ctx.checkpoint().lock();
@@ -312,7 +319,12 @@ fn handle_checkpoint_impl(req: &RawRequest, ctx: &AppContext) -> Result<Response
         hook();
     }
     let checkpoint = if explicit_request {
-        checkpoint_store.create_for_files(req.session(), name, validated_files)
+        checkpoint_store.create_for_files_with_link_targets(
+            req.session(),
+            name,
+            validated_files,
+            link_targets,
+        )
     } else {
         checkpoint_store.create_for_tracked_files(req.session(), name, validated_files)
     };
@@ -363,12 +375,20 @@ fn handle_checkpoint_impl(req: &RawRequest, ctx: &AppContext) -> Result<Response
     }
 }
 
+struct ValidatedSelection {
+    files: Vec<PathBuf>,
+    link_targets: HashMap<PathBuf, PathBuf>,
+}
+
 fn validate_checkpoint_files(
     req_id: &str,
     ctx: &AppContext,
     files: Vec<PathBuf>,
-) -> Result<Vec<PathBuf>, Response> {
+    named_by_caller: bool,
+) -> Result<ValidatedSelection, Response> {
     let mut validated = Vec::with_capacity(files.len());
+    let mut named = HashSet::new();
+    let mut link_targets = HashMap::new();
     for path in files {
         // Resolve relative paths against the bound project root so the
         // checkpoint key matches the path the mutating tool recorded. A relative
@@ -379,11 +399,29 @@ fn validate_checkpoint_files(
         // Resolving only ancestors preserves a final symlink for the snapshot
         // reader while still rejecting symlinked parents that escape the root.
         let validated_path = ctx.validate_write_location(req_id, &input)?;
-        if !validated.contains(&validated_path) {
-            validated.push(validated_path);
+        // An edit through a link changes the file behind it, so whoever wants
+        // to come back to a link they name needs that text as well. A path
+        // from the undo history is exactly the entry that was changed.
+        let behind_link = if named_by_caller {
+            named.insert(validated_path.clone());
+            text_behind_link(ctx, req_id, &validated_path)?
+        } else {
+            None
+        };
+        if let Some(target) = &behind_link {
+            link_targets.insert(validated_path.clone(), target.clone());
+        }
+        for path in std::iter::once(validated_path).chain(behind_link) {
+            if !validated.contains(&path) {
+                validated.push(path);
+            }
         }
     }
-    Ok(validated)
+    link_targets.retain(|_, target| !named.contains(target));
+    Ok(ValidatedSelection {
+        files: validated,
+        link_targets,
+    })
 }
 
 /// Handle the `checkpoint_paths` command: return paths a checkpoint restore would write.
@@ -407,8 +445,11 @@ pub fn handle_checkpoint_paths(req: &RawRequest, ctx: &AppContext) -> Response {
         Err(response) => return response,
     };
 
-    let mut checkpoint_store = ctx.checkpoint().lock();
-    match checkpoint_store.absolute_file_paths(req.session(), name) {
+    let saved_paths = ctx
+        .checkpoint()
+        .lock()
+        .absolute_file_paths(req.session(), name);
+    match saved_paths {
         Ok(paths) => {
             let paths = match requested_paths {
                 Some(requested_paths) => {
@@ -424,7 +465,10 @@ pub fn handle_checkpoint_paths(req: &RawRequest, ctx: &AppContext) -> Response {
                             );
                         }
                     }
-                    requested_paths
+                    match with_link_targets(req, ctx, name, requested_paths) {
+                        Ok(paths) => paths,
+                        Err(response) => return response,
+                    }
                 }
                 None => paths,
             };

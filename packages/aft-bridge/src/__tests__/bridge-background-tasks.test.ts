@@ -122,6 +122,84 @@ describe("BinaryBridge background task accounting", () => {
   });
 });
 
+describe("BinaryBridge background task accounting for watched tasks", () => {
+  function watchFrame(taskId: string, extra: Record<string, unknown> = {}): string {
+    return JSON.stringify({
+      type: "bash_pattern_match",
+      task_id: taskId,
+      session_id: "session-1",
+      watch_id: "watch-1",
+      match_text: "READY",
+      match_offset: 0,
+      context: "READY",
+      once: true,
+      reason: "pattern_match",
+      ...extra,
+    });
+  }
+
+  function watchedBridge(taskId: string): BinaryBridge {
+    const bridge = new BinaryBridge("/tmp/aft-does-not-need-to-exist", process.cwd());
+    deliverResponse(bridge, "bash", { success: true, task_id: taskId, status: "running" });
+    return bridge;
+  }
+
+  test("a watch that reports the task's exit ends the task and releases the event loop", () => {
+    const bridge = watchedBridge("bash-watched");
+    const child = { held: true, ref() {}, unref() {} };
+    child.ref = () => {
+      child.held = true;
+    };
+    child.unref = () => {
+      child.held = false;
+    };
+    (bridge as unknown as { process: unknown }).process = child;
+
+    internals(bridge).processStdoutLine(
+      watchFrame("bash-watched", { watch_id: "exit", reason: "task_exit" }),
+    );
+
+    expect(bridge.hasOutstandingBackgroundTasks()).toBe(false);
+    expect(child.held).toBe(false);
+  });
+
+  test("the last batch of a line watch ends the task, an earlier batch does not", () => {
+    const bridge = watchedBridge("bash-lines");
+    const batch = {
+      lines: [],
+      dropped_lines: 1,
+      first_dropped_offset: 0,
+      first_dropped_stream: "stdout",
+      skipped_long_lines: 0,
+    };
+    internals(bridge).processStdoutLine(watchFrame("bash-lines", { once: false, batch }));
+    expect(bridge.hasOutstandingBackgroundTasks()).toBe(true);
+    internals(bridge).processStdoutLine(
+      watchFrame("bash-lines", { once: false, batch: { ...batch, terminal_summary: true } }),
+    );
+    expect(bridge.hasOutstandingBackgroundTasks()).toBe(false);
+  });
+
+  test("a match keeps a running task, and its confirmation ends a task that has exited", () => {
+    const bridge = watchedBridge("bash-matched");
+    internals(bridge).processStdoutLine(watchFrame("bash-matched"));
+    expect(bridge.hasOutstandingBackgroundTasks()).toBe(true);
+
+    const ack = (task_settled: boolean) =>
+      deliverResponse(bridge, "bash_ack_completions", {
+        success: true,
+        acked_task_ids: [],
+        acked_matches: [
+          { task_id: "bash-matched", watch_id: "watch-1", watch_removed: true, task_settled },
+        ],
+      });
+    ack(false);
+    expect(bridge.hasOutstandingBackgroundTasks()).toBe(true);
+    ack(true);
+    expect(bridge.hasOutstandingBackgroundTasks()).toBe(false);
+  });
+});
+
 describe("BinaryBridge background task accounting on bridge death", () => {
   function deathInternals(bridge: BinaryBridge): {
     killHungChild(attribution: string, sessionId: string | undefined): void;

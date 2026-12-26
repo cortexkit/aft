@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use crate::db::TrackedConnection;
 use crate::db::{DbGuard, DbMutex};
+use aft_base::call_places;
+use aft_base::held_entry::HeldEntry;
 use aft_base::settings_approval::{before_link, before_remove};
 use rusqlite::Connection;
 
@@ -17,12 +19,16 @@ use sha2::{Digest, Sha256};
 #[cfg(any(test, feature = "test-support"))]
 mod bridge_fixture;
 mod capture_reads;
+mod case_changes;
+mod depth;
 #[cfg(test)]
 mod interrupted_step_tests;
-mod keys;
+pub mod keys;
+mod link_steps;
 mod locks;
 use locks::*;
 pub mod latency;
+mod moves;
 pub mod namespace;
 pub(crate) use namespace::request_harness_segment;
 use namespace::request_session;
@@ -34,16 +40,21 @@ mod ordinary_format_tests;
 pub(crate) mod portable;
 mod post_state;
 pub mod purge;
+pub(crate) mod restore_files;
 pub mod retention;
+mod session_order;
+mod session_record;
 mod skipped_undo;
 mod stack_discovery;
 
 use capture_reads::read_captured_content;
 #[cfg(any(test, feature = "test-support"))]
 pub use capture_reads::{capture_read_count, reset_capture_read_count};
+use depth::trim_stack_to_depth;
 use keys::canonicalize_key;
-pub use post_state::{external_change_warning, with_expected_content};
-use post_state::{PendingPostState, PostStateDurability};
+pub use post_state::{external_change_warning, installed, with_expected_content};
+use post_state::{missing_undo_path_warning, PendingPostState, PostStateDurability};
+use restore_files::*;
 #[cfg(test)]
 use tests::{rollback_cleanup_now, AFTER_BACKUP_NAMESPACE_ADMISSION, BEFORE_BACKUP_STACK_LEASE};
 
@@ -326,8 +337,12 @@ pub struct BackupEntry {
     /// the undo overwrote it (restore it with `aft_safety restore`).
     pub external_change_checkpoint: Option<String>,
     /// For a [`BackupEntryKind::HardLink`] entry: the key of the entry in the
-    /// same operation that carries the shared content; undo links to it.
+    /// same operation that carries the shared content; undo links to it. For any
+    /// other entry: the key of the file that the operation moved here.
     pub link_to: Option<PathBuf>,
+    /// The key that the file got when the operation changed only the case of
+    /// its name, so that undo finds this entry by the new name too.
+    pub renamed_to: Option<PathBuf>,
     /// For a content entry of a hard-linked file that also had links outside
     /// the deleted tree: undo can restore the content, but only as an
     /// independent copy that no longer shares data with those outside links.
@@ -440,7 +455,7 @@ pub enum PathFingerprint {
 }
 
 impl PathFingerprint {
-    fn of_bytes(bytes: &[u8]) -> Self {
+    pub(crate) fn of_bytes(bytes: &[u8]) -> Self {
         #[cfg(any(test, feature = "test-support"))]
         A03_FINGERPRINT_HASHES.with(|count| count.set(count.get() + 1));
         Self::Content(blake3::hash(bytes).to_hex().to_string())
@@ -461,7 +476,7 @@ impl PathFingerprint {
             Ok(metadata) if metadata.is_file() => {
                 #[cfg(any(test, feature = "test-support"))]
                 A03_LIVE_FINGERPRINT_READS.with(|count| count.set(count.get() + 1));
-                std::fs::read(path)
+                call_places::read(path)
                     .map(|bytes| Self::of_bytes(&bytes))
                     .unwrap_or(Self::Other)
             }
@@ -789,6 +804,7 @@ impl TryFrom<BackupRow> for BackupEntry {
                 .as_ref()
                 .and_then(|metadata| metadata.imported_guard.clone()),
             link_to,
+            renamed_to: None,
             created_dirs: restore_metadata
                 .map(|metadata| metadata.created_dirs)
                 .unwrap_or_default(),
@@ -861,7 +877,7 @@ fn refuse_external_change(paths: &[PathBuf]) -> Result<String, AftError> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupSkippedReason {
     TooLarge,
@@ -877,14 +893,6 @@ impl BackupSkippedReason {
             Self::Disabled => "disabled",
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct SkippedBackup {
-    path: PathBuf,
-    op_id: Option<String>,
-    reason: BackupSkippedReason,
-    order: u128,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -953,8 +961,8 @@ pub struct BackupStore {
     /// Unknown stacks take the full repair path once before append deltas begin.
     db_mirrored_stacks: RwLock<HashMap<String, HashSet<PathBuf>>>,
     policy: BackupPolicy,
-    /// In-process mutation records whose undo snapshot was intentionally skipped.
-    skipped_backups: HashMap<(Option<String>, String), Vec<SkippedBackup>>,
+    /// Changes without a backup that are not in the session's record yet.
+    skipped_backups: HashMap<(Option<String>, String), Vec<skipped_undo::SkippedBackup>>,
     /// Stack entries whose mutation has not finished yet. Once the request that
     /// took them has written, `record_post_mutation_states` stamps each with
     /// what it left.
@@ -1545,48 +1553,6 @@ impl BackupStore {
         Ok(Some(id))
     }
 
-    /// Record that `path` was created by the operation and should be removed
-    /// if that operation is undone. No file content is captured.
-    pub fn snapshot_op_tombstone(
-        &mut self,
-        session: &str,
-        op_id: &str,
-        path: &Path,
-        description: &str,
-    ) -> Result<Option<String>, AftError> {
-        let session = &*request_session(session)?;
-        if !self.prepare_snapshot(session, path, Some(op_id), true)? {
-            return Ok(None);
-        }
-        let key = canonicalize_key(path);
-        let _disk_lock = self.begin_snapshot(session, &key)?;
-        let created_dirs = path.parent().map(missing_parent_dirs).unwrap_or_default();
-        let (id, order) = self.next_id_and_order();
-        let entry = BackupEntry {
-            backup_id: id.clone(),
-            content: BackupContent::Captured(Arc::from([])),
-            timestamp: current_timestamp(),
-            order,
-            description: description.to_string(),
-            op_id: Some(op_id.to_string()),
-            kind: BackupEntryKind::Tombstone,
-            mode: None,
-            link_target: None,
-            created_dirs,
-            post_state: None,
-            external_change_before: false,
-            external_change_checkpoint: None,
-            link_to: None,
-            hardlink_detached: false,
-            imported_guard: None,
-        };
-
-        self.persist_new_entry_locked(session, &key, entry)?;
-        self.touch_session(session);
-
-        Ok(Some(id))
-    }
-
     /// Record a directory so undoing `op_id` recreates it, empty or not, with
     /// its current mode. The directory's contents are recorded separately.
     pub fn snapshot_directory_with_op(
@@ -1606,7 +1572,7 @@ impl BackupStore {
                     message: format!("backup: '{}' is not a directory", path.display()),
                 });
             }
-            let mut entry = metadata_only_entry(id, order, description, op_id);
+            let mut entry = metadata_only_entry(id, order, description, Some(op_id));
             entry.kind = BackupEntryKind::Directory;
             entry.mode = file_mode(&metadata);
             Ok(entry)
@@ -1625,7 +1591,7 @@ impl BackupStore {
     ) -> Result<Option<String>, AftError> {
         let link_to = canonicalize_key(link_to);
         self.snapshot_built_entry(session, path, op_id, |id, order| {
-            let mut entry = metadata_only_entry(id, order, description, op_id);
+            let mut entry = metadata_only_entry(id, order, description, Some(op_id));
             entry.kind = BackupEntryKind::HardLink;
             entry.link_to = Some(link_to);
             Ok(entry)
@@ -1662,6 +1628,7 @@ impl BackupStore {
             let _maintenance = latency::time(latency::Part::Maintenance);
             self.run_snapshot_maintenance(session, key)?;
         }
+        self.seed_session_order(session);
         let disk_lock = {
             let _stack_lock = latency::time(latency::Part::StackLock);
             self.acquire_stack_disk_lock(session, key)?
@@ -1860,13 +1827,9 @@ impl BackupStore {
     ) -> Result<RestoredOperation, AftError> {
         let (restored, warnings, external_change_checkpoint) =
             self.apply_operation_restore_locked(session, &plan.op_id, &plan.keys, save_external)?;
-        let skipped = self.skipped_session(session);
-        if let Some(skips) = self.skipped_backups.get_mut(&skipped) {
-            skips.retain(|skip| skip.op_id.as_deref() != Some(plan.op_id.as_str()));
-            if skips.is_empty() {
-                self.skipped_backups.remove(&skipped);
-            }
-        }
+        self.forget_skips(session, |skip| {
+            skip.op_id.as_deref() == Some(plan.op_id.as_str())
+        });
         self.touch_session(session);
         Ok(RestoredOperation {
             op_id: plan.op_id.clone(),
@@ -1903,6 +1866,7 @@ impl BackupStore {
         let mut symlink_targets = Vec::new();
         let mut tombstone_targets = Vec::new();
         let mut capture_targets = Vec::new();
+        let mut recreated_warnings = Vec::new();
         for key in keys {
             let entry = self
                 .entries
@@ -1916,6 +1880,7 @@ impl BackupStore {
             if let Some(guard) = &entry.imported_guard {
                 guard.check(key, self.portable_registry.as_deref())?;
             }
+            recreated_warnings.extend(missing_undo_path_warning(key, &entry)?);
             if self.needs_capture_before_undo(session, &entry, key, keys) {
                 capture_targets.push(key.clone());
             }
@@ -1993,15 +1958,16 @@ impl BackupStore {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     if let Some(parent) = key.parent() {
                         if !parent.as_os_str().is_empty() && !operation_dirs.contains(parent) {
-                            let missing = missing_parent_dirs(parent);
-                            if let Err(error) = std::fs::create_dir_all(parent) {
-                                rollback.created_dirs.extend(missing);
+                            if let Err(error) =
+                                create_folders_above(key, &mut rollback.created_dirs)
+                            {
                                 return Err(rollback.abort(parent, error.to_string()));
                             }
-                            rollback.created_dirs.extend(missing);
                         }
                     }
-                    if let Err(error) = std::fs::create_dir(key) {
+                    if let Err(error) =
+                        HeldEntry::of(key).and_then(|entry| entry.create_folder(None))
+                    {
                         return Err(rollback.abort(key, error.to_string()));
                     }
                     rollback.created_dirs.push(key.clone());
@@ -2025,12 +1991,9 @@ impl BackupStore {
             if parent.as_os_str().is_empty() || operation_dirs.contains(parent) {
                 continue;
             }
-            let missing = missing_parent_dirs(parent);
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                rollback.created_dirs.extend(missing);
+            if let Err(error) = create_folders_above(key, &mut rollback.created_dirs) {
                 return Err(rollback.abort(parent, error.to_string()));
             }
-            rollback.created_dirs.extend(missing);
         }
 
         for (key, entry, existing_state) in &content_targets {
@@ -2066,13 +2029,11 @@ impl BackupStore {
             .iter()
             .flat_map(|(_, entry, _)| entry.created_dirs.iter().cloned())
             .collect::<Vec<_>>();
-        remove_created_dirs_best_effort(&tombstone_created_dirs);
+        let _ = rollback_created_dirs(&tombstone_created_dirs);
 
         let mut warnings = self
-            .skipped_backups
-            .get(&self.skipped_session(session))
+            .skips(session)
             .into_iter()
-            .flatten()
             .filter(|skip| skip.op_id.as_deref() == Some(op_id))
             .map(|skip| {
                 format!(
@@ -2081,6 +2042,7 @@ impl BackupStore {
                     skip.reason.as_str()
                 )
             })
+            .chain(recreated_warnings)
             .collect::<Vec<_>>();
         if let Some(checkpoint) = &external_change_checkpoint {
             warnings.push(format!(
@@ -2166,7 +2128,13 @@ impl BackupStore {
         let session = &*request_session(session)?;
         refuse_storage_path(path)?;
         self.run_restore_maintenance()?;
-        let key = canonicalize_key(path);
+        let key = self.undo_key(session, path);
+        // Undo of a change of case writes the file under its old name.
+        let path = if key == canonicalize_key(path) {
+            path
+        } else {
+            key.as_path()
+        };
         let _disk_lock = self.acquire_stack_disk_lock(session, &key)?;
 
         match self.read_stack_from_disk_unlocked(session, &key) {
@@ -2243,58 +2211,6 @@ impl BackupStore {
         })
     }
 
-    /// Undo the newest backup of `path`. Content the file gained outside AFT
-    /// since AFT last wrote it is first handed to `save_external` (a
-    /// checkpoint), so the restore never destroys it, and it does not become
-    /// an undo step: repeated undo keeps walking back through AFT's history.
-    fn restore_top_preserving_external_change(
-        &mut self,
-        session: &str,
-        key: &Path,
-        path: &Path,
-        save_external: &mut ExternalChangeSaver<'_>,
-    ) -> Result<RestoredLatest, AftError> {
-        let top = self
-            .entries
-            .get(session)
-            .and_then(|files| files.get(key))
-            .and_then(|stack| stack.last())
-            .cloned()
-            .ok_or_else(|| AftError::NoUndoHistory {
-                path: path.display().to_string(),
-            })?;
-
-        if let Some(guard) = &top.imported_guard {
-            guard.check(path, self.portable_registry.as_deref())?;
-        }
-        let checkpoint = if self.needs_capture_before_undo(session, &top, path, &[]) {
-            self.ensure_preservable(path)?;
-            Some(save_external(&[key.to_path_buf()])?)
-        } else {
-            None
-        };
-
-        let (entry, _) = self
-            .do_restore_locked(session, key, path)
-            .map_err(|error| match (&checkpoint, error) {
-                (Some(name), AftError::IoError { path, message }) => AftError::IoError {
-                    path,
-                    message: format!(
-                        "{message}; the content found at the path was saved as checkpoint '{name}'"
-                    ),
-                },
-                (_, error) => error,
-            })?;
-        if let Some(name) = &checkpoint {
-            self.mark_external_change_checkpoint_locked(session, key, name)?;
-        }
-        Ok(RestoredLatest {
-            warning: checkpoint.as_deref().map(external_change_warning),
-            entry,
-            external_change_checkpoint: checkpoint,
-        })
-    }
-
     /// Refuse an undo whose overwritten content could not be preserved under
     /// the backup policy (for example a file over the size cap).
     fn ensure_preservable(&self, path: &Path) -> Result<(), AftError> {
@@ -2350,7 +2266,7 @@ impl BackupStore {
             return Vec::new();
         };
         let session = &*session;
-        let key = canonicalize_key(path);
+        let key = self.undo_key(session, path);
         let _disk_lock = match self.acquire_stack_disk_lock(session, &key) {
             Ok(lock) => lock,
             Err(error) => {
@@ -2458,7 +2374,7 @@ impl BackupStore {
     /// without popping the undo stack or writing restored file contents.
     pub fn preview_latest_path(&self, session: &str, path: &Path) -> Result<PathBuf, AftError> {
         let session = &*request_session(session)?;
-        let key = canonicalize_key(path);
+        let key = self.undo_key(session, path);
         if self.latest_head_for_key(session, &key).is_some() {
             Ok(key)
         } else {
@@ -2625,7 +2541,7 @@ impl BackupStore {
 
     fn next_id_and_order(&self) -> (String, u128) {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        let order = ((current_timestamp_nanos() as u128) << 32) | u128::from(n);
+        let order = ((session_order::current_timestamp_nanos() as u128) << 32) | u128::from(n);
         (format!("backup-{}", n), order)
     }
 
@@ -2969,6 +2885,13 @@ impl BackupStore {
         key: &Path,
         mut entry: BackupEntry,
     ) -> Result<(), AftError> {
+        let session_order = self.session_order_lock(session);
+        let mut highest = session_order.as_ref().map(|order| {
+            order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        entry.order = self.order_above_session(session, entry.order, highest.as_deref_mut())?;
         // The description is persisted with the entry everywhere it is stored,
         // so the run tag survives restarts without a schema change.
         if let Some(run_id) = REQUEST_RUN_ID.with(|slot| slot.borrow().clone()) {
@@ -2984,29 +2907,16 @@ impl BackupStore {
             .and_then(|files| files.remove(key))
             .unwrap_or_default();
 
-        // Link the new entry to the one below it. When the previous mutation's
-        // result is known and the path now holds something else, the file was
-        // changed outside AFT in between. When the previous entry belongs to an
-        // earlier mutation of this same request, its result is exactly what
-        // this snapshot captured.
         let captured_state = PathFingerprint::of_entry(&entry);
         entry.post_state = post_state::take_expected();
-        let mut restamped_previous = None;
-        if let Some(previous) = stack.last_mut() {
-            if self
-                .pending_post_state_index(session, key, &previous.backup_id)
-                .is_some_and(|index| self.pending_post_states[index].is_owned_by_current_thread())
-            {
-                restamped_previous = Some(previous.post_state.replace(captured_state));
-            } else if let Some(left) = &previous.post_state {
-                if captured_state != PathFingerprint::Other {
-                    entry.external_change_before |= *left != captured_state;
-                }
-            }
-        }
+        let previous = stack.last_mut();
+        let restamped_previous =
+            self.link_to_previous(session, key, previous, &mut entry, &captured_state);
         let previous_id = stack.last().map(|previous| previous.backup_id.clone());
 
-        let mut evicted = drain_stack_to_depth(&mut stack, max_depth.saturating_sub(1));
+        let ended = restamped_previous.is_some();
+        let over = self.steps_over_limit_before(session, key, &stack, &entry, ended);
+        let mut evicted = stack.drain(..over).collect::<Vec<_>>();
         let new_entry_id = entry.backup_id.clone();
         let op_id = entry.op_id.clone();
         if max_depth > 0 {
@@ -3057,6 +2967,7 @@ impl BackupStore {
                 key,
                 new_entry_id,
                 op_id.clone(),
+                captured_state,
             ));
             if let Some(op_id) = op_id {
                 let operation = BackupOperation {
@@ -3253,13 +3164,7 @@ impl BackupStore {
         let session = &*session;
         self.select_resident_namespace();
         let namespace = self.effective_storage_harness();
-        let skipped = self.skipped_session(session);
-        if let Some(skips) = self.skipped_backups.get_mut(&skipped) {
-            skips.retain(|skip| skip.op_id.as_deref() != Some(op_id));
-            if skips.is_empty() {
-                self.skipped_backups.remove(&skipped);
-            }
-        }
+        self.forget_skips(session, |skip| skip.op_id.as_deref() == Some(op_id));
         // Rolled-back mutations have no post-state to annotate. In particular,
         // annotation must not wait on a lease that cleanup just failed to take.
         self.pending_post_states.retain(|pending| {
@@ -3408,13 +3313,9 @@ impl BackupStore {
         self.select_resident_namespace();
         let budget = BackupIoBudget::rollback_cleanup();
         let key = canonicalize_key(path);
-        let skipped = self.skipped_session(session);
-        if let Some(skips) = self.skipped_backups.get_mut(&skipped) {
-            skips.retain(|skip| skip.op_id.as_deref() != Some(op_id) || skip.path != key);
-            if skips.is_empty() {
-                self.skipped_backups.remove(&skipped);
-            }
-        }
+        self.forget_skips(session, |skip| {
+            skip.op_id.as_deref() == Some(op_id) && skip.path == key
+        });
         self.discard_operation_entries_for_path(
             session,
             op_id,
@@ -3562,7 +3463,7 @@ impl BackupStore {
                     path: path.display().to_string(),
                     message: e.to_string(),
                 })?;
-                remove_created_dirs_best_effort(&entry.created_dirs);
+                let _ = rollback_created_dirs(&entry.created_dirs);
             }
         }
 
@@ -4198,38 +4099,7 @@ impl BackupStore {
             }
             BackupSkippedReason::Disabled => {}
         }
-        let (_, order) = self.next_id_and_order();
-        self.skipped_backups
-            .entry(self.skipped_session(session))
-            .or_default()
-            .push(SkippedBackup {
-                path: canonicalize_key(path),
-                op_id: op_id.map(str::to_string),
-                reason,
-                order,
-            });
-    }
-
-    pub fn skipped_reason_for_operation(
-        &self,
-        session: &str,
-        op_id: &str,
-        path: Option<&Path>,
-    ) -> Option<BackupSkippedReason> {
-        let key = path.map(canonicalize_key);
-        self.skipped_backups
-            .get(&self.skipped_session(&request_session(session).ok()?))?
-            .iter()
-            .rev()
-            .find(|skip| {
-                skip.op_id.as_deref() == Some(op_id)
-                    && key.as_ref().is_none_or(|key| &skip.path == key)
-            })
-            .map(|skip| skip.reason)
-    }
-
-    fn skipped_session(&self, session: &str) -> (Option<String>, String) {
-        (self.effective_storage_harness(), session.to_owned())
+        self.add_skip(session, path, op_id, reason);
     }
 
     fn ensure_session_marker(&self, session_dir: &Path, session: &str) -> Result<(), AftError> {
@@ -4490,25 +4360,6 @@ impl BackupStore {
             self.disk_index.insert(session.to_string(), per_session);
         }
         Ok(keys)
-    }
-
-    /// Discover durable paths without making their stacks resident again.
-    fn read_session_disk_index(
-        &self,
-        session: &str,
-    ) -> Result<HashMap<PathBuf, DiskMeta>, AftError> {
-        self.read_session_disk_index_with_budget(session, BackupIoBudget::request())
-    }
-
-    fn read_session_disk_index_with_budget(
-        &self,
-        session: &str,
-        budget: BackupIoBudget,
-    ) -> Result<HashMap<PathBuf, DiskMeta>, AftError> {
-        let Some(session_dir) = self.session_dir(session) else {
-            return Ok(HashMap::new());
-        };
-        stack_discovery::discover_session_stacks(&session_dir, &self.discovery_limits(budget))
     }
 
     fn discovery_limits(&self, budget: BackupIoBudget) -> stack_discovery::DiscoveryLimits {
@@ -4842,10 +4693,7 @@ impl BackupStore {
             message: error.to_string(),
         })?;
 
-        let max_depth = self.policy.max_depth;
-        let retained_start = stack.len().saturating_sub(max_depth);
-        let retained = &stack[retained_start..];
-        let schema_version = if retained.iter().any(|entry| entry.imported_guard.is_some()) {
+        let schema_version = if stack.iter().any(|entry| entry.imported_guard.is_some()) {
             if let Some(root) = self.storage_dir.as_deref() {
                 crate::reader_floor::raise(
                     root,
@@ -4866,7 +4714,7 @@ impl BackupStore {
         let mut referenced_content = HashSet::new();
         let mut ledger_bytes = 0_u64;
 
-        for entry in retained {
+        for entry in stack {
             if let Some(content_path) = content_filename_for_entry(entry) {
                 referenced_content.insert(content_path.clone());
                 let final_path = dir.join(&content_path);
@@ -4888,7 +4736,7 @@ impl BackupStore {
             }
         }
 
-        let entries: Vec<serde_json::Value> = retained
+        let entries: Vec<serde_json::Value> = stack
             .iter()
             .map(|entry| {
                 let mut meta = entry_meta_json(entry);
@@ -4901,7 +4749,7 @@ impl BackupStore {
             "format_version": V2_FORMAT_VERSION,
             "session_id": session,
             "path": key.display().to_string(),
-            "count": retained.len(),
+            "count": stack.len(),
             "entries": entries,
         });
         // Each content file above was flushed to the device on its own, so
@@ -4944,7 +4792,7 @@ impl BackupStore {
             message: error.to_string(),
         })?;
         drop(device_flush);
-        self.persist_stack_post_states(session, key, retained, post_state_durability)?;
+        self.persist_stack_post_states(session, key, stack, post_state_durability)?;
 
         let prune = latency::time(latency::Part::Prune);
         prune_unreferenced_backup_files(&dir, &referenced_content).map_err(|error| {
@@ -4970,10 +4818,10 @@ impl BackupStore {
                 key.to_path_buf(),
                 DiskMeta {
                     dir: dir.clone(),
-                    count: retained.len(),
+                    count: stack.len(),
                 },
             );
-        self.mirror_stack_to_db(session, key, retained, db_plan);
+        self.mirror_stack_to_db(session, key, stack, db_plan);
         Ok(())
     }
 
@@ -5607,35 +5455,29 @@ fn backup_entry_from_path(
     };
 
     Ok(BackupEntry {
-        backup_id,
         content,
-        timestamp: current_timestamp(),
-        order,
-        description: description.to_string(),
-        op_id: op_id.map(str::to_string),
         kind,
         mode,
         link_target,
-        created_dirs: Vec::new(),
-        post_state: None,
-        external_change_before: false,
-        external_change_checkpoint: None,
-        link_to: None,
-        hardlink_detached: false,
-        imported_guard: None,
+        ..metadata_only_entry(backup_id, order, description, op_id)
     })
 }
 
 /// An entry with no content, for kinds that record only metadata; the caller
 /// sets the kind and its fields.
-fn metadata_only_entry(id: String, order: u128, description: &str, op_id: &str) -> BackupEntry {
+fn metadata_only_entry(
+    id: String,
+    order: u128,
+    description: &str,
+    op_id: Option<&str>,
+) -> BackupEntry {
     BackupEntry {
         backup_id: id,
         content: BackupContent::Captured(Arc::from([])),
         timestamp: current_timestamp(),
         order,
         description: description.to_string(),
-        op_id: Some(op_id.to_string()),
+        op_id: op_id.map(str::to_string),
         kind: BackupEntryKind::Content,
         mode: None,
         link_target: None,
@@ -5644,6 +5486,7 @@ fn metadata_only_entry(id: String, order: u128, description: &str, op_id: &str) 
         external_change_checkpoint: None,
         created_dirs: Vec::new(),
         link_to: None,
+        renamed_to: None,
         hardlink_detached: false,
         imported_guard: None,
     }
@@ -5657,22 +5500,9 @@ fn backup_entry_from_capture(
     op_id: Option<&str>,
 ) -> BackupEntry {
     BackupEntry {
-        backup_id,
         content: BackupContent::Captured(capture.shared_bytes()),
-        timestamp: current_timestamp(),
-        order,
-        description: description.to_string(),
-        op_id: op_id.map(str::to_string),
-        kind: BackupEntryKind::Content,
         mode: file_mode(capture.metadata()),
-        link_target: None,
-        created_dirs: Vec::new(),
-        post_state: None,
-        external_change_before: false,
-        external_change_checkpoint: None,
-        link_to: None,
-        hardlink_detached: false,
-        imported_guard: None,
+        ..metadata_only_entry(backup_id, order, description, op_id)
     }
 }
 
@@ -5687,21 +5517,6 @@ fn file_mode(metadata: &std::fs::Metadata) -> Option<u32> {
         let _ = metadata;
         None
     }
-}
-
-fn set_file_mode(path: &Path, mode: Option<u32>) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Some(mode) = mode {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-    }
-    Ok(())
 }
 
 fn capture_path_state(path: &Path) -> Result<RestorePathState, AftError> {
@@ -5727,7 +5542,7 @@ fn capture_path_state(path: &Path) -> Result<RestorePathState, AftError> {
         })?;
         Ok(RestorePathState::Symlink { target })
     } else if metadata.is_file() {
-        let content_bytes = std::fs::read(path).map_err(|error| AftError::IoError {
+        let content_bytes = call_places::read(path).map_err(|error| AftError::IoError {
             path: path.display().to_string(),
             message: error.to_string(),
         })?;
@@ -5737,158 +5552,6 @@ fn capture_path_state(path: &Path) -> Result<RestorePathState, AftError> {
         })
     } else {
         Ok(RestorePathState::Directory)
-    }
-}
-
-fn restore_entry_to_path(path: &Path, entry: &BackupEntry) -> std::io::Result<()> {
-    match entry.kind {
-        BackupEntryKind::Content => restore_regular_file(path, &entry.content_bytes()?, entry.mode),
-        BackupEntryKind::Symlink => {
-            let target = entry.link_target.as_ref().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "symlink backup entry missing target",
-                )
-            })?;
-            restore_symlink(path, target)
-        }
-        BackupEntryKind::Tombstone => remove_tombstone_path(path),
-        BackupEntryKind::Directory => restore_directory(path, entry.mode),
-        BackupEntryKind::HardLink => {
-            let source = entry.link_to.as_ref().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "hard-link backup entry missing link_to",
-                )
-            })?;
-            restore_hard_link(path, source)
-        }
-    }
-}
-
-/// Recreate a directory for a single-path undo. An existing real directory
-/// is left as it is; anything else at the path is an error.
-fn restore_directory(path: &Path, mode: Option<u32>) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "a file or symlink now stands where the directory was",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
-            }
-            std::fs::create_dir(path)?;
-            set_file_mode(path, mode)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// Recreate `path` as a hard link to `source`, replacing a file or symlink
-/// already there. `source` must already be restored.
-fn restore_hard_link(path: &Path, source: &Path) -> std::io::Result<()> {
-    refuse_storage_path(source).map_err(std::io::Error::other)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    remove_file_or_symlink_if_present(path)?;
-    before_link(path).and_then(|()| std::fs::hard_link(source, path))
-}
-
-fn restore_path_state(path: &Path, state: &RestorePathState) -> bool {
-    match state {
-        RestorePathState::Missing => remove_file_or_symlink_if_present(path).is_ok(),
-        RestorePathState::Regular {
-            content_bytes,
-            mode,
-        } => restore_regular_file(path, content_bytes, *mode).is_ok(),
-        RestorePathState::Symlink { target } => restore_symlink(path, target).is_ok(),
-        RestorePathState::Directory => true,
-    }
-}
-
-fn restore_regular_file(
-    path: &Path,
-    content_bytes: &[u8],
-    mode: Option<u32>,
-) -> std::io::Result<()> {
-    refuse_storage_path(path).map_err(std::io::Error::other)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    if std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        before_remove(path).and_then(|()| std::fs::remove_file(path))?;
-    }
-    let write = crate::edit::case_rename::restore_source(path, content_bytes, mode)?;
-    for warning in write.warnings {
-        crate::slog_warn!("undo restore {}: {warning}", path.display());
-    }
-    #[cfg(not(unix))]
-    if mode.is_some() {
-        let file = std::fs::OpenOptions::new().write(true).open(path)?;
-        crate::durability::sync_file(&file, path)?;
-    }
-    Ok(())
-}
-
-fn restore_symlink(path: &Path, target: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    remove_file_or_symlink_if_present(path)?;
-    before_link(path).and_then(|()| create_symlink(target, path))
-}
-
-#[cfg(unix)]
-fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    if target.is_dir() {
-        std::os::windows::fs::symlink_dir(target, link)
-    } else {
-        std::os::windows::fs::symlink_file(target, link)
-    }
-}
-
-fn remove_tombstone_path(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
-            before_remove(path).and_then(|()| std::fs::remove_file(path))
-        }
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::IsADirectory,
-            "tombstone target is a directory",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-fn remove_file_or_symlink_if_present(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
-            before_remove(path).and_then(|()| std::fs::remove_file(path))
-        }
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::IsADirectory,
-            "path is a directory",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
     }
 }
 
@@ -5959,52 +5622,6 @@ fn rollback_deleted_tombstones(deleted: &[(PathBuf, RestorePathState)]) -> bool 
     ok
 }
 
-fn missing_parent_dirs(parent: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut current = Some(parent);
-
-    while let Some(dir) = current {
-        if dir.as_os_str().is_empty() || dir.exists() {
-            break;
-        }
-        dirs.push(dir.to_path_buf());
-        current = dir.parent();
-    }
-
-    dirs
-}
-
-fn rollback_created_dirs(dirs: &[PathBuf]) -> bool {
-    let mut dirs = dirs.to_vec();
-    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-    dirs.dedup();
-
-    let mut ok = true;
-    for dir in dirs {
-        match std::fs::remove_dir(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => ok = false,
-        }
-    }
-
-    ok
-}
-
-fn remove_created_dirs_best_effort(dirs: &[PathBuf]) {
-    let mut dirs = dirs.to_vec();
-    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-    dirs.dedup();
-
-    for dir in dirs {
-        match std::fs::remove_dir(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {}
-        }
-    }
-}
-
 fn dir_has_entries(path: &Path) -> bool {
     std::fs::read_dir(path)
         .map(|mut entries| entries.next().is_some())
@@ -6016,14 +5633,6 @@ fn current_timestamp() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-fn current_timestamp_nanos() -> u64 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    nanos.min(u128::from(u64::MAX)) as u64
 }
 
 fn legacy_entry_order(timestamp_secs: u64, backup_id: &str) -> u128 {
@@ -6171,6 +5780,9 @@ fn entry_from_meta(
             .and_then(|meta| meta.get("link_to"))
             .and_then(|value| value.as_str())
             .map(PathBuf::from),
+        renamed_to: entry_meta
+            .and_then(|meta| meta_string(meta, "renamed_to"))
+            .map(PathBuf::from),
         hardlink_detached: entry_meta
             .and_then(|meta| meta.get("hardlink_detached"))
             .and_then(|value| value.as_bool())
@@ -6285,20 +5897,13 @@ fn entry_meta_json(entry: &BackupEntry) -> serde_json::Value {
         "link_to": entry.link_to.as_ref().map(|key| key.display().to_string()),
         "hardlink_detached": entry.hardlink_detached,
     });
+    if let Some(renamed) = &entry.renamed_to {
+        value["renamed_to"] = serde_json::json!(renamed.display().to_string());
+    }
     if let Some(guard) = &entry.imported_guard {
         value["imported_guard"] = serde_json::json!(guard);
     }
     value
-}
-
-fn drain_stack_to_depth(stack: &mut Vec<BackupEntry>, max_depth: usize) -> Vec<BackupEntry> {
-    let overflow = stack.len().saturating_sub(max_depth);
-    stack.drain(..overflow).collect()
-}
-
-fn trim_stack_to_depth(stack: &mut Vec<BackupEntry>, max_depth: usize) {
-    let overflow = stack.len().saturating_sub(max_depth);
-    drop(stack.drain(..overflow));
 }
 
 /// Creates `path` and any missing ancestors as owner-only directories (0700 on
@@ -7216,11 +6821,12 @@ mod tests {
         assert!(restored < meta, "{events:?}");
         #[cfg(unix)]
         {
+            // The folder is held open and reported at its real location, which
+            // on macOS starts with `/private`.
+            let folder = project.path().canonicalize().unwrap();
             let parent = events
                 .iter()
-                .position(|(kind, path)| {
-                    *kind == EventKind::DirectorySync && path == project.path()
-                })
+                .position(|(kind, path)| *kind == EventKind::DirectorySync && *path == folder)
                 .expect("restored source parent directory must be synced");
             assert!(restored < parent && parent < meta, "{events:?}");
         }
@@ -7378,6 +6984,7 @@ mod tests {
             external_change_before: false,
             external_change_checkpoint: None,
             link_to: None,
+            renamed_to: None,
             hardlink_detached: false,
             imported_guard: None,
         }
@@ -7623,7 +7230,7 @@ mod tests {
             let full_dir = tempfile::tempdir().unwrap();
             let delta_conn = crate::db::open(&delta_dir.path().join("aft.db")).unwrap();
             let full_conn = crate::db::open(&full_dir.path().join("aft.db")).unwrap();
-            let mut stack = Vec::new();
+            let mut stack: Vec<BackupEntry> = Vec::new();
             let mut generated = 0x9e37_79b9_u64 ^ u64::try_from(max_depth).unwrap();
 
             for step in 0..64_u128 {
@@ -7637,7 +7244,8 @@ mod tests {
                     BackupEntryKind::Content
                 };
                 let entry = db_mirror_entry(step, kind);
-                let evicted = drain_stack_to_depth(&mut stack, max_depth - 1);
+                let overflow = stack.len().saturating_sub(max_depth - 1);
+                let evicted = stack.drain(..overflow).collect::<Vec<_>>();
                 saw_eviction |= !evicted.is_empty();
                 let evicted_orders = evicted.iter().map(|entry| entry.order).collect::<Vec<_>>();
                 stack.push(entry);
@@ -7706,6 +7314,7 @@ mod tests {
         store
             .snapshot(DB_MIRROR_SESSION, &file, "measured append")
             .unwrap();
+        store.record_post_mutation_states();
         shared
             .lock()
             .unwrap()
@@ -7725,20 +7334,20 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             dml.len(),
-            2,
-            "one eviction plus one append must execute exactly two DML statements: {traced:?}"
+            4,
+            "one append, one eviction and the recorded result, which replaces its row, must execute exactly four DML statements: {traced:?}"
         );
         assert_eq!(
             dml.iter()
                 .filter(|sql| sql.trim_start().starts_with("DELETE FROM backups"))
                 .count(),
-            1
+            2
         );
         assert_eq!(
             dml.iter()
                 .filter(|sql| sql.trim_start().starts_with("INSERT INTO backups"))
                 .count(),
-            1
+            2
         );
     }
 
@@ -8702,6 +8311,7 @@ mod tests {
         for i in 0..(MAX_UNDO_DEPTH + 5) {
             fs::write(&path, format!("a{}", i)).unwrap();
             store.snapshot("session_a", &path, "a").unwrap();
+            store.record_post_mutation_states();
         }
         fs::write(&path, "b_initial").unwrap();
         store.snapshot("session_b", &path, "b").unwrap();
@@ -10771,6 +10381,7 @@ mod tests {
             .snapshot(DEFAULT_SESSION_ID, &path, "steady push")
             .unwrap()
             .unwrap();
+        store.record_post_mutation_states();
         let after = backup_content_names(&stack_dir);
         assert_eq!(after.len(), MAX_UNDO_DEPTH);
         assert_eq!(after.difference(&before).count(), 1);
@@ -10887,6 +10498,7 @@ mod tests {
         store_a
             .snapshot(DEFAULT_SESSION_ID, &path, "a captures v2")
             .unwrap();
+        store_a.record_post_mutation_states();
 
         let mut fresh = BackupStore::new();
         fresh.set_storage_dir(storage.path().to_path_buf());
@@ -11224,7 +10836,8 @@ mod tests {
             .snapshot(session, &path, "after failure")
             .unwrap()
             .unwrap();
-        let successful_stack = store.entries.get(session).unwrap().get(&key).unwrap();
+        store.record_post_mutation_states();
+        let successful_stack = store.history(session, &path);
         assert_eq!(successful_stack.len(), 2);
         assert_eq!(successful_stack[0].description, "second");
         assert_eq!(successful_stack[1].description, "after failure");
@@ -11272,12 +10885,8 @@ mod tests {
             .snapshot_op_tombstone(session, "op-four", &tombstone, "created four")
             .unwrap()
             .unwrap();
-        let successful_stack = store
-            .entries
-            .get(session)
-            .unwrap()
-            .get(&tombstone_key)
-            .unwrap();
+        store.record_post_mutation_states();
+        let successful_stack = store.history(session, &tombstone);
         assert_eq!(successful_stack.len(), 2);
         assert_eq!(successful_stack[0].op_id.as_deref(), Some("op-two"));
         assert_eq!(successful_stack[1].op_id.as_deref(), Some("op-four"));
@@ -11304,6 +10913,7 @@ mod tests {
         let second_id = store.snapshot(session, &path, "second").unwrap().unwrap();
         fs::write(&path, "v2").unwrap();
         let third_id = store.snapshot(session, &path, "third").unwrap().unwrap();
+        store.record_post_mutation_states();
 
         let history = store.history(session, &path);
         assert_eq!(history.len(), 2);

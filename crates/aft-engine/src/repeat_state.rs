@@ -14,6 +14,20 @@ const SESSION_IDLE_EXPIRY: Duration = KEY_IDLE_EXPIRY;
 const MAX_RECENT_CALLS_PER_SESSION: usize = 256;
 const MAX_LIVE_KEYS_PER_SESSION: usize = 64;
 
+/// How far apart the first and the last repeated call must be. Tests that start
+/// a real engine process shorten the span through this variable, so they don't
+/// have to wait half a minute between calls. Release builds ignore it.
+fn initial_min_span() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("AFT_TEST_REPEAT_MIN_SPAN_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    MIN_SPAN
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepeatIntervention {
     pub tool: String,
@@ -110,9 +124,19 @@ impl SessionRepeatState {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RepeatBreaker {
     sessions: Mutex<HashMap<String, SessionRepeatState>>,
+    min_span: Mutex<Duration>,
+}
+
+impl Default for RepeatBreaker {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::default(),
+            min_span: Mutex::new(initial_min_span()),
+        }
+    }
 }
 
 impl RepeatBreaker {
@@ -214,7 +238,7 @@ impl RepeatBreaker {
         }
 
         let span = now.saturating_duration_since(first_seen);
-        if count < FIRE_COUNT || span < MIN_SPAN {
+        if count < FIRE_COUNT || span < *self.min_span.lock() {
             return None;
         }
 
@@ -232,6 +256,14 @@ impl RepeatBreaker {
 
     pub fn clear(&self) {
         self.sessions.lock().clear();
+    }
+
+    /// Shortens the span for one engine inside a test's own process, where the
+    /// environment variable would reach every other test as well.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_min_span_for_test(&self, span: Duration) {
+        *self.min_span.lock() = span;
     }
 
     #[cfg(any(test, feature = "test-support"))]

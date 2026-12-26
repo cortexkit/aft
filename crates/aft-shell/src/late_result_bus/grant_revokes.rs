@@ -195,6 +195,15 @@ impl Gate {
         Session(self)
     }
 
+    fn invalidate_drain(&self) {
+        let mut state = self.state.lock();
+        state.session_drained_at = None;
+        state.probed_at = None;
+        state.consecutive_pending = 0;
+        drop(state);
+        self.changed.notify_all();
+    }
+
     #[cfg(feature = "test-support")]
     pub fn start_for_test(self: &Arc<Self>) -> impl Drop {
         self.begin().expect("only one test reader per app")
@@ -238,12 +247,7 @@ struct Session<'a>(&'a Gate);
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock();
-        state.session_drained_at = None;
-        state.probed_at = None;
-        state.consecutive_pending = 0;
-        drop(state);
-        self.0.changed.notify_all();
+        self.0.invalidate_drain();
     }
 }
 
@@ -256,12 +260,11 @@ impl Drop for Running {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct Request {
-    pub revoke_id: String,
-    module: String,
+    revoke_id: Option<String>,
     pub grant_id: String,
-    pub requested_at_ms: i64,
+    pub requested_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -477,21 +480,17 @@ async fn read(client: &BusClient, subjects: &Subjects, gate: &Gate, apply: &Arc<
             loop {
                 match next(&mut reader, &bus, gate).await? {
                     EventItem::Delivery(event) if event.subject == subjects.request => {
-                        if let Some(request) = decode(&event.body) {
-                            let apply = apply.clone();
-                            apply_and_confirm(&bus, &event, request, apply).await?;
-                        } else {
-                            log::warn!("ignoring malformed grant revoke body");
-                            io("terminate malformed body", event.term()).await?;
-                        }
+                        handle_body(&bus, &event, &event.body, gate, apply.clone()).await?;
                     }
                     EventItem::Delivery(_) => return Err("unexpected revoke subject"),
                     EventItem::Malformed(event) => {
+                        gate.invalidate_drain();
                         log::warn!(
-                            "ignoring malformed grant revoke envelope: {:?}",
+                            "leaving malformed grant revoke envelope unacknowledged: {:?}",
                             event.reason
                         );
-                        io("terminate malformed envelope", event.term()).await?;
+                        // The bus does not expose a body for a malformed envelope.
+                        // Leave it pending so a compatible reader can recover it.
                     }
                     _ => return Err("unexpected revoke delivery"),
                 }
@@ -509,13 +508,55 @@ async fn read(client: &BusClient, subjects: &Subjects, gate: &Gate, apply: &Arc<
 }
 
 fn decode(body: &[u8]) -> Option<Request> {
-    serde_json::from_slice::<Request>(body)
-        .ok()
-        .filter(|request| {
-            request.module == MODULE
-                && !request.revoke_id.is_empty()
-                && !request.grant_id.is_empty()
-        })
+    #[derive(Deserialize)]
+    struct Wire {
+        revoke_id: String,
+        module: String,
+        grant_id: String,
+        requested_at_ms: i64,
+    }
+    let wire: Wire = serde_json::from_slice(body).ok()?;
+    (wire.module == MODULE && !wire.revoke_id.is_empty() && !wire.grant_id.is_empty()).then_some(
+        Request {
+            revoke_id: Some(wire.revoke_id),
+            grant_id: wire.grant_id,
+            requested_at_ms: Some(wire.requested_at_ms),
+        },
+    )
+}
+
+fn decode_by_grant(body: &[u8]) -> Option<Request> {
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let member = |key| body.get(key)?.as_str().filter(|value| !value.is_empty());
+    Some(Request {
+        // The subject identifies AFT, but only a matching body can confirm
+        // a particular request back to Approvals.
+        revoke_id: (member("module") == Some(MODULE))
+            .then(|| member("revoke_id").map(str::to_owned))
+            .flatten(),
+        grant_id: member("grant_id")?.to_owned(),
+        requested_at_ms: None,
+    })
+}
+
+async fn handle_body(
+    bus: &impl Bus,
+    event: &impl Delivery,
+    body: &[u8],
+    gate: &Gate,
+    apply: Arc<Apply>,
+) -> Result<(), &'static str> {
+    if let Some(request) = decode(body) {
+        return apply_and_confirm(bus, event, request, apply).await;
+    }
+    gate.invalidate_drain();
+    if let Some(request) = decode_by_grant(body) {
+        return apply_and_confirm(bus, event, request, apply).await;
+    }
+    // Dropping without an acknowledgement allows redelivery after the bus's
+    // ack wait and does not stop the reader from processing other revokes.
+    log::warn!("leaving grant revoke with no readable grant ID unacknowledged");
+    Ok(())
 }
 
 async fn io<T, E>(
@@ -674,14 +715,16 @@ async fn apply_and_confirm(
     })
     .await
     .map_err(|_| "revoke apply worker")??;
-    let body = serde_json::to_vec(&Confirmation {
-        revoke_id: &request.revoke_id,
-        grant_id: &request.grant_id,
-        outcome,
-        applied_at_ms,
-    })
-    .map_err(|_| "encode confirmation")?;
-    bus.publish(event.sequence(), body).await?;
+    if let Some(revoke_id) = &request.revoke_id {
+        let body = serde_json::to_vec(&Confirmation {
+            revoke_id,
+            grant_id: &request.grant_id,
+            outcome,
+            applied_at_ms,
+        })
+        .map_err(|_| "encode confirmation")?;
+        bus.publish(event.sequence(), body).await?;
+    }
     event.ack().await
 }
 

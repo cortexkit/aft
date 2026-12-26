@@ -555,6 +555,8 @@ type LaunchReport = std::convert::Infallible;
 #[cfg(unix)]
 mod launcher_argv;
 #[cfg(unix)]
+pub(crate) use launcher_argv::detached_command_for_plan;
+#[cfg(unix)]
 use launcher_argv::{launcher_argv, LauncherWireMode};
 #[cfg(unix)]
 pub(crate) mod local_launch;
@@ -1625,7 +1627,7 @@ fn build_native_profile(
             #[cfg(target_os = "linux")]
             {
                 enter_profile_step(ProfileStep::Backend);
-                linux_mount_policy::permissive(&mut profile, ctx, &home)?;
+                linux_mount_policy::permissive(&mut profile, ctx, &home, &project_roots)?;
             }
             enter_profile_step(ProfileStep::Credentials);
             add_credential_floor(&mut profile, &env_home, &project_roots)?;
@@ -4859,32 +4861,6 @@ mod marker_fds;
 #[cfg(unix)]
 pub(crate) use marker_fds::*;
 
-/// Build a detached `Command` while enforcing the required launch plan.
-///
-/// Windows detached spawns route through the shell-candidate ladder, which
-/// enforces the plan inline, so this helper is Unix-only.
-#[cfg(unix)]
-pub(crate) fn detached_command_for_plan(
-    plan: &SpawnPlan,
-    program: &OsStr,
-    args: &[OsString],
-    task_marker: &Path,
-    exit_fd: RawFd,
-    failure_fd: RawFd,
-) -> Result<(Command, Option<LaunchReport>), String> {
-    let (program, args, report) = command_argv_for_plan(
-        plan,
-        program,
-        args,
-        task_marker,
-        Some((exit_fd, failure_fd)),
-    )?;
-    // Session setup requires pre_exec, so execvp can resolve the final child PATH.
-    let mut command = crate::effective_path::new_command(program).build_unresolved();
-    command.args(args);
-    Ok((command, report))
-}
-
 #[cfg(unix)]
 pub(crate) fn spawn_detached_for_plan(
     plan: &SpawnPlan,
@@ -4901,7 +4877,7 @@ pub(crate) fn spawn_detached_for_plan(
     // Old libcs cannot express the session/fd contract through file actions.
     // Keep their existing fork path rather than weaken isolation or break bash.
     crate::bash_background::process::start_new_session(command);
-    apply_marker_fd_allowlist(command, io.exit, io.failure).map_err(std::io::Error::other)?;
+    apply_pipe_io_fds(command, io).map_err(std::io::Error::other)?;
     command
         .stdin(if io.gated_stdin {
             std::process::Stdio::piped()
@@ -4990,60 +4966,10 @@ pub(crate) fn provider_base_environment(
     })
 }
 
-/// A version manager may expose toolchain directories, not arbitrary home reads.
-/// Canonicalization prevents a home-relative symlink from granting an outside tree.
-
-pub(crate) fn allow_provider_path(plan: &mut SpawnPlan, path: Option<&str>) {
-    let SpawnPlan::Launcher { profile, .. } = plan else {
-        return;
-    };
-    if profile.mode != SandboxMode::Strict {
-        return;
-    }
-    let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .and_then(|home| std::fs::canonicalize(home).ok())
-    else {
-        return;
-    };
-    let Some(path) = path else {
-        return;
-    };
-    for entry in std::env::split_paths(path) {
-        if !entry.is_absolute() || !entry.starts_with(&home) {
-            continue;
-        }
-        let Ok(entry) = entry.canonicalize() else {
-            continue;
-        };
-        if !entry.starts_with(&home) {
-            continue;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let intended = [IntendedReadGrant {
-                path: entry,
-                force_children: false,
-                mandatory: false,
-            }];
-            let denies: Vec<_> = profile
-                .read_deny
-                .iter()
-                .chain(&profile.data_policy.deny)
-                .cloned()
-                .collect();
-            if let Ok(grants) =
-                split_read_grants(&intended, &denies, &mut SecureReadDirectoryLister)
-            {
-                profile.read_allow.extend(grants);
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        profile.read_allow.push(entry);
-    }
-    profile.read_allow.sort_unstable();
-    profile.read_allow.dedup();
-}
+mod strict_reads;
+pub(crate) use strict_reads::allow_provider_path;
+#[cfg(unix)]
+use strict_reads::allow_strict_read;
 
 /// Stores live output secrets and whether any non-ticket secret must remain
 /// withheld after restart. The ticket digest lets previews redact that exact value.
@@ -5460,14 +5386,16 @@ impl RequestToolLaunch {
 }
 
 mod edit_tool_launcher;
+#[cfg(unix)]
+mod server_launch;
+#[cfg(unix)]
+pub use server_launch::{server_command, sweep_server_folders, ServerFolders, ServerProgram};
 
 impl<'ctx> ToolLaunchPolicy<'ctx> {
     /// The inherited external-tool policy, or one resolved for this request.
     pub fn for_request(ctx: &'ctx dyn SandboxHost) -> Self {
         match CURRENT_TOOL_POLICY.with(|slot| slot.borrow().clone()) {
-            _ if aft_index::data_layer::read_fence::remote_mutation() => {
-                Self::remote_edit_refusal()
-            }
+            _ if aft_db::read_fence::remote_mutation() => Self::remote_edit_refusal(),
             Some(request) => Self {
                 ctx: Some(ctx),
                 request,
@@ -8772,6 +8700,7 @@ mod read_allow_tests {
             cache_roots: vec!["/home/alice/.npm".into()],
             temp_dir: temp.into(),
             worker_gh_fence: None,
+            saved_grants: Vec::new(),
         };
         let inventory = FakeLister::default()
             .directory(
@@ -9371,6 +9300,7 @@ mod worker_gh_fence_tests {
     use crate::sandbox_profile::WorkerGhFence;
 
     fn fenced_profile(canary_dir: &Path) -> SandboxProfile {
+        let paths = vec![canary_dir.join(crate::worker_jail_canary::CANARY_FILE)];
         SandboxProfile {
             secret_proxy: false,
             local_secret: None,
@@ -9392,9 +9322,8 @@ mod worker_gh_fence_tests {
             loopback_tcp_connect_deny: Vec::new(),
             cache_roots: Vec::new(),
             temp_dir: PathBuf::from("/home/alice/work/tmp"),
-            worker_gh_fence: Some(WorkerGhFence::Canary {
-                paths: vec![canary_dir.join(crate::worker_jail_canary::CANARY_FILE)],
-            }),
+            worker_gh_fence: Some(WorkerGhFence::Canary { paths }),
+            saved_grants: Vec::new(),
         }
     }
 

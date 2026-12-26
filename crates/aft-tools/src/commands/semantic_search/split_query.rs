@@ -1351,13 +1351,7 @@ mod tests {
     use super::super::blocks::CanonicalListKey;
 
     fn grep_match(path: &str, line: u32, text: &str, matched: &str) -> GrepMatch {
-        GrepMatch {
-            file: PathBuf::from(path),
-            line,
-            column: 1,
-            line_text: text.to_string(),
-            match_text: matched.to_string(),
-        }
+        GrepMatch::new(path, line, 1, text.to_string(), matched.to_string())
     }
 
     fn matched_file(path: &str, lines: Vec<GrepMatch>, age_secs: u64) -> GrepFileMatches {
@@ -2183,6 +2177,7 @@ mod tests {
             scan_deadline_reached: false,
             files_read_directly: 4,
             walk_bound: None,
+            file_kinds: Default::default(),
         };
         let list = PatternList::from_bounded_scan(result, Path::new("/p"), "load");
         assert_eq!(list.len(), 2);

@@ -1,24 +1,4 @@
 #[test]
-#[ignore = "release health probe sizing measurement"]
-fn bench_daemon_edge_health_probe_sizing() {
-    let input = serde_json::json!({
-        "roots": (0..8).map(|i| serde_json::json!({"path":i,"detail":"é\\\"".repeat(2000)})).collect::<Vec<_>>()
-    }).as_object().unwrap().clone();
-    super::HEALTH_SIZE_WORK.with(|work| *work.borrow_mut() = (0, 0));
-    let start = std::time::Instant::now();
-    for _ in 0..100 {
-        let mut metrics = input.clone();
-        super::budget_health_metrics(std::hint::black_box(&mut metrics));
-        std::hint::black_box(metrics);
-    }
-    eprintln!(
-        "health probes=100 wall_us={} work={:?}",
-        start.elapsed().as_micros(),
-        super::HEALTH_SIZE_WORK.with(|work| *work.borrow())
-    );
-}
-
-#[test]
 fn health_self_size_uses_one_borrowed_traversal() {
     let mut metrics = serde_json::json!({"roots":[{"path":"é\\\"","detail":"x".repeat(4096)}]})
         .as_object()
@@ -1560,6 +1540,7 @@ fn a_failed_data_store_degrades_the_fleet_and_keeps_its_root_in_detail() {
     let one = DataStoreFailedRoots {
         count: 1,
         named: vec![("/Users/u/Documents".to_string(), "bind_failed")],
+        ..Default::default()
     };
     // Warming alone is ok; a root whose data store failed is not warming.
     let (status, detail) =
@@ -1878,6 +1859,39 @@ fn bash_deadline_reply_log_proves_actual_daemon_handoff() {
         "an untracked response is not a second handoff"
     );
 }
+#[test]
+fn an_open_stream_is_answered_and_its_end_forgets_it() {
+    use crate::subc::FrameType;
+    let metrics = super::DispatchPathMetrics::new();
+    let now = super::Instant::now();
+    let frame = |ty, corr| {
+        crate::subc::Frame::build_with_version(
+            crate::subc::PROTOCOL_VERSION,
+            ty,
+            crate::subc::control_flags(),
+            24,
+            1,
+            corr,
+            serde_json::to_vec(&serde_json::json!({"method":"shells.watch"})).unwrap(),
+        )
+        .unwrap()
+    };
+    let lines = std::cell::RefCell::new(Vec::new());
+    let sink = |line: &str| lines.borrow_mut().push(line.to_string());
+    for corr in [1, 2] {
+        metrics.tool_received(&frame(FrameType::Request, corr), now);
+    }
+    metrics.tool_replied(&frame(FrameType::StreamData, 1), false);
+    metrics.warn_unanswered_tools_with(now + super::Duration::from_secs(26), &sink);
+    assert_eq!(lines.borrow().len(), 1, "{:?}", lines.borrow());
+    assert!(lines.borrow()[0].contains("name=shells.watch channel=24 epoch=1 corr=2"));
+
+    for corr in [1, 2] {
+        metrics.tool_replied(&frame(FrameType::StreamEnd, corr), false);
+    }
+    assert!(metrics.unanswered_tools.lock().unwrap().is_empty());
+}
+
 #[test]
 fn bash_deadline_watchdog_logs_unanswered_calls_until_actual_write() {
     use std::cell::RefCell;
@@ -2903,26 +2917,6 @@ fn cold_build_holder_census_renders_one_row_per_root_with_sharers() {
     assert_eq!(holders[0]["sharers"], 2);
 
     drop((first, second));
-}
-
-fn cached_reply_median(
-    cache: &HealthRollupCache,
-    executor: &Executor,
-    metrics: &DispatchPathMetrics,
-    app: &App,
-) -> Duration {
-    let mut samples = Vec::with_capacity(31);
-    for _ in 0..31 {
-        let started = Instant::now();
-        let report = build_health_report(cache, executor, &HashMap::new(), metrics, app);
-        let response = subc_protocol::session::ModuleControlResponse::from(report);
-        std::hint::black_box(
-            serde_json::to_vec(&response).expect("serialize health.check response"),
-        );
-        samples.push(started.elapsed());
-    }
-    samples.sort_unstable();
-    samples[samples.len() / 2]
 }
 
 #[test]

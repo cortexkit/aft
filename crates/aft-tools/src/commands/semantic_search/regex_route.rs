@@ -379,6 +379,7 @@ pub(crate) fn rank_collection(
             scan_deadline_reached: false,
             files_read_directly: 0,
             walk_bound: None,
+            file_kinds: Default::default(),
         },
         files,
         candidate_files: collection.candidate_files,
@@ -650,13 +651,7 @@ mod tests {
     }
 
     fn grep_match(file: &str, line_text: &str, match_text: &str) -> GrepMatch {
-        GrepMatch {
-            file: PathBuf::from(file),
-            line: 1,
-            column: 1,
-            line_text: line_text.to_string(),
-            match_text: match_text.to_string(),
-        }
+        GrepMatch::new(file, 1, 1, line_text.to_string(), match_text.to_string())
     }
 
     #[test]

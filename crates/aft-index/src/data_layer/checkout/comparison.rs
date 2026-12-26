@@ -37,6 +37,15 @@ impl Live {
     }
 }
 
+#[cfg(test)]
+impl DataLayer {
+    /// Scans under a rule of its own, like another process with other settings.
+    pub(crate) fn checking_opened(mut self, check: aft_store::scan::CheckOpened) -> Self {
+        self.policy.check_opened = Some(check);
+        self
+    }
+}
+
 impl Checkout {
     /// Marks a rescan as started: until [`Self::end_rescan`], the call
     /// graph is reported building, so a reader that needs exact answers
@@ -124,6 +133,8 @@ impl Checkout {
     /// Folders and files that could not be read. Becoming readable changes
     /// no content, so no watcher reports it reliably.
     pub(crate) fn unread_paths(&self) -> BTreeSet<Vec<u8>> {
+        // A recording that runs now may be about to add some.
+        drop(self.recording.lock().expect("no panics while holding it"));
         let Some(state) = self.state_now() else {
             return BTreeSet::new();
         };

@@ -23,8 +23,7 @@ mod tests {
         use crate::bash_background::frames::{Identity, TaskDisplay};
 
         crate::subc::lower_hooks::register();
-        let pin = crate::subc::tool_views::SHIPPED
-            .keys()
+        let pin = crate::subc::tool_views::legacy_pins()
             .find(|pin| crate::subc::tool_views::has_bash_tail(pin))
             .unwrap();
         metadata.display = Some(TaskDisplay {

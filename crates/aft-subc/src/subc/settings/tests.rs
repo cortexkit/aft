@@ -1,4 +1,42 @@
 use super::*;
+
+#[tokio::test]
+async fn health_summary_startup_reasons_appear_on_the_wire_without_changing_status() {
+    let request = frame(FrameType::Request, 7, json!({"op":"health.check"}));
+    for (reason, words) in [
+        ("waiting_for_settings", "is starting"),
+        ("settings_catalog_starting", "is starting"),
+        ("settings_request_failed", "trying by itself"),
+        ("settings_catalog_unavailable", "trying by itself"),
+        ("no_approved_config", "review and approve"),
+        ("invalid_settings_view", "don't agree"),
+        ("unknown_project", "don't agree"),
+        ("settings_declaration_unavailable", "Restart CortexKit"),
+        ("settings_apply_failed", "Restart CortexKit"),
+        ("settings_storage_unavailable", "can't use its data folder"),
+        ("schema_invalid", "don't agree"),
+    ] {
+        let error = if reason == "schema_invalid" {
+            startup::FirstViewError::Refused(reason.into())
+        } else {
+            startup::FirstViewError::Waiting(reason)
+        };
+        let reply = startup::pre_ready_reply(&request, None, &error)
+            .await
+            .unwrap()
+            .unwrap();
+        let health: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(health["status"], "degraded", "{reason}");
+        assert_eq!(health["metrics"]["settings"]["reason"], reason);
+        let summary = health["summary"].as_str().expect(reason);
+        assert!(summary.contains(words), "{reason}: {summary}");
+        super::super::health::summary::assert_valid_text(summary);
+        if reason == "schema_invalid" {
+            assert_eq!(health["detail"], "AFT is not ready because Subconscious refused its settings request (schema_invalid).");
+            assert!(!summary.contains(reason));
+        }
+    }
+}
 use serde::de::DeserializeOwned;
 
 #[tokio::test]
@@ -439,6 +477,80 @@ async fn settings_no_approved_view_never_admits_a_tool_before_ready() {
         .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn readiness_leaves_settings_unready_until_catalog_update_succeeds() {
+    let (writer, mut written) = mpsc::channel(8);
+    let replies = readiness::PendingControlReplies::default();
+    let provides = build_manifest_without(&[]).provides;
+    let control = readiness::DaemonControl::new(
+        writer,
+        Arc::new(DispatchPathMetrics::new()),
+        PROTOCOL_VERSION,
+        vec!["catalog.update".into(), "supervisor.live_roots".into()],
+        provides.clone(),
+        replies.clone(),
+        2,
+    );
+    let view = ConfigView::new(
+        1,
+        json!({}),
+        Default::default(),
+        vec![],
+        ConfigStatus::Active,
+    );
+    let session = Arc::new(Session::new(
+        Arc::new(Schema::new(crate::config_live::schema::settings_declaration()).unwrap()),
+        crate::subc::test_support::test_ctx(),
+        validate_user(&view.effective).unwrap(),
+        view,
+        false,
+    ));
+    let task = readiness::spawn(
+        Arc::new(control),
+        readiness::SpawnRole::PlainStart,
+        tokio::time::Instant::now(),
+        Some(session.clone()),
+    )
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let expected = serde_json::to_value(
+            subc_protocol::session::ModuleControlRequestFromModule::CatalogUpdate {
+                provides,
+                capabilities: None,
+                ready: Some(true),
+            },
+        )
+        .unwrap();
+        let mut previous = None;
+        for attempt in 0..3 {
+            let (corr, request) = next(&mut written).await;
+            assert_ne!(Some(corr), previous);
+            assert_eq!(request, expected);
+            assert!(!session.ready());
+            match attempt {
+                0 => assert!(replies.resolve(frame(
+                    FrameType::Error,
+                    corr,
+                    json!({"code":"busy", "message":"try again"})
+                ))),
+                1 => (), // Let the attempt time out.
+                _ => assert!(replies.resolve(frame(
+                    FrameType::Response,
+                    corr,
+                    json!({"op":"catalog.update"})
+                ))),
+            }
+            previous = Some(corr);
+        }
+        task.await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(session.ready());
+    assert!(written.try_recv().is_err());
+}
+
 async fn exercise_bootstrap() {
     let (writer, mut written) = mpsc::channel(16);
     let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
@@ -535,6 +647,8 @@ async fn exercise_bootstrap() {
             .await;
             let (_, health) = next(&mut written).await;
             assert_eq!(health["detail"], WAITING_HEALTH);
+            assert_eq!(health["status"], "degraded");
+            assert_eq!(health["summary"], "Code Tools waits for you: review and approve its settings in CortexKit, then its tools start.");
             assert_eq!(
                 health["metrics"]["settings"]["reason"],
                 "no_approved_config"
@@ -592,7 +706,9 @@ async fn exercise_bootstrap() {
     let session = boot.unwrap().ok().unwrap();
     assert!(session.pending());
     let mut report = subc_protocol::session::HealthReport::ok();
-    note_health(&mut report, Some(&session));
+    let reason = note_health(&mut report, Some(&session)).unwrap();
+    assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
+    assert!(reason.text().contains("wait for your approval"));
     assert_eq!(report.detail.as_deref(), Some(PENDING_HEALTH));
 }
 
@@ -796,7 +912,7 @@ async fn permanent_startup_refusal(op: &str, code: &str) {
         let session = boot.unwrap().ok().expect("startup resumed on config.changed");
         assert!(ctx.config_unpinned().format_on_edit);
         let mut report = subc_protocol::session::HealthReport::ok();
-        note_health(&mut report, Some(&session));
+        assert_eq!(note_health(&mut report, Some(&session)), None);
         assert_eq!(report.detail, None);
     })
     .await

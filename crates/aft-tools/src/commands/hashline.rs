@@ -132,12 +132,13 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
         let mut baselines = BTreeMap::<PathBuf, Baseline>::new();
         for section in &resolved {
             if !baselines.contains_key(&section.canonical_path) {
-                let bytes = fs::read(&section.canonical_path).map_err(|error| {
-                    HashlineRejection::untaggable_path(format!(
-                        "failed to load {}: {error}",
-                        section.canonical_path.display()
-                    ))
-                })?;
+                let bytes =
+                    aft_base::call_places::read(&section.canonical_path).map_err(|error| {
+                        HashlineRejection::untaggable_path(format!(
+                            "failed to load {}: {error}",
+                            section.canonical_path.display()
+                        ))
+                    })?;
                 baselines.insert(section.canonical_path.clone(), Baseline::from_bytes(bytes));
             }
         }
@@ -453,8 +454,7 @@ fn resolve_write_path(
     // the final component here keeps two requested spellings of one existing file
     // in the same verification and transaction unit while still validating the
     // resolved target against the project boundary.
-    let validated = ctx
-        .validate_path(&req.id, &path)
+    let validated = super::content_target::validate_content_path(ctx, &req.id, &path)
         .map_err(EditFailure::Access)?;
     let canonical = std::fs::canonicalize(&validated).unwrap_or(validated);
     ctx.validate_path(&req.id, &canonical)
@@ -652,6 +652,65 @@ mod tests {
         let applied = handle_edit(&request("hashline_edit", params), &ctx);
         assert!(applied.success, "{}", applied.data);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "omega\nbeta\n");
+    }
+
+    #[test]
+    fn an_edit_and_a_move_of_a_settings_file_give_one_note_each() {
+        use aft_base::settings_notes::{Note, Recording, Reporter};
+        #[derive(Default)]
+        struct Notes(std::sync::Mutex<Vec<Note>>);
+        impl Reporter for Notes {
+            fn report(&self, note: Note) {
+                self.0.lock().unwrap().push(note);
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let ctx = crate::test_context(
+            default_language_provider_factory(),
+            Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        ctx.hashline_bindings().register(
+            &root,
+            DEFAULT_SESSION_ID.to_string(),
+            RegistrationRequest {
+                configured_enabled: true,
+                edit_slot_survives: true,
+                read_slot_survives: true,
+            },
+        );
+        let edit = |name: &str, operations: &str| {
+            let mut read = request("read", json!({ "file": root.join(name) }));
+            read.params["_hashline_requested_path"] = json!(name);
+            let tagged = crate::commands::read::handle_read(&read, &ctx);
+            let tag = tagged.data["hashline_tag"].as_str().unwrap();
+            let notes = std::sync::Arc::new(Notes::default());
+            let recording = Recording::start(notes.clone(), root.clone());
+            let patch = format!("[{name}#{tag}]\n{operations}");
+            let response = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
+            assert!(response.success, "{}", response.data);
+            drop(recording);
+            let notes = std::mem::take(&mut *notes.0.lock().unwrap());
+            notes
+        };
+        std::fs::write(root.join("aft.jsonc"), "{}\n// old\n").unwrap();
+        let edited = edit("aft.jsonc", "PUT 2:\n+// new");
+        assert_eq!(edited.len(), 1, "{edited:?}");
+        assert_eq!(edited[0].path, root.join("aft.jsonc"));
+
+        let mut moved = edit("aft.jsonc", "MV subc.jsonc");
+        moved.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(moved.len(), 2, "{moved:?}");
+        assert_eq!(moved[0].path, root.join("aft.jsonc"));
+        assert_eq!(moved[0].before, edited[0].after);
+        assert_eq!(moved[0].after, None);
+        assert_eq!(moved[1].path, root.join("subc.jsonc"));
+        assert_eq!(moved[1].before, None);
+        assert_eq!(moved[1].after, edited[0].after);
     }
 
     #[test]
@@ -1236,6 +1295,25 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), b"source\n");
         assert_eq!(fs::read(&other).unwrap(), b"other\n");
         assert!(!destination.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hashline_patch_refuses_a_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let (_temp, root, path, ctx, tag) = registered_fixture("one\ntwo\n");
+        let link = root.join("alias.txt");
+        symlink(&path, &link).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let patch = format!("[alias.txt#{tag}]\nCUT 1");
+
+        let response = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
+
+        assert!(!response.success, "{}", response.data);
+        assert_eq!(response.data["code"], "dangling_symlink");
+        assert!(link.is_symlink());
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]

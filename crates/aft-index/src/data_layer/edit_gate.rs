@@ -245,6 +245,7 @@ fn compare(
         }
         if ours.binding != theirs.binding
             || ours.site_dependencies != theirs.site_dependencies
+            || ours.methods != theirs.methods
             || ours.dispatch != theirs.dispatch
         {
             recordings += 1;
@@ -256,6 +257,7 @@ fn compare(
                         "site dependencies",
                     ),
                     (ours.dispatch != theirs.dispatch, "dispatch trace"),
+                    (ours.methods != theirs.methods, "method rows"),
                 ]
                 .into_iter()
                 .filter(|(differs, _)| *differs)

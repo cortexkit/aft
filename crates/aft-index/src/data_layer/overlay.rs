@@ -112,11 +112,11 @@ impl AsRef<[u8]> for EncodedSlice {
 impl EncodedSlice {
     fn slice(&self, path: &str) -> Option<Arc<FileSlice>> {
         let cache = super::slice_cache::shared();
-        if let Some(slice) = cache.get(self.cached_as.0, path) {
+        if let Some(slice) = cache.get(self.cached_as.0, None, path) {
             return Some(slice);
         }
         match FileSlice::decode(path, &self.record_key, &self.bytes) {
-            Ok(slice) => Some(cache.insert(self.cached_as.0, path, Arc::new(slice))),
+            Ok(slice) => Some(cache.insert(self.cached_as.0, None, path, Arc::new(slice))),
             // This process encoded the bytes, so this is a defect in the
             // slice codec, which its tests check.
             Err(error) => {

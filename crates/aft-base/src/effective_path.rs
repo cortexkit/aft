@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 
 mod installed;
 mod reread;
-pub use installed::which_installed;
+pub use installed::{installed_search_path, which_installed};
 
 #[cfg(not(unix))]
 static EFFECTIVE_PATH: std::sync::Mutex<Option<&'static OsStr>> = std::sync::Mutex::new(None);

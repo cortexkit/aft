@@ -16,7 +16,7 @@ pub(crate) fn folder(counters: &WatcherCounters, root: &Path) -> PathBuf {
         .unwrap_or_else(|| root.to_path_buf())
 }
 
-/// A path for a new cookie of `root`'s watcher. The filter deletes the file
+/// A path for a new cookie of `root`'s watcher. The filter removes the folder
 /// once it reports it as `WatcherDispatchEvent::CookieObserved`, after every
 /// change the operating system reported before it.
 pub(crate) fn new_path(counters: &WatcherCounters, root: &Path) -> PathBuf {

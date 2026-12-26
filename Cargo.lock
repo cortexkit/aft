@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "aft-base"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-store",
  "blake3",
@@ -92,6 +92,7 @@ dependencies = [
  "subc-os",
  "subc-protocol",
  "subc-transport",
+ "system-configuration",
  "tempfile",
  "tikv-jemalloc-ctl",
  "tikv-jemalloc-sys",
@@ -108,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "aft-compress"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "regex",
@@ -120,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "aft-db"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "blake3",
@@ -144,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "aft-edit"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -182,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "aft-engine"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -229,14 +230,12 @@ dependencies = [
  "fancy-regex 0.14.0",
  "filetime",
  "flate2",
- "fsevent-sys",
  "futures-util",
  "getrandom 0.3.4",
  "glob",
  "globset",
  "graphql-parser",
  "half",
- "htmd",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -245,23 +244,10 @@ dependencies = [
  "jsonc-parser",
  "landlock",
  "libc",
- "libproc",
  "log",
  "lsp-types",
- "mach2",
- "markup5ever_rcdom",
  "memchr",
- "ndarray",
  "notify",
- "ort",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_parser",
- "oxc_resolver",
- "oxc_semantic",
- "oxc_span",
- "oxc_str",
  "parking_lot",
  "portable-pty",
  "rayon",
@@ -282,15 +268,11 @@ dependencies = [
  "streaming-iterator",
  "subc-client-rs",
  "subc-config",
- "subc-control",
+ "subc-control 0.52.23",
  "subc-os",
  "subc-protocol",
  "subc-transport",
  "tempfile",
- "tikv-jemalloc-ctl",
- "tikv-jemalloc-sys",
- "tikv-jemallocator",
- "tokenizers",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -337,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "aft-github"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -378,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "aft-index"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -386,7 +368,6 @@ dependencies = [
  "aft-edit",
  "aft-net",
  "aft-parse",
- "aft-secret-rules",
  "aft-store",
  "aho-corasick",
  "blake3",
@@ -400,11 +381,9 @@ dependencies = [
  "getrandom 0.3.4",
  "globset",
  "half",
- "htmd",
  "ignore",
  "libc",
  "log",
- "markup5ever_rcdom",
  "memchr",
  "ndarray",
  "notify",
@@ -441,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "aft-inspect"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -486,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "aft-lsp-install"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "chrono",
@@ -522,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "aft-net"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "aft-secret-rules",
@@ -566,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "aft-parse"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "aft-store",
@@ -582,7 +561,6 @@ dependencies = [
  "notify",
  "parking_lot",
  "quick-xml 0.39.4",
- "rayon",
  "regex",
  "reqwest",
  "rusqlite",
@@ -592,7 +570,6 @@ dependencies = [
  "sha2 0.10.9",
  "streaming-iterator",
  "tempfile",
- "tokio",
  "toml",
  "tree-sitter",
  "tree-sitter-bash",
@@ -631,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "aft-secret-rules"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "idna",
  "serde",
@@ -642,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "aft-shell"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -718,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "aft-store"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "blake3",
  "content_inspector",
@@ -737,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "aft-subc"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -797,7 +774,7 @@ dependencies = [
  "ssh-key",
  "subc-client-rs",
  "subc-config",
- "subc-control",
+ "subc-control 0.52.23",
  "subc-os",
  "subc-protocol",
  "subc-transport",
@@ -827,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "aft-tokenizer"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "criterion",
  "fancy-regex 0.18.0",
@@ -838,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "aft-tools"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -902,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "agent-file-tools"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -933,6 +910,7 @@ dependencies = [
  "cortexkit-role-tool-provider",
  "cortexkit-role-tool-provider-conformance",
  "cortexkit-test-support",
+ "cortexkit-windows-program-info",
  "crossbeam-channel",
  "env_logger",
  "filetime",
@@ -973,9 +951,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tree-sitter",
- "tree-sitter-go",
  "tree-sitter-javascript",
- "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "url",
@@ -1958,9 +1934,9 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cortexkit-agent-identity"
-version = "0.1.1"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6559f0fe8a15c29d3ec8cb6ea90106054ee74c23e38d9e4725a50411ec599d9"
+checksum = "1ff5f5341a2b1f52083a04265c7ac727e0e91e7e05c95eb4e7f23178a742515c"
 dependencies = [
  "cortexkit-project-identity",
  "serde",
@@ -1969,9 +1945,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-client"
-version = "0.5.4"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5623a6fffd8530bbc17dbdb14e57e6fab712640a730f09a5f5f7318e68625c7a"
+checksum = "abe30544df6cd7b7d09e4311f941a1aa5fc15e19289a74fe11586f98ced0a667"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -1992,9 +1968,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-naming"
-version = "0.5.18"
+version = "0.5.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aee7cd4d2519a11901c478a309a0abc1a238bc6020f51e7c4fc282b8fbbbd372"
+checksum = "4bd26524078d1d5fcb5e34701ef8cb8f20317a87c53e1d38f9b1d185838d5a1e"
 
 [[package]]
 name = "cortexkit-bus-nats"
@@ -2024,9 +2000,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-claustrum-client"
-version = "0.20.2"
+version = "0.22.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bec3f08ed6be7a800a158ddc208df7e8d1be7687399ae49882b49af6affc4fa"
+checksum = "78c2bcadcd112488d97a7d438ac4ef55128282ece11ee842dd96af3cbf0a169a"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -2233,18 +2209,18 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-harness"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54901f6290132d5f70ffbf6bd3e06d31c128cb70566a73fb201866b8394bb8aa"
+checksum = "f4ecbff53b4be82fe8e68ea76e3a664ed6ca2ab34a3eda0b841c63cabbb1535f"
 dependencies = [
  "async-trait",
 ]
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.72"
+version = "0.10.83"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef98865b7142f91eadf36ce84a003a0bc614bf03193c5c868a966d3b5ff8d3b6"
+checksum = "a489d72a8c617bdd82faa77685da019e9544cf51c72de497d79e650011b4c80b"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-rich-ui-syntax 0.4.2",
@@ -2271,9 +2247,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.42"
+version = "0.15.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95697562caed8893a0e691def68f1768640107e623554032d75adecb83fa8354"
+checksum = "507368d02022f01680dddbfc9d0e5d92d1d9b672877f3e3da1015ad2f0186fbf"
 dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-role-tool-display",
@@ -2286,9 +2262,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider-conformance"
-version = "0.15.47"
+version = "0.15.50"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb0503b5c5c08ef97b4c4140ea45d00c0b57c44881b3faf47ad7236bc55a29b4"
+checksum = "9dfd23bf445ecc39691dc1379914799f24e76f4ce4469aed4a4cd8e125564b93"
 dependencies = [
  "async-trait",
  "cortexkit-role-harness",
@@ -2301,9 +2277,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-sandbox"
-version = "0.3.10"
+version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d4c170ec049e9e822de12503de1e52f9d879e94a82cd219da3b5aaab3a4ae56"
+checksum = "5e7f7019e5d0aed54c7a5d615c84ba56e86fcefe957270f7457c709ad412ef05"
 dependencies = [
  "landlock",
  "libc",
@@ -2363,6 +2339,12 @@ dependencies = [
  "cc",
  "tree-sitter",
 ]
+
+[[package]]
+name = "cortexkit-windows-program-info"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d351be12b12a42d7e71d01f909ba0e2344b4e50d3dfe260d282610664fbab7b"
 
 [[package]]
 name = "cortexkit-worktree-include"
@@ -6960,16 +6942,17 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.49.1"
+version = "0.52.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39f292201f74211993104104b10f8378cc45c813a0cd8857a0a03d1b8f3e2f2b"
+checksum = "9f1e218f967b0e5e2ff6ae577d6f2883a1858c6cc0b8b828d8384ef60475d381"
 dependencies = [
  "async-trait",
+ "futures-util",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "subc-config",
- "subc-control",
+ "subc-control 0.52.23",
  "subc-os",
  "subc-protocol",
  "subc-transport",
@@ -6980,15 +6963,16 @@ dependencies = [
 
 [[package]]
 name = "subc-config"
-version = "0.2.3"
+version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3df52367b337e5e413de10b8e9aae43359a8fce1343e198ab402e076c53ef6ba"
+checksum = "de8fd485ecccda747ac084cde4918a10e71a734068cd4a4a091798fe8bf20d6c"
 dependencies = [
  "regex",
  "ryu",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subc-jsonc",
 ]
 
 [[package]]
@@ -6996,6 +6980,18 @@ name = "subc-control"
 version = "0.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bda55ab9625a0dd706c1ca459c68bbe4f51688bfb0eb7d63539e98ff238b28bd"
+dependencies = [
+ "serde",
+ "serde_json",
+ "subc-config",
+ "subc-protocol",
+]
+
+[[package]]
+name = "subc-control"
+version = "0.52.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffbb2d8b00744992208f7932a79a5e0c9188ead6e7b8d47e016e8c6f538d90fc"
 dependencies = [
  "serde",
  "serde_json",
@@ -7028,7 +7024,7 @@ dependencies = [
  "sha2 0.10.9",
  "subc-cgroup",
  "subc-config",
- "subc-control",
+ "subc-control 0.49.0",
  "subc-jobobject",
  "subc-jsonc",
  "subc-os",
@@ -7054,22 +7050,23 @@ dependencies = [
 
 [[package]]
 name = "subc-jsonc"
-version = "0.1.4"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25245ce31728cce6cd6f16d59f25a9c6fc806c62ed3e60d7eca7fca53b6b006a"
+checksum = "9ce63c4f515fbb782e23a0733a47b40b78f389607cbab5d027f036a9abd5847b"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "subc-os"
-version = "0.1.63"
+version = "0.1.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c7ac77631dc90fba28ffc54937ba68f4d690b78921092105ed55bb0735a33f1"
+checksum = "94faeac6ddcb7a40504a1de34f6b5ead1e62ab88cbf7adc3fd7b72c346068bae"
 dependencies = [
  "libc",
  "plist",
  "rustix",
+ "sha2 0.10.9",
  "socket2",
  "tokio",
  "windows-sys 0.61.2",
@@ -7095,21 +7092,22 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.40.0"
+version = "0.40.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ed2c9f0e278f61e8d0b78e2b4a0d37520a44ca647f32577b146c69490e7e6b7"
+checksum = "547263fd07fc55b350dcfdc7cebd0e605073414fda843dabe53ee545fdb4cb49"
 dependencies = [
  "base64 0.22.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subc-config",
 ]
 
 [[package]]
 name = "subc-transport"
-version = "0.20.0"
+version = "0.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87e247639c0321eab658879b7fdfbc2be79d27c5ea8be4e1f95e0238ddb9c79b"
+checksum = "8646f879a0c1a2558204dd02ef98ec151f0a88e2d4a231ca3b0868d6662a95d8"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",

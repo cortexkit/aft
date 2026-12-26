@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::content_target::{language_link, validate_content_path};
 use crate::context::AppContext;
 use crate::edit;
 use crate::lsp_hints;
@@ -135,7 +136,7 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     }
 
-    let path = match ctx.validate_path(&req.id, Path::new(file)) {
+    let path = match validate_content_path(ctx, &req.id, Path::new(file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
@@ -146,16 +147,20 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             format!("file not found: {}", file),
         );
     }
+    let link = language_link(ctx, Path::new(file), &path);
+    let language_path = link.as_deref().unwrap_or(&path);
 
     // Resolve symbol
-    let matches =
-        match crate::parser::resolve_symbol_with_stored_grammar(ctx.provider(), &path, symbol_name)
-        {
-            Ok(m) => m,
-            Err(e) => {
-                return Response::error(&req.id, e.code(), e.to_string());
-            }
-        };
+    let matches = match crate::parser::resolve_symbol_with_stored_grammar(
+        ctx.provider(),
+        language_path,
+        symbol_name,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            return Response::error(&req.id, e.code(), e.to_string());
+        }
+    };
 
     // Disambiguation
     let filtered = if matches.len() > 1 {
@@ -254,11 +259,15 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let symbol_end_byte =
         edit::line_col_to_byte(&source, target.range.end_line, target.range.end_col);
-    let (original_range, multiple_declarators) =
-        match callable_declaration_edit_range(&path, &source, &target.range, symbol_end_byte) {
-            Ok(resolved) => resolved,
-            Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
-        };
+    let (original_range, multiple_declarators) = match callable_declaration_edit_range(
+        language_path,
+        &source,
+        &target.range,
+        symbol_end_byte,
+    ) {
+        Ok(resolved) => resolved,
+        Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
+    };
 
     if (operation == "replace" || operation == "delete") && multiple_declarators {
         return Response::error(
@@ -374,7 +383,7 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     if source == new_source {
-        return edit::no_change_response(&req.id);
+        return edit::unchanged_edit_response(&req.id, file);
     }
 
     let mut mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
@@ -403,7 +412,7 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         tool_policy,
         &path,
         &new_source,
-        &ctx.config(),
+        edit::WriteConfig::from(&ctx.config()).with_language_of(link.as_deref()),
         &req.params,
         &source,
         &observation,
@@ -425,7 +434,7 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     if let Some(final_content) = write_result.final_content(&path) {
-        write_result.lsp_outcome = ctx.lsp_post_write(&path, final_content, &req.params);
+        write_result.lsp_outcome = ctx.lsp_post_write(language_path, final_content, &req.params);
     }
 
     log::debug!("edit_symbol: {} in {}", symbol_name, file);

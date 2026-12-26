@@ -176,11 +176,27 @@ mod system_temp_path_tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_temp_dir_shape_is_exempt() {
-        let temp_dir = std::env::temp_dir();
-        assert!(is_system_temp_path(&temp_dir));
-        assert!(is_system_temp_path(
-            &temp_dir.join("aft-temp-exemption").join("file.txt")
-        ));
+    fn windows_spellings_of_the_temp_dir_are_exempt() {
+        let temp_dir = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let verbatim = temp_dir.to_str().unwrap();
+        let plain = verbatim.strip_prefix(r"\\?\").unwrap();
+        for dir in [
+            verbatim.to_owned(),
+            plain.to_owned(),
+            plain.to_uppercase(),
+            plain.replace('\\', "/"),
+        ] {
+            let file = Path::new(&dir).join("aft-temp-exemption").join("file.txt");
+            assert!(is_system_temp_path(&file), "{file:?} should be temp");
+        }
+        for outside in [
+            format!("{plain}-other\\file.txt"),
+            format!("{plain}\\..\\file.txt"),
+        ] {
+            assert!(
+                !is_system_temp_path(Path::new(&outside)),
+                "{outside} should not be temp"
+            );
+        }
     }
 }

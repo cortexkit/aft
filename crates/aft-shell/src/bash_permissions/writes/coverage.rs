@@ -133,15 +133,35 @@ fn reads_command(node: Node<'_>, source: &str, program: &str, args: &[String]) -
         return false;
     }
     match shape(program) {
-        Some(Shape::Git) => {
-            // Do not infer safety from a bare diff, status, log or show:
-            // index refreshes and configured Git helpers are not modeled here.
-            args.first()
-                .is_some_and(|subcommand| folder_options::git_revision_reader(subcommand))
-        }
+        Some(Shape::Git) => git_reads(args),
         Some(Shape::Formatter) => formatter_check(program, args),
         _ => working_directory::reads_command(node, source, &[], program) == Some(true),
     }
+}
+
+/// Whether a Git command only prints. This decides about a warning, not about a
+/// permission, so it leaves out what Git may do on the side: refreshing its own
+/// index, which a job's copy doesn't depend on, and running a diff or status
+/// helper from the person's Git settings.
+fn git_reads(args: &[String]) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    let subcommand = loop {
+        match args.next() {
+            Some("--no-pager") => {}
+            Some("-C") => {
+                args.next();
+            }
+            Some(word) => break word,
+            None => return false,
+        }
+    };
+    if folder_options::git_revision_reader(subcommand) {
+        return true;
+    }
+    matches!(
+        subcommand,
+        "status" | "diff" | "log" | "show" | "ls-files" | "rev-list" | "blame" | "shortlog" // Git also accepts `--output` cut short.
+    ) && !args.any(|arg| arg.starts_with("--ou"))
 }
 
 fn formatter_check(program: &str, args: &[String]) -> bool {
@@ -199,6 +219,10 @@ mod tests {
             "cargo fmt --check",
             "cargo fmt --all -- --check",
             "printf 'hello' 2>&1",
+            "git diff --check && git diff --stat && git rev-parse HEAD",
+            "git log --oneline origin/main..HEAD",
+            "git show HEAD",
+            "git --no-pager -C ../other status --porcelain",
         ] {
             assert_eq!(
                 complete_write_paths(command, Path::new("/")),
@@ -224,9 +248,10 @@ mod tests {
             "echo hi; git custom-alias",
             "git -c core.fsmonitor=./hook status",
             "git diff --output=changes.patch",
-            "git log --oneline origin/main..HEAD",
-            "git show HEAD",
-            "git status --porcelain",
+            "git log --outpu=changes.patch -p",
+            "git diff > \"$patch\"",
+            "git checkout -- src/main.rs",
+            "git stash",
             "rustfmt src/main.rs",
             "rustfmt --config-path --check src/main.rs",
             "rustfmt -- --check",

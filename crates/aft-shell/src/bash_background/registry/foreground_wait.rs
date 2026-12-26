@@ -167,7 +167,8 @@ impl BgTaskRegistry {
     }
 
     fn signal_wait_detach(&self, session_id: &str, remember: bool) -> bool {
-        self.inner
+        let detached = self
+            .inner
             .wait_detach
             .lock()
             .map(|mut state| {
@@ -186,7 +187,12 @@ impl BgTaskRegistry {
                 pending.extend(active);
                 pending.len() > before
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if detached {
+            // The held call sleeps until something happens to it.
+            self.inner.terminal_transition.notify_waiters();
+        }
+        detached
     }
 
     pub fn request_wait_mode_detach(&self, session_id: &str) -> bool {
@@ -248,7 +254,22 @@ impl BgTaskRegistry {
             .unwrap_or(false)
     }
 
-    pub async fn terminal_transition_notified(&self) {
-        self.inner.terminal_transition.notified().await;
+    /// Ends when a task of this registry finishes or a message asks a held call
+    /// to let go. The future counts from its creation: created before reading a
+    /// task's state, it also ends for a change right after that read.
+    pub fn terminal_transition_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.inner.terminal_transition.notified()
+    }
+
+    /// Whether the end of this task is announced by its worker for a
+    /// build-server job. A local process, also one that replaced such a job,
+    /// ends without a word: someone has to watch or poll it.
+    pub fn runs_on_build_server(&self, task_id: &str, session_id: &str) -> bool {
+        self.task_for_session(task_id, session_id)
+            .is_some_and(|task| {
+                task.lock_state().is_ok_and(|state| {
+                    state.metadata.remote.is_some() && !state.metadata.local_fallback_started
+                })
+            })
     }
 }

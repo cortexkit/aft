@@ -222,6 +222,50 @@ fn write_auto_rollback_discards_fake_undo_entry() {
     assert!(status.success());
 }
 
+/// With a history of one step, a write that AFT rolled back must not cost the
+/// step of the last change that stayed.
+#[test]
+fn a_rolled_back_write_leaves_a_full_undo_history_as_it_was() {
+    let mut aft = AftProcess::spawn();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let target = dir.path().join("value.ts");
+    fs::write(&target, "const value = 0;\n").unwrap();
+    let mut send =
+        |request: serde_json::Value| -> serde_json::Value { aft.send(&request.to_string()) };
+    let configured = send(serde_json::json!({
+        "id": "cfg-one-step",
+        "command": "configure",
+        "harness": "opencode",
+        "project_root": dir.path(),
+        "storage_dir": storage.path(),
+        "config": [{
+            "tier": "user",
+            "source": "test",
+            "doc": serde_json::json!({"backup": {"max_depth": 1}}).to_string(),
+        }],
+    }));
+    assert_eq!(configured["success"], true, "{configured:?}");
+    for (id, content, rolled_back) in [
+        ("valid", "const value = 1;\n", false),
+        ("invalid", "const value = {;\n", true),
+    ] {
+        let reply = send(serde_json::json!({
+            "id": id, "command": "write", "file": target, "content": content,
+        }));
+        assert_eq!(reply["success"], true, "{reply:?}");
+        assert_eq!(reply["rolled_back"] == true, rolled_back, "{reply:?}");
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), "const value = 1;\n");
+
+    let undo = send(serde_json::json!({"id": "undo", "command": "undo", "file": target}));
+    assert_eq!(undo["success"], true, "{undo:?}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "const value = 0;\n");
+
+    let status = aft.shutdown();
+    assert!(status.success());
+}
+
 #[test]
 fn configured_storage_writes_backups_under_harness_namespace() {
     let mut aft = AftProcess::spawn();
@@ -2134,7 +2178,7 @@ fn batch_no_op_overlap_does_not_block_real_change() {
 }
 
 #[test]
-fn batch_all_no_op_preserves_preview_and_no_change_response() {
+fn batch_of_only_identical_edits_succeeds_without_writing() {
     let mut aft = AftProcess::spawn();
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("identity.txt");
@@ -2159,12 +2203,8 @@ fn batch_all_no_op_preserves_preview_and_no_change_response() {
     req["id"] = serde_json::json!("identity-apply");
     req["preview"] = serde_json::json!(false);
     let resp = aft.send(&serde_json::to_string(&req).unwrap());
-    assert_eq!(resp["success"], false, "{resp:?}");
-    assert_eq!(resp["code"], "no_change");
-    assert_eq!(
-        resp["message"],
-        "No change: the replacement is identical to the existing text."
-    );
+    assert_eq!(resp["success"], true, "{resp:?}");
+    assert_eq!(resp["nothing_written"], true, "{resp:?}");
     assert_eq!(fs::read_to_string(&target).unwrap(), original);
     assert!(aft.shutdown().success());
 }
@@ -2858,7 +2898,8 @@ exit 0
 // ============================================================================
 // no_op honest reporting tests (v0.27.1, GitHub #45)
 //
-// Identity edits fail before mutation; real changes retain diff information.
+// Identity edits succeed without writing; an identical write is still refused;
+// real changes retain diff information.
 // ============================================================================
 
 #[test]
@@ -2879,11 +2920,8 @@ fn edit_match_no_op_when_old_string_equals_new_string() {
     });
     let resp = aft.send(&serde_json::to_string(&req).unwrap());
 
-    assert_eq!(
-        resp["success"], false,
-        "identity edit should be rejected: {resp:?}"
-    );
-    assert_eq!(resp["code"], "no_change");
+    assert_eq!(resp["success"], true, "{resp:?}");
+    assert_eq!(resp["nothing_written"], true, "{resp:?}");
 
     // File should genuinely be unchanged on disk
     assert_eq!(fs::read(&target).unwrap(), original);

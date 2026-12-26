@@ -51,6 +51,34 @@ fn host_plan(request: &HashMap<String, String>) -> SpawnPlan {
     }
 }
 
+/// The plan of a sandboxed command. In place of AFT's launcher stands a script
+/// that saves the environment it was given and then runs the command.
+pub(super) fn sandboxed_plan(root: &Path) -> SpawnPlan {
+    let launcher = root.join("sandbox-launcher");
+    let script = r#"#!/bin/sh
+cat /proc/$$/environ > "${0%/*}/launcher.env"
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+"#;
+    crate::executable_cache::write_executable(&launcher, script.as_bytes()).unwrap();
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut profile = crate::sandbox_profile::SandboxProfile::build(
+        vec![root.into()],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        scratch,
+    )
+    .unwrap();
+    profile.mode = crate::config::SandboxMode::Standard;
+    SpawnPlan::launcher_for_test(profile, launcher)
+}
+
 struct Start<'a> {
     plan: SpawnPlan,
     command: &'a str,
@@ -175,17 +203,21 @@ fn task_scope_start_gives_the_session_to_the_launcher_and_never_to_the_command()
             true,
         ),
     ] {
-        for unenforced in [false, true] {
+        for kind in ["approved", "unenforced", "sandboxed"] {
             for mode in [BgMode::Pipes, BgMode::Pty] {
-                let case = format!("{name}, unenforced: {unenforced}, {mode:?}");
+                if kind == "sandboxed" && mode == BgMode::Pty {
+                    // It gets no scope.
+                    continue;
+                }
+                let case = format!("{name}, {kind}, {mode:?}");
                 let start = |scoped| {
-                    let plan = if unenforced {
-                        SpawnPlan::Unenforced {
+                    let plan = match kind {
+                        "approved" => host_plan(&request),
+                        "unenforced" => SpawnPlan::Unenforced {
                             mode: crate::config::SandboxMode::Credentials,
                             worker_gh_fence: worker,
-                        }
-                    } else {
-                        host_plan(&request)
+                        },
+                        _ => sandboxed_plan(&root),
                     };
                     let _ = std::fs::remove_file(root.join("launcher-session"));
                     let task = crate::sandbox_spawn::with_worker_jail(worker, || {
@@ -207,8 +239,19 @@ fn task_scope_start_gives_the_session_to_the_launcher_and_never_to_the_command()
                             },
                         )
                     });
-                    ["program.env", "shell.env"]
+                    assert_eq!(
+                        task.lock_state().unwrap().metadata.exit_code,
+                        Some(0),
+                        "{case}: the command's exit code was lost"
+                    );
+                    let mut files = vec!["program.env", "shell.env"];
+                    if kind == "sandboxed" {
+                        files.push("launcher.env");
+                    }
+                    files
+                        .into_iter()
                         .map(|name| saved_environment(&root, name, &task.task_id))
+                        .collect::<Vec<_>>()
                 };
                 let without_scope = start(false);
                 assert!(!root.join("launcher-session").exists(), "{case}");
@@ -360,7 +403,7 @@ fn task_scope_failed_start_keeps_the_unenforced_warning_once_in_a_terminal() {
     let scopes = &registry.inner.task_scopes;
     let launch = scopes
         .prepare(
-            scopes.policy(true, None, false).unwrap(),
+            scopes.policy(true, None).unwrap(),
             task_id,
             super::super::HardKill::Default,
             None,

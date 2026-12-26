@@ -3,7 +3,7 @@ use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::bash_changed_files::Journal;
+use crate::bash_changed_files::{Journal, WatcherRules};
 use crate::lsp::manager::LspManager;
 use crate::lsp::pending_changes::send_or_queue_lsp_change;
 use crate::watcher_backend::change_sink::WatcherChangeSink;
@@ -11,6 +11,27 @@ use crate::watcher_backend::counters::WatcherCounters;
 
 #[path = "inspect_diagnostics_host.rs"]
 mod inspect_diagnostics_host;
+
+/// The rules the project's watcher applies to its own events.
+struct ProjectWatcherRules<'a> {
+    root: &'a std::path::Path,
+    matcher: &'a crate::watcher_filter::SharedGitignore,
+}
+
+impl WatcherRules for ProjectWatcherRules<'_> {
+    fn ignores(&self, path: &std::path::Path, is_dir: bool) -> bool {
+        crate::watcher_filter::watcher_path_is_ignored_by_matcher_with_kind(
+            self.matcher,
+            path,
+            self.root,
+            is_dir,
+        )
+    }
+
+    fn invalidates(&self, kind: &notify::EventKind) -> bool {
+        crate::watcher_filter::watcher_event_invalidates(kind)
+    }
+}
 
 #[derive(Debug)]
 struct JournalSink(Arc<Journal>);
@@ -22,7 +43,8 @@ impl WatcherChangeSink for JournalSink {
         root: &std::path::Path,
         matcher: &crate::watcher_filter::SharedGitignore,
     ) {
-        self.0.event_for_root(event, root, matcher);
+        self.0
+            .event_for_root(event, &ProjectWatcherRules { root, matcher });
     }
 
     fn gap(&self) {

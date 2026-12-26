@@ -16,7 +16,7 @@ use aft_lsp_install::version::VersionCheck;
 use chrono::{DateTime, Utc};
 use github_fixture::{Fixture, Reply, API, ASSET, UNLISTED};
 use serde_json::json;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const HOST: Host = Host {
@@ -299,14 +299,11 @@ fn stall() -> (Reply, oneshot::Receiver<()>, oneshot::Receiver<()>) {
 }
 
 #[tokio::test]
-async fn redirects_and_stalled_bodies_share_the_list_tag_and_download_deadlines() {
+async fn redirects_and_stalled_bodies_share_the_list_and_tag_deadlines() {
     let mut fixture = Fixture::new().await;
-    for (first, budget) in [(LIST, 10), (TAG, 15), ("/download", 120)] {
+    for (first, budget) in [(LIST, 10), (TAG, 15)] {
         let cache = Cache::new();
         let attempt = start(&fixture, &cache, (first != LIST).then_some("v1"));
-        if first == "/download" {
-            fixture.next(TAG).await.respond(Reply::ok(released(None)));
-        }
         let request = fixture.next(first).await;
         shift_clock(budget - 3).await;
         request.respond(Reply::redirect("/late-body"));
@@ -319,20 +316,129 @@ async fn redirects_and_stalled_bodies_share_the_list_tag_and_download_deadlines(
             .expect("a redirect must not reset the original deadline")
             .unwrap();
         let message = format!("HTTP operation exceeded {budget} s");
-        if first == "/download" {
-            failed(result, &message);
-        } else {
-            let error = result.unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-            assert!(error.to_string().contains(&message));
-            assert!(!cache.paths.version_check(REPO).exists());
-        }
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains(&message));
+        assert!(!cache.paths.version_check(REPO).exists());
         tokio::time::timeout(Duration::from_secs(1), stopped)
             .await
             .unwrap()
             .unwrap();
         cache.assert_clean();
     }
+}
+
+async fn await_downloaded(cache: &Cache, bytes: u64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fs::metadata(cache.archive()).is_ok_and(|meta| meta.len() == bytes) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the bytes sent so far should be in the partial archive");
+}
+
+/// Starts a download that gets one byte every 50 seconds.
+async fn trickle(
+    fixture: &mut Fixture,
+    cache: &Cache,
+    body: Vec<u8>,
+    seconds: u64,
+) -> (Attempt, mpsc::UnboundedSender<usize>) {
+    let attempt = start(fixture, cache, Some("v1"));
+    fixture.next(TAG).await.respond(Reply::ok(released(None)));
+    let (step, steps) = mpsc::unbounded_channel();
+    fixture
+        .next("/download")
+        .await
+        .respond(Reply::Paced { body, steps });
+    for bytes in 1..=seconds / 50 {
+        step.send(1).unwrap();
+        await_downloaded(cache, bytes).await;
+        shift_clock(50).await;
+    }
+    (attempt, step)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_slow_download_that_keeps_moving_is_installed() {
+    let mut fixture = Fixture::new().await;
+    let cache = Cache::new();
+    let script = b"#!/bin/sh\ntest \"$1\" = --version\n";
+    let body = tar_gz(&[("texlab", tar::EntryType::Regular, "", script)]);
+    let (attempt, step) = trickle(&mut fixture, &cache, body, 600).await;
+    drop(step);
+    let result = finish(attempt).await.unwrap();
+    assert!(
+        matches!(result, GithubOutcome::Installed { .. }),
+        "{result:?}"
+    );
+    cache.assert_clean();
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn a_download_shares_two_minutes_between_redirect_and_first_byte() {
+    let mut fixture = Fixture::new().await;
+    let script = b"#!/bin/sh\ntest \"$1\" = --version\n";
+    for (before_redirect, after_headers, installs) in
+        [(70, 40, true), (40, 70, true), (70, 51, false)]
+    {
+        let cache = Cache::new();
+        let attempt = start(&fixture, &cache, Some("v1"));
+        fixture.next(TAG).await.respond(Reply::ok(released(None)));
+        let request = fixture.next("/download").await;
+        shift_clock(before_redirect).await;
+        request.respond(Reply::redirect("/late-download"));
+        let (step, steps) = mpsc::unbounded_channel();
+        fixture.next("/late-download").await.respond(Reply::Paced {
+            body: tar_gz(&[("texlab", tar::EntryType::Regular, "", script)]),
+            steps,
+        });
+        await_downloaded(&cache, 0).await;
+        shift_clock(after_headers).await;
+        if installs {
+            drop(step);
+            let result = finish(attempt).await.unwrap();
+            assert!(
+                matches!(result, GithubOutcome::Installed { .. }),
+                "{result:?}"
+            );
+        } else {
+            failed(finish(attempt).await, "download received no data for 120 s");
+            drop(step);
+        }
+        cache.assert_clean();
+    }
+}
+
+#[tokio::test]
+async fn a_download_ends_after_a_minute_without_data() {
+    let mut fixture = Fixture::new().await;
+    let cache = Cache::new();
+    let attempt = start(&fixture, &cache, Some("v1"));
+    fixture.next(TAG).await.respond(Reply::ok(released(None)));
+    let (reply, sent, stopped) = stall();
+    fixture.next("/download").await.respond(reply);
+    sent.await.unwrap();
+    await_downloaded(&cache, 1).await;
+    shift_clock(50).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!attempt.is_finished());
+    shift_clock(10).await;
+    failed(finish(attempt).await, "download received no data for 60 s");
+    stopped.await.unwrap();
+    cache.assert_clean();
+}
+
+#[tokio::test]
+async fn a_download_that_only_trickles_ends_after_fifteen_minutes() {
+    let mut fixture = Fixture::new().await;
+    let cache = Cache::new();
+    let (attempt, _step) = trickle(&mut fixture, &cache, vec![0; 1024], 900).await;
+    failed(finish(attempt).await, "HTTP operation exceeded 900 s");
+    cache.assert_clean();
 }
 
 #[tokio::test]
@@ -453,6 +559,64 @@ async fn retries_after_an_abandoned_partial_download() {
     assert_eq!(fs::read(install.folder.join("texlab")).unwrap(), script);
     assert!(!cache.paths.github("texlab").join(FAILED_FILE).exists());
     cache.assert_clean();
+}
+
+/// Tinymist's archives for macOS and Linux hold one folder with the program in
+/// it. Only a folder that holds the whole archive is removed: with a second
+/// entry beside it, the installer can't tell which one is the server.
+#[cfg(unix)]
+#[tokio::test]
+async fn installs_a_program_from_the_only_top_folder_of_its_archive() {
+    let mut fixture = Fixture::new().await;
+    let script = b"#!/bin/sh\ntest \"$1\" = --version\n".as_slice();
+    let stem = "tinymist-x86_64-unknown-linux-gnu";
+    let member = format!("{stem}/tinymist");
+    let regular = tar::EntryType::Regular;
+    for second_entry in [false, true] {
+        let cache = Cache::new();
+        let installer = GithubInstaller::new(fixture.client.clone(), None).unwrap();
+        let paths = cache.paths.clone();
+        let attempt = tokio::spawn(async move {
+            installer
+                .install(
+                    &paths,
+                    server("tinymist").unwrap(),
+                    GithubInstallOptions {
+                        host: HOST,
+                        pin: Some("v0.15.12"),
+                        grace_days: 7,
+                        now: &now,
+                    },
+                    || false,
+                    || {},
+                )
+                .await
+        });
+        let release = json!({"tag_name":"v0.15.12", "assets":[{
+            "name":format!("{stem}.tar.gz"), "browser_download_url":format!("https://{ASSET}/download"),
+        }]});
+        fixture
+            .next("/repos/Myriad-Dreamin/tinymist/releases/tags/v0.15.12")
+            .await
+            .respond(Reply::ok(release.to_string()));
+        let mut entries = vec![(member.as_str(), regular, "", script)];
+        if second_entry {
+            entries.push(("other/tinymist", regular, "", script));
+        }
+        fixture
+            .next("/download")
+            .await
+            .respond(Reply::ok(tar_gz(&entries)));
+        let result = finish(attempt).await;
+        if second_entry {
+            failed(result, "staged archive lacks its executable");
+            continue;
+        }
+        let GithubOutcome::Installed { install, .. } = result.unwrap() else {
+            panic!("tinymist should install from its own folder");
+        };
+        assert_eq!(fs::read(install.folder.join("tinymist")).unwrap(), script);
+    }
 }
 
 #[cfg(unix)]

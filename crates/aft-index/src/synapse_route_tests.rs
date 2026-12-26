@@ -44,6 +44,24 @@ fn catalog_state_gates_synapse_embedding_and_rerank_routes() {
     }
 }
 
+/// The daemon of this fixture refuses a request for every module, so all tests
+/// here show that AFT asks for Synapse alone.
+#[test]
+fn synapse_is_found_in_the_whole_list_of_an_older_daemon() {
+    let daemon = Daemon::with_whole_lists_only();
+    let config = daemon.config(0);
+    let mut client = SynapseEmbeddingClient::from_config(&config).unwrap();
+    assert_eq!(
+        client
+            .embed_query("healthy", Duration::from_secs(5))
+            .unwrap(),
+        vec![1.0, 0.0]
+    );
+    drop(client);
+    daemon.wait_closed();
+    daemon.finish();
+}
+
 #[test]
 fn spend_usage_synapse_embedding_emits_nothing() {
     use crate::semantic_index::{QueryBudget, SemanticEmbeddingModel};

@@ -37,6 +37,21 @@ export interface ToolCallOptions extends AftTransportOptions {
    * under, placed beside the session as HOST_TOOL_NAMES_FIELD; see there.
    */
   hostToolNames?: HostToolNames;
+  /**
+   * The open project whose tool registration the call came through, placed
+   * beside the session as EDIT_REGISTRATION_FIELD; see there.
+   */
+  editRegistration?: EditRegistration;
+}
+
+/**
+ * The `edit` tool one open project registered with its host: the standard one,
+ * or the hashline one whose patches address lines by the tags `read` prints.
+ */
+export interface EditRegistration {
+  /** Unique per opened project and never reused. */
+  readonly lease: string;
+  readonly format: "hashline" | "standard";
 }
 
 /**
@@ -64,6 +79,17 @@ export const WORKER_SESSION_FIELD = "worker_session";
  * WORKER_SESSION_FIELD. Absent means AFT's own names, `bash` and `apply_patch`.
  */
 export const HOST_TOOL_NAMES_FIELD = "host_tool_names";
+
+/**
+ * Request field that tells AFT which `edit` tool the caller's project
+ * registered, so AFT reads the call, and tags what `read` prints, the same
+ * way. OpenCode 2 opens several projects in one process and registers tools
+ * for each, so the answer belongs to the project's registration and travels on
+ * each request, next to `session_id`. A host with one registration for the
+ * whole process sets the pool's `edit_slot_survives` instead and sends no
+ * field.
+ */
+export const EDIT_REGISTRATION_FIELD = "edit_registration";
 
 /**
  * Tool-call body field naming the catalog preset the caller runs under

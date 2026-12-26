@@ -95,7 +95,7 @@ fn read_with(
     }
     // Where the open file really is, asked of the handle, must still be inside
     // the checkout and allowed by the policy, like the requested path above.
-    let opened = opened_location(&file).map_err(|_| ReadExactRefusal::IoError)?;
+    let opened = opened_location_as(&file, &resolved).map_err(|_| ReadExactRefusal::IoError)?;
     let opened = crate::path_identity::normalize_path(&opened);
     if !opened.starts_with(&bind_root)
         || policy.decide(AccessOperation::Read, &opened, false) != AccessDecision::Allow
@@ -188,7 +188,7 @@ fn open_contents(_root: &Path, target: &Path) -> Result<File, ReadExactRefusal> 
 }
 
 #[doc(hidden)]
-pub use crate::task_temp_reads::opened_location;
+pub use crate::task_temp_reads::{opened_location, opened_location_as};
 
 #[cfg(unix)]
 fn path_identity(path: &Path) -> io::Result<(u64, u64)> {

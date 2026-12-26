@@ -150,6 +150,7 @@ fn launcher_plans_disable_pipeline_status_capture() {
             temp_dir: PathBuf::from("/tmp/aft-test-sandbox"),
             linux_mounts: None,
             worker_gh_fence: None,
+            saved_grants: Vec::new(),
         },
         PathBuf::from("/bin/true"),
     );

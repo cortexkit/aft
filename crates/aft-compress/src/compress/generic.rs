@@ -166,6 +166,15 @@ pub fn middle_truncate(
         return input.into();
     }
 
+    let head_end =
+        text_boundary::preserve_token_boundaries(input.as_bytes(), 0..head_end, threshold_bytes)
+            .end;
+    let tail_start = text_boundary::preserve_token_boundaries(
+        input.as_bytes(),
+        tail_start..input.len(),
+        threshold_bytes,
+    )
+    .start;
     let truncated_bytes = tail_start - head_end;
     let mut output = String::with_capacity(head_end + keep_tail + 64);
     output.push_str(&input[..head_end]);
@@ -176,6 +185,28 @@ pub fn middle_truncate(
     output.push('\n');
     output.push_str(&input[tail_start..]);
     CompressionResult::with_inner_drop(output, false)
+}
+
+#[cfg(test)]
+#[test]
+fn token_boundaries_protect_both_compressor_edges() {
+    let token = "Az-012345_6789+/=BCDef";
+    let input = format!(
+        "head {}{token}{}{token}{} tail",
+        " ".repeat(49),
+        " ".repeat(200),
+        " ".repeat(48)
+    );
+    let result = middle_truncate(&input, 160, 64, 64);
+    assert!(result.text.starts_with("head "));
+    assert!(result.text.ends_with(" tail"));
+    for piece in token.as_bytes().windows(8) {
+        assert!(!result
+            .text
+            .as_bytes()
+            .windows(8)
+            .any(|bytes| bytes == piece));
+    }
 }
 
 pub struct GenericCompressor;

@@ -1,10 +1,9 @@
 //! Cross-language parity gate for the Rust config resolver.
 //!
-//! Feeds the golden fixtures captured from the CURRENT TypeScript pipeline
-//! (`scripts/capture-config-parity.ts`) through `aft::config_resolve::resolve_config`
-//! and asserts the resolved flat `Config` matches what TS would have sent as
-//! configure params. Any drift between the Zod resolution and the serde
-//! resolution fails here — this is the security/behavior gate for P1.
+//! Resolve the tiers captured from the standalone adapters by
+//! `scripts/capture-config-parity.ts` against pinned policy outcomes. The
+//! capture also checks the decisions the hosts make locally against the same
+//! expectations (registration, edit mode, and index switches).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,7 +12,8 @@ use aft::config::{Config, UserServerDef};
 use aft::config_resolve::{resolve_config_for_harness, ConfigTier};
 use aft::feature_config::{validate_resolved_config, REMOVED_OPENCODE_PATHS};
 use aft::harness::Harness;
-use serde_json::Value;
+use aft::hashline::integration::RegistrationRequest;
+use serde_json::{json, Value};
 use std::str::FromStr;
 
 fn fixtures_root() -> PathBuf {
@@ -28,6 +28,12 @@ fn fixtures_root() -> PathBuf {
 /// on macOS and Linux but relative on Windows (no drive letter), so one fixture
 /// spelling cannot be absolute everywhere.
 const ABSOLUTE_ROOT_PLACEHOLDER: &str = "{ABSOLUTE_ROOT}";
+const SHARED_DECISIONS: [&str; 4] = [
+    "disabled_tools",
+    "indexes",
+    "aft_search_registered",
+    "hashline_enabled",
+];
 
 /// Replace the placeholder with an absolute root for this platform: empty on
 /// Unix (`{ABSOLUTE_ROOT}/aft-cache` becomes `/aft-cache`) and a drive letter
@@ -50,9 +56,8 @@ fn read_tier(dir: &Path, filename: &str, tier: &str) -> Option<ConfigTier> {
     })
 }
 
-/// Recursively overlay `over` onto `base`: object values are deep-merged,
-/// everything else replaces. Mirrors "apply these configure params onto
-/// Config::default()".
+/// Recursively overlay pinned policy outcomes; unlisted Rust-only fields keep
+/// their defaults so an unexpected effect of a tier still fails the test.
 fn overlay(base: &mut Value, over: &Value) {
     match (base, over) {
         (Value::Object(base_map), Value::Object(over_map)) => {
@@ -76,7 +81,7 @@ fn normalize(value: &mut Value) {
     }
 }
 
-/// The TS golden omits empty `UserServerDef` fields (extensions/env/
+/// The pinned outcomes omit empty `UserServerDef` fields (extensions/env/
 /// initialization_options) that the resolved Config fills with type defaults.
 /// Rebuild each golden `lsp_servers` element on top of `UserServerDef::default()`
 /// so the comparison reflects the same fully-populated shape the resolver emits
@@ -125,8 +130,8 @@ fn plugins_refuse_user_file(user: &ConfigTier) -> bool {
 fn assert_case(dir: &Path) -> Option<String> {
     let case = dir.file_name().unwrap().to_string_lossy().to_string();
 
-    // Build the ordered tier list exactly as the plugin will: user first, then
-    // project. Absent files contribute no tier.
+    // The adapters send user first, then project. Absent files contribute no
+    // tier; the capture checks this order as well as the contents.
     let mut tiers = Vec::new();
     if let Some(mut user) = read_tier(dir, "user.jsonc", "user") {
         // The engine rewrites the user file to current keys before it resolves
@@ -218,19 +223,44 @@ fn assert_case(dir: &Path) -> Option<String> {
             result.errors
         ));
     }
-    // The golden must carry the registration list and every index switch
-    // itself; otherwise the overlay below would silently fill them from
-    // `Config::default()` and the comparison could pass for the wrong reason.
+    // Shared decisions are compared directly; none can be filled from Rust
+    // defaults. An omitted edit mode in a fixture explicitly means standard.
     if let Err(errors) = validate_resolved_config(&golden) {
         return Some(format!(
             "case `{case}`: golden is not a resolved config: {errors:?}"
         ));
     }
     let resolved = result.config;
+    let disabled = golden["disabled_tools"].as_array().unwrap();
+    let hashline_expected = golden["hashline_enabled"].as_bool() == Some(true)
+        && !disabled.contains(&json!("read"))
+        && !disabled.contains(&json!("edit"));
+    let registration = RegistrationRequest {
+        configured_enabled: resolved.hashline_enabled,
+        edit_slot_survives: resolved.tool_registered("edit"),
+        read_slot_survives: resolved.tool_registered("read"),
+    };
+    if registration.effective() != hashline_expected {
+        return Some(format!(
+            "case `{case}`: effective hashline expected {hashline_expected}"
+        ));
+    }
     let mut resolved_json = serde_json::to_value(&resolved).expect("serialize resolved config");
-
-    // Expected = Config::default() with the captured TS configure params overlaid.
     let mut golden = golden;
+    for key in SHARED_DECISIONS {
+        let expected = golden
+            .as_object_mut()
+            .unwrap()
+            .remove(key)
+            .or_else(|| (key == "hashline_enabled").then_some(Value::Bool(false)));
+        let actual = resolved_json.as_object_mut().unwrap().remove(key);
+        if expected.is_none() || expected != actual {
+            return Some(format!(
+                "case `{case}`: {key}: got {actual:?}, expected {expected:?}"
+            ));
+        }
+    }
+
     // The plugin omits the retired value; the binary rewrites the user file
     // before resolving it. Compare that handoff to the expected binary value.
     if let Some(binary_value) = golden
@@ -239,8 +269,8 @@ fn assert_case(dir: &Path) -> Option<String> {
     {
         golden["file_access"]["outside_project"] = binary_value;
     }
-    // A project's `bash.env` is carried as `project_env` on the TypeScript side;
-    // the Rust resolver reads the same values from the project tier itself.
+    // Project env is evaluated behind the Bash trust check, separately from
+    // the user environment these policy fixtures pin.
     golden
         .as_object_mut()
         .map(|object| object.remove("project_env"));
@@ -256,6 +286,9 @@ fn assert_case(dir: &Path) -> Option<String> {
         ));
     }
     let mut want_json = serde_json::to_value(Config::default()).expect("serialize default config");
+    for key in SHARED_DECISIONS {
+        want_json.as_object_mut().unwrap().remove(key);
+    }
     overlay(&mut want_json, &golden);
 
     // The engine carries a project's validated `bash.env` in `project_env` for
@@ -302,7 +335,7 @@ fn diff_paths(prefix: &str, resolved: &Value, want: &Value, out: &mut Vec<String
 }
 
 #[test]
-fn config_resolver_matches_typescript_golden_fixtures() {
+fn config_parity_resolves_captured_tiers_to_pinned_outcomes() {
     let root = fixtures_root();
     let mut cases: Vec<PathBuf> = fs::read_dir(&root)
         .unwrap_or_else(|e| panic!("read fixtures dir {}: {e}", root.display()))
@@ -336,4 +369,58 @@ fn config_resolver_matches_typescript_golden_fixtures() {
         failures.len(),
         failures.join("\n\n")
     );
+}
+
+#[test]
+fn config_parity_lsp_policy_is_resolved_in_rust() {
+    let resolve = |doc: Value| {
+        let result = resolve_config_for_harness(
+            &[ConfigTier {
+                tier: "user".into(),
+                source: "user.jsonc".into(),
+                doc: doc.to_string(),
+            }],
+            None,
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result.config
+    };
+
+    let custom = resolve(json!({"lsp": {"servers": {"tinymist": {
+        "extensions": [".typ", "typ"], "binary": "tinymist", "args": ["serve"],
+        "root_markers": [".git", "typst.toml"], "disabled": true
+    }}}}));
+    let [server] = custom.lsp_servers.as_slice() else {
+        panic!("expected one custom server")
+    };
+    assert_eq!(server.id, "tinymist");
+    assert_eq!(server.extensions, ["typ", "typ"]);
+    assert_eq!(server.binary, "tinymist");
+    assert_eq!(server.args, ["serve"]);
+    assert_eq!(server.root_markers, [".git", "typst.toml"]);
+    assert!(server.disabled);
+
+    for (doc, expected_ty, disabled) in [
+        (
+            json!({"lsp": {"python": "ty", "disabled": ["yamlls"]}}),
+            true,
+            vec!["yamlls", "python"],
+        ),
+        (
+            json!({"experimental": {"lsp_ty": true}, "lsp": {"python": "pyright"}}),
+            false,
+            vec!["ty"],
+        ),
+        (
+            json!({"experimental": {"lsp_ty": false}, "lsp": {"python": "auto", "disabled": ["pyright"]}}),
+            false,
+            vec!["pyright"],
+        ),
+        (json!({"lsp": {}}), false, vec![]),
+    ] {
+        let config = resolve(doc);
+        assert_eq!(config.experimental_lsp_ty, expected_ty);
+        assert_eq!(config.disabled_lsp.len(), disabled.len());
+        assert!(disabled.iter().all(|id| config.disabled_lsp.contains(*id)));
+    }
 }

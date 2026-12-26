@@ -527,11 +527,24 @@ fn assert_linux_unenforced_warning(output: &Output) {
         "expected one structured warning: {stderr}"
     );
     assert!(
-        warnings[0]
-            .starts_with("sandbox-launch: unenforced=[app_launch,nested_write_deny,socket_deny]"),
+        warnings[0].starts_with("sandbox-launch: unenforced=[nested_write_deny,socket_deny]"),
         "unexpected structured warning: {}",
         warnings[0]
     );
+    assert_local_sockets_limited(&stderr);
+}
+
+/// Without bubblewrap the list of local sockets closes the session services, so the
+/// report no longer names them as open.
+#[cfg(target_os = "linux")]
+fn assert_local_sockets_limited(report: &str) {
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("sandbox-launch: local_sockets=")),
+        "{report}"
+    );
+    assert!(!report.contains("app_launch"), "{report}");
 }
 
 fn connect_unix_socket(fixture: &mut ProbeFixture, path: &Path) -> Output {
@@ -571,9 +584,10 @@ fn dangling_socket_deny_launches_with_linux_limitation_warning() {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "SHELL_RAN");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("sandbox-launch: unenforced=[app_launch,socket_deny]"),
+        stderr.contains("sandbox-launch: unenforced=[socket_deny]"),
         "{stderr}"
     );
+    assert_local_sockets_limited(&stderr);
     assert!(!target.exists());
 }
 
@@ -1437,7 +1451,7 @@ fn p8_docker_and_agent_socket_connects_are_denied() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn p8_linux_records_socket_connect_gap() {
+fn p8_linux_socket_connects_are_denied() {
     skip_if_landlock_absent!();
     let mut fixture = ProbeFixture::new();
     let socket_path = fixture.docker_socket.clone();
@@ -1446,16 +1460,17 @@ fn p8_linux_records_socket_connect_gap() {
         .set_nonblocking(true)
         .expect("make listener nonblocking");
     let output = connect_unix_socket(&mut fixture, &socket_path);
+    assert_denied(&output, "fake docker socket connect");
     assert!(
-        output.status.success(),
-        "unexpected result changed: {output:?}"
+        String::from_utf8_lossy(&output.stderr).contains("PermissionError"),
+        "{output:?}"
     );
     assert!(
-        listener.accept().is_ok(),
-        "listener did not observe the allowed connect"
+        listener.accept().is_err(),
+        "docker listener accepted a connection"
     );
+    // The socket's own deny rule stays named: the list closes it, not that rule.
     assert_linux_unenforced_warning(&output);
-    eprintln!("P8 Linux observed ALLOWED with socket_deny warning");
 }
 
 #[cfg(target_os = "linux")]
@@ -2113,7 +2128,9 @@ fn login_session_values_plan_the_mounts_without_reaching_the_command() {
         // The rule is either in force or named as missing, never silent.
         let report = String::from_utf8(output.stderr).unwrap();
         assert!(
-            report.contains(" backend=bwrap ") || report.contains("app_launch"),
+            report.contains(" backend=bwrap ")
+                || report.contains("app_launch")
+                || report.contains("local_sockets="),
             "{report}"
         );
     }

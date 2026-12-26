@@ -17,7 +17,7 @@ SCRIPT = ROOT / "scripts/release-tested-run.py"
 REPO = "cortexkit/aft"
 TAG = "v1.2.3"
 
-# Answers the three questions the script asks. The replies have the shape that
+# Answers the questions the script asks. The replies have the shape that
 # GitHub's API gives, shortened to the fields around the ones that are read.
 FAKE_GH = r'''
 import json, os, pathlib, re, sys
@@ -36,6 +36,11 @@ if args[:3] == ["api", "--paginate", "--slurp"]:
     run = re.fullmatch(r"repos/cortexkit/aft/actions/runs/(\d+)/artifacts\?per_page=100", path)
     if run:
         print(json.dumps([{"total_count": 1, "artifacts": state["artifacts"][run[1]]}]))
+        sys.exit()
+    run = re.fullmatch(r"repos/cortexkit/aft/actions/runs/(\d+)/jobs\?filter=all&per_page=100", path)
+    if run:
+        jobs = state["jobs"][run[1]]
+        print(json.dumps([{"jobs": jobs[:1]}, {"jobs": jobs[1:]}]))
         sys.exit()
 elif args[:2] == ["run", "download"]:
     value = lambda option: args[args.index(option) + 1]
@@ -75,7 +80,7 @@ class TestedRunTests(unittest.TestCase):
         self.git("merge", "-q", "--no-ff", "-m", "Merge the release", "land/release")
         self.merge = self.git("rev-parse", "HEAD")
         self.assertNotEqual(self.merge, self.tested)
-        self.state: dict = {"runs": [], "artifacts": {}, "reports": {}}
+        self.state: dict = {"runs": [], "artifacts": {}, "reports": {}, "jobs": {}}
 
     def git(self, *args: str) -> str:
         return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True).strip()
@@ -103,6 +108,11 @@ class TestedRunTests(unittest.TestCase):
         self.state["artifacts"][str(number)] = [
             {"id": number * 100 + index, "name": name, "expired": False} for index, name in enumerate(names)]
         self.state["reports"][str(number)] = reports
+        self.state["jobs"][str(number)] = [
+            {"id": index, "name": f"Step from public release ({platform})", "status": "completed",
+             "conclusion": "success"}
+            for index, platform in enumerate(("linux-x64", "darwin-arm64", "windows-x64"), 1)
+        ]
         return run
 
     def ask(self, commit: str | None = None, **env: str) -> subprocess.CompletedProcess:
@@ -217,6 +227,19 @@ class TestedRunTests(unittest.TestCase):
         result = self.ask(GITHUB_RUN_ID="7")
         self.assert_refused(result, "no manual run of release.yml was made")
         self.assertNotIn("run 7", result.stderr)
+
+    def test_requires_a_green_compatibility_job_for_each_shipped_platform(self) -> None:
+        run = self.add_run(1)
+        jobs = self.state["jobs"]["1"]
+        windows = jobs.pop()
+        self.assert_refused(self.ask(), "Step from public release (windows-x64): missing")
+        jobs.append(windows)
+        run["conclusion"] = "failure"
+        jobs.insert(0, {**windows, "id": 4, "conclusion": "failure"})
+        self.assert_refused(self.ask(), "Step from public release (windows-x64): failure")
+        run["conclusion"] = "success"
+        jobs.append({**windows, "id": 5})
+        self.assert_found(self.ask(), 1, self.tested)
 
     def test_the_program_must_report_the_tagged_version(self) -> None:
         self.add_run(1, reports="aft 1.2.2")

@@ -42,20 +42,22 @@ pub fn render_parsed_screen(screen: &vt100::Screen, rows: u16, cols: u16) -> Str
 }
 
 pub fn render_raw_fallback(raw: &[u8]) -> String {
-    let tail = if raw.len() > FALLBACK_TAIL_BYTES {
-        &raw[raw.len() - FALLBACK_TAIL_BYTES..]
-    } else {
-        raw
-    };
-    render_raw_tail_fallback(tail, raw.len())
+    render_raw_tail_fallback(raw, raw.len())
 }
 
 /// [`render_raw_fallback`] for a capture of `total` bytes when only its
 /// last bytes, `tail`, were read.
 pub fn render_raw_tail_fallback(tail: &[u8], total: usize) -> String {
-    let tail = &tail[tail.len().saturating_sub(FALLBACK_TAIL_BYTES)..];
+    let tail = &tail[crate::text_boundary::preserve_token_boundaries(
+        tail,
+        tail.len().saturating_sub(FALLBACK_TAIL_BYTES)..tail.len(),
+        FALLBACK_TAIL_BYTES,
+    )];
     let note = if total > FALLBACK_TAIL_BYTES {
-        format!("[PTY screen render panicked; showing last {FALLBACK_TAIL_BYTES} raw bytes]\n")
+        format!(
+            "[PTY screen render panicked; showing last {} raw bytes]\n",
+            tail.len()
+        )
     } else {
         "[PTY screen render panicked; showing raw PTY bytes]\n".to_string()
     };
@@ -65,6 +67,15 @@ pub fn render_raw_tail_fallback(tail: &[u8], total: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_boundaries_protect_the_raw_pty_fallback() {
+        let token = "Az-012345_6789+/=BCDef";
+        let tail = " ".repeat(FALLBACK_TAIL_BYTES - 15) + " done";
+        let raw = format!("{} {token}{tail}", " ".repeat(FALLBACK_TAIL_BYTES));
+        let shown = render_raw_fallback(raw.as_bytes());
+        assert_eq!(shown.split_once('\n').unwrap().1, tail);
+    }
 
     #[test]
     fn wide_glyphs_do_not_insert_spaces_before_following_text() {

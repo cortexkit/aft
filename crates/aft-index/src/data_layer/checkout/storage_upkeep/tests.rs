@@ -79,7 +79,23 @@ impl Store {
             now,
         };
         let deadline = Instant::now() + Duration::from_secs(60);
-        self.upkeep.run_on(&self.layer, &request, deadline)
+        self.upkeep
+            .run_on(&self.layer, &request, deadline, true, &mut None)
+    }
+
+    fn checked_pass(&mut self, now: SystemTime) -> UpkeepReport {
+        let request = UpkeepRequest {
+            storage: &self.storage(),
+            in_use: &[],
+            keep_for: KEEP_FOR,
+            project_keep_for: &|_| None,
+            now,
+        };
+        self.upkeep.run_checked_on(
+            &self.layer,
+            &request,
+            Instant::now() + Duration::from_secs(60),
+        )
     }
 
     fn holds(&self, root: &Path) -> bool {
@@ -114,6 +130,23 @@ impl Store {
             }
         }
     }
+}
+
+#[test]
+fn saved_index_retirement_waits_a_day_after_a_gap_even_across_another_start() {
+    let mut store = Store::new();
+    let root = store.indexed("unused-during-gap");
+    let before = SystemTime::UNIX_EPOCH + 100 * DAY;
+    store.date_uses(before);
+    assert_eq!(store.checked_pass(before).unused, 0);
+
+    let resumed = before + 12 * DAY;
+    assert_eq!(store.checked_pass(resumed).unused, 0);
+    assert!(store.holds(&root));
+    store.upkeep = StorageUpkeep::default();
+    assert_eq!(store.checked_pass(resumed + DAY / 2).unused, 0);
+    assert!(store.holds(&root));
+    assert_eq!(store.checked_pass(resumed + DAY).unused, 1);
 }
 
 /// How many checkouts the pass retired. It may give back a few bytes of
@@ -383,7 +416,9 @@ fn a_pass_is_bounded_and_the_next_goes_on_from_there() {
         project_keep_for: &|_| None,
         now: later,
     };
-    let expired = store.upkeep.run_on(&store.layer, &request, Instant::now());
+    let expired = store
+        .upkeep
+        .run_on(&store.layer, &request, Instant::now(), true, &mut None);
     assert_eq!(expired, UpkeepReport::default(), "its time was up");
     let first = store.pass(later, &[]);
     assert_eq!(first.removed_families, FAMILIES_PER_PASS, "{first:?}");

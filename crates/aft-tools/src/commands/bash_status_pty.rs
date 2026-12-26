@@ -50,21 +50,35 @@ impl PtyCapture<'_> {
         }
     }
 
-    /// Up to one page of the capture from `offset`; fewer bytes when the
-    /// capture ends sooner.
-    fn read_page(&mut self, offset: u64) -> Result<Vec<u8>, String> {
+    /// Up to one page, or two when looking for context before the raw tail.
+    fn read_page(&mut self, offset: u64, context: bool) -> Result<(Vec<u8>, bool), String> {
         match self {
             Self::Registry {
                 ctx,
                 task_id,
                 session_id,
-            } => ctx
-                .bash_background()
-                .read_artifact_page(task_id, session_id, TaskArtifact::Pty, offset)
-                .map(|page| page.bytes),
-            Self::Disk(file) => file
-                .read_range(offset, ARTIFACT_PAGE_BYTES as u64)
-                .map_err(|error| error.to_string()),
+            } => {
+                let registry = ctx.bash_background();
+                let page = if context {
+                    registry.read_artifact_page_context(
+                        task_id,
+                        session_id,
+                        TaskArtifact::Pty,
+                        offset,
+                    )
+                } else {
+                    registry.read_artifact_page(task_id, session_id, TaskArtifact::Pty, offset)
+                }?;
+                Ok((page.bytes, page.has_more))
+            }
+            Self::Disk(file) => {
+                let cap = ARTIFACT_PAGE_BYTES * if context { 2 } else { 1 };
+                let bytes = file
+                    .read_range(offset, cap as u64)
+                    .map_err(|error| error.to_string())?;
+                let more = bytes.len() == cap;
+                Ok((bytes, more))
+            }
         }
     }
 }
@@ -156,14 +170,13 @@ pub(super) fn render_screen(
     }
     // The first page starts at the fingerprint, so one read both confirms
     // the capture still holds the parsed bytes and returns the new ones.
-    let mut page = capture.read_page(screen.offset - screen.fingerprint.len() as u64)?;
-    let mut more = page.len() == ARTIFACT_PAGE_BYTES;
+    let (mut page, mut more) =
+        capture.read_page(screen.offset - screen.fingerprint.len() as u64, false)?;
     if page.starts_with(&screen.fingerprint) {
         page.drain(..screen.fingerprint.len());
     } else {
         *screen = Screen::new(rows, cols);
-        page = capture.read_page(0)?;
-        more = page.len() == ARTIFACT_PAGE_BYTES;
+        (page, more) = capture.read_page(0, false)?;
     }
     loop {
         if !page.is_empty() && catch_unwind(AssertUnwindSafe(|| screen.feed(&page))).is_err() {
@@ -174,8 +187,7 @@ pub(super) fn render_screen(
         if !more {
             break;
         }
-        page = capture.read_page(screen.offset)?;
-        more = page.len() == ARTIFACT_PAGE_BYTES;
+        (page, more) = capture.read_page(screen.offset, false)?;
     }
     Ok(crate::pty_render::render_parsed_screen(
         screen.parser.screen(),
@@ -219,10 +231,21 @@ impl RawTail {
 }
 
 pub(super) fn raw_tail(capture: &mut PtyCapture<'_>) -> Result<RawTail, String> {
-    let start = capture.len()?.saturating_sub(ARTIFACT_PAGE_BYTES as u64);
-    let bytes = capture.read_page(start)?;
+    let len = capture.len()?;
+    let context = len.saturating_sub(2 * ARTIFACT_PAGE_BYTES as u64);
+    let (mut bytes, _) = capture.read_page(context, true)?;
+    bytes.truncate((len - context) as usize);
+    let start =
+        ((len - context).saturating_sub(ARTIFACT_PAGE_BYTES as u64) as usize).min(bytes.len());
+    let start = aft_base::text_boundary::preserve_token_boundaries(
+        &bytes,
+        start..bytes.len(),
+        ARTIFACT_PAGE_BYTES,
+    )
+    .start;
+    bytes.drain(..start);
     Ok(RawTail {
         bytes,
-        omitted: start,
+        omitted: context + start as u64,
     })
 }

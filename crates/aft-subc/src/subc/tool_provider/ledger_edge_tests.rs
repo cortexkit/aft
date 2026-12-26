@@ -1371,6 +1371,68 @@ async fn bash_drain_detaches_ledger_before_reply_and_goodbye() {
     proxy.await.unwrap();
 }
 
+/// AFT may stop right after the drain reply. The reply promises a completion
+/// notice, so the command must be saved as owing one before the reply is out.
+/// A command that its run owns gets no notice.
+#[tokio::test]
+async fn bash_drain_saves_the_promised_notice_before_the_reply_leaves() {
+    for (run_scoped, notice_owed) in [(false, true), (true, false)] {
+        let (dir, ctx, task) = crate::tools_test_support::wait_fixture(None);
+        let ctx = Arc::new(ctx);
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&dir.path().join("aft.db")).unwrap(),
+        )));
+        let root = ProjectRootId::from_path(dir.path()).unwrap();
+        let executor = Arc::new(crate::context::Executor::new());
+        executor.register_actor(root.clone(), ctx.clone());
+        let key = fixture_key("promised-notice");
+        admit_running(&ctx, &key);
+        ledger::link_task(&ctx.db().unwrap().lock().unwrap(), &key, task.task_id()).unwrap();
+        let route = route_key(42, 3);
+        let (edge, _) = LedgerEdge::new();
+        edge.calls
+            .lock()
+            .unwrap()
+            .insert((route, 7), ledger_call(&root, &key, true, false));
+        let (out, mut socket) = tokio::sync::mpsc::channel(8);
+        let (writer, proxy) = edge.proxy(out, executor, Arc::new(DispatchPathMetrics::new()));
+        let registry = ctx.bash_background();
+        let mut identity = test_support::route_identity(&root, task.session_id());
+        Arc::get_mut(&mut identity.0).unwrap().role = RouteRole::ToolProviderV1;
+        // Only the reply is sent. The module loop's own promotion of the task
+        // runs beside it and may lose the race against AFT's exit.
+        let reply = bash::build_drain_detach_reply(
+            &drain::BashDetachTarget {
+                reply_cache: registry.drain_reply_cache(task.task_id(), task.session_id()),
+                run_scoped,
+                task_id: task.task_id().into(),
+                session_id: task.session_id().into(),
+                wait_mode: false,
+                worker_session: false,
+                server_completion: true,
+                late_results: false,
+                registry: registry.clone(),
+                request_id: "bash-at-restart".into(),
+                ver: PROTOCOL_VERSION,
+                flags: control_flags(),
+                format_context: Default::default(),
+            },
+            &identity,
+            route,
+            7,
+        )
+        .unwrap();
+        writer.send(reply).await.unwrap();
+        assert_eq!(next_frame(&mut socket).await.header.ty, FrameType::Response);
+
+        let saved = crate::bash_background::persistence::read_task(&task.paths().json).unwrap();
+        assert_eq!(saved.notify_on_completion, notice_owed, "{run_scoped}");
+        assert_eq!(saved.completion_delivered, !notice_owed, "{run_scoped}");
+        drop(writer);
+        proxy.await.unwrap();
+    }
+}
+
 const DRAIN_TASK: &str = "bash-00000000000000aa";
 const DRAIN_MESSAGE: &str = "call detached; command still running in the background as bash-00000000000000aa. A completion reminder will be delivered automatically; use bash_status({ taskId: \"bash-00000000000000aa\" }) to inspect output or bash_kill({ taskId: \"bash-00000000000000aa\" }) to terminate.\nDetached because AFT is restarting.\nThis task has no kill deadline.";
 

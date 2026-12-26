@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "aft_delete removes a SQLite file under the temporary directory when no process uses it. Search routing, candidates, scoring, and rendering do not change."
+}

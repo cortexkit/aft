@@ -1,4 +1,4 @@
-import { acquireBridge, releaseBridge } from "@cortexkit/aft-bridge";
+import { acquireBridge, captureEditRegistration, releaseBridge } from "@cortexkit/aft-bridge";
 import { Cause, Effect } from "effect";
 
 import {
@@ -146,7 +146,17 @@ async function bootLocation(context, location, dependencies) {
     unknownDisabledToolsReporter(notify),
   );
   const registeredTools = new Set(Object.keys(tools));
-  const { hashlineEditRegistered } = applyToolSurfaceOverrides(pool, config, registeredTools);
+  // Projects opened in one host process can share the pool, and each may ask
+  // for its own way of editing. What this one registers therefore travels on its
+  // own requests and stays the same until the project closes.
+  const { hashlineEditRegistered } = applyToolSurfaceOverrides(
+    pool,
+    config,
+    registeredTools,
+    (hashline) => {
+      toolContext.editRegistration = captureEditRegistration(pool, hashline);
+    },
+  );
   reportHashlineDowngrade(config, registeredTools, notify);
   toolContext.hashlineEffective = hashlineEditRegistered;
   // Keep this Location's live config keys current when a config file changes.

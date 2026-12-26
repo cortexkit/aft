@@ -186,6 +186,16 @@ fn inside_a_checkout(cwd: &Path) -> bool {
 /// What git prints, or `None` when it fails. That a setting doesn't exist (exit
 /// code 1) is an empty answer.
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
+    #[cfg(test)]
+    if let Some(url) = ORIGIN_FOR_TEST.with_borrow(|origin| {
+        let (folder, url) = origin.as_ref()?;
+        (folder == cwd).then(|| url.clone())
+    }) {
+        return Some(match args {
+            ["remote", "-v"] => format!("origin\t{url} (fetch)\norigin\t{url} (push)\n"),
+            _ => String::new(),
+        });
+    }
     use crate::process_spawn::CommandExt as _;
     if !crate::developer_tools::git_usable() {
         return None;
@@ -201,4 +211,12 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
         .ok()
         .filter(|output| matches!(output.status.code(), Some(0 | 1)))
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A folder and the address of its only remote, for a test that reads
+    /// thousands of addresses and would start git several times for each.
+    pub(in crate::gh_shim) static ORIGIN_FOR_TEST: std::cell::RefCell<Option<(std::path::PathBuf, String)>> =
+        const { std::cell::RefCell::new(None) };
 }

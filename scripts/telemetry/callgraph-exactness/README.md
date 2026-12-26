@@ -101,6 +101,20 @@ requires a failing comparison naming that file and a log confirming the flip.
   The production publication path also rejects a failed stored read during
   section writing. Empty graphs do not pass.
 
+## Listing the calls a resolver change moves
+
+A change that means to alter targets fails the gate above by design. To review
+it, build both probes as described, set `AFT_EXACTNESS_CALL_TARGETS=1` and run
+each probe's `cold-graph` mode over the same checkout without a reference:
+
+```sh
+AFT_EXACTNESS_CALL_TARGETS=1 "$PROBE" cold-graph CHECKOUT NEW_STORE NEW_OUT 8 268435456 1 -
+diff REFERENCE_OUT/call-targets.tsv CANDIDATE_OUT/call-targets.tsv
+```
+
+Each line of `call-targets.tsv` holds a reference's path, line, kind, name,
+target file and target symbol. References without a target have no line.
+
 ## Edits and restart semantics
 
 Every project gets a deterministic mixed-language witness island. Round one

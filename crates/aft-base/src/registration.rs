@@ -67,6 +67,26 @@ pub async fn connect_consumer(
     path: &Path,
     options: ConsumerOptions,
 ) -> Result<SubcConsumer, ConsumerError> {
+    connect_when_ready(owner, path, SubcConsumer::connect(path, options)).await
+}
+
+/// Like [`connect_consumer`], but over the service's local socket or pipe. The
+/// service sees there which user account asks, and answers some questions only
+/// when that is the account it runs under itself. Fails with a service that has
+/// no local endpoint.
+pub async fn connect_local_consumer(
+    owner: &'static str,
+    path: &Path,
+    options: ConsumerOptions,
+) -> Result<SubcConsumer, ConsumerError> {
+    connect_when_ready(owner, path, SubcConsumer::connect_local(path, options)).await
+}
+
+async fn connect_when_ready(
+    owner: &'static str,
+    path: &Path,
+    connect: impl std::future::Future<Output = Result<SubcConsumer, ConsumerError>>,
+) -> Result<SubcConsumer, ConsumerError> {
     if let Some(ready) = REGISTRATION.get() {
         ready
             .wait(READY_BUDGET)
@@ -77,7 +97,7 @@ pub async fn connect_consumer(
                 source: std::io::Error::other(error),
             })?;
     }
-    match SubcConsumer::connect(path, options).await {
+    match connect.await {
         Ok(consumer) => {
             track_consumer(owner, &consumer);
             Ok(consumer)
@@ -91,7 +111,7 @@ pub async fn connect_consumer(
 
 /// The claim failure behind a consumer connect error, if it was one. The SDK
 /// wraps every claim failure as a `Connect` error whose source is the
-/// [`ClaimError`], and its message reads the same for every cause.
+/// [`ClaimError`].
 fn connect_claim_error(error: &ConsumerError) -> Option<&ClaimError> {
     match error {
         ConsumerError::Connect { source, .. } => source.get_ref()?.downcast_ref::<ClaimError>(),
@@ -114,7 +134,7 @@ pub fn claim_cause(error: &ClaimError) -> String {
 }
 
 /// Log why a consumer connection failed to bind its claim. Callers' own error
-/// text stays unchanged; this line only records the cause the SDK's message hides.
+/// text stays unchanged; this line names the owner and a fixed cause.
 pub fn log_claim_connect_failure(owner: &'static str, error: &ConsumerError) {
     if let Some(claim) = connect_claim_error(error) {
         log::info!(

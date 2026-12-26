@@ -84,10 +84,19 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     };
 
     use crate::bash_background::{PtyWriteError, INPUT_DEADLINE};
-    match ctx
-        .bash_background()
-        .write_pty_input(&params.task_id, req.session(), &bytes)
-    {
+    let write = || {
+        ctx.bash_background()
+            .write_pty_input(&params.task_id, req.session(), &bytes)
+    };
+    let written = match write() {
+        Err(PtyWriteError::TaskNotFound)
+            if super::unscanned_task::recover(ctx, req.session(), &params.task_id) =>
+        {
+            write()
+        }
+        written => written,
+    };
+    match written {
         Ok(bytes_written) => Response::success(&req.id, json!({ "bytes_written": bytes_written })),
         Err(PtyWriteError::TaskNotFound) => Response::error(
             &req.id,

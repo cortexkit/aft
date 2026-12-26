@@ -92,7 +92,10 @@ fn a_use_line_no_fact_names_resolves_only_its_own_file_again() {
             );
             for reader in READERS {
                 let read = &cold[reader].site_dependencies;
-                assert!(read.contains("m:get"), "{reader} must read `get`: {read:?}");
+                assert!(
+                    read.contains("u:rust\tget"),
+                    "{reader} must read `get`: {read:?}"
+                );
             }
         }
     }

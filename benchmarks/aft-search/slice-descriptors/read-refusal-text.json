@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "The refusal of a read under the temporary directory speaks of a read. Search routing, candidates, scoring, and rendering do not change."
+}

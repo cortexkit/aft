@@ -81,6 +81,7 @@ pub(super) fn narrow(tools: &mut Vec<CatalogTool>, preset: CatalogPreset) {
 }
 
 pub(super) fn trim(text: &mut String) {
+    // Keep web advice out of confined guidance even if it came from a text override.
     for (ordinary, confined) in CUTS {
         if text.contains(ordinary) {
             *text = text.replace(ordinary, confined);

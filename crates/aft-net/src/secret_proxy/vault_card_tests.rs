@@ -126,7 +126,7 @@ async fn a_no_to_the_vaults_card_reads_like_every_no_and_the_log_names_the_vault
 async fn the_requests_own_deadline_ends_a_wait_for_the_vaults_card() {
     let wait = waiting(false).await;
     wait.clock.advance(600_000);
-    let line = wait.refused("No answer to the approval arrived in time.");
+    let line = wait.refused("The approval hasn't been answered yet.");
     assert!(
         line.contains("reason=approval_pending_at_deadline"),
         "{line}"
@@ -240,4 +240,34 @@ async fn the_log_says_why_the_vault_released_nothing() {
             )]
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn too_many_open_questions_get_a_line_of_their_own() {
+    let daemon = FakeClaustrum::start();
+    {
+        let mut state = daemon.state.lock().unwrap();
+        state.record = Some(record("authorization_bearer"));
+        state.request_error = Some(refusal("pending_limit", "transient", None));
+    }
+    let _phone = PhoneGuard::install();
+    let server = Server::new("echo-request").await;
+    let proxy = SecretProxy::start_with_tls(
+        live_config(&daemon, server.address.port(), Clock::new()),
+        server.client_tls.clone(),
+    )
+    .unwrap();
+    let mut client = Client::spawn(&proxy, &server);
+    proxy.arm_command(client.process.id()).unwrap();
+    client.connect(false);
+    let reply = client.request("/approved", ports_tests::bearer(), "");
+    assert_eq!(reply["status"], 403, "{reply}");
+    assert_eq!(
+        reply["body"],
+        "AFT's secret proxy refused the request: test (localhost). Too many questions about saved keys and logins are still open."
+    );
+    assert_eq!(
+        proxy.saved_key_lines(),
+        ["The saved key `test` wasn't filled in for localhost: too many questions about saved keys and logins are still open. The request wasn't sent. Ask the person to answer or decline them, then try again."]
+    );
 }

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 use cortexkit_role_tool_display::RecordSchema;
 use occipital_lang::{
@@ -276,10 +278,7 @@ fn bash_row_samples() -> Vec<Value> {
 
 #[test]
 fn bash_rows_keep_both_ends_and_prefer_the_description() {
-    for pin in VERSIONED_VIEW_PINS
-        .iter()
-        .filter(|pin| pin.starts_with("tp2:bash:"))
-    {
+    for pin in tool_view_pins().filter(|pin| pin.starts_with("tp2:bash:")) {
         let manifest = view(pin).unwrap();
         let input_schema = &manifest.tool.as_ref().unwrap().input_schema;
         let schema = &manifest.record_schema;
@@ -470,7 +469,7 @@ pub(in crate::subc) fn evaluate(
         for field in ["detail", "output", "live", "reads"] {
             view[field] = sample[field].clone();
         }
-        view["media"] = json!([]);
+        view["media"] = sample.get("media").cloned().unwrap_or_else(|| json!([]));
     }
     context.tool = Some(ToolInputs {
         input: HostProjection {

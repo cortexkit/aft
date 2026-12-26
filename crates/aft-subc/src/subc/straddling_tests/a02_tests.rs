@@ -40,8 +40,7 @@ fn bash_tail_masks_secrets_and_tickets_before_and_after_removing_escapes() {
         SecretValues::from_environment([(OsStr::new("CUSTOM_TOKEN"), OsStr::new(SECRET))]),
     );
     metadata.completion_ticket_digest = Some(blake3::hash(TICKET.as_bytes()).to_hex().to_string());
-    let pin = crate::subc::tool_views::SHIPPED
-        .keys()
+    let pin = crate::subc::tool_views::legacy_pins()
         .find(|pin| crate::subc::tool_views::has_bash_tail(pin))
         .unwrap();
     metadata.display = Some(task_display(pin));
@@ -75,8 +74,7 @@ fn display_terminal_claim_uses_current_reply_state_not_a_stale_snapshot() {
         crate::commands::bash_orchestrate::worker_wait_max_ms(&ctx),
         1_800_000
     );
-    let pin = crate::subc::tool_views::SHIPPED
-        .keys()
+    let pin = crate::subc::tool_views::legacy_pins()
         .find(|pin| pin.starts_with("tp1:bash:"))
         .unwrap();
     let display = task_display(pin);

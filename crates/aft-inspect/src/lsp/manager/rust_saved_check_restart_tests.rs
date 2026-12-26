@@ -114,6 +114,7 @@ impl TwoStarts {
             env: HashMap::new(),
             options: Some(options.clone()),
             launch_env: None,
+            sandbox: None,
             validation_gate: None,
         };
         let storage = self.storage.path();

@@ -1,4 +1,6 @@
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 
@@ -8,12 +10,91 @@ pub fn store_revision() -> u64 {
     STORE_REVISION.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// How many of the latest writes [`tasks_written_since`] can still name. A busy
+/// machine makes a few writes a second, so this covers a reader that was away
+/// for some minutes, in about a quarter of a megabyte.
+const NAMED_WRITES: usize = 4096;
+
+/// The tasks of this process's latest writes, so that a reader which kept the
+/// rows of an earlier revision need not read all of them again.
+struct RecentWrites {
+    /// The store revision after the last write in `tasks`.
+    revision: u64,
+    /// One entry for each revision up to `revision`, oldest first. `None` is a
+    /// write whose caller didn't say which tasks it changed.
+    tasks: VecDeque<Option<Box<str>>>,
+}
+
+static RECENT_WRITES: Mutex<RecentWrites> = Mutex::new(RecentWrites::new());
+
+impl RecentWrites {
+    const fn new() -> Self {
+        Self {
+            revision: 0,
+            tasks: VecDeque::new(),
+        }
+    }
+
+    fn note(&mut self, task_id: Option<&str>) {
+        if self.tasks.len() == NAMED_WRITES {
+            self.tasks.pop_front();
+        }
+        self.tasks.push_back(task_id.map(Into::into));
+        self.revision += 1;
+    }
+
+    fn since(&self, revision: u64) -> Option<HashSet<String>> {
+        let missed = usize::try_from(self.revision.checked_sub(revision)?).ok()?;
+        let first = self.tasks.len().checked_sub(missed)?;
+        self.tasks
+            .range(first..)
+            .map(|task_id| task_id.as_deref().map(str::to_owned))
+            .collect()
+    }
+}
+
+/// The ids of all tasks this process wrote after `revision`, an earlier
+/// [`store_revision`]. `None` when they can't be named: too many writes ago, or
+/// one of the writes came through [`record_store_write`].
+///
+/// A write is noted when its statement ran. Ask with the connection locked to
+/// be sure that its transaction has ended too. Writes of other processes are
+/// never in here; `PRAGMA data_version` shows those, and the ones that another
+/// connection of this process commits later.
+pub fn tasks_written_since(revision: u64) -> Option<HashSet<String>> {
+    RECENT_WRITES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .since(revision)
+}
+
+/// Note a write to `bash_tasks` that can't be tied to one task. Readers that
+/// keep rows then read all of them again; prefer [`record_task_write`].
 pub fn record_store_write(result: rusqlite::Result<usize>) -> rusqlite::Result<usize> {
+    note_write(result, None)
+}
+
+/// Note a write that changed no other rows of `bash_tasks` than those of
+/// `task_id`.
+pub fn record_task_write(
+    result: rusqlite::Result<usize>,
+    task_id: &str,
+) -> rusqlite::Result<usize> {
+    note_write(result, Some(task_id))
+}
+
+fn note_write(result: rusqlite::Result<usize>, task_id: Option<&str>) -> rusqlite::Result<usize> {
     if matches!(result, Ok(changed) if changed > 0) {
         // Transaction callers hold their connection until commit. A rollback
         // can advance the generation too: one extra rescan is safer than a
         // missed write. data_version also detects commits on other connections.
-        STORE_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        {
+            // Both change under the lock, so a revision that a reader has seen
+            // is never missing from the list.
+            let mut recent = RECENT_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+            recent.note(task_id);
+            STORE_REVISION.store(recent.revision, std::sync::atomic::Ordering::Release);
+        }
         changed();
     }
     result
@@ -130,8 +211,9 @@ fn upsert_every_column(conn: &Connection, row: &BashTaskRow) -> rusqlite::Result
     // while this snapshot is queued. Snapshots cannot undo it. Only promotion
     // may reset completion_delivered to false under the task DB fence, creating
     // a new completion notification.
-    record_store_write(conn.execute(
-        "INSERT INTO bash_tasks (
+    record_task_write(
+        conn.execute(
+            "INSERT INTO bash_tasks (
             harness, session_id, task_id, project_key, command, cwd, status,
             exit_code, pid, pgid, started_at, completed_at, stdout_path, stderr_path,
             compressed, timeout_ms, completion_delivered, output_bytes, metadata
@@ -157,28 +239,30 @@ fn upsert_every_column(conn: &Connection, row: &BashTaskRow) -> rusqlite::Result
             completion_delivered = bash_tasks.completion_delivered OR excluded.completion_delivered,
             output_bytes = excluded.output_bytes,
             metadata = excluded.metadata",
-        params![
-            row.harness,
-            row.session_id,
-            row.task_id,
-            row.project_key,
-            row.command,
-            row.cwd,
-            row.status,
-            row.exit_code,
-            row.pid,
-            row.pgid,
-            row.started_at,
-            row.completed_at,
-            row.stdout_path,
-            row.stderr_path,
-            row.compressed,
-            row.timeout_ms,
-            row.completion_delivered,
-            row.output_bytes,
-            row.metadata,
-        ],
-    ))?;
+            params![
+                row.harness,
+                row.session_id,
+                row.task_id,
+                row.project_key,
+                row.command,
+                row.cwd,
+                row.status,
+                row.exit_code,
+                row.pid,
+                row.pgid,
+                row.started_at,
+                row.completed_at,
+                row.stdout_path,
+                row.stderr_path,
+                row.compressed,
+                row.timeout_ms,
+                row.completion_delivered,
+                row.output_bytes,
+                row.metadata,
+            ],
+        ),
+        &row.task_id,
+    )?;
     Ok(())
 }
 
@@ -197,8 +281,9 @@ fn update_starting_task_child(conn: &Connection, row: &BashTaskRow) -> rusqlite:
     // `IS` also matches two NULLs. The delivery bit only ever goes from 0 to 1,
     // so a saved 1 stands whatever the snapshot says; a snapshot that would set
     // it needs the full upsert.
-    let updated = record_store_write(conn.execute(
-        "UPDATE bash_tasks
+    let updated = record_task_write(
+        conn.execute(
+            "UPDATE bash_tasks
          SET pid = ?4, pgid = ?5, output_bytes = ?6, metadata = ?7
          WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3
            AND project_key IS ?8
@@ -213,28 +298,30 @@ fn update_starting_task_child(conn: &Connection, row: &BashTaskRow) -> rusqlite:
            AND compressed IS ?17
            AND timeout_ms IS ?18
            AND completion_delivered >= ?19",
-        params![
-            row.harness,
-            row.session_id,
-            row.task_id,
-            row.pid,
-            row.pgid,
-            row.output_bytes,
-            row.metadata,
-            row.project_key,
-            row.command,
-            row.cwd,
-            row.status,
-            row.exit_code,
-            row.started_at,
-            row.completed_at,
-            row.stdout_path,
-            row.stderr_path,
-            row.compressed,
-            row.timeout_ms,
-            row.completion_delivered,
-        ],
-    ))?;
+            params![
+                row.harness,
+                row.session_id,
+                row.task_id,
+                row.pid,
+                row.pgid,
+                row.output_bytes,
+                row.metadata,
+                row.project_key,
+                row.command,
+                row.cwd,
+                row.status,
+                row.exit_code,
+                row.started_at,
+                row.completed_at,
+                row.stdout_path,
+                row.stderr_path,
+                row.compressed,
+                row.timeout_ms,
+                row.completion_delivered,
+            ],
+        ),
+        &row.task_id,
+    )?;
     Ok(updated > 0)
 }
 
@@ -285,37 +372,41 @@ fn execute_narrow_update(
     row: &BashTaskRow,
     sql: &str,
 ) -> rusqlite::Result<bool> {
-    let updated = record_store_write(conn.execute(
-        sql,
-        params![
-            row.harness,
-            row.session_id,
-            row.task_id,
-            row.project_key,
-            row.command,
-            row.cwd,
-            row.status,
-            row.exit_code,
-            row.pid,
-            row.pgid,
-            row.started_at,
-            row.completed_at,
-            row.stdout_path,
-            row.stderr_path,
-            row.compressed,
-            row.timeout_ms,
-            row.completion_delivered,
-            row.output_bytes,
-            row.metadata,
-        ],
-    ))?;
+    let updated = record_task_write(
+        conn.execute(
+            sql,
+            params![
+                row.harness,
+                row.session_id,
+                row.task_id,
+                row.project_key,
+                row.command,
+                row.cwd,
+                row.status,
+                row.exit_code,
+                row.pid,
+                row.pgid,
+                row.started_at,
+                row.completed_at,
+                row.stdout_path,
+                row.stderr_path,
+                row.compressed,
+                row.timeout_ms,
+                row.completion_delivered,
+                row.output_bytes,
+                row.metadata,
+            ],
+        ),
+        &row.task_id,
+    )?;
     Ok(updated > 0)
 }
 
 /// Backfill a disk-only task without replacing a row committed after discovery.
 pub fn insert_bash_task_if_missing(conn: &Connection, row: &BashTaskRow) -> rusqlite::Result<()> {
-    record_store_write(conn.execute(
-        "INSERT INTO bash_tasks (
+    record_task_write(
+        conn.execute(
+            "INSERT INTO bash_tasks (
             harness, session_id, task_id, project_key, command, cwd, status,
             exit_code, pid, pgid, started_at, completed_at, stdout_path, stderr_path,
             compressed, timeout_ms, completion_delivered, output_bytes, metadata
@@ -324,28 +415,30 @@ pub fn insert_bash_task_if_missing(conn: &Connection, row: &BashTaskRow) -> rusq
             ?8, ?9, ?10, ?11, ?12, ?13, ?14,
             ?15, ?16, ?17, ?18, ?19
          ) ON CONFLICT(harness, session_id, task_id) DO NOTHING",
-        params![
-            row.harness,
-            row.session_id,
-            row.task_id,
-            row.project_key,
-            row.command,
-            row.cwd,
-            row.status,
-            row.exit_code,
-            row.pid,
-            row.pgid,
-            row.started_at,
-            row.completed_at,
-            row.stdout_path,
-            row.stderr_path,
-            row.compressed,
-            row.timeout_ms,
-            row.completion_delivered,
-            row.output_bytes,
-            row.metadata,
-        ],
-    ))?;
+            params![
+                row.harness,
+                row.session_id,
+                row.task_id,
+                row.project_key,
+                row.command,
+                row.cwd,
+                row.status,
+                row.exit_code,
+                row.pid,
+                row.pgid,
+                row.started_at,
+                row.completed_at,
+                row.stdout_path,
+                row.stderr_path,
+                row.compressed,
+                row.timeout_ms,
+                row.completion_delivered,
+                row.output_bytes,
+                row.metadata,
+            ],
+        ),
+        &row.task_id,
+    )?;
     Ok(())
 }
 
@@ -368,6 +461,70 @@ pub fn list_bash_task_ids_for_session(
     Ok(ids)
 }
 
+/// Which of `task_ids` have a row for this session, under any harness. Replay
+/// asks only for the names it found in a session's folder: rows outlive their
+/// folders by weeks, and a query by session alone would read all of them.
+pub fn recorded_task_ids(
+    conn: &Connection,
+    session_id: &str,
+    task_ids: &[String],
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let mut found = std::collections::HashSet::new();
+    if task_ids.is_empty() {
+        return Ok(found);
+    }
+    for harness in bash_task_harnesses(conn)? {
+        for chunk in task_ids.chunks(PROCESS_ID_LOOKUP_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT task_id FROM bash_tasks
+                 WHERE harness = ? AND session_id = ? AND task_id IN ({placeholders})"
+            ))?;
+            let params = [harness.as_str(), session_id]
+                .into_iter()
+                .chain(chunk.iter().map(String::as_str));
+            for id in stmt.query_map(params_from_iter(params), |row| row.get(0))? {
+                found.insert(id?);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Which of `task_ids` have a row for this session, under any harness, whose
+/// metadata holds `text`. A row can be older than the task's file, so this
+/// only says which files to look at first.
+///
+/// It reads the metadata of every row it checks, some kilobytes each. A caller
+/// with many names passes a part of them at a time, and lets go of the
+/// connection in between.
+pub fn task_ids_with_metadata_text(
+    conn: &Connection,
+    session_id: &str,
+    task_ids: &[String],
+    text: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for harness in bash_task_harnesses(conn)? {
+        for chunk in task_ids.chunks(PROCESS_ID_LOOKUP_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT task_id FROM bash_tasks
+                 WHERE harness = ? AND session_id = ? AND task_id IN ({placeholders})
+                   AND instr(metadata, ?) > 0"
+            ))?;
+            let params = [harness.as_str(), session_id]
+                .into_iter()
+                .chain(chunk.iter().map(String::as_str))
+                .chain([text]);
+            for id in stmt.query_map(params_from_iter(params), |row| row.get(0))? {
+                found.push(id?);
+            }
+        }
+    }
+    Ok(found)
+}
+
 pub fn delete_delivered_terminal_bash_task(
     conn: &Connection,
     harness: &str,
@@ -375,13 +532,16 @@ pub fn delete_delivered_terminal_bash_task(
     task_id: &str,
     reason: &str,
 ) -> rusqlite::Result<usize> {
-    let deleted = record_store_write(conn.execute(
-        "DELETE FROM bash_tasks
+    let deleted = record_task_write(
+        conn.execute(
+            "DELETE FROM bash_tasks
          WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3
            AND completion_delivered = 1
            AND status IN ('completed', 'failed', 'killed', 'timed_out', 'fate_unknown')",
-        params![harness, session_id, task_id],
-    ))?;
+            params![harness, session_id, task_id],
+        ),
+        task_id,
+    )?;
     // Retries affect zero rows after the first successful DELETE.
     if deleted > 0 {
         crate::slog_debug!("bash task row deleted: task_id={task_id} reason={reason}");
@@ -395,11 +555,14 @@ pub fn delete_bash_task(
     session_id: &str,
     task_id: &str,
 ) -> rusqlite::Result<usize> {
-    record_store_write(conn.execute(
-        "DELETE FROM bash_tasks
+    record_task_write(
+        conn.execute(
+            "DELETE FROM bash_tasks
          WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3",
-        params![harness, session_id, task_id],
-    ))
+            params![harness, session_id, task_id],
+        ),
+        task_id,
+    )
 }
 
 /// Remove acknowledged terminal rows only after the retention age has passed
@@ -578,12 +741,15 @@ pub(crate) fn delete_prepared_terminal_rows(
         ))?;
         let mut removed = 0;
         for candidate in prepared.identities {
-            removed += record_store_write(delete.execute(params![
-                prepared.cutoff,
-                candidate.harness,
-                candidate.session_id,
-                candidate.task_id,
-            ]))?;
+            removed += record_task_write(
+                delete.execute(params![
+                    prepared.cutoff,
+                    candidate.harness,
+                    candidate.session_id,
+                    candidate.task_id,
+                ]),
+                &candidate.task_id,
+            )?;
         }
         removed
     };
@@ -784,16 +950,19 @@ pub fn checkpoint_bash_task_acknowledgement(
     session_id: &str,
     task_id: &str,
 ) -> rusqlite::Result<()> {
-    record_store_write(conn.execute(
-        "UPDATE bash_tasks
+    record_task_write(
+        conn.execute(
+            "UPDATE bash_tasks
          SET metadata = json_set(metadata, '$.completion_delivered', json('true'))
          WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3
            AND completion_delivered = 1
            AND CASE WHEN json_valid(metadata)
                     THEN json_type(metadata, '$.completion_delivered') = 'false'
                     ELSE 0 END",
-        params![harness, session_id, task_id],
-    ))?;
+            params![harness, session_id, task_id],
+        ),
+        task_id,
+    )?;
     Ok(())
 }
 
@@ -854,7 +1023,11 @@ pub fn operator_shell_rows(
     let ids = operator_shell_row_ids(conn, cutoff_ms)?;
     let mut rows = Vec::with_capacity(ids.len());
     for batch in ids.chunks(OPERATOR_SHELL_ROW_BATCH) {
-        rows.extend(bash_task_rows_by_rowid(conn, batch)?);
+        rows.extend(
+            bash_task_rows_by_rowid(conn, batch)?
+                .into_iter()
+                .map(|(_, row)| row),
+        );
     }
     Ok(rows)
 }
@@ -890,7 +1063,7 @@ pub fn operator_shell_row_ids(conn: &Connection, cutoff_ms: u64) -> rusqlite::Re
 pub fn bash_task_rows_by_rowid(
     conn: &Connection,
     rowids: &[i64],
-) -> rusqlite::Result<Vec<BashTaskRow>> {
+) -> rusqlite::Result<Vec<(i64, BashTaskRow)>> {
     if rowids.is_empty() {
         return Ok(Vec::new());
     }
@@ -898,10 +1071,12 @@ pub fn bash_task_rows_by_rowid(
     conn.prepare(&format!(
         "SELECT harness, session_id, task_id, project_key, command, cwd, status,
         exit_code, pid, pgid, started_at, completed_at, stdout_path, stderr_path,
-        compressed, timeout_ms, completion_delivered, output_bytes, metadata
+        compressed, timeout_ms, completion_delivered, output_bytes, metadata, rowid
         FROM bash_tasks WHERE rowid IN ({placeholders}) ORDER BY rowid"
     ))?
-    .query_map(rusqlite::params_from_iter(rowids), map_bash_task_row)?
+    .query_map(rusqlite::params_from_iter(rowids), |row| {
+        Ok((row.get(19)?, map_bash_task_row(row)?))
+    })?
     .collect()
 }
 
@@ -1029,6 +1204,35 @@ mod tests {
             !lines.iter().any(|line| line.starts_with("WARN ")),
             "routine persisted GC deletion was warning-logged: {lines:?}"
         );
+    }
+
+    #[test]
+    fn metadata_text_is_looked_for_in_the_named_rows_of_the_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&temp.path().join("aft.db")).unwrap();
+        for (harness, session, task, metadata) in [
+            ("opencode", "session", "named", "holds job-1"),
+            ("pi", "session", "other-harness", "holds job-1 too"),
+            ("opencode", "session", "unnamed", "holds job-1"),
+            ("opencode", "session", "without", "holds job-2"),
+            ("opencode", "foreign", "foreign", "holds job-1"),
+        ] {
+            conn.execute(
+                "INSERT INTO bash_tasks
+                 (harness, session_id, task_id, project_key, command, cwd, status, started_at, metadata)
+                 VALUES (?1, ?2, ?3, 'project', 'job-1', '.', 'completed', 1, ?4)",
+                params![harness, session, task, metadata],
+            )
+            .unwrap();
+        }
+        let names = ["foreign", "named", "other-harness", "without"].map(String::from);
+        assert_eq!(
+            task_ids_with_metadata_text(&conn, "session", &names, "job-1").unwrap(),
+            ["named", "other-harness"]
+        );
+        assert!(task_ids_with_metadata_text(&conn, "session", &[], "job-1")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1331,3 +1535,7 @@ mod operator_inventory_tests;
 #[cfg(test)]
 #[path = "bash_tasks_child_tests.rs"]
 mod child_tests;
+
+#[cfg(test)]
+#[path = "bash_tasks_recent_writes_tests.rs"]
+mod recent_writes_tests;

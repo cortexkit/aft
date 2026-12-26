@@ -17,7 +17,9 @@
 - Bytes read: Darwin `proc_pid_rusage` `ri_diskio_bytesread` delta for each complete arm. These are physical process reads, so later runs can be lower when the OS page cache is warm.
 - Correctness: every lazy callers and impact result was serialized canonically and asserted byte-equal to the materialized result. The whole-root tier-2 projection was checked the same way. Across the three runs this covered 648 navigation comparisons and 6 projection comparisons without divergence.
 
-The measurement invocation was:
+The measurement invocation is historical. To run it, use AFT revision
+`53bd153830a9678822b3dc7b8d59285cd63e071e`, which still has the
+standalone benchmark target and its old-store implementation:
 
 ```sh
 AFT_HUNT_ROOT=/Users/ufukaltinok/Work/OSS/opencode \

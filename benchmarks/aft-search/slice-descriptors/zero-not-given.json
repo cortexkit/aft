@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "A 0 for an optional tool argument above 0 counts as not given on OpenCode 2. Search routing, candidates, scoring, and rendering do not change."
+}

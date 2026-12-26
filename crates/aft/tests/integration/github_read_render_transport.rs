@@ -420,12 +420,14 @@ fn fixture_selected_markdown_is_byte_identical_across_all_transport_harnesses() 
             ]
         })
         .collect::<Vec<_>>();
+    let logged = fs::read_to_string(&call_log).expect("read fixture gh call log");
+    let mut calls = logged.lines().collect::<Vec<_>>();
+    // Each read starts with `pr view`; its other three commands run at once.
+    for read in calls.chunks_mut(4) {
+        read[1..].sort_unstable();
+    }
     assert_eq!(
-        fs::read_to_string(&call_log)
-            .expect("read fixture gh call log")
-            .lines()
-            .collect::<Vec<_>>(),
-        expected_calls,
+        calls, expected_calls,
         "every whole and selected transport read must fetch live"
     );
 }

@@ -25,7 +25,7 @@ const ARTIFACT_ID: &str = "aft-command-list";
 /// on. The built-in list comes with the classifier it was written for, so it
 /// always counts as the newest of those versions. Raise it with the newest one;
 /// a test fails while a listed command isn't admitted.
-const CLASSIFIER_VERSION: u64 = 33;
+const CLASSIFIER_VERSION: u64 = 34;
 
 /// One list, as read and as the exact bytes its digest names.
 struct CommandList {

@@ -8,10 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use crate::bash_rewrite::catalog::ControlRole;
-use crate::bash_rewrite::rules::{
-    CatAppendRule, CatRule, FindRule, GrepRule, HeadRule, LsRule, ParsedRewriteRule, RgRule,
-    SedRule, TailRule,
-};
+use crate::bash_rewrite::rules::PRODUCTION_RULES;
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
@@ -255,22 +252,11 @@ pub(crate) fn dispatch_for_request_with_handlers(
     }
 
     let parsed = crate::bash_rewrite::parser::parse(command);
-    let rules: [&dyn ParsedRewriteRule; 9] = [
-        &GrepRule,
-        &RgRule,
-        &FindRule,
-        &CatRule,
-        &HeadRule,
-        &TailRule,
-        &CatAppendRule,
-        &SedRule,
-        &LsRule,
-    ];
-
-    for rule in rules {
+    for rule in PRODUCTION_RULES {
         let decision = rule.decide_parsed(parsed.as_ref(), command, request_id, session_id, ctx);
         match decision {
             crate::bash_rewrite::RewriteDecision::Accept(mut request) => {
+                debug_assert_eq!(rule.name(), request.rule_id);
                 // The footer appended to a rewritten command names the caller's
                 // own tools. Only the request carries those names and the rule
                 // decided from the command alone, so they are copied on here.

@@ -79,10 +79,28 @@ pub struct SessionStopTask {
 
 impl SessionStopTask {
     pub fn stop(self) -> SessionStopOutcome {
-        self.stop_with_remote_claim(false)
+        self.stop_with_remote_claim(false).0
     }
 
-    pub fn stop_with_remote_claim(self, preclaimed: bool) -> SessionStopOutcome {
+    /// Stop the task. A command that stopped comes with the line that says so
+    /// if AFT could not confirm the end of every process it started.
+    pub fn stop_with_remote_claim(
+        self,
+        preclaimed: bool,
+    ) -> (SessionStopOutcome, Option<&'static str>) {
+        let mut warning = None;
+        let outcome = self.stop_noting_cleanup(preclaimed, &mut warning);
+        (
+            outcome,
+            warning.filter(|_| outcome == SessionStopOutcome::Stopped),
+        )
+    }
+
+    fn stop_noting_cleanup(
+        self,
+        preclaimed: bool,
+        warning: &mut Option<&'static str>,
+    ) -> SessionStopOutcome {
         use SessionStopOutcome::*;
         let Some(task) = self.task.clone() else {
             return AlreadyFinished;
@@ -101,6 +119,7 @@ impl SessionStopTask {
         let killed = self.registry.kill(&task.task_id, &task.session_id);
         match killed {
             Ok(snapshot) => {
+                *warning = snapshot.timeout_cleanup_warning();
                 if self.display.kind == SessionStopKind::RemoteBuild {
                     if let Some(proof) = snapshot.stop_evidence {
                         return proof;

@@ -35,6 +35,32 @@ pub(crate) fn extract(
     check_cancel(cancelled)
 }
 
+/// Some releases put everything inside one folder, others put the program at
+/// the top, and the same project can do both on different systems. If the
+/// program is only found inside the archive's single top folder, make that
+/// folder the root. Later steps then use the same paths for both kinds.
+pub(crate) fn unwrap_single_folder(extracted: &Path, program: &Path) -> io::Result<()> {
+    let has_program = |root: &Path| {
+        fs::symlink_metadata(root.join(program)).is_ok_and(|meta| meta.file_type().is_file())
+    };
+    if has_program(extracted) {
+        return Ok(());
+    }
+    let mut entries = fs::read_dir(extracted)?;
+    let (Some(only), None) = (entries.next().transpose()?, entries.next()) else {
+        return Ok(());
+    };
+    // Windows can't remove a folder while it is still being listed.
+    drop(entries);
+    if !only.file_type()?.is_dir() || !has_program(&only.path()) {
+        return Ok(());
+    }
+    let unwrapped = extracted.with_file_name("unwrapped");
+    fs::rename(only.path(), &unwrapped)?;
+    fs::remove_dir(extracted)?;
+    fs::rename(unwrapped, extracted)
+}
+
 fn untar(reader: impl Read, output: &mut Output<'_>) -> io::Result<()> {
     // Limit metadata, padding and data even while the tar parser consumes
     // extended headers (before yielding a file to the extraction loop).

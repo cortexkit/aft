@@ -121,6 +121,8 @@ fn compress_package(output: &str) -> String {
     let mut progress_seen = 0usize;
     let mut up_to_date_seen = false;
     let mut in_ignored_builds = false;
+    let mut in_dependencies = false;
+    let mut in_peer_issues = false;
 
     for line in output.lines() {
         let trimmed = line.trim_start();
@@ -147,12 +149,22 @@ fn compress_package(output: &str) -> String {
             }
             up_to_date_seen = true;
         }
-        if trimmed.contains("WARN GET_NO_AUTH")
+        let is_warning = is_pnpm_warning(trimmed);
+        // Older versions print the unmet peers as a tree below the warning.
+        in_peer_issues = is_warning && trimmed.contains("Issues with peer dependencies")
+            || in_peer_issues && trimmed.starts_with(['.', '├', '└', '│']);
+        let is_heading = DEPENDENCY_HEADINGS
+            .iter()
+            .any(|heading| trimmed.starts_with(heading));
+        // `+ name 1.2.3` and `- name 1.2.3`: what the command changed.
+        in_dependencies = is_heading
+            || in_dependencies && (trimmed.starts_with("+ ") || trimmed.starts_with("- "));
+        if is_warning
+            || in_peer_issues
+            || in_dependencies
             || trimmed.starts_with("ERR_PNPM_")
             || trimmed.starts_with("Progress: resolved ")
             || trimmed == "Already up-to-date"
-            || trimmed.starts_with("dependencies:")
-            || trimmed.starts_with("devDependencies:")
             || trimmed.starts_with("Done in ")
         {
             result.push(line.to_string());
@@ -160,6 +172,22 @@ fn compress_package(output: &str) -> String {
     }
 
     trim_trailing_lines(&result.join("\n"))
+}
+
+const DEPENDENCY_HEADINGS: &[&str] = &[
+    "dependencies:",
+    "devDependencies:",
+    "optionalDependencies:",
+    "peerDependencies:",
+];
+
+/// pnpm 11 writes `[WARN] text`. Older versions write ` WARN  text`, with thin
+/// spaces around the word when it is coloured.
+fn is_pnpm_warning(trimmed: &str) -> bool {
+    trimmed.starts_with("[WARN] ")
+        || trimmed
+            .strip_prefix("WARN")
+            .is_some_and(|text| text.starts_with(char::is_whitespace))
 }
 
 fn trim_trailing_lines(input: &str) -> String {
@@ -181,6 +209,44 @@ mod tests {
             PnpmCompressor.compress("pnpm install", output),
             "Progress: resolved 2, reused 2, downloaded 0, added 2, done\nIgnored build scripts: esbuild, sharp.\nRun \"pnpm approve-builds\" to pick\nwhich dependencies should be allowed.\nDone in 1.2s using pnpm v10.4.1"
         );
+    }
+
+    #[test]
+    fn pnpm_add_keeps_versions_and_warnings() {
+        // `pnpm add` of pnpm 11.1.2, without its notice about an update.
+        let output = "[WARN] deprecated glob@7.2.3: Old versions of glob are not supported\nProgress: resolved 1, reused 0, downloaded 0, added 0\nProgress: resolved 2, reused 0, downloaded 0, added 0\nProgress: resolved 8, reused 0, downloaded 5, added 0\n[WARN] 1 deprecated subdependencies found: inflight@1.0.6\nPackages: +14\n++++++++++++++\nProgress: resolved 14, reused 0, downloaded 14, added 14, done\n[WARN] Issues with peer dependencies found. Run \"pnpm peers check\" to list them.\n\ndependencies:\n+ glob 7.2.3 (15.0.0 is available) deprecated\n+ lodash 4.17.21 (4.18.1 is available)\n\nDone in 4.9s using pnpm v11.1.2\n";
+        assert_eq!(
+            PnpmCompressor.compress("pnpm add lodash@4.17.21 glob@7.2.3", output),
+            "[WARN] deprecated glob@7.2.3: Old versions of glob are not supported\nProgress: resolved 1, reused 0, downloaded 0, added 0\nProgress: resolved 2, reused 0, downloaded 0, added 0\n[WARN] 1 deprecated subdependencies found: inflight@1.0.6\n[WARN] Issues with peer dependencies found. Run \"pnpm peers check\" to list them.\ndependencies:\n+ glob 7.2.3 (15.0.0 is available) deprecated\n+ lodash 4.17.21 (4.18.1 is available)\nDone in 4.9s using pnpm v11.1.2"
+        );
+
+        // The benchmark's capture of pnpm 9.
+        let output = include_str!(
+            "../../../../benchmarks/compression-tokens/fixtures/build-test/pnpm-install.txt"
+        );
+        let compressed = PnpmCompressor.compress("pnpm install", output);
+        assert!(
+            compressed.contains("dependencies:\n+ @modelcontextprotocol/sdk 1.18.1\n+ ai-tokenizer 1.0.6\n+ zod 4.1.12\ndevDependencies:\n+ @biomejs/biome 2.4.7\n+ typescript 5.8.3\nDone in"),
+            "{compressed}"
+        );
+        assert!(!compressed.contains("++++"), "{compressed}");
+    }
+
+    #[test]
+    fn older_pnpm_keeps_the_unmet_peers_below_the_warning() {
+        // The warning as VuePress Theme Hope's documentation shows it
+        // (docs/theme/src/faq/common-error.md), with one package.
+        let warning = " WARN  Issues with peer dependencies found\n.\n├─┬ @vuepress/plugin-docsearch 2.0.0-rc.7\n│ └── ✕ unmet peer vuepress@2.0.0-rc.2: found 2.0.0-rc.5\n";
+        let output = format!("Packages: +1\n+\n{warning}\nDone in 1.2s\n");
+        assert_eq!(
+            PnpmCompressor.compress("pnpm install", &output),
+            format!("{warning}Done in 1.2s")
+        );
+        // Coloured output puts thin spaces around the word.
+        let output = output.replace(" WARN  ", "\u{2009}WARN\u{2009} ");
+        assert!(PnpmCompressor
+            .compress("pnpm install", &output)
+            .contains("Issues with peer dependencies found\n.\n├─┬"));
     }
 
     #[test]

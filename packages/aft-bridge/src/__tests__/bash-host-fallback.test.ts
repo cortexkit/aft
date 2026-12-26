@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { SubcError } from "@cortexkit/subc-client";
@@ -14,7 +14,6 @@ import {
   runBashHostFallback,
 } from "../bash-host-fallback.js";
 import { classifyBashHostFallbackError } from "../error-contract.js";
-import { resolveCortexKitStorageRoot } from "../storage-paths.js";
 
 interface FakeBashTransport {
   send(command: "bash"): Promise<Record<string, unknown>>;
@@ -176,15 +175,20 @@ describe("bash host fallback", () => {
 });
 
 describe("hostFallbackPathWithShims", () => {
-  const shimsRoot = resolveCortexKitStorageRoot();
-  const shimsDir = join(shimsRoot, "shims");
-  const hasShim = existsSync(join(shimsDir, process.platform === "win32" ? "gh.exe" : "gh"));
-
-  test("prepends the shims dir exactly once when the gh shim exists", () => {
-    if (!hasShim) return; // machine without a provisioned shim: covered by the absent case below
-    const path = hostFallbackPathWithShims({ PATH: `/usr/bin:${shimsDir}:/bin` });
-    expect(path?.split(delimiter)[0]).toBe(shimsDir);
-    expect(path?.split(delimiter).filter((entry) => entry === shimsDir)).toHaveLength(1);
+  test("prepends the shims dir exactly once when the gh shim exists", async () => {
+    const root = await mkdtemp(join(tmpdir(), "aft-shims-"));
+    try {
+      const shimsDir = join(root, "shims");
+      await mkdir(shimsDir);
+      await writeFile(join(shimsDir, process.platform === "win32" ? "gh.exe" : "gh"), "shim");
+      const path = hostFallbackPathWithShims({
+        PATH: ["first", shimsDir, "last"].join(delimiter),
+        AFT_STORAGE_DIR: root,
+      });
+      expect(path?.split(delimiter)).toEqual([shimsDir, "first", "last"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   test("leaves PATH untouched when no shim is provisioned", () => {

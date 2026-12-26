@@ -20,7 +20,7 @@ use subc_protocol::scope::ScopeStamp;
 
 use super::approval::{Approved, Broker, Context, Result, SudoRequest};
 use super::cards::CardDb;
-use super::refusal::{Program, Refusal};
+use super::refusal::{NothingGiven, Program, Refusal};
 use super::statement::Undoable;
 use super::sudo;
 use crate::protocol::Response;
@@ -77,7 +77,11 @@ impl SudoPlan {
     /// approval yet.
     pub fn approval_required(&self, request_id: &str) -> Response {
         let refusal = Refusal::SecretApprovalUnavailable;
-        let mut response = Response::error(request_id, refusal.code(), refusal.render());
+        let mut response = Response::error(
+            request_id,
+            refusal.code(),
+            refusal.render_for(Program::Sudo),
+        );
         if let Ok(plan) = serde_json::to_value(self) {
             response.data[PLAN_FIELD] = plan;
         }
@@ -102,7 +106,7 @@ impl SudoPlan {
     /// installed on this thread: the vault connection is opened under it.
     pub fn broker(&self, db: CardDb) -> Result<(Broker, SudoRequest)> {
         let authorization = super::authorization::for_call(&self.authorization, &self.lifetime)
-            .ok_or(not_approved())?;
+            .ok_or(nothing(NothingGiven::AskerEnded))?;
         let context = Context {
             stamp: self.authorization.clone(),
             project_root: self.project_root.clone(),
@@ -127,10 +131,8 @@ impl SudoPlan {
     }
 }
 
-fn not_approved() -> Refusal<'static> {
-    Refusal::SecretNotApproved {
-        program: Program::Sudo,
-    }
+fn nothing(reason: NothingGiven) -> Refusal<'static> {
+    Refusal::nothing(Program::Sudo, reason)
 }
 
 struct Entry {
@@ -160,7 +162,7 @@ impl SudoGrant {
         let mut random = [0u8; 16];
         if getrandom::fill(&mut random).is_err() {
             sudo::discard(approved);
-            return Err(Refusal::SecretApprovalUnavailable);
+            return Err(nothing(NothingGiven::SudoNotStarted));
         }
         let id = format!("{GRANT_PREFIX}{:032x}", u128::from_le_bytes(random));
         approvals().get_or_insert_default().insert(
@@ -199,13 +201,17 @@ pub fn take(id: &str, plan: &SudoPlan) -> Result<Approved<Material>> {
     let entry = approvals()
         .as_mut()
         .and_then(|entries| entries.remove(id))
-        .ok_or(not_approved())?;
-    if entry.plan == *plan && (entry.may_start)() {
-        Ok(entry.approved)
+        .ok_or(nothing(NothingGiven::SudoNotStarted))?;
+    let reason = if entry.plan != *plan {
+        NothingGiven::SudoCommandChanged
+    } else if (entry.may_start)() {
+        return Ok(entry.approved);
     } else {
-        sudo::discard(entry);
-        Err(not_approved())
-    }
+        NothingGiven::SudoNotStarted
+    };
+    let refusal = entry.approved.card_log().refuse(nothing(reason));
+    sudo::discard(entry);
+    Err(refusal)
 }
 
 /// Whether the arguments of a bash call ask for sudo, before anything is checked.

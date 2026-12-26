@@ -516,24 +516,21 @@ export function createSharedPoolOptions(options: {
  * `aft_search_registered` lets the grep-rewrite footer point at `aft_search`
  * instead of the grep tool. Both reach lazily spawned bridges through the
  * pool's runtime overrides.
+ *
+ * The pool takes `edit_slot_survives` once, for everything it serves. A host
+ * that shares the pool between projects passes `registerEdit` to record the
+ * answer for the one project it is opening.
  */
 export function applyToolSurfaceOverrides(
   pool: Pick<AftTransportPool, "setConfigureOverride">,
   config: AftConfig,
   registeredTools: ReadonlySet<string>,
+  registerEdit: (hashline: boolean) => void = (hashline) =>
+    pool.setConfigureOverride("edit_slot_survives", hashline),
 ): { hashlineEditRegistered: boolean; aftSearchRegistered: boolean } {
   const hashlineEditRegistered = openCodeHashlineEditRegistered(config, registeredTools);
   const aftSearchRegistered = registeredTools.has("aft_search");
-  try {
-    pool.setConfigureOverride("edit_slot_survives", hashlineEditRegistered);
-  } catch (err) {
-    // `edit_slot_survives` is write-once per pool. An OpenCode 2 host shares
-    // one standalone pool between all Locations in the process, so every
-    // Location after the first finds it already captured; the first value
-    // stays in force. That is expected on every start, so it is logged at
-    // info rather than raised as a warning.
-    log(`edit_slot_survives not updated: ${err instanceof Error ? err.message : String(err)}`);
-  }
+  registerEdit(hashlineEditRegistered);
   pool.setConfigureOverride("aft_search_registered", aftSearchRegistered);
   return { hashlineEditRegistered, aftSearchRegistered };
 }

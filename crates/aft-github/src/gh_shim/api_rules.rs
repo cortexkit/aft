@@ -153,6 +153,8 @@ pub(super) fn api_rule_matches_path(rule: &ApiRule, path: &str) -> bool {
             | super::workflow_approval::PATH_GLOB
             | super::environment_admin::PUT_GLOB
             | super::environment_admin::POLICY_GLOB
+            | super::security_advisories::LIST_GLOB
+            | super::security_advisories::REPORT_GLOB
     ) || super::actions_runs::GLOBS.contains(&rule.path_glob.as_str())
     {
         // glob's `*` can span slashes. These reviewed endpoints need each `*`

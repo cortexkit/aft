@@ -107,16 +107,15 @@ pub(crate) fn run_after_record_hook() {
 /// allows. `None` without a native launcher profile (nothing confines such a
 /// command, so revoking cannot narrow it) or without a scope with saved
 /// grants.
-pub(crate) fn for_plan(
-    ctx: &dyn crate::sandbox_spawn::SandboxHost,
-    plan: &crate::sandbox_spawn::SpawnPlan,
-) -> Option<TaskFolderGrants> {
-    let scope = crate::access_policy::current_scope()?;
+///
+/// The grants come from the policy the profile was built from, not from a
+/// second look at aft.db. A grant revoked since then is therefore recorded,
+/// and [`BgTaskRegistry::stop_if_folder_grant_revoked`] stops the command that
+/// still holds its folder.
+pub(crate) fn for_plan(plan: &crate::sandbox_spawn::SpawnPlan) -> Option<TaskFolderGrants> {
+    let scope = crate::access_policy::current_scope()?.into_key();
     let profile = plan.changed_files_read_profile()?;
-    // The same policy the profile was compiled from: the launcher profile
-    // reads `access_policy("")` for this call too.
-    let granted = ctx.access_policy("").ok()?.grants;
-    for_profile(Some(scope), &granted, Some(profile))
+    for_profile(Some(scope), &profile.saved_grants, Some(profile))
 }
 
 /// The entries of `granted` that `profile` allows, recorded for `scope`.

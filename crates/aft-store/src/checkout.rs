@@ -413,6 +413,19 @@ impl CheckoutState {
         Self::decode(payload).map_err(|error| error.to_string())
     }
 
+    /// Like [`Self::decode_payload`], with a visit as each path is reconstructed.
+    /// Discard the visitor's results if decoding fails.
+    ///
+    /// # Errors
+    ///
+    /// When the payload is damaged or uses an unsupported format.
+    pub fn decode_payload_with_paths(
+        payload: &[u8],
+        visit: impl FnMut(&PathRecord),
+    ) -> Result<Self, String> {
+        Self::decode_with_paths(payload, visit).map_err(|error| error.to_string())
+    }
+
     /// A state holding `paths`, sorted.
     ///
     /// # Errors
@@ -570,6 +583,15 @@ impl CheckoutState {
     #[must_use]
     pub fn has_fragments_for(&self, extractor: &str) -> bool {
         self.has_fragments() && self.graph_extractor.as_deref() == Some(extractor)
+    }
+
+    /// What built the graph the state names: `None` when it names no graph,
+    /// or does not say what built it.
+    #[must_use]
+    pub fn graph_extractor(&self) -> Option<&str> {
+        self.graph_extractor
+            .as_deref()
+            .filter(|_| self.has_fragments())
     }
 
     /// Whether the state names each path's call-graph fragment: a state
@@ -824,22 +846,31 @@ impl CheckoutState {
     /// [`STATE_FORMAT`]: a newer build wrote it, so it is refused rather than
     /// read as damaged and built again.
     pub(crate) fn decode(payload: &[u8]) -> Result<Self, RecordError> {
-        Self::decode_layout(payload, true)
+        Self::decode_with_paths(payload, |_| {})
     }
 
+    pub(crate) fn decode_with_paths(
+        payload: &[u8],
+        visit: impl FnMut(&PathRecord),
+    ) -> Result<Self, RecordError> {
+        Self::decode_sections(payload, true, true, visit)
+    }
+
+    #[cfg(test)]
     fn decode_layout(payload: &[u8], stamped_graphs: bool) -> Result<Self, RecordError> {
-        Self::decode_sections(payload, stamped_graphs, true)
+        Self::decode_sections(payload, stamped_graphs, true, |_| {})
     }
 
     #[cfg(test)]
     pub(crate) fn decode_as_v064(payload: &[u8]) -> Result<Self, RecordError> {
-        Self::decode_sections(payload, true, false)
+        Self::decode_sections(payload, true, false, |_| {})
     }
 
     fn decode_sections(
         payload: &[u8],
         stamped_graphs: bool,
         coverage_gaps: bool,
+        mut visit: impl FnMut(&PathRecord),
     ) -> Result<Self, RecordError> {
         let invalid = |error: DecodeError| RecordError::Invalid(error.0);
         let mut input = Decoder::new(payload).map_err(invalid)?;
@@ -957,6 +988,7 @@ impl CheckoutState {
         }
         for (record, name) in paths.iter_mut().zip(names.finish()) {
             record.path = name;
+            visit(record);
         }
         let mut fragments = Vec::new();
         let mut graph_extractor = None;
@@ -1421,7 +1453,7 @@ mod tests {
         assert_eq!(rebuilt.skipped_directories(), state.skipped_directories());
         assert_eq!(Decoder::new(&state.encode()).unwrap().byte().unwrap(), 3);
         assert!(matches!(
-            CheckoutState::decode_sections(&state.encode(), true, false),
+            CheckoutState::decode_as_v064(&state.encode()),
             Err(RecordError::Invalid("fragment section flag"))
         ));
     }

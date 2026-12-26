@@ -1,17 +1,16 @@
 use std::collections::BTreeSet;
 
+use crate::list_cut_guard::{discover_list_cutting_sites, resolve_cut, validate_discovered_cuts};
 use aft::list_envelope::{Reason, Total, Unit};
-use aft_index::list_surfaces::EXCLUSIONS;
 
 use super::support::{
     capped_fixtures, capped_parity_fixtures, complete_builder_results, complete_fixtures,
-    discover_list_cutting_sites, find_call_sites, fixture_pairs, kind_bound_cases,
-    registered_pairs, render_complete_transports, render_transports,
-    validate_capped_parity_coverage, validate_discovered_cuts, validate_exclusion_reasons,
-    validate_exemption_list, validate_fixture_schema, validate_hub_trigger,
-    validate_kind_bound_case, validate_no_per_reason_drop_counts, validate_pair_coverage,
-    validate_recursive_envelope_keys, validate_registry, validate_renderer_call_sites,
-    validate_trailer, CompletePathExemption, COMPLETE_PATH_EXEMPTIONS, SURFACE_SPECS,
+    find_call_sites, fixture_pairs, kind_bound_cases, registered_pairs, render_complete_transports,
+    render_transports, validate_capped_parity_coverage, validate_exemption_list,
+    validate_fixture_schema, validate_hub_trigger, validate_kind_bound_case,
+    validate_no_per_reason_drop_counts, validate_pair_coverage, validate_recursive_envelope_keys,
+    validate_registry, validate_renderer_call_sites, validate_trailer, CompletePathExemption,
+    COMPLETE_PATH_EXEMPTIONS, SURFACE_SPECS,
 };
 
 fn assert_no_errors(context: &str, errors: Vec<String>) {
@@ -417,19 +416,14 @@ pub(in crate::x) fn scoped() {
         .filter(|(_, line)| line.contains(".take("))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    let conformance = cuts
+    let attributed = cuts
         .iter()
-        .map(|&index| super::support::enclosing_item(&lines, index))
-        .collect::<Vec<_>>();
-    let drift_guard = cuts
-        .iter()
-        .map(|&index| crate::list_envelope_drift_guard::find_enclosing_item(&lines, index))
+        .map(|&index| crate::list_cut_guard::find_enclosing_item(&lines, index))
         .collect::<Vec<_>>();
     let expected = ["plain", "restricted", "scoped"].map(String::from).to_vec();
     assert_eq!(
-        (conformance, drift_guard),
-        (expected.clone(), expected),
-        "both scanners must attribute each cut to its own function"
+        attributed, expected,
+        "the scanner must attribute each cut to its own function"
     );
 }
 
@@ -441,15 +435,11 @@ fn registry_free_discovery_resolves_every_cut() {
         "registry-free list-cut discovery",
         validate_discovered_cuts(&discovered),
     );
-    assert_no_errors(
-        "discovery exclusion reasons",
-        validate_exclusion_reasons(EXCLUSIONS),
-    );
 }
 
 #[test]
 fn producer_bounds_resolve_to_their_real_surfaces_or_internal_exclusions() {
-    let cuts = super::support::discover_list_cutting_sites();
+    let cuts = discover_list_cutting_sites();
     for (file, item, expected) in [
         (
             "commands/outline.rs",
@@ -486,11 +476,7 @@ fn producer_bounds_resolve_to_their_real_surfaces_or_internal_exclusions() {
             "discovery did not attribute any cuts to {file}:{item}"
         );
         for site in sites {
-            assert_eq!(
-                super::support::resolve_cut(site).unwrap(),
-                expected,
-                "{site:?}"
-            );
+            assert_eq!(resolve_cut(site).unwrap(), expected, "{site:?}");
         }
     }
     assert!(!cuts.iter().any(|site| matches!(
@@ -505,7 +491,7 @@ fn producer_bounds_resolve_to_their_real_surfaces_or_internal_exclusions() {
 /// to an exclusion, which would hide them from the envelope contract.
 #[test]
 fn regex_route_cuts_resolve_to_the_search_surface() {
-    let cuts = super::support::discover_list_cutting_sites();
+    let cuts = discover_list_cutting_sites();
     for item in ["rank_collection", "from_matches"] {
         let sites = cuts
             .iter()
@@ -519,17 +505,13 @@ fn regex_route_cuts_resolve_to_the_search_surface() {
             "discovery did not attribute any cuts to regex_route.rs:{item}"
         );
         for site in sites {
-            assert_eq!(
-                super::support::resolve_cut(site).unwrap(),
-                "payload.results",
-                "{site:?}"
-            );
+            assert_eq!(resolve_cut(site).unwrap(), "payload.results", "{site:?}");
         }
     }
     let unresolved = cuts
         .iter()
         .filter(|site| site.file == "commands/semantic_search/regex_route.rs")
-        .filter(|site| super::support::resolve_cut(site).ok() != Some("payload.results"))
+        .filter(|site| resolve_cut(site).ok() != Some("payload.results"))
         .collect::<Vec<_>>();
     assert!(unresolved.is_empty(), "{unresolved:?}");
 }

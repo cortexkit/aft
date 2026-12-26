@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -23,7 +24,7 @@ class GateResult(subprocess.CompletedProcess[str]):
 class RustGateCollectionTests(unittest.TestCase):
     def run_gate(self, phases, ci=True, fail=False, archives=False, cargo_only=False, leak=False,
                  log_dir_mode=None, macos=False, native_target=False, unit_runner="nextest",
-                 subc_split_in_unit=False):
+                 subc_split_in_unit=False, shard="time:1/3"):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)
             tools = home / "bin"
@@ -104,6 +105,7 @@ sys.exit(0)
             })
             for name in ("CI", "AFT_NEXTEST_ARCHIVE_FILE", "AFT_NEXTEST_ARCHIVE_BIN_FILE",
                          "AFT_NEXTEST_EXTRACT_TO", "AFT_NEXTEST_PARTITION", "AFT_GATE_SKIP_RELEASE_STORM",
+                         "AFT_NEXTEST_INVENTORY_FILE", "AFT_NEXTEST_INVENTORY_BIN_FILE", "RUNNER_TEMP",
                          "AFT_CI_TARGET_DIR", "AFT_TEST_AFT_BINARY", "AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS"):
                 env.pop(name, None)
             if native_target:
@@ -113,9 +115,15 @@ sys.exit(0)
             if ci:
                 env["CI"] = "true"
             if archives:
+                for kinds in (("lib", "test"), ("bin",)):
+                    (home / f"{kinds[0]}-inventory.json").write_text(json.dumps({"rust-suites": {
+                        kind: {"kind": kind, "package-name": "aft", "binary-name": "aft",
+                               "testcases": {f"{kind}_test_{number}": {} for number in range(40)}} for kind in kinds}}))
                 env.update({"AFT_NEXTEST_ARCHIVE_FILE": str(home / "lib.tar.zst"),
                             "AFT_NEXTEST_ARCHIVE_BIN_FILE": str(home / "bin.tar.zst"),
-                            "AFT_NEXTEST_PARTITION": "hash:1/3"})
+                            "AFT_NEXTEST_INVENTORY_FILE": str(home / "lib-inventory.json"),
+                            "AFT_NEXTEST_INVENTORY_BIN_FILE": str(home / "bin-inventory.json"),
+                            "RUNNER_TEMP": str(home), "AFT_NEXTEST_PARTITION": shard})
             if subc_split_in_unit:
                 env.pop("AFT_NEXTEST_ARCHIVE_BIN_FILE")
                 env["AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS"] = "1"
@@ -141,6 +149,9 @@ sys.exit(0)
             result = GateResult(result.args, result.returncode, result.stdout, result.stderr)
             result.elapsed = time.monotonic() - started
             result.native_target = str(home / "native target")
+            result.shard_tests = {
+                path.name.split("-")[2]: set(re.findall(r"test\(=(\w+)\)", path.read_text()))
+                for path in home.glob("aft-nextest-*-shard-*.toml")}
             log = home / "logs" / "gate.log"
             result.gate_log = log.read_text() if log.exists() else ""
             observed = [json.loads(row) for row in calls.read_text().splitlines()] if calls.exists() else []
@@ -244,12 +255,33 @@ sys.exit(0)
         self.assertEqual(len(calls), 2, calls)
         self.assertTrue(all(call[:2] == ["nextest", "run"] for call in calls), calls)
         self.assertTrue(all("--archive-file" in call for call in calls), calls)
+        for call in calls:
+            self.assertRegex(call[call.index("--config-file") + 1], r"/aft-nextest-unit-shard-\d+\.toml$")
         library = next(call for call in calls if "kind(lib)" in call)
         self.assertEqual(library[library.index("--") + 1:], [
             "--skip", "platform_verifier_tls_client_subprocess",
             "--skip", "panic_hook_preserves_default_backtrace_behavior_and_persists",
         ])
         self.assertIn("GATE PASSED", result.stdout)
+
+    def test_the_shards_of_a_suite_share_out_all_its_tests(self):
+        shards = []
+        for number in (1, 2, 3):
+            result, _calls = self.run_gate("lib-shard,nextest", archives=True, shard=f"time:{number}/3")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            shards.append(result.shard_tests)
+        for suite, kinds in (("unit", ("lib", "bin")), ("integration", ("test",))):
+            tests = sorted(name for shard in shards for name in shard[suite])
+            self.assertEqual(tests, sorted(f"{kind}_test_{number}" for kind in kinds for number in range(40)))
+
+    def test_a_shard_that_does_not_exist_stops_the_gate(self):
+        for phase in ("lib-shard", "nextest"):
+            for shard in ("time:4/3", "hash:1/3"):
+                with self.subTest(phase=phase, shard=shard):
+                    result, calls = self.run_gate(phase, archives=True, shard=shard)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertEqual(calls, [])
+                    self.assertIn("Could not choose the tests of", result.gate_log)
 
     def test_cargo_only_ci_exit_does_not_erase_a_failed_suite(self):
         result, calls = self.run_gate("conformance", cargo_only=True, fail=True)

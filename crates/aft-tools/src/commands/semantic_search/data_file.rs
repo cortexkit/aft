@@ -112,7 +112,7 @@ fn is_data_file_after_metadata(
     // This is a classification prefix, not complete source: a writer may
     // grow the file after metadata admission. Never publish it to RequestFiles.
     let read = (|| -> std::io::Result<Vec<u8>> {
-        let file = std::fs::File::open(path)?;
+        let file = aft_base::call_places::open(path)?;
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
         file.take(DATA_FILE_MIN_BYTES).read_to_end(&mut bytes)?;
         crate::large_read::record_whole(crate::large_read::Site::DataFile, bytes.len());

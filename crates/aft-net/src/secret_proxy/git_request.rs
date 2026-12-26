@@ -5,7 +5,7 @@ use super::git::{Operation, OperationKey};
 use super::{Body, GitPeer, State};
 use crate::local_secret::card_log::CardEnd;
 use crate::local_secret::git_proxy::{basic, classify};
-use crate::local_secret::refusal::{Program, Refusal};
+use crate::local_secret::refusal::{NothingGiven, Program, Refusal};
 use http_body_util::BodyExt;
 use hyper::body::{Body as _, Incoming};
 use hyper::http::uri::PathAndQuery;
@@ -154,7 +154,10 @@ pub(super) async fn forward(
                         let log = approved.card_log();
                         let upstream = super::request::connect_upstream(authority, state, false)
                             .await
-                            .inspect_err(|_| log.ended(CardEnd::UpstreamUnreachable))?;
+                            .inspect_err(|_| {
+                                let reason = NothingGiven::ServerUnreachable;
+                                local.refused(log.refuse(Refusal::nothing(Program::Git, reason)));
+                            })?;
                         let mut retry = Request::new(super::full(bytes::Bytes::new()));
                         *retry.method_mut() = method;
                         *retry.uri_mut() = uri;
@@ -184,7 +187,9 @@ pub(super) async fn forward(
                                     authority,
                                     Zeroizing::new(header.to_vec()),
                                 )
-                                .map_err(|_| Refusal::SecretNotDelivered)?;
+                                .map_err(|_| {
+                                    Refusal::nothing(Program::Git, NothingGiven::HandoffFailed)
+                                })?;
                                 operations.as_mut().unwrap()[index].header = Some(header);
                                 Ok(reply)
                             })
@@ -204,9 +209,7 @@ pub(super) async fn forward(
                                     operations.as_mut().unwrap().remove(index);
                                 }
                             }
-                            Ok(Err(error)) | Err(error) => {
-                                local.refused(log.refused(CardEnd::of_handoff(&error), error))
-                            }
+                            Ok(Err(error)) | Err(error) => local.refused(log.refuse(error)),
                         }
                     }
                     Ok(None) => {}

@@ -599,10 +599,17 @@ fn side_copies_held_cold_build_returns_building_then_answers() {
         aft_engine::test_bridge::display_data::data_layer::checkout::hold_call_graph_for_test(
             &f.side,
         );
+    // The held build can't finish during the first call, so that call always
+    // waits its limit out.
+    let short_wait =
+        aft_engine::test_bridge::display_data::data_layer::runtime::set_callgraph_wait_for_test(
+            &f.side,
+            Duration::from_secs(1),
+        );
     let first = callers(&ctx, &target);
     assert!(!first.success, "{first:?}");
     assert_eq!(first.data["code"], "callgraph_building", "{first:?}");
-    drop(hold);
+    drop((hold, short_wait));
     assert_caller(&settled(|| callers(&ctx, &target)), "side_caller");
 }
 

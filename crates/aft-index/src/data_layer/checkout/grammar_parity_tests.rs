@@ -142,7 +142,7 @@ fn luau_s4_no_luau_luaurc_parity() {
         .with_root_of(state)
         .with_fragments_for(fragments, EXTRACTOR_VERSION)
         .unwrap();
-    assert!(state.has_fragments_for(EXTRACTOR_VERSION));
+    assert!(state.has_fragments_for(&crate::data_layer::content::base_graph_version()));
     if shared.is_some() {
         let snapshot = serde_json::json!({"luaurc_record": luaurc_record, "other_records": other_records,
             "text_sections": text, "graph_sections": graph,

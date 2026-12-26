@@ -109,7 +109,10 @@ async fn drive_profile_memory_daemon(
 
     let catalog = read_request(&mut stream, "catalog.list").await;
     assert_eq!(catalog.header.channel, 0);
-    assert_eq!(request_body(&catalog), json!({ "op": "catalog.list" }));
+    assert_eq!(
+        request_body(&catalog),
+        json!({ "op": "catalog.list", "module_id": "aft" })
+    );
     send_response(
         &mut stream,
         &catalog,

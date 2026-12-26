@@ -53,6 +53,7 @@ fn api_invocation(rule: &ApiRule) -> Vec<OsString> {
         "**" => "/repos/o/r/readme".to_string(),
         glob => glob
             .replacen("/repos/*/*", "/repos/o/r", 1)
+            .replace("advisories/*", "advisories/GHSA-2345-cfgh-jmpq")
             .replace('*', "7"),
     };
     let mut args = os(&["api", "--method", &rule.method, &path]);
@@ -92,7 +93,7 @@ fn the_classifier_admits_every_listed_command_in_its_class() {
             list.canonicalization.len(),
             list.worker_reads.len()
         ),
-        (27, 20, 18)
+        (30, 20, 18)
     );
     for platform in ["macos", "linux", "windows"] {
         for (tier, rows) in &list.tiers {

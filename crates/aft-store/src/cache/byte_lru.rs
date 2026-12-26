@@ -90,10 +90,16 @@ impl<K: Clone + Eq + Hash, V> ByteLru<K, V> {
     }
 
     pub fn remove(&mut self, key: &K) {
-        if let Some(entry) = self.entries.remove(key) {
-            self.by_use.remove(&entry.used_at);
-            self.resident -= entry.bytes;
-        }
+        drop(self.remove_value(key));
+    }
+
+    /// Removes `key` and hands its value over, for a caller that frees it
+    /// later.
+    pub fn remove_value(&mut self, key: &K) -> Option<V> {
+        let entry = self.entries.remove(key)?;
+        self.by_use.remove(&entry.used_at);
+        self.resident -= entry.bytes;
+        Some(entry.value)
     }
 
     pub fn stats(&self) -> (usize, usize, u64) {

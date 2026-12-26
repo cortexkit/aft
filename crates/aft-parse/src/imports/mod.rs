@@ -1177,10 +1177,11 @@ pub fn parse_file_imports(
     path: &std::path::Path,
     lang: LangId,
 ) -> Result<(String, Tree, ImportBlock), crate::error::AftError> {
-    let source =
-        std::fs::read_to_string(path).map_err(|e| crate::error::AftError::FileNotFound {
+    let source = aft_base::call_places::read_to_string(path).map_err(|e| {
+        crate::error::AftError::FileNotFound {
             path: format!("{}: {}", path.display(), e),
-        })?;
+        }
+    })?;
 
     // This thread's retained parser: building a parser and loading the grammar
     // per call was a fixed cost on every file an imports scan visits.

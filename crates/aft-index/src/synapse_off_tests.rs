@@ -1,6 +1,6 @@
 //! How the client tells a computer that cannot search by meaning from a fault.
 
-use super::route_fixture::{Computer, Daemon};
+use super::route_fixture::{Computer, Daemon, Reply};
 use super::*;
 
 /// The error the client fails with on `computer` while AFT's settings name no
@@ -68,6 +68,68 @@ fn a_downloaded_reranker_is_no_model_for_search_by_meaning() {
         discovery_error(computer),
         SynapseEmbeddingError::Off(MeaningOff::NoModel)
     );
+}
+
+#[test]
+fn removing_the_pinned_embedding_model_only_reports_no_model_if_none_remain() {
+    let nested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reply_form = nested.clone();
+    let computer = Arc::new(Mutex::new(Computer::with_model()));
+    let daemon = Daemon::with_computer(computer.clone());
+    let mut config = daemon.config(0);
+    config.model.clear();
+    let mut client = SynapseEmbeddingClient::from_config(&config).unwrap();
+    let pin = client.identity().clone();
+    let reranker = pause_test_support::models_list_default_sample("both-tasks-marked")["result"]
+        ["models"][0]
+        .clone();
+    let original = computer.lock().unwrap().clone();
+    let mut removed = Computer::without_models(Some(&["not_installed"]));
+    removed.models["result"]["models"] = json!([reranker]);
+    removed.replies = Some(Arc::new(move |request| {
+        (request["method"] == QUERY_OPERATION).then(|| {
+            assert_eq!(request["params"]["required_fingerprint"], "pinned");
+            assert!(request["params"].get("model").is_none());
+            let error = json!({"code":"substitution_rejected", "message":"catalog fingerprints cannot be substituted"});
+            if reply_form.load(Ordering::SeqCst) {
+                Reply::Response(json!({"result":{"error":error}}))
+            } else {
+                Reply::Error(error)
+            }
+        })
+    }));
+    *computer.lock().unwrap() = removed.clone();
+
+    let query =
+        |client: &mut SynapseEmbeddingClient| client.embed_query("words", Duration::from_secs(2));
+    let error = query(&mut client).unwrap_err();
+    assert_eq!(error, SynapseEmbeddingError::Off(MeaningOff::NoModel));
+    assert!(error
+        .to_string()
+        .contains("ck synapse models download qwen3-embedding-0.6b"));
+    assert_eq!(
+        SynapseEmbeddingClient::from_config_with_pin(&config, Some(&pin)).err(),
+        Some(error)
+    );
+
+    nested.store(true, Ordering::SeqCst);
+    removed.catalog = original.catalog.clone();
+    *computer.lock().unwrap() = removed;
+    assert!(matches!(
+        query(&mut client),
+        Err(SynapseEmbeddingError::FingerprintMismatch { .. })
+    ));
+    assert_eq!(
+        SynapseEmbeddingClient::from_config_with_pin(&config, Some(&pin)).err(),
+        Some(SynapseEmbeddingError::PinnedModelUnavailable(
+            pin.fingerprint.clone()
+        ))
+    );
+
+    *computer.lock().unwrap() = original;
+    assert_eq!(query(&mut client).unwrap(), [1.0, 0.0]);
+    assert_eq!(client.identity(), &pin);
+    daemon.finish();
 }
 
 #[test]

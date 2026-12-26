@@ -8,10 +8,11 @@
 //! before it reads or writes history, but it never runs this sweep.
 
 use super::*;
+use aft_base::clock_pass::{begin_age_pass, Pass};
 use aft_base::folder_pass::{FolderPass, PassTotals, Visit};
 use std::fs;
 use std::io;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod stale_rows;
 #[cfg(test)]
@@ -45,9 +46,49 @@ impl SessionSweep {
     /// Look at the next session folders below `storage`, whose database is
     /// `db`. Returns the totals once all of them have been looked at.
     pub fn run(&mut self, db: &DbMutex, storage: &Path) -> io::Result<Option<PassTotals>> {
-        self.run_limited(db, storage, RUN_LIMIT, RUN_BUDGET)
+        self.run_at(db, storage, SystemTime::now())
     }
 
+    pub fn run_at(
+        &mut self,
+        db: &DbMutex,
+        storage: &Path,
+        now: SystemTime,
+    ) -> io::Result<Option<PassTotals>> {
+        let pass = Pass::UndoHistory;
+        let age = begin_age_pass(storage, pass, now);
+        let ran = if age.may_delete {
+            self.run_limited_at(db, storage, RUN_LIMIT, RUN_BUDGET, now)
+        } else {
+            Ok(None)
+        };
+        if let Some(error) = &age.error {
+            pass.failed(format_args!(
+                "could not check or save the sweep clock: {error}"
+            ));
+        } else {
+            match &ran {
+                Ok(Some((_, failures))) => {
+                    if let Some(first) = &failures.first {
+                        pass.failed(format_args!(
+                            "unused undo history that could not be removed: {} (first: {first})",
+                            failures.count
+                        ));
+                    } else {
+                        pass.succeeded(now);
+                    }
+                }
+                Err(error) => pass.failed(error),
+                Ok(None) => {}
+            }
+        }
+        if let (false, Some(error)) = (age.may_delete, age.error) {
+            return Err(error);
+        }
+        ran.map(|done| done.map(|(totals, _)| totals))
+    }
+
+    #[cfg(test)]
     fn run_limited(
         &mut self,
         db: &DbMutex,
@@ -55,8 +96,24 @@ impl SessionSweep {
         limit: usize,
         budget: Duration,
     ) -> io::Result<Option<PassTotals>> {
+        self.run_limited_at(db, storage, limit, budget, SystemTime::now())
+            .map(|done| done.map(|(totals, _)| totals))
+    }
+
+    fn run_limited_at(
+        &mut self,
+        db: &DbMutex,
+        storage: &Path,
+        limit: usize,
+        budget: Duration,
+        now: SystemTime,
+    ) -> io::Result<Option<(PassTotals, Failures)>> {
         let deadline = Instant::now() + budget;
-        let cutoff = current_timestamp().saturating_sub(IDLE_SECS);
+        let cutoff = now
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_sub(IDLE_SECS);
         if self.storage != storage {
             *self = Self {
                 storage: storage.to_path_buf(),
@@ -127,8 +184,7 @@ impl SessionSweep {
             pending.pop();
         }
         *harnesses = None;
-        std::mem::take(failures).report();
-        Ok(Some(std::mem::take(totals)))
+        Ok(Some((std::mem::take(totals), std::mem::take(failures))))
     }
 }
 
@@ -162,15 +218,6 @@ impl Failures {
         let line = format!("{}: {error}", path.display());
         crate::slog_debug!("could not remove unused undo history {line}");
         self.first.get_or_insert(line);
-    }
-
-    fn report(self) {
-        if let Some(first) = self.first {
-            crate::slog_warn!(
-                "unused undo history that could not be removed: {} (first: {first})",
-                self.count
-            );
-        }
     }
 }
 

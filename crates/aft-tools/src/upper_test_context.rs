@@ -9,14 +9,33 @@ pub fn test_app() -> std::sync::Arc<crate::context::App> {
     )
 }
 
+/// [`test_app`] for tests of the daemon's module, where a call without a
+/// permission route is refused.
+pub fn daemon_test_app() -> std::sync::Arc<crate::context::App> {
+    aft_engine::test_bridge::test_storage::with_isolated_context(crate::context::App::for_daemon)
+}
+
 /// Construct an isolated handler context and install the shell handlers it may use.
 pub fn test_context(provider: Box<dyn LanguageProvider>, config: Config) -> AppContext {
+    context_of(crate::context::App::default_shared, provider, config)
+}
+
+/// [`test_context`] for tests of the daemon's module, see [`daemon_test_app`].
+pub fn daemon_test_context(provider: Box<dyn LanguageProvider>, config: Config) -> AppContext {
+    context_of(crate::context::App::for_daemon, provider, config)
+}
+
+fn context_of(
+    app: fn() -> std::sync::Arc<crate::context::App>,
+    provider: Box<dyn LanguageProvider>,
+    config: Config,
+) -> AppContext {
     // These handlers belong to the upper layer. Engine fixtures can build a
     // context without installing them.
     static REGISTER_SHELL_HANDLERS: Once = Once::new();
     REGISTER_SHELL_HANDLERS.call_once(crate::commands::register_shell_handlers);
     aft_engine::test_bridge::test_storage::with_isolated_context(|| {
-        AppContext::new(provider, config).with_test_checkpoint_store()
+        AppContext::with_app_and_provider(app(), provider, config).with_test_checkpoint_store()
     })
 }
 

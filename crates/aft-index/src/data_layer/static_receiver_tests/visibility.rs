@@ -3,7 +3,10 @@ use super::*;
 fn fallback(resolution: &Resolution, label: &str) {
     assert_eq!(resolution.unresolved, 1, "{label}: {resolution:#?}");
     assert_eq!(resolution.external, 0, "{label}: {resolution:#?}");
-    assert!(!resolution.protected.is_empty(), "{label}: {resolution:#?}");
+    assert!(
+        resolution.protected != Protected::None,
+        "{label}: {resolution:#?}"
+    );
 }
 
 #[test]

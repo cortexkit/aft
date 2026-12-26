@@ -29,6 +29,7 @@ mod cases {
         let written = crate::format::WrittenFile {
             bytes: &bytes,
             lock_held: false,
+            language_link: None,
         };
         let outcome = auto_format(policy, path, config, written);
         (outcome.formatted, outcome.skipped_reason)

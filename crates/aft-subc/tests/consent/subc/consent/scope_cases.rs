@@ -125,7 +125,7 @@ async fn consent_scope_write_folder_admits_subfolders_and_refuses_sibling_and_sy
         request["pattern"],
         json!(folder_pattern(&f.head_root))
     );
-    assert_eq!(request["reason"], "Allow scope: read/write access for all AFT file tools within the displayed directory tree. Protected paths remain denied.");
+    assert_eq!(request["reason"], "Covers reading and changing everything in this folder, except places that are always closed, such as saved logins.");
     assert_eq!(request["head_policy"], "allow");
     f.fake.answer(
         request["call_key"].as_str().unwrap(),
@@ -245,7 +245,7 @@ async fn consent_scope_card_matches_stored_directory() {
     assert_eq!(request["paths"], json!([f.head_root.join("shared.txt")]));
     assert_eq!(request["tool"], "read");
     assert_eq!(request["operation"], "read");
-    assert_read_tree_scope_label(request["reason"].as_str().unwrap(), &f.head_root);
+    assert_read_tree_scope_label(request["reason"].as_str().unwrap());
     assert_eq!(
         f.worker_grants(),
         vec![AccessGrant {
@@ -296,7 +296,7 @@ async fn worker_read_repository_scope_covers_manifest_tests_and_open_asks() {
         folder_pattern(&f.head_root)
     );
     assert_eq!(source_card["paths"], json!([source]));
-    assert_read_tree_scope_label(source_card["reason"].as_str().unwrap(), &f.head_root);
+    assert_read_tree_scope_label(source_card["reason"].as_str().unwrap());
     f.fake.answer(
         &source_key,
         json!({"state":"settled", "outcome":"allow_scope", "answered_by":"user"}),
@@ -973,7 +973,7 @@ async fn consent_scope_held_probe_at_settlement_keeps_advertised_tree_and_siblin
     );
     let request = &f.fake.calls("consent.request")[0];
     assert_eq!(request["pattern"], folder_pattern(&f.head_root));
-    assert_read_tree_scope_label(request["reason"].as_str().unwrap(), &f.head_root);
+    assert_read_tree_scope_label(request["reason"].as_str().unwrap());
     assert_eq!(request["head_policy"], "allow");
     // A head may answer after the directory memo expires, while another
     // filesystem probe owns the only permit.
@@ -1012,10 +1012,10 @@ async fn consent_scope_write_cards_keep_the_original_capability() {
     let db = f.ctx.db().unwrap();
     for (kind, path, expected_reason, expected_pattern) in [
         (GrantKind::File, f.head_root.join("shared.txt"),
-         "Allow scope: read/write access for all AFT file tools to the displayed file only. Protected paths remain denied.",
+         "Covers reading and changing this file only.",
          f.head_root.join("shared.txt").to_string_lossy().into_owned()),
         (GrantKind::Subtree, f.head_root.clone(),
-         "Allow scope: read/write access for all AFT file tools within the displayed directory tree. Protected paths remain denied.",
+         "Covers reading and changing everything in this folder, except places that are always closed, such as saved logins.",
          folder_pattern(&f.head_root)),
     ] {
         let grant = AccessGrant { path: path.clone(), kind, operation: AccessOperation::Write };
@@ -1064,7 +1064,7 @@ fn assert_file_only_read_scope(path: PathBuf) {
     };
     let scope = directory_scope(&original);
     assert_eq!(scope, original);
-    assert_eq!(scope_reason(&scope), "Allow scope: read-only access for all AFT read tools to the displayed file only. Protected paths remain denied.");
+    assert_eq!(scope_reason(&scope), "Covers reading this file only.");
     assert_eq!(pattern(&scope), original.path.to_string_lossy());
 }
 
@@ -1097,7 +1097,7 @@ fn assert_file_only_write_scope(path: PathBuf) {
     };
     let scope = directory_scope(&original);
     assert_eq!(scope, original);
-    assert_eq!(scope_reason(&scope), "Allow scope: read/write access for all AFT file tools to the displayed file only. Protected paths remain denied.");
+    assert_eq!(scope_reason(&scope), "Covers reading and changing this file only.");
     assert_eq!(pattern(&scope), original.path.to_string_lossy());
 }
 
@@ -1167,7 +1167,7 @@ fn consent_scope_nested_file_still_offers_directory() {
     assert_eq!(scope.path, parent);
     assert_eq!(scope.kind, GrantKind::Subtree);
     assert_eq!(scope.operation, AccessOperation::Read);
-    assert_read_tree_scope_label(&scope_reason(&scope), &scope.path);
+    assert_read_tree_scope_label(&scope_reason(&scope));
 }
 
 #[cfg(unix)]
@@ -1372,7 +1372,7 @@ fn consent_scope_four_concurrent_cards_share_directory_probe() {
             prep.request["pattern"],
             json!(folder_pattern(&f.head_root))
         );
-        assert_read_tree_scope_label(prep.request["reason"].as_str().unwrap(), &f.head_root);
+        assert_read_tree_scope_label(prep.request["reason"].as_str().unwrap());
     }
     assert_eq!(
         probes.load(Ordering::SeqCst),
@@ -1837,7 +1837,7 @@ async fn consent_scope_old_root_card_is_refused() {
         panic!("expected a file-only scope card");
     };
     assert_eq!(prep.request["pattern"], "/x");
-    assert_eq!(prep.request["reason"], "Allow scope: read-only access for all AFT read tools to the displayed file only. Protected paths remain denied.");
+    assert_eq!(prep.request["reason"], "Covers reading this file only.");
     prep.request["pattern"] = json!("/**");
     assert_eq!(advertised_scope(&prep), None);
 }

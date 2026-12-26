@@ -9,7 +9,6 @@ use aft_engine::local_secret::approval::{ApprovalFuture, Consent};
 use aft_engine::local_secret::sudo_approval::test_support::{
     self as fakes, unused_approvals, FakeSudo,
 };
-use aft_net::local_secret::card_log::CardLog;
 use base64::Engine;
 use subc_protocol::scope::ScopeStamp;
 
@@ -129,7 +128,7 @@ impl Consent for Person {
         })
     }
 
-    fn read<'a>(&'a self, id: &'a str, _: bool, _: &'a CardLog) -> ApprovalFuture<'a, Value> {
+    fn read<'a>(&'a self, id: &'a str, _: bool) -> ApprovalFuture<'a, Value> {
         Box::pin(async move {
             let index: usize = id.strip_prefix("el_").unwrap().parse().unwrap();
             let mut cards = self.cards.lock().unwrap();
@@ -452,16 +451,27 @@ async fn a_vault_card_waits_the_same_way_and_the_command_gets_the_stored_passwor
     assert!(reply.success, "{reply:?}");
     assert_eq!(f.starts(), started_once());
 
-    // Withdrawing a vault card leaves no grant behind for the next command.
+    // The card of a call that ended first stays open. A late yes takes no
+    // password and starts nothing by itself: it counts for the next identical
+    // command, once.
     let mut call = f.ask().await;
     assert!(f
         .metrics
         .held_bash_calls
         .request_cancel(call.route, call.corr));
     call.ended_silently().await;
-    f.person.wait_withdrawn().await;
-    assert!(!f.person.approve());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!f.person.state(|card| card.withdrawn));
+    assert!(f.person.approve());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!f.person.state(|card| card.taken));
     assert_eq!(f.starts(), started_once());
+    assert_eq!(unused_approvals(&f.identity.session), 0);
+    let cards = f.person.filed_count();
+    let reply = f.submit(Fixture::arguments()).reply().await;
+    assert!(reply.success, "{reply:?}");
+    assert_eq!(f.starts().len(), 2);
+    assert_eq!(f.person.filed_count(), cards, "the late yes was enough");
 }
 
 #[tokio::test]
@@ -493,7 +503,11 @@ async fn the_end_of_the_scope_withdraws_the_card_and_takes_no_password() {
     let mut call = f.ask().await;
     crate::local_secret::authorization::revoke(&f.stamp);
     let reply = call.reply().await;
-    assert_eq!(reply.data["code"], "secret_not_approved", "{reply:?}");
+    assert_eq!(
+        reply.data["message"],
+        "The Fonso or worker that asked has ended, so the command did not run.",
+        "{reply:?}"
+    );
     f.assert_withdrawn_unanswered().await;
 }
 
@@ -712,7 +726,11 @@ async fn what_the_person_approved_is_checked_again_right_before_the_start() {
     std::fs::create_dir(&folder).unwrap();
     assert!(f.person.approve());
     let reply = call.reply().await;
-    assert_eq!(reply.data["code"], "secret_not_approved", "{reply:?}");
+    assert_eq!(
+        reply.data["message"],
+        "The command or its folder changed after the approval, so the command did not run; run the command again.",
+        "{reply:?}"
+    );
     f.person.wait_withdrawn().await;
     assert!(f.starts().is_empty());
 
@@ -746,7 +764,10 @@ async fn a_declined_card_starts_nothing_and_keeps_its_refusal() {
         "answered_choice_id":"decline",
     }));
     let reply = call.reply().await;
-    assert_eq!(reply.data["code"], "secret_not_approved", "{reply:?}");
+    assert_eq!(
+        reply.data["message"], "The user declined the sudo request; the command did not run.",
+        "{reply:?}"
+    );
     assert!(reply.data.get("sudo_approval").is_none());
     assert!(f.starts().is_empty());
 }

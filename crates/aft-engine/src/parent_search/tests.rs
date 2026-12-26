@@ -263,6 +263,63 @@ fn semantic_keeps_permanent_vault_refusals_as_gaps() {
     }
 }
 
+/// A folder's session outlives the apps that join it, so a changed model has to
+/// reach it with the next app that connects. What an app sets only for its own
+/// searches must not load the model again.
+#[test]
+fn a_connecting_app_brings_its_changed_model_to_an_open_folder() {
+    use crate::config::{SemanticBackend, SemanticBackendConfig};
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    git_init(&root.join("child"));
+    let storage = tempfile::tempdir().unwrap();
+    let (base_url, _gate) =
+        crate::data_layer::meaning_query::test_support::serve("this test holds no request");
+    let mut settings = SemanticBackendConfig {
+        backend: SemanticBackend::OpenAiCompatible,
+        base_url: Some(base_url),
+        model: "first-model".into(),
+        ..SemanticBackendConfig::default()
+    };
+    let connect = |settings: &SemanticBackendConfig| {
+        let ctx = context();
+        let planes = RequestedPlanes {
+            semantic: true,
+            ..PLANES
+        };
+        assert!(prepare_for_test(&root, planes));
+        assert!(activate(&ctx, &root, storage.path(), settings));
+        ctx
+    };
+    let _first = connect(&settings);
+    let session = session_for_root(&root).unwrap();
+    let loaded = || {
+        wait_for("the model", || {
+            session.embedding().semantic().ready().is_some()
+        });
+        let plane = session.embedding().semantic();
+        Arc::clone(plane.ready().unwrap())
+    };
+    let model = loaded();
+    assert_eq!(model.fingerprint.model, "first-model");
+
+    let _second = connect(&SemanticBackendConfig {
+        query_timeout_ms: 9_000,
+        query_instruction: "Find matching code.".into(),
+        route_harness: Some("pi".into()),
+        ..settings.clone()
+    });
+    assert!(
+        Arc::ptr_eq(&model, &loaded()),
+        "another app's own search settings loaded the model again"
+    );
+
+    settings.model = "second-model".into();
+    let _third = connect(&settings);
+    assert!(Arc::ptr_eq(&session, &session_for_root(&root).unwrap()));
+    assert_eq!(loaded().fingerprint.model, "second-model");
+}
+
 fn wait_stopped(session: &ParentSession) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !session.stopped() {

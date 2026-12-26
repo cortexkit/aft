@@ -19,12 +19,15 @@ pub struct PostEditWaitOutcome {
     pub exited_servers: Vec<ServerKey>,
     /// Server selection did not finish in time, so no server names are known.
     pub server_selection_pending: bool,
+    /// Servers exist for the file, but this caller gets no analysis from them.
+    pub not_for_this_caller: bool,
 }
 
 impl PostEditWaitOutcome {
     /// True if selection finished and every expected server reported a fresh result.
     pub fn complete(&self) -> bool {
         !self.server_selection_pending
+            && !self.not_for_this_caller
             && self.pending_servers.is_empty()
             && self.exited_servers.is_empty()
     }
@@ -53,7 +56,10 @@ impl aft_edit::edit::ports::PostWriteDiagnostics for PostEditWaitOutcome {
 
         result["lsp_complete"] = serde_json::Value::Bool(outcome.complete());
 
-        if outcome.server_selection_pending || !outcome.pending_servers.is_empty() {
+        if outcome.not_for_this_caller {
+            result["lsp_status"] =
+                serde_json::json!(super::server_start::NOT_FOR_THIS_CALLER_REASON);
+        } else if outcome.server_selection_pending || !outcome.pending_servers.is_empty() {
             result["lsp_status"] = serde_json::json!(if outcome.unresponsive_servers.is_empty() {
                 "diagnostics unknown (no authoritative response within the diagnostics budget)"
             } else {

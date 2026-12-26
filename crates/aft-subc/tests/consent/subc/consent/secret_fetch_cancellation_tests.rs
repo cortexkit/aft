@@ -170,7 +170,7 @@ async fn server() -> (
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn foreground_fetch_cancel_with_two_pending_labels_withdraws_both_and_a_late_allow_cannot_release_or_send(
+async fn a_cancelled_fetch_leaves_both_cards_open_and_a_late_allow_cannot_release_or_send(
 ) {
     held_foreground_fetch_late_allow(false).await;
 }
@@ -320,7 +320,7 @@ async fn foreground_fetch_cancel_during_tls_setup_never_hands_the_keyed_request_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn foreground_fetch_reply_deadline_with_two_pending_labels_withdraws_both_and_cannot_send_after_late_allow(
+async fn a_fetch_that_runs_out_of_time_leaves_both_cards_open_and_cannot_send_after_a_late_allow(
 ) {
     held_foreground_fetch_late_allow(true).await;
 }
@@ -488,6 +488,7 @@ async fn held_foreground_fetch_late_allow(expire: bool) {
     *PHONE.lock().unwrap() = Some(phone.clone());
     aft_subc::testing::secret_consent::install_subc_transport(phone.clone());
     let (address, tls, sends, server) = server().await;
+    FINISHED.store(0, Ordering::SeqCst);
     let advance_clock = Arc::new(AtomicBool::new(false));
     let advanced = advance_clock.clone();
     let window = Duration::from_secs(60);
@@ -537,8 +538,7 @@ async fn held_foreground_fetch_late_allow(expire: bool) {
     );
     assert_eq!(sends.load(Ordering::SeqCst), 0);
     // Cingulate bounds each card by its vault statement, so the filing carries
-    // no expiry of its own; the reply deadline ends the local hold, and the
-    // abandoned cards are withdrawn below.
+    // no expiry of its own; the reply deadline ends only the local hold.
     if expire {
         advance_clock.store(true, Ordering::SeqCst);
     } else {
@@ -551,7 +551,18 @@ async fn held_foreground_fetch_late_allow(expire: bool) {
         )
         .is_some());
     }
-    wait_for(|| phone.withdrawals.lock().unwrap().len() == 2).await;
+    // The fetch has ended once nothing waits for its cards any more.
+    let ended = if expire {
+        let frame = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+            .await
+            .expect("deadline ends the fetch")
+            .expect("fetch replies");
+        let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+        Some(text(&reply).to_owned())
+    } else {
+        wait_for(|| FINISHED.load(Ordering::SeqCst) == 1).await;
+        None
+    };
     // Deliver both signed allows even after cancellation. Neither answer may
     // revive the executor job, re-ask the vault, or dispatch its HTTP request.
     for (index, request) in requests.iter().enumerate() {
@@ -571,18 +582,17 @@ async fn held_foreground_fetch_late_allow(expire: bool) {
             }),
         );
     }
-    let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv()).await;
-    if expire {
-        let frame = reply
-            .expect("deadline ends the fetch")
-            .expect("fetch replies");
-        let reply: Value = serde_json::from_slice(&frame.body).unwrap();
-        assert!(text(&reply).contains("nobody answered the card in time"), "{reply}");
+    if let Some(ended) = ended {
+        assert!(
+            ended.contains("the person hasn't answered the card yet. The request wasn't sent. Once they allow it, run the command again."),
+            "{ended}"
+        );
     }
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let mut withdrawals = phone.withdrawals.lock().unwrap().clone();
-    withdrawals.sort();
-    assert_eq!(withdrawals, ["el_1", "el_2"]);
+    assert!(
+        phone.withdrawals.lock().unwrap().is_empty(),
+        "a withdrawn card would refuse every repeat until the vault's request ends"
+    );
     assert_eq!(
         daemon.state.lock().unwrap().calls,
         2,

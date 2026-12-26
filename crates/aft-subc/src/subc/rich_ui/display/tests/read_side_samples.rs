@@ -16,6 +16,8 @@ use std::path::Path;
 
 #[path = "read_side_samples/cases.rs"]
 mod cases;
+#[path = "read_side_samples/pictures.rs"]
+mod pictures;
 
 const SET: &str = "aft-provider-views-read-side-v1";
 
@@ -29,6 +31,7 @@ struct Recorded {
     frames: Vec<(DisplayKind, Vec<u8>)>,
     bodies: Vec<(DisplayKind, Value)>,
     expect: Expect,
+    pictures: Vec<pictures::Attachment>,
 }
 
 #[derive(Clone, Copy)]
@@ -149,7 +152,11 @@ impl Project {
         let publications = TEST_SINK.with(|sink| sink.replace(None)).unwrap();
         let root = self.path().to_string_lossy().into_owned();
         let reply = result.text.replace(&root, "<fixture-root>");
-        Recorded::new(name, tool, input, reply, is_error, publications, expect)
+        let mut recorded = Recorded::new(name, tool, input, reply, is_error, publications, expect);
+        if tool == "read" {
+            recorded.pictures = pictures::attachments(&result.response.data);
+        }
+        recorded
     }
 
     fn call_in(
@@ -319,6 +326,7 @@ impl Recorded {
             frames,
             bodies,
             expect,
+            pictures: Vec::new(),
         }
     }
 
@@ -351,9 +359,9 @@ fn string_prop<'a>(
     })
 }
 
-/// Evaluates the row and page for a case and notes any row word that differs
-/// from the expected one.
-fn check(case: &Recorded, problems: &mut Vec<String>) -> usize {
+/// Evaluates both templates, checks the row words and, for picture samples,
+/// checks the page against the media retained for the call.
+fn check(case: &Recorded, problems: &mut Vec<String>, media: Option<&Value>) -> usize {
     let pin = read_side_pin(case.tool).unwrap();
     let manifest = view(pin).unwrap();
     let tool = manifest.tool.as_ref().unwrap();
@@ -366,7 +374,10 @@ fn check(case: &Recorded, problems: &mut Vec<String>) -> usize {
         };
         valid.unwrap_or_else(|error| panic!("{}: {kind:?} {body}: {error:?}", case.name));
     }
-    let sample = case.sample();
+    let mut sample = case.sample();
+    if let Some(media) = media {
+        sample["media"] = media.clone();
+    }
     let mut evaluations = 0;
     for (slot, profile) in [("row", Profile::ToolRow), ("page", Profile::ToolPage)] {
         let tree = checker::evaluate(
@@ -379,6 +390,15 @@ fn check(case: &Recorded, problems: &mut Vec<String>) -> usize {
         );
         evaluations += 1;
         if profile != Profile::ToolRow {
+            if let Some(media) = media {
+                let ids: Vec<_> = media
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| item["id"].as_str().unwrap())
+                    .collect();
+                checker::read_side::assert_picture_page(&tree, &ids, &case.reply);
+            }
             continue;
         }
         let TreeNode::Component {
@@ -419,6 +439,25 @@ fn write_json(path: &Path, value: &Value) {
     let mut bytes = serde_json::to_vec_pretty(value).unwrap();
     bytes.push(b'\n');
     std::fs::write(path, bytes).unwrap();
+}
+
+fn write_call(directory: &Path, case: &Recorded) {
+    std::fs::create_dir_all(directory).unwrap();
+    write_json(&directory.join("input.json"), &case.input);
+    std::fs::write(directory.join("reply.txt"), &case.reply).unwrap();
+    write_json(
+        &directory.join("case.json"),
+        &json!({"tool":case.tool,"isError":case.is_error,"title":case.expect.title,
+            "second":case.expect.second,"ended":case.expect.ended}),
+    );
+    for (index, (kind, frame)) in case.frames.iter().enumerate() {
+        let kind = format!("{kind:?}").to_lowercase();
+        std::fs::write(
+            directory.join(format!("{:03}-{kind}.json", index + 1)),
+            frame,
+        )
+        .unwrap();
+    }
 }
 
 fn checksum_files(root: &Path, directory: &Path, files: &mut Vec<String>) {
@@ -462,29 +501,17 @@ fn write_set(root: &Path, cases: &[Recorded], evaluations: usize) -> String {
         views += 1;
     }
     for case in cases {
-        let directory = root.join("calls").join(case.name);
-        std::fs::create_dir_all(&directory).unwrap();
-        write_json(&directory.join("input.json"), &case.input);
-        std::fs::write(directory.join("reply.txt"), &case.reply).unwrap();
-        write_json(
-            &directory.join("case.json"),
-            &json!({"tool":case.tool,"isError":case.is_error,"title":case.expect.title,
-                "second":case.expect.second,"ended":case.expect.ended}),
-        );
-        for (index, (kind, frame)) in case.frames.iter().enumerate() {
-            let kind = format!("{kind:?}").to_lowercase();
-            std::fs::write(
-                directory.join(format!("{:03}-{kind}.json", index + 1)),
-                frame,
-            )
-            .unwrap();
-        }
+        write_call(&root.join("calls").join(case.name), case);
     }
     std::fs::write(
         root.join("README.md"),
         cases::readme(cases, views, evaluations),
     )
     .unwrap();
+    write_sums(root)
+}
+
+fn write_sums(root: &Path) -> String {
     let mut files = Vec::new();
     checksum_files(root, root, &mut files);
     files.sort();
@@ -507,7 +534,10 @@ fn record_read_side_samples() {
     let project = Project::new();
     let cases = cases::record(&project);
     let mut problems = Vec::new();
-    let evaluations: usize = cases.iter().map(|case| check(case, &mut problems)).sum();
+    let evaluations: usize = cases
+        .iter()
+        .map(|case| check(case, &mut problems, None))
+        .sum();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     // The build server mounts tracked fixtures read-only; write elsewhere there.
     let root = std::env::var_os("AFT_READ_SIDE_SAMPLES_OUT")

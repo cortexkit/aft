@@ -525,7 +525,7 @@ impl InspectManager {
                 ),
             );
             let oxc_result =
-                self.oxc_result_for_scan(&scan_job, &scan_job.scope_files, &force_reparse_files)?;
+                self.oxc_facts_for_scan(&scan_job, &scan_job.scope_files, &force_reparse_files)?;
             let scan_result = self.scan_facts_with_file_progress(&scan_job, oxc_result.as_ref());
             phases.scan += scan_started.elapsed();
             phases.scanned_files += scan_files.len();
@@ -648,7 +648,7 @@ impl InspectManager {
                     phases.snapshot += snapshot_started.elapsed();
                 }
                 let scan_started = Instant::now();
-                let oxc_result = self.oxc_result_for_scan(
+                let oxc_result = self.oxc_facts_for_scan(
                     &rescan_job,
                     &rescan_job.scope_files,
                     &force_reparse_files,

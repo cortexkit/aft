@@ -349,12 +349,20 @@ impl SemanticBackendConfig {
     }
 
     pub fn resolved_query_instruction(&self) -> Option<&str> {
-        if self.backend == SemanticBackend::Fastembed {
+        Self::resolve_query_instruction(self.backend, &self.model, &self.query_instruction)
+    }
+
+    pub fn resolve_query_instruction<'a>(
+        backend: SemanticBackend,
+        model: &str,
+        instruction: &'a str,
+    ) -> Option<&'a str> {
+        if backend == SemanticBackend::Fastembed {
             return None;
         }
-        match self.query_instruction.as_str() {
+        match instruction {
             "off" => None,
-            "auto" if self.model.to_ascii_lowercase().contains("qwen3-embedding") => {
+            "auto" if model.to_ascii_lowercase().contains("qwen3-embedding") => {
                 Some(QWEN3_EMBEDDING_MODEL_CARD_RETRIEVAL_TASK)
             }
             "auto" => None,

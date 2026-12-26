@@ -1,5 +1,6 @@
 use crate::compress::caps::{cap_classified_blocks, ClassifiedBlock, DropClass};
 use crate::compress::generic::GenericCompressor;
+use crate::compress::test_reports::{requested_report, TestRunner, UnknownLines};
 use crate::compress::{CompressionResult, Compressor};
 
 pub struct PytestCompressor;
@@ -15,11 +16,29 @@ impl Compressor for PytestCompressor {
 
     fn compress_with_exit_code(
         &self,
-        _command: &str,
+        command: &str,
         output: &str,
-        _exit_code: Option<i64>,
+        exit_code: Option<i64>,
     ) -> CompressionResult {
-        compress_pytest(output)
+        requested_report(TestRunner::Pytest, command, output, exit_code)
+            .unwrap_or_else(|| compress_pytest(output, UnknownLines::Drop))
+    }
+
+    fn compress_output_match_with_exit_code(
+        &self,
+        output: &str,
+        exit_code: Option<i64>,
+    ) -> CompressionResult {
+        let has_failures = output.lines().any(|line| {
+            let trimmed = line.trim();
+            is_section_header(trimmed, "FAILURES")
+                || is_section_header(trimmed, "ERRORS")
+                || is_failure_or_error_test_line(trimmed)
+        });
+        compress_pytest(
+            output,
+            UnknownLines::of_wrapped_run(exit_code, has_failures),
+        )
     }
 
     fn matches_output(&self, output: &str) -> bool {
@@ -33,7 +52,7 @@ impl Compressor for PytestCompressor {
     }
 }
 
-fn compress_pytest(output: &str) -> CompressionResult {
+fn compress_pytest(output: &str, unknown: UnknownLines) -> CompressionResult {
     let lines: Vec<&str> = output.lines().collect();
     let mut blocks = Vec::new();
     let mut index = 0usize;
@@ -73,11 +92,9 @@ fn compress_pytest(output: &str) -> CompressionResult {
             continue;
         }
 
-        if is_pass_status_line(trimmed) {
-            index += 1;
-            continue;
+        if unknown.keeps(line, is_pytest_noise) {
+            blocks.push(ClassifiedBlock::unclassified(line.to_string()));
         }
-
         index += 1;
     }
 
@@ -168,6 +185,48 @@ fn is_pass_status_line(trimmed: &str) -> bool {
             .all(|char| matches!(char, '.' | 's' | 'x' | 'X'))
             || trimmed.ends_with(" PASSED")
             || trimmed.contains(" PASSED "))
+}
+
+/// Lines of an ordinary passing run that say nothing beyond its summary: the
+/// opening lines, and one mark or line for each test.
+fn is_pytest_noise(trimmed: &str) -> bool {
+    is_pass_status_line(trimmed)
+        || is_progress_line(trimmed)
+        || is_section_header(trimmed, "test session starts")
+        || [
+            "cachedir: ",
+            "configfile: ",
+            "testpaths: ",
+            "plugins: ",
+            "asyncio: mode=",
+            // pytest-xdist, before it hands out the tests.
+            "created: ",
+            "bringing up nodes",
+            "scheduling tests via ",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+        || (trimmed.contains(" workers [") && trimmed.ends_with(" items]"))
+}
+
+/// `tests/test_a.py ..s   [ 15%]`, or `tests/test_a.py::test_b SKIPPED (why)
+/// [ 15%]` with `-v`. The summary counts what the marks stand for.
+fn is_progress_line(trimmed: &str) -> bool {
+    let Some((tests, percent)) = trimmed
+        .strip_suffix("%]")
+        .and_then(|line| line.rsplit_once('['))
+    else {
+        return false;
+    };
+    let tests = tests.trim_end();
+    percent.trim().parse::<u8>().is_ok()
+        && (tests
+            .split_whitespace()
+            .next_back()
+            .is_some_and(is_pass_status_line)
+            || [" SKIPPED", " XFAIL", " XPASS"]
+                .iter()
+                .any(|outcome| tests.contains(outcome)))
 }
 
 fn is_pytest_final_summary_signature(trimmed: &str) -> bool {

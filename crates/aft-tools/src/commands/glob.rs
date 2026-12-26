@@ -666,6 +666,7 @@ fn handle_glob_inner(
     }
 
     let mut response = Response::success(&req.id, body);
+    response.notices.read_from_disk = phase_source == "fallback";
     if legacy_source == "index" || answered_by_parent {
         crate::data_layer::surfaces::disclose_index_gaps(ctx, &search_roots, &mut response);
     }

@@ -3,6 +3,7 @@ use crate::config::Config;
 use crate::lsp::manager::{self, DiagnosticsActivityGuard, LspManager, PostEditWaitOutcome};
 use crate::lsp::pending_changes::{queue_lsp_change, PendingLspChangeSlot};
 use crate::lsp::roots::ServerKey;
+use crate::lsp::server_start;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -79,10 +80,12 @@ impl AppContext {
             }
             captured_files.push((path.to_path_buf(), content.to_owned()));
         }
+        let caller = server_start::current();
         let (tx, rx) = crossbeam_channel::bounded(1);
         if let Err(error) = std::thread::Builder::new()
             .name("aft-lsp-patch-prime".into())
             .spawn(move || {
+                let _caller = server_start::enter(caller);
                 let _activity = DiagnosticsActivityGuard::begin(&activity);
                 let ready = prime_patch_files(
                     &manager,
@@ -109,6 +112,19 @@ impl AppContext {
         content: &str,
         timeout: Duration,
     ) -> PostEditWaitOutcome {
+        if server_start::refused() {
+            // A running server hears about the edit as it does about any
+            // other, but this caller gets no analysis from it.
+            self.lsp_notify_file_changed(file_path, content);
+            return PostEditWaitOutcome {
+                not_for_this_caller: !manager::expected_server_keys_for_file(
+                    file_path,
+                    &self.config(),
+                )
+                .is_empty(),
+                ..Default::default()
+            };
+        }
         // Text copying and thread creation consume the same budget as the
         // wait; neither starts a new timer before the reply is received.
         let captured_at = Instant::now();
@@ -142,6 +158,7 @@ impl AppContext {
         let slot = Arc::clone(&self.lsp_pending_change_slot);
         let file_path = file_path.to_path_buf();
         let content = content.to_owned();
+        let caller = server_start::current();
         #[cfg(test)]
         let before_selection = super::post_edit_diagnostics_tests::take_before_server_selection();
         let (pending_tx, pending_rx) = crossbeam_channel::bounded(1);
@@ -149,6 +166,7 @@ impl AppContext {
         if let Err(err) = std::thread::Builder::new()
             .name("aft-lsp-post-edit".into())
             .spawn(move || {
+                let _caller = server_start::enter(caller);
                 let _activity = DiagnosticsActivityGuard::begin(&activity);
                 let config = config.read();
                 #[cfg(test)]

@@ -13,7 +13,10 @@ impl ExecutorContext for AppContext {
     type ConfigPin = ConfigPinGuard;
 
     fn bind_status_context(self: &Arc<Self>) {
-        AppContext::bind_status_context(self)
+        AppContext::bind_status_context(self);
+        if self.is_daemon_mode() {
+            self.lsp().require_named_callers();
+        }
     }
     fn install_callgraph_executor(&self, executor: RootMaintenanceExecutor) {
         AppContext::install_callgraph_executor(self, executor)

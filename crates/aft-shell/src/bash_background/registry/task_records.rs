@@ -1,11 +1,14 @@
 //! Registry records and their lifecycle scope index share one lock.
 
 use super::compact_tasks::{CompactTask, TaskOrigin};
-use super::{BgTask, BgTaskRegistry};
+use super::{BgTask, BgTaskRegistry, TaskPaths};
+use crate::bash_background::persistence::TaskArtifact;
 use crate::bash_background::scoped_tasks;
 use crate::db::access_grants::owner_key;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::ops::Deref;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,6 +36,25 @@ pub(crate) struct TaskRecords {
     /// Finished tasks whose saved record didn't match memory, and when that was
     /// seen. Reading it again on every cleanup pass would cost a file each.
     unmatched: HashMap<String, Instant>,
+    /// Tasks whose captured output folder isn't named after them, because the
+    /// folder in their paths was a link. Usually empty.
+    unusual_output_folders: HashSet<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Task records this thread compared with an output path.
+    pub(super) static OUTPUT_OWNERS_COMPARED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Whether the canonical output folder `captured` ends as the task's paths say,
+/// so that the path of an output file names the task.
+pub(super) fn output_folder_names_task(paths: &TaskPaths, captured: &Path) -> bool {
+    paths
+        .io_dir
+        .strip_prefix(&paths.session_dir)
+        .is_ok_and(|own| captured.ends_with(own))
 }
 
 // Let callers read by id or enumerate the full records. Compact entries have
@@ -53,6 +75,12 @@ impl TaskRecords {
             + self.by_scope.capacity() * size_of::<(ScopeKey, HashSet<String>)>()
             + self.unwatched.capacity() * size_of::<String>()
             + self.unwatched.iter().map(String::capacity).sum::<usize>()
+            + self.unusual_output_folders.capacity() * size_of::<String>()
+            + self
+                .unusual_output_folders
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
             + self.compacted_bytes();
         let mut terminal = self.compacted.len();
         let mut scope_members = 0;
@@ -113,6 +141,9 @@ impl TaskRecords {
                 .or_default()
                 .insert(id.clone());
         }
+        if !output_folder_names_task(&task.paths, &task.artifact_root) {
+            self.unusual_output_folders.insert(id.clone());
+        }
         self.by_id.insert(id.clone(), task);
         self.mark_unwatched(&id);
     }
@@ -144,9 +175,66 @@ impl TaskRecords {
         self.compacted.values()
     }
 
+    /// The task of `session_id` that owns `requested`, a canonical path, and
+    /// which of the artifacts in `among` it is.
+    ///
+    /// The path only says which records to look at. Ownership comes from the
+    /// record: its session and the exact path of the artifact.
+    pub(super) fn artifact_owner(
+        &self,
+        session_id: &str,
+        requested: &Path,
+        among: &[TaskArtifact],
+    ) -> Option<(String, TaskArtifact)> {
+        self.ids_named_by(requested).find_map(|id| {
+            let artifact = if let Some(entry) = self.compacted.get(id) {
+                (entry.origin.session_id == session_id)
+                    .then(|| entry.artifact_at(requested, among.iter().copied()))
+                    .flatten()
+            } else {
+                let task = self.by_id.get(id)?;
+                (task.session_id == session_id)
+                    .then(|| {
+                        among.iter().copied().find(|artifact| {
+                            task.paths
+                                .artifact_path(*artifact)
+                                .file_name()
+                                .is_some_and(|name| task.artifact_root.join(name) == requested)
+                        })
+                    })
+                    .flatten()
+            };
+            #[cfg(test)]
+            OUTPUT_OWNERS_COMPARED.with(|count| count.set(count.get() + 1));
+            Some((id.to_owned(), artifact?))
+        })
+    }
+
+    /// The task ids an output file at `requested` can belong to: the folder
+    /// above its `io` folder, the file name before the extension for a task
+    /// saved without a folder of its own, and every task whose captured folder
+    /// doesn't tell. An id says nothing about who may read the file.
+    fn ids_named_by<'a>(&'a self, requested: &'a Path) -> impl Iterator<Item = &'a str> {
+        let folder = requested
+            .parent()
+            .filter(|io| io.file_name() == Some(OsStr::new("io")))
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str);
+        let name = requested
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.rsplit_once('.'))
+            .map(|(id, _)| id);
+        folder
+            .into_iter()
+            .chain(name)
+            .chain(self.unusual_output_folders.iter().map(String::as_str))
+    }
+
     /// Take a full record out to replace it. The caller puts the task back in
-    /// one of its two forms before releasing the lock, so the scope index is
-    /// left alone.
+    /// one of its two forms before releasing the lock, so the scope index and
+    /// the unusual output folders are left alone.
     pub(super) fn take_full(&mut self, id: &str) -> Option<Arc<BgTask>> {
         self.by_id.remove(id)
     }
@@ -261,6 +349,7 @@ impl TaskRecords {
 
     /// Remove a task held in either form; returns its full record if it had one.
     pub(crate) fn remove(&mut self, id: &str) -> Option<Arc<BgTask>> {
+        self.unusual_output_folders.remove(id);
         if let Some(entry) = self.take_compact(id) {
             self.remove_from_scope(entry.origin.scope_key.as_ref(), id);
             return None;
@@ -291,6 +380,9 @@ impl TaskRecords {
                 .or_default()
                 .insert(entry.task_id.clone());
         }
+        if !entry.output_folder_names_task() {
+            self.unusual_output_folders.insert(entry.task_id.clone());
+        }
         self.put_compact(entry);
     }
 
@@ -302,6 +394,7 @@ impl TaskRecords {
         self.by_scope.clear();
         self.unwatched.clear();
         self.unmatched.clear();
+        self.unusual_output_folders.clear();
     }
 }
 

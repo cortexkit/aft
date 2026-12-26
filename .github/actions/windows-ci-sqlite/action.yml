@@ -1,0 +1,17 @@
+name: Compile SQLite for Windows tests without disk flushes
+description: Set the compiler flag for every later Cargo build of a job that builds only tests
+runs:
+  using: composite
+  steps:
+    # Tests throw their databases away, and Windows takes long to flush each
+    # commit to disk. The flag turns off only SQLite's flush calls to Windows:
+    # the settings that tests read back and AFT's own, counted flushes stay.
+    # Never use this where the shipped program is built. test_ci_deps_cache.py
+    # lists the jobs that may.
+    #
+    # Elsewhere the variable must stay unset: Cargo rebuilds SQLite for a job
+    # that has another value than the stored crates, even an empty one.
+    - name: Switch SQLite's disk flushes off
+      if: runner.os == 'Windows'
+      shell: bash
+      run: echo "LIBSQLITE3_FLAGS=-DSQLITE_NO_SYNC" >> "$GITHUB_ENV"

@@ -388,10 +388,8 @@ fn bash_background_completion_raw_ending_masks_ticket_crossing_window_start() {
     let padding = "\n".repeat(width - suffix.len() - RAW_ENDING_TICKET.len() / 2);
     let notice =
         cargo_notice_with_unmapped_ending(&format!("{RAW_ENDING_TICKET}{suffix}{padding}"));
-    assert!(
-        notice.contains(&format!("{SECRET_PLACEHOLDER}{}", suffix.trim_end())),
-        "{notice}"
-    );
+    // The window starts behind the ticket rather than in its middle.
+    assert!(notice.contains(suffix.trim_end()), "{notice}");
     assert!(!notice.contains(&RAW_ENDING_TICKET[..16]), "{notice}");
     assert!(!notice.contains(&RAW_ENDING_TICKET[16..]), "{notice}");
 }

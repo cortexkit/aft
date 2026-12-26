@@ -49,15 +49,22 @@ macro_rules! test_support_visibility {
     };
 }
 
+// Lets a module in this crate write `aft_base::…` paths. The `process` module
+// does, because its file came unchanged from a crate that depends on this one.
+extern crate self as aft_base;
+
 pub mod agent_commands;
 pub mod alert_records;
 pub mod alloc_trace;
 pub mod atomic_replace;
+pub mod awake_time;
 pub mod bash_env;
 pub mod bounded_io;
 pub mod cache_freshness;
 pub mod cache_location;
+pub mod call_places;
 pub mod clock;
+pub mod clock_pass;
 pub mod cold_build_limiter;
 pub mod config;
 pub mod config_fix;
@@ -71,6 +78,7 @@ pub mod dir_identity;
 pub mod disk_full;
 pub mod durability;
 pub mod durable_dir;
+pub mod edit_registration;
 pub mod effective_path;
 #[doc(hidden)]
 pub mod environment;
@@ -94,6 +102,7 @@ pub mod give_way;
 pub mod grammar_state;
 pub mod harness;
 pub mod harness_partition_guard;
+pub mod held_entry;
 pub mod host_tool_names;
 pub mod inspect_category;
 #[doc(hidden)]
@@ -115,6 +124,7 @@ pub mod log_ctx;
 pub mod log_redact;
 pub mod logging;
 pub mod lsp_install_state;
+pub mod managed_lsp;
 pub mod memory;
 pub mod memory_profile;
 pub mod registration;
@@ -125,6 +135,7 @@ pub mod ndjson_text;
 pub mod network_share;
 pub mod no_follow_file;
 pub mod opened_floor;
+pub mod opened_location;
 pub mod ort_lifecycle;
 pub mod os_metadata;
 pub mod outbound_proxy;
@@ -147,6 +158,7 @@ pub mod prefrontal;
 pub mod privacy_spawn;
 #[doc(hidden)]
 pub mod private_storage;
+pub mod process;
 #[doc(hidden)]
 pub mod process_group;
 pub mod process_identity;
@@ -171,6 +183,7 @@ pub mod scope_watch_events;
 #[doc(hidden)]
 pub mod semantic_status;
 pub mod settings_approval;
+pub mod settings_notes;
 pub mod shared_timer;
 pub mod shell_format;
 pub mod spend_usage;
@@ -180,6 +193,7 @@ pub mod subc_config;
 #[cfg(any(test, feature = "test-support"))]
 pub mod subc_fake;
 pub mod symbols;
+pub mod system_proxy;
 pub mod system_temp;
 #[doc(hidden)]
 pub mod task_entry;

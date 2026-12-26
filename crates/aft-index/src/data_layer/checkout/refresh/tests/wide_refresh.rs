@@ -14,8 +14,9 @@ const DEADLINE: Duration = Duration::from_secs(60);
 const CALLERS: usize = 1_100;
 
 /// A built checkout of [`CALLERS`] files calling `get` on a value of unknown
-/// type and `others` files that call no method, with one recorded edit: a new
-/// class declaring `get`, which reaches every caller.
+/// type and `others` files that call no method, with one recorded edit: an
+/// interface declaring `get`, which any of those values may be, so it reaches
+/// every caller.
 fn edited(others: usize) -> (tempfile::TempDir, tempfile::TempDir, Checkout) {
     let root = tempfile::tempdir().unwrap();
     let store = tempfile::tempdir().unwrap();
@@ -37,7 +38,7 @@ fn edited(others: usize) -> (tempfile::TempDir, tempfile::TempDir, Checkout) {
     checkout.build().unwrap();
     write(
         "extra.ts",
-        "export class Extra { get(): number { return 2; } }\n".into(),
+        "export interface Extra { get(): number }\n".into(),
     );
     checkout.record_paths(&[b"extra.ts".to_vec()]).unwrap();
     (root, store, checkout)
@@ -178,7 +179,7 @@ fn a_refresh_decodes_each_file_whose_sites_it_resolves_once() {
     checkout.build().unwrap();
     write(
         "extra.ts",
-        "export class Extra { get(): number { return 2; } }\n".into(),
+        "export interface Extra { get(): number }\n".into(),
     );
     checkout.record_paths(&[b"extra.ts".to_vec()]).unwrap();
     checkout.drop_engine_for_test();

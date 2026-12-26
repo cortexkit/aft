@@ -367,6 +367,9 @@ impl RevisionSession {
             ));
         }
         crate::read_trace::note_file(entry.size);
+        if let Some(call) = crate::context::confinement::judged_call() {
+            call.record_own(&target);
+        }
         self.materialized
             .borrow_mut()
             .insert(relative, target.clone());

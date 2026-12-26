@@ -37,7 +37,13 @@ pub(crate) fn bounded_record_field(
         row[key] = serde_json::Value::from(text);
         return;
     }
-    let end = text.floor_char_boundary(max_bytes - '…'.len_utf8());
+    let capacity = max_bytes - '…'.len_utf8();
+    let end = aft_base::text_boundary::preserve_token_boundaries(
+        text.as_bytes(),
+        0..text.floor_char_boundary(capacity),
+        capacity,
+    )
+    .end;
     row[key] = serde_json::json!(format!("{}…", &text[..end]));
     row[format!("{metadata_prefix}_original_bytes")] = serde_json::json!(text.len());
     row[format!("{metadata_prefix}_truncated")] = serde_json::Value::Bool(true);
@@ -407,6 +413,8 @@ fn save_failed_trailer(template: &str, total: &str, reason: &str) -> String {
     // for useful tool text, and keep the recovery notice on one line.
     let reason = reason.replace(['\r', '\n'], " ");
     let end = reason.floor_char_boundary(reason.len().min(1024));
+    let end =
+        aft_base::text_boundary::preserve_token_boundaries(reason.as_bytes(), 0..end, 1024).end;
     template
         .replace("<total>", total)
         .replace("<reason>", &reason[..end])
@@ -427,9 +435,8 @@ fn cut_end(text: &str, trailer: &str, envelope: &str) -> (usize, CutLimit) {
     } else {
         envelope.len() + 1
     };
-    let mut end = TEXT_LIMIT
-        .saturating_sub(trailer.len() + envelope_bytes + 1)
-        .min(text.len());
+    let capacity = TEXT_LIMIT.saturating_sub(trailer.len() + envelope_bytes + 1);
+    let mut end = capacity.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -442,8 +449,33 @@ fn cut_end(text: &str, trailer: &str, envelope: &str) -> (usize, CutLimit) {
     let kept_lines = LINE_LIMIT - 1 - usize::from(!envelope.is_empty());
     match memchr::memchr_iter(b'\n', text.as_bytes()).nth(kept_lines - 1) {
         Some(newline) if newline < end => (newline, CutLimit::Lines),
-        _ => (end, CutLimit::Bytes),
+        _ => (
+            aft_base::text_boundary::preserve_token_boundaries(text.as_bytes(), 0..end, capacity)
+                .end,
+            CutLimit::Bytes,
+        ),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn token_boundaries_protect_the_final_reply_and_structured_fields() {
+    let token = "Az-012345_6789+/=BCDef";
+    let trailer = "[output cut]";
+    let prefix = " ".repeat(TEXT_LIMIT - trailer.len() - 1 - 10);
+    let text = format!("{prefix}{token} rest");
+    assert_eq!(cut_end(&text, trailer, "").0, prefix.len());
+
+    let mut row = serde_json::json!({});
+    bounded_record_field(
+        &mut row,
+        "snippet",
+        "snippet",
+        &format!("{} {token}", "a".repeat(64)),
+        78,
+    );
+    assert_eq!(row["snippet"], format!("{} …", "a".repeat(64)));
+    assert_eq!(row["snippet_truncated"], true);
 }
 
 #[cfg(test)]
@@ -1684,6 +1716,31 @@ mod tests {
         crate::file_identity::replace_keeping_times(&path, &vec![b'y'; original.len()]);
         ctx.output_files().restore(&ctx, "owner", &path);
         assert!(ctx.output_files().read("owner", &path).unwrap().is_err());
+    }
+
+    #[test]
+    fn tool_output_cap_read_stops_when_an_open_result_outgrows_the_limit() {
+        use std::io::Read as _;
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = context(temp.path(), &temp.path().join("store"));
+        let mut text = "x".repeat(60_000);
+        cap(
+            &ctx,
+            "owner",
+            "zoom",
+            &Response::success("id", json!({})),
+            &mut text,
+        );
+        let path = saved_path(&text);
+        let mut open = ctx.output_files().open("owner", &path).unwrap().unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(crate::output_store::SAVED_FILE_LIMIT as u64 + 1)
+            .unwrap();
+        let error = open.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.to_string(), "tool result exceeds saved-file limit");
     }
 
     #[cfg(unix)]

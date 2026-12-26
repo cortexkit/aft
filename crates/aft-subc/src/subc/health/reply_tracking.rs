@@ -35,7 +35,10 @@ impl UnansweredTool {
 }
 
 fn completes_request(frame: &Frame) -> bool {
-    matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+    matches!(
+        frame.header.ty,
+        FrameType::Response | FrameType::Error | FrameType::StreamEnd
+    )
 }
 
 pub(super) fn client_deadline(body: &Value) -> Option<Instant> {
@@ -122,7 +125,11 @@ impl DispatchPathMetrics {
             return;
         }
         let name = body
-            .and_then(|body| body.get("name").or_else(|| body.get("op")))
+            .and_then(|body| {
+                ["name", "op", "method"]
+                    .iter()
+                    .find_map(|key| body.get(*key))
+            })
             .and_then(Value::as_str)
             .unwrap_or("undecoded");
         let deadline = match name {
@@ -232,11 +239,21 @@ impl DispatchPathMetrics {
     }
 
     pub fn tool_replied_with(&self, frame: &Frame, held: bool, now: Instant, log: &dyn Fn(&str)) {
+        let route = route_key(frame.header.channel, frame.header.epoch);
+        let corr = frame.header.corr;
+        if frame.header.ty == FrameType::StreamData {
+            // An open shells list or output view got its answer with the first
+            // frame and may stay open for hours.
+            if let Ok(mut tools) = self.unanswered_tools.lock() {
+                if let Some(tool) = tools.get_mut(&(route, corr)) {
+                    tool.deadline = None;
+                }
+            }
+            return;
+        }
         if !completes_request(frame) {
             return;
         }
-        let route = route_key(frame.header.channel, frame.header.epoch);
-        let corr = frame.header.corr;
         let Some(tool) = self
             .unanswered_tools
             .lock()

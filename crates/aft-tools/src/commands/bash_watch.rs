@@ -17,7 +17,7 @@ pub mod restart;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) mod capture;
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -146,14 +146,10 @@ struct BashWatchParams {
     background: Option<Value>,
     #[serde(default)]
     timeout_ms: Option<Value>,
-    /// Accepted for the plugin tool's shape; only an async watch reads it,
-    /// and the module always waits synchronously (see [`handle_deferred`]).
-    #[serde(default)]
-    #[allow(dead_code)]
-    once: Option<Value>,
 }
 
 /// What the watch waits for besides the task's exit.
+#[derive(Clone)]
 enum WaitPattern {
     Substring(regex::bytes::Regex, usize),
     Regex(regex::bytes::Regex),
@@ -239,21 +235,20 @@ struct StreamScan {
     /// the start of the output to `^`, `\b` or `\B`.
     search_from: usize,
     /// Bytes the terminal cap had removed from the front of the capture when
-    /// `base` and `next` were set; they are offsets into that file. `None`
-    /// until the first page is read.
-    removed_prefix: Option<u64>,
+    /// `base` and `next` were set; they are offsets into that file.
+    removed_prefix: u64,
     /// The cap removed bytes this scan had not read yet.
     skipped: bool,
 }
 
 impl StreamScan {
-    /// Move the scan's offsets from a capture with `known` bytes cut from its
-    /// front to the same capture with `now` bytes cut. Bytes the scan already
-    /// holds stay in its window unless the cut removed them; if the cut also
-    /// removed bytes it had not read, it starts over at the start of the file
-    /// and records that output was skipped.
-    fn rebase_after_cut(&mut self, known: u64, now: u64) {
-        self.removed_prefix = Some(now);
+    /// Move the scan's offsets to the capture after `now` bytes in all have
+    /// been cut from its front. Bytes the scan already holds stay in its window
+    /// unless the cut removed them; if the cut also removed bytes it had not
+    /// read, it starts over at the start of the file and records that output
+    /// was skipped.
+    fn rebase_after_cut(&mut self, now: u64) {
+        let known = std::mem::replace(&mut self.removed_prefix, now);
         let next = self.next.saturating_add(known);
         if next < now {
             self.skipped = true;
@@ -635,6 +630,28 @@ pub fn handle_deferred_yieldable(
             .with_observation_only(observation_only)
     });
     let capture = crate::capture::current();
+    let last_look = LastLook::default();
+    let interrupted = RestartedWatch {
+        capture: capture.clone(),
+        last_look: last_look.clone(),
+        job: WatchJob {
+            registry: registry.clone(),
+            task_id: task_id.clone(),
+            session: session.clone(),
+            pattern: pattern.clone(),
+            limit_ms,
+            worker,
+            hints,
+            worker_limit_ms,
+            primary_cap_ms,
+            budget,
+            observation_only,
+            storage_dir: storage_dir.clone(),
+            project_root: project_root.clone(),
+            yield_signal: None,
+        },
+    };
+    let interrupted_id = id.clone();
     if let Err(error) = crate::bash_background::worker_thread::spawn(
         crate::bash_background::worker_thread::Worker::Watch,
         move || {
@@ -736,6 +753,7 @@ pub fn handle_deferred_yieldable(
                         &worker_cancellation,
                         &mut timing,
                         capture.is_some(),
+                        &last_look,
                     ) else {
                         // Cancelled: the transport already answered the call.
                         return;
@@ -837,7 +855,58 @@ pub fn handle_deferred_yieldable(
                 Err(mpsc::TryRecvError::Empty) => None,
             }
         },
-    ).with_cancellation(cancellation))
+    )
+    .with_cancellation(cancellation)
+    .with_shutdown(Box::new(move |_| interrupted.reply(&interrupted_id))))
+}
+
+/// What a watch last saw of its command, and when AFT will kill that command.
+/// `None` while the watch hasn't seen it running, and once it has ended.
+#[derive(Clone, Default)]
+struct LastLook(Arc<Mutex<Option<(BgTaskSnapshot, String)>>>);
+
+impl LastLook {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<(BgTaskSnapshot, String)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Answers a watch that AFT must end because it restarts. The command itself
+/// goes on, so the reply is the one of a wait that reached its limit.
+///
+/// The loop that serves all calls makes this reply. Asking the task for its
+/// state could keep that loop waiting while the task saves something to a slow
+/// disk, so the reply uses only what the watch saw last.
+struct RestartedWatch {
+    capture: Option<crate::capture::Slot>,
+    last_look: LastLook,
+    job: WatchJob,
+}
+
+impl RestartedWatch {
+    fn reply(&self, id: &str) -> Response {
+        let Some((mut snapshot, deadline)) = self.last_look.slot().take() else {
+            // Nothing is known about the command yet, or it has ended and its
+            // output must still be read. The restarted AFT can answer the same
+            // call in full.
+            return Response::error_with_data(
+                id,
+                "module_reloading",
+                "bash_watch was not completed because AFT is restarting; retry the call",
+                json!({ "retryable": true }),
+            );
+        };
+        let mut waited = self.job.waited_so_far(WaitReason::Timeout);
+        if let Some(slot) = &self.capture {
+            capture::store(slot, &mut snapshot, &mut waited);
+        }
+        // A look at a running command doesn't read its output, so the reply
+        // doesn't say anything about it.
+        let text = self.job.render_with(&snapshot, &waited, None, &deadline);
+        answer(id, &snapshot, &waited, text)
+    }
 }
 
 struct WatchJob {
@@ -876,9 +945,27 @@ impl WatchJob {
         }
     }
 
+    /// A wait that ends now for `reason`, without a match.
+    fn waited_so_far(&self, reason: WaitReason) -> Waited {
+        let started = self.budget.received_at;
+        let deadline = self
+            .budget
+            .cap(started + Duration::from_millis(self.limit_ms));
+        Waited {
+            reason,
+            elapsed_ms: self.budget.elapsed().as_millis() as u64,
+            limit_ms: deadline.saturating_duration_since(started).as_millis() as u64,
+            matched: None,
+            masked_match: None,
+            scan_incomplete: false,
+            output_skipped: false,
+        }
+    }
+
     #[cfg(test)]
     fn wait(&self, cancellation: &crate::executor::JobCancellation) -> Option<Waited> {
-        self.wait_with_timing(cancellation, &mut WatchReplyTiming::default(), false)
+        let timing = &mut WatchReplyTiming::default();
+        self.wait_with_timing(cancellation, timing, false, &LastLook::default())
     }
 
     /// Waits until the task exits, the pattern matches, or the limit passes.
@@ -888,6 +975,7 @@ impl WatchJob {
         cancellation: &crate::executor::JobCancellation,
         timing: &mut WatchReplyTiming,
         capture_match: bool,
+        last_look: &LastLook,
     ) -> Option<Waited> {
         // A request may arrive before the waiter is registered. The request
         // flag is also checked before parking, without taking the waiter lock.
@@ -905,13 +993,8 @@ impl WatchJob {
         // to their end.
         let mut scanned: Option<WaitCaptureStamp> = None;
         let waited = |reason, matched| Waited {
-            reason,
-            elapsed_ms: self.budget.elapsed().as_millis() as u64,
-            limit_ms: deadline.saturating_duration_since(started).as_millis() as u64,
             matched,
-            masked_match: None,
-            scan_incomplete: false,
-            output_skipped: false,
+            ..self.waited_so_far(reason)
         };
         loop {
             if self
@@ -940,6 +1023,13 @@ impl WatchJob {
                 );
             }
             let snapshot = self.observed_status(0);
+            // Asks the task for its deadline before the slot is locked, so
+            // that a restart never waits for the task through this slot.
+            let look = snapshot
+                .as_ref()
+                .filter(|snapshot| !snapshot.info.status.is_terminal())
+                .map(|snapshot| (snapshot.clone(), self.kill_deadline_text(snapshot)));
+            *last_look.slot() = look;
             timing.last_status = status_started.elapsed();
             timing.status += timing.last_status;
             let mut terminal = snapshot
@@ -1201,12 +1291,16 @@ impl WatchJob {
             scan.has_more = page.has_more;
             // The terminal cap can cut the front off a capture between two
             // pages, which shifts every offset in it. Move this scan's offsets
-            // to the file as it is now, and read again from there.
-            let known = *scan.removed_prefix.get_or_insert(page.removed_prefix);
-            if page.removed_prefix != known {
-                scan.rebase_after_cut(known, page.removed_prefix);
-                scan.has_more = true;
-                continue;
+            // to the file as it is now, and read again from there. A page
+            // that already starts there, such as the first page of a capture
+            // cut before the watch began, is scanned as it is.
+            if page.removed_prefix != scan.removed_prefix {
+                let read_from = scan.next;
+                scan.rebase_after_cut(page.removed_prefix);
+                if scan.next != read_from {
+                    scan.has_more = true;
+                    continue;
+                }
             }
             let bytes = page.bytes;
             let next = page.next_offset;
@@ -1292,34 +1386,28 @@ impl WatchJob {
                 text.push_str(&line);
             }
         }
-        let mut data = json!(snapshot);
-        data["waited"] = json!({
-            "reason": match waited.reason {
-                WaitReason::Matched => "matched",
-                WaitReason::Exited => "exited",
-                WaitReason::Timeout => "timeout",
-            },
-            "elapsed_ms": waited.elapsed_ms,
-            "limit_ms": waited.limit_ms,
-        });
-        if waited.scan_incomplete || waited.output_skipped {
-            data["waited"]["scan_incomplete"] = json!(true);
-        }
-        if waited.output_skipped {
-            data["waited"]["scan_incomplete_reason"] = json!("output_dropped");
-        }
-        if let Some((text, offset, stream)) = &waited.matched {
-            data["waited"]["match"] = json!(text);
-            data["waited"]["match_offset"] = json!(offset);
-            if let Some(stream) = stream {
-                data["waited"]["match_stream"] = json!(stream);
-            }
-        }
-        data["output"] = json!(text);
-        Response::success(id, data)
+        answer(id, &snapshot, waited, text)
     }
 
     fn render(&self, snapshot: &BgTaskSnapshot, waited: &Waited) -> String {
+        self.render_with(
+            snapshot,
+            waited,
+            Some(&worker_output(snapshot)),
+            &self.kill_deadline_text(snapshot),
+        )
+    }
+
+    /// The reply's text, made without asking the task for anything. `output`
+    /// is what a worker reads about the output of a running command, `None`
+    /// when it isn't known. `deadline` says when AFT kills the command.
+    fn render_with(
+        &self,
+        snapshot: &BgTaskSnapshot,
+        waited: &Waited,
+        output: Option<&str>,
+        deadline: &str,
+    ) -> String {
         let status = status_name(&snapshot.info.status);
         let running = !snapshot.info.status.is_terminal();
         let exit = snapshot
@@ -1376,8 +1464,11 @@ impl WatchJob {
                     if let Some(ms) = time_run(snapshot) {
                         text.push_str(&format!(" It has run for {}.", format_wait_limit(ms)));
                     }
-                    text.push_str(" Call bash_watch again to keep waiting; don't report a result until the command finishes.\n");
-                    text.push_str(&worker_output(snapshot));
+                    text.push_str(" Call bash_watch again to keep waiting; don't report a result until the command finishes.");
+                    if let Some(output) = output {
+                        text.push('\n');
+                        text.push_str(output);
+                    }
                 } else {
                     text.push_str(
                         " Do other work or end your turn; the completion reminder wakes you.",
@@ -1401,7 +1492,7 @@ impl WatchJob {
             WaitReason::Timeout if self.worker => {
                 text.push_str(&format!(
                     "\n{waited_text}; timeout reached without match. {}",
-                    self.worker_still_running(snapshot, waited.elapsed_ms)
+                    self.worker_still_running(snapshot, waited.elapsed_ms, output)
                 ));
             }
             WaitReason::Timeout => {
@@ -1434,10 +1525,9 @@ impl WatchJob {
             text.push('\n');
             text.push_str(&snapshot.output_preview);
         }
-        let deadline = self.kill_deadline_text(snapshot);
         if !deadline.is_empty() {
             text.push('\n');
-            text.push_str(&deadline);
+            text.push_str(deadline);
         }
         text
     }
@@ -1446,7 +1536,12 @@ impl WatchJob {
     /// passed belongs to the watch, not the command, so the worker is told the
     /// command is still running, how long it has run, what it printed last,
     /// and how to wait again or stop it.
-    fn worker_still_running(&self, snapshot: &BgTaskSnapshot, waited_ms: u64) -> String {
+    fn worker_still_running(
+        &self,
+        snapshot: &BgTaskSnapshot,
+        waited_ms: u64,
+        output: Option<&str>,
+    ) -> String {
         let task_id = &self.task_id;
         let task_arg = self.hints.task_id;
         let timeout_arg = self.hints.timeout_ms;
@@ -1458,9 +1553,9 @@ impl WatchJob {
         } else {
             "is still running"
         };
-        let output = worker_output(snapshot);
+        let output = output.map(|text| format!("\n{text}")).unwrap_or_default();
         format!(
-            "The command {state} after {} of watching; this is not a failure.{ran} Call bash_watch({{ {task_arg}: \"{task_id}\" }}) again to keep waiting (without {timeout_arg} a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}",
+            "The command {state} after {} of watching; this is not a failure.{ran} Call bash_watch({{ {task_arg}: \"{task_id}\" }}) again to keep waiting (without {timeout_arg} a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.{output}",
             format_wait_limit(waited_ms)
         )
     }
@@ -1504,6 +1599,35 @@ fn remote_phase_sentence(note: &str) -> String {
         ),
         None => String::new(),
     }
+}
+
+/// The call's result, with `text` for the caller to read.
+fn answer(id: &str, snapshot: &BgTaskSnapshot, waited: &Waited, text: String) -> Response {
+    let mut data = json!(snapshot);
+    data["waited"] = json!({
+        "reason": match waited.reason {
+            WaitReason::Matched => "matched",
+            WaitReason::Exited => "exited",
+            WaitReason::Timeout => "timeout",
+        },
+        "elapsed_ms": waited.elapsed_ms,
+        "limit_ms": waited.limit_ms,
+    });
+    if waited.scan_incomplete || waited.output_skipped {
+        data["waited"]["scan_incomplete"] = json!(true);
+    }
+    if waited.output_skipped {
+        data["waited"]["scan_incomplete_reason"] = json!("output_dropped");
+    }
+    if let Some((text, offset, stream)) = &waited.matched {
+        data["waited"]["match"] = json!(text);
+        data["waited"]["match_offset"] = json!(offset);
+        if let Some(stream) = stream {
+            data["waited"]["match_stream"] = json!(stream);
+        }
+    }
+    data["output"] = json!(text);
+    Response::success(id, data)
 }
 
 /// How long the command has run, or `None` while a remote job still waits.
@@ -1557,10 +1681,6 @@ mod poll_tests;
 #[path = "bash_watch_scan_tests.rs"]
 mod scan_tests;
 
-#[cfg(all(test, unix))]
-#[path = "bash_watch_cost_tests.rs"]
-mod cost_tests;
-
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -1612,6 +1732,32 @@ mod tests {
             serde_json::to_value(&response).unwrap()["message"],
             r#"bash_watch: deliver: "each_line" needs background: true."#
         );
+    }
+
+    #[test]
+    fn sync_watch_accepts_and_ignores_once() {
+        let project = tempfile::tempdir().unwrap();
+        let ctx = context(project.path(), project.path());
+        for once in [
+            None,
+            Some(json!(true)),
+            Some(json!(false)),
+            Some(json!("invalid")),
+        ] {
+            let mut request = json!({"id":"sync-once", "command":"bash_watch", "task_id":"task", "deliver":"each_line"});
+            if let Some(once) = once {
+                request["once"] = once;
+            }
+            let req = serde_json::from_value(request).unwrap();
+            let DispatchOutcome::Immediate(response) = handle_deferred(&req, ctx.clone()) else {
+                panic!("sync delivery must refuse immediately");
+            };
+            assert!(!response.success);
+            assert_eq!(
+                serde_json::to_value(&response).unwrap()["message"],
+                r#"bash_watch: deliver: "each_line" needs background: true."#
+            );
+        }
     }
 
     #[test]
@@ -2196,6 +2342,33 @@ mod tests {
         assert_eq!(facts.watch_end, "finished");
         assert!(facts.scan_incomplete && facts.output_dropped);
         assert!(facts.matched.is_none());
+    }
+
+    #[test]
+    fn a_watch_reports_output_the_cap_removed_before_it_began() {
+        let mut output = vec![b'x'; 2 * PAGE];
+        output[100..111].copy_from_slice(b"FINAL-MATCH");
+        output[2 * PAGE - 4..].copy_from_slice(b"KEPT");
+        let (dir, mut job) = terminal_watch_with_stdout(&output);
+        let removed = cut_fixture_stdout(&dir, PAGE as u64);
+        assert_eq!(removed, PAGE as u64);
+
+        job.pattern = Some(literal_pattern("FINAL-MATCH"));
+        let waited = job.wait(&crate::executor::JobCancellation::new()).unwrap();
+        assert!(matches!(waited.reason, WaitReason::Exited));
+        assert!(waited.matched.is_none(), "{:?}", waited.matched);
+        assert!(
+            waited.output_skipped,
+            "a match in the removed output was never checked"
+        );
+
+        // What the cap kept is still scanned from its first byte.
+        job.pattern = Some(literal_pattern("KEPT"));
+        let waited = job.wait(&crate::executor::JobCancellation::new()).unwrap();
+        assert_eq!(
+            waited.matched,
+            Some(("KEPT".into(), PAGE as u64 - 4, Some("stdout")))
+        );
     }
 
     fn regex_pattern(source: &str) -> WaitPattern {
@@ -3016,7 +3189,7 @@ mod tests {
         struct StopChild(i32);
         impl Drop for StopChild {
             fn drop(&mut self) {
-                let _ = aft_inspect::process::terminate_pgid(self.0, None);
+                let _ = aft_base::process::terminate_pgid(self.0, None);
             }
         }
         let _stop = StopChild(metadata.pgid.unwrap());

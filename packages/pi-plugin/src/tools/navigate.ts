@@ -6,7 +6,10 @@
 import {
   coerceBoolean,
   formatCallgraphSections,
+  needsTools,
   PLAIN_CALLGRAPH_THEME,
+  renderDescription,
+  toolName,
 } from "@cortexkit/aft-bridge";
 import type { AgentToolResult, ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
@@ -135,11 +138,29 @@ export function renderNavigateResult(
 }
 
 export function registerNavigateTool(pi: ExtensionAPI, ctx: PluginContext): void {
-  const zoomEnabled = toolEnabled(ctx.config, "aft_zoom");
   const navigateTool = withPathAliasPreparation({
     name: "aft_callgraph",
     label: "callgraph",
-    description: `Answer code-relationship questions from a real call graph — instead of grep + read chains. Reach for this whenever the question is about how symbols connect. ${zoomEnabled ? "Use aft_zoom with `callgraph:true` for one-level forward calls-out while reading source; use aft_callgraph only for reverse callers or multi-level traces so you do not double-fetch the same relationships." : "Use aft_callgraph call_tree (depth 1) for one-level forward calls-out; use it for reverse callers or multi-level traces."} All ops require both \`path\` and \`symbol\`. Use \`callers\` for call sites (before renaming/signature changes), \`impact\` for blast radius (what breaks if a symbol changes), \`call_tree\` for what a function calls, \`trace_to\` for how execution reaches a symbol (each path runs back to a root labelled main, test, attribute, public API, or no caller found), \`trace_to_symbol\` for the shortest path from one symbol to another (requires \`toSymbol\`; if ambiguous, the error returns candidate files — retry with \`toPath\`), \`trace_data\` to follow a value across assignments/params. Markers: ~ = edge resolved by name only (may point at the wrong same-named symbol); [unresolved] = callee not resolved to a definition, so the location shown is the call site. Unmarked edges are resolved exactly. By default, unresolved external/stdlib leaf calls in call_tree are collapsed into one summary per parent; pass includeUnresolved=true to show every unresolved edge individually. When a list is cut, the reply ends with \`shown N of M <unit> (<reason>) · narrow: <knobs>\`; absence of that line means the list is complete.`,
+    description: renderDescription(
+      [
+        "Answer code-relationship questions from a real call graph — instead of grep + read chains. Reach for this whenever the question is about how symbols connect. Use ",
+        needsTools(
+          "zoom",
+          [
+            toolName("zoom"),
+            " with `callgraph:true` for one-level forward calls-out while reading source; use ",
+            toolName("callgraph"),
+            " only for reverse callers or multi-level traces so you do not double-fetch the same relationships.",
+          ],
+          [
+            toolName("callgraph"),
+            " call_tree (depth 1) for one-level forward calls-out; use it for reverse callers or multi-level traces.",
+          ],
+        ),
+        " All ops require both `path` and `symbol`. Use `callers` for call sites (before renaming/signature changes), `impact` for blast radius (what breaks if a symbol changes), `call_tree` for what a function calls, `trace_to` for how execution reaches a symbol (each path runs back to a root labelled main, test, attribute, public API, or no caller found), `trace_to_symbol` for the shortest path from one symbol to another (requires `toSymbol`; if ambiguous, the error returns candidate files — retry with `toPath`), `trace_data` to follow a value across assignments/params. Markers: ~ = edge resolved by name only (may point at the wrong same-named symbol); [unresolved] = callee not resolved to a definition, so the location shown is the call site. Unmarked edges are resolved exactly. By default, unresolved external/stdlib leaf calls in call_tree are collapsed into one summary per parent; pass includeUnresolved=true to show every unresolved edge individually. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+      ],
+      (name) => (toolEnabled(ctx.config, `aft_${name}`) ? `aft_${name}` : undefined),
+    ),
     parameters: navigateParamsSchema(),
     async execute(_toolCallId: string, params: NavigateArgs, _signal, _onUpdate, extCtx) {
       if (isEmptyParam(params.path)) {
@@ -204,8 +225,5 @@ export function registerNavigateTool(pi: ExtensionAPI, ctx: PluginContext): void
       return renderNavigateResult(result, context.args, theme, context, options);
     },
   });
-  if (!toolEnabled(ctx.config, "aft_zoom")) {
-    navigateTool.description = navigateTool.description.replaceAll("aft_zoom", "read");
-  }
   pi.registerTool(navigateTool);
 }

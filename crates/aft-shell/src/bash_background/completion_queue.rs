@@ -89,9 +89,10 @@ impl BgTask {
         if delivered && state.metadata.has_unsettled_awaited_work() {
             return Ok(());
         }
-        let updated = registry.update_task_metadata_locked(self, &mut db, |metadata| {
-            metadata.completion_delivered = delivered;
-        })?;
+        let updated =
+            registry.update_task_metadata_locked(self, &state.metadata, &mut db, |metadata| {
+                metadata.completion_delivered = delivered;
+            })?;
         state.metadata = updated;
         Ok(())
     }
@@ -260,6 +261,16 @@ impl BgTaskRegistry {
                 &preview.bash_output_list_envelope,
             )
         });
+        if let Some(task) = owner.as_ref() {
+            // Without a new preview, the results that the finish collected are
+            // still unsaved. They are saved before the notice becomes visible.
+            if let Err(error) = self.save_owed_terminal_state(task) {
+                crate::slog_warn!(
+                    "failed to save what followed the end of {}: {error}",
+                    task.task_id
+                );
+            }
+        }
         // Rendering may call an external compressor, so do not hold the
         // publication mutex across it. Recheck afterwards: a concurrent kill
         // can publish while the original completion is being rendered.

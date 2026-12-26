@@ -412,6 +412,14 @@ pub mod data_layer {
                 _hold: crate::data_layer::runtime::hold_builds_for_test(root),
             }
         }
+
+        /// See `data_layer::runtime::set_callgraph_wait_for_test`.
+        pub fn set_callgraph_wait_for_test(
+            root: &std::path::Path,
+            wait: std::time::Duration,
+        ) -> impl Drop {
+            crate::data_layer::runtime::set_callgraph_wait_for_test(root, wait)
+        }
     }
 
     pub mod checkout {

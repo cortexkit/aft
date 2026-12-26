@@ -469,7 +469,7 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
         let display_path = file_path.display().to_string();
 
         // Read file content
-        let content = match std::fs::read_to_string(&validated_path) {
+        let content = match aft_base::call_places::read_to_string(&validated_path) {
             Ok(c) => c,
             Err(e) => {
                 // Keep the existing diagnostic in the text while also exposing

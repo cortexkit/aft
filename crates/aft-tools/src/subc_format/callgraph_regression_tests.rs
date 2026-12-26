@@ -915,3 +915,13 @@ fn callgraph_replies_name_source_files_the_graph_never_parsed() {
         "Incomplete: skipped 4 file(s)\n  a.ts: over the 4 MiB size limit\n  b.js: over the 4 MiB size limit\n  c.tsx: over the 4 MiB size limit\n  and 1 more\n0 callers · 0 file groups"
     );
 }
+
+#[test]
+fn impact_shows_the_parameters_of_a_declaration_over_several_lines() {
+    let (_temp, view) = fixture(&[(
+        "lib.ts",
+        "function sink(v: number) {}\nfunction middle(\n  first: number, second: number\n) { sink(first); }\n",
+    )]);
+    let text = impact(&view, "lib.ts", "sink", false);
+    assert!(text.contains("  params: first, second"), "{text}");
+}

@@ -741,49 +741,6 @@ mod tests {
         assert_eq!(BlockCache::new(1 << 40).shards.len(), MAX_SHARDS);
     }
 
-    /// Measures warm hits from many threads at once, as a build's resolver
-    /// threads read the same segments: run with `--ignored --nocapture` in a
-    /// release build to compare cache designs.
-    #[test]
-    #[ignore = "measurement; prints nanoseconds per hit"]
-    fn measure_concurrent_warm_hits() {
-        let cache = Arc::new(BlockCache::new(256 << 20));
-        let file = FileToken::next();
-        let blocks = 1024;
-        for index in 0..blocks {
-            cache
-                .get_or_load(key(file, index), || Ok::<_, ()>(block(1)))
-                .unwrap();
-        }
-        for threads in [1usize, 4, 12] {
-            let hits_per_thread = 400_000u64;
-            let started = std::time::Instant::now();
-            std::thread::scope(|scope| {
-                for thread in 0..threads {
-                    let cache = Arc::clone(&cache);
-                    scope.spawn(move || {
-                        let mut index = thread as u64 * 7919;
-                        for _ in 0..hits_per_thread {
-                            index = (index + 2_654_435_761) % blocks;
-                            let bytes = cache
-                                .get_or_load(key(file, index), || -> Result<Arc<Block>, ()> {
-                                    panic!("every block is cached")
-                                })
-                                .unwrap();
-                            std::hint::black_box(bytes);
-                        }
-                    });
-                }
-            });
-            let elapsed = started.elapsed();
-            println!(
-                "threads={threads} wall_ms={} ns_per_hit_per_thread={:.0}",
-                elapsed.as_millis(),
-                elapsed.as_nanos() as f64 / hits_per_thread as f64
-            );
-        }
-    }
-
     #[test]
     #[should_panic(expected = "below one block")]
     fn a_budget_below_one_block_is_refused() {

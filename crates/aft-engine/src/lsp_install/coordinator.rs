@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aft_base::lsp_install_state::{BindTicket, InstallerStateWriter};
+use aft_base::lsp_install_state::{BindTicket, InstallerStateWriter, PathProgram};
 use aft_lsp_install::{
     cache_paths::CachePaths,
     github::GithubInstallOptions,
@@ -28,7 +28,8 @@ use super::{Clock, Installers, Request};
 mod coordinator_tests;
 
 const LOCK_POLL: TimeDelta = TimeDelta::seconds(1);
-const LOCK_WAIT: TimeDelta = TimeDelta::minutes(10);
+// Longer than the 15 minutes that the process with the lock may download for.
+const LOCK_WAIT: TimeDelta = TimeDelta::minutes(20);
 // Cover bursts of short-lived routes. A new language can be missed until the
 // first bind after expiry; rebinding does not extend the freshness deadline.
 const DISCOVERY_TTL: Duration = Duration::from_secs(10 * 60);
@@ -42,6 +43,7 @@ pub(super) async fn run(
     clock: Clock,
     mut rx: mpsc::UnboundedReceiver<Request>,
 ) {
+    let mut path_failures = writer.handle().subscribe_path_failures();
     let mut coordinator = Coordinator::new(writer, paths, installers, window, clock);
     coordinator.publish_settings();
     let mut timer = tokio::time::interval(Duration::from_secs(1));
@@ -88,6 +90,7 @@ pub(super) async fn run(
                 continue;
             }
             _ = timer.tick(), if coordinator.has_waiters() => {},
+            _ = path_failures.changed() => {},
         }
         coordinator.drive();
     }
@@ -160,7 +163,12 @@ struct LeaseRetry {
 }
 
 enum Event {
-    Validated(&'static ServerSpec, u64, io::Result<CacheStatus>),
+    Validated(
+        &'static ServerSpec,
+        u64,
+        io::Result<CacheStatus>,
+        Option<PathProgram>,
+    ),
     Installed(&'static ServerSpec, Outcome),
 }
 
@@ -194,6 +202,9 @@ struct Coordinator {
     installing: HashMap<Server, Installing>,
     finishing: HashMap<Server, Finishing>,
     quarantined: HashSet<Server>,
+    // Every bind checks PATH again. A cached managed binary remains published
+    // so startup can fall back to it without waiting for the installer.
+    on_path: HashMap<Server, PathProgram>,
     attempts: Attempts,
     // Do not loop on a due result, a lock timeout, or a cache that disappears
     // just as an attempt completes. The next bind or generation can retry.
@@ -234,6 +245,7 @@ impl Coordinator {
             installing: HashMap::new(),
             finishing: HashMap::new(),
             quarantined: HashSet::new(),
+            on_path: HashMap::new(),
             attempts: Attempts::default(),
             attempted: HashSet::new(),
         }
@@ -393,6 +405,9 @@ impl Coordinator {
             return;
         };
         let pin = self.settings.pin(spec).map(str::to_owned);
+        // A pin asks for that exact version, which only AFT's own copy has for sure.
+        let on_path = (pin.is_none() && matches!(spec.source, InstallSource::Github(_)))
+            .then(|| Arc::clone(&self.installers.on_path));
         let generation = *self.generation.lock();
         let now = (self.clock)();
         let cancel = Cancel::default();
@@ -407,10 +422,18 @@ impl Coordinator {
         self.tasks.spawn(async move {
             #[cfg(debug_assertions)]
             pause_cache_validation_for_test(&cancel).await;
+            let path_program = if let Some(on_path) = on_path {
+                tokio::task::spawn_blocking(move || on_path(spec.binary))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             let status = validator
                 .validate(spec, host, pin.as_deref(), now, move || cancel.requested())
                 .await;
-            Event::Validated(spec, generation, status)
+            Event::Validated(spec, generation, status, path_program)
         });
     }
 
@@ -456,7 +479,9 @@ impl Coordinator {
 
     fn complete(&mut self, event: Event) {
         match event {
-            Event::Validated(spec, generation, status) => self.validated(spec, generation, status),
+            Event::Validated(spec, generation, status, path_program) => {
+                self.validated(spec, generation, status, path_program)
+            }
             Event::Installed(spec, outcome) => self.installed(spec, outcome),
         }
     }
@@ -466,6 +491,7 @@ impl Coordinator {
         spec: &'static ServerSpec,
         generation: u64,
         status: io::Result<CacheStatus>,
+        path_program: Option<PathProgram>,
     ) {
         let probe = self
             .probes
@@ -480,6 +506,16 @@ impl Coordinator {
         }
         if matches!(self.finishing.get(spec.id), Some(Finishing::Validate)) {
             self.finishing.remove(spec.id);
+        }
+        if let Some(path_program) = path_program {
+            if self.on_path.insert(spec.id, path_program).is_none() {
+                log::info!(
+                    "[lsp] {} on PATH is used; AFT doesn't download its own",
+                    spec.binary
+                );
+            }
+        } else {
+            self.on_path.remove(spec.id);
         }
         let is_busy = matches!(status, Ok(CacheStatus::Busy));
         let hit = match status {
@@ -586,6 +622,15 @@ impl Coordinator {
         self.installers.available(spec)
             && self.needed(spec)
             && !self.quarantined.contains(spec.id)
+            && self.on_path.get(spec.id).is_none_or(|program| {
+                !self.publication.has_install(spec.id)
+                    && self
+                        .writer
+                        .handle()
+                        .failed_path_program(spec.binary)
+                        .as_ref()
+                        == Some(program)
+            })
             && !self.attempted.contains(spec.id)
             && self.attempts.due(spec.id, now)
     }

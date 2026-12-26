@@ -272,7 +272,13 @@ impl GithubReadFreshness {
 /// A completed GitHub read ready for the transport-specific response adapter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GithubReadCompletion {
+    /// The selected page. A page of a cached copy starts with the notice that
+    /// says so; see `notice_lines`.
     pub content: String,
+    /// How many lines at the start of `content` are that notice. They have no
+    /// line number: `total_lines` and the caller's selection count only the
+    /// document, so a page holds the same lines live and cached.
+    pub notice_lines: usize,
     pub total_lines: usize,
     pub freshness: GithubReadFreshness,
     pub attachments: Vec<GithubImageAttachment>,
@@ -317,10 +323,17 @@ impl GithubReadLateAnswer {
         );
         match &self.fallback {
             Some((entry, selector, kind)) => Ok(complete(
-                cached_fallback_text(entry, &GithubReadError::FetchFailed(still_running), *kind),
+                &entry.canonical_text,
                 selector.clone(),
                 Vec::new(),
-                DocumentSource::Cached(entry),
+                DocumentSource::Cached {
+                    entry,
+                    notice: cached_fallback_notice(
+                        entry,
+                        &GithubReadError::FetchFailed(still_running),
+                        *kind,
+                    ),
+                },
             )),
             None => Err(GithubReadError::Pending(format!(
                 "{still_running} and its result will be cached; retry this call shortly"
@@ -696,10 +709,21 @@ impl GithubReadEngine {
                         "GitHub read worker stopped before completing".to_string(),
                     ))
                 });
-                let waiters = state.lock().flights.remove(&slot).unwrap_or_default();
+                let mut waiters = state.lock().flights.remove(&slot).unwrap_or_default();
+                // The text is ready now, but images can take longer than any
+                // reader waits, so readers without images are answered first.
+                waiters.sort_by_key(|waiter| wants_images(&waiter.request, waiter.view));
                 // Coalesced readers share one download of each image.
                 let downloads = FlightImageDownloads::new(downloader.as_ref());
                 for waiter in waiters {
+                    let receiver = waiter.sender.receiver();
+                    if receiver.is_gone() {
+                        continue;
+                    }
+                    let downloads = AwaitedImageDownloads {
+                        inner: &downloads,
+                        receiver,
+                    };
                     let _names = waiter.reply_names.enter();
                     let result = match &fetched {
                         Ok(document) => {
@@ -708,7 +732,7 @@ impl GithubReadEngine {
                                     complete_with_optional_attachments(
                                         &waiter.request,
                                         waiter.selector,
-                                        canonical_text,
+                                        &canonical_text,
                                         &downloads,
                                         waiter.view,
                                         DocumentSource::Fetched(document),
@@ -719,10 +743,17 @@ impl GithubReadEngine {
                             Some(entry) => complete_with_optional_attachments(
                                 &waiter.request,
                                 waiter.selector,
-                                cached_fallback_text(&entry, error, waiter.request.resource.kind),
+                                &entry.canonical_text,
                                 &downloads,
                                 waiter.view,
-                                DocumentSource::Cached(&entry),
+                                DocumentSource::Cached {
+                                    entry: &entry,
+                                    notice: cached_fallback_notice(
+                                        &entry,
+                                        error,
+                                        waiter.request.resource.kind,
+                                    ),
+                                },
                             ),
                             None => Err(error.clone()),
                         },
@@ -800,20 +831,47 @@ fn render_for_view(
 
 enum DocumentSource<'a> {
     Fetched(&'a GithubDocument),
-    Cached(&'a GithubReadCacheEntry),
+    /// `notice` tells the reader that the page comes from a stored copy.
+    Cached {
+        entry: &'a GithubReadCacheEntry,
+        notice: String,
+    },
+}
+
+fn wants_images(request: &GithubReadRequest, view: GithubReadView) -> bool {
+    view == GithubReadView::Document && request.vision_capability == Some(true)
+}
+
+/// Stops starting downloads once the reader they are for no longer waits. The
+/// fetched document is in the cache by then, and images are never stored.
+struct AwaitedImageDownloads<'a> {
+    inner: &'a dyn GithubImageDownloader,
+    receiver: crate::pending_response::ReceiverWatch,
+}
+
+impl GithubImageDownloader for AwaitedImageDownloads<'_> {
+    fn download(
+        &self,
+        url: &url::Url,
+        maximum_bytes: usize,
+    ) -> Result<Option<super::attachments::DownloadedGithubImage>, String> {
+        if self.receiver.is_gone() {
+            return Err("nobody waits for this image any more".to_string());
+        }
+        self.inner.download(url, maximum_bytes)
+    }
 }
 
 fn complete_with_optional_attachments(
     request: &GithubReadRequest,
     selector: GithubReadSelector,
-    canonical_text: String,
+    canonical_text: &str,
     downloader: &dyn GithubImageDownloader,
     view: GithubReadView,
     source: DocumentSource<'_>,
 ) -> Result<GithubReadCompletion, GithubReadError> {
-    let attachments = if view == GithubReadView::Document && request.vision_capability == Some(true)
-    {
-        download_github_image_attachments(&canonical_text, downloader)
+    let attachments = if wants_images(request, view) {
+        download_github_image_attachments(canonical_text, downloader)
     } else {
         Vec::new()
     };
@@ -821,27 +879,35 @@ fn complete_with_optional_attachments(
 }
 
 fn complete(
-    canonical_text: String,
+    canonical_text: &str,
     selector: GithubReadSelector,
     attachments: Vec<GithubImageAttachment>,
     source: DocumentSource<'_>,
 ) -> GithubReadCompletion {
     let total_lines = canonical_text.lines().count();
-    let (content, page_cut_by_size) = select(&canonical_text, selector);
+    let (mut content, page_cut_by_size) = select(canonical_text, selector);
+    let mut notice_lines = 0;
     let (freshness, document, document_gap) = match source {
         DocumentSource::Fetched(document) => (
             GithubReadFreshness::Fetched,
             Some(document.clone()),
             document.has_fetch_gap(),
         ),
-        DocumentSource::Cached(entry) => (
-            GithubReadFreshness::CachedFallback,
-            None,
-            entry.document_gap.unwrap_or(true),
-        ),
+        DocumentSource::Cached { entry, notice } => {
+            // Added after selecting: a notice inside the document would move
+            // every line below it and be missing from later pages.
+            notice_lines = notice.lines().count();
+            content.insert_str(0, &notice);
+            (
+                GithubReadFreshness::CachedFallback,
+                None,
+                entry.document_gap.unwrap_or(true),
+            )
+        }
     };
     GithubReadCompletion {
         content,
+        notice_lines,
         total_lines,
         freshness,
         attachments,
@@ -883,6 +949,12 @@ fn select(canonical_text: &str, selector: GithubReadSelector) -> (String, bool) 
             {
                 let shown = if line.len() > MAX_LINE_LENGTH {
                     let safe_end = line.floor_char_boundary(MAX_LINE_LENGTH);
+                    let safe_end = aft_base::text_boundary::preserve_token_boundaries(
+                        line.as_bytes(),
+                        0..safe_end,
+                        MAX_LINE_LENGTH,
+                    )
+                    .end;
                     format!("{}... (truncated)\n", &line[..safe_end])
                 } else {
                     format!("{line}\n")
@@ -904,9 +976,51 @@ fn select(canonical_text: &str, selector: GithubReadSelector) -> (String, bool) 
                 .map(|limit| start.saturating_add(limit).min(canonical_text.len()))
                 .unwrap_or(canonical_text.len());
             let end = canonical_text.floor_char_boundary(requested_end);
+            let end = start
+                + aft_base::text_boundary::preserve_token_boundaries(
+                    &canonical_text.as_bytes()[start..],
+                    0..end - start,
+                    limit.unwrap_or(end - start),
+                )
+                .end;
             (canonical_text[start..end].to_string(), false)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn token_boundaries_protect_github_read_pages() {
+    let prefix = format!("head{}", " ".repeat(MAX_LINE_LENGTH - 14));
+    let remaining = "Az-012345_6789+/=BCDef tail";
+    let text = format!("{prefix}{remaining}");
+    let line = apply_selector(
+        &text,
+        GithubReadSelector::LineRange {
+            start_line: 1,
+            end_line: None,
+            limit: 1,
+        },
+    );
+    assert_eq!(line, format!("{prefix}... (truncated)\n"));
+    let page = apply_selector(
+        &text,
+        GithubReadSelector::ByteOffset {
+            offset: 0,
+            limit: Some(MAX_LINE_LENGTH),
+        },
+    );
+    assert_eq!(page, prefix);
+    assert_eq!(
+        apply_selector(
+            &text,
+            GithubReadSelector::ByteOffset {
+                offset: page.len(),
+                limit: Some(MAX_LINE_LENGTH),
+            }
+        ),
+        remaining
+    );
 }
 
 fn short_alias(request: &GithubReadRequest) -> ShortResourceAlias {
@@ -963,7 +1077,8 @@ fn cache_failure(error: String) -> GithubReadError {
     GithubReadError::FetchFailed(format!("GitHub read cache is unavailable: {error}"))
 }
 
-fn cached_fallback_text(
+/// The lines put before a page of a cached copy. They end with a newline.
+fn cached_fallback_notice(
     entry: &GithubReadCacheEntry,
     error: &GithubReadError,
     kind: GithubResourceKind,
@@ -974,10 +1089,9 @@ fn cached_fallback_text(
         ""
     };
     format!(
-        "[cached copy from {}; live fetch failed: {}]\n{thread_warning}{}",
+        "[cached copy from {}; live fetch failed: {}]\n{thread_warning}",
         iso8601_utc(entry.fetched_at_ms),
         short_failure_reason(error),
-        entry.canonical_text
     )
 }
 

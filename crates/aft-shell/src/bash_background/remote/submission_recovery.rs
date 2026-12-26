@@ -24,7 +24,7 @@ impl KeyedSubmission {
             .timeout_ms
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_BG_TIMEOUT);
-        let limits = admission::JobLimits::of(metadata, run_timeout);
+        let limits = admission::JobLimits::of(metadata);
         // The runner's queue clock starts after the upload, so a waiting job can
         // start until its admission deadline, which includes the grace.
         let start_grace = if limits.started {

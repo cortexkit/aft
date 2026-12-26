@@ -27,10 +27,9 @@ use std::os::unix::fs::MetadataExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(all(test, unix))]
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aft_base::awake_time::AwakeTime;
 use serde::{Deserialize, Serialize};
 
 use crate::backup::hash_session;
@@ -94,6 +93,7 @@ use super::BgTaskStatus;
 mod task_metadata_update;
 pub(crate) use crate::pinned_dir::*;
 pub use task_metadata_update::update_task_at;
+pub(super) use task_metadata_update::update_task_from;
 
 #[cfg(test)]
 type SessionCreateGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
@@ -423,6 +423,18 @@ pub(super) struct RemoteCaptureNotes {
     /// A file that differs when its copy arrives was changed in the meantime.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) return_files_submitted: Vec<Option<super::registry::local_edits::FileStamp>>,
+    /// Files the command creates in the checkout that didn't exist here and
+    /// that Git doesn't track. They stay on the build server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) new_files: Vec<NewServerFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct NewServerFile {
+    /// As `return_paths` names it: relative to the command's folder.
+    pub(super) path: String,
+    /// Relative to the checkout, as the build server names changed files.
+    pub(super) checkout_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -446,6 +458,12 @@ pub struct PersistedTask {
     /// Decided once, when the command ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed_login: Option<super::closed_login::MissedLogin>,
+    /// The launch used a strict sandbox because the command named a saved key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_confines_saved_keys: bool,
+    /// The command with a saved key failed and reported a refused write.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_key_write_refused: bool,
     /// AFT's lines about saved keys that the command's requests named and didn't
     /// get. The proxy that counted them stops with the command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -495,6 +513,11 @@ pub struct PersistedTask {
     pub finished_at: Option<u64>,
     pub duration_ms: Option<u64>,
     pub timeout_ms: Option<u64>,
+    /// How much of `timeout_ms` the running command has used. Sleep doesn't
+    /// count, so `started_at` can't tell. Absent on finished tasks and on
+    /// records written before AFT recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_used: Option<AwakeTime>,
     /// Whether `timeout_ms` is AFT's default background limit rather than a
     /// caller's `timeout`. Only the default may be extended while a delegated
     /// worker waits on the task, and that must still hold after a restart
@@ -604,7 +627,9 @@ pub struct PersistedTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_temp_delete_at: Option<u64>,
     pub status_reason: Option<String>,
-    /// Coverage of a local timeout kill, distinct from the command's exit status.
+    /// What a local stop could verify about the command's processes, distinct
+    /// from the command's exit status. Saved records already use this name, from
+    /// when only time limits checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) timeout_cleanup: Option<crate::bash_background::process::TimeoutCleanup>,
     /// Capture did not finish cleanly; independent of the command's exit status.
@@ -791,6 +816,7 @@ impl PersistedTask {
             finished_at: None,
             duration_ms: None,
             timeout_ms,
+            time_used: Some(AwakeTime::start()),
             default_hard_kill: false,
             timeout_explicitly_extended: false,
             exit_code: None,
@@ -827,6 +853,8 @@ impl PersistedTask {
             app_launch_blocked: false,
             closed_logins: None,
             missed_login: None,
+            sandbox_confines_saved_keys: false,
+            saved_key_write_refused: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
             sandbox_temp_dir: None,
@@ -881,8 +909,20 @@ impl PersistedTask {
         })
     }
 
+    /// The command starts now: nothing before counts towards its time limit.
+    pub(super) fn restart_time_used(&mut self) {
+        self.time_used = Some(AwakeTime::start());
+    }
+
+    pub(super) fn settle_time_used(&mut self) {
+        if let Some(time) = self.time_used.as_mut() {
+            time.settle();
+        }
+    }
+
     pub fn mark_running(&mut self, child_pid: u32, pgid: i32) {
         self.status = BgTaskStatus::Running;
+        self.restart_time_used();
         self.launch_owner = None;
         self.child_pid = Some(child_pid);
         self.pgid = Some(pgid);
@@ -901,6 +941,7 @@ impl PersistedTask {
         self.exit_code = exit_code;
         self.finished_at = Some(finished_at);
         self.duration_ms = Some(finished_at.saturating_sub(self.started_at));
+        self.time_used = None;
         self.child_pid = None;
         self.status_reason = reason;
         // Reconciliation uses the undelivered-task index. Keep awaited results
@@ -999,6 +1040,7 @@ impl From<BashTaskRow> for PersistedTask {
             finished_at,
             duration_ms: finished_at.map(|finished_at| finished_at.saturating_sub(started_at)),
             timeout_ms: row.timeout_ms.and_then(|value| u64::try_from(value).ok()),
+            time_used: None,
             default_hard_kill: false,
             timeout_explicitly_extended: false,
             exit_code: row.exit_code,
@@ -1035,6 +1077,8 @@ impl From<BashTaskRow> for PersistedTask {
             app_launch_blocked: false,
             closed_logins: None,
             missed_login: None,
+            sandbox_confines_saved_keys: false,
+            saved_key_write_refused: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
             sandbox_temp_dir: None,
@@ -1664,6 +1708,24 @@ fn quarantine_names(
     names: Vec<OsString>,
     reason: &str,
 ) -> io::Result<()> {
+    quarantine_names_at(
+        storage_dir,
+        session_dir,
+        session,
+        names,
+        reason,
+        SystemTime::now(),
+    )
+}
+
+pub(super) fn quarantine_names_at(
+    storage_dir: &Path,
+    session_dir: &Path,
+    session: &PinnedDir,
+    names: Vec<OsString>,
+    reason: &str,
+    now: SystemTime,
+) -> io::Result<()> {
     if names.is_empty() {
         return Ok(());
     }
@@ -1674,17 +1736,32 @@ fn quarantine_names(
     crate::private_storage::create_dir_all(&quarantine_path)?;
     let quarantine = PinnedDir::open(&quarantine_path)?;
     for name in names {
-        let mut random = [0_u8; 8];
-        getrandom::fill(&mut random).map_err(io::Error::other)?;
-        let target = OsString::from(format!(
-            "{}.{}-{}",
-            name.to_string_lossy(),
-            reason,
-            hex_lower(&random)
-        ));
+        let target = set_aside_name(&format!("{}.{}", name.to_string_lossy(), reason), now)?;
         session.rename_to(&name, &quarantine, &target)?;
     }
     Ok(())
+}
+
+/// `name` with the time it was set aside, which [`set_aside_time`] reads back.
+pub(super) fn set_aside_name(name: &str, now: SystemTime) -> io::Result<OsString> {
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    let at = now
+        .duration_since(UNIX_EPOCH)
+        .map_or_else(|_| "unknown".to_owned(), |age| age.as_secs().to_string());
+    Ok(OsString::from(format!(
+        "{name}.aft-quarantined-{at}-{}",
+        hex_lower(&random)
+    )))
+}
+
+pub(super) fn set_aside_time(name: &OsStr) -> Option<SystemTime> {
+    let (_, stamp) = name.to_str()?.rsplit_once(".aft-quarantined-")?;
+    let (secs, nonce) = stamp.split_once('-')?;
+    if nonce.len() != 16 || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs.parse().ok()?))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

@@ -1175,27 +1175,75 @@ fn scope_revocation_unreadable_run_record_refused_before_spawn() {
     );
 }
 
+/// A program's `bash_watch` waits for the command and returns its result, as
+/// the same call does outside a program.
+#[cfg(unix)]
 #[test]
-fn scope_revocation_codemode_watch_not_served() {
+fn codemode_bash_watch_waits_for_the_programs_command() {
     run_subc_bridge_test_with_dispatch(
-        "run-watch-background",
-        Duration::from_secs(15),
+        "run-watch-waits",
+        Duration::from_secs(30),
         |input| async move {
+            use subc_protocol::scope::ScopeStatus;
             let mut daemon = open_scope_daemon_session(input).await;
-            bind(&mut daemon.stream, &daemon.root1, 1, true).await;
-            send_frame(&mut daemon.stream, Frame::build(FrameType::Request, control_flags(), 1, 1, 100,
-            serde_json::to_vec(&json!({"name":"bash_watch", "preset":"worker", "arguments":{"taskId":"absent", "background":true}})).unwrap()).unwrap()).await;
-            let response = read_frame_timeout(&mut daemon.stream, "watch background refusal").await;
-            assert_eq!(response.header.ty, FrameType::Error);
-            let error: ErrorBody = serde_json::from_slice(&response.body).unwrap();
+            bind_head(&mut daemon.stream, &daemon.root1, 1, "head-session").await;
+            bind_run(&mut daemon.stream, &daemon.root2, 2, stamp()).await;
+            let pid_path = daemon.root1.join("watched.pid");
+            let release = daemon.root1.join("release");
+            let command = format!(
+                "sleep 30 & echo $! > '{}'; while [ ! -f '{}' ]; do sleep 0.05; done; kill $!; echo watched-output",
+                pid_path.display(),
+                release.display()
+            );
+            call(
+                &mut daemon.stream,
+                2,
+                100,
+                json!({"command":command, "background":true}),
+            )
+            .await;
+            let request = describe_phase(&mut daemon.stream, "pre-bash Live check").await;
+            answer(
+                &mut daemon.stream,
+                &request,
+                ScopeStatus::Live,
+                true,
+                Some(1),
+            )
+            .await;
+            let launch = read_frame_timeout(&mut daemon.stream, "background launch").await;
+            assert_eq!(launch.header.ty, FrameType::Response);
+            let pid = child_pid(&pid_path).await;
+            let _cleanup = ChildCleanup(pid);
+            let (_, task) = observed_task(&pid_path).await;
+            named_call(
+                &mut daemon.stream,
+                2,
+                101,
+                "bash_watch",
+                json!({"taskId": &task}),
+            )
+            .await;
+            // The watch has not answered while the command still runs.
+            no_extra_frames_until_pong(&mut daemon.stream, 9100, "program watch waits").await;
+            std::fs::write(&release, "").unwrap();
+            let reply = read_frame_timeout(&mut daemon.stream, "program watch").await;
             assert_eq!(
-                error.code,
-                cortexkit_role_tool_provider::errors::CALL_MODE_UNSUPPORTED
+                reply.header.ty,
+                FrameType::Response,
+                "{}",
+                String::from_utf8_lossy(&reply.body)
+            );
+            assert_eq!(reply.header.corr, 101);
+            assert!(
+                reply_text(&reply).contains("watched-output"),
+                "{}",
+                reply_text(&reply)
             );
             send_connection_goodbye(&mut daemon.stream).await;
         },
         |_, _, _| {},
-        bridge_dispatch,
+        observing_dispatch,
     );
 }
 

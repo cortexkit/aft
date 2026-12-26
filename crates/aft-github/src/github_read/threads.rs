@@ -173,7 +173,6 @@ fn append_ids(ids: &mut Vec<String>, connection: &Value) -> Result<(), GithubRea
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
     use serde_json::json;
@@ -185,7 +184,10 @@ mod tests {
 
     #[derive(Clone)]
     struct FixtureRunner {
-        responses: Arc<Mutex<VecDeque<Value>>>,
+        /// Each response with a text that one argument of its command holds.
+        /// The branches of a pull request read run at once, so only the
+        /// responses of one branch have an order.
+        responses: Arc<Mutex<Vec<(&'static str, Value)>>>,
         calls: Arc<Mutex<Vec<Vec<String>>>>,
     }
 
@@ -208,12 +210,12 @@ mod tests {
             args: &[String],
         ) -> Result<GhCommandOutput, GhCommandError> {
             self.calls.lock().unwrap().push(args.to_vec());
-            let response = self
-                .responses
-                .lock()
-                .unwrap()
-                .pop_front()
+            let mut responses = self.responses.lock().unwrap();
+            let next = responses
+                .iter()
+                .position(|(key, _)| args.iter().any(|argument| argument.contains(key)))
                 .expect("unexpected GitHub call");
+            let (_, response) = responses.remove(next);
             Ok(GhCommandOutput {
                 success: true,
                 stdout: serde_json::to_vec(&response).unwrap(),
@@ -233,23 +235,39 @@ mod tests {
         }
     }
 
+    /// For a test of the thread lookup alone, whose commands run in turn.
     fn runner(responses: Vec<Value>) -> FixtureRunner {
+        keyed_runner(
+            responses
+                .into_iter()
+                .map(|response| ("", response))
+                .collect(),
+        )
+    }
+
+    fn keyed_runner(responses: Vec<(&'static str, Value)>) -> FixtureRunner {
         FixtureRunner {
-            responses: Arc::new(Mutex::new(responses.into())),
+            responses: Arc::new(Mutex::new(responses)),
             calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
+    const VIEW: &str = "--json";
+    const REVIEWS: &str = "AftReadPullRequestReviewComments";
+    const THREADS: &str = "AftReadReviewThreads";
+    const THREAD_COMMENTS: &str = "AftReadThreadCommentIds";
+    const TIMELINE: &str = "/timeline?";
+
     #[test]
     fn github_read_threads_paginate_and_join_open_resolved_outdated_comments_by_id() {
         let f = fixture();
-        let runner = runner(vec![
-            f["view"].clone(),
-            f["reviews"].clone(),
-            f["threadsPage1"].clone(),
-            f["threadCommentsPage2"].clone(),
-            f["threadsPage2"].clone(),
-            json!([]),
+        let runner = keyed_runner(vec![
+            (VIEW, f["view"].clone()),
+            (REVIEWS, f["reviews"].clone()),
+            (THREADS, f["threadsPage1"].clone()),
+            (THREAD_COMMENTS, f["threadCommentsPage2"].clone()),
+            (THREADS, f["threadsPage2"].clone()),
+            (TIMELINE, json!([])),
         ]);
         let document = GhCliFetcher::new(runner.clone()).fetch(&request()).unwrap();
         let state = document.review_threads.as_ref().unwrap();
@@ -267,9 +285,13 @@ mod tests {
         assert!(text.contains("[bot comment, compressed]\nCheck the guard."));
         assert!(!text.contains("Hidden bot detail."));
         let calls = runner.calls.lock().unwrap();
-        assert!(calls[3].contains(&"id=PRRT_open".to_string()));
-        assert!(calls[3].contains(&"cursor=comments-1".to_string()));
-        assert!(calls[4].contains(&"cursor=threads-1".to_string()));
+        assert!(calls.iter().any(|call| {
+            call.contains(&"id=PRRT_open".to_string())
+                && call.contains(&"cursor=comments-1".to_string())
+        }));
+        assert!(calls
+            .iter()
+            .any(|call| call.contains(&"cursor=threads-1".to_string())));
         assert!(runner.responses.lock().unwrap().is_empty());
 
         let mut selected = request().resource;
@@ -288,11 +310,11 @@ mod tests {
             json!({"errors":[{"message":"fixture thread lookup denied"}]}),
             json!({"data":{"repository":{"pullRequest":null}}}),
         ] {
-            let runner = runner(vec![
-                f["view"].clone(),
-                f["reviews"].clone(),
-                failure,
-                json!([]),
+            let runner = keyed_runner(vec![
+                (VIEW, f["view"].clone()),
+                (REVIEWS, f["reviews"].clone()),
+                (THREADS, failure),
+                (TIMELINE, json!([])),
             ]);
             let document = GhCliFetcher::new(runner).fetch(&request()).unwrap();
             assert!(document.review_threads.is_none());

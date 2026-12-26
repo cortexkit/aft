@@ -403,7 +403,13 @@ pub(super) fn decode_reply(request: &WireRequest, value: &Value) -> Result<ReadR
                 let field = error["field"].as_str().ok_or_else(|| malformed(code, "field must be a string"))?;
                 ReadError::Refused(format!("worker read endpoint or field {field} is not allowed; the read was not sent: {message}"))
             }
-            "response_too_large" => ReadError::ResponseTooLarge(format!("worker read response exceeds 1 MiB; narrow the request: {message}")),
+            "response_too_large" => {
+                let cap = request.reply_cap_bytes();
+                ReadError::ResponseTooLarge(format!(
+                    "worker read response exceeds {} MiB; narrow the request: {message}",
+                    cap / (1024 * 1024)
+                ))
+            },
             "agent_identity_required" => ReadError::Refused(format!("worker read requires a bot identity on the stamped route; restart the scoped session: {message}")),
             "invalid_request" | "grant_action_selector" => ReadError::Refused(format!("{code}: {message}")),
             "vendor_error" => {
@@ -482,8 +488,8 @@ pub(super) fn decode_reply(request: &WireRequest, value: &Value) -> Result<ReadR
             // lossily (a multibyte character split by the range edge becomes
             // U+FFFD). So `body.len()` may be smaller or larger than `length`
             // and is never compared with it; only the raw byte range is checked
-            // here. The body itself stays bounded by the REPLY_BYTES check below.
-            if reply.length > args.length.unwrap_or(read_contract::MAX_REPLY_BYTES)
+            // here. The body itself stays bounded by the MAX_JOB_LOG_BYTES check below.
+            if reply.length > args.length.unwrap_or(read_contract::MAX_JOB_LOG_BYTES)
                 || args.offset.is_some_and(|offset| offset != reply.offset)
                 || reply
                     .offset
@@ -499,9 +505,11 @@ pub(super) fn decode_reply(request: &WireRequest, value: &Value) -> Result<ReadR
         }
     };
     let size = reply.bytes().map_err(decode_error)?.len();
-    if size > REPLY_BYTES {
+    let cap = reply.cap_bytes();
+    if size as u64 > cap {
         return Err(ReadError::Refused(format!(
-            "governed read response is {size} bytes; cap is {REPLY_BYTES} bytes (1 MiB); narrow the request"
+            "governed read response is {size} bytes; cap is {cap} bytes ({} MiB); narrow the request",
+            cap / (1024 * 1024)
         )));
     }
     Ok(reply)

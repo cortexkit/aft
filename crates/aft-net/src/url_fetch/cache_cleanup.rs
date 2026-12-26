@@ -5,6 +5,7 @@
 //! cache can hold tens of thousands of files.
 
 use super::{cache_dir, content_path, meta_path, now_ms, CacheMeta, CACHE_TTL_MS};
+use aft_base::clock::age_of_ms;
 use aft_base::folder_pass::{FolderPass, PassTotals, Visit};
 use std::fs;
 use std::io;
@@ -108,7 +109,7 @@ fn visit_document(
         .ok()
         .and_then(|content| serde_json::from_str::<CacheMeta>(&content).ok());
     if let Some(meta) = meta {
-        if now.saturating_sub(meta.fetched_at) <= CACHE_TTL_MS {
+        if age_of_ms(meta.fetched_at, now).is_some_and(|age| age <= CACHE_TTL_MS) {
             return Visit::Kept;
         }
         if !meta.extension.contains(['/', '\\']) {
@@ -135,8 +136,9 @@ fn visit_document(
 fn expired(written: SystemTime, now: u64) -> bool {
     let written = written
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |age| age.as_millis() as u64);
-    now.saturating_sub(written) > CACHE_TTL_MS
+        .map_or(0, |age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
+    // A file time far in the future has unknown age, so it is not kept as young.
+    age_of_ms(written, now).is_none_or(|age| age > CACHE_TTL_MS)
 }
 
 #[cfg(test)]
@@ -285,5 +287,92 @@ mod tests {
             }
         );
         assert_eq!(fs::read_dir(cache_dir(storage.path())).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod future_mtime_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    fn seed(storage: &Path, hash: &str, ext: &str, fetched_at: u64, mtime: u64) -> Vec<PathBuf> {
+        fs::create_dir_all(cache_dir(storage)).unwrap();
+        let content = content_path(storage, hash, ext);
+        let mut paths = vec![content.clone()];
+        if ext != ".tmp" {
+            let meta = CacheMeta {
+                format_version: super::super::URL_CACHE_FORMAT,
+                url: "https://example.com/a".to_string(),
+                content_type: "text/markdown".to_string(),
+                response_content_type: None,
+                extension: ext.to_string(),
+                html_converted: None,
+                html_refresh_target: None,
+                fetched_at,
+                download_truncated: false,
+                downloaded_bytes: 4,
+                total_bytes: Some(4),
+            };
+            let meta_file = meta_path(storage, hash);
+            fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
+            paths.push(meta_file);
+        }
+        fs::write(&content, b"body").unwrap();
+        for path in &paths {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(mtime))
+                .unwrap();
+        }
+        paths
+    }
+
+    #[test]
+    fn future_dated_metadata_and_files_are_cleaned_at_set_clock() {
+        let storage = tempfile::tempdir().unwrap();
+        let hour = 60 * 60 * 1000;
+        let day = 24 * hour;
+
+        // Both mtime and fetched_at from the future.
+        let future_both = seed(
+            storage.path(),
+            "00000000000000a1",
+            ".md",
+            NOW + hour,
+            NOW + hour,
+        );
+        // Old mtime, future fetched_at inside metadata.
+        let future_meta = seed(
+            storage.path(),
+            "00000000000000a2",
+            ".md",
+            NOW + hour,
+            NOW - 2 * day,
+        );
+        // Future mtime on a leftover content file with no metadata.
+        let future_orphan = seed(storage.path(), "00000000000000a3", ".tmp", 0, NOW + hour);
+        // Ordinary fresh page is still kept.
+        let fresh = seed(
+            storage.path(),
+            "00000000000000a4",
+            ".md",
+            NOW - hour,
+            NOW - hour,
+        );
+
+        let totals = UrlCacheCleanup::default()
+            .run_at(storage.path(), NOW, 100)
+            .unwrap()
+            .expect("cache fits in one pass");
+
+        assert_eq!(totals.removed, 3);
+        for gone in future_both.iter().chain(&future_meta).chain(&future_orphan) {
+            assert!(!gone.exists(), "{gone:?} should have been removed");
+        }
+        assert!(fresh.iter().all(|file| file.exists()));
     }
 }

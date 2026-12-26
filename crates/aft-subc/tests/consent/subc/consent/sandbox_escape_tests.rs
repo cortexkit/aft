@@ -29,6 +29,9 @@ mod outside_folder;
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/outside_targets.rs"]
 mod outside_targets;
+#[cfg(any(unix, windows))]
+#[path = "sandbox_escape_tests/partly_read.rs"]
+mod partly_read;
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/quick_session.rs"]
 mod quick_session;
@@ -375,6 +378,7 @@ fn request_plan(request_id: &str, command: &str, cwd: &Path) -> (Response, Value
             escapes_level: SandboxMode::Strict,
             background: false,
             reason: "Read this file with the person's login.".into(),
+            partly_read: false,
         }}),
     );
     (response, arguments)
@@ -1050,15 +1054,8 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     let floor = escape_reply(invoke(&format!("cat '{}'", denied.display()), true)).await;
     assert_eq!(floor.response_for_test().data["code"], "path_access_denied");
 
-    let unreadable = escape_reply(invoke("echo '", true)).await;
-    let response = unreadable.response_for_test();
-    assert_eq!(
-        response.data["code"],
-        crate::protocol::ERROR_PERMISSION_REQUIRED
-    );
-    assert_eq!(response.data["asks"][0]["unreadable"], true);
-    assert_eq!(unreadable.text_for_test().unwrap(),
-        "Permission required to run echo '. This session cannot approve shell permissions. The command was not run.");
+    // The card decides about a command that AFT can't read.
+    decline_escape(&f, 2, invoke("echo '", true)).await;
 
     f.ctx.update_config(|cfg| cfg.bash_permissions = true);
     let configured = escape_reply(invoke("echo requires-approval", true)).await;
@@ -1069,7 +1066,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     assert_eq!(configured.text_for_test().unwrap(),
         "Permission required to run echo requires-approval. This session cannot approve shell permissions. The command was not run.");
 
-    assert_eq!(f.fake.calls("consent.request").len(), 2);
+    assert_eq!(f.fake.calls("consent.request").len(), 3);
     let db = db.lock().unwrap();
     let entry = records::get(&db, card_key).unwrap().unwrap();
     assert_eq!(entry.decision, "run_once");
@@ -1079,7 +1076,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
             row.get(0)
         })
         .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 3);
 }
 
 /// Submit one head's bash call with the ask route that tool dispatch installs
@@ -1135,34 +1132,40 @@ async fn unreadable_outside_escape(
     reply
 }
 
+/// The card stands for the outside folder that AFT knows and for those that it
+/// may have missed, so it comes even when escapes may run without a card. A
+/// login file in such a command still refuses it.
 #[cfg(unix)]
 #[tokio::test]
-async fn sandbox_escape_unreadable_outside_ask_keeps_command_summary() {
-    let reply = unreadable_outside_escape(crate::config::OutsideProject::Ask, false).await;
-    let response = reply.response_for_test();
-    assert_eq!(
-        response.data["code"],
-        crate::protocol::ERROR_PERMISSION_REQUIRED
-    );
-    let mut asks = response.data["asks"].clone();
-    let ask = asks[0].as_object_mut().unwrap();
-    let directories = ask.remove("directories");
-    assert_eq!(ask.remove("savable_directories"), directories);
-    assert_eq!(
-        asks,
-        json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
-    );
-    assert_eq!(directories.unwrap().as_array().unwrap().len(), 1);
-    let message = reply.text_for_test().unwrap();
-    assert!(
-        message.starts_with("Permission required to run sed -n 'e :' f; cat "),
-        "{message}"
-    );
-    assert!(
-        message
-            .ends_with(". This session cannot approve shell permissions. The command was not run."),
-        "{message}"
-    );
+async fn sandbox_escape_unreadable_outside_command_always_gets_the_card() {
+    use aft_engine::sandbox_spawn::sandbox_escape::{CARD_COVERS_OUTSIDE, REQUIRED_CODE};
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = escape_argument_fixture();
+    f.ctx.update_config(|cfg| cfg.bash_permissions = false);
+    let outside = f.dir.path().join("outside.txt");
+    std::fs::write(&outside, "fixture").unwrap();
+    let reply = |command: &str| {
+        escape_preflight_reply(
+            &f,
+            true,
+            json!({
+                "command": command,
+                "escape_sandbox": "Check permissions before a host launch.",
+            }),
+        )
+    };
+    for command in [
+        format!("sed -n 'e :' f; cat '{}'", outside.display()),
+        "echo '".into(),
+        "source .venv/bin/activate; python test.py".into(),
+        "cd \"$DIR\"; make test".into(),
+    ] {
+        let reply = reply(&command);
+        assert_eq!(reply.data["code"], REQUIRED_CODE, "{command}: {reply:?}");
+        assert_eq!(reply.data[CARD_COVERS_OUTSIDE], true, "{command}");
+    }
+    let login = reply("sed -n 'e :' f; cat ~/.kube/config");
+    assert_ne!(login.data["code"], REQUIRED_CODE, "{login:?}");
 }
 
 #[cfg(unix)]
@@ -1397,35 +1400,15 @@ fn escape_preflight_reply(f: &Fixture, no_responder: bool, arguments: Value) -> 
     })
 }
 
+/// A command the reader cannot follow reaches the card as written, also on a
+/// route without a shell-permission responder. That route once kept the
+/// unreadable ask, which nobody there can answer, so the command was refused.
+/// The rule for every route is that protected paths are refused and the card
+/// decides about everything else. Only configured shell permissions still ask
+/// first.
 #[cfg(unix)]
 #[tokio::test]
-async fn sandbox_escape_refuses_a_relative_argument_after_sourcing_before_the_card() {
-    let _lock = CONSENT_TEST_LOCK.lock().await;
-    let f = escape_argument_fixture();
-    let command = "source ./setup.sh; head README.md";
-    let reply = escape_preflight_reply(
-        &f,
-        false,
-        json!({
-            "command": command,
-            "permissions_granted": [command],
-            "escape_sandbox": "Check the sandbox escape policy.",
-        }),
-    );
-    assert_eq!(
-        reply.data["code"], "sandbox_escape_unavailable",
-        "{reply:?}"
-    );
-    assert!(reply.data.get("sandbox_escape").is_none(), "{reply:?}");
-    assert!(f.fake.calls("consent.request").is_empty());
-}
-
-/// A command the reader cannot follow no longer refuses for that reason. A
-/// route without a shell-permission responder keeps the unreadable ask it
-/// had before, and a responder route sends the command to the card as written.
-#[cfg(unix)]
-#[tokio::test]
-async fn sandbox_escape_unreadable_bash_keeps_its_ask_or_reaches_the_card() {
+async fn sandbox_escape_unreadable_bash_reaches_the_card_unless_shell_permissions_ask() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = escape_argument_fixture();
     let mut mismatches = Vec::new();
@@ -1435,7 +1418,11 @@ async fn sandbox_escape_unreadable_bash_keeps_its_ask_or_reaches_the_card() {
             false,
             aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE,
         ),
-        (true, false, "permission_required"),
+        (
+            true,
+            false,
+            aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE,
+        ),
         (true, true, "permission_required"),
     ] {
         f.ctx
@@ -1473,15 +1460,8 @@ async fn sandbox_escape_sends_inline_code_to_the_card_unless_it_writes_a_protect
         for bash_permissions in [false, true] {
             f.ctx
                 .update_config(|cfg| cfg.bash_permissions = bash_permissions);
-            // Without a responder or with shell permissions configured, an
-            // unreadable ask is answered first; otherwise the card decides.
-            let opaque = if no_responder || bash_permissions {
-                "permission_required"
-            } else {
-                aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
-            };
-            // Interpreter code the ordinary scan reads as plain arguments asks
-            // only when shell permissions are configured.
+            // With shell permissions configured, their question is answered
+            // first; otherwise the card decides.
             let inline = if bash_permissions {
                 "permission_required"
             } else {
@@ -1502,10 +1482,10 @@ async fn sandbox_escape_sends_inline_code_to_the_card_unless_it_writes_a_protect
                 ("python3 -X tools/$SETTING -c 'print(1)'", inline),
                 ("deno eval 'console.log(1)'", inline),
                 ("deno ev$X 'console.log(1)'", inline),
-                ("env npm_config_call=fixture npm exec -- true", opaque),
-                ("env -S 'node -e 1'", opaque),
-                ("git log --ext-diff", opaque),
-                ("make --eval='fixture: ; @true'", opaque),
+                ("env npm_config_call=fixture npm exec -- true", inline),
+                ("env -S 'node -e 1'", inline),
+                ("git log --ext-diff", inline),
+                ("make --eval='fixture: ; @true'", inline),
                 ("sh -c 'head private/key'", "path_access_denied"),
             ] {
                 let reply = escape_preflight_reply(
@@ -1814,11 +1794,7 @@ async fn sandbox_escape_checks_literal_powershell_arguments_before_the_card() {
     let absolute = format!("Get-Content '{}/private/key'", root.display());
     let mut mismatches = Vec::new();
     for no_responder in [false, true] {
-        let allowed = if no_responder {
-            "permission_required"
-        } else {
-            "sandbox_escape_required"
-        };
+        let allowed = "sandbox_escape_required";
         for (command, expected) in [
             (absolute.as_str(), "path_access_denied"),
             ("'private/key' | Get-Content", "path_access_denied"),
@@ -1879,14 +1855,7 @@ async fn sandbox_escape_checks_literal_powershell_arguments_before_the_card() {
             ("curl --url=https://example.com/artifact", allowed),
             (r#"curl "https://example.com/$artifact""#, allowed),
             ("Get-Content $env:FILE", allowed),
-            (
-                "Get-Content README.md",
-                if no_responder {
-                    "permission_required"
-                } else {
-                    "sandbox_escape_required"
-                },
-            ),
+            ("Get-Content README.md", allowed),
         ] {
             let reply = escape_preflight_reply(
                 &f,
@@ -1997,9 +1966,8 @@ async fn sandbox_escape_broca_checks_links_even_with_a_proven_copy_landing() {
 /// quoted recursive flag, and links that a recursive copy or reader follows
 /// into a read-denied folder, are refused before any card. A literal protected
 /// operand is refused even when the flag is unreadable. Without such an
-/// operand, an unreadable recursive read still cannot escape. zip's option grammar
-/// decides whether it reads names from elsewhere: `-@` and `-x @list` keep an
-/// ask, an `@` in an option value or a file after `--` doesn't.
+/// operand, the card decides about an unreadable recursive read, as about a
+/// list of names that AFT can't read (`-T list`, `-@`, `-x @list`).
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the_card() {
@@ -2076,11 +2044,10 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
             format!("zip -r '{public}/out.zip' '{public}' -x @list"),
         ),
     ] {
-        let asked = head_bash_reply(&f, &identity, id, arguments(command)).await;
-        let response = asked.response_for_test();
+        let response = escape_preflight_reply(&f, true, arguments(command));
         assert_eq!(
             response.data["code"],
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
+            aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE,
             "{id}: {response:?}"
         );
     }
@@ -2129,10 +2096,11 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
 /// --exclude` takes from the next word is never read as `--no-recursion`,
 /// and a `grep -d` value the scanner can't read may be `recurse`. A literal
 /// protected operand is refused regardless of how the option is parsed.
-/// Unknown options with ordinary operands keep an ask before any card.
+/// Unknown options with ordinary operands reach the card.
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_broca_reads_option_values_before_the_card() {
+    use aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE;
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let identity = broca_head(&f);
@@ -2195,13 +2163,8 @@ async fn sandbox_escape_broca_reads_option_values_before_the_card() {
         );
     }
     for (id, command) in unclear_options(ordinary.to_str().unwrap()) {
-        let asked = head_bash_reply(&f, &identity, id, arguments(command)).await;
-        let response = asked.response_for_test();
-        assert_eq!(
-            response.data["code"],
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
-            "{id}: {response:?}"
-        );
+        let response = escape_preflight_reply(&f, true, arguments(command));
+        assert_eq!(response.data["code"], REQUIRED_CODE, "{id}: {response:?}");
     }
     assert!(f.fake.calls("consent.request").is_empty());
     assert!(Path::new(&public).read_dir().unwrap().next().is_none());
@@ -2821,6 +2784,7 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
             None,
             false,
             None,
+            false,
         )
         .unwrap() else {
             panic!("the saved card was not opened");
@@ -3302,6 +3266,7 @@ async fn card_check_saved_escape_card_keeps_its_outer_require_presence() {
             None,
             true,
             None,
+            false,
         )
         .unwrap() else {
             panic!("card should file")
@@ -3489,6 +3454,7 @@ fn sandbox_escape_windows_card_accepts_absolute_windows_paths() {
         background: false,
         reason: "Windows request".into(),
         expires_in_ms: 10_000,
+        partly_read: None,
     };
     assert_eq!(fields.validate(), Ok(()));
     for shell in [
@@ -3574,6 +3540,7 @@ fn sandbox_escape_windows_request_matches_the_sample_of_approvals() {
             escapes_level: "standard".into(),
             background: false,
             reason: "Build the garden report.".into(),
+            partly_read: false,
         };
         let sent = escape::request_params("windows-sandbox", &permission);
         assert_eq!(sent, wanted);
@@ -3712,7 +3679,15 @@ async fn sandbox_escape_windows_powershell_refuses_a_protected_argument_before_t
                 "escape_sandbox": "Check the sandbox escape policy.",
             });
             let reply = preflight(command, arguments, no_responder);
-            if reply.data["code"] != expected || reply.data.get("sandbox_escape").is_some() {
+            // Where nobody answers a shell question, the card asks it, too.
+            let card = no_responder && expected == "permission_required";
+            let expected = if card {
+                "sandbox_escape_required"
+            } else {
+                expected
+            };
+            if reply.data["code"] != expected || reply.data.get("sandbox_escape").is_some() != card
+            {
                 mismatches.push(format!(
                     "no_responder={no_responder}, {command}: expected {expected}, got {reply:?}"
                 ));

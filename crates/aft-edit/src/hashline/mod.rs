@@ -4,7 +4,8 @@ pub mod apply;
 pub mod integration;
 pub mod oracle;
 pub mod recovery;
-pub mod release;
+#[cfg(test)]
+mod release;
 pub mod scan;
 pub mod snapshot;
 pub mod syntax;

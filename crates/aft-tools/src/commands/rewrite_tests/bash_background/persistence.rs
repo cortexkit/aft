@@ -1,6 +1,6 @@
 mod tests {
     #[test]
-    fn registered_artifact_consumers_do_not_reopen_paths_directly() {
+    fn source_guard_registered_artifact_consumers_do_not_reopen_paths_directly() {
         use std::collections::BTreeSet;
         use std::ffi::OsString;
         use std::{fs, path::Path};

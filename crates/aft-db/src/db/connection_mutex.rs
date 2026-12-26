@@ -15,6 +15,7 @@
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::panic::Location;
+use std::path::{Path, PathBuf};
 use std::sync::{LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult};
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,9 @@ const SQL_EXCERPT_CHARS: usize = 160;
 /// `get_mut`), so swapping it in changes no locking behaviour.
 pub struct DbMutex {
     inner: Mutex<TrackedConnection>,
+    storage_dir: Option<PathBuf>,
+    /// See [`DbMutex::identity`].
+    identity: u64,
     /// Uses of saved policies that storage maintenance still has to write.
     /// They sit beside the connection so that noting one never waits for it.
     policy_uses: super::remote_exec::PendingPolicyUses,
@@ -42,11 +46,37 @@ pub struct DbMutex {
 
 impl DbMutex {
     pub fn new(connection: TrackedConnection) -> Self {
+        static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let storage_dir = connection
+            .path()
+            .filter(|path| !path.is_empty())
+            .and_then(|path| Path::new(path).parent())
+            .map(|path| {
+                if path.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    path
+                }
+                .to_owned()
+            });
         Self {
             inner: Mutex::new(connection),
+            storage_dir,
+            identity: OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             policy_uses: Default::default(),
             ledger_swept: Default::default(),
         }
+    }
+
+    /// The folder holding the primary database, without waiting for SQLite.
+    pub fn storage_dir(&self) -> Option<&Path> {
+        self.storage_dir.as_deref()
+    }
+
+    /// A number no other connection of this process has or gets. An address
+    /// can't tell two connections apart once the first one is closed.
+    pub fn identity(&self) -> u64 {
+        self.identity
     }
 
     pub(super) fn ledger_swept(&self) -> &super::call_ledger::SweptThrough {

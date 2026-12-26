@@ -340,42 +340,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "release-mode count latency measurement"]
-    fn a02_count_only_measurement() {
-        for bytes in [1024, 256 * 1024] {
-            let mut text = "ordinary output café 中文\n".repeat(bytes / 29 + 1);
-            let mut end = bytes.min(text.len());
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-            let expected = encode(&text).unwrap().len();
-            let mut elapsed = Vec::new();
-            let mut encoded_elapsed = Vec::new();
-            let mut count_bytes = 0;
-            let mut encode_bytes = 0;
-            for _ in 0..16 {
-                TOKEN_VECTOR_BYTES.with(|count| count.set(0));
-                let start = std::time::Instant::now();
-                assert_eq!(count_tokens(std::hint::black_box(&text)).unwrap(), expected);
-                elapsed.push(start.elapsed().as_secs_f64() * 1000.0);
-                count_bytes += TOKEN_VECTOR_BYTES.with(|count| count.get());
-                TOKEN_VECTOR_BYTES.with(|count| count.set(0));
-                let start = std::time::Instant::now();
-                assert_eq!(encode(std::hint::black_box(&text)).unwrap().len(), expected);
-                encoded_elapsed.push(start.elapsed().as_secs_f64() * 1000.0);
-                encode_bytes += TOKEN_VECTOR_BYTES.with(|count| count.get());
-            }
-            elapsed.sort_by(f64::total_cmp);
-            encoded_elapsed.sort_by(f64::total_cmp);
-            println!("A02_TOKEN_COUNT input_bytes={} calls=16 token_vector_capacity_bytes={} p50_ms={:.3} p95_ms={:.3}",
-                text.len(), count_bytes, (elapsed[7] + elapsed[8]) / 2.0, elapsed[15]);
-            println!("A02_TOKEN_ENCODING_REFERENCE input_bytes={} calls=16 token_vector_capacity_bytes={} p50_ms={:.3} p95_ms={:.3}",
-                text.len(), encode_bytes, (encoded_elapsed[7] + encoded_elapsed[8]) / 2.0, encoded_elapsed[15]);
-        }
-    }
-
-    #[test]
     fn empty_input_has_no_tokens() {
         assert!(encode("").unwrap().is_empty());
         assert_eq!(count_tokens("").unwrap(), 0);

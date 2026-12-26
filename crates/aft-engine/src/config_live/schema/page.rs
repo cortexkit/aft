@@ -21,10 +21,6 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Build an index of which functions call which, for the call graph tool and search.",
     ),
     (
-        "github.shim",
-        "Give agent shell commands AFT's managed gh command, so GitHub commands follow your GitHub rules.",
-    ),
-    (
         "github.read",
         "Let agents read issues and pull requests through AFT. Turning on comment posting also turns this on.",
     ),

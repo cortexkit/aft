@@ -1,10 +1,14 @@
 //! Live, bounded PR diffs. These never enter the document fallback cache.
 
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 use serde_json::Value;
 
 use super::cache::GithubReadSelector;
 use super::fetch::{
-    redact_gh_error, GhCommandError, GhCommandRunner, GithubFetchRequest, GithubReadError,
+    redact_gh_error, GhCommandError, GhCommandOutput, GhCommandRunner, GithubFetchRequest,
+    GithubReadError,
 };
 use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
@@ -27,52 +31,136 @@ pub struct GithubDiffPage {
     pub truncated: bool,
 }
 
-fn bounded_output(
-    runner: &impl GhCommandRunner,
-    request: &GithubFetchRequest,
-    args: &[String],
+const VIEW_FIELDS: &str = "headRefOid,changedFiles,url";
+const RETRY_VIEW_AFTER: Duration = Duration::from_secs(60 * 60);
+
+// Reprobe periodically so upgrading gh doesn't require restarting AFT.
+static LAST_UNSUPPORTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+struct Commands<'a, R> {
+    runner: &'a R,
+    request: &'a GithubFetchRequest,
+}
+
+impl<R: GhCommandRunner> Commands<'_, R> {
+    fn run(&self, args: &[String]) -> Result<(GhCommandOutput, bool), GithubReadError> {
+        self.runner
+            .run_bounded(&self.request.working_directory, args, MAX_DIFF_BYTES)
+            .map_err(|error| match error {
+                GhCommandError::NotFound => GithubReadError::GithubCliMissing,
+                GhCommandError::Other(message) => GithubReadError::FetchFailed(format!(
+                    "could not start GitHub CLI: {}",
+                    redact_gh_error(&message)
+                )),
+            })
+    }
+
+    fn output(&self, args: &[String]) -> Result<(Vec<u8>, bool), GithubReadError> {
+        checked_output(self.run(args)?)
+    }
+
+    fn metadata(
+        &self,
+        last_unsupported: &Mutex<Option<Instant>>,
+    ) -> Result<(MetadataQuery, Value), GithubReadError> {
+        let use_rest = last_unsupported
+            .lock()
+            .is_some_and(|seen| seen.elapsed() < RETRY_VIEW_AFTER);
+        if !use_rest {
+            let query = MetadataQuery::View(view_args(self.request, VIEW_FIELDS));
+            let result = self.run(query.args())?;
+            if !unsupported_fields(&result) {
+                return Ok((query, metadata_json(result)?));
+            }
+            *last_unsupported.lock() = Some(Instant::now());
+        }
+
+        let number = self.request.resource.number;
+        let repository = match &self.request.resource.repository {
+            Some(repository) => repository.clone(),
+            None => {
+                let result = self.run(&view_args(self.request, "url"))?;
+                repository_from_pr_url(&metadata_json(result)?["url"], number)?
+            }
+        };
+        let query = MetadataQuery::Rest(vec![
+            "api".into(),
+            format!("repos/{repository}/pulls/{number}"),
+        ]);
+        let data = metadata_json(self.run(query.args())?)?;
+        Ok((query, data))
+    }
+}
+
+fn view_args(request: &GithubFetchRequest, fields: &str) -> Vec<String> {
+    let mut args = vec![
+        "pr".into(),
+        "view".into(),
+        request.resource.number.to_string(),
+    ];
+    if let Some(repository) = &request.resource.repository {
+        args.extend(["--repo".into(), repository.clone()]);
+    }
+    args.extend(["--json".into(), fields.into()]);
+    args
+}
+
+enum MetadataQuery {
+    View(Vec<String>),
+    Rest(Vec<String>),
+}
+
+impl MetadataQuery {
+    fn args(&self) -> &[String] {
+        match self {
+            Self::View(args) | Self::Rest(args) => args,
+        }
+    }
+
+    fn head<'a>(&self, data: &'a Value) -> Option<&'a str> {
+        match self {
+            Self::View(_) => data["headRefOid"].as_str(),
+            Self::Rest(_) => data["head"]["sha"].as_str(),
+        }
+    }
+}
+
+fn unsupported_fields((output, capped): &(GhCommandOutput, bool)) -> bool {
+    !output.success
+        && !capped
+        && error_message(output).lines().next().is_some_and(|line| {
+            matches!(
+                line,
+                "Unknown JSON field: \"headRefOid\""
+                    | "Unknown JSON field: \"changedFiles\""
+                    | "Unknown JSON field: \"url\""
+            )
+        })
+}
+
+fn error_message(output: &GhCommandOutput) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(if output.stderr.is_empty() {
+        &output.stdout
+    } else {
+        &output.stderr
+    })
+}
+
+fn checked_output(
+    (output, capped): (GhCommandOutput, bool),
 ) -> Result<(Vec<u8>, bool), GithubReadError> {
-    let (output, capped) = runner
-        .run_bounded(&request.working_directory, args, MAX_DIFF_BYTES)
-        .map_err(|error| match error {
-            GhCommandError::NotFound => GithubReadError::GithubCliMissing,
-            GhCommandError::Other(message) => GithubReadError::FetchFailed(format!(
-                "could not start GitHub CLI: {}",
-                redact_gh_error(&message)
-            )),
-        })?;
     // A process stopped at the ceiling need not exit successfully. The caller
     // discloses the ceiling instead of misreporting the killed process as a gh error.
     if !output.success && !capped {
-        let message = if output.stderr.is_empty() {
-            &output.stdout
-        } else {
-            &output.stderr
-        };
         return Err(GithubReadError::FetchFailed(redact_gh_error(
-            &String::from_utf8_lossy(message),
+            &error_message(&output),
         )));
     }
     Ok((output.stdout, capped))
 }
 
-fn metadata(
-    runner: &impl GhCommandRunner,
-    request: &GithubFetchRequest,
-) -> Result<Value, GithubReadError> {
-    let mut args = vec![
-        "pr".to_string(),
-        "view".to_string(),
-        request.resource.number.to_string(),
-    ];
-    if let Some(repo) = &request.resource.repository {
-        args.extend(["--repo".to_string(), repo.clone()]);
-    }
-    args.extend([
-        "--json".to_string(),
-        "headRefOid,changedFiles,url".to_string(),
-    ]);
-    let (bytes, capped) = bounded_output(runner, request, &args)?;
+fn metadata_json(result: (GhCommandOutput, bool)) -> Result<Value, GithubReadError> {
+    let (bytes, capped) = checked_output(result)?;
     if capped {
         return Err(GithubReadError::FetchFailed(format!("PR diff metadata reached the {MAX_DIFF_BYTES}-byte fetch ceiling; changed paths are incomplete. No diff returned.")));
     }
@@ -83,20 +171,8 @@ fn metadata(
     })
 }
 
-pub(super) fn fetch_diff(
-    runner: &impl GhCommandRunner,
-    request: &GithubFetchRequest,
-) -> Result<GithubDiff, GithubReadError> {
-    let data = metadata(runner, request)?;
-    let sha = data["headRefOid"]
-        .as_str()
-        .filter(|sha| sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| {
-            GithubReadError::InvalidStructuredResponse(
-                "GitHub diff metadata is missing the PR head SHA".to_string(),
-            )
-        })?;
-    let url = data["url"]
+fn repository_from_pr_url(url: &Value, number: u64) -> Result<String, GithubReadError> {
+    let url = url
         .as_str()
         .and_then(|url| url::Url::parse(url).ok())
         .filter(|url| url.host_str() == Some("github.com"))
@@ -106,15 +182,42 @@ pub(super) fn fetch_diff(
             )
         })?;
     let segments: Vec<_> = url.path().trim_matches('/').split('/').collect();
-    if segments.len() != 4
-        || segments[2] != "pull"
-        || segments[3] != request.resource.number.to_string()
-    {
+    if segments.len() != 4 || segments[2] != "pull" || segments[3] != number.to_string() {
         return Err(GithubReadError::InvalidStructuredResponse(
             "GitHub diff metadata returned an invalid PR URL".to_string(),
         ));
     }
-    let repository = format!("{}/{}", segments[0], segments[1]);
+    Ok(format!("{}/{}", segments[0], segments[1]))
+}
+
+pub(super) fn fetch_diff(
+    runner: &impl GhCommandRunner,
+    request: &GithubFetchRequest,
+) -> Result<GithubDiff, GithubReadError> {
+    fetch_diff_with(runner, request, &LAST_UNSUPPORTED)
+}
+
+fn fetch_diff_with(
+    runner: &impl GhCommandRunner,
+    request: &GithubFetchRequest,
+    last_unsupported: &Mutex<Option<Instant>>,
+) -> Result<GithubDiff, GithubReadError> {
+    let number = request.resource.number;
+    let commands = Commands { runner, request };
+    let (query, data) = commands.metadata(last_unsupported)?;
+    let sha = query
+        .head(&data)
+        .filter(|sha| sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            GithubReadError::InvalidStructuredResponse(
+                "GitHub diff metadata is missing the PR head SHA".to_string(),
+            )
+        })?;
+    let (url, count) = match &query {
+        MetadataQuery::View(_) => (&data["url"], &data["changedFiles"]),
+        MetadataQuery::Rest(_) => (&data["html_url"], &data["changed_files"]),
+    };
+    let repository = repository_from_pr_url(url, number)?;
     // pr view's GraphQL file connection can omit paths on a large PR. Use the
     // paginated REST file list, projecting away its duplicate patch payloads.
     let file_args = vec![
@@ -127,7 +230,7 @@ pub(super) fn fetch_diff(
         "--jq".to_string(),
         ".[] | {path: .filename, previousPath: .previous_filename}".to_string(),
     ];
-    let (file_bytes, file_cap) = bounded_output(runner, request, &file_args)?;
+    let (file_bytes, file_cap) = commands.output(&file_args)?;
     if file_cap {
         return Err(GithubReadError::FetchFailed(format!(
             "PR changed paths reached the {MAX_DIFF_BYTES}-byte fetch ceiling; no diff returned."
@@ -163,7 +266,7 @@ pub(super) fn fetch_diff(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if data["changedFiles"].as_u64() != Some(paths.len() as u64) {
+    if count.as_u64() != Some(paths.len() as u64) {
         return Err(GithubReadError::FetchFailed(
             "GitHub returned an incomplete changed-path list; no diff returned".to_string(),
         ));
@@ -211,10 +314,10 @@ pub(super) fn fetch_diff(
         "--repo".to_string(),
         repository,
     ];
-    let (bytes, cap_hit) = bounded_output(runner, request, &args)?;
+    let (bytes, cap_hit) = commands.output(&args)?;
     // A push during the two live requests would otherwise label new patch text
     // with an old SHA. Refuse that race rather than inventing a stable snapshot.
-    if metadata(runner, request)?["headRefOid"].as_str() != Some(sha) {
+    if query.head(&metadata_json(commands.run(query.args())?)?) != Some(sha) {
         return Err(GithubReadError::FetchFailed(format!(
             "{header}\nPR head moved while fetching the diff; use read again."
         )));
@@ -419,6 +522,7 @@ impl GithubDiff {
                 truncated,
             }),
             page_cut_by_size: false,
+            notice_lines: 0,
             document_gap: false,
         }
     }
@@ -430,16 +534,17 @@ mod tests {
     use super::super::resource::parse_resource;
     use super::*;
     use std::path::Path;
-    use std::sync::Mutex;
+    use std::sync::Mutex as CallLog;
 
     struct FixtureRunner {
         metadata: Value,
         patch: Vec<u8>,
-        calls: Mutex<Vec<Vec<String>>>,
+        calls: CallLog<Vec<Vec<String>>>,
         file_pages: Option<Vec<Vec<Value>>>,
         file_list_response: Option<Vec<u8>>,
         moved: bool,
         failure: bool,
+        older: bool,
     }
 
     impl FixtureRunner {
@@ -448,11 +553,12 @@ mod tests {
                 metadata: serde_json::from_str(include_str!("fixtures/pr-42-diff-metadata.json"))
                     .unwrap(),
                 patch: include_bytes!("fixtures/pr-42.diff").to_vec(),
-                calls: Mutex::new(Vec::new()),
+                calls: CallLog::new(Vec::new()),
                 file_pages: None,
                 file_list_response: None,
                 moved: false,
                 failure: false,
+                older: false,
             }
         }
     }
@@ -471,16 +577,15 @@ mod tests {
             assert_eq!(cap, MAX_DIFF_BYTES);
             let mut calls = self.calls.lock().unwrap();
             calls.push(args.to_vec());
-            if args.iter().any(|arg| arg == "--slurp")
-                && args.iter().any(|arg| arg == "--jq" || arg == "--template")
-            {
+            if let Some(flag) = args.iter().find(|arg| {
+                arg.starts_with('-')
+                    && !matches!(arg.as_str(), "--repo" | "--json" | "--paginate" | "--jq")
+            }) {
                 return Ok((
                     GhCommandOutput {
                         success: false,
                         stdout: vec![],
-                        stderr:
-                            b"Error: the --slurp option is not supported with --jq or --template"
-                                .to_vec(),
+                        stderr: format!("unknown flag: {flag}").into_bytes(),
                     },
                     false,
                 ));
@@ -497,13 +602,46 @@ mod tests {
             }
             let bytes = match args[1].as_str() {
                 "view" => {
-                    assert_eq!(
-                        &args[args.len() - 2..],
-                        ["--json", "headRefOid,changedFiles,url"]
-                    );
+                    if args.last().is_some_and(|fields| fields == VIEW_FIELDS) {
+                        if self.older {
+                            return Ok((
+                                GhCommandOutput {
+                                    success: false,
+                                    stdout: vec![],
+                                    stderr:
+                                        b"Unknown JSON field: \"headRefOid\"\nAvailable fields:"
+                                            .to_vec(),
+                                },
+                                false,
+                            ));
+                        }
+                        let moved = self.moved
+                            && calls.iter().filter(|call| call.as_slice() == args).count() == 2;
+                        let sha = if moved {
+                            "abcdef0123456789abcdef0123456789abcdef01"
+                        } else {
+                            self.metadata["head"]["sha"].as_str().unwrap()
+                        };
+                        serde_json::to_vec(&serde_json::json!({
+                            "headRefOid": sha,
+                            "url": self.metadata["html_url"],
+                            "changedFiles": self.metadata["changed_files"],
+                        }))
+                        .unwrap()
+                    } else {
+                        assert_eq!(args, ["pr", "view", "42", "--json", "url"]);
+                        serde_json::to_vec(&serde_json::json!({"url": self.metadata["html_url"]}))
+                            .unwrap()
+                    }
+                }
+                "repos/owner/repo/pulls/42" => {
+                    assert_eq!(args, ["api", "repos/owner/repo/pulls/42"]);
                     let mut metadata = self.metadata.clone();
-                    if self.moved && calls.len() == 4 {
-                        metadata["headRefOid"] =
+                    metadata.as_object_mut().unwrap().remove("files");
+                    if self.moved
+                        && calls.iter().filter(|call| call.as_slice() == args).count() == 2
+                    {
+                        metadata["head"]["sha"] =
                             Value::String("abcdef0123456789abcdef0123456789abcdef01".to_string());
                     }
                     serde_json::to_vec(&metadata).unwrap()
@@ -564,6 +702,83 @@ mod tests {
     }
 
     #[test]
+    fn older_gh_reads_and_rechecks_rest_metadata_for_both_diff_forms() {
+        for (link, view_calls) in [("pr://42/diff", 1), ("pr://owner/repo/42/diff", 0)] {
+            let mut runner = FixtureRunner::recorded();
+            runner.older = true;
+            let request = GithubFetchRequest {
+                resource: parse_resource(link).unwrap(),
+                working_directory: "fixture-checkout".into(),
+            };
+            let diff = fetch_diff_with(&runner, &request, &Mutex::new(None)).unwrap();
+            assert!(diff.header.ends_with("head 0123456"));
+            let calls = runner.calls.lock().unwrap();
+            assert_eq!(calls.len(), 5 + view_calls);
+            assert_eq!(calls[1 + view_calls], ["api", "repos/owner/repo/pulls/42"]);
+            assert_eq!(calls.last(), Some(&calls[1 + view_calls]));
+        }
+    }
+
+    #[test]
+    fn capable_gh_fetches_diff_metadata_in_one_call_and_rechecks_it() {
+        let runner = FixtureRunner::recorded();
+        let request = GithubFetchRequest {
+            resource: parse_resource("pr://42/diff").unwrap(),
+            working_directory: "fixture-checkout".into(),
+        };
+        fetch_diff(&runner, &request).unwrap();
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0], ["pr", "view", "42", "--json", VIEW_FIELDS]);
+        assert_eq!(calls[3], calls[0]);
+    }
+
+    #[test]
+    fn unsupported_fields_are_remembered_for_one_hour() {
+        let mut runner = FixtureRunner::recorded();
+        runner.older = true;
+        let request = GithubFetchRequest {
+            resource: parse_resource("pr://42/diff").unwrap(),
+            working_directory: "fixture-checkout".into(),
+        };
+        let last_unsupported = Mutex::new(None);
+        fetch_diff_with(&runner, &request, &last_unsupported).unwrap();
+        runner.calls.lock().unwrap().clear();
+        fetch_diff_with(&runner, &request, &last_unsupported).unwrap();
+        assert_eq!(
+            runner.calls.lock().unwrap()[0],
+            ["pr", "view", "42", "--json", "url"]
+        );
+        assert_eq!(runner.calls.lock().unwrap().len(), 5);
+
+        *last_unsupported.lock() = Some(Instant::now() - Duration::from_secs(3600));
+        runner.older = false;
+        runner.calls.lock().unwrap().clear();
+        fetch_diff_with(&runner, &request, &last_unsupported).unwrap();
+        assert_eq!(runner.calls.lock().unwrap().len(), 4);
+        assert_eq!(runner.calls.lock().unwrap()[0].last().unwrap(), VIEW_FIELDS);
+    }
+
+    #[test]
+    fn another_gh_failure_does_not_fall_back_to_rest() {
+        let mut runner = FixtureRunner::recorded();
+        runner.failure = true;
+        let request = GithubFetchRequest {
+            resource: parse_resource("pr://42/diff").unwrap(),
+            working_directory: "fixture-checkout".into(),
+        };
+        let last_unsupported = Mutex::new(None);
+        assert!(matches!(
+            fetch_diff_with(&runner, &request, &last_unsupported),
+            Err(GithubReadError::FetchFailed(_))
+        ));
+        assert!(last_unsupported.lock().is_none());
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].last().unwrap(), VIEW_FIELDS);
+    }
+
+    #[test]
     fn multi_page_file_list_preserves_renamed_paths() {
         let mut runner = FixtureRunner::recorded();
         let files = runner.metadata["files"].as_array().unwrap().clone();
@@ -577,7 +792,7 @@ mod tests {
     #[test]
     fn zero_file_pr_returns_an_empty_diff() {
         let mut runner = FixtureRunner::recorded();
-        runner.metadata["changedFiles"] = serde_json::json!(0);
+        runner.metadata["changed_files"] = serde_json::json!(0);
         runner.metadata["files"] = serde_json::json!([]);
         runner.file_list_response = Some(Vec::new());
         runner.patch = Vec::new();
@@ -660,7 +875,7 @@ mod tests {
                 .map(|i| serde_json::json!({"path": format!("file-{i}")}))
                 .collect(),
         );
-        runner.metadata["changedFiles"] = serde_json::json!(105);
+        runner.metadata["changed_files"] = serde_json::json!(105);
         let error = fetch(runner, "pr://42/diff/missing")
             .unwrap_err()
             .to_string();

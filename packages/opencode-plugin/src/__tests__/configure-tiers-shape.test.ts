@@ -6,7 +6,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { formatDroppedKeyWarnings } from "@cortexkit/aft-bridge";
 
-import { buildConfigTierConfigureParams } from "../config.js";
+import { createSharedPoolOptions } from "../bridge-bootstrap.js";
+import {
+  buildConfigTierConfigureParams,
+  loadAftConfig,
+  resolveBashConfig,
+  resolvedDisabledTools,
+  resolvedIndexes,
+} from "../config.js";
 import {
   __resetConfigureWarningQueuesForTests,
   enqueueConfigureWarningsForSession,
@@ -113,6 +120,66 @@ afterEach(() => {
 });
 
 describe("OpenCode configure config tiers cutover", () => {
+  test("the pool loads a different project tier for each bridge", () => {
+    const first = createFixture();
+    const second = createFixture();
+    process.env.HOME = first.home;
+    process.env.XDG_CONFIG_HOME = first.xdgConfigHome;
+    delete process.env.OPENCODE_CONFIG_DIR;
+    const userDoc = '{"bash":{"rewrite":true,"compress":true,"background":true}}';
+    const firstDoc = '{"indexes":{"callgraph":true}}';
+    const secondDoc = '{"indexes":{"callgraph":false},"bash":{"background":false}}';
+    writeFileSync(first.userConfigPath, userDoc);
+    writeFileSync(first.projectConfigPath, firstDoc);
+    writeFileSync(second.projectConfigPath, secondDoc);
+
+    const { projectConfigLoader } = createSharedPoolOptions({
+      pluginVersion: "0.0.0",
+      getPool: () => {
+        throw new Error("must not start the pool");
+      },
+      isProjectEnabled: () => true,
+      notifyForRoot: () => {},
+    });
+    const user = { tier: "user", source: resolve(first.userConfigPath), doc: userDoc };
+    expect(projectConfigLoader?.(first.projectDirectory)).toEqual({
+      cortexkit_user_config_path: user.source,
+      config: [user, { tier: "project", source: resolve(first.projectConfigPath), doc: firstDoc }],
+    });
+    expect(projectConfigLoader?.(second.projectDirectory)).toEqual({
+      cortexkit_user_config_path: user.source,
+      config: [
+        user,
+        { tier: "project", source: resolve(second.projectConfigPath), doc: secondDoc },
+      ],
+    });
+    const firstConfig = loadAftConfig(first.projectDirectory);
+    const secondConfig = loadAftConfig(second.projectDirectory);
+    expect(resolvedIndexes(firstConfig)).toEqual({
+      callgraph: true,
+      semantic: true,
+      trigram: true,
+    });
+    expect(resolvedIndexes(secondConfig)).toEqual({
+      callgraph: false,
+      semantic: true,
+      trigram: true,
+    });
+    expect(resolveBashConfig(secondConfig)).toMatchObject({
+      rewrite: true,
+      compress: true,
+      background: false,
+    });
+  });
+
+  test("registration requires a resolved disable list, including an explicit empty list", () => {
+    expect(resolvedDisabledTools({ disabled_tools: ["aft_callgraph"] })).toEqual(["aft_callgraph"]);
+    expect(resolvedDisabledTools({ disabled_tools: [] })).toEqual([]);
+    expect(() => resolvedDisabledTools({})).toThrow(
+      "invalid_resolved_config:missing:disabled_tools",
+    );
+  });
+
   test("sends raw config tiers plus process-state keys and no resolved core-domain flat params", () => {
     const fixture = createFixture();
     process.env.HOME = fixture.home;

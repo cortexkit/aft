@@ -464,7 +464,7 @@ async fn live_vault_decline_and_expiry_answer_403_without_sending_or_retrying() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_vault_injected_ten_minute_deadline_answers_403_locally() {
+async fn a_request_waits_ten_minutes_and_its_card_stays_open_after_that() {
     let daemon = FakeClaustrum::start();
     daemon.state.lock().unwrap().record = Some(record("authorization_bearer"));
     let phone = PhoneGuard::install();
@@ -494,7 +494,7 @@ async fn live_vault_injected_ten_minute_deadline_answers_403_locally() {
     assert_eq!(reply["status"], 403);
     assert_eq!(
         reply["body"],
-        "AFT's secret proxy refused the request: test (localhost). No answer to the approval arrived in time."
+        "AFT's secret proxy refused the request: test (localhost). The approval hasn't been answered yet."
     );
     assert!(server.seen.lock().is_empty());
     assert!(proxy.approval_status().is_empty());
@@ -502,6 +502,11 @@ async fn live_vault_injected_ten_minute_deadline_answers_403_locally() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("reason=approval_pending_at_deadline"));
     assert!(lines[0].contains(&format!("request_id={:?}", card.request_id)));
+    assert!(phone.phone.state.lock().unwrap().withdrawn.is_empty());
+    assert_eq!(
+        proxy.saved_key_lines(),
+        ["The saved key `test` wasn't filled in for localhost: the person hasn't answered the card yet. The request wasn't sent. Once they allow it, run the command again."]
+    );
     phone.phone.close();
 }
 
@@ -1339,7 +1344,7 @@ async fn live_vault_negotiated_h2_client_holds_then_returns_clean_responses() {
         (
             "echo-request",
             None,
-            "AFT's secret proxy refused the request: test (localhost). No answer to the approval arrived in time.",
+            "AFT's secret proxy refused the request: test (localhost). The approval hasn't been answered yet.",
         ),
     ] {
         let daemon = FakeClaustrum::start();

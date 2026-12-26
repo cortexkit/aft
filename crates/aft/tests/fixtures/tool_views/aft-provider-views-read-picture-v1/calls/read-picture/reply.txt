@@ -1,0 +1,1 @@
+Read image attachment (image/png, 4×3, 107 bytes).

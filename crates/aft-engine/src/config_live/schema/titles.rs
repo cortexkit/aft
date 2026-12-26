@@ -56,7 +56,7 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "backup.max_depth" => Some("Undo steps per file"),
         "backup.max_file_size" => Some("Maximum file size (bytes)"),
         "github" => Some("GitHub"),
-        "github.shim" => Some("Managed gh command"),
+        "github.shim" => Some("GitHub bots"),
         "github.read" => Some("Read issues and pull requests"),
         "github.write" => Some("Post and edit comments"),
         "gh_shim" => Some("Managed gh program"),

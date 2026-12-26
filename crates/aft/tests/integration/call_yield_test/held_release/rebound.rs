@@ -162,6 +162,49 @@ fn held_release_after_the_scope_moved_is_accepted_and_its_notice_arrives() {
 }
 
 #[test]
+fn withdraw_after_the_scope_moved_stops_the_task() {
+    run(async {
+        let dirs = dirs();
+        let root = dirs.project.path().to_path_buf();
+        let mut daemon = start_daemon(dirs.conn.path()).await;
+        daemon.scope.live_epoch.store(OLD, Ordering::SeqCst);
+        let aft = spawn_aft(&dirs);
+        let mut stream = accept(&mut daemon, &[subc_protocol::scope::SCOPE_DESCRIBE_OP]).await;
+        let mut inbox = Inbox::default();
+        bind_at(&mut stream, &root, 1, OLD, &YIELD_CONSUMER).await;
+        wait_for_ledger(&mut stream, &mut inbox, 1, 900).await;
+        let (key, release, pid, _) =
+            hold_bash_task(&mut stream, &mut inbox, &root, "moved-withdraw").await;
+        let _release = crate::helpers::ReleaseOnDrop::new(release);
+
+        move_scope(&daemon, &mut stream, &root).await;
+        assert!(alive(pid), "moving the scope must not stop the command");
+        request(
+            &mut stream,
+            2,
+            300,
+            json!({"name":"tool.withdraw", "arguments":{"call_key":key}}),
+        )
+        .await;
+        let withdrawn =
+            reply_answering_describes(&mut stream, &mut inbox, 2, 300, &[&head_at(NEW)]).await;
+        assert_eq!(
+            answer(&withdrawn)["answer"],
+            "already_started",
+            "{}",
+            body(&withdrawn)
+        );
+        let until = Instant::now() + Duration::from_secs(15);
+        while alive(pid) {
+            assert!(Instant::now() < until, "the withdrawn command still runs");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_no_more_notices(&mut daemon, &mut stream, &mut inbox, NEW).await;
+        stop_aft(&mut stream, aft).await;
+    });
+}
+
+#[test]
 fn background_completion_arrives_after_the_scope_moved() {
     run(async {
         let dirs = dirs();

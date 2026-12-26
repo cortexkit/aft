@@ -49,10 +49,21 @@ pub(super) fn resolve_file_or_url(
             // to the same cache, deadline, and authorization checks. Do not
             // inspect that document for another HTML redirect.
             let path = resolve_with_fetch(req, ctx, &target, fetch_url_to_cache)?;
+            record_document(&path);
             return Ok((path, Some(target)));
         }
     }
+    if is_http_url(file) {
+        record_document(&path);
+    }
     Ok((path, None))
+}
+
+/// The document lies in AFT's own storage, which no path check opens.
+fn record_document(path: &Path) {
+    if let Some(call) = crate::context::confinement::judged_call() {
+        call.record_own(path);
+    }
 }
 
 /// Trusted configuration sets the private-network ceiling; a request can

@@ -78,10 +78,13 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
 
     // Task ownership is immutable. Check it before registration can mark the
     // owner's delivery session live or consume its watch quota.
-    let registration = if ctx
-        .bash_background()
-        .observed_status(&params.task_id, req.session(), 0)
-        .is_some()
+    let known = || {
+        ctx.bash_background()
+            .observed_status(&params.task_id, req.session(), 0)
+            .is_some()
+    };
+    let registration = if known()
+        || (super::unscanned_task::recover(ctx, req.session(), &params.task_id) && known())
     {
         ctx.bash_background().register_watch_delivery(
             params.task_id.clone(),

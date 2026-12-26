@@ -6,8 +6,8 @@
 // doesn't have. A tool is registered unless it is in `disabled_tools`.
 // ---------------------------------------------------------------------------
 
+import { hashlineTagSourceSentence } from "@cortexkit/aft-bridge";
 import { type AftConfig, resolveBashConfig } from "./config.js";
-import { hashlineTagSourceSentence } from "./hashline-tag-sources.js";
 
 export interface WorkflowHintsOpts {
   /** `bash.background` — gates background-bash paragraph. */

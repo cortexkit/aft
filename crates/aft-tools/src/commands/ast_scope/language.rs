@@ -5,7 +5,7 @@ use ast_grep_core::tree_sitter::{LanguageExt, StrDoc};
 use ast_grep_core::{AstGrep, Pattern};
 
 use crate::ast_grep_lang::systemverilog::{HdlDocument, SystemVerilogLang};
-use crate::ast_grep_lang::AstGrepLang;
+use crate::ast_grep_lang::AstGrepLang::{self, *};
 use crate::context::AppContext;
 use crate::error::AftError;
 use crate::protocol::Response;
@@ -13,9 +13,58 @@ use crate::protocol::Response;
 const HDL: &str = "systemverilog";
 const PATTERN_PATH: &str = "<SystemVerilog pattern>.sv";
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AstLanguage {
     Linked(AstGrepLang),
     SystemVerilog,
+}
+
+use AstLanguage::{Linked, SystemVerilog as Downloaded};
+
+// Canonical tool names only; the command dispatch also accepts aliases.
+const AST_LANGUAGES: &[(&str, AstLanguage)] = &[
+    ("typescript", Linked(TypeScript)),
+    ("tsx", Linked(Tsx)),
+    ("javascript", Linked(JavaScript)),
+    ("python", Linked(Python)),
+    ("rust", Linked(Rust)),
+    ("go", Linked(Go)),
+    ("c", Linked(C)),
+    ("cpp", Linked(Cpp)),
+    ("cuda", Linked(Cuda)),
+    ("metal", Linked(Metal)),
+    ("zig", Linked(Zig)),
+    ("csharp", Linked(CSharp)),
+    ("solidity", Linked(Solidity)),
+    ("scss", Linked(Scss)),
+    ("vue", Linked(Vue)),
+    ("json", Linked(Json)),
+    ("java", Linked(Java)),
+    ("ruby", Linked(Ruby)),
+    ("kotlin", Linked(Kotlin)),
+    ("swift", Linked(Swift)),
+    ("php", Linked(Php)),
+    ("lua", Linked(Lua)),
+    ("perl", Linked(Perl)),
+    ("pascal", Linked(Pascal)),
+    ("r", Linked(R)),
+    ("groovy", Linked(Groovy)),
+    ("objc", Linked(ObjC)),
+    ("nix", Linked(Nix)),
+    ("systemverilog", Downloaded),
+];
+
+pub(crate) fn unsupported_language(id: &str, command: &str, name: &str) -> Response {
+    let supported = AST_LANGUAGES
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Response::error(
+        id,
+        "invalid_request",
+        format!("{command}: unsupported language '{name}'. Supported: {supported}"),
+    )
 }
 
 pub(crate) enum AstDocument {
@@ -141,4 +190,34 @@ pub(crate) fn hdl_gap(path: &Path, error: &AftError) -> serde_json::Value {
 
 pub(crate) fn hdl_timeout_gap(path: &Path) -> serde_json::Value {
     serde_json::json!({"file":path.display().to_string(),"reason":"analysis_timeout","code":"analysis_timeout","message":"SystemVerilog AST analysis exceeded the work deadline."})
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn ast_inventory_lists_each_dispatch_language_once() {
+        let mut names = BTreeSet::new();
+        for (name, expected) in AST_LANGUAGES {
+            assert!(names.insert(name), "duplicate AST language name {name}");
+            assert_eq!(
+                AstLanguage::from_str(name).as_ref(),
+                Some(expected),
+                "{name}"
+            );
+        }
+        for lang in AstGrepLang::ALL {
+            assert_eq!(
+                AST_LANGUAGES
+                    .iter()
+                    .filter(|(_, variant)| variant.linked() == Some(lang))
+                    .count(),
+                1,
+                "the Rust inventory must name {lang:?} exactly once"
+            );
+        }
+    }
 }

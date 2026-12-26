@@ -2,14 +2,14 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AftConfigSchema, loadAftConfig, resolveProjectOverridesForConfigure } from "../config";
+import { AftConfigSchema, loadAftConfig } from "../config";
 
-test("privacy disclaim is boolean and reaches configure without changing the default", () => {
+test("privacy disclaim is an optional boolean", () => {
   expect(AftConfigSchema.safeParse({ bash: { disclaim_privacy: "true" } }).success).toBe(false);
-  expect(resolveProjectOverridesForConfigure({ disabled_tools: [] }).bash).toBeUndefined();
+  expect(AftConfigSchema.parse({}).bash).toBeUndefined();
   for (const disclaim_privacy of [false, true]) {
     const config = AftConfigSchema.parse({ disabled_tools: [], bash: { disclaim_privacy } });
-    expect(resolveProjectOverridesForConfigure(config).bash).toEqual({ disclaim_privacy });
+    expect(config.bash).toEqual({ disclaim_privacy });
   }
 });
 
@@ -32,8 +32,7 @@ test("project privacy disclaim can tighten but cannot weaken user policy, even t
         writeFileSync(join(project, ".cortexkit/aft.jsonc"), JSON.stringify({ bash }));
         const merged = loadAftConfig(project);
         expect(
-          (resolveProjectOverridesForConfigure(merged).bash as { disclaim_privacy?: boolean })
-            ?.disclaim_privacy ?? false,
+          typeof merged.bash === "object" ? (merged.bash.disclaim_privacy ?? false) : false,
         ).toBe(user || (typeof bash === "object" && bash.disclaim_privacy));
       }
     }

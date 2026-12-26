@@ -51,6 +51,9 @@ pub enum AftError {
     NoUndoHistory {
         path: String,
     },
+    UndoMissingFolder {
+        path: String,
+    },
     AmbiguousMatch {
         pattern: String,
         count: usize,
@@ -95,6 +98,7 @@ impl AftError {
             AftError::InvalidRequest { .. } => "invalid_request",
             AftError::CheckpointNotFound { .. } => "checkpoint_not_found",
             AftError::NoUndoHistory { .. } => "no_undo_history",
+            AftError::UndoMissingFolder { .. } => "undo_missing_folder",
             AftError::AmbiguousMatch { .. } => "ambiguous_match",
             AftError::ScopeNotFound { .. } => "scope_not_found",
             AftError::MemberNotFound { .. } => "member_not_found",
@@ -183,6 +187,10 @@ impl fmt::Display for AftError {
             AftError::NoUndoHistory { path } => {
                 write!(f, "no undo history for: {}", path)
             }
+            AftError::UndoMissingFolder { path } => write!(
+                f,
+                "Undo stopped: {path} and its folder are gone, so the file was probably moved or renamed. Nothing was changed."
+            ),
             AftError::AmbiguousMatch { pattern, count } => {
                 write!(
                     f,

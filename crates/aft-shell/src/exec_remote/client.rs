@@ -1,5 +1,6 @@
 use super::{types::*, *};
 use aft_base::protocol::catalog_presence::{advertises, is_present, CatalogPresence};
+use aft_base::protocol::module_list::{listed_module, Listing, ModuleList};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -96,6 +97,7 @@ pub(crate) struct RunDiagnostics<'a> {
 #[derive(Clone)]
 pub struct ExecRemoteClient {
     consumer: Arc<SubcConsumer>,
+    modules: Arc<ModuleList>,
     identity: BindIdentity,
     route: Arc<SharedRoute>,
     /// This job's place, if the connection serves other jobs too.
@@ -136,16 +138,43 @@ impl StreamRequest<'_> {
 
 impl OpenedRoute {
     async fn open(
+        consumer: &Arc<SubcConsumer>,
+        modules: &ModuleList,
+        identity: BindIdentity,
+        deadline: Option<Deadline>,
+    ) -> Result<Self, CallError> {
+        // The list that the process's catalog watch keeps costs no request. It
+        // can be a moment behind, so a failure counts only once the daemon
+        // confirmed that list.
+        if let Some(watched) = modules.watched() {
+            let opened = Self::open_listed(consumer, &watched, identity.clone(), deadline).await;
+            if opened.is_ok() {
+                return opened;
+            }
+            let Ok(listing) = modules.current(consumer).await else {
+                return opened;
+            };
+            if listing.generation == watched.generation {
+                return opened;
+            }
+            return Self::open_listed(consumer, &listing, identity, deadline).await;
+        }
+        let listing = modules.current(consumer).await?;
+        Self::open_listed(consumer, &listing, identity, deadline).await
+    }
+
+    async fn open_listed(
         consumer: &SubcConsumer,
+        listing: &Listing,
         identity: BindIdentity,
         deadline: Option<Deadline>,
     ) -> Result<Self, CallError> {
         let catalog_epoch = consumer.current_epoch();
-        let catalog = consumer.catalog_list().await?;
-        let mut claimants: Vec<_> = catalog
+        let mut claimants: Vec<_> = listing
             .modules
-            .into_iter()
+            .iter()
             .filter(|entry| advertises(entry, CAPABILITY))
+            .cloned()
             .collect();
         let module_id = match claimants.as_slice() {
             [] => {
@@ -165,9 +194,7 @@ impl OpenedRoute {
             }
         };
         let mut presence = CatalogPresence::default();
-        if consumer.current_epoch() == catalog_epoch {
-            presence.update(&mut claimants);
-        }
+        presence.update(&mut claimants);
         let mut options = CallOptions::default();
         if let Some(deadline) = deadline {
             options.timeout = deadline.saturating_duration_since(Deadline::now());
@@ -218,7 +245,8 @@ impl ExecRemoteClient {
         )
         .await
         .map_err(Error::Connection)?;
-        Self::from_consumer(Arc::new(consumer), identity).await
+        let modules = ModuleList::of(connection_file);
+        Self::from_consumer(Arc::new(consumer), modules, identity).await
     }
 
     /// Like [`Self::connect`], on a connection that serves other jobs too. Only
@@ -230,7 +258,8 @@ impl ExecRemoteClient {
         let (place, consumer) = connections::place(connection_file)
             .await
             .map_err(Error::Connection)?;
-        match Self::from_consumer(consumer, identity).await {
+        let modules = ModuleList::of(connection_file);
+        match Self::from_consumer(consumer, modules, identity).await {
             Ok(client) => Ok(Self {
                 _place: Some(Arc::new(place)),
                 ..client
@@ -244,15 +273,17 @@ impl ExecRemoteClient {
     }
 
     /// Reuse AFT's existing authenticated connection and daemon route machinery.
-    pub async fn from_consumer(
+    async fn from_consumer(
         consumer: Arc<SubcConsumer>,
+        modules: Arc<ModuleList>,
         identity: BindIdentity,
     ) -> Result<Self, Error> {
-        let route = OpenedRoute::open(&consumer, identity.clone(), None)
+        let route = OpenedRoute::open(&consumer, &modules, identity.clone(), None)
             .await
             .map_err(Error::Transport)?;
         Ok(Self {
             consumer,
+            modules,
             identity,
             route: Arc::new(SharedRoute {
                 current: RwLock::new(Arc::new(route)),
@@ -278,7 +309,13 @@ impl ExecRemoteClient {
         }
         let mut delay = Duration::from_millis(25);
         let opened = loop {
-            match OpenedRoute::open(&self.consumer, self.identity.clone(), deadline).await {
+            let opening = OpenedRoute::open(
+                &self.consumer,
+                &self.modules,
+                self.identity.clone(),
+                deadline,
+            );
+            match opening.await {
                 Ok(opened) => break Arc::new(opened),
                 // The catalog may briefly have no provider while ck-motor
                 // registers again. Once listed, the SDK's route.open handles
@@ -466,8 +503,8 @@ impl ExecRemoteClient {
         if let Some(provided) = route.provided.get() {
             return Ok(Arc::clone(provided));
         }
-        let mut catalog = match self.consumer.catalog_list().await {
-            Ok(catalog) => catalog,
+        let listed_entry = match listed_module(&self.consumer, &route.module_id).await {
+            Ok(entry) => entry,
             Err(error) => {
                 *presence = CatalogPresence::default();
                 return Err(error);
@@ -476,13 +513,10 @@ impl ExecRemoteClient {
         if self.consumer.current_epoch() != route.catalog_epoch {
             *presence = CatalogPresence::default();
         }
-        catalog
-            .modules
-            .retain(|entry| entry.module_id == route.module_id);
-        presence.update(&mut catalog.modules);
+        let mut entries = Vec::from_iter(listed_entry);
+        presence.update(&mut entries);
         let mut listed = false;
-        let provided: Arc<[String]> = catalog
-            .modules
+        let provided: Arc<[String]> = entries
             .iter()
             .filter(|module| is_present(module))
             .inspect(|_| listed = true)

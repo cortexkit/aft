@@ -408,6 +408,9 @@ fn collect_diagnostics_category(
         None => (None, true, None),
     };
     let accepts = |key: &ServerKey| keys.is_none_or(|keys| keys.contains(key));
+    // Without the right to a server's start, the caller only reads what is
+    // stored: no file is opened in a server and no compiler lookup runs.
+    let stored_only = crate::lsp::server_start::refused();
     // A scoped request reports on the servers of its own files only, so a
     // server started earlier for another part of the project cannot add its
     // notes or failures to this answer.
@@ -561,7 +564,7 @@ fn collect_diagnostics_category(
     } else {
         Vec::new()
     };
-    let mut sweep = match (&scoped, sweep_deadline) {
+    let mut sweep = match (&scoped, sweep_deadline.filter(|_| !stored_only)) {
         (Some((candidates, _, _)), Some(deadline)) if !applicability_is_empty => {
             Some(sweep_scoped_files_in_pass(
                 ctx,
@@ -3020,6 +3023,7 @@ mod payload_count_tests {
                 env: Default::default(),
                 options: None,
                 launch_env: None,
+                sandbox: None,
                 validation_gate: Some((entered, proceed)),
             },
         );

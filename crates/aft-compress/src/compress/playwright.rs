@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 use crate::compress::generic::{dedup_consecutive, middle_truncate, strip_ansi, GenericCompressor};
+use crate::compress::json_shape::Key;
 use crate::compress::{CompressionResult, Compressor, OutputProbe};
 
 const MAX_LINES: usize = 400;
@@ -24,16 +25,11 @@ impl Compressor for PlaywrightCompressor {
 
     fn compress_with_exit_code(
         &self,
-        _command: &str,
+        command: &str,
         output: &str,
         exit_code: Option<i64>,
     ) -> CompressionResult {
-        let compressed = compress_playwright(output);
-        if matches!(exit_code, Some(code) if code != 0) && is_success_summary(&compressed) {
-            GenericCompressor::compress_output(output).into()
-        } else {
-            compressed
-        }
+        self.compress_with_output_probe(command, &OutputProbe::new(output), exit_code)
     }
 
     fn matches_output(&self, output: &str) -> bool {
@@ -49,7 +45,31 @@ impl Compressor for PlaywrightCompressor {
             .lines()
             .any(|line| is_playwright_running_signature(line.trim_start()))
             || (output.trim_start().starts_with('{')
-                && probe.json().is_some_and(looks_like_playwright_json_value))
+                && probe
+                    .json_shape()
+                    .is_some_and(|shape| shape.has(&[Key::Stats, Key::Suites])))
+    }
+
+    fn compress_with_output_probe(
+        &self,
+        _command: &str,
+        probe: &OutputProbe<'_>,
+        exit_code: Option<i64>,
+    ) -> CompressionResult {
+        let compressed = compress_playwright_probed(probe);
+        if matches!(exit_code, Some(code) if code != 0) && is_success_summary(&compressed) {
+            GenericCompressor::compress_output(probe.output()).into()
+        } else {
+            compressed
+        }
+    }
+
+    fn compress_output_probe_match(
+        &self,
+        probe: &OutputProbe<'_>,
+        exit_code: Option<i64>,
+    ) -> CompressionResult {
+        self.compress_with_output_probe("", probe, exit_code)
     }
 }
 
@@ -64,9 +84,7 @@ fn looks_like_playwright_json_output(output: &str) -> bool {
     if !trimmed.starts_with('{') {
         return false;
     }
-    serde_json::from_str::<Value>(trimmed)
-        .ok()
-        .is_some_and(|value| looks_like_playwright_json_value(&value))
+    super::parse_json_tree(trimmed).is_some_and(|value| looks_like_playwright_json_value(&value))
 }
 
 fn looks_like_playwright_json_value(value: &Value) -> bool {
@@ -99,10 +117,15 @@ fn is_playwright_running_signature(trimmed: &str) -> bool {
     matches!(parts.next(), Some("worker" | "workers"))
 }
 
+#[cfg(test)]
 fn compress_playwright(output: &str) -> CompressionResult {
-    let trimmed = output.trim_start();
-    if trimmed.starts_with('{') {
-        if let Some(compressed) = compress_json(trimmed) {
+    compress_playwright_probed(&OutputProbe::new(output))
+}
+
+fn compress_playwright_probed(probe: &OutputProbe<'_>) -> CompressionResult {
+    let output = probe.output();
+    if output.trim_start().starts_with('{') {
+        if let Some(compressed) = probe.json().and_then(compress_json) {
             return finish(&compressed);
         }
         return GenericCompressor::compress_output(output).into();
@@ -125,8 +148,7 @@ fn command_tokens(command: &str) -> impl Iterator<Item = String> + '_ {
         })
 }
 
-fn compress_json(input: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(input).ok()?;
+fn compress_json(value: &Value) -> Option<String> {
     let stats = value.get("stats");
     let passed = stats
         .and_then(|stats| number_field(stats, "expected"))
@@ -140,7 +162,7 @@ fn compress_json(input: &str) -> Option<String> {
             .unwrap_or(0)
     });
     let total = passed + failed + flaky + skipped;
-    let failures = json_failures(&value);
+    let failures = json_failures(value);
 
     let mut summary = format!("{total} tests: {passed} passed, {failed} failed");
     for (count, label) in [(flaky, "flaky"), (skipped, "skipped")] {

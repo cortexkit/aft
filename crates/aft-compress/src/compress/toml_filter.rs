@@ -743,9 +743,35 @@ fn truncate_line(line: &str, line_max: usize) -> Option<String> {
         .take(keep_each_side)
         .last()
         .map_or(line.len(), |(at, _)| at);
+    let head =
+        aft_base::text_boundary::preserve_token_boundaries(line.as_bytes(), 0..head, line_max).end;
+    let tail = aft_base::text_boundary::preserve_token_boundaries(
+        line.as_bytes(),
+        tail..line.len(),
+        line_max,
+    )
+    .start;
     let marker = truncated_marker(tail.checked_sub(head)?);
     (head + marker.len() + line.len() - tail < line.len())
         .then(|| format!("{}{marker}{}", &line[..head], &line[tail..]))
+}
+
+#[cfg(test)]
+#[test]
+fn token_boundaries_protect_both_toml_filter_edges() {
+    let token = "Az-012345_6789+/=BCDef";
+    let line = format!(
+        "head {}{token}{}{token}{} tail",
+        " ".repeat(34),
+        " ".repeat(200),
+        " ".repeat(34)
+    );
+    let shown = truncate_line(&line, 128).unwrap();
+    assert!(shown.starts_with("head "));
+    assert!(shown.ends_with(" tail"));
+    for piece in token.as_bytes().windows(8) {
+        assert!(!shown.as_bytes().windows(8).any(|bytes| bytes == piece));
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

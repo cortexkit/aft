@@ -767,6 +767,7 @@ pub fn child_output(
             stderr: &err,
             exit: null.as_raw_fd(),
             failure: null.as_raw_fd(),
+            channel: None,
         },
     )
     .ok_or("spawn: posix_spawn backend unavailable (fork refused)")?

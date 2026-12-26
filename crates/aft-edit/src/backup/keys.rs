@@ -27,6 +27,19 @@ pub(super) fn canonicalize_key(path: &Path) -> PathBuf {
     }
 }
 
+/// `path` with the name that its file has on disk. macOS and Windows also find
+/// a file by its name in another case, macOS by the same letters composed
+/// differently, and Windows by a short name. The saved versions are kept under
+/// the name on disk, and an undo must not give the file another one.
+pub fn path_on_disk(path: &Path) -> PathBuf {
+    let key = canonicalize_key(path);
+    if key.file_name() == path.file_name() {
+        path.to_path_buf()
+    } else {
+        key
+    }
+}
+
 fn canonicalize_parent_join_leaf(path: &Path) -> PathBuf {
     let Some(parent) = path.parent() else {
         return normalize_absolute_key(path);

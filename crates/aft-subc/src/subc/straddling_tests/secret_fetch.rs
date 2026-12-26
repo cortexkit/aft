@@ -289,7 +289,7 @@ fn a_placeholder_that_gets_no_key_is_never_sent_and_the_call_says_why() {
             format!("https://api.secret.test/doc.md?key={PLACEHOLDER}"),
             other_destination,
             1,
-            "The saved key `test` wasn't filled in for api.secret.test: the key isn't allowed for this site. The request wasn't sent. Ask the person to add the site to the key.".into(),
+            "The saved key `test` wasn't filled in for api.secret.test: the key isn't allowed for this site. The request wasn't sent. Ask the person to save the key for this site too, under another name.".into(),
         ),
         (
             format!("http://api.secret.test/doc.md?key={PLACEHOLDER}"),

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::callgraph_store::join::dispatch::Protected;
 use crate::callgraph_store::join::{BlobRefKind, ParseBlob, ResolutionStatus};
 use crate::callgraph_store::{MACRO_BODY_CALL_REF_KIND, PROVENANCE_TREESITTER};
 use crate::data_layer::callgraph::FileResolution;
@@ -71,6 +72,8 @@ pub(crate) trait TargetNodes {
     fn scoped(&self, file: &str, symbol: &str) -> Option<String>;
     fn name(&self, file: &str, id: &str) -> Option<String>;
     fn is_constructor(&self, file: &str, id: &str) -> bool;
+    /// The file and symbol of every method `protected` stands for.
+    fn protected(&self, protected: &Protected) -> BTreeSet<(String, String)>;
 }
 
 /// Assembles one caller's rows with the same join and ordering as the
@@ -224,13 +227,9 @@ pub(crate) fn assemble(
             reference.target_file = None;
             reference.target_symbol = None;
         }
-        for (target_file, target_symbol) in &resolution.protected {
-            rows.unknown_live.insert((
-                path.to_owned(),
-                target_file.clone(),
-                target_symbol.clone(),
-                site.line,
-            ));
+        for (target_file, target_symbol) in targets.protected(&resolution.protected) {
+            rows.unknown_live
+                .insert((path.to_owned(), target_file, target_symbol, site.line));
         }
         let Some(caller) = site
             .caller

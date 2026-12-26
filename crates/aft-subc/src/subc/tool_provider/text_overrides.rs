@@ -196,13 +196,14 @@ impl Text {
     pub(super) fn replace_tool_text(
         &self,
         tools: &mut [CatalogTool],
-        served: &[String],
+        references: &mut OverrideReferences<'_>,
         legacy_name: impl Fn(&str) -> Option<&'static str>,
     ) {
         for tool in tools {
             if let Some(replacement) = self.tool(&tool.name, legacy_name(&tool.name)) {
                 if let Some(description) = &replacement.description {
-                    tool.description = Some(super::resolve_tool_references(description, served));
+                    references.observe(description);
+                    tool.description = Some(description.clone());
                 }
                 // Edit only the served schema. Keep schema_digest and the call
                 // pins based on it tied to the original admission schema.
@@ -210,7 +211,7 @@ impl Text {
                     &mut tool.input_schema,
                     "",
                     &replacement.parameters,
-                    served,
+                    references,
                 );
             }
         }
@@ -231,16 +232,14 @@ fn apply_parameter_overrides(
     schema: &mut Value,
     path: &str,
     replacements: &BTreeMap<String, Option<String>>,
-    served: &[String],
+    references: &mut OverrideReferences<'_>,
 ) {
     let Some(node) = schema.as_object_mut() else {
         return;
     };
     if let Some(Some(replacement)) = replacements.get(path) {
-        node.insert(
-            "description".into(),
-            json!(super::resolve_tool_references(replacement, served)),
-        );
+        references.observe(replacement);
+        node.insert("description".into(), json!(replacement));
     }
     let hides = |path: &str| replacements.get(path).is_some_and(Option::is_none);
     let mut removed = Vec::new();
@@ -251,7 +250,7 @@ fn apply_parameter_overrides(
                 removed.push(name.clone());
                 false
             } else {
-                apply_parameter_overrides(child, &child_path, replacements, served);
+                apply_parameter_overrides(child, &child_path, replacements, references);
                 true
             }
         });
@@ -268,13 +267,13 @@ fn apply_parameter_overrides(
         if hides(child_path.as_str()) {
             node.remove("items");
         } else {
-            apply_parameter_overrides(child, &child_path, replacements, served);
+            apply_parameter_overrides(child, &child_path, replacements, references);
         }
     }
     for keyword in ["anyOf", "oneOf", "allOf"] {
         if let Some(branches) = node.get_mut(keyword).and_then(Value::as_array_mut) {
             for branch in branches {
-                apply_parameter_overrides(branch, path, replacements, served);
+                apply_parameter_overrides(branch, path, replacements, references);
             }
         }
     }
@@ -315,23 +314,76 @@ impl Selection {
     pub(super) fn replace_guides(
         &self,
         guides: &mut BTreeMap<String, CapabilityGuide>,
-        served: &[String],
-    ) -> Result<(), ErrorBody> {
+        references: &mut OverrideReferences<'_>,
+    ) {
         for (id, guide) in guides {
             if let Some(replacement) = self.text.guides.get(id) {
-                let rendered = super::resolve_tool_references(replacement, served);
-                validate_guide_length(id, &rendered).map_err(|reason| {
-                    invalid_override(
-                        &self.name,
-                        format!("after resolving tool references, {reason}"),
-                    )
-                })?;
-                guide.guide = rendered;
+                references.observe(replacement);
+                guide.guide.clone_from(replacement);
                 guide.sections.clear();
             }
         }
-        Ok(())
     }
+}
+
+/// A warning never edits the person's text or prints it in the log.
+pub(super) struct OverrideReferences<'a> {
+    served: &'a [&'a str],
+    missing: BTreeSet<String>,
+}
+
+impl<'a> OverrideReferences<'a> {
+    pub(super) fn new(served: &'a [&'a str]) -> Self {
+        Self {
+            served,
+            missing: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn observe(&mut self, text: &str) {
+        self.missing.extend(
+            explicit_tool_names(text)
+                .filter(|name| !self.served.contains(name))
+                .map(str::to_owned),
+        );
+    }
+
+    pub(super) fn warn(self, selected: &Selection) {
+        if !self.missing.is_empty() {
+            log::warn!(
+                "catalog text override {:?} names unserved tools: {}",
+                selected.name,
+                self.missing.into_iter().collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
+}
+
+/// Detect explicit spellings and simple calls, not every ordinary use of verbs
+/// like "read" or "edit". This is diagnostic only; it does not interpret prose.
+pub(super) fn explicit_tool_names(text: &str) -> impl Iterator<Item = &str> {
+    let separator = |c: char| !(c.is_ascii_alphanumeric() || c == '_');
+    let mut start = 0;
+    text.split_inclusive(separator).filter_map(move |chunk| {
+        let before = &text[..start];
+        start += chunk.len();
+        let word = chunk.trim_end_matches(separator);
+        let after = &text[start - (chunk.len() - word.len())..];
+        let explicit = word.contains('_')
+            || after.starts_with('(')
+            || (before.ends_with('`') && after.starts_with('`'))
+            || after
+                .strip_prefix(' ')
+                .and_then(|tail| tail.split(separator).next())
+                == Some("tool")
+            || before
+                .split(separator)
+                .rfind(|word| !word.is_empty())
+                .is_some_and(|verb| {
+                    verb.eq_ignore_ascii_case("use") || verb.eq_ignore_ascii_case("call")
+                });
+        (explicit && crate::tool_gate::canonical_tool_name(word).is_some()).then_some(word)
+    })
 }
 
 fn valid_name(name: &str) -> bool {

@@ -196,7 +196,10 @@ fn subc_foreground_drain_preserves_route_harness_across_restart() {
         let watch = read_tool_response(&mut stream, 110, "terminal watch delivery").await;
         assert!(!tool_result_is_error(&watch), "{}", frame_body(&watch));
         assert_eq!(tool_response_json(&watch)["status"], "completed");
-        assert!(tool_response_json(&watch)["output_preview"].as_str().unwrap().contains("sentinel-stopped"));
+        assert!(
+            tool_response_json(&watch)["output_preview"].as_str().unwrap().contains("sentinel-stopped"),
+            "{}", frame_body(&watch)
+        );
         send_tool_call(&mut stream, ROUTE_CHANNEL, 111, "bash_drain_completions", json!({})).await;
         let after_watch = read_tool_response(&mut stream, 111, "watch acknowledged completion").await;
         assert!(tool_response_json(&after_watch)["bg_completions"].as_array().unwrap().is_empty(), "{}", frame_body(&after_watch));
@@ -944,12 +947,12 @@ fn drain_with_live_lsp_servers_and_writer(
         // reaped by the system right after, so allow that a moment.
         let deadline = Instant::now() + Duration::from_secs(30);
         for pid in children {
-            while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline
+            while aft_base::process::is_process_alive(pid) && Instant::now() < deadline
             {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert!(
-                !aft_inspect::process::is_process_alive(pid),
+                !aft_base::process::is_process_alive(pid),
                 "orphaned LSP pid {pid}"
             );
         }
@@ -1294,6 +1297,10 @@ impl ModuleProcess {
             .env_remove("AFT_DATA_HOME")
             .env_remove("SUBC_MODULE_ID")
             .env_remove("SUBC_LAUNCH_NONCE")
+            // A command with a secret in its environment shows no output preview
+            // after a restart, and some build servers set these for every job.
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr);

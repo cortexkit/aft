@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use super::include_tests_param;
 use crate::commands::callgraph_store_adapter::{
     ensure_symbol_resolves, note_callgraph_served, serialized_value, store_error_response,
     trace_to_symbol_candidates, trace_to_symbol_result,
@@ -214,14 +215,6 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             Err(error) => store_error_response(&req.id, "trace_to_symbol", error),
         }
     })
-}
-
-fn include_tests_param(req: &RawRequest) -> bool {
-    req.params
-        .get("includeTests")
-        .or_else(|| req.params.get("include_tests"))
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
 }
 
 fn resolve_request_path(project_root: Option<&Path>, file: &str) -> PathBuf {

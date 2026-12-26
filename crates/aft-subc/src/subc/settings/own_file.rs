@@ -12,6 +12,7 @@
 //! approval is on or its state is unknown, the file can hold a change that
 //! nobody has approved, so AFT starts with its standard settings.
 
+use super::super::health::summary::Reason;
 use super::*;
 use aft_base::settings_approval;
 use std::io::Read as _;
@@ -46,18 +47,33 @@ pub(super) enum Recovery {
 pub(super) struct OwnView {
     pub(super) view: ConfigView,
     /// What the health report says about the file.
-    pub(super) notice: String,
+    pub(super) notice: FileNotice,
 }
 
-/// Find settings to start with after the service refused `file`.
+#[derive(Clone)]
+pub(super) struct FileNotice {
+    pub(super) detail: String,
+    pub(super) reason: Reason,
+}
+
+impl FileNotice {
+    fn unread(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            reason: Reason::SettingsFileUnread,
+        }
+    }
+}
+
+/// Find settings to use after the service refused `file`. `approval` is whether
+/// settings approval is on, as far as the service said it.
 /// `rewrite` is false once the old names have been tried.
 pub(super) async fn recover(
-    control: &readiness::DaemonControl,
+    approval: Option<bool>,
     file: &str,
     schema: &Arc<Schema>,
     rewrite: bool,
 ) -> Recovery {
-    let approval = approval::is_on(control).await;
     let path = PathBuf::from(file);
     let schema = schema.clone();
     let recovered = tokio::task::spawn_blocking(move || {
@@ -88,7 +104,9 @@ pub(super) async fn recover(
                 vec![],
                 ConfigStatus::Unstamped,
             ),
-            notice: "AFT could not read its settings file and uses its standard settings.".into(),
+            notice: FileNotice::unread(
+                "AFT could not read its settings file and uses its standard settings.",
+            ),
         }))
     })
 }
@@ -100,7 +118,7 @@ pub(super) async fn usable(
     view: ConfigView,
     file: &str,
     schema: &Arc<Schema>,
-) -> (ConfigView, Option<String>) {
+) -> (ConfigView, Option<FileNotice>) {
     if view.status != ConfigStatus::Unstamped || resolve_user(&view).is_ok() {
         return (view, None);
     }
@@ -137,7 +155,14 @@ fn own_view(schema: &Schema, path: &Path) -> OwnView {
     let (view, left_out) = accepted_part(schema, value);
     OwnView {
         view,
-        notice: notice(&left_out),
+        notice: FileNotice {
+            detail: notice(&left_out),
+            reason: if left_out.iter().any(|entry| entry == "/") {
+                Reason::SettingsFileUnread
+            } else {
+                Reason::SettingsEntriesSkipped
+            },
+        },
     }
 }
 
@@ -180,7 +205,7 @@ fn standard(schema: &Schema, notice: &str) -> OwnView {
                 ConfigStatus::Unstamped,
             )
         }),
-        notice: notice.into(),
+        notice: FileNotice::unread(notice),
     }
 }
 

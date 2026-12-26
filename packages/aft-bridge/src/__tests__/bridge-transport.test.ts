@@ -491,7 +491,12 @@ process.stdin.on("data", (chunk) => {
       });
       expect(searchRequest?.handles_progress).toBe(true);
       expect(cancelRequest).not.toHaveProperty("handles_progress");
-      await bridge.send("bash", { command: "echo hello" }, { onProgress: () => {} });
+      const registration = { lease: "project-a", format: "hashline" };
+      await bridge.send(
+        "bash",
+        { command: "echo hello", edit_registration: registration },
+        { onProgress: () => {} },
+      );
       const nativeRequest = readFileSync(requestsPath, "utf8")
         .trim()
         .split("\n")
@@ -500,9 +505,11 @@ process.stdin.on("data", (chunk) => {
       expect(nativeRequest).toMatchObject({
         command: "bash",
         handles_progress: true,
+        edit_registration: registration,
         params: { command: "echo hello" },
       });
       expect(nativeRequest.params).not.toHaveProperty("handles_progress");
+      expect(nativeRequest.params).not.toHaveProperty("edit_registration");
     } finally {
       await bridge.shutdown();
     }

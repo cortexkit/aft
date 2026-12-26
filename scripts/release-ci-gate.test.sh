@@ -64,6 +64,11 @@ case "${1:-} ${2:-}" in
         [ -f "$STATE/protection.json" ] || { echo "HTTP 403: Resource not accessible by integration" >&2; exit 1; }
         answer "$STATE/protection.json"
         ;;
+      # scripts/lib/train_result.py: one fixture file per address, without a query.
+      repos/example/repo/*)
+        file="${2#repos/example/repo/}"
+        answer "$STATE/api-$(tr '/' '-' <<< "${file%%\?*}").json"
+        ;;
       *) echo "gh stub: unhandled api $2" >&2; exit 1 ;;
     esac
     ;;
@@ -282,6 +287,48 @@ write_jobs 111 \
   "Unit / Bash permission e2e (Windows)=success"
 gate "$LANDED"
 expect 1 "'E2E / E2E (Linux Docker)' missing from the run" "required job absent from the run is refused"
+
+# --- checks that main skipped because a train tested the same files ----------
+# main's tree equals the train's here. The comparison itself is tested in
+# scripts/lib/test_train_result.py.
+write_train() { # <run id> <"name=conclusion"> ...
+  local id="$1"
+  shift
+  printf '{"tree":{"sha":"same"}}\n' | tee "$STATE/api-git-commits-$LANDED.json" > "$STATE/api-git-commits-$OTHER_SHA.json"
+  jq -n --argjson id "$id" --arg sha "$OTHER_SHA" '{workflow_runs: [{id: $id, head_sha: $sha,
+    head_branch: "train/post1", event: "push", status: "completed", conclusion: "success",
+    path: ".github/workflows/tests.yml", head_repository: {full_name: "example/repo"},
+    updated_at: "2026-01-01T00:00:00Z", html_url: "https://github.com/example/repo/actions/runs/\($id)"}]}' \
+    > "$STATE/api-actions-workflows-tests.yml-runs.json"
+  write_jobs "$id" "$@"
+  mv "$STATE/jobs-$id.json" "$STATE/api-actions-runs-$id-jobs.json"
+}
+
+reset_state
+write_runs "$(run_json 130 "$LANDED" main push completed success 1)"
+write_jobs 130 \
+  "Unit / Unit tests (Linux)=success" \
+  "E2E / E2E (Linux Docker)=skipped" \
+  "Unit / Bash permission e2e (Windows)=skipped"
+write_train 131 "E2E / E2E (Linux Docker)=success" "Unit / Bash permission e2e (Windows)=success"
+gate "$LANDED"
+expect 0 "skipped 2 of 3 required checks; they succeeded on the same files in https://github.com/example/repo/actions/runs/131" \
+  "checks skipped on main count when the train passed them"
+
+# The run on main is green, but the train's own job was red (continue-on-error).
+write_train 131 "E2E / E2E (Linux Docker)=success" "Unit / Bash permission e2e (Windows)=failure"
+gate "$LANDED"
+expect 1 "2 required checks were skipped, and no green train run proves them for the same files" \
+  "skipped checks are refused when the train did not pass them"
+
+reset_state
+write_runs "$(run_json 132 "$LANDED" main push completed success 1)"
+write_jobs 132 \
+  "Unit / Unit tests (Linux)=success" \
+  "E2E / E2E (Linux Docker)=skipped" \
+  "Unit / Bash permission e2e (Windows)=success"
+gate "$LANDED"
+expect 1 "1 required checks were skipped" "skipped checks without a readable train run are refused"
 
 # --- sha not on main --------------------------------------------------------
 reset_state

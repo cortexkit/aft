@@ -166,6 +166,20 @@ impl Shell {
         script: &str,
         check_call_socket: bool,
     ) -> (BgTaskSnapshot, String) {
+        self.start_task(mode, script, check_call_socket, false, |_| {})
+            .finish()
+    }
+
+    /// Start `script`, in a terminal if `terminal` says so. `change` can alter the
+    /// launch that AFT has planned for it.
+    pub(super) fn start_task(
+        &self,
+        mode: SandboxMode,
+        script: &str,
+        check_call_socket: bool,
+        terminal: bool,
+        change: impl FnOnce(&mut SpawnPlan),
+    ) -> Task<'_> {
         // A distinct level on the other role makes a wrong selection observable.
         let other = if mode == SandboxMode::Off {
             SandboxMode::Standard
@@ -193,7 +207,7 @@ impl Shell {
             );
             // Use a disposable account home for profiles that prepare a home
             // canary. Linux Standard workers defer their marker to bubblewrap.
-            let plan = aft_github::worker_jail_canary::with_test_preparation_home(
+            let mut plan = aft_github::worker_jail_canary::with_test_preparation_home(
                 &self.account,
                 canary_reads,
                 || {
@@ -220,6 +234,7 @@ impl Shell {
                     self.worker
                 ),
             }
+            change(&mut plan);
             let temp_dir = match &plan {
                 SpawnPlan::Launcher { profile, .. } => Some(profile.temp_dir.clone()),
                 _ => None,
@@ -238,71 +253,121 @@ impl Shell {
                 script.push_str(&call.command());
                 call
             });
-            let id = registry
-                .spawn(
-                    plan,
-                    &script,
-                    SESSION.into(),
-                    self.project.clone(),
-                    env,
-                    HardKill::After(self.limit),
-                    None,
-                    self.storage.clone(),
-                    1,
-                    false,
-                    false,
-                    Some(self.project.clone()),
+            let (session, project) = (SESSION.to_owned(), self.project.clone());
+            let (limit, storage) = (HardKill::After(self.limit), self.storage.clone());
+            let root = Some(self.project.clone());
+            let id = if terminal {
+                registry.spawn_pty(
+                    plan, &script, session, project, env, limit, None, storage, 1, false, false,
+                    root, 24, 80,
                 )
-                .unwrap_or_else(|error| {
-                    panic!("worker={} {mode}: launch failed: {error}", self.worker)
-                });
-            let deadline = Instant::now() + self.limit + Duration::from_secs(5);
-            let snapshot = loop {
-                let snapshot = registry
-                    .status(&id, SESSION, Some(&self.project), Some(&self.storage), 0)
-                    .expect("observe acceptance task");
-                if snapshot.info.status.is_terminal() {
+            } else {
+                registry.spawn(
+                    plan, &script, session, project, env, limit, None, storage, 1, false, false,
+                    root,
+                )
+            }
+            .unwrap_or_else(|error| {
+                panic!("worker={} {mode}: launch failed: {error}", self.worker)
+            });
+            Task {
+                shell: self,
+                registry,
+                id,
+                mode,
+                terminal,
+                temp_dir,
+                call,
+            }
+        })
+    }
+}
+
+/// A command that has been started.
+pub(super) struct Task<'a> {
+    shell: &'a Shell,
+    registry: BgTaskRegistry,
+    id: String,
+    mode: SandboxMode,
+    terminal: bool,
+    pub(super) temp_dir: Option<PathBuf>,
+    call: Option<socket::Call>,
+}
+
+impl Task<'_> {
+    /// Stop the command as `bash_kill` does.
+    pub(super) fn stop(&self) -> BgTaskSnapshot {
+        self.registry.kill(&self.id, SESSION).unwrap()
+    }
+
+    pub(super) fn status(&self) -> BgTaskSnapshot {
+        self.registry
+            .status(
+                &self.id,
+                SESSION,
+                Some(&self.shell.project),
+                Some(&self.shell.storage),
+                0,
+            )
+            .expect("observe acceptance task")
+    }
+
+    /// The final state with everything the command printed, after the sandbox report.
+    pub(super) fn finish(self) -> (BgTaskSnapshot, String) {
+        let (mode, worker) = (self.mode, self.shell.worker);
+        let deadline = Instant::now() + self.shell.limit + Duration::from_secs(5);
+        let mut checked_by = None;
+        let snapshot = loop {
+            let snapshot = self.status();
+            if snapshot.info.status.is_terminal() {
+                // AFT looks for what a piped command has left behind only after its
+                // end. A state from before that has no list yet.
+                let checked_by =
+                    *checked_by.get_or_insert_with(|| Instant::now() + Duration::from_secs(10));
+                if self.terminal
+                    || snapshot.live_descendants.is_some()
+                    || Instant::now() >= checked_by
+                {
                     break snapshot;
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "native shell did not finish: {snapshot:?}"
-                );
                 std::thread::sleep(Duration::from_millis(15));
-            };
-            let stdout = snapshot
-                .output_path
-                .as_ref()
-                .map(fs::read_to_string)
-                .transpose()
-                .unwrap()
-                .unwrap_or_default();
-            let stderr = snapshot
-                .stderr_path
-                .as_ref()
-                .map(fs::read_to_string)
-                .transpose()
-                .unwrap()
-                .unwrap_or_default();
-            let transcript = format!("{stdout}\n{stderr}");
-            let refused = snapshot.sandbox_unavailable;
+                continue;
+            }
             assert!(
-                refused || !transcript.contains("sandbox-launch:"),
-                "the report reached the command's output: {transcript}"
+                Instant::now() < deadline,
+                "native shell did not finish: {snapshot:?}"
             );
-            let report =
-                temp_dir.map_or_else(String::new, |dir| launch_reports_for_test(Some(&dir)));
-            let transcript = format!("{report}{transcript}");
-            let role = if self.worker { "worker" } else { "head" };
-            for line in transcript.lines() {
-                if line.starts_with("PROBE ") || line.starts_with("sandbox-launch:") {
-                    eprintln!("{role} {mode}: {line}");
-                }
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let read = |path: &Option<String>| {
+            path.as_ref()
+                .map(|path| String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned())
+                .unwrap_or_default()
+        };
+        let transcript = format!(
+            "{}\n{}",
+            read(&snapshot.output_path),
+            read(&snapshot.stderr_path)
+        );
+        let refused = snapshot.sandbox_unavailable;
+        assert!(
+            refused || !transcript.contains("sandbox-launch:"),
+            "the report reached the command's output: {transcript}"
+        );
+        let report = self
+            .temp_dir
+            .as_ref()
+            .map_or_else(String::new, |dir| launch_reports_for_test(Some(dir)));
+        let transcript = format!("{report}{transcript}");
+        let role = if worker { "worker" } else { "head" };
+        for line in transcript.lines() {
+            if line.starts_with("PROBE ") || line.starts_with("sandbox-launch:") {
+                eprintln!("{role} {mode}: {line}");
             }
-            if let Some(call) = call.filter(|_| snapshot.exit_code == Some(0)) {
-                call.finish();
-            }
-            (snapshot, transcript)
-        })
+        }
+        if let Some(call) = self.call.filter(|_| snapshot.exit_code == Some(0)) {
+            call.finish();
+        }
+        (snapshot, transcript)
     }
 }

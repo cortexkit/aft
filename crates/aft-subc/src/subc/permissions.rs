@@ -617,12 +617,9 @@ pub(super) fn start_revoke_reader(
     let gate = app.grant_revoke_gate().clone();
     grant_revokes::start(connection.to_owned(), &gate, move |request| {
         let db = app.open_db(&path).map_err(|error| error.to_string())?;
-        apply_revoke(
-            &db,
-            &request.grant_id,
-            Some(request.requested_at_ms),
-            |grant| stop_revoked(&executor, &bash, grant),
-        )
+        apply_revoke(&db, &request.grant_id, request.requested_at_ms, |grant| {
+            stop_revoked(&executor, &bash, grant)
+        })
         .map(|(outcome, _)| outcome)
         .map_err(|error| error.message)
     })

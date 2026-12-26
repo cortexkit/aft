@@ -680,6 +680,32 @@ export function dropIgnoredCardCheck(map: JsonRecord): boolean {
   return found;
 }
 
+const CARD_CHECK_MOVED_DIGEST = noticeDigest({
+  kind: "config_key_dropped",
+  key: "approvals.card_check",
+  value: "tap_and_check",
+});
+
+/** Use one notice identity per file, even if several harness blocks set it. */
+export function cardCheckMovedNotice(configPath: string, config: unknown) {
+  if (!isRecord(config)) return null;
+  const harnesses = isRecord(config.harnesses) ? Object.values(config.harnesses) : [];
+  const choseCheck = [config, ...harnesses].some(
+    (block) =>
+      isRecord(block) &&
+      isRecord(block.approvals) &&
+      block.approvals.card_check === "tap_and_check",
+  );
+  return choseCheck
+    ? {
+        configPath,
+        digest: CARD_CHECK_MOVED_DIGEST,
+        message:
+          "The check that it's you before an approval is a setting of Approvals now. AFT no longer reads approvals.card_check.",
+      }
+    : null;
+}
+
 /**
  * Translate flat experimental aliases to nested settings and move the
  * `experimental.bash` block to top-level `bash`. Graduating a block that sets

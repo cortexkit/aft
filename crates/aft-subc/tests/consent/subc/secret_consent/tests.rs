@@ -1550,7 +1550,9 @@ struct HeldCardEndpoint {
     fail_withdraw: bool,
     scope_gone_on_withdraw: bool,
     idle_withdrawals: StdMutex<Vec<String>>,
-    fail_await: bool,
+    /// How many times the service can't be reached for an await.
+    fail_awaits: usize,
+    scope_gone_on_await: bool,
     pending_early: bool,
 }
 impl aft_subc::testing::consent::ConsentTransport for HeldCardEndpoint {
@@ -1569,16 +1571,20 @@ impl aft_subc::testing::consent::ConsentTransport for HeldCardEndpoint {
         let allow = self.allow_after > 0 && attempt + 1 >= self.allow_after;
         let fail_withdraw = self.fail_withdraw;
         let scope_gone_on_withdraw = self.scope_gone_on_withdraw;
-        let fail_await = self.fail_await;
+        let fail_await = attempt < self.fail_awaits;
+        let scope_gone_on_await = self.scope_gone_on_await;
         let pending_early = self.pending_early;
         Box::pin(async move {
             match call.method {
                 "consent.request" => Ok(serde_json::json!({"elicitation_id":"el_held"})),
                 "consent.await" => {
                     if fail_await {
-                        return Err(aft_subc::testing::consent::ConsentError::Unavailable(
-                            "offline".into(),
-                        ));
+                        use aft_subc::testing::consent::ConsentError;
+                        return Err(if scope_gone_on_await {
+                            ConsentError::ScopeGone("not live".into())
+                        } else {
+                            ConsentError::Unavailable("offline".into())
+                        });
                     }
                     if !pending_early {
                         tokio::time::sleep(Duration::from_millis(
@@ -1870,32 +1876,42 @@ async fn production_secret_card_cancellation_withdraws_once_on_its_original_scop
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_card_stays_open_while_the_approval_service_or_the_chat_cannot_be_reached() {
+    for scope_gone_on_await in [false, true] {
+        let endpoint = Arc::new(HeldCardEndpoint {
+            fail_awaits: 10,
+            scope_gone_on_await,
+            allow_after: 11,
+            ..Default::default()
+        });
+        let transport = Arc::new(SubcSecretConsent {
+            transport: endpoint.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            cards: Default::default(),
+        });
+        let started = tokio::time::Instant::now();
+        let answer = transport
+            .wait(
+                held_request(aft_net::secret::vault::now_ms() + 86_400_000),
+                Default::default(),
+            )
+            .await;
+        assert_eq!(answer, ConsentOutcome::Answered);
+        // 2, 4, 8, 16 and 32 seconds, then a minute each, and one full await.
+        let waited = started.elapsed().as_secs();
+        assert_eq!(waited, 62 + 5 * 60 + 120);
+        let calls = endpoint.calls.lock().unwrap();
+        assert_eq!(calls[0].method, "consent.request");
+        assert!(
+            calls[1..].iter().all(|call| call.method == "consent.await"),
+            "a withdrawn card would refuse every repeat until the vault's request ends"
+        );
+    }
+}
+
 #[tokio::test]
-async fn a_failed_secret_card_await_withdraws_before_returning_cancelled_and_cancelled_filing_does_not_start(
-) {
-    let endpoint = Arc::new(HeldCardEndpoint {
-        fail_await: true,
-        ..Default::default()
-    });
-    let transport = Arc::new(SubcSecretConsent {
-        transport: endpoint.clone(),
-        runtime: tokio::runtime::Handle::current(),
-        cards: Default::default(),
-    });
-    let answer = transport
-        .wait(
-            held_request(aft_net::secret::vault::now_ms() + 600_000),
-            Default::default(),
-        )
-        .await;
-    assert_eq!(answer, ConsentOutcome::Cancelled, "a filed card may already have reached the person; a failed await is not a failed filing or a user answer");
-    let calls = endpoint.calls.lock().unwrap();
-    assert_eq!(
-        calls.iter().map(|call| call.method).collect::<Vec<_>>(),
-        vec!["consent.request", "consent.await", "consent.withdraw"]
-    );
-    assert!(calls.iter().all(|call| call.scope == calls[0].scope));
-    drop(calls);
+async fn a_wait_that_was_cancelled_before_its_filing_files_no_card() {
     let endpoint = Arc::new(HeldCardEndpoint::default());
     let transport = Arc::new(SubcSecretConsent {
         transport: endpoint.clone(),
@@ -1975,97 +1991,72 @@ mod late_answers;
 
 struct LostFilingEndpoint {
     calls: StdMutex<Vec<aft_subc::testing::consent::ConsentCall>>,
-    files: std::sync::atomic::AtomicUsize,
-    garbled_first: bool,
-    fail_recovery: bool,
-    fail_withdraw: bool,
+    lost_replies: usize,
+    garbled: bool,
 }
 impl aft_subc::testing::consent::ConsentTransport for LostFilingEndpoint {
     fn call(
         &self,
         call: aft_subc::testing::consent::ConsentCall,
     ) -> aft_subc::testing::consent::ConsentFuture {
-        self.calls.lock().unwrap().push(call.clone());
+        let mut calls = self.calls.lock().unwrap();
+        calls.push(call.clone());
         let reply = match call.method {
-            "consent.request" => match self.files.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            {
-                0 if self.garbled_first => Ok(json!({"accepted":true})),
-                0 => Err(aft_subc::testing::consent::ConsentError::Unavailable(
-                    "lost reply".into(),
-                )),
-                1 if self.fail_recovery => {
-                    Err(aft_subc::testing::consent::ConsentError::Unavailable(
-                        "recovery unavailable".into(),
-                    ))
-                }
-                1 => Ok(json!({"elicitation_id":"el_recovered"})),
-                _ => panic!("filing recovery must be bounded to one identical retry"),
-            },
-            "consent.withdraw" if self.fail_withdraw => {
-                Err(aft_subc::testing::consent::ConsentError::Unavailable(
-                    "withdraw unavailable".into(),
-                ))
+            "consent.request" if calls.len() > self.lost_replies => {
+                Ok(json!({"elicitation_id":"el_recovered"}))
             }
-            "consent.withdraw" => Ok(json!({"state":"withdrawn"})),
-            other => panic!("a lost filing must be withdrawn, never awaited: {other}"),
+            "consent.request" if self.garbled => Ok(json!({"accepted":true})),
+            "consent.request" => Err(aft_subc::testing::consent::ConsentError::Unavailable(
+                "lost reply".into(),
+            )),
+            "consent.await" => filer_reply("allowed"),
+            other => panic!("unexpected call: {other}"),
         };
         Box::pin(async move { reply })
     }
 }
 
+/// Cingulate finds the card again by the vault's request, so a second filing
+/// gets the card whose first reply was lost.
 #[tokio::test]
-async fn lost_or_garbled_secret_filing_is_refiled_identically_once_then_withdrawn_on_the_original_scope(
-) {
-    for garbled_first in [false, true] {
-        for fail_recovery in [false, true] {
-            for fail_withdraw in [false, true] {
-                let endpoint = Arc::new(LostFilingEndpoint {
-                    calls: Default::default(),
-                    files: Default::default(),
-                    garbled_first,
-                    fail_recovery,
-                    fail_withdraw,
-                });
-                let transport = SubcSecretConsent {
-                    transport: endpoint.clone(),
-                    runtime: tokio::runtime::Handle::current(),
-                    cards: Default::default(),
-                };
-                let request = held_request(aft_net::secret::vault::now_ms() + 600_000);
-                let answer = transport
-                    .file_cancellable(&request, SECRET_AWAIT_CAP, Some(&Default::default()))
-                    .await;
-                if fail_recovery {
-                    assert!(matches!(answer, ConsentOutcome::Unavailable { .. }));
-                } else {
-                    assert_eq!(answer, ConsentOutcome::Cancelled, "a recovered known card was filed for the person and is cancelled, not expired");
-                }
-                let cached = transport
-                    .file_cancellable(&request, SECRET_AWAIT_CAP, None)
-                    .await;
-                assert_eq!(
-                    cached, answer,
-                    "a repeated caller cannot launch another recovery or withdrawal loop"
-                );
-                let calls = endpoint.calls.lock().unwrap();
-                assert_eq!(calls.len(), if fail_recovery { 2 } else { 3 });
-                assert_eq!(calls[0].method, "consent.request");
-                assert_eq!(calls[1].method, "consent.request");
-                let expected = br#"{"method":"consent.request","params":{"kind":"secret_use","secret_use":{"items":[{"request_id":"01HF7YAT000000000000000001","statement_b64url":"c3RhdGVtZW50"}]}}}"#;
-                for call in &calls[..2] {
-                    assert_eq!(
-                        aft_subc::testing::consent::encode(call.method, &call.params).unwrap(),
-                        expected.as_slice()
-                    );
-                }
-                assert!(calls.iter().all(|call| call.scope == calls[0].scope
-                    && call.project_root == calls[0].project_root
-                    && call.session == calls[0].session));
-                if !fail_recovery {
-                    assert_eq!(calls[2].method, "consent.withdraw");
-                    assert_eq!(calls[2].params, json!({"elicitation_id":"el_recovered"}));
-                }
+async fn a_card_whose_filing_reply_was_lost_is_found_again_and_waited_for() {
+    for garbled in [false, true] {
+        for lost_replies in [1, 2] {
+            let endpoint = Arc::new(LostFilingEndpoint {
+                calls: Default::default(),
+                lost_replies,
+                garbled,
+            });
+            let transport = SubcSecretConsent {
+                transport: endpoint.clone(),
+                runtime: tokio::runtime::Handle::current(),
+                cards: Default::default(),
+            };
+            let request = held_request(aft_net::secret::vault::now_ms() + 86_400_000);
+            let cancel = Default::default();
+            let ask = || transport.file_cancellable(&request, SECRET_AWAIT_CAP, Some(&cancel));
+            let mut answer = ask().await;
+            if lost_replies == 2 {
+                assert!(matches!(answer, ConsentOutcome::Unavailable { .. }));
+                // The failure must not refuse the key for the rest of the day.
+                answer = ask().await;
             }
+            assert_eq!(answer, ConsentOutcome::Answered);
+            let calls = endpoint.calls.lock().unwrap();
+            let expected = br#"{"method":"consent.request","params":{"kind":"secret_use","secret_use":{"items":[{"request_id":"01HF7YAT000000000000000001","statement_b64url":"c3RhdGVtZW50"}]}}}"#;
+            for call in &calls[..=lost_replies] {
+                assert_eq!(
+                    aft_subc::testing::consent::encode(call.method, &call.params).unwrap(),
+                    expected.as_slice()
+                );
+            }
+            let last = calls.last().unwrap();
+            assert_eq!(calls.len(), lost_replies + 2);
+            assert_eq!(last.method, "consent.await");
+            assert_eq!(last.params["elicitation_id"], "el_recovered");
+            assert!(calls.iter().all(|call| call.scope == calls[0].scope
+                && call.project_root == calls[0].project_root
+                && call.session == calls[0].session));
         }
     }
 }

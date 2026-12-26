@@ -7,7 +7,6 @@ import {
   __resetConfigureWarningQueuesForTests,
   enqueueConfigureWarningsForSession,
   flushConfigureWarningsOnIdle,
-  handleConfigureWarningsForSession,
 } from "../configure-warnings.js";
 
 const tempRoots = new Set<string>();
@@ -70,7 +69,7 @@ describe("configure_warnings push-frame handler", () => {
     const storageDir = createStorageDir();
     const { client, messages } = createClient();
 
-    await handleConfigureWarningsForSession({
+    enqueueConfigureWarningsForSession({
       projectRoot: projectRoot,
       sessionId: "session-1",
       client,
@@ -81,30 +80,39 @@ describe("configure_warnings push-frame handler", () => {
       pluginVersion: "1.0.0",
       delivery: "chat",
     });
+    expect(messages).toHaveLength(0);
+
+    await flushConfigureWarningsOnIdle("session-1");
 
     expect(messages).toHaveLength(1);
     expect(messages[0]).toContain("session-1:");
     expect(messages[0]).toContain("Formatter is not installed");
   });
 
-  test("missing session_id falls back gracefully without crashing", async () => {
+  test("missing session_id defers delivery until the first session-bound call goes idle", async () => {
     const storageDir = createStorageDir();
     const { client, messages } = createClient();
 
-    await expect(
-      handleConfigureWarningsForSession({
-        projectRoot: projectRoot,
-        sessionId: null,
-        client,
-        bridge,
-        fallbackClient: client,
-        warnings: [baseWarning()],
-        storageDir,
-        pluginVersion: "1.0.0",
-      }),
-    ).resolves.toBeUndefined();
-
+    const context = {
+      projectRoot,
+      client,
+      bridge,
+      fallbackClient: client,
+      storageDir,
+      pluginVersion: "1.0.0",
+      delivery: "chat",
+    } as const;
+    enqueueConfigureWarningsForSession({ ...context, sessionId: null, warnings: [baseWarning()] });
     expect(messages).toHaveLength(0);
+
+    enqueueConfigureWarningsForSession({ ...context, sessionId: "first-session", warnings: [] });
+    expect(messages).toHaveLength(0);
+
+    await flushConfigureWarningsOnIdle("first-session");
+
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain("first-session:");
+    expect(messages[0]).toContain("Formatter is not installed");
   });
 
   test("enqueue then idle flush delivers batched toast warnings", async () => {

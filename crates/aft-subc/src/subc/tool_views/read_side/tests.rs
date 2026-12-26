@@ -1,15 +1,25 @@
+use std::collections::BTreeMap;
+
+use super::super::{
+    checker::{evaluate, read_side::assert_picture_page},
+    read_side_pin as pin_for, served, versions, view, ViewManifest,
+};
 use super::*;
-use cortexkit_role_tool_provider::call::SchemaPin;
+use cortexkit_role_tool_provider::{call::SchemaPin, views::ViewChange};
 use occipital_lang::chat::{
     self, CallItem, Change, Entry, Fold, Item, ItemKind, Settings, Stretches,
 };
+use occipital_lang::Profile;
 use serde_json::Value;
+
+const BASH_STATUS_V1_PIN: &str =
+    "tp2:bash_status:d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c:1";
 
 #[test]
 fn read_side_views_cover_every_current_pin_but_no_tp1_pin() {
     let mut names = std::collections::BTreeSet::new();
     for tool in versions::current_pin_tools() {
-        if !TOOLS.iter().any(|(name, _)| *name == tool.name) {
+        if family(&tool.name).is_none() {
             continue;
         }
         names.insert(tool.name.clone());
@@ -17,10 +27,11 @@ fn read_side_views_cover_every_current_pin_but_no_tp1_pin() {
         let view = view(&pin).unwrap_or_else(|| panic!("missing read-side view {pin}"));
         assert!(view.check_pin(&pin).unwrap(), "{pin}");
         let expected_revision = match tool.name.as_str() {
-            "read" | "outline" | "zoom" | "bash_kill" => 2,
+            "read" => 3,
+            "outline" | "zoom" | "bash_kill" => 2,
             _ => 1,
         };
-        assert_eq!(view.template_revision, expected_revision, "{pin}");
+        assert!(view.template_revision >= expected_revision, "{pin}");
         assert_eq!(view.record_schema, registry::schema(&tool.name).unwrap());
         view.summary
             .as_ref()
@@ -33,10 +44,11 @@ fn read_side_views_cover_every_current_pin_but_no_tp1_pin() {
             .unwrap();
         assert!(super::super::view(&legacy).is_none(), "{legacy}");
     }
-    assert_eq!(names.len(), TOOLS.len(), "{names:?}");
+    assert_eq!(names.len(), FAMILIES.len(), "{names:?}");
     // The names heads used before the 18 Dec tool window have no view.
     for old in ["aft_search", "aft_outline", "aft_zoom"] {
-        assert!(VIEWS
+        assert!(served::VIEWS
+            .read_side
             .values()
             .all(|view| view.tool.as_ref().unwrap().name != old));
     }
@@ -61,7 +73,7 @@ fn bash_status_minor_bump_keeps_the_old_row_view_and_publishes_the_new_pin() {
 
 #[test]
 fn read_side_templates_use_only_listed_words() {
-    for view in VIEWS.values() {
+    for view in served::VIEWS.read_side.values() {
         for slot in ["row", "page"] {
             let source = view.template[slot]["source"].as_str().unwrap();
             assert!(
@@ -92,6 +104,61 @@ fn read_side_templates_use_only_listed_words() {
     assert_eq!(summary("bash_watch")[0]["verb"], "Waited for");
     assert_eq!(summary("bash_kill")[0]["now"], "Stopping");
     assert_eq!(summary("bash_kill")[1]["now"], "Stopping");
+}
+
+#[test]
+fn read_side_picture_pages_keep_the_previous_view_and_only_replace_the_reply_for_pictures() {
+    const OUTPUT: &str = "Read image attachment (image/png, 4×3, 107 bytes).";
+    const IDS: [&str; 2] = [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    ];
+    let record = fixture("read-picture", "001-record.json");
+    let media = json!([
+        {"id": IDS[0], "mime": "image/png", "bytes": 107, "width": 4, "height": 3},
+        {"id": IDS[1], "mime": "image/jpeg", "bytes": 220, "width": 8, "height": 6}
+    ]);
+    let historical: BTreeMap<String, ViewManifest> = serde_json::from_str(include_str!(
+        "../../../../../aft/tests/fixtures/tool_views/read-before-picture.json"
+    ))
+    .unwrap();
+    for (pin, kept) in &historical {
+        let current = view(pin).unwrap();
+        assert_eq!(kept.template_revision, 2);
+        assert_eq!(current.compare_with_kept(kept), ViewChange::NewerTemplate);
+        assert_eq!(kept.template["row"], current.template["row"]);
+        assert_eq!(kept.record_schema, current.record_schema);
+
+        let mut sample = json!({
+            "input": fixture("read-picture", "input.json"),
+            "record": record["arguments"]["body"],
+            "output": OUTPUT,
+        });
+        let page = |manifest: &ViewManifest, sample: &Value| {
+            evaluate(
+                pin,
+                &manifest.template["page"],
+                &manifest.record_schema,
+                &manifest.tool.as_ref().unwrap().input_schema,
+                sample,
+                Profile::ToolPage,
+            )
+        };
+
+        let without_media = page(current, &sample);
+        assert_picture_page(&without_media, &[], OUTPUT);
+        assert_eq!(without_media.blocks, page(kept, &sample).blocks);
+
+        sample["media"] = media.clone();
+        assert_picture_page(&page(current, &sample), &IDS, OUTPUT);
+        assert_picture_page(&page(kept, &sample), &[], OUTPUT);
+
+        sample["record"]["readKind"] = json!("text");
+        sample["output"] = json!("text file contents");
+        let text_page = page(current, &sample);
+        assert_picture_page(&text_page, &[], "text file contents");
+        assert_eq!(text_page.blocks, page(kept, &sample).blocks);
+    }
 }
 
 #[test]

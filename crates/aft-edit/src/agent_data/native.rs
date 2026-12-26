@@ -93,7 +93,7 @@ impl NativeStores {
     /// bookkeeping.
     pub(super) fn holds_files(&self, ns: &Namespace) -> Result<bool, String> {
         let session = crate::backup::hash_session(&ns.session);
-        for domain in ["backups", "checkpoints"] {
+        for domain in std::iter::once("backups").chain(crate::checkpoint::CHECKPOINT_DIRS) {
             let root = self.storage_root.join(&ns.segment).join(domain);
             let entries = match std::fs::read_dir(root.join(&session)) {
                 Ok(entries) => entries,
@@ -282,7 +282,7 @@ impl SessionStores for NativeStores {
         let mut examined = 0usize;
         let mut size = 0u64;
         let session_hash = crate::backup::hash_session(&ns.session);
-        for domain in ["backups", "checkpoints"] {
+        for domain in std::iter::once("backups").chain(crate::checkpoint::CHECKPOINT_DIRS) {
             let root = harness.join(domain).join(&session_hash);
             let mut directories = vec![root.clone()];
             while let Some(dir) = directories.pop() {

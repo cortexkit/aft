@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod catalog_presence;
+pub mod module_list;
 
 pub const RESULT_FORMAT: &str = "tool-result/v1";
 

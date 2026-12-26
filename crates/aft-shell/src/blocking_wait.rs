@@ -196,7 +196,7 @@ impl ReplyBudget {
             if remaining.is_zero() {
                 return;
             }
-            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+            tokio::time::sleep(remaining.min(Duration::from_secs(1))).await;
         }
     }
 

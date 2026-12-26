@@ -187,6 +187,20 @@ impl PreparedBindConfig {
             .then(|| legacy_project_config_location_notice(&self.root, &self.project_path))
             .flatten()
     }
+
+    pub fn ignored_legacy_notice(&self) -> Option<String> {
+        if !self.daemon_managed() || !matches!(std::fs::exists(&self.project_path), Ok(false)) {
+            return None;
+        }
+        let legacy = super::project_config_candidates(&self.root, Some(&self.harness))
+            .into_iter()
+            .find(|path| path != &self.project_path && path.is_file())?;
+        Some(format!(
+            "CortexKit doesn't read the project settings in {}. Move the file to {} to use them.",
+            legacy.display(),
+            self.project_path.display(),
+        ))
+    }
 }
 
 pub(super) fn unknown(path: &Path, error: &std::io::Error) -> ConfigObservationError {

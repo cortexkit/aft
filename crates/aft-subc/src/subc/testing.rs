@@ -39,8 +39,8 @@ pub mod consent {
         decode_record, decode_result, encode, hold, hold_budget, install_test_transport,
         log_consent, log_covered_withdrawn, macos_permissions, macos_request_params,
         note_route_closed, open_prepared, pattern, pending_answer, prepare, reattach,
-        refused_answer, request_params, run_with_consent, scope_before_db, scope_reason,
-        scope_reason_path, selector, set_hold_budget_for_test, transport, with_db, with_db_handle,
+        refused_answer, request_params, run_with_consent, scope_before_db, scope_reason, selector,
+        set_hold_budget_for_test, transport, with_db, with_db_handle,
         withdraw_macos_permission_cards, Applied, ConsentCall, ConsentError, ConsentEvent,
         ConsentFuture, ConsentReceipt, ConsentRouteKey, ConsentTransport, HeldCall, Hold,
         ParkedAsk, Prep, Prepared, RouteHold, RunPermissionBudget, Settlement, SettlementOwner,
@@ -55,8 +55,12 @@ pub mod consent {
         };
     }
 
+    pub mod answers {
+        pub use super::super::super::consent::answers::remember_open;
+    }
+
     pub mod expiry {
-        pub use super::super::super::consent::expiry::{start, touch, Sweep, IDLE_MS};
+        pub use super::super::super::consent::expiry::{start, touch, Sweep, SweepTime, IDLE_MS};
     }
 
     pub mod sandbox_escape {
@@ -242,8 +246,7 @@ pub use super::rich_ui::display::{test_record_pin, with_test_resolver, RoutedTes
 
 #[cfg(unix)]
 pub fn current_edit_view_schema_pin() -> String {
-    super::tool_views::SHIPPED
-        .keys()
+    super::tool_views::legacy_pins()
         .find(|pin| pin.starts_with("tp1:edit:"))
         .unwrap()
         .clone()

@@ -33,9 +33,9 @@ use crate::data_layer::checkout::GraphIdentity;
 
 /// The first line of a base file. A change to what is kept or to how files
 /// are materialized changes it, so a file of another format is never read.
-pub(super) const BASE_HEADER: &str = "aft dead-code graph 8";
+pub(super) const BASE_HEADER: &str = "aft dead-code graph 9";
 /// The first line of an overlay file.
-pub(super) const OVERLAY_HEADER: &str = "aft dead-code overlay 8";
+pub(super) const OVERLAY_HEADER: &str = "aft dead-code overlay 9";
 /// The last bytes of a complete base file.
 const TRAILER_MAGIC: &[u8; 8] = b"AFTDCG07";
 /// A base file's trailer: the directory's offset and length, the blake3
@@ -234,6 +234,12 @@ pub(super) struct State {
     pub(super) graph_facts: BTreeMap<String, Vec<String>>,
     /// Go package folders' files.
     pub(super) go_packages: BTreeMap<PathBuf, Vec<String>>,
+    /// The methods each call-graph file declares, by store path: for each
+    /// language and name the [`read_hash`] of its [`Lookup::MethodsNamed`]
+    /// entry with a digest of the symbols. A call on a receiver of unknown
+    /// type stores the name alone, so its file's identity stays the same
+    /// when another file gains or loses such a method.
+    pub(super) methods: BTreeMap<String, Vec<(u64, u64)>>,
     /// How many scanned files name each file as a `#[cfg(test)]` module.
     pub(super) test_module_counts: BTreeMap<String, u32>,
     /// How many scanned files use each Rust type name as a receiver.

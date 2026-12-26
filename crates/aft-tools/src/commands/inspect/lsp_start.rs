@@ -23,6 +23,23 @@ pub(super) fn collect_inspect_lsp(
     let scope_roots = scope.roots.as_slice();
     let diagnostics_requested = scope_roots.is_empty() || diagnostics_selected(req);
     let include_tests = include_inspect_tests(req);
+    if crate::lsp::server_start::refused() {
+        // This caller gets the reports that are stored already. Asking a
+        // server for more would start it or open files in it.
+        let failures = applicability
+            .server_keys
+            .iter()
+            .map(|server_key| ApplicableServerFailure {
+                server_key: server_key.clone(),
+                result: ServerAttemptResult::NotStarted {
+                    reason: crate::lsp::server_start::NOT_FOR_THIS_CALLER_REASON.into(),
+                },
+            })
+            .collect();
+        let mut prepared = PreparedInspectLsp::default();
+        prepared.outcomes.failures = failures;
+        return Ok((prepared, None));
+    }
     let mut pending = applicability.server_keys.clone();
     let mut protected = pending.iter().cloned().collect();
     let mut previous_outcomes = ApplicableServerStartOutcomes::default();
@@ -303,7 +320,9 @@ pub(super) fn start_applicable_servers_concurrently(
     let config = ctx.config();
     let manager = ctx.lsp_manager();
     let cancellation = crate::executor::current_job_cancellation();
+    let caller = crate::lsp::server_start::current();
     let start = |server: &ServerKey, admitted| {
+        let _caller = crate::lsp::server_start::enter(caller.clone());
         let _cancellation = cancellation
             .clone()
             .map(crate::executor::install_job_cancellation);

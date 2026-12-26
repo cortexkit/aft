@@ -16,7 +16,6 @@ import {
   formatSemanticIndexLabel,
   formatSemanticIndexStatus,
   formatStatusDialogMessage,
-  formatStatusMarkdown,
   semanticIndexStatusKind,
 } from "../shared/status.js";
 
@@ -88,9 +87,6 @@ describe("shared status helpers", () => {
     expect(formatStatusDialogMessage(status)).toContain(
       "project root is your home directory; heavy indexes are disabled",
     );
-    expect(formatStatusMarkdown(status)).toContain(
-      "project root is your home directory; heavy indexes are disabled",
-    );
     expect(formatStatusDialogMessage(status)).toContain("callgraph_store: disabled");
   });
 
@@ -98,11 +94,10 @@ describe("shared status helpers", () => {
     const reason =
       "git features are off: macOS developer tools are not installed. Install them with `xcode-select --install`.";
     const status = coerceAftStatus({ degraded: true, degraded_reasons: [reason] });
-    for (const text of [formatStatusDialogMessage(status), formatStatusMarkdown(status)]) {
-      expect(text).toContain("Git features off");
-      expect(text).not.toContain("Degraded mode");
-      expect(text).toContain(reason);
-    }
+    const text = formatStatusDialogMessage(status);
+    expect(text).toContain("Git features off");
+    expect(text).not.toContain("Degraded mode");
+    expect(text).toContain(reason);
   });
 
   test("pi_status_snapshot_includes_compression_passthrough", () => {
@@ -154,11 +149,8 @@ describe("shared status helpers", () => {
 
     expect(status.status_bar).toEqual({ errors: 7 });
     const dialog = formatStatusDialogMessage(status);
-    const markdown = formatStatusMarkdown(status);
     expect(dialog).toContain("- errors: 7");
     expect(dialog).not.toContain("- warnings:");
-    expect(markdown).toContain("- **Errors:** 7");
-    expect(markdown).not.toContain("- **Warnings:**");
   });
 
   test("formatBytes handles zero, fractions, and large units", () => {
@@ -168,7 +160,7 @@ describe("shared status helpers", () => {
     expect(formatBytes(10 * 1024 * 1024)).toBe("10 MB");
   });
 
-  test("dialog and markdown include semantic progress, errors, and storage dir", () => {
+  test("dialog includes semantic progress, errors, and storage dir", () => {
     const status = coerceAftStatus({
       version: "0.19.0",
       project_root: "/repo",
@@ -188,12 +180,10 @@ describe("shared status helpers", () => {
     });
 
     const dialog = formatStatusDialogMessage(status);
-    const markdown = formatStatusMarkdown(status);
 
     expect(dialog).toContain("semantic progress: 10 / 50");
     expect(dialog).toContain("Semantic error\nrate limited");
-    expect(markdown).toContain("**Progress:** 10 / 50");
-    expect(markdown).toContain("**Storage dir:** `/tmp/aft`");
+    expect(dialog).toContain("- storage dir: /tmp/aft");
   });
 
   test("worktree cache role uses shared-index phrasing, not degraded", () => {
@@ -207,13 +197,10 @@ describe("shared status helpers", () => {
 
     const status = coerceAftStatus({ cache_role: "worktree" });
     const dialog = formatStatusDialogMessage(status);
-    const markdown = formatStatusMarkdown(status);
     expect(dialog).toContain(
       "Cache role: worktree — shared repo index (built by the main checkout)",
     );
-    expect(markdown).toContain("shared repo index (built by the main checkout)");
     expect(dialog.toLowerCase()).not.toContain("degraded");
-    expect(markdown.toLowerCase()).not.toContain("degraded");
   });
 });
 
@@ -256,8 +243,6 @@ describe("semantic index status as this harness imports it", () => {
     });
 
     expect(formatStatusDialogMessage(status)).toContain(`- status: off. ${reason}`);
-    // The reason marks its command as code, so the row adds no code of its own.
-    expect(formatStatusMarkdown(status)).toContain(`- **Status:** off. ${reason}`);
   });
 
   test("an unreachable backend names its URL and reason instead of loading", () => {
@@ -272,7 +257,6 @@ describe("semantic index status as this harness imports it", () => {
 
     expect(formatSemanticIndexLabel(status.semantic_index)).toBe(expected);
     expect(formatStatusDialogMessage(status)).toContain(`- status: ${expected}`);
-    expect(formatStatusMarkdown(status)).toContain(expected);
   });
 
   test("the status dialog names a missing runtime instead of a build stage", () => {
@@ -334,7 +318,6 @@ describe("operator semantic coordination status", () => {
       expect(status.semantic_index.coordination_error).toEqual(error);
       expect(formatSemanticIndexLabel(status.semantic_index)).toBe(`ready — ${line}`);
       expect(formatStatusDialogMessage(status)).toContain(line);
-      expect(formatStatusMarkdown(status)).toContain(line);
       expect(formatSemanticIndexStatus(status.semantic_index.status, null, null)).toBe("ready");
     });
   }

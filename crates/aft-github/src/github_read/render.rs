@@ -13,6 +13,9 @@ use super::resource::{GithubCommentSelector, GithubResource};
 /// and are disclosed in the canonical document instead of silently dropped.
 pub const MAX_RENDERED_COMMENTS_PER_SECTION: usize = 50;
 
+const TIMELINE_UNAVAILABLE: &str =
+    "Timeline couldn't be read; some discussion events are not shown.";
+
 /// Render the complete, transport-independent GitHub document once in Rust.
 ///
 /// Selector handling belongs after this function. The renderer purposefully
@@ -51,6 +54,10 @@ pub(super) fn render_document_for_resource(
     output.push_str(&format!("State: {}\n", document.state));
     if document.kind == GithubDocumentKind::PullRequest {
         output.push_str(&super::thread_text::summary(document));
+    }
+    if document.timeline_unavailable {
+        output.push_str(TIMELINE_UNAVAILABLE);
+        output.push('\n');
     }
     if let Some(author) = nonempty(&document.author) {
         output.push_str(&format!("Author: {}\n", format_author(author)));
@@ -356,9 +363,15 @@ fn render_selected_discussion(
         }
         let first_item = output.is_empty();
         render_item_heading(&mut output, ordinal, item.author(), item.date());
-        if first_item && document.kind == GithubDocumentKind::PullRequest {
-            output.push_str(&super::thread_text::summary(document));
-            output.push('\n');
+        if first_item {
+            if document.kind == GithubDocumentKind::PullRequest {
+                output.push_str(&super::thread_text::summary(document));
+                output.push('\n');
+            }
+            if document.timeline_unavailable {
+                output.push_str(TIMELINE_UNAVAILABLE);
+                output.push_str("\n\n");
+            }
         }
         if let Some(event) = item.event() {
             render_timeline_event_body(&mut output, event);
@@ -592,6 +605,9 @@ pub fn render_outline_for_resource(document: &GithubDocument, resource: &GithubR
         ));
     }
     lines.push(metadata);
+    if document.timeline_unavailable {
+        lines.push(TIMELINE_UNAVAILABLE.to_string());
+    }
 
     const OUTLINE_ITEM_CAP: usize = 200;
     let omitted = items.len().saturating_sub(OUTLINE_ITEM_CAP);

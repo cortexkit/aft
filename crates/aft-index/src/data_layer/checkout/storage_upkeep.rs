@@ -13,6 +13,7 @@
 
 use std::time::{Duration, SystemTime};
 
+use aft_base::clock_pass::{begin_age_pass, Pass};
 use aft_store::family::{StateRef, MARK_EVERY};
 
 use super::*;
@@ -98,10 +99,11 @@ struct InUse {
     /// Folders of repositories with an open session: every checkout in one
     /// is that session's.
     folders: Vec<PathBuf>,
+    retire_unused: bool,
 }
 
 impl InUse {
-    fn new(roots: &[PathBuf]) -> Self {
+    fn new(roots: &[PathBuf], retire_unused: bool) -> Self {
         let bound = newest_bound_checkouts()
             .iter()
             .map(|checkout| checkout.root().to_path_buf())
@@ -117,7 +119,11 @@ impl InUse {
                 folders.push(canonical);
             }
         }
-        Self { ids, folders }
+        Self {
+            ids,
+            folders,
+            retire_unused,
+        }
     }
 
     fn holds(&self, root: Option<&Path>) -> bool {
@@ -138,7 +144,7 @@ impl StorageUpkeep {
     /// it gave back. Never waits for another writer.
     pub fn run(&mut self, request: &UpkeepRequest<'_>) -> UpkeepReport {
         let deadline = Instant::now() + PASS_TIME;
-        let report = self.run_on(&crate::data_layer::runtime::layer(), request, deadline);
+        let report = self.run_checked_on(&crate::data_layer::runtime::layer(), request, deadline);
         if report.changed() {
             crate::slog_info!(
                 "index storage upkeep retired {} checkouts ({} with their folder gone, {} unused) and removed {} empty families, freeing {} bytes; looked at {} families, {} busy",
@@ -154,19 +160,51 @@ impl StorageUpkeep {
         report
     }
 
-    fn run_on(
+    fn run_checked_on(
         &mut self,
         layer: &DataLayer,
         request: &UpkeepRequest<'_>,
         deadline: Instant,
     ) -> UpkeepReport {
+        let pass = Pass::IndexStorage;
+        let clock = begin_age_pass(request.storage, pass, request.now);
+        let mut error = clock
+            .error
+            .map(|error| format!("could not check or save the upkeep clock: {error}"));
+        let report = if clock.may_delete {
+            self.run_on(
+                layer,
+                request,
+                deadline,
+                clock.may_retire_unused_indexes,
+                &mut error,
+            )
+        } else {
+            UpkeepReport::default()
+        };
+        if let Some(error) = error {
+            pass.failed(error);
+        } else if clock.may_delete {
+            pass.succeeded(request.now);
+        }
+        report
+    }
+
+    fn run_on(
+        &mut self,
+        layer: &DataLayer,
+        request: &UpkeepRequest<'_>,
+        deadline: Instant,
+        retire_unused: bool,
+        error: &mut Option<String>,
+    ) -> UpkeepReport {
         let mut report = UpkeepReport::default();
         let data = request.storage.join("data");
-        let families = families_in(&data);
+        let families = families_in(&data, error);
         if families.is_empty() {
             return report;
         }
-        let in_use = InUse::new(request.in_use);
+        let in_use = InUse::new(request.in_use, retire_unused);
         let stop = || Instant::now() >= deadline || checkpoint().is_err();
         let mut place = match &self.resume_at {
             Some(name) => families.partition_point(|(family, _)| family < name),
@@ -197,8 +235,10 @@ impl StorageUpkeep {
                 }
                 // Such as a family a newer build wrote, which is refused
                 // whole and left as it is.
-                Err(error) => {
-                    crate::slog_debug!("index storage upkeep left {name} as it is: {error}");
+                Err(failure) => {
+                    error.get_or_insert_with(|| {
+                        format!("left index family {name} as it is: {failure}")
+                    });
                 }
             }
             report.families += 1;
@@ -217,18 +257,40 @@ fn hours_since_epoch(now: SystemTime) -> usize {
 }
 
 /// The families in the folder `data`, by name.
-fn families_in(data: &Path) -> Vec<(String, FamilyId)> {
-    let mut families = std::fs::read_dir(data)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let id = FamilyId::from_digest(Digest128::from_hex(&name)?);
-            Some((name, id))
-        })
-        .collect::<Vec<_>>();
+fn families_in(data: &Path, error: &mut Option<String>) -> Vec<(String, FamilyId)> {
+    let mut failed = |failure: std::io::Error| {
+        error.get_or_insert_with(|| format!("could not read {}: {failure}", data.display()));
+    };
+    let entries = match std::fs::read_dir(data) {
+        Ok(entries) => entries,
+        Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(failure) => {
+            failed(failure);
+            return Vec::new();
+        }
+    };
+    let mut families = Vec::new();
+    for entry in entries {
+        let (entry, kind) = match entry.and_then(|entry| Ok((entry.file_type()?, entry))) {
+            Ok((kind, entry)) => (entry, kind),
+            Err(failure) => {
+                failed(failure);
+                continue;
+            }
+        };
+        let Some((name, id)) = kind
+            .is_dir()
+            .then(|| {
+                let name = entry.file_name().into_string().ok()?;
+                let id = FamilyId::from_digest(Digest128::from_hex(&name)?);
+                Some((name, id))
+            })
+            .flatten()
+        else {
+            continue;
+        };
+        families.push((name, id));
+    }
     families.sort();
     families
 }
@@ -386,7 +448,9 @@ fn to_retire(
                 .is_none_or(|at| request.now.duration_since(at).is_err())
         {
             note_used();
-        } else if still_retires(family, &checkout, request) {
+        } else if (checkout.gone || in_use.retire_unused)
+            && still_retires(family, &checkout, request)
+        {
             retiring.push(checkout);
         }
     }

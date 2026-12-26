@@ -183,6 +183,11 @@ pub mod folder_grants {
     pub fn after_record_for_test(hook: impl FnOnce() + 'static) {
         crate::bash_background::registry::folder_grants::after_record_for_test(hook);
     }
+
+    /// The grants a spawn of `plan` records under the current scope.
+    pub fn recorded_for_plan(plan: &crate::sandbox_spawn::SpawnPlan) -> Option<TaskFolderGrants> {
+        crate::bash_background::registry::folder_grants::for_plan(plan)
+    }
 }
 
 #[cfg(target_os = "linux")]

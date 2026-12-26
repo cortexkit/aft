@@ -2,10 +2,12 @@ use super::*;
 use crate::data_layer::callgraph::resolver_pool;
 
 impl GraphEngine {
-    /// What the engine holds other than the publication it started from.
+    /// What the engine alone holds: neither the publication it started from
+    /// nor what the process counts once for all engines
+    /// ([`super::super::shared_files`]).
     pub(super) fn census_bytes(&self) -> u64 {
         use aft_store::heap::HeapBytes as _;
-        let seen = &mut aft_store::heap::Seen::new();
+        let seen = &mut aft_store::heap::Seen::new().leaving_out_process_shared();
         MemoryParts::default().published(&self.published, seen);
         let (state, rest) = self.live.memory(seen);
         let mut parts = MemoryParts::default();

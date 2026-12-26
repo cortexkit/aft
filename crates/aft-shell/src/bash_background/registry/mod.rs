@@ -143,8 +143,8 @@ use super::persistence::{
 #[cfg(windows)]
 use super::process::terminate_pid;
 use super::process::{
-    is_process_alive, is_recorded_process_alive, live_process_group_members, GroupListing,
-    LiveDescendant, LiveDescendantsUnavailable, ProcessIdentity,
+    is_process_alive, is_recorded_process_alive, live_command_members, live_process_group_members,
+    GroupListing, LiveDescendant, LiveDescendantsUnavailable, ProcessIdentity,
 };
 use super::pty_process::spawn_pty_for_command;
 #[cfg(target_os = "linux")]
@@ -191,7 +191,8 @@ mod display_bodies;
 mod display_finish;
 #[path = "../recovery_hints.rs"]
 mod recovery_hints;
-use recovery_hints::{is_recovery_marker, recovery_marker, structured_output_pointer};
+pub(super) use recovery_hints::is_recovery_marker;
+use recovery_hints::{recovery_marker, structured_output_pointer};
 #[path = "../lifecycle_scope.rs"]
 mod lifecycle_scope;
 #[path = "../scope_runtime.rs"]
@@ -214,6 +215,12 @@ pub enum RegistryError {
     StartupDeadline(String),
     /// The process was created, so the command may have run before AFT gave up.
     AfterStart(String),
+    /// AFT asked the build server to stop the job, and the server has not
+    /// confirmed yet. `snapshot` is the task as it was when the wait ended.
+    CancelPending {
+        message: String,
+        snapshot: Box<BgTaskSnapshot>,
+    },
     Operation(String),
 }
 
@@ -230,6 +237,7 @@ impl std::fmt::Display for RegistryError {
             Self::TaskLimit(message)
             | Self::StartupDeadline(message)
             | Self::AfterStart(message)
+            | Self::CancelPending { message, .. }
             | Self::Operation(message) => f.write_str(message),
         }
     }
@@ -711,6 +719,8 @@ pub struct BgTaskSnapshot {
     pub app_launch_blocked: bool,
     #[serde(skip)]
     pub missed_login: Option<super::closed_login::MissedLogin>,
+    #[serde(skip)]
+    pub saved_key_write_refused: bool,
     #[serde(
         rename = "_bash_changed_files",
         skip_serializing_if = "Option::is_none"
@@ -815,6 +825,8 @@ pub struct BgTaskSnapshot {
 }
 
 impl BgTaskSnapshot {
+    /// The line for a stop, by a time limit or anything else, that could not
+    /// be confirmed for every process of the command.
     pub fn timeout_cleanup_warning(&self) -> Option<&'static str> {
         timeout_cleanup_warning(&self.info.status, self.timeout_cleanup)
     }
@@ -824,8 +836,16 @@ fn timeout_cleanup_warning(
     status: &BgTaskStatus,
     cleanup: Option<super::process::TimeoutCleanup>,
 ) -> Option<&'static str> {
-    (*status == BgTaskStatus::TimedOut && cleanup.is_some_and(|cleanup| cleanup.is_unconfirmed()))
-        .then_some("The command timed out. AFT could not confirm that all child processes stopped; some may still be running.")
+    if !cleanup.is_some_and(|cleanup| cleanup.is_unconfirmed()) {
+        return None;
+    }
+    match status {
+        BgTaskStatus::TimedOut => Some("The command timed out. AFT could not confirm that all child processes stopped; some may still be running."),
+        // A kill ends as killed, or as failed when a memory or output limit
+        // caused it. An unknown outcome already carries its own explanation.
+        BgTaskStatus::Killed | BgTaskStatus::Failed => Some("AFT could not confirm that all child processes stopped; some may still be running."),
+        _ => None,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -1125,6 +1145,7 @@ mod task_row_mirror;
 mod task_row_mirror_tests;
 #[path = "../terminal_persist.rs"]
 mod terminal_persist;
+use terminal_persist::SaveResult;
 mod terminal_watch_ack;
 
 pub use shell_registry::{ShellReader, ShellSnapshot, ShellSnapshotCache, SHELL_MASK_WITHHELD};
@@ -1157,6 +1178,8 @@ pub enum WatchdogPassCause {
 }
 
 const PROJECT_REPLAY_SCAN_ENTRY_BUDGET: usize = 512;
+/// Names from a session folder looked up in the database with one query.
+const PROJECT_REPLAY_LOOKUP_GROUP: usize = 250;
 const PROJECT_REPLAY_SCAN_TIME_BUDGET: Duration = Duration::from_millis(25);
 const PROJECT_REPLAY_RETRY_INITIAL: Duration = Duration::from_millis(500);
 const PROJECT_REPLAY_RETRY_MAX: Duration = Duration::from_secs(5);
@@ -1172,8 +1195,14 @@ struct ProjectReplaySessionScan {
     session_id: String,
     session_dir: PathBuf,
     entries: fs::ReadDir,
+    entries_done: bool,
     seen_task_ids: HashSet<String>,
-    database_task_ids: HashSet<String>,
+    /// Names listed so far whose rows were not looked up yet.
+    unasked: Vec<String>,
+    /// Names without a row, whose records still have to be read.
+    unrecorded: VecDeque<String>,
+    /// The task rows as the first lookup of this scan found them.
+    rows: Option<replay_memo::RowStamp>,
     memo_stamp: Option<replay_memo::DirectoryStamp>,
 }
 
@@ -1394,6 +1423,9 @@ pub(crate) struct RegistryInner {
     project_replay_memo: Mutex<replay_memo::ReplayMemo>,
     #[cfg(test)]
     project_replay_examined: AtomicUsize,
+    /// Task names that replay scans looked up in the database.
+    #[cfg(test)]
+    project_replay_names_asked: AtomicUsize,
     project_replay_batch_claimed: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     project_replay_scan_budget_for_test: Mutex<Option<(usize, Duration)>>,
@@ -1407,8 +1439,6 @@ pub(crate) struct RegistryInner {
     pub(crate) db_pool: RwLock<Option<Arc<DbMutex>>>,
     runner_completion_delivery_cutover: std::sync::OnceLock<u64>,
     speech_db_path: RwLock<Option<PathBuf>>,
-    /// Where a returned file's newer local version is saved before it is replaced.
-    undo_store: RwLock<Option<Arc<parking_lot::Mutex<crate::backup::BackupStore>>>>,
     /// Ids of tasks whose aft.db row write found no handle attached. A
     /// configured root opens aft.db after its bind is acknowledged and
     /// releases the handle while it is unbound, so its tasks can be written
@@ -2173,6 +2203,9 @@ mod completion_replay_ordering_tests;
 #[doc(hidden)]
 pub mod test_support;
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../escaped_stop_tests.rs"]
+mod escaped_stop_tests;
 #[cfg(all(test, unix))]
 #[path = "../kill_survivor_tests.rs"]
 mod kill_survivor_tests;
@@ -2257,6 +2290,7 @@ impl BgTaskRegistry {
     }
 
     pub fn new(progress_sender: SharedProgressSender) -> Self {
+        super::process::remember_own_filter_count();
         Self::with_local_secret_masks(progress_sender, Arc::default())
     }
 
@@ -2339,6 +2373,8 @@ impl BgTaskRegistry {
                 project_replay_memo: Mutex::new(Default::default()),
                 #[cfg(test)]
                 project_replay_examined: AtomicUsize::new(0),
+                #[cfg(test)]
+                project_replay_names_asked: AtomicUsize::new(0),
                 project_replay_batch_claimed: AtomicBool::new(false),
                 #[cfg(any(test, feature = "test-support"))]
                 project_replay_scan_budget_for_test: Mutex::new(None),
@@ -2346,7 +2382,6 @@ impl BgTaskRegistry {
                 db_pool: RwLock::new(None),
                 runner_completion_delivery_cutover: std::sync::OnceLock::new(),
                 speech_db_path: RwLock::new(None),
-                undo_store: RwLock::new(None),
                 db_writes_awaiting_pool: Mutex::new(HashMap::new()),
                 deferred_watch_acks: Default::default(),
                 db_detached_logged: AtomicBool::new(false),
@@ -2523,6 +2558,7 @@ mod tests {
 
     // Keep the existing test selectors and share their fixtures across areas.
     include!("registry_completion_tests.rs");
+    include!("registry_terminal_save_tests.rs");
     include!("registry_cleanup_tests.rs");
     include!("registry_launch_tests.rs");
     include!("registry_index_tests.rs");

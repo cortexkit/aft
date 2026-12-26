@@ -10,6 +10,7 @@ use dispatch_type_hints::*;
 pub mod disk_facts;
 pub mod fact_answers;
 pub mod facts;
+mod file_surface;
 test_support_visibility! {
     mod go_dispatch;
 }
@@ -293,7 +294,7 @@ pub trait ReadinessWatcherFactory {
 }
 
 mod read_api;
-pub use read_api::{CallGraphRead, UNRESOLVED_CALL_SITE_COUNT_LIMIT};
+pub use read_api::{call_is_named, CallGraphRead, UNRESOLVED_CALL_SITE_COUNT_LIMIT};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StoredEdge {
@@ -537,14 +538,7 @@ struct ResolvedRef {
     dependencies: BTreeSet<String>,
 }
 
-impl DbFileIndex {
-    /// The modules this file declares, each with the file it names.
-    pub fn declared_module_targets(&self) -> &HashMap<String, Option<String>> {
-        &self.declared_module_targets
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DbFileIndex {
     #[cfg(any(test, feature = "test-support"))]
     pub lang: Option<LangId>,
@@ -593,7 +587,7 @@ pub struct DbFileIndex {
     pub rust_scopes: Option<Arc<rust_scope::Scopes>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReexportIndex {
     #[cfg(any(test, feature = "test-support"))]
     pub target_file: Option<String>,
@@ -1336,157 +1330,6 @@ impl RustInlineCandidates {
         // Prefix depth must not change the old global path-order preference.
         files.sort_unstable();
         files
-    }
-}
-
-impl<T: CallGraphRead + ?Sized> CallGraphRead for Arc<T> {
-    fn stored_content_hash(&self, file: &str) -> Result<Option<String>> {
-        (**self).stored_content_hash(file)
-    }
-    fn project_root(&self) -> &Path {
-        (**self).project_root()
-    }
-    fn project_key(&self) -> &str {
-        (**self).project_key()
-    }
-    fn sqlite_path(&self) -> &Path {
-        (**self).sqlite_path()
-    }
-    fn is_current(&self) -> bool {
-        (**self).is_current()
-    }
-    fn edge_snapshot(&self) -> Result<BTreeSet<StoredEdge>> {
-        (**self).edge_snapshot()
-    }
-    fn indexed_file_count(&self) -> Result<usize> {
-        (**self).indexed_file_count()
-    }
-    fn node_for(&self, file_rel: &Path, symbol: &str) -> Result<StoreNode> {
-        (**self).node_for(file_rel, symbol)
-    }
-    fn nodes_for(&self, file_rel: &Path, symbol: &str) -> Result<Vec<StoreNode>> {
-        (**self).nodes_for(file_rel, symbol)
-    }
-    fn nodes_for_stored(&self, file: &str, symbol: &str) -> Result<Vec<StoreNode>> {
-        (**self).nodes_for_stored(file, symbol)
-    }
-    fn nodes_matching(&self, symbol: &str) -> Result<Vec<StoreNode>> {
-        (**self).nodes_matching(symbol)
-    }
-    fn direct_callers_of(&self, file_rel: &Path, symbol: &str) -> Result<Vec<StoreCallSite>> {
-        (**self).direct_callers_of(file_rel, symbol)
-    }
-    fn direct_callers_for_symbols(
-        &self,
-        targets: &[(String, String)],
-    ) -> Result<HashMap<(String, String), Vec<StoreCallSite>>> {
-        (**self).direct_callers_for_symbols(targets)
-    }
-    fn direct_caller_counts_of(
-        &self,
-        targets: &[(String, String)],
-    ) -> Result<HashMap<(String, String), usize>> {
-        (**self).direct_caller_counts_of(targets)
-    }
-
-    fn direct_callers_bounded(
-        &self,
-        targets: &[(String, String)],
-        limit: usize,
-    ) -> Result<(HashMap<(String, String), Vec<StoreCallSite>>, bool, usize)> {
-        (**self).direct_callers_bounded(targets, limit)
-    }
-    fn callers_of(
-        &self,
-        file_rel: &Path,
-        symbol: &str,
-        depth: usize,
-    ) -> Result<StoreCallersResult> {
-        (**self).callers_of(file_rel, symbol, depth)
-    }
-    fn impact_of(&self, file_rel: &Path, symbol: &str, depth: usize) -> Result<StoreImpactResult> {
-        (**self).impact_of(file_rel, symbol, depth)
-    }
-    fn outgoing_calls_of(&self, node: &StoreNode) -> Result<Vec<StoreCallSite>> {
-        (**self).outgoing_calls_of(node)
-    }
-    fn outgoing_calls_for_symbols(
-        &self,
-        sources: &[(String, String)],
-    ) -> Result<HashMap<(String, String), Vec<StoreCallSite>>> {
-        (**self).outgoing_calls_for_symbols(sources)
-    }
-    fn resolved_self_calls_of(&self, node: &StoreNode) -> Result<Vec<StoreCallSite>> {
-        (**self).resolved_self_calls_of(node)
-    }
-    fn unresolved_calls_of(&self, node: &StoreNode) -> Result<Vec<StoreUnresolvedCall>> {
-        (**self).unresolved_calls_of(node)
-    }
-    fn ref_sites_named(
-        &self,
-        short_name: &str,
-        kinds: &[(&str, usize)],
-    ) -> Result<Vec<Vec<StoreRefSite>>> {
-        (**self).ref_sites_named(short_name, kinds)
-    }
-    fn macro_template_calls_of(&self, node: &StoreNode) -> Result<Vec<StoreUnresolvedCall>> {
-        (**self).macro_template_calls_of(node)
-    }
-    fn unresolved_method_sites_named(
-        &self,
-        name: &str,
-        language: LangId,
-    ) -> Result<Vec<StoreRefSite>> {
-        (**self).unresolved_method_sites_named(name, language)
-    }
-    fn unresolved_call_site_count(&self, language: LangId, include_tests: bool) -> Result<usize> {
-        (**self).unresolved_call_site_count(language, include_tests)
-    }
-    fn unresolved_call_sites_named(
-        &self,
-        name: &str,
-        language: LangId,
-        include_tests: bool,
-        limit: usize,
-    ) -> Result<(usize, Vec<StoreRefSite>)> {
-        (**self).unresolved_call_sites_named(name, language, include_tests, limit)
-    }
-    fn unresolved_call_site_count_named(
-        &self,
-        name: &str,
-        language: LangId,
-        include_tests: bool,
-    ) -> Result<usize> {
-        (**self).unresolved_call_site_count_named(name, language, include_tests)
-    }
-    fn call_tree(
-        &self,
-        file_rel: &Path,
-        symbol: &str,
-        depth: usize,
-    ) -> Result<callgraph::CallTreeNode> {
-        (**self).call_tree(file_rel, symbol, depth)
-    }
-    fn trace_to(
-        &self,
-        file_rel: &Path,
-        symbol: &str,
-        max_depth: usize,
-    ) -> Result<callgraph::TraceToResult> {
-        (**self).trace_to(file_rel, symbol, max_depth)
-    }
-    fn trace_to_symbol_candidates(&self, to_symbol: &str) -> Result<Vec<TraceToSymbolCandidate>> {
-        (**self).trace_to_symbol_candidates(to_symbol)
-    }
-    fn trace_to_symbol(
-        &self,
-        file_rel: &Path,
-        symbol: &str,
-        to_symbol: &str,
-        to_file: Option<&Path>,
-        max_depth: usize,
-    ) -> Result<callgraph::TraceToSymbolResult> {
-        (**self).trace_to_symbol(file_rel, symbol, to_symbol, to_file, max_depth)
     }
 }
 
@@ -4298,7 +4141,12 @@ pub fn note_module_parents(parents: &mut ModuleParents, file: &str, index: &DbFi
 }
 
 impl DbFileIndex {
-    fn from_extract(project_root: &Path, extract: &FileExtract, facts: &FactPaths<'_>) -> Self {
+    fn from_extract(
+        project_root: &Path,
+        extract: &FileExtract,
+        module_bindings: &HashMap<String, ModuleBinding>,
+        facts: &FactPaths<'_>,
+    ) -> Self {
         let module_memo = callgraph::ModuleResolutionMemo::default();
         let mut node_by_scoped = HashMap::new();
         let mut node_by_bare = HashMap::new();
@@ -4372,6 +4220,10 @@ impl DbFileIndex {
                             |file| facts.is_file(&project_root.join(file)),
                         )
                     })
+            } else if module_binding::resolver_selects_target(extract.lang) {
+                module_bindings
+                    .get(module_path)
+                    .and_then(|binding| binding.target.clone())
             } else {
                 module_target_from_dependencies(project_root, &raw_ref.dependencies, facts)
             };
@@ -4556,21 +4408,6 @@ fn parse_reexport_names(statement: &str) -> HashMap<String, String> {
     }
     names
 }
-}
-
-fn module_dependencies(
-    project_root: &Path,
-    abs_path: &Path,
-    module_path: &str,
-    facts: &FactPaths<'_>,
-) -> BTreeSet<String> {
-    module_dependencies_with_memo(
-        project_root,
-        abs_path,
-        module_path,
-        &callgraph::ModuleResolutionMemo::default(),
-        facts,
-    )
 }
 
 fn module_dependencies_with_memo(
@@ -4817,6 +4654,8 @@ fn import_kind_label(kind: ImportKind) -> &'static str {
 
 mod language;
 pub use language::lang_from_label;
+mod module_binding;
+use module_binding::ModuleBinding;
 
 pub fn normalize_file_path(project_root: &Path, path: &Path) -> Result<PathBuf> {
     let full_path = if path.is_relative() {

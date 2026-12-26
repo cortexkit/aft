@@ -16,9 +16,10 @@ on:
       # Everything that names the Rust version or decides what is stored.
       - .github/workflows/dependency-cache.yml
       - .github/actions/windows-unit-rust/**
+      - .github/actions/windows-ci-sqlite/**
       - scripts/ci-deps-cache.py
   schedule:
-    # Refill a folder that GitHub evicted, and check that main's test runs
+    # Refill a folder that GitHub evicted, and check that full test runs
     # still get something out of the folders.
     - cron: "40 5 * * *"
   workflow_dispatch:
@@ -63,8 +64,8 @@ jobs:
           - folder: windows-arm64-dev
             os: windows-11-arm
     env:
-      # The macOS and Windows runners run out of memory with more.
-      CARGO_BUILD_JOBS: ${{ startsWith(matrix.os, 'ubuntu') && '4' || '2' }}
+      # The macOS runner has 7 GB, and one compiler process can need 3 of them.
+      CARGO_BUILD_JOBS: ${{ startsWith(matrix.os, 'macos') && '2' || '4' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -87,6 +88,10 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
+
+      # The Windows test jobs of _unit-suite.yml read these folders and use it, too.
+      - uses: ./.github/actions/windows-ci-sqlite
+        if: endsWith(matrix.folder, '-dev')
 
       - id: key
         shell: bash
@@ -151,7 +156,7 @@ jobs:
 
   health:
     name: Stored dependencies still save time
-    # Red here means the last three main test runs compiled everything again.
+    # Red here means the last three runs of main or a train compiled everything again.
     # It is not part of Tests, so it never holds up a landing or a release.
     if: ${{ github.event_name != 'push' }}
     runs-on: ubuntu-24.04
@@ -163,7 +168,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Check the last main test runs
+      - name: Check the last full test runs
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-deps-cache.py health

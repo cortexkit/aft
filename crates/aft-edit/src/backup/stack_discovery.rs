@@ -8,7 +8,7 @@
 
 use super::{
     check_backup_meta_version, is_loadable_backup_path, meta_entry_count, refuse_live_history_file,
-    AftError, BackupIoBudget, DiskMeta,
+    AftError, BackupIoBudget, BackupStore, DiskMeta,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,12 +27,41 @@ pub(super) struct DiscoveryLimits {
     pub(super) examined: Arc<AtomicU64>,
 }
 
+impl BackupStore {
+    /// Discover durable paths without making their stacks resident again.
+    pub(super) fn read_session_disk_index(
+        &self,
+        session: &str,
+    ) -> Result<HashMap<PathBuf, DiskMeta>, AftError> {
+        self.read_session_disk_index_with_budget(session, BackupIoBudget::request())
+    }
+
+    pub(super) fn read_session_disk_index_with_budget(
+        &self,
+        session: &str,
+        budget: BackupIoBudget,
+    ) -> Result<HashMap<PathBuf, DiskMeta>, AftError> {
+        let Some(session_dir) = self.session_dir(session) else {
+            return Ok(HashMap::new());
+        };
+        discover_session_stacks(&session_dir, &self.discovery_limits(budget))
+    }
+}
+
 /// Discover every loadable, non-empty stack in `session_dir`. Any entry that
 /// cannot be read or understood fails the whole pass: an incomplete scan must
 /// never certify that history is absent.
 pub(super) fn discover_session_stacks(
     session_dir: &Path,
     limits: &DiscoveryLimits,
+) -> Result<HashMap<PathBuf, DiskMeta>, AftError> {
+    discover_session_stacks_with(session_dir, limits, |_, _| {})
+}
+
+pub(super) fn discover_session_stacks_with(
+    session_dir: &Path,
+    limits: &DiscoveryLimits,
+    mut stack: impl FnMut(&serde_json::Value, usize),
 ) -> Result<HashMap<PathBuf, DiskMeta>, AftError> {
     if !session_dir.exists() {
         return Ok(HashMap::new());
@@ -94,6 +123,7 @@ pub(super) fn discover_session_stacks(
         let count = meta_entry_count(&meta)
             .ok_or_else(|| meta_error("backup meta missing entry count".to_string()))?;
         if count > 0 {
+            stack(&meta, count);
             per_session.insert(
                 PathBuf::from(path),
                 DiskMeta {

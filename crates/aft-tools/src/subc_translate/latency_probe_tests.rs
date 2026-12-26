@@ -1,17 +1,14 @@
-//! Opt-in probes for the work a tool call does before its handler runs: the
-//! argument translation and the undo snapshot an edit takes first.
+//! An opt-in probe for the undo snapshot an edit takes before it runs.
 //!
-//! Both are `#[ignore]`d because the numbers depend on the machine. Run them
-//! with:
+//! It is `#[ignore]`d because the numbers depend on the machine. Run it with:
 //!
 //! ```text
-//! cargo test -p agent-file-tools --lib -- --ignored --nocapture latency_probe_tests
+//! cargo test -p aft-tools --lib -- --ignored --nocapture latency_probe_tests
 //! ```
 //!
 //! The recorded results live in
 //! `.cortexkit/internal-docs/investigations/edit-translate-latency.md`.
 
-use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -43,141 +40,11 @@ fn fixture_file(root: &Path, name: &str, lines: usize, token: &str) -> PathBuf {
     path
 }
 
-fn ten_hunk_find_replace(padding: usize) -> Value {
-    let filler = "x".repeat(padding);
-    let hunks: Vec<Value> = (0..10)
-        .map(|index| {
-            let line = 40 * index + 7;
-            json!({
-                "oldString": format!("const VALUE_{line} = \"TOKEN_A\"; {filler}"),
-                "newString": format!("const VALUE_{line} = \"TOKEN_B\"; {filler}"),
-            })
-        })
-        .collect();
-    json!({ "path": "two.ts", "edits": hunks })
-}
-
-fn ten_hunk_lines() -> Value {
-    let items: Vec<Value> = (0..10)
-        .map(|index| {
-            let line = index * 40 + 1;
-            json!({ "startLine": line, "endLine": line + 1, "content": format!("// block {index}\n") })
-        })
-        .collect();
-    json!({ "path": "two.ts", "edits": items })
-}
-
-fn patch(hunks: usize) -> String {
-    let mut text = String::from("*** Begin Patch\n");
-    text.push_str("*** Update File: one.ts\n");
-    for index in 0..hunks {
-        let line = 40 * index + 7;
-        text.push_str(&format!("@@ const VALUE_{line} @@\n"));
-        text.push_str(&format!("-const VALUE_{line} = \"TOKEN_A\";\n"));
-        text.push_str(&format!("+const VALUE_{line} = \"TOKEN_B\";\n"));
-    }
-    text.push_str("*** End Patch\n");
-    text
-}
-
-fn translate_cases() -> Vec<(&'static str, &'static str, Value)> {
-    let body = "export const x = 1;\n".repeat(300);
-    vec![
-        (
-            "edit",
-            "find/replace 1 hunk",
-            json!({
-                "path": "one.ts",
-                "edits": [{ "oldString": "const VALUE_47 = \"TOKEN_A\";", "newString": "const VALUE_47 = \"TOKEN_B\";" }],
-            }),
-        ),
-        ("edit", "find/replace 10 hunks", ten_hunk_find_replace(0)),
-        (
-            "edit",
-            "find/replace 10 hunks, 4 KB",
-            ten_hunk_find_replace(200),
-        ),
-        ("edit", "line-range 10 hunks", ten_hunk_lines()),
-        (
-            "edit",
-            "oldString/newString folded",
-            json!({
-                "path": "one.ts",
-                "oldString": "const VALUE_7 = \"TOKEN_A\";",
-                "newString": "const VALUE_7 = \"TOKEN_B\";",
-            }),
-        ),
-        (
-            "write",
-            "6 KB body",
-            json!({ "path": "three.ts", "content": body }),
-        ),
-        ("apply_patch", "1 hunk", json!({ "patchText": patch(1) })),
-        ("apply_patch", "10 hunks", json!({ "patchText": patch(10) })),
-    ]
-}
-
-fn translate(tool: &str, args: &Value, project_root: &Path, app_ctx: &crate::context::AppContext) {
-    // The probe `run_tool_call` installs for a glob-spelled target. It is
-    // consulted only for arguments that reach the glob branch, so a call it
-    // receives names a filesystem validation the prepare performed.
-    let probe = |resolved: &str| {
-        crate::commands::edit_match::classify_edit_target(resolved, app_ctx, "probe")
-            .is_refused_as_pattern(resolved)
-    };
-    let typed = args.as_object().expect("probe arguments are an object");
-    if let Err(error) = crate::subc_translate::subc_translate_owned_with_edit_target_probe(
-        tool,
-        Value::Object(typed.clone()),
-        project_root,
-        crate::subc_translate::TranslateContext::default(),
-        &probe,
-    ) {
-        panic!("probe arguments must translate: {:?}", error.message);
-    }
-}
-
 fn pair(mut samples: Vec<Duration>) -> (f64, f64) {
     samples.sort_unstable();
     let p50 = samples[samples.len() / 2].as_secs_f64() * 1000.0;
     let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)].as_secs_f64() * 1000.0;
     (p50, p95)
-}
-
-#[test]
-#[ignore = "timing and allocation probe; run with --ignored --nocapture"]
-fn edit_translate_timing_probe() {
-    let project_root = root("translate");
-    fixture_file(&project_root, "one.ts", 400, "TOKEN_A");
-    fixture_file(&project_root, "two.ts", 400, "TOKEN_A");
-    fixture_file(&project_root, "three.ts", 400, "TOKEN_C");
-    let app_ctx = crate::test_context(
-        Box::new(crate::parser::TreeSitterProvider::new()),
-        crate::config::Config::default(),
-    );
-
-    println!(
-        "{:12} {:28} {:>10} {:>10} {:>12}",
-        "tool", "shape", "p50 ms", "p95 ms", "allocations"
-    );
-    for (tool, label, args) in translate_cases() {
-        translate(tool, &args, &project_root, &app_ctx);
-
-        let mut samples = Vec::new();
-        for _ in 0..SAMPLES {
-            let started = Instant::now();
-            translate(tool, &args, &project_root, &app_ctx);
-            samples.push(started.elapsed());
-        }
-        let (p50, p95) = pair(samples);
-
-        // The crate's test allocator counts this thread's allocations, so the
-        // number is the translate call's own.
-        let (_, used) = crate::test_allocations::count(|| {
-            translate(tool, &args, &project_root, &app_ctx);
-        });
-        println!("{tool:12} {label:28} {p50:10.3} {p95:10.3} {used:12}");
-    }
 }
 
 /// A store rooted at `root/backups`, the layout the daemon uses. Each timing

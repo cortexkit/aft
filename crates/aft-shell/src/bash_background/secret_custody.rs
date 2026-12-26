@@ -545,7 +545,7 @@ impl SecretLines {
 }
 
 pub(super) fn append_lines(output: &mut String, lines: &[String], envelope: Option<&ListEnvelope>) {
-    let trailer = envelope.map(crate::list_surfaces::bash::envelope_trailer);
+    let trailer = envelope.map(aft_compress::bash_list_surface::envelope_trailer);
     for line in lines {
         crate::local_secret::refusal::append_ending_line(output, line, trailer.as_deref());
     }

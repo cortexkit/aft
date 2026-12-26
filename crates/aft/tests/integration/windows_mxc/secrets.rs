@@ -744,12 +744,7 @@ impl approval::Consent for Approvals {
             ))
         })
     }
-    fn read<'a>(
-        &'a self,
-        id: &'a str,
-        _: bool,
-        _: &'a aft::local_secret::card_log::CardLog,
-    ) -> approval::ApprovalFuture<'a, Value> {
+    fn read<'a>(&'a self, id: &'a str, _: bool) -> approval::ApprovalFuture<'a, Value> {
         Box::pin(async move {
             Ok(
                 json!({"kind": "consent", "state": "answered", "elicitation_id": id, "round": 0,

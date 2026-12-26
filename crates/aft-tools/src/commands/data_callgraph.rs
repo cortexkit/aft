@@ -69,7 +69,7 @@ pub(crate) fn access(ctx: &AppContext) -> Access {
 }
 
 fn fresh_graph(checkout: &DataCheckout) -> Access {
-    match checkout.fresh_callgraph_view() {
+    match crate::bounded_io::outside_budget(|| checkout.fresh_callgraph_view()) {
         Fresh::Ready(view) => Access::Ready(view.callgraph(), view, None),
         Fresh::Building => Access::Building,
         Fresh::Failed(failure) => failed_graph(checkout, &failure),

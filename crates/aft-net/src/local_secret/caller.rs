@@ -208,7 +208,9 @@ impl VerifiedCaller {
         self.identity
     }
 
-    /// Compare the running image, not argv[0], a basename, or the peer's message.
+    /// Compare the running image, not argv[0], a basename, or the peer's message. This
+    /// says what the process runs now. The connection can be in other hands by then, and
+    /// the program can run code that the command gave it.
     pub fn verify_image(
         &self,
         binary: &TrustedBinary,

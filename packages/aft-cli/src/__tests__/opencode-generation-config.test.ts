@@ -1092,6 +1092,26 @@ describe("OpenCode plugin registration follows the host's key", () => {
     }
   }
 
+  test("doctor --fix keeps host tools that only OpenCode's harness block needs", async () => {
+    const entry = pinnedPluginEntry(getSelfVersion());
+    const off = { disabled_tools: ["bash", "apply_patch"] };
+    const kept = await runFixOverConfig(
+      "aft-cli-fix-host-opencode-block-",
+      "v2",
+      { plugins: [entry] },
+      { harnesses: { opencode: off } },
+    );
+    expect(kept.server.plugins).toEqual([entry]);
+
+    const removed = await runFixOverConfig(
+      "aft-cli-fix-host-pi-block-",
+      "v2",
+      { plugins: [entry] },
+      { harnesses: { pi: off } },
+    );
+    expect(removed.server.plugins).toEqual([entry, "-opencode.tool.shell", "-opencode.tool.patch"]);
+  });
+
   test("a V2 host reads `plugins` and a V1 host reads `plugin`", () => {
     const root = tempRoot("aft-cli-registered-key-");
     const entry = pinnedPluginEntry(getSelfVersion());

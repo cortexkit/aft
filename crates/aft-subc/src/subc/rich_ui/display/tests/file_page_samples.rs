@@ -1,6 +1,6 @@
 use super::*;
 use crate::protocol::RawRequest;
-use crate::subc::tool_views::{checker, view, SHIPPED};
+use crate::subc::tool_views::{checker, legacy_pins, view};
 use occipital_lang::{Profile, TreeNode, TreeValue};
 
 const FIXTURE: &str = "../aft/tests/fixtures/tool_views/file-page-samples.json";
@@ -17,8 +17,7 @@ pub(super) fn capture_with_setup(
     input: Value,
     setup: impl FnOnce(&std::path::Path, &crate::context::AppContext),
 ) -> Value {
-    let pin = SHIPPED
-        .keys()
+    let pin = legacy_pins()
         .find(|pin| pin.starts_with(&format!("tp1:{tool}:")))
         .unwrap();
     let f = fixture_with_call(tool, name, Some(pin.clone()), input.clone());
@@ -99,8 +98,7 @@ pub(super) fn capture_with_setup(
 fn render_page(sample: &mut Value) {
     let tool = sample["tool"].as_str().unwrap();
     let name = sample["name"].as_str().unwrap();
-    let pin = SHIPPED
-        .keys()
+    let pin = legacy_pins()
         .find(|pin| pin.starts_with(&format!("tp1:{tool}:")))
         .unwrap();
     let manifest = view(pin).unwrap();
@@ -392,7 +390,7 @@ fn capture_file_failure(
     validate_detail(detail.body.as_object().unwrap()).unwrap();
     for publication in &writes {
         let pin = &publication.identity.schema_pin;
-        assert!(SHIPPED.contains_key(pin));
+        assert!(legacy_pins().any(|legacy| legacy == pin));
         let write = DisplayWrite::new(
             Principal::Direct,
             name,
@@ -505,8 +503,7 @@ fn assert_indexed_boundary_cut(indexed: &Value, legacy: &Value) {
         assert_eq!(cut["patchFileCount"], 2);
         assert_eq!(cut["patchFailures"], json!([indexed["patchFailures"][0]]));
         validate_detail(cut.as_object().unwrap()).unwrap();
-        let pin = SHIPPED
-            .keys()
+        let pin = legacy_pins()
             .find(|pin| pin.starts_with("tp1:apply_patch:"))
             .unwrap();
         let write = DisplayWrite::new(

@@ -607,10 +607,12 @@ fn read_source_tail_with_notice(
         if max_bytes == 0 {
             return Ok((Vec::new(), source.len(&file)? > 0));
         }
-        let (mut bytes, truncated) =
-            source.record_result("read_tail", file.tail(max_bytes), |(bytes, _)| {
+        let context_bytes = max_bytes.saturating_mul(2);
+        let (mut bytes, more) =
+            source.record_result("read_tail", file.tail(context_bytes), |(bytes, _)| {
                 Some(bytes.len() as u64)
             })?;
+        let truncated = more || bytes.len() > max_bytes;
         if truncated {
             let mut first = if keep_notice {
                 source
@@ -620,7 +622,14 @@ fn read_source_tail_with_notice(
                 Vec::new()
             };
             let header = super::escape_output::header_len(&first);
-            let from = bytes.len().saturating_sub(max_bytes.saturating_sub(header));
+            let capacity = max_bytes.saturating_sub(header);
+            let from = bytes.len().saturating_sub(capacity);
+            let from = aft_base::text_boundary::preserve_token_boundaries(
+                &bytes,
+                from..bytes.len(),
+                capacity,
+            )
+            .start;
             bytes.drain(..from);
             bytes = align_start_to_utf8(bytes);
             if header > 0 {
@@ -711,11 +720,29 @@ fn read_single_file_head_tail(
     }
     let head_len = head_bytes.min(max_bytes) as u64;
     let tail_len = tail_bytes.min(max_bytes.saturating_sub(head_len as usize)) as u64;
-    let head = read_source_range(source, 0, head_len)?;
-    let tail_start = total_bytes.saturating_sub(tail_len);
-    let tail = read_source_range(source, tail_start, tail_len)?;
+    let mut head =
+        source.read_range(&mut file, 0, (head_len + max_bytes as u64).min(total_bytes))?;
+    let tail_context = (tail_len + max_bytes as u64).min(total_bytes);
+    let mut tail = if tail_len == 0 {
+        Vec::new()
+    } else {
+        source.read_range(&mut file, total_bytes - tail_context, tail_context)?
+    };
+    let head_end = (head_len as usize).min(head.len());
+    let tail_start = ((tail_context - tail_len) as usize).min(tail.len());
+    let head_end =
+        aft_base::text_boundary::preserve_token_boundaries(&head, 0..head_end, max_bytes).end;
+    let tail_start = aft_base::text_boundary::preserve_token_boundaries(
+        &tail,
+        tail_start..tail.len(),
+        max_bytes,
+    )
+    .start;
+    head.truncate(head_end);
+    tail.drain(..tail_start);
+    let omitted = total_bytes.saturating_sub((head.len() + tail.len()) as u64);
     Ok(BoundedRead {
-        text: join_head_tail_bytes(head, tail, total_bytes.saturating_sub(head_len + tail_len)),
+        text: join_head_tail_bytes(align_end_to_utf8(head), align_start_to_utf8(tail), omitted),
         truncated: true,
         total_bytes,
         read_gaps: Vec::new(),
@@ -929,6 +956,7 @@ fn redistribute_unused_budget(len: u64, own_budget: &mut usize, other_budget: &m
     }
 }
 
+#[cfg(test)]
 fn read_source_range(source: &ArtifactSource, start: u64, len: u64) -> io::Result<Vec<u8>> {
     if len == 0 {
         return Ok(Vec::new());
@@ -1020,6 +1048,33 @@ fn align_end_to_utf8_with(mut bytes: Vec<u8>, mut visit: impl FnMut()) -> Vec<u8
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_boundaries_protect_live_capture_tails_and_both_input_edges() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        let token = "Az-012345_6789+/=BCDef";
+        let input = format!(
+            "head {}{token}{}{token}{} tail",
+            " ".repeat(49),
+            " ".repeat(200),
+            " ".repeat(48)
+        );
+        std::fs::write(&path, input).unwrap();
+        let source = ArtifactSource::Exact(path);
+        let read = read_single_file_head_tail(&source, 128, 64, 64).unwrap();
+        let (tail, truncated) = read_source_tail(&source, 64).unwrap();
+        assert!(truncated);
+        assert!(read.text.starts_with("head "));
+        assert!(read.text.ends_with(" tail"));
+        assert!(tail.ends_with(b" tail"));
+        for piece in token.as_bytes().windows(8) {
+            assert!(!read.text.as_bytes().windows(8).any(|bytes| bytes == piece));
+            assert!(!tail.windows(8).any(|bytes| bytes == piece));
+        }
+    }
+
     use super::*;
 
     #[test]

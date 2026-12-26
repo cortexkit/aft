@@ -5,21 +5,59 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aft_base::clock_pass::{begin_age_pass, Pass};
+use aft_base::held_entry::{EntryKind, HeldEntry};
 use serde::{Deserialize, Serialize};
 
+use crate::backup::restore_files::rollback_created_dirs;
 use crate::backup::{hash_session, BackupStore, CapturedRegularFile, DiskFileVersion};
 use crate::error::AftError;
 use crate::fs_lock;
 
 use crate::backup::namespace;
 
+pub(crate) const CHECKPOINTS_DIR: &str = "checkpoints";
+/// A sibling of the `checkpoints` directory that AFT 0.75.0 scans and trims.
+pub const AUTOMATIC_CHECKPOINTS_DIR: &str = "automatic-checkpoints";
+pub(crate) const CHECKPOINT_DIRS: [&str; 2] = [CHECKPOINTS_DIR, AUTOMATIC_CHECKPOINTS_DIR];
+
 const CHECKPOINT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Named checkpoints are deliberately bounded per session so a busy session
 /// cannot grow an unbounded durable artifact store.
 pub(crate) const MAX_NAMED_CHECKPOINTS_PER_SESSION: usize = 20;
+
+/// Checkpoints that AFT makes itself, before an undo overwrites a changed file
+/// or for the rollback of an operation, have a limit of their own. Otherwise
+/// they would push out the ones that an agent or a person made on purpose.
+const MAX_AUTOMATIC_CHECKPOINTS_PER_SESSION: usize = 20;
+
+pub(crate) const MAX_CHECKPOINTS_PER_SESSION: usize =
+    MAX_NAMED_CHECKPOINTS_PER_SESSION + MAX_AUTOMATIC_CHECKPOINTS_PER_SESSION;
+
+/// Who asked for a checkpoint, and what it has to hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckpointRequest {
+    /// An agent or a person named it.
+    Named { explicit_files: bool },
+    /// AFT can roll an operation back with it.
+    Automatic,
+    /// An undo is about to overwrite the files. It must hold all of them.
+    BeforeUndo,
+}
+
+/// Whether AFT made the checkpoint `name` to save files before an undo. AFT
+/// 0.75.0 didn't record that apart from the name `external-change-<file>-<time
+/// in nanoseconds>`.
+pub(crate) fn is_name_of_saved_change(name: &str) -> bool {
+    name.strip_prefix("external-change-")
+        .and_then(|rest| rest.rsplit_once('-'))
+        .is_some_and(|(_, time)| {
+            time.len() >= 19 && time.bytes().all(|digit| digit.is_ascii_digit())
+        })
+}
 
 // Status is a bounded observation, not hydration: it reads each checkpoint's
 // `meta.json` and none of its saved files. Generous session budgets keep
@@ -106,6 +144,10 @@ const NAMED_CHECKPOINT_RETENTION_SECS: u64 = NAMED_CHECKPOINT_RETENTION_DAYS * 2
 const CHECKPOINT_SCHEMA_VERSION: u32 = 1;
 const IMPORTED_CHECKPOINT_SCHEMA_VERSION: u32 = 2;
 #[cfg(test)]
+#[path = "checkpoint_limit_tests.rs"]
+mod limit_tests;
+mod link_targets;
+#[cfg(test)]
 #[path = "agent_data/ordinary_checkpoint_format_tests.rs"]
 mod ordinary_format_tests;
 #[path = "agent_data/checkpoint.rs"]
@@ -139,7 +181,8 @@ pub struct CheckpointInfo {
     pub created_at: u64,
     /// Durable checkpoint directory, when the store has a storage namespace.
     pub storage_path: Option<PathBuf>,
-    /// Older checkpoint names evicted to keep the per-session retention cap.
+    /// Older checkpoint names evicted to keep the per-session retention cap,
+    /// also those that an interrupted creation had left over it.
     pub evicted: Vec<String>,
     /// Paths that could not be snapshotted (e.g. deleted since last edit),
     /// paired with the OS-level error that stopped us from reading them.
@@ -173,6 +216,7 @@ pub struct CheckpointPurge {
 #[derive(Debug, Clone)]
 struct Checkpoint {
     imported_guards: HashMap<PathBuf, crate::agent_data::ImportedGuard>,
+    link_targets: HashMap<PathBuf, PathBuf>,
     name: String,
     file_contents: HashMap<PathBuf, CheckpointFile>,
     pending_purge: Vec<DiskCheckpointFileMeta>,
@@ -180,6 +224,10 @@ struct Checkpoint {
     /// Nanosecond-resolution creation ordering prevents ties from making
     /// retention nondeterministic when callers create several checkpoints in a second.
     created_order: u64,
+    /// AFT made it itself, so it counts towards the limit for those.
+    automatic: bool,
+    /// Old automatic checkpoints still live alongside named checkpoints.
+    automatic_storage: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -202,11 +250,15 @@ struct CheckpointFile {
 struct DiskCheckpointMeta {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     imported_guards: HashMap<PathBuf, crate::agent_data::ImportedGuard>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    link_targets: HashMap<PathBuf, PathBuf>,
     schema_version: u32,
     session_id: String,
     name: String,
     created_at: u64,
     created_order: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    automatic: bool,
     files: Vec<DiskCheckpointFileMeta>,
     /// Keep the path-to-blob mapping until unlink succeeds, including across restarts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -451,8 +503,8 @@ struct CheckpointLockGuard {
 #[doc(hidden)]
 pub struct StatusCountSource {
     session: String,
-    /// `None` for a store without durable storage: memory is all there is.
-    dir: Option<PathBuf>,
+    /// Empty for a store without durable storage: memory is all there is.
+    dirs: Vec<PathBuf>,
     resident: usize,
     other_sessions: usize,
 }
@@ -481,9 +533,10 @@ impl StatusCountSource {
     }
 
     fn count(&self, manifest_bytes: usize) -> Option<StatusCounts> {
-        let session = match &self.dir {
-            Some(dir) => count_checkpoint_manifests(dir, &self.session, manifest_bytes)?,
-            None => self.resident,
+        let session = if self.dirs.is_empty() {
+            self.resident
+        } else {
+            count_checkpoint_manifests(&self.dirs, &self.session, manifest_bytes)?
         };
         Some(StatusCounts {
             session,
@@ -497,21 +550,36 @@ impl StatusCountSource {
 /// checkpoint whose saved files were damaged still counts; `list` and restore
 /// report that damage. Recovery, migration, retention or insufficient evidence
 /// makes this observation unknown rather than repairing storage.
-fn count_checkpoint_manifests(dir: &Path, session: &str, manifest_bytes: usize) -> Option<usize> {
+fn count_checkpoint_manifests(
+    dirs: &[PathBuf],
+    session: &str,
+    manifest_bytes: usize,
+) -> Option<usize> {
     use std::io::Read;
     // Commit records are published by replacement, so file identity detects a
     // concurrent publication on Windows too.
-    let dir_version = match crate::file_identity::metadata(dir) {
-        Ok((meta, identity)) => StatusFileVersion::from_metadata(meta, identity)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(0),
-        Err(_) => return None,
-    };
-    let entries = fs::read_dir(dir).ok()?;
-    let mut evidence = vec![(dir.to_path_buf(), dir_version)];
+    let mut evidence = Vec::new();
+    let mut missing = Vec::new();
+    let mut entries = Vec::new();
+    for dir in dirs {
+        match crate::file_identity::metadata(dir) {
+            Ok((meta, identity)) => {
+                evidence.push((
+                    dir.clone(),
+                    StatusFileVersion::from_metadata(meta, identity)?,
+                ));
+                entries.push(fs::read_dir(dir).ok()?);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(dir),
+            Err(_) => return None,
+        }
+    }
     let mut bytes_left = manifest_bytes;
-    let mut count = 0;
+    let mut named = 0;
+    let mut automatic = 0;
     let mut examined = 0;
-    for entry in entries.take(STATUS_DIRECTORY_ENTRIES) {
+    let mut names = HashSet::new();
+    for entry in entries.into_iter().flatten().take(STATUS_DIRECTORY_ENTRIES) {
         examined += 1;
         #[cfg(any(test, feature = "test-support"))]
         STATUS_SCAN_ENTRIES.with(|count| count.set(count.get() + 1));
@@ -550,10 +618,12 @@ fn count_checkpoint_manifests(dir: &Path, session: &str, manifest_bytes: usize) 
             // keeps the others, so it doesn't count here either.
             continue;
         };
-        if !matches!(
-            meta.schema_version,
-            CHECKPOINT_SCHEMA_VERSION | IMPORTED_CHECKPOINT_SCHEMA_VERSION
-        ) || meta.session_id != session
+        if !names.insert(name.clone())
+            || !matches!(
+                meta.schema_version,
+                CHECKPOINT_SCHEMA_VERSION | IMPORTED_CHECKPOINT_SCHEMA_VERSION
+            )
+            || meta.session_id != session
             || meta.name != name
             || meta.pending_drop
             || !meta.pending_purge.is_empty()
@@ -562,8 +632,15 @@ fn count_checkpoint_manifests(dir: &Path, session: &str, manifest_bytes: usize) 
         {
             return None;
         }
-        count += 1;
-        if count > MAX_NAMED_CHECKPOINTS_PER_SESSION {
+        if meta.automatic || is_name_of_saved_change(&name) {
+            automatic += 1;
+        } else {
+            named += 1;
+        }
+        // More of a kind than its limit allows means that a cleanup is due.
+        if named > MAX_NAMED_CHECKPOINTS_PER_SESSION
+            || automatic > MAX_AUTOMATIC_CHECKPOINTS_PER_SESSION
+        {
             return None;
         }
     }
@@ -571,10 +648,10 @@ fn count_checkpoint_manifests(dir: &Path, session: &str, manifest_bytes: usize) 
     if examined == STATUS_DIRECTORY_ENTRIES {
         return None;
     }
-    evidence
+    (missing.iter().all(|dir| matches!(fs::symlink_metadata(dir), Err(error) if error.kind() == io::ErrorKind::NotFound)) && evidence
         .iter()
-        .all(|(path, version)| StatusFileVersion::of_path(path) == Some(*version))
-        .then_some(count)
+        .all(|(path, version)| StatusFileVersion::of_path(path) == Some(*version)))
+        .then_some(named + automatic)
 }
 
 impl CheckpointStore {
@@ -821,28 +898,43 @@ impl CheckpointStore {
         files: Vec<PathBuf>,
         backup_store: &BackupStore,
     ) -> Result<CheckpointInfo, AftError> {
-        let explicit_request = !files.is_empty();
+        let request = CheckpointRequest::Named {
+            explicit_files: !files.is_empty(),
+        };
         self.create_impl(
             session,
             name,
             files,
             Some(backup_store),
             None,
-            explicit_request,
+            request,
+            HashMap::new(),
         )
     }
 
     /// Checkpoint exactly `files`, with no fallback to the backup store's
-    /// tracked files. Used by undo to preserve content changed outside AFT
-    /// while the backup store is already borrowed for the restore.
+    /// tracked files.
     pub fn create_for_files(
         &mut self,
         session: &str,
         name: &str,
         files: Vec<PathBuf>,
     ) -> Result<CheckpointInfo, AftError> {
-        let explicit_request = !files.is_empty();
-        self.create_impl(session, name, files, None, None, explicit_request)
+        self.create_for_files_with_link_targets(session, name, files, HashMap::new())
+    }
+
+    /// Save exactly `files` before an undo overwrites them, while the backup
+    /// store is already borrowed for the restore. If one of them can't be read,
+    /// nothing is saved and no other checkpoint goes. The result then names it
+    /// in `skipped`, and the undo must not go on.
+    pub fn create_before_undo(
+        &mut self,
+        session: &str,
+        name: &str,
+        files: Vec<PathBuf>,
+    ) -> Result<CheckpointInfo, AftError> {
+        let request = CheckpointRequest::BeforeUndo;
+        self.create_impl(session, name, files, None, None, request, HashMap::new())
     }
 
     /// Snapshot a previously authorized tracked set without reacquiring the
@@ -854,9 +946,13 @@ impl CheckpointStore {
         name: &str,
         files: Vec<PathBuf>,
     ) -> Result<CheckpointInfo, AftError> {
-        self.create_impl(session, name, files, None, None, false)
+        let request = CheckpointRequest::Named {
+            explicit_files: false,
+        };
+        self.create_impl(session, name, files, None, None, request, HashMap::new())
     }
 
+    /// Save files that AFT already read, for the rollback of an operation.
     #[doc(hidden)]
     pub fn create_from_captures(
         &mut self,
@@ -866,17 +962,18 @@ impl CheckpointStore {
         backup_store: &BackupStore,
         captures: &mut HashMap<PathBuf, CapturedRegularFile>,
     ) -> Result<CheckpointInfo, AftError> {
-        let explicit_request = !files.is_empty();
         self.create_impl(
             session,
             name,
             files,
             Some(backup_store),
             Some(captures),
-            explicit_request,
+            CheckpointRequest::Automatic,
+            HashMap::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_impl(
         &mut self,
         session: &str,
@@ -884,14 +981,19 @@ impl CheckpointStore {
         files: Vec<PathBuf>,
         backup_store: Option<&BackupStore>,
         mut captures: Option<&mut HashMap<PathBuf, CapturedRegularFile>>,
-        explicit_request: bool,
+        request: CheckpointRequest,
+        mut link_targets: HashMap<PathBuf, PathBuf>,
     ) -> Result<CheckpointInfo, AftError> {
+        let explicit_request = match request {
+            CheckpointRequest::Named { explicit_files } => explicit_files,
+            CheckpointRequest::Automatic | CheckpointRequest::BeforeUndo => !files.is_empty(),
+        };
         let native_session = session;
         let session = &*namespace::request_session(native_session)?;
         let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
         validate_checkpoint_name(name)?;
         self.run_process_maintenance_once_locked(session)?;
-        self.hydrate_session_locked(session)?;
+        let mut evicted = self.hydrate_session_locked(session)?;
         let file_list = match backup_store {
             Some(backup_store) if files.is_empty() => {
                 backup_store.try_tracked_files(native_session)?
@@ -948,28 +1050,67 @@ impl CheckpointStore {
         }
 
         let created_at = current_timestamp();
-        let created_order = current_timestamp_nanos()
-            .saturating_add(self.blob_counter.fetch_add(1, Ordering::Relaxed));
+        if request == CheckpointRequest::BeforeUndo && !skipped.is_empty() {
+            return Ok(CheckpointInfo {
+                name: name.to_string(),
+                file_count: 0,
+                created_at,
+                storage_path: None,
+                evicted,
+                skipped,
+                paths: Vec::new(),
+                unchanged: Vec::new(),
+            });
+        }
+        let mut created_order = current_timestamp_nanos();
+        if let Some(highest) = self
+            .checkpoints
+            .get(session)
+            .into_iter()
+            .flat_map(|held| held.values())
+            .map(|checkpoint| checkpoint.created_order)
+            .max()
+        {
+            let next = highest.checked_add(1).ok_or_else(|| AftError::IoError {
+                path: name.to_owned(),
+                message: "checkpoint order is exhausted".to_owned(),
+            })?;
+            created_order = created_order.max(next);
+        }
         let file_count = file_contents.len();
         let mut captured_paths = file_contents.keys().cloned().collect::<Vec<_>>();
         captured_paths.sort();
+        link_targets
+            .retain(|link, target| Checkpoint::holds_link_and_target(&file_contents, link, target));
         let checkpoint = Checkpoint {
             pending_purge: Vec::new(),
             imported_guards: HashMap::new(),
+            link_targets,
             name: name.to_string(),
             file_contents,
             created_at,
             created_order,
+            automatic: !matches!(request, CheckpointRequest::Named { .. }),
+            automatic_storage: !matches!(request, CheckpointRequest::Named { .. }),
         };
-        let storage_path = self.durable_checkpoint_dir(session, name);
+        let storage_path = self.checkpoint_storage_path(session, &checkpoint);
 
         self.persist_checkpoint_locked(session, &checkpoint)?;
+        if let Some(old) = self
+            .checkpoints
+            .get(session)
+            .and_then(|held| held.get(name))
+        {
+            if old.automatic_storage != checkpoint.automatic_storage {
+                self.remove_checkpoint_from_disk_locked(session, name)?;
+            }
+        }
         self.checkpoints
             .entry(session.to_string())
             .or_default()
             .insert(name.to_string(), checkpoint);
 
-        let evicted = self.evict_excess_checkpoints_locked(session)?;
+        evicted.extend(self.evict_excess_checkpoints_locked(session)?);
 
         if skipped.is_empty() {
             crate::slog_info!("checkpoint created: {} ({} files)", name, file_count);
@@ -1204,11 +1345,11 @@ impl CheckpointStore {
             else {
                 continue;
             };
-            if self.durable_checkpoint_dir(session, &name).is_some() {
+            if let Some(dir) = self.checkpoint_storage_path(session, &checkpoint) {
                 let file_count_before = checkpoint.file_contents.len();
                 let had_pending_purge = !checkpoint.pending_purge.is_empty();
                 let (paths, failures, pending_drop) =
-                    self.purge_durable_checkpoint_locked(session, &mut checkpoint, matches);
+                    self.purge_durable_checkpoint_locked(&dir, &mut checkpoint, matches);
                 crate::tool_progress::report();
                 let removed_checkpoint_entry = checkpoint.file_contents.len() < file_count_before;
                 let finished_pending_purge =
@@ -1224,7 +1365,7 @@ impl CheckpointStore {
                     && checkpoint.pending_purge.is_empty()
                     && (pending_drop || removed_checkpoint_entry || finished_pending_purge)
                 {
-                    match self.remove_checkpoint_from_disk_locked(session, &name) {
+                    match self.remove_checkpoint_dir(&dir) {
                         Ok(()) => {
                             report.pruned.retain(|(pruned, _)| pruned != &name);
                             report.dropped.push(name);
@@ -1262,6 +1403,9 @@ impl CheckpointStore {
             if checkpoint.file_contents.is_empty() {
                 report.dropped.push(name);
             } else {
+                checkpoint.link_targets.retain(|link, target| {
+                    Checkpoint::holds_link_and_target(&checkpoint.file_contents, link, target)
+                });
                 self.checkpoints
                     .entry(session.to_string())
                     .or_default()
@@ -1279,13 +1423,10 @@ impl CheckpointStore {
 
     fn purge_durable_checkpoint_locked(
         &self,
-        session: &str,
+        dir: &Path,
         checkpoint: &mut Checkpoint,
         matches: &dyn Fn(&Path) -> bool,
     ) -> (Vec<PathBuf>, Vec<String>, bool) {
-        let dir = self
-            .durable_checkpoint_dir(session, &checkpoint.name)
-            .unwrap();
         let meta_path = dir.join("meta.json");
         let io_error = |error: io::Error| format!("{}: {error}", meta_path.display());
         let mut meta = match fs::read(&meta_path).and_then(|bytes| {
@@ -1312,10 +1453,19 @@ impl CheckpointStore {
         // rewritten, so a failed metadata save cannot corrupt the old snapshot.
         if changed {
             meta.pending_drop = meta.files.is_empty();
+            let retained_paths: HashSet<_> = meta
+                .files
+                .iter()
+                .map(|file| Path::new(&file.original_path))
+                .collect();
+            meta.link_targets.retain(|link, target| {
+                retained_paths.contains(link.as_path()) && retained_paths.contains(target.as_path())
+            });
             if let Err(error) = save_checkpoint_meta(&dir, &meta) {
                 return (Vec::new(), vec![io_error(error)], false);
             }
         }
+        checkpoint.link_targets.clone_from(&meta.link_targets);
         checkpoint.pending_purge = meta.pending_purge.clone();
         let mut failures = Vec::new();
         let mut removed = Vec::new();
@@ -1447,7 +1597,10 @@ impl CheckpointStore {
         let resident = self.checkpoints.get(session).map_or(0, HashMap::len);
         Some(StatusCountSource {
             session: session.to_string(),
-            dir: self.durable_session_dir(session),
+            dirs: self
+                .durable_session_dirs(session)
+                .map(|(_, dir)| dir)
+                .collect(),
             resident,
             other_sessions: self.total_count() - resident,
         })
@@ -1476,36 +1629,82 @@ impl CheckpointStore {
         let _mutation_lock = match self.acquire_mutation_lock(None) {
             Ok(lock) => lock,
             Err(error) => {
-                crate::slog_warn!("checkpoint cleanup lock failed: {}", error);
+                Pass::Checkpoints.failed(error);
                 return;
             }
         };
         self.apply_namespace_request();
         self.run_pending_unbound_migration_locked();
         if let Err(error) = self.cleanup_locked(None) {
-            crate::slog_warn!("checkpoint cleanup failed: {}", error);
+            Pass::Checkpoints.failed(error);
         }
     }
 
     /// Sweep the shared agent directory even if no route uses checkpoints.
     /// Skip a busy store and let the next maintenance pass retry.
     pub fn sweep_agent_storage(storage: &Path) {
+        Self::sweep_agent_storage_at(storage, SystemTime::now());
+    }
+
+    fn sweep_agent_storage_at(storage: &Path, wall: SystemTime) {
         use crate::backup::namespace::AGENT_SEGMENT;
         let Some(boundary) = crate::interrupted_storage::storage_child_dir(storage, AGENT_SEGMENT)
         else {
             return;
         };
-        let checkpoints = storage.join(AGENT_SEGMENT).join("checkpoints");
-        if !checkpoint_sweep_directory(&checkpoints)
-            || !boundary.should_descend(&checkpoints).unwrap_or(false)
+        let pass = Pass::Checkpoints;
+        let age = begin_age_pass(&storage.join(AGENT_SEGMENT), pass, wall);
+        let mut failure = age.error.map(|error| {
+            format!("checkpoint maintenance could not check or save the sweep clock: {error}")
+        });
+        if !age.may_delete {
+            if let Some(error) = failure {
+                crate::slog_warn!("{error}");
+            }
+            return;
+        }
+        let now = wall
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        for domain in CHECKPOINT_DIRS {
+            let checkpoints = storage.join(AGENT_SEGMENT).join(domain);
+            Self::sweep_agent_checkpoint_root(storage, &checkpoints, &boundary, now, &mut failure);
+        }
+        if let Some(error) = failure {
+            crate::slog_warn!("{error}");
+        } else {
+            pass.succeeded(wall);
+        }
+    }
+
+    fn sweep_agent_checkpoint_root(
+        storage: &Path,
+        checkpoints: &Path,
+        boundary: &crate::walk_boundary::DeviceBoundary,
+        now: u64,
+        failure: &mut Option<String>,
+    ) {
+        if !checkpoint_sweep_directory(checkpoints)
+            || !boundary.should_descend(checkpoints).unwrap_or(false)
         {
             return;
         }
-        let now = current_timestamp();
-        let Ok(entries) = fs::read_dir(checkpoints) else {
-            return;
+        let entries = match fs::read_dir(checkpoints) {
+            Ok(entries) => entries,
+            Err(error) => {
+                checkpoint_sweep_error(failure, checkpoints, error);
+                return;
+            }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    checkpoint_sweep_error(failure, checkpoints, error);
+                    continue;
+                }
+            };
             let session_dir = entry.path();
             let name = entry.file_name();
             let Some(hash) = name
@@ -1515,8 +1714,12 @@ impl CheckpointStore {
                 continue;
             };
             let path = agent_checkpoint_lock_path(storage, hash);
-            if let Ok(Some(_lock)) = try_checkpoint_fence(&path) {
-                sweep_expired_checkpoint_session(&session_dir, &boundary, now);
+            match try_checkpoint_fence(&path) {
+                Ok(Some(_lock)) => {
+                    sweep_expired_checkpoint_session(&session_dir, boundary, now, failure);
+                }
+                Ok(None) => {}
+                Err(error) => checkpoint_sweep_error(failure, &path, error),
             }
         }
     }
@@ -1530,21 +1733,47 @@ impl CheckpointStore {
             })
     }
 
-    fn durable_checkpoints_dir(&self) -> Option<PathBuf> {
+    fn durable_root(&self, domain: &str) -> Option<PathBuf> {
         self.storage_dir
             .as_ref()
             .zip(self.storage_harness.as_ref())
-            .map(|(storage_dir, harness)| storage_dir.join(harness).join("checkpoints"))
+            .map(|(storage_dir, harness)| storage_dir.join(harness).join(domain))
     }
 
+    #[cfg(test)]
+    fn durable_checkpoints_dir(&self) -> Option<PathBuf> {
+        self.durable_root(CHECKPOINTS_DIR)
+    }
+
+    fn durable_session_dirs(&self, session: &str) -> impl Iterator<Item = (bool, PathBuf)> + use<> {
+        let hash = hash_session(session);
+        let [named, automatic] = CHECKPOINT_DIRS.map(|domain| self.durable_root(domain));
+        [(false, named), (true, automatic)]
+            .into_iter()
+            .filter_map(move |(automatic, root)| Some((automatic, root?.join(&hash))))
+    }
+
+    #[cfg(test)]
     fn durable_session_dir(&self, session: &str) -> Option<PathBuf> {
-        self.durable_checkpoints_dir()
+        self.durable_root(CHECKPOINTS_DIR)
             .map(|checkpoints_dir| checkpoints_dir.join(hash_session(session)))
     }
 
+    fn checkpoint_storage_path(&self, session: &str, checkpoint: &Checkpoint) -> Option<PathBuf> {
+        self.durable_root(CHECKPOINT_DIRS[usize::from(checkpoint.automatic_storage)])
+            .map(|root| root.join(hash_session(session)).join(&checkpoint.name))
+    }
+
     fn durable_checkpoint_dir(&self, session: &str, name: &str) -> Option<PathBuf> {
-        self.durable_session_dir(session)
-            .map(|session_dir| session_dir.join(name))
+        if let Some(checkpoint) = self
+            .checkpoints
+            .get(session)
+            .and_then(|held| held.get(name))
+        {
+            return self.checkpoint_storage_path(session, checkpoint);
+        }
+        self.durable_root(CHECKPOINTS_DIR)
+            .map(|root| root.join(hash_session(session)).join(name))
     }
 
     fn run_process_maintenance_once_locked(&mut self, session: &str) -> Result<(), AftError> {
@@ -1578,21 +1807,55 @@ impl CheckpointStore {
 
     /// Protect the namespace boundary without visiting historical blobs.
     fn tighten_permissions_locked(&self) {
-        let Some(checkpoints_dir) = self.durable_checkpoints_dir() else {
-            return;
-        };
         if let Some(root) = self.storage_dir.as_deref() {
             crate::private_storage::tighten_root(root);
-            crate::private_storage::tighten_open_dir(root, &checkpoints_dir);
+            for dir in CHECKPOINT_DIRS
+                .into_iter()
+                .filter_map(|domain| self.durable_root(domain))
+            {
+                crate::private_storage::tighten_open_dir(root, &dir);
+            }
         }
     }
 
     fn cleanup_locked(&mut self, agent_session: Option<&str>) -> Result<bool, AftError> {
+        self.cleanup_locked_at(agent_session, SystemTime::now())
+    }
+
+    fn cleanup_locked_at(
+        &mut self,
+        agent_session: Option<&str>,
+        wall: SystemTime,
+    ) -> Result<bool, AftError> {
+        let mut failure = None;
+        let pass = Pass::Checkpoints;
+        if let Some(root) = self
+            .storage_dir
+            .as_deref()
+            .zip(self.storage_harness.as_deref())
+            .filter(|(_, harness)| *harness != namespace::AGENT_SEGMENT || agent_session.is_some())
+            .map(|(storage, harness)| storage.join(harness))
+            .filter(|root| !matches!(root.try_exists(), Ok(false)))
+        {
+            let age = begin_age_pass(&root, pass, wall);
+            failure = age.error.map(|error| {
+                format!("checkpoint maintenance could not check or save the sweep clock: {error}")
+            });
+            if !age.may_delete {
+                if let Some(error) = failure {
+                    crate::slog_warn!("{error}");
+                }
+                return Ok(false);
+            }
+        }
         self.hydrated_checkpoints
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        let now = current_timestamp();
+        let now = wall
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         self.checkpoints.retain(|_, session_checkpoints| {
             session_checkpoints.retain(|_, checkpoint| {
                 now.saturating_sub(checkpoint.created_at) < NAMED_CHECKPOINT_RETENTION_SECS
@@ -1608,17 +1871,24 @@ impl CheckpointStore {
         {
             if let Some(boundary) = crate::interrupted_storage::storage_child_dir(storage, harness)
             {
-                let checkpoints_dir = storage.join(harness).join("checkpoints");
-                if checkpoint_sweep_directory(&checkpoints_dir)
-                    && boundary.should_descend(&checkpoints_dir).unwrap_or(false)
-                {
+                for domain in CHECKPOINT_DIRS {
+                    let checkpoints_dir = storage.join(harness).join(domain);
+                    if !checkpoint_sweep_directory(&checkpoints_dir)
+                        || !boundary.should_descend(&checkpoints_dir).unwrap_or(false)
+                    {
+                        continue;
+                    }
                     if harness == crate::backup::namespace::AGENT_SEGMENT {
                         if let Some(session) = agent_session {
                             let dir = checkpoints_dir.join(hash_session(session));
-                            sweep_expired_checkpoint_session(&dir, &boundary, now);
+                            sweep_expired_checkpoint_session(&dir, &boundary, now, &mut failure);
                         }
                     } else {
-                        swept = sweep_expired_durable_checkpoints(&checkpoints_dir, now);
+                        swept &= sweep_expired_durable_checkpoints_with_report(
+                            &checkpoints_dir,
+                            now,
+                            &mut failure,
+                        );
                     }
                 }
             }
@@ -1633,36 +1903,104 @@ impl CheckpointStore {
                 sweep_empty_scope_dirs(checkpoints_root);
             }
         }
+        if let Some(error) = failure {
+            crate::slog_warn!("{error}");
+        } else if swept {
+            pass.succeeded(wall);
+        }
         Ok(swept)
     }
 
-    fn hydrate_session_locked(&mut self, session: &str) -> Result<(), AftError> {
+    /// Returns the checkpoints that went because an interrupted creation had
+    /// left more than the limit.
+    fn hydrate_session_locked(&mut self, session: &str) -> Result<Vec<String>, AftError> {
         self.hydrate_session(session, true)
     }
 
     fn hydrate_for_read(&mut self, session: &str) -> Result<(), AftError> {
         if crate::backup::namespace::request_is_read_only() {
             self.apply_namespace_request();
-            self.hydrate_session(session, false)
+            self.hydrate_session(session, false)?;
         } else {
             self.run_process_maintenance_once_locked(session)?;
-            self.hydrate_session_locked(session)
+            self.hydrate_session_locked(session)?;
         }
+        Ok(())
     }
 
-    fn hydrate_session(&mut self, session: &str, repair: bool) -> Result<(), AftError> {
-        let Some(session_dir) = self.durable_session_dir(session) else {
-            return Ok(());
-        };
-        if !session_dir.exists() {
+    fn hydrate_session(&mut self, session: &str, repair: bool) -> Result<Vec<String>, AftError> {
+        let mut evicted = Vec::new();
+        let dirs: Vec<_> = self.durable_session_dirs(session).collect();
+        if dirs.is_empty() {
+            return Ok(evicted);
+        }
+        let mut hydrated: HashMap<String, Checkpoint> = HashMap::new();
+        for (automatic_storage, dir) in &dirs {
+            for (name, checkpoint) in
+                self.hydrate_session_dir(session, dir, *automatic_storage, repair)?
+            {
+                if let Some(other) = hydrated.get(&name) {
+                    // Replacement across the two folders publishes the new copy
+                    // before removing the old one. A restart can find both.
+                    let (latest, stale) = if checkpoint.created_order > other.created_order {
+                        (&checkpoint, other)
+                    } else {
+                        (other, &checkpoint)
+                    };
+                    if repair {
+                        if let Some(path) = self.checkpoint_storage_path(session, stale) {
+                            self.remove_checkpoint_dir(&path)?;
+                        }
+                    }
+                    if latest.automatic_storage != *automatic_storage {
+                        continue;
+                    }
+                }
+                hydrated.insert(name, checkpoint);
+            }
+        }
+        if hydrated.is_empty() {
             self.checkpoints.remove(session);
-            return Ok(());
+        } else {
+            self.checkpoints.insert(session.to_string(), hydrated);
+            if repair {
+                evicted = self.evict_excess_checkpoints_locked(session)?;
+            }
+        }
+        // Keep cache ownership bounded to paths still present in this session.
+        let names = self.checkpoints.get(session);
+        self.hydrated_checkpoints
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|path, _| {
+                let Some((automatic, _)) = dirs
+                    .iter()
+                    .find(|(_, dir)| path.parent() == Some(dir.as_path()))
+                else {
+                    return true;
+                };
+                path.file_name()
+                    .and_then(|name| names?.get(name.to_str()?))
+                    .is_some_and(|checkpoint| checkpoint.automatic_storage == *automatic)
+            });
+        Ok(evicted)
+    }
+
+    fn hydrate_session_dir(
+        &self,
+        session: &str,
+        session_dir: &Path,
+        automatic_storage: bool,
+        repair: bool,
+    ) -> Result<HashMap<String, Checkpoint>, AftError> {
+        if !session_dir.exists() {
+            return Ok(HashMap::new());
         }
 
         if repair {
-            recover_replaced_checkpoints(&session_dir);
+            recover_replaced_checkpoints(session_dir);
         }
-        let entries = fs::read_dir(&session_dir).map_err(|error| AftError::IoError {
+        let entries = fs::read_dir(session_dir).map_err(|error| AftError::IoError {
             path: session_dir.display().to_string(),
             message: format!("failed to read durable checkpoint session: {error}"),
         })?;
@@ -1691,8 +2029,13 @@ impl CheckpointStore {
             if !meta_path.exists() {
                 continue;
             }
-            let checkpoint = match read_checkpoint_from_disk(self, &checkpoint_dir, session, &name)
-            {
+            let checkpoint = match read_checkpoint_from_disk(
+                self,
+                &checkpoint_dir,
+                session,
+                &name,
+                automatic_storage,
+            ) {
                 Ok(checkpoint) => checkpoint,
                 Err(AftError::IoError { path, message })
                     if message.starts_with("failed to parse durable checkpoint metadata:") =>
@@ -1711,27 +2054,7 @@ impl CheckpointStore {
             };
             hydrated.insert(name, checkpoint);
         }
-        if hydrated.is_empty() {
-            self.checkpoints.remove(session);
-        } else {
-            self.checkpoints.insert(session.to_string(), hydrated);
-            if repair {
-                self.evict_excess_checkpoints_locked(session)?;
-            }
-        }
-        // Keep cache ownership bounded to names still present in this session.
-        let names = self.checkpoints.get(session);
-        self.hydrated_checkpoints
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|path, _| {
-                path.parent() != Some(session_dir.as_path())
-                    || path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| names.is_some_and(|names| names.contains_key(name)))
-            });
-        Ok(())
+        Ok(hydrated)
     }
 
     fn persist_checkpoint_locked(
@@ -1739,7 +2062,9 @@ impl CheckpointStore {
         session: &str,
         checkpoint: &Checkpoint,
     ) -> Result<(), AftError> {
-        let Some(checkpoints_dir) = self.durable_checkpoints_dir() else {
+        let Some(checkpoints_dir) =
+            self.durable_root(CHECKPOINT_DIRS[usize::from(checkpoint.automatic_storage)])
+        else {
             return Ok(());
         };
         let checkpoint_dir = checkpoints_dir
@@ -1806,10 +2131,12 @@ impl CheckpointStore {
                 IMPORTED_CHECKPOINT_SCHEMA_VERSION
             },
             imported_guards: checkpoint.imported_guards.clone(),
+            link_targets: checkpoint.durable_link_targets(),
             session_id: session.to_string(),
             name: checkpoint.name.clone(),
             created_at: checkpoint.created_at,
             created_order: checkpoint.created_order,
+            automatic: checkpoint.automatic,
             files,
             pending_purge: checkpoint.pending_purge.clone(),
             pending_drop: false,
@@ -1852,10 +2179,14 @@ impl CheckpointStore {
         let Some(checkpoint_dir) = self.durable_checkpoint_dir(session, name) else {
             return Ok(());
         };
+        self.remove_checkpoint_dir(&checkpoint_dir)
+    }
+
+    fn remove_checkpoint_dir(&self, checkpoint_dir: &Path) -> Result<(), AftError> {
         self.hydrated_checkpoints
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&checkpoint_dir);
+            .remove(checkpoint_dir);
         #[cfg(test)]
         if CHECKPOINT_FAIL_DIRECTORY_REMOVE.with(|fail| fail.replace(false)) {
             return Err(AftError::IoError {
@@ -1863,7 +2194,7 @@ impl CheckpointStore {
                 message: "injected checkpoint directory deletion failure".to_string(),
             });
         }
-        match fs::remove_dir_all(&checkpoint_dir) {
+        match fs::remove_dir_all(checkpoint_dir) {
             Ok(()) => {
                 if let Some(session_dir) = checkpoint_dir.parent() {
                     let _ = fs::remove_dir(session_dir);
@@ -1882,19 +2213,20 @@ impl CheckpointStore {
         let Some(checkpoints) = self.checkpoints.get(session) else {
             return Ok(Vec::new());
         };
-        let overflow = checkpoints
-            .len()
-            .saturating_sub(MAX_NAMED_CHECKPOINTS_PER_SESSION);
-        let mut checkpoints = checkpoints
-            .values()
-            .map(|checkpoint| (checkpoint.created_order, checkpoint.name.clone()))
-            .collect::<Vec<_>>();
-        checkpoints.sort();
-        let evicted = checkpoints
-            .into_iter()
-            .take(overflow)
-            .map(|(_, name)| name)
-            .collect::<Vec<_>>();
+        let mut evicted = Vec::new();
+        for (automatic, limit) in [
+            (false, MAX_NAMED_CHECKPOINTS_PER_SESSION),
+            (true, MAX_AUTOMATIC_CHECKPOINTS_PER_SESSION),
+        ] {
+            let mut kind = checkpoints
+                .values()
+                .filter(|checkpoint| checkpoint.automatic == automatic)
+                .map(|checkpoint| (checkpoint.created_order, checkpoint.name.clone()))
+                .collect::<Vec<_>>();
+            kind.sort();
+            let overflow = kind.len().saturating_sub(limit);
+            evicted.extend(kind.into_iter().take(overflow).map(|(_, name)| name));
+        }
 
         for name in &evicted {
             self.remove_checkpoint_from_disk_locked(session, name)?;
@@ -1917,13 +2249,17 @@ impl CheckpointStore {
 }
 
 fn migrate_unbound_checkpoint_namespace(storage_dir: &Path, harness: &str) {
-    let source = storage_dir
-        .join(UNBOUND_HARNESS_SEGMENT)
-        .join("checkpoints");
+    for domain in CHECKPOINT_DIRS {
+        migrate_unbound_checkpoint_root(storage_dir, harness, domain);
+    }
+}
+
+fn migrate_unbound_checkpoint_root(storage_dir: &Path, harness: &str, domain: &str) {
+    let source = storage_dir.join(UNBOUND_HARNESS_SEGMENT).join(domain);
     if !source.exists() {
         return;
     }
-    let target = storage_dir.join(harness).join("checkpoints");
+    let target = storage_dir.join(harness).join(domain);
     if !target.exists() {
         if let Some(parent) = target.parent() {
             if let Err(error) = crate::backup::create_private_durable_dir(parent) {
@@ -2180,6 +2516,7 @@ fn read_checkpoint_from_disk(
     checkpoint_dir: &Path,
     session: &str,
     expected_name: &str,
+    automatic_storage: bool,
 ) -> Result<Checkpoint, AftError> {
     let meta_path = checkpoint_dir.join("meta.json");
     let bytes = fs::read(&meta_path).map_err(|error| AftError::IoError {
@@ -2303,8 +2640,11 @@ fn read_checkpoint_from_disk(
     }
 
     let checkpoint = Checkpoint {
+        automatic: automatic_storage || meta.automatic || is_name_of_saved_change(&meta.name),
+        automatic_storage,
         name: meta.name,
         imported_guards: meta.imported_guards,
+        link_targets: meta.link_targets,
         file_contents,
         pending_purge: meta.pending_purge,
         created_at: meta.created_at,
@@ -2362,7 +2702,10 @@ fn remove_checkpoint_blob(path: &Path) -> io::Result<()> {
             "injected checkpoint blob deletion failure",
         ));
     }
-    remove_file_if_exists(path)
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 fn save_checkpoint_meta(dir: &Path, meta: &DiskCheckpointMeta) -> io::Result<()> {
@@ -2494,7 +2837,34 @@ fn lock_durable_checkpoint_writer(checkpoints_dir: &Path) -> io::Result<fs::File
     Ok(lock)
 }
 
+fn checkpoint_sweep_error(
+    failure: &mut Option<String>,
+    path: &Path,
+    error: impl std::fmt::Display,
+) {
+    failure.get_or_insert_with(|| {
+        format!(
+            "checkpoint maintenance failed for {}: {error}",
+            path.display()
+        )
+    });
+}
+
+#[cfg(all(test, unix))]
 fn sweep_expired_durable_checkpoints(checkpoints_dir: &Path, now: u64) -> bool {
+    let mut failure = None;
+    let swept = sweep_expired_durable_checkpoints_with_report(checkpoints_dir, now, &mut failure);
+    if let Some(error) = failure {
+        crate::slog_warn!("{error}");
+    }
+    swept
+}
+
+fn sweep_expired_durable_checkpoints_with_report(
+    checkpoints_dir: &Path,
+    now: u64,
+    failure: &mut Option<String>,
+) -> bool {
     // A vanished mounted child can make ReadDir::drop panic after closedir
     // returns ENXIO, aborting the daemon. This background sweep must not open
     // checkpoint directories on a different filesystem.
@@ -2502,34 +2872,51 @@ fn sweep_expired_durable_checkpoints(checkpoints_dir: &Path, now: u64) -> bool {
         Ok(boundary) => boundary,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
         Err(_) => {
-            crate::slog_warn!(
-                "cannot establish filesystem boundary for checkpoint sweep {}",
-                checkpoints_dir.display()
-            );
+            failure.get_or_insert_with(|| {
+                format!(
+                    "cannot establish filesystem boundary for checkpoint sweep {}",
+                    checkpoints_dir.display()
+                )
+            });
             return true;
         }
     };
     // Different project mutation locks can share this durable namespace. An
     // unpublished checkpoint is not an orphan while any writer can publish it.
-    let Ok(namespace) = open_checkpoint_namespace_lock(checkpoints_dir) else {
-        return false;
+    let namespace = match open_checkpoint_namespace_lock(checkpoints_dir) {
+        Ok(namespace) => namespace,
+        Err(error) => {
+            checkpoint_sweep_error(failure, checkpoints_dir, error);
+            return false;
+        }
     };
     if namespace.try_lock().is_err() {
         return false;
     }
     let mut skipped_foreign_mounts = 0usize;
-    let Ok(session_entries) = fs::read_dir(checkpoints_dir) else {
-        return false;
+    let session_entries = match fs::read_dir(checkpoints_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            checkpoint_sweep_error(failure, checkpoints_dir, error);
+            return false;
+        }
     };
-    for session_entry in session_entries.flatten() {
-        let session_dir = session_entry.path();
-        skipped_foreign_mounts += sweep_expired_checkpoint_session(&session_dir, &boundary, now);
+    for session_entry in session_entries {
+        match session_entry {
+            Ok(entry) => {
+                skipped_foreign_mounts +=
+                    sweep_expired_checkpoint_session(&entry.path(), &boundary, now, failure)
+            }
+            Err(error) => checkpoint_sweep_error(failure, checkpoints_dir, error),
+        }
     }
     if skipped_foreign_mounts > 0 {
-        crate::slog_warn!(
-            "checkpoint sweep skipped {} foreign filesystem mount(s) below {}",
-            skipped_foreign_mounts,
-            checkpoints_dir.display()
+        checkpoint_sweep_error(
+            failure,
+            checkpoints_dir,
+            format_args!(
+                "checkpoint sweep skipped {skipped_foreign_mounts} foreign filesystem mount(s)"
+            ),
         );
     }
     true
@@ -2539,6 +2926,7 @@ fn sweep_expired_checkpoint_session(
     session_dir: &Path,
     boundary: &crate::walk_boundary::DeviceBoundary,
     now: u64,
+    failure: &mut Option<String>,
 ) -> usize {
     if !checkpoint_sweep_directory(session_dir) {
         return 0;
@@ -2546,12 +2934,22 @@ fn sweep_expired_checkpoint_session(
     if !boundary.should_descend(session_dir).unwrap_or(false) {
         return 1;
     }
-    let Ok(checkpoint_entries) = fs::read_dir(session_dir) else {
-        return 0;
+    let checkpoint_entries = match fs::read_dir(session_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            checkpoint_sweep_error(failure, session_dir, error);
+            return 0;
+        }
     };
     let mut skipped_foreign_mounts = 0;
-    for checkpoint_entry in checkpoint_entries.flatten() {
-        let checkpoint_dir = checkpoint_entry.path();
+    for checkpoint_entry in checkpoint_entries {
+        let checkpoint_dir = match checkpoint_entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                checkpoint_sweep_error(failure, session_dir, error);
+                continue;
+            }
+        };
         if !checkpoint_sweep_directory(&checkpoint_dir) {
             continue;
         }
@@ -2567,14 +2965,17 @@ fn sweep_expired_checkpoint_session(
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 incomplete_checkpoint_expired(&checkpoint_dir, &meta_path, boundary, now)
             }
-            Err(_) => false,
+            Err(error) => {
+                checkpoint_sweep_error(failure, &meta_path, error);
+                false
+            }
         };
         if expired {
             if let Err(error) = fs::remove_dir_all(&checkpoint_dir) {
-                crate::slog_warn!(
-                    "failed to remove expired durable checkpoint {}: {}",
-                    checkpoint_dir.display(),
-                    error
+                checkpoint_sweep_error(
+                    failure,
+                    &checkpoint_dir,
+                    format_args!("failed to remove expired durable checkpoint: {error}"),
                 );
             }
         }
@@ -2708,15 +3109,20 @@ fn restore_paths_atomically(
                 })?;
         if let Err(e) = write_restored_file(path, snapshot, &mut created_dirs) {
             let mut rollback_errors = Vec::new();
-            if let Some(snapshot) = pre_restore_snapshot.get(path) {
-                if let Err(rollback_error) = restore_snapshot_file(path, snapshot.as_ref()) {
+            if let Some(before) = pre_restore_snapshot.get(path) {
+                if let Err(rollback_error) =
+                    roll_back_restored_file(path, before.as_ref(), snapshot)
+                {
                     rollback_errors.push(format!("{}: {}", path.display(), rollback_error));
                 }
             }
             for restored_path in restored_paths.iter().rev() {
-                if let Some(snapshot) = pre_restore_snapshot.get(restored_path) {
+                if let (Some(before), Some(restored)) = (
+                    pre_restore_snapshot.get(restored_path),
+                    checkpoint.file_contents.get(restored_path),
+                ) {
                     if let Err(rollback_error) =
-                        restore_snapshot_file(restored_path, snapshot.as_ref())
+                        roll_back_restored_file(restored_path, before.as_ref(), restored)
                     {
                         rollback_errors.push(format!(
                             "{}: {}",
@@ -2752,6 +3158,39 @@ fn restore_paths_atomically(
     Ok(unchanged)
 }
 
+/// Put back what `path` held `before` a restore that failed at this file or a
+/// later one, unless someone else has changed it since the restore wrote
+/// `restored` there.
+fn roll_back_restored_file(
+    path: &Path,
+    before: Option<&CheckpointFile>,
+    restored: &CheckpointFile,
+) -> Result<(), AftError> {
+    let error = |message: String| AftError::IoError {
+        path: path.display().to_string(),
+        message,
+    };
+    crate::edit::mutation::before_check(path);
+    let now = CheckpointFile::read_optional(path)
+        .map_err(|read| error(format!("failed to read file during rollback: {read}")))?;
+    if let Some(now) = &now {
+        if before.is_some_and(|before| now.matches(before)) {
+            return Ok(());
+        }
+        // The restore can have failed before it set the mode.
+        let restored = CheckpointFile {
+            mode: None,
+            ..restored.clone()
+        };
+        if !now.matches(&restored) {
+            return Err(error(
+                "it no longer holds what the restore wrote, so it was left as it is".to_string(),
+            ));
+        }
+    }
+    restore_snapshot_file(path, before)
+}
+
 fn restore_snapshot_file(path: &Path, snapshot: Option<&CheckpointFile>) -> Result<(), AftError> {
     match snapshot {
         Some(snapshot) => write_restored_file(path, snapshot, &mut Vec::new()),
@@ -2767,12 +3206,15 @@ fn write_restored_file(
     snapshot: &CheckpointFile,
     created_dirs: &mut Vec<PathBuf>,
 ) -> Result<(), AftError> {
-    create_parent_dirs(path, created_dirs)?;
+    let entry = HeldEntry::with_folders(path, created_dirs).map_err(|error| AftError::IoError {
+        path: path.parent().unwrap_or(path).display().to_string(),
+        message: format!("failed to create checkpoint restore parent directories: {error}"),
+    })?;
 
     match &snapshot.kind {
         CheckpointFileKind::Regular { bytes } => {
-            if path_is_symlink(path) {
-                remove_file_if_exists(path).map_err(|error| AftError::IoError {
+            if matches!(entry.kind(), Ok(Some(EntryKind::Link))) {
+                remove_entry_if_exists(&entry).map_err(|error| AftError::IoError {
                     path: path.display().to_string(),
                     message: format!("failed to replace symlink with regular file: {error}"),
                 })?;
@@ -2794,7 +3236,7 @@ fn write_restored_file(
             }
             #[cfg(not(unix))]
             if let Some(metadata) = &snapshot.metadata {
-                fs::set_permissions(path, metadata.permissions()).map_err(|error| {
+                fs::set_permissions(entry.location(), metadata.permissions()).map_err(|error| {
                     AftError::IoError {
                         path: path.display().to_string(),
                         message: format!("failed to restore checkpoint file permissions: {error}"),
@@ -2807,96 +3249,33 @@ fn write_restored_file(
             target,
             target_is_dir,
         } => {
-            remove_file_if_exists(path).map_err(|error| AftError::IoError {
+            remove_entry_if_exists(&entry).map_err(|error| AftError::IoError {
                 path: path.display().to_string(),
                 message: format!("failed to replace file with checkpoint symlink: {error}"),
             })?;
-            create_symlink(target, path, *target_is_dir).map_err(|error| AftError::IoError {
-                path: path.display().to_string(),
-                message: format!("failed to restore checkpoint symlink: {error}"),
-            })
+            entry
+                .create_link(target, *target_is_dir)
+                .map_err(|error| AftError::IoError {
+                    path: path.display().to_string(),
+                    message: format!("failed to restore checkpoint symlink: {error}"),
+                })
         }
     }
 }
 
-fn create_parent_dirs(path: &Path, created_dirs: &mut Vec<PathBuf>) -> Result<(), AftError> {
-    if let Some(parent) = path.parent() {
-        let missing_dirs = missing_parent_dirs(parent);
-        fs::create_dir_all(parent).map_err(|error| AftError::IoError {
-            path: parent.display().to_string(),
-            message: format!("failed to create checkpoint restore parent directories: {error}"),
-        })?;
-        created_dirs.extend(missing_dirs);
-    }
-    Ok(())
-}
-
-fn path_is_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
 fn remove_file_if_exists(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
+    match HeldEntry::of(path) {
+        Ok(entry) => remove_entry_if_exists(&entry),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
 }
 
-#[cfg(unix)]
-fn create_symlink(target: &Path, link: &Path, target_is_dir: bool) -> io::Result<()> {
-    let _ = target_is_dir;
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn create_symlink(target: &Path, link: &Path, target_is_dir: bool) -> io::Result<()> {
-    if target_is_dir {
-        std::os::windows::fs::symlink_dir(target, link)
-    } else {
-        std::os::windows::fs::symlink_file(target, link)
+fn remove_entry_if_exists(entry: &HeldEntry) -> io::Result<()> {
+    match entry.remove_file() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn create_symlink(_target: &Path, _link: &Path, _target_is_dir: bool) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "checkpoint symlink restore is unsupported on this platform",
-    ))
-}
-
-fn missing_parent_dirs(parent: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut current = Some(parent);
-
-    while let Some(dir) = current {
-        if dir.as_os_str().is_empty() || dir.exists() {
-            break;
-        }
-        dirs.push(dir.to_path_buf());
-        current = dir.parent();
-    }
-
-    dirs
-}
-
-fn rollback_created_dirs(dirs: &[PathBuf]) -> bool {
-    let mut dirs = dirs.to_vec();
-    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-    dirs.dedup();
-
-    let mut ok = true;
-    for dir in dirs {
-        match std::fs::remove_dir(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => ok = false,
-        }
-    }
-    ok
 }
 
 /// Remove one project scope directory without ever deleting its contents.
@@ -2933,6 +3312,10 @@ fn current_timestamp() -> u64 {
 }
 
 fn current_timestamp_nanos() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = tests::CHECKPOINT_CLOCK_NS.with(std::cell::Cell::get) {
+        return now;
+    }
     u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2944,6 +3327,61 @@ fn current_timestamp_nanos() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        pub(super) static CHECKPOINT_CLOCK_NS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn clock_rollback_orders_checkpoint_after_both_durable_domains() {
+        let storage = tempfile::tempdir().unwrap();
+        let (file, _project) = temp_file("file.txt", "before");
+        let mut store = fresh_checkpoint_store(storage.path());
+        CHECKPOINT_CLOCK_NS.with(|clock| clock.set(Some(500)));
+        store
+            .create_before_undo("s", "saved-before-undo", vec![file.clone()])
+            .unwrap();
+        drop(store);
+        let mut store = fresh_checkpoint_store(storage.path());
+        CHECKPOINT_CLOCK_NS.with(|clock| clock.set(Some(100)));
+        store.create_for_files("s", "latest", vec![file]).unwrap();
+        CHECKPOINT_CLOCK_NS.with(|clock| clock.set(None));
+        assert_eq!(
+            store.checkpoints["s"]["saved-before-undo"].created_order,
+            500
+        );
+        assert_eq!(store.checkpoints["s"]["latest"].created_order, 501);
+    }
+
+    #[test]
+    fn clock_pass_checkpoint_sweep_skips_a_large_jump_then_resumes() {
+        let storage = tempfile::tempdir().unwrap();
+        let (file, _project) = temp_file("file.txt", "before");
+        let mut store = CheckpointStore::for_portable_history(storage.path().to_owned(), "agent");
+        let path = store
+            .create_for_files("s", "saved", vec![file])
+            .unwrap()
+            .storage_path
+            .unwrap();
+        let meta = path.join("meta.json");
+        let mut row: DiskCheckpointMeta =
+            serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        let baseline = 100 * 86_400;
+        row.created_at = baseline;
+        fs::write(&meta, serde_json::to_vec(&row).unwrap()).unwrap();
+        let sweep = |secs| {
+            CheckpointStore::sweep_agent_storage_at(
+                storage.path(),
+                UNIX_EPOCH + Duration::from_secs(secs),
+            )
+        };
+        sweep(baseline);
+        assert!(path.exists());
+        let future = baseline + 31 * 86_400;
+        sweep(future);
+        assert!(path.exists());
+        sweep(future);
+        assert!(!path.exists());
+    }
     #[cfg(unix)]
     #[test]
     fn checkpoint_namespace_moves_sync_both_affected_parents() {
@@ -3519,10 +3957,13 @@ mod tests {
         let checkpoint = Checkpoint {
             pending_purge: Vec::new(),
             imported_guards: HashMap::new(),
+            link_targets: HashMap::new(),
             name: "checkpoint-20".to_string(),
             file_contents: HashMap::from([(path, checkpoint_file("newest"))]),
             created_at: current_timestamp(),
             created_order: u64::MAX,
+            automatic: false,
+            automatic_storage: false,
         };
         {
             let _lock = first.acquire_mutation_lock(None).unwrap();
@@ -4161,10 +4602,13 @@ mod tests {
                 Checkpoint {
                     pending_purge: Vec::new(),
                     imported_guards: HashMap::new(),
+                    link_targets: HashMap::new(),
                     name: "old".to_string(),
                     file_contents: HashMap::new(),
                     created_at: 1000, // far in the past
                     created_order: 1000,
+                    automatic: false,
+                    automatic_storage: false,
                 },
             );
 
@@ -4492,6 +4936,58 @@ mod tests {
         assert_eq!(fs::read_to_string(&path_b).unwrap(), "pre-restore-b");
     }
 
+    /// The last file can't be restored, so the ones before it are put back. The
+    /// person has saved two of those by then.
+    #[test]
+    fn a_failed_restore_keeps_files_that_were_saved_after_it_wrote_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let [existed, created, untouched] =
+            ["a.txt", "b.txt", "c.txt"].map(|name| dir.path().join(name));
+        for path in [&existed, &untouched] {
+            fs::write(path, "before").unwrap();
+        }
+        // A file "folder" can't be restored, because restoring "folder/d.txt"
+        // has made a folder of that name just before.
+        let blocked = dir.path().join("folder");
+        let nested = blocked.join("d.txt");
+        let paths = [&existed, &created, &untouched, &nested, &blocked].map(PathBuf::clone);
+        let checkpoint = Checkpoint {
+            pending_purge: Vec::new(),
+            imported_guards: HashMap::new(),
+            link_targets: HashMap::new(),
+            name: "saved-meanwhile".to_string(),
+            file_contents: paths
+                .iter()
+                .map(|path| (path.clone(), checkpoint_file("checkpoint")))
+                .collect(),
+            created_at: current_timestamp(),
+            created_order: current_timestamp_nanos(),
+            automatic: false,
+            automatic_storage: false,
+        };
+        for path in [&existed, &created] {
+            let saved = path.clone();
+            crate::edit::mutation::set_before_check(
+                path,
+                Some(Arc::new(move || {
+                    fs::write(&saved, "saved meanwhile").unwrap()
+                })),
+            );
+        }
+        let error = restore_paths_atomically(&checkpoint, &paths)
+            .unwrap_err()
+            .to_string();
+        for path in [&existed, &created] {
+            crate::edit::mutation::set_before_check(path, None);
+            assert_eq!(fs::read_to_string(path).unwrap(), "saved meanwhile");
+        }
+        assert_eq!(fs::read_to_string(&untouched).unwrap(), "before");
+        assert!(!nested.exists());
+        assert!(error.contains("rollback_succeeded: false"), "{error}");
+        let left = "it no longer holds what the restore wrote, so it was left as it is";
+        assert_eq!(error.matches(left).count(), 2, "{error}");
+    }
+
     #[test]
     fn checkpoint_create_and_restore_use_mutation_lock() {
         let dir = tempfile::tempdir().unwrap();
@@ -4685,6 +5181,7 @@ mod tests {
         let checkpoint = Checkpoint {
             pending_purge: Vec::new(),
             imported_guards: HashMap::new(),
+            link_targets: HashMap::new(),
             name: "dir-cleanup".to_string(),
             file_contents: HashMap::from([
                 (path_a.clone(), checkpoint_file("checkpoint-a")),
@@ -4692,6 +5189,8 @@ mod tests {
             ]),
             created_at: current_timestamp(),
             created_order: current_timestamp_nanos(),
+            automatic: false,
+            automatic_storage: false,
         };
 
         let result = restore_paths_atomically(&checkpoint, &[path_a.clone(), path_b.clone()]);
@@ -5177,6 +5676,39 @@ mod tests {
         assert!(finished.paths.is_empty(), "{finished:?}");
         assert_eq!(finished.dropped, vec!["only-secret"]);
         assert!(store.list("s1").unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn purge_paths_removes_the_checkpoint_link_relation() {
+        let storage = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let target = project.path().join("secret.txt");
+        let link = project.path().join("link");
+        fs::write(&target, "original").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut store = fresh_checkpoint_store(storage.path());
+        let saved = store
+            .create_for_files_with_link_targets(
+                "s1",
+                "before",
+                vec![link.clone(), target.clone()],
+                HashMap::from([(link, target.clone())]),
+            )
+            .unwrap();
+        let meta = saved.storage_path.unwrap().join("meta.json");
+        let has_relation = || {
+            serde_json::from_slice::<DiskCheckpointMeta>(&fs::read(&meta).unwrap())
+                .unwrap()
+                .link_targets
+                .len()
+        };
+        assert_eq!(has_relation(), 1);
+
+        let purged = store.purge_paths("s1", &|path| path == target).unwrap();
+
+        assert!(purged.failures.is_empty(), "{purged:?}");
+        assert_eq!(has_relation(), 0);
     }
 
     #[test]

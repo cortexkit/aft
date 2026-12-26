@@ -195,10 +195,10 @@ async fn cancellation_after_a_lost_or_garbled_filing_never_creates_a_recovery_ca
 }
 
 #[test]
-fn production_card_outlives_the_request_runtime_and_withdraws_on_daemon_shutdown() {
+fn production_card_outlives_the_request_runtime_and_the_daemon_that_filed_it() {
     struct Endpoint {
         started: tokio::sync::Notify,
-        withdrawn: tokio::sync::Notify,
+        detached: tokio::sync::Notify,
         calls: StdMutex<Vec<(&'static str, String)>>,
     }
     impl aft_subc::testing::consent::ConsentTransport for Endpoint {
@@ -216,9 +216,9 @@ fn production_card_outlives_the_request_runtime_and_withdraws_on_daemon_shutdown
                     self.started.notify_one();
                     None
                 }
-                "consent.withdraw" => {
-                    self.withdrawn.notify_one();
-                    Some(json!({}))
+                "consent.detach" => {
+                    self.detached.notify_one();
+                    Some(json!({"kind":"secret_use","state":"pending","detached":true}))
                 }
                 other => panic!("unexpected call {other}"),
             };
@@ -229,6 +229,12 @@ fn production_card_outlives_the_request_runtime_and_withdraws_on_daemon_shutdown
                 }
             })
         }
+        fn tells_late_answers(
+            &self,
+            _: Duration,
+        ) -> aft_subc::testing::consent::presence::CapabilityFuture {
+            Box::pin(async { true })
+        }
     }
     let _installed = TransportGuard::install(None);
     let daemon = tokio::runtime::Builder::new_multi_thread()
@@ -238,7 +244,7 @@ fn production_card_outlives_the_request_runtime_and_withdraws_on_daemon_shutdown
         .unwrap();
     let endpoint = Arc::new(Endpoint {
         started: Default::default(),
-        withdrawn: Default::default(),
+        detached: Default::default(),
         calls: Default::default(),
     });
     // Exercise the production installer: it must capture the daemon handle,
@@ -263,21 +269,15 @@ fn production_card_outlives_the_request_runtime_and_withdraws_on_daemon_shutdown
     });
     drop(request_runtime);
     daemon.block_on(async {
-        assert!(endpoint
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(method, _)| *method != "consent.withdraw"));
-        aft_net::secret::consent::shutdown().await;
-        tokio::time::timeout(Duration::from_secs(30), endpoint.withdrawn.notified())
+        tokio::time::timeout(Duration::from_secs(30), endpoint.detached.notified())
             .await
-            .unwrap();
+            .expect("a late answer goes to the chat");
+        aft_net::secret::consent::shutdown().await;
     });
     let calls = endpoint.calls.lock().unwrap();
     assert_eq!(
         calls.iter().map(|(method, _)| *method).collect::<Vec<_>>(),
-        ["consent.request", "consent.await", "consent.withdraw"]
+        ["consent.request", "consent.await", "consent.detach"]
     );
     assert!(calls
         .iter()

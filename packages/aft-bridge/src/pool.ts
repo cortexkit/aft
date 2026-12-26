@@ -209,13 +209,15 @@ export class BridgePool implements AftTransportPool {
    * to {@link BridgePool.getBridge} which will create one. Cross-project bridge
    * sharing is intentionally **not** supported — draining bg-completions or
    * status from another project's bridge mixes session-isolated state.
+   *
+   * Looking a bridge up doesn't count as use: a footer or sidebar that only
+   * refreshes its status must not keep an idle project alive.
    */
   getActiveBridgeForRoot(projectRoot: string): BinaryBridge | null {
     if (this.shutdownCalled) return null;
     const key = normalizeKey(projectRoot);
     const entry = this.bridges.get(key);
     if (!entry?.bridge.isAlive()) return null;
-    entry.lastUsed = Date.now();
     return entry.bridge;
   }
 
@@ -364,8 +366,12 @@ export class BridgePool implements AftTransportPool {
   private cleanup(): void {
     const now = Date.now();
     for (const [dir, entry] of this.bridges) {
-      if (entry.bridge.hasPendingRequests() || entry.bridge.hasOutstandingBackgroundTasks())
+      if (entry.bridge.hasPendingRequests() || entry.bridge.hasOutstandingBackgroundTasks()) {
+        // The idle time starts when the work ends. Otherwise a project would be
+        // shut down right after a command that ran longer than the idle time.
+        entry.lastUsed = now;
         continue;
+      }
       if (entry.bridge.maybeScheduleRespawnForUpdatedBinary(CLEANUP_INTERVAL_MS, now)) {
         this.staleBridges.add(entry.bridge);
         this.removeBridge(dir);

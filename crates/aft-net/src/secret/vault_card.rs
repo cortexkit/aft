@@ -90,6 +90,12 @@ impl VaultFault {
         }
     }
 
+    /// The vault asks no more, because too many of its cards are open. With a
+    /// reason, the same code stands for a person's answer or the lack of one.
+    pub fn too_many_open(&self) -> bool {
+        matches!(self, Self::Refused { code, reason: None, .. } if code == "pending_limit")
+    }
+
     fn may_pass(&self) -> bool {
         match self {
             Self::Refused { transient, .. } => *transient,

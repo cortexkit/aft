@@ -89,7 +89,7 @@ async fn plexus_read_bulk_replies_use_the_tool_decoder_and_preserve_visible_byte
             "search-code" => (0, r#"{"total_count":1,"incomplete_results":false,"items":[{"name":"config.rs","path":"src/config.rs"}],"next_page":null}"#, ""),
             "search-issues" => (0, r#"{"total_count":31,"incomplete_results":false,"items":[{"number":7,"title":"Crash on start"}],"next_page":3}"#, ""),
             "job-log-range" => (0, "test parser::rejects_bad_input ... FAILED\n", ""),
-            "refused-response-too-large" => (86, "", "worker read response exceeds 1 MiB; narrow the request: GitHub's reply is larger than 1 MiB and was not returned"),
+            "refused-response-too-large" => (86, "", "worker read response exceeds 3 MiB; narrow the request: GitHub's reply is larger than 1 MiB and was not returned"),
             "refused-endpoint-not-allowed-path" => (86, "", "worker read endpoint or field path is not allowed; the read was not sent: this argument is not one GitHub bot reads serve"),
             "refused-denied" => (86, "", "grant_action_selector: governance denied the connector operation"),
             "refused-invalid-request" => (86, "", "invalid_request: github_read requires only action, repository (string or string array), and args (object)"),
@@ -297,7 +297,7 @@ async fn plexus_read_bulk_too_large_vector_keeps_the_legacy_tool_retryable() {
         reply["error"]["transmission"] = json!(transmission);
         let error = executor::decode_reply(&request, &reply).unwrap_err();
         assert!(matches!(error, ReadError::ResponseTooLarge(_)), "{error:?}");
-        assert_eq!(error.message("aft-bot"), "worker read response exceeds 1 MiB; narrow the request: GitHub's reply is larger than 1 MiB and was not returned");
+        assert_eq!(error.message("aft-bot"), "worker read response exceeds 3 MiB; narrow the request: GitHub's reply is larger than 1 MiB and was not returned");
     }
     let mut invalid = reply;
     invalid["error"]["transmission"] = json!("unknown");
@@ -424,7 +424,7 @@ refusal_test!(
 refusal_test!(
     read_draft_response_too_large_refusal,
     "response_too_large",
-    "exceeds 1 MiB; narrow the request"
+    "exceeds 3 MiB; narrow the request"
 );
 refusal_test!(
     read_draft_agent_identity_required_refusal,
@@ -830,7 +830,7 @@ fn read_draft_log_metadata_and_next_page_are_not_optional_or_inferred() {
 
 #[test]
 fn read_draft_oversized_success_is_refused_and_error_content_is_never_decoded() {
-    let response = json!({"isError":false,"result":{"status":200,"body":"a".repeat(1_048_577),"next_page":null}});
+    let response = json!({"isError":false,"result":{"status":200,"body":"a".repeat(read_contract::MAX_READ_REPLY_BYTES as usize + 1),"next_page":null}});
     assert_eq!(decode(&response).unwrap_err().status(), 86);
     let request = wire(&get());
     let mut value = vectors()["vendor_error"].clone();
@@ -1262,4 +1262,106 @@ fn job_log_reply_raw_range_violations_are_still_rejected() {
         );
         assert_eq!(error.status(), 86, "{result}");
     }
+}
+
+#[test]
+fn read_caps_separate_job_log_window_from_bulk_replies() {
+    let bulk_cap = read_contract::MAX_READ_REPLY_BYTES;
+    let log_cap = read_contract::MAX_JOB_LOG_BYTES;
+    assert_eq!(bulk_cap, 3_145_728);
+    assert_eq!(log_cap, 1_048_576);
+
+    assert_eq!(wire(&get()).reply_cap_bytes(), bulk_cap);
+    for action in ["github.search.code", "github.search.issues"] {
+        let request: WireRequest = serde_json::from_value(json!({
+            "action": action,
+            "repository": "cortexkit/aft",
+            "args": {"q": "needle"}
+        }))
+        .unwrap();
+        assert_eq!(request.reply_cap_bytes(), bulk_cap);
+        let error = executor::decode_reply(
+            &request,
+            &json!({"isError":true,"error":{
+                "code":"response_too_large","transmission":"sent",
+                "message":"provider refused a large reply"
+            }}),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ReadError::ResponseTooLarge(_)), "{error:?}");
+        assert_eq!(
+            error.message("bot"),
+            "worker read response exceeds 3 MiB; narrow the request: provider refused a large reply"
+        );
+    }
+    assert_eq!(log_request(Some((0, 1_048_576))).reply_cap_bytes(), log_cap);
+
+    // Job log request window stays 1 MiB.
+    let exact_request = log_request(Some((0, 1_048_576)));
+    assert!(exact_request.validate().is_ok());
+    let over_request: WireRequest = serde_json::from_value(json!({
+        "action":"github.actions.job_log",
+        "repository":"cortexkit/aft",
+        "args":{"job_id":42,"offset":0,"length":1_048_577}
+    }))
+    .unwrap();
+    assert_eq!(
+        over_request.validate().unwrap_err(),
+        "job log needs a positive job_id and a byte range of at most 1048576 bytes"
+    );
+
+    // Job log reply body of exactly 1 MiB passes; one display byte over is refused.
+    let full_body = "l".repeat(log_cap as usize);
+    let full = decode_log(
+        &exact_request,
+        json!({"body":full_body,"offset":0,"length":log_cap,"total_bytes":log_cap}),
+    )
+    .unwrap();
+    assert_eq!(full.bytes().unwrap().len(), log_cap as usize);
+    assert_eq!(full.cap_bytes(), log_cap);
+
+    let over_body = "l".repeat(log_cap as usize + 1);
+    let error = decode_log(
+        &exact_request,
+        json!({"body":over_body,"offset":0,"length":log_cap,"total_bytes":log_cap}),
+    )
+    .unwrap_err();
+    assert_eq!(error.status(), 86);
+    assert_eq!(
+        error.message("bot"),
+        "governed read response is 1048577 bytes; cap is 1048576 bytes (1 MiB); narrow the request"
+    );
+
+    let log_too_large = executor::decode_reply(
+        &exact_request,
+        &json!({"isError":true,"error":{
+            "code":"response_too_large","transmission":"sent",
+            "message":"log window over limit"
+        }}),
+    )
+    .unwrap_err();
+    assert!(matches!(log_too_large, ReadError::ResponseTooLarge(_)));
+    assert_eq!(
+        log_too_large.message("bot"),
+        "worker read response exceeds 1 MiB; narrow the request: log window over limit"
+    );
+
+    // Bulk REST bodies of 2.5 MiB and 3 MiB pass; 3 MiB + 1 is refused.
+    for size in [5 * 1024 * 1024 / 2, bulk_cap as usize] {
+        let body = "b".repeat(size);
+        let reply = decode(&json!({"isError":false,"result":{
+            "status":200,"body":body,"next_page":null
+        }}))
+        .unwrap();
+        assert_eq!(reply.bytes().unwrap().len(), size);
+    }
+    let error = decode(&json!({"isError":false,"result":{
+        "status":200,"body":"b".repeat(bulk_cap as usize + 1),"next_page":null
+    }}))
+    .unwrap_err();
+    assert_eq!(error.status(), 86);
+    assert_eq!(
+        error.message("bot"),
+        "governed read response is 3145729 bytes; cap is 3145728 bytes (3 MiB); narrow the request"
+    );
 }

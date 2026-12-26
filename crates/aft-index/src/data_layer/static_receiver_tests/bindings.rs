@@ -140,9 +140,7 @@ fn csharp_type_parameters_hide_a_project_type_at_static_sites() {
             "{path}: {answer:?}"
         );
         assert!(
-            answer
-                .protected
-                .contains(&("src/Api.cs".into(), "T::M".into())),
+            protects(&rows, answer, "src/Api.cs", "T::M"),
             "{path}: {answer:?}"
         );
     }

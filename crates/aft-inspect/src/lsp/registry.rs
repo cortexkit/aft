@@ -1,3 +1,4 @@
+use aft_base::managed_lsp as managed;
 use aft_base::network_share::look;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -6,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::config::{Config, UserServerDef};
 use crate::lsp::roots::{
-    find_rust_workspace_root_with_mode, find_workspace_root_matching,
+    dotnet, find_rust_workspace_root_with_mode, find_workspace_root_matching,
     find_workspace_root_with_mode, outermost_marker_root_with_mode, RootPathMode,
 };
 use crate::lsp::typescript_project::{typescript_for_server, NATIVE_SERVER_ARGS};
@@ -15,9 +16,11 @@ use crate::lsp::typescript_project::{typescript_for_server, NATIVE_SERVER_ARGS};
 ///
 /// Resolution order (mirrors `format::resolve_tool` for formatters/checkers):
 /// 1. `<project_root>/node_modules/.bin/<binary>` — project devDependency
-/// 2. Each path in `extra_paths` joined with `<binary>` — plugin-supplied
-///    auto-install cache locations such as
-///    `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`
+/// 2. Each path in `extra_paths` joined with `<binary>` — the folders of the
+///    servers AFT installed, such as
+///    `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`. The startup manager
+///    tries PATH before these folders for GitHub servers without a version
+///    set in `lsp.versions`.
 /// 3. The search path via `effective_path::which`
 ///
 /// On Windows, candidate directories are also probed with `.cmd`, `.exe`,
@@ -28,22 +31,41 @@ pub fn resolve_lsp_binary(
     project_root: Option<&Path>,
     extra_paths: &[PathBuf],
 ) -> Option<PathBuf> {
-    // 1. Project-local node_modules/.bin
-    if let Some(root) = project_root {
-        let local_bin = root.join("node_modules").join(".bin");
-        if let Some(found) = probe_dir(&local_bin, binary) {
-            return Some(found);
-        }
-    }
+    resolve_lsp_binary_where(binary, project_root, extra_paths, &|_| true)
+}
 
-    // 2. Plugin-supplied extra paths (auto-install cache, etc.)
-    for dir in extra_paths {
-        if let Some(found) = probe_dir(dir, binary) {
-            return Some(found);
-        }
-    }
+fn resolve_lsp_binary_where(
+    binary: &str,
+    project_root: Option<&Path>,
+    extra_paths: &[PathBuf],
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    project_lsp_binary(binary, project_root, allowed)
+        .or_else(|| managed_lsp_binary(binary, extra_paths, allowed))
+        .or_else(|| path_lsp_binary(binary).filter(|path| allowed(path)))
+}
 
-    // 3. PATH fallback. An Apple developer-tools launcher (clangd,
+/// Each lookup treats a program that `allowed` refuses as not found.
+pub(super) fn project_lsp_binary(
+    binary: &str,
+    project_root: Option<&Path>,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    probe_dir(&project_root?.join("node_modules").join(".bin"), binary).filter(|path| allowed(path))
+}
+
+pub(super) fn managed_lsp_binary(
+    binary: &str,
+    folders: &[PathBuf],
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    folders
+        .iter()
+        .find_map(|dir| probe_dir(dir, binary).filter(|path| allowed(path)))
+}
+
+pub(super) fn path_lsp_binary(binary: &str) -> Option<PathBuf> {
+    // An Apple developer-tools launcher (clangd,
     // sourcekit-lsp, ... in /usr/bin) on a Mac without the tools counts as
     // not installed: running it would open the install dialog.
     crate::effective_path::which(binary)
@@ -59,6 +81,19 @@ pub fn resolve_server_binary(
     config: &Config,
     folders: &[PathBuf],
 ) -> Option<PathBuf> {
+    resolve_server_binary_where(server, workspace_root, config, folders, &|_| true)
+}
+
+/// [`resolve_server_binary`], but a program that `allowed` refuses counts as
+/// not found, so that the lookup goes on to the next place.
+pub(super) fn resolve_server_binary_where(
+    server: &ServerDef,
+    workspace_root: Option<&Path>,
+    config: &Config,
+    folders: &[PathBuf],
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let probe_dir = |dir: &Path, binary: &str| probe_dir(dir, binary).filter(|path| allowed(path));
     if server.kind == ServerKind::Oxlint && server.binary == "oxlint" {
         // Older npm releases ship a standalone server, including versions before
         // oxlint gained --lsp (1.29). Prefer it when present, even alongside
@@ -77,7 +112,9 @@ pub fn resolve_server_binary(
     }
     if server.kind == ServerKind::Biome {
         if let (Some(workspace), Some(project)) = (workspace_root, config.project_root.as_deref()) {
-            if let Some(found) = probe_node_bin_ancestors(&server.binary, workspace, project) {
+            if let Some(found) = probe_node_bin_ancestors(&server.binary, workspace, project)
+                .filter(|path| allowed(path))
+            {
                 return Some(found);
             }
         }
@@ -86,7 +123,9 @@ pub fn resolve_server_binary(
 
     if python_family {
         if let Some(root) = workspace_root.or(config.project_root.as_deref()) {
-            if let Some(found) = probe_project_virtualenv(root, &server.binary) {
+            if let Some(found) =
+                probe_project_virtualenv(root, &server.binary).filter(|path| allowed(path))
+            {
                 return Some(found);
             }
         }
@@ -111,12 +150,13 @@ pub fn resolve_server_binary(
         config.project_root.as_deref()
     };
     if server.kind == ServerKind::Dockerfile && server.binary == "docker-langserver" {
-        if let Some(preferred) = resolve_lsp_binary("docker-language-server", project_root, folders)
+        if let Some(preferred) =
+            resolve_lsp_binary_where("docker-language-server", project_root, folders, allowed)
         {
             return Some(preferred);
         }
     }
-    resolve_lsp_binary(&server.binary, project_root, folders)
+    resolve_lsp_binary_where(&server.binary, project_root, folders, allowed)
 }
 
 /// Find `binary` in the nearest `node_modules/.bin` from `workspace_root` up
@@ -232,7 +272,7 @@ pub enum ServerKind {
     CSharp,
     Razor,
     SlangServer,
-    // --- v0.17.0: Pattern C (PATH-first, GitHub-release auto-download in plugin) ---
+    // --- v0.17.0: Pattern C (PATH first, then AFT's download from GitHub if there is one) ---
     Clangd,
     LuaLs,
     Zls,
@@ -241,7 +281,7 @@ pub enum ServerKind {
     Texlab,
     Oxlint,
     TerraformLs,
-    // --- v0.17.0: Pattern B/D (npm auto-installable in plugin) ---
+    // --- v0.17.0: Pattern B/D (project's own, then AFT's npm install, then PATH) ---
     Vue,
     Astro,
     Prisma, // resolves the project's `prisma` CLI from node_modules; not auto-installed by AFT
@@ -270,13 +310,13 @@ impl ServerKind {
 
     pub fn id_str(&self) -> &str {
         match self {
-            Self::TypeScript(_) => "typescript",
+            Self::TypeScript(_) => managed::TYPESCRIPT.id,
             Self::TypeScriptNative(_) => "typescript-native",
-            Self::Python => "python",
+            Self::Python => managed::PYTHON.id,
             Self::Rust => "rust",
             Self::Go => "go",
-            Self::Bash => "bash",
-            Self::Yaml => "yaml",
+            Self::Bash => managed::BASH.id,
+            Self::Yaml => managed::YAML.id,
             Self::Ty => "ty",
             // Pattern A
             Self::Clojure => "clojure-lsp",
@@ -289,28 +329,28 @@ impl ServerKind {
             Self::Julia => "julials",
             Self::Nixd => "nixd",
             Self::OcamlLsp => "ocaml-lsp",
-            Self::PhpIntelephense => "php-intelephense",
+            Self::PhpIntelephense => managed::PHP.id,
             Self::RubyLsp => "ruby-lsp",
             Self::SourceKit => "sourcekit-lsp",
             Self::CSharp => "csharp",
             Self::Razor => "razor",
             Self::SlangServer => "slang-server",
             // Pattern C
-            Self::Clangd => "clangd",
-            Self::LuaLs => "lua-ls",
-            Self::Zls => "zls",
-            Self::Tinymist => "tinymist",
+            Self::Clangd => managed::CLANGD.id,
+            Self::LuaLs => managed::LUA.id,
+            Self::Zls => managed::ZLS.id,
+            Self::Tinymist => managed::TINYMIST.id,
             Self::KotlinLs => "kotlin-ls",
-            Self::Texlab => "texlab",
+            Self::Texlab => managed::TEXLAB.id,
             Self::Oxlint => "oxlint",
             Self::TerraformLs => "terraform",
             // Pattern B/D
-            Self::Vue => "vue",
-            Self::Astro => "astro",
+            Self::Vue => managed::VUE.id,
+            Self::Astro => managed::ASTRO.id,
             Self::Prisma => "prisma",
-            Self::Biome => "biome",
-            Self::Svelte => "svelte",
-            Self::Dockerfile => "dockerfile",
+            Self::Biome => managed::BIOME.id,
+            Self::Svelte => managed::SVELTE.id,
+            Self::Dockerfile => managed::DOCKERFILE.id,
             Self::Custom(id) => id.as_ref(),
         }
     }
@@ -432,8 +472,25 @@ impl ServerDef {
         approved_folders: &[PathBuf],
         mode: RootPathMode,
     ) -> Option<PathBuf> {
+        self.workspace_root_for_walk(
+            file,
+            project_root,
+            approved_folders,
+            mode,
+            &mut dotnet::DirectoryListings::default(),
+        )
+    }
+
+    fn workspace_root_for_walk(
+        &self,
+        file: &Path,
+        project_root: Option<&Path>,
+        approved_folders: &[PathBuf],
+        mode: RootPathMode,
+        listings: &mut dotnet::DirectoryListings,
+    ) -> Option<PathBuf> {
         if !self.kind.is_project_bounded() || approved_folders.is_empty() {
-            return self.workspace_root_with_mode(file, project_root, mode);
+            return self.workspace_root_with_listings(file, project_root, mode, listings);
         }
         let file = mode.resolve(file);
         let project_root = project_root.map(|root| mode.resolve(root));
@@ -442,7 +499,7 @@ impl ServerDef {
             project_root.as_deref(),
             approved_folders,
         )?;
-        self.workspace_root_with_mode(&file, Some(&boundary), RootPathMode::WalkEntry)
+        self.workspace_root_with_listings(&file, Some(&boundary), RootPathMode::WalkEntry, listings)
     }
 
     pub(crate) fn workspace_root_with_mode(
@@ -451,6 +508,21 @@ impl ServerDef {
         project_root: Option<&Path>,
         mode: RootPathMode,
     ) -> Option<PathBuf> {
+        self.workspace_root_with_listings(
+            file_path,
+            project_root,
+            mode,
+            &mut dotnet::DirectoryListings::default(),
+        )
+    }
+
+    fn workspace_root_with_listings(
+        &self,
+        file_path: &Path,
+        project_root: Option<&Path>,
+        mode: RootPathMode,
+        listings: &mut dotnet::DirectoryListings,
+    ) -> Option<PathBuf> {
         if self.kind == ServerKind::Rust {
             if let Some(root) = find_rust_workspace_root_with_mode(file_path, project_root, mode) {
                 return Some(root);
@@ -458,24 +530,29 @@ impl ServerDef {
         }
 
         let bounded_to_project = self.kind.is_project_bounded();
-        let nearest =
-            match self.nearest_marker_root(file_path, project_root, bounded_to_project, mode) {
-                Some(nearest) => nearest,
-                // Python and Slang can use defaults without a project file.
-                // Serve them from the configured root rather than leaving those
-                // files without a workspace in scoped inspect.
-                None if matches!(
-                    self.kind,
-                    ServerKind::Python | ServerKind::Ty | ServerKind::SlangServer
-                ) =>
-                {
-                    let project_root = mode.resolve(project_root?);
-                    mode.resolve(file_path)
-                        .starts_with(&project_root)
-                        .then_some(project_root)?
-                }
-                None => return None,
-            };
+        let nearest = match self.nearest_marker_root(
+            file_path,
+            project_root,
+            bounded_to_project,
+            mode,
+            listings,
+        ) {
+            Some(nearest) => nearest,
+            // Python and Slang can use defaults without a project file.
+            // Serve them from the configured root rather than leaving those
+            // files without a workspace in scoped inspect.
+            None if matches!(
+                self.kind,
+                ServerKind::Python | ServerKind::Ty | ServerKind::SlangServer
+            ) =>
+            {
+                let project_root = mode.resolve(project_root?);
+                mode.resolve(file_path)
+                    .starts_with(&project_root)
+                    .then_some(project_root)?
+            }
+            None => return None,
+        };
         let Some(project_root) = project_root else {
             return Some(nearest);
         };
@@ -523,6 +600,7 @@ impl ServerDef {
         project_root: Option<&Path>,
         bounded_to_project: bool,
         mode: RootPathMode,
+        listings: &mut dotnet::DirectoryListings,
     ) -> Option<PathBuf> {
         let boundary = project_root.filter(|_| bounded_to_project);
         if self.kind == ServerKind::Python && !self.priority_root_markers.is_empty() {
@@ -560,7 +638,21 @@ impl ServerDef {
             }
         }
 
-        find_workspace_root_with_mode(file_path, &self.root_markers, boundary, mode)
+        if matches!(
+            self.kind,
+            ServerKind::CSharp | ServerKind::Razor | ServerKind::FSharp
+        ) {
+            dotnet::find_root(
+                &self.kind,
+                file_path,
+                &self.root_markers,
+                boundary,
+                mode,
+                listings,
+            )
+        } else {
+            find_workspace_root_with_mode(file_path, &self.root_markers, boundary, mode)
+        }
     }
 
     /// Check if this server handles a given file extension.
@@ -589,7 +681,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::TypeScript(None),
             "TypeScript Language Server",
-            &["ts", "tsx", "js", "jsx", "mjs", "cjs"],
+            managed::TYPESCRIPT.extensions,
             "typescript-language-server",
             &["--stdio"],
             &["tsconfig.json", "jsconfig.json", "package.json"],
@@ -597,7 +689,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server_with_priority_roots(
             ServerKind::Python,
             "Pyright",
-            &["py", "pyi"],
+            managed::PYTHON.extensions,
             "pyright-langserver",
             &["--stdio"],
             &[
@@ -639,7 +731,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Bash,
             "bash-language-server",
-            &["sh", "bash", "zsh"],
+            managed::BASH.extensions,
             "bash-language-server",
             &["start"],
             &["package.json", ".git"],
@@ -647,7 +739,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Yaml,
             "yaml-language-server",
-            &["yaml", "yml"],
+            managed::YAML.extensions,
             "yaml-language-server",
             &["--stdio"],
             &["package.json", ".git"],
@@ -768,7 +860,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::PhpIntelephense,
             "Intelephense",
-            &["php"],
+            managed::PHP.extensions,
             "intelephense",
             &["--stdio"],
             &["composer.json", "composer.lock", ".php-version"],
@@ -814,13 +906,15 @@ pub fn builtin_servers() -> Vec<ServerDef> {
             &[".git"],
             &[".slang/server.json"],
         ),
-        // ===== Pattern C: PATH-first; plugin auto-downloads from GitHub releases =====
+        // ===== Pattern C: PATH first =====
+        // clangd, lua-language-server, zls, tinymist and texlab: AFT downloads its
+        // own copy from GitHub only while PATH has none that may be run, or when
+        // `lsp.versions` pins a version, which always means AFT's copy. The other
+        // servers of this group have to be installed by the person.
         builtin_server(
             ServerKind::Clangd,
             "clangd",
-            &[
-                "c", "cpp", "cc", "cxx", "c++", "h", "hpp", "hh", "hxx", "h++",
-            ],
+            managed::CLANGD.extensions,
             "clangd",
             &[],
             &["compile_commands.json", "compile_flags.txt", ".clangd"],
@@ -828,7 +922,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::LuaLs,
             "lua-language-server",
-            &["lua"],
+            managed::LUA.extensions,
             "lua-language-server",
             &[],
             &[".luarc.json", ".luarc.jsonc", ".stylua.toml", "stylua.toml"],
@@ -836,7 +930,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Zls,
             "zls",
-            &["zig", "zon"],
+            managed::ZLS.extensions,
             "zls",
             &[],
             &["build.zig"],
@@ -844,7 +938,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Tinymist,
             "tinymist",
-            &["typ", "typc"],
+            managed::TINYMIST.extensions,
             "tinymist",
             &[],
             &["typst.toml"],
@@ -855,12 +949,17 @@ pub fn builtin_servers() -> Vec<ServerDef> {
             &["kt", "kts"],
             "kotlin-language-server",
             &[],
-            &["settings.gradle", "settings.gradle.kts", "build.gradle"],
+            &[
+                "settings.gradle",
+                "settings.gradle.kts",
+                "build.gradle",
+                "build.gradle.kts",
+            ],
         ),
         builtin_server(
             ServerKind::Texlab,
             "texlab",
-            &["tex", "bib"],
+            managed::TEXLAB.extensions,
             "texlab",
             &[],
             &[".latexmkrc", "latexmkrc", ".texlabroot", "texlabroot"],
@@ -890,7 +989,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
             &["serve"],
             &[".terraform.lock.hcl", "terraform.tfstate"],
         ),
-        // ===== Pattern B/D: PATH-first; plugin auto-installs from npm =====
+        // ===== Pattern B/D: project's node_modules, then AFT's npm install, then PATH =====
         // Order matters slightly: vue/svelte/astro use TypeScript-family
         // extensions when paired with their primary file extension. Each
         // server only runs against its own primary extension here; agents
@@ -898,7 +997,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Vue,
             "Vue Language Server",
-            &["vue"],
+            managed::VUE.extensions,
             "vue-language-server",
             &["--stdio"],
             &[
@@ -912,7 +1011,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Astro,
             "Astro Language Server",
-            &["astro"],
+            managed::ASTRO.extensions,
             "astro-ls",
             &["--stdio"],
             &[
@@ -948,9 +1047,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
             ..builtin_server(
                 ServerKind::Biome,
                 "Biome",
-                &[
-                    "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json", "jsonc",
-                ],
+                managed::BIOME.extensions,
                 "biome",
                 &["lsp-proxy"],
                 &["biome.json", "biome.jsonc"],
@@ -959,7 +1056,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Svelte,
             "Svelte Language Server",
-            &["svelte"],
+            managed::SVELTE.extensions,
             "svelteserver",
             &["--stdio"],
             &[
@@ -978,7 +1075,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
             // Dockerfiles by extension `.dockerfile`. Plain `Dockerfile`
             // files won't auto-trigger LSP — acknowledged limitation; can
             // be revisited if users complain.
-            &["dockerfile"],
+            managed::DOCKERFILE.extensions,
             "docker-langserver",
             &["--stdio"],
             &["Dockerfile", "dockerfile", ".dockerignore"],
@@ -1219,6 +1316,7 @@ pub(crate) struct WalkServerResolver<'a> {
     extensions: HashMap<String, Vec<usize>>,
     markers: HashMap<String, Vec<usize>>,
     directories: HashMap<PathBuf, HashMap<usize, Option<WalkDirectoryServer>>>,
+    dotnet_listings: dotnet::DirectoryListings,
     stored_slang_grammar: Option<bool>,
 }
 
@@ -1267,6 +1365,7 @@ impl<'a> WalkServerResolver<'a> {
             extensions,
             markers,
             directories: HashMap::new(),
+            dotnet_listings: dotnet::DirectoryListings::default(),
             stored_slang_grammar: None,
         }
     }
@@ -1317,11 +1416,12 @@ impl<'a> WalkServerResolver<'a> {
                 if is_disabled(&definition, self.config) {
                     return None;
                 }
-                let root = definition.workspace_root_with_approved_folders(
+                let root = definition.workspace_root_for_walk(
                     path,
                     self.config.project_root.as_deref(),
                     self.approved_folders,
                     self.mode,
+                    &mut self.dotnet_listings,
                 )?;
                 let biome = biome_file_selection(&definition, path, self.mode);
                 Some(WalkDirectoryServer {
@@ -1833,16 +1933,37 @@ fn marker_signals_language(marker: &str, server: &ServerDef) -> bool {
     true
 }
 
-pub(super) fn applicability_marker_names(config: &Config) -> std::collections::HashSet<String> {
-    resolved_servers(config)
-        .into_iter()
-        .flat_map(|server| {
-            server
-                .root_markers
-                .into_iter()
-                .chain(server.priority_root_markers)
-        })
-        .collect()
+#[derive(Default)]
+pub(super) struct ApplicabilityMarkers {
+    pub(super) names: HashSet<String>,
+    pub(super) suffixes: HashSet<String>,
+}
+
+impl ApplicabilityMarkers {
+    pub(super) fn matches(&self, path: &Path) -> bool {
+        self.names.iter().any(|marker| path.ends_with(marker))
+            || path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                self.suffixes
+                    .iter()
+                    .any(|suffix| dotnet::name_has_suffix(&name, suffix))
+            })
+    }
+}
+
+pub(super) fn applicability_markers(config: &Config) -> ApplicabilityMarkers {
+    let mut markers = ApplicabilityMarkers::default();
+    for server in resolved_servers(config) {
+        for marker in server.root_markers {
+            if dotnet::marker_suffix(&server.kind, &marker).is_some() {
+                markers.suffixes.insert(marker);
+            } else {
+                markers.names.insert(marker);
+            }
+        }
+        markers.names.extend(server.priority_root_markers);
+    }
+    markers
 }
 
 #[cfg(test)]
@@ -2119,6 +2240,87 @@ mod tests {
         resolve_lsp_binary, servers_for_file, ServerDef, ServerKind, BIOME_PARSES,
     };
     use crate::config::{Config, UserServerDef};
+
+    #[test]
+    fn dotnet_workspace_roots_use_named_solution_and_project_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        let project = root.join("src/MyApp");
+        std::fs::create_dir_all(&project).unwrap();
+        // A directory that happens to end in .sln is not a solution file.
+        std::fs::create_dir(root.join("NotASolution.sln")).unwrap();
+        let servers = builtin_servers();
+        for (kind, source, project_name) in [
+            (ServerKind::CSharp, "Program.cs", "MyApp.csproj"),
+            (ServerKind::Razor, "Index.razor", "MyApp.csproj"),
+            (ServerKind::FSharp, "Program.fs", "MyApp.fsproj"),
+        ] {
+            let server = servers.iter().find(|server| server.kind == kind).unwrap();
+            let source = project.join(source);
+            std::fs::write(&source, "").unwrap();
+            assert_eq!(server.workspace_root_for_file(&source), None);
+
+            let solution = root.join("MyApp.sln");
+            std::fs::write(&solution, "").unwrap();
+            assert_eq!(server.workspace_root_for_file(&source), Some(root.clone()));
+
+            let project_file = project.join(project_name);
+            std::fs::write(&project_file, "").unwrap();
+            assert_eq!(
+                server.workspace_root_for_file(&source),
+                Some(project.clone())
+            );
+            // A project under the source directory must not claim files above it.
+            assert_eq!(
+                server.workspace_root_for_file(&root.join("Loose.cs")),
+                Some(root.clone())
+            );
+            std::fs::remove_file(solution).unwrap();
+            assert_eq!(server.workspace_root_for_file(&root.join("Loose.cs")), None);
+            std::fs::remove_file(project_file).unwrap();
+        }
+    }
+
+    #[test]
+    fn dotnet_workspace_roots_share_listings_between_servers_in_one_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        let cs = root.join("src/cs");
+        let fs = root.join("src/fs");
+        std::fs::create_dir_all(&cs).unwrap();
+        std::fs::create_dir_all(&fs).unwrap();
+        let solution = root.join("MyApp.sln");
+        std::fs::write(&solution, "").unwrap();
+        let config = Config::default();
+        let mut resolver = super::WalkServerResolver::new(&config, super::RootPathMode::WalkEntry);
+        let mut found = Vec::new();
+        resolver.for_each_file_server(&cs.join("Program.cs"), |_, path| {
+            found.push(path.to_path_buf())
+        });
+        // A second source folder and server must reuse the root's listing.
+        std::fs::remove_file(solution).unwrap();
+        resolver.for_each_file_server(&fs.join("Program.fs"), |_, path| {
+            found.push(path.to_path_buf())
+        });
+        assert_eq!(found, vec![root.clone(), root]);
+    }
+
+    #[test]
+    fn kotlin_workspace_root_recognizes_gradle_kotlin_dsl() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        let src = root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(root.join("build.gradle.kts"), "").unwrap();
+        let server = builtin_servers()
+            .into_iter()
+            .find(|server| server.kind == ServerKind::KotlinLs)
+            .unwrap();
+        assert_eq!(
+            server.workspace_root_for_file(&src.join("Main.kt")),
+            Some(root)
+        );
+    }
 
     fn resolve_server_binary(
         server: &ServerDef,
@@ -2996,14 +3198,6 @@ mod tests {
         assert_eq!(
             matching_kinds(file.to_str().unwrap(), &config),
             vec![ServerKind::TypeScript(None)]
-        );
-    }
-
-    #[test]
-    fn test_servers_for_python_file() {
-        assert_eq!(
-            matching_kinds("/tmp/file.py", &Config::default()),
-            vec![ServerKind::Python]
         );
     }
 

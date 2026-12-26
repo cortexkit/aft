@@ -6,6 +6,7 @@ import {
   BASH_RETURN_PATHS_DESCRIPTION,
   BASH_RUNON_DESCRIPTION,
   BASH_RUNON_GUIDANCE,
+  BASH_STATUS_WAIT_PART,
   BASH_WAIT_DESCRIPTION,
   type BashPermissionAsk,
   type BridgeRequestOptions,
@@ -14,6 +15,7 @@ import {
   bashToolDescription,
   classifyBashHostFallbackError,
   coerceBoolean,
+  type DescriptionParts,
   ESCAPE_SANDBOX_DESCRIPTION,
   ESCAPE_SANDBOX_NO_CARD,
   ESCAPE_SANDBOX_UNAVAILABLE,
@@ -23,11 +25,14 @@ import {
   isLiveBackgroundTaskReply,
   isTerminalStatus,
   LONGEST_TIMER_DELAY_MS,
+  listenForForegroundAbort,
   maybeAppendGrepSearchHint,
+  needsTools,
   refuseAftModuleOptionWithoutFallback,
+  renderDescription,
   runBashHostFallback,
   runningTaskStatusHint,
-  sleep,
+  toolName,
   type WatchCallerRole,
   withBashPermissionLoop,
   withWokenWorkerNote,
@@ -42,9 +47,10 @@ import {
 } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
-import { v1BashRestrictions } from "../permissions/bash-policy.js";
+import { isPlaceholderTaskId, noteMessageTask, withMessageTask } from "../message-calls.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { unreadableShellPatterns } from "../permissions/unreadable-text.js";
+import { v1UnreadableResource } from "../permissions/unreadable-v1.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
 import { v2HostReportsEverySubagentTurn } from "../shared/v2-context.js";
 import type { PluginContext } from "../types.js";
@@ -58,7 +64,7 @@ import {
 } from "./_shared.js";
 import { metadataUpdater } from "./metadata.js";
 import { withHostPermissionGrants } from "./outside-permissions.js";
-import { permissionRuleDenial, runAsk } from "./permissions.js";
+import { runAsk } from "./permissions.js";
 
 const z = tool.schema;
 export const BASH_LOCAL_SECRET_DESCRIPTION =
@@ -90,9 +96,11 @@ const DEFAULT_HARD_TIMEOUT_MS = 30 * 60 * 1000;
 const BASH_TRANSPORT_MARGIN_MS = 10_000;
 // Mirrors Rust's REMOTE_INPUT_CAPTURE_WAIT: runon launch replies may wait for capture.
 const REMOTE_INPUT_CAPTURE_WAIT_MS = 60_000;
-const ABORT_REGISTRATION_WAIT_MS = 5_000;
-const ABORT_REGISTRATION_POLL_MS = 25;
-const ABORT_ATTEMPT_TIMEOUT_MS = 1_000;
+// OpenCode lets the session go on while a cancelled call is still being
+// answered. An abort request names the session, not the command, so asking for
+// longer could kill a command that was started after the cancelled one.
+const ABORT_GIVE_UP_MS = 5_000;
+
 // Test-only override for the foreground wait window. Production resolves the
 // window from config (floored at 5000ms), but bun caps each test at 5000ms, so
 // promotion tests need a sub-floor window to exercise the promote path
@@ -135,110 +143,6 @@ function orchestratedTransportTimeoutMs(
   return Math.min(waitBudget + BASH_TRANSPORT_MARGIN_MS, LONGEST_TIMER_DELAY_MS);
 }
 
-type ForegroundAbortOutcome = "killed" | "call_settled" | "timed_out";
-
-async function abortForegroundWhenRegistered(
-  ctx: PluginContext,
-  runtime: ToolContext,
-  disposed: () => boolean,
-): Promise<void> {
-  const startedAt = Date.now();
-  const deadline = startedAt + ABORT_REGISTRATION_WAIT_MS;
-  // One entry per bash_abort_inflight attempt, in order: `killed=<n>` for an
-  // answer and `error=<message>` for a failed send. Only the first few are
-  // kept so a five-second registration wait cannot flood the log.
-  const results: string[] = [];
-  let attempts = 0;
-  let lastResponse: Record<string, unknown> | undefined;
-  let lastError: string | undefined;
-  let outcome: ForegroundAbortOutcome = "timed_out";
-
-  while (Date.now() < deadline) {
-    if (disposed()) {
-      outcome = "call_settled";
-      break;
-    }
-    attempts += 1;
-    try {
-      lastResponse = await callBashBridge(
-        ctx,
-        runtime,
-        "bash_abort_inflight",
-        {},
-        {
-          transportTimeoutMs: Math.max(
-            1,
-            Math.min(ABORT_ATTEMPT_TIMEOUT_MS, deadline - Date.now()),
-          ),
-        },
-      );
-      lastError = undefined;
-      recordAbortAttempt(results, `killed=${String(lastResponse.killed)}`);
-      if (typeof lastResponse.killed === "number" && lastResponse.killed > 0) {
-        outcome = "killed";
-        break;
-      }
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error);
-      recordAbortAttempt(results, `error=${lastError}`);
-    }
-
-    if (disposed()) {
-      outcome = "call_settled";
-      break;
-    }
-    if (Date.now() >= deadline) break;
-    await sleep(Math.min(ABORT_REGISTRATION_POLL_MS, deadline - Date.now()));
-  }
-
-  // Every outcome is logged, not only the timeout. An interrupted call whose
-  // task row later lacks `call_aborted` can then be read back as "the abort
-  // never ran", "it ran and Rust found nothing to kill", or "the call ended on
-  // its own first". The line is flushed and awaited because a host often shuts
-  // down right after an interruption, before a buffered line would be written.
-  sessionLog(runtime.sessionID, `[bash] foreground abort ${outcome}`, {
-    attempts,
-    elapsed_ms: Date.now() - startedAt,
-    results,
-    ...(results.length < attempts ? { results_omitted: attempts - results.length } : {}),
-    last_response: lastResponse,
-    last_error: lastError,
-  });
-  await flushLog();
-}
-
-const ABORT_ATTEMPT_RESULTS_KEPT = 20;
-
-function recordAbortAttempt(results: string[], result: string): void {
-  if (results.length < ABORT_ATTEMPT_RESULTS_KEPT) results.push(result);
-}
-
-function listenForForegroundAbort(
-  ctx: PluginContext,
-  runtime: ToolContext,
-  enabled: boolean,
-): () => void {
-  if (!enabled) return () => {};
-
-  let fired = false;
-  let disposed = false;
-  const onAbort = () => {
-    if (fired) return;
-    fired = true;
-    // The host can interrupt this tool before Rust has registered the foreground
-    // task. Wait on the abort result instead of losing that early interruption.
-    // Pi exposes a different abort surface, so this parity hook is OpenCode-only.
-    void abortForegroundWhenRegistered(ctx, runtime, () => disposed);
-  };
-
-  runtime.abort.addEventListener("abort", onAbort, { once: true });
-  if (runtime.abort.aborted) onAbort();
-  return () => {
-    disposed = true;
-    runtime.abort.removeEventListener("abort", onAbort);
-  };
-}
-
 /**
  * Whether a bash companion tool (`bash_status`, `bash_watch`, `bash_write`,
  * `bash_kill`) is registered for this configuration: it needs
@@ -261,33 +165,41 @@ async function withPermissionLoop(
   bridgeCall: BridgeCaller,
   options?: BridgeRequestOptions,
 ): ReturnType<BridgeCaller> {
+  let unreadablePart: string | undefined;
   return withBashPermissionLoop({
-    request: (granted) =>
-      bridgeCall(ctx, runtime, "bash", withHostPermissionGrants(params, granted), options),
+    request: async (granted) => {
+      const response = await bridgeCall(
+        ctx,
+        runtime,
+        "bash",
+        withHostPermissionGrants(params, granted),
+        options,
+      );
+      const part = response.unreadable_part;
+      unreadablePart = typeof part === "string" ? part : undefined;
+      return response;
+    },
     approve: async (asks: readonly BashPermissionAsk[]) => {
-      for (const ask of groupBashPermissionAsks(asks)) {
+      const groups = groupBashPermissionAsks(asks);
+      // This can refuse the command, so it comes before the first question.
+      const v1Resource =
+        runtime.hostVersion !== 2 && groups.some((ask) => ask.kind === "bash" && ask.unreadable)
+          ? await v1UnreadableResource(ctx.client, runtime, params.command, unreadablePart)
+          : undefined;
+      for (const ask of groups) {
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
         const unreadable = ask.kind === "bash" && ask.unreadable;
-        const runon = params.runon !== undefined;
         // The texts are Bash texts. Without `directories`, the module did not read
         // the line as Bash.
         const texts =
           unreadable &&
           ask.directories &&
-          !runon &&
+          params.runon === undefined &&
           runtime.hostVersion === 2 &&
           resolveBashConfig(ctx.config).match_unreadable_text
             ? unreadableShellPatterns(params.command)
             : [];
         const matchText = texts.length > 0;
-        if (
-          unreadable &&
-          !runon &&
-          runtime.hostVersion !== 2 &&
-          (await v1BashRestrictions(ctx.client, runtime))
-        ) {
-          throw new Error(permissionRuleDenial(permission));
-        }
         // The question for `*` covered these folders. Rules that match the text of
         // the command do not, so the folders need their own request.
         if (matchText && ask.directories?.length) {
@@ -305,12 +217,17 @@ async function withPermissionLoop(
         // deny rules when the working directory is unknown.
         const reasonKey =
           runtime.hostVersion === 2 && ask.kind === "bash" && !unreadable ? "aftReason" : "reason";
+        // Only a rule for all commands allows `*`. Without `*`, a rule such as
+        // `rm *` or `*true` can match each text and skip the prompt.
+        const ownPatterns = matchText
+          ? [...texts, "*"]
+          : unreadable && v1Resource !== undefined
+            ? [v1Resource]
+            : undefined;
         const request = {
           permission,
-          // Only a rule for all commands allows `*`. Without `*`, a rule such as
-          // `rm *` or `*true` can match each text and skip the prompt.
-          patterns: matchText ? [...texts, "*"] : (ask.patterns ?? []),
-          always: matchText ? [] : (ask.always ?? []),
+          patterns: ownPatterns ?? ask.patterns ?? [],
+          always: ownPatterns ? [] : (ask.always ?? []),
           metadata: {
             ...(ask.reason ? { [reasonKey]: ask.reason } : {}),
             // From OpenCode 2.4.4, a managed policy that denies some shell commands
@@ -322,7 +239,7 @@ async function withPermissionLoop(
               : {}),
           },
         };
-        await runAsk(runtime.ask(unreadable ? tagUnreadableCommand(request, runon) : request));
+        await runAsk(runtime.ask(unreadable ? tagUnreadableCommand(request) : request));
       }
     },
   });
@@ -610,11 +527,21 @@ export function createBashTool(
         { env: {} },
       );
 
-      const removeAbortListener = listenForForegroundAbort(
-        ctx,
-        context,
-        !effectiveBackground && !requestedPty,
-      );
+      const removeAbortListener =
+        effectiveBackground || requestedPty
+          ? () => {}
+          : listenForForegroundAbort({
+              signal: context.abort,
+              giveUpAfterMs: ABORT_GIVE_UP_MS,
+              requestAbort: (transportTimeoutMs) =>
+                callBashBridge(ctx, context, "bash_abort_inflight", {}, { transportTimeoutMs }),
+              // A host often shuts down right after an interruption, before a
+              // buffered log line would be written.
+              report: async (message, data) => {
+                sessionLog(context.sessionID, message, data);
+                await flushLog();
+              },
+            });
       let data: Awaited<ReturnType<typeof withPermissionLoop>>;
       let usedHostFallback = false;
       try {
@@ -746,6 +673,7 @@ export function createBashTool(
       if (isLiveBackgroundTaskReply(data)) {
         const taskId = data.task_id;
         trackBgTask(context.sessionID, taskId);
+        noteMessageTask(context, { taskId, command: shortenCommand(command) });
         await trackV2BackgroundTask(ctx, context, taskId, startedEpoch);
         let rendered = (data.output as string | undefined) ?? "";
         // Also when subagent background is off: a blocking call that reached
@@ -783,13 +711,16 @@ export function createBashTool(
   };
 }
 
+export const BASH_STATUS_DESCRIPTION_PARTS: DescriptionParts = [
+  "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.",
+  BASH_STATUS_WAIT_PART,
+];
+
 export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
-  // Point at bash_watch for waiting only when the model can call it.
-  const waitSteer = bashCompanionRegistered(ctx.config, "bash_watch")
-    ? " To wait, use bash_watch."
-    : "";
   return {
-    description: `Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.${waitSteer}`,
+    description: renderDescription(BASH_STATUS_DESCRIPTION_PARTS, (name) =>
+      bashCompanionRegistered(ctx.config, "bash_watch") ? name : undefined,
+    ),
     args: {
       taskId: z
         .string()
@@ -813,77 +744,92 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
         ),
     },
     execute: async (args, context) => {
-      const taskId = args.taskId as string;
-      const outputMode = args.outputMode as string | undefined;
-      // bash_status is snapshot-only as of bash_watch landing. waitFor/exit/
-      // timeoutMs moved to bash_watch — if the agent passes them here, they're
-      // silently ignored at the Zod schema layer (extra keys stripped).
-      const paging = args.outputOffset !== undefined || args.stderrOffset !== undefined;
-      const data = await callBashBridge(ctx, context, "bash_status", {
-        task_id: taskId,
-        output_mode: outputMode,
-        output_offset: coerceOptionalInt(
-          args.outputOffset,
-          "outputOffset",
-          0,
-          Number.MAX_SAFE_INTEGER,
-        ),
-        stderr_offset: coerceOptionalInt(
-          args.stderrOffset,
-          "stderrOffset",
-          0,
-          Number.MAX_SAFE_INTEGER,
-        ),
-        extend_timeout: coerceOptionalInt(
-          args.extend_timeout,
-          "extend_timeout",
-          1,
-          Number.MAX_SAFE_INTEGER,
-        ),
-      });
-      if (data.success === false) throw new Error(String(data.message ?? "bash_status failed"));
-      let text: string;
-      if (paging) {
-        text = formatBashOutputPages(data, true);
-      } else {
-        const isSubagent = await resolveIsSubagent(
-          ctx.client,
-          context.sessionID,
-          context.directory,
-        );
-        text = await formatBashStatusText(
-          context,
-          taskId,
-          data,
-          outputMode,
-          isSubagent ? "worker" : "primary",
-        );
-        // This reply is the result, so the command's end must not start a turn.
-        if (
-          isSubagent &&
-          v2HostReportsEverySubagentTurn(ctx.client) &&
-          isTerminalStatus(data.status) &&
-          !context.abort?.aborted
-        ) {
-          const finished = typeof data.task_id === "string" ? data.task_id : taskId;
-          consumeBgCompletion(context.sessionID, finished);
-          await markBgCompletionDelivered(
-            { ctx, directory: projectRootFor(context), sessionID: context.sessionID },
-            finished,
+      const extendTimeout = coerceOptionalInt(
+        args.extend_timeout,
+        "extend_timeout",
+        1,
+        Number.MAX_SAFE_INTEGER,
+      );
+      const run = async (taskId: string) => {
+        const outputMode = args.outputMode as string | undefined;
+        // bash_status is snapshot-only as of bash_watch landing. waitFor/exit/
+        // timeoutMs moved to bash_watch — if the agent passes them here, they're
+        // silently ignored at the Zod schema layer (extra keys stripped).
+        const paging = args.outputOffset !== undefined || args.stderrOffset !== undefined;
+        const data = await callBashBridge(ctx, context, "bash_status", {
+          task_id: taskId,
+          output_mode: outputMode,
+          output_offset: coerceOptionalInt(
+            args.outputOffset,
+            "outputOffset",
+            0,
+            Number.MAX_SAFE_INTEGER,
+          ),
+          stderr_offset: coerceOptionalInt(
+            args.stderrOffset,
+            "stderrOffset",
+            0,
+            Number.MAX_SAFE_INTEGER,
+          ),
+          extend_timeout: extendTimeout,
+        });
+        if (data.success === false) throw new Error(String(data.message ?? "bash_status failed"));
+        let text: string;
+        if (paging) {
+          text = formatBashOutputPages(data, true);
+        } else {
+          const isSubagent = await resolveIsSubagent(
+            ctx.client,
+            context.sessionID,
+            context.directory,
           );
+          text = await formatBashStatusText(
+            context,
+            taskId,
+            data,
+            outputMode,
+            isSubagent ? "worker" : "primary",
+          );
+          // This reply is the result, so the command's end must not start a turn.
+          if (
+            isSubagent &&
+            v2HostReportsEverySubagentTurn(ctx.client) &&
+            isTerminalStatus(data.status) &&
+            !context.abort?.aborted
+          ) {
+            const finished = typeof data.task_id === "string" ? data.task_id : taskId;
+            consumeBgCompletion(context.sessionID, finished);
+            await markBgCompletionDelivered(
+              { ctx, directory: projectRootFor(context), sessionID: context.sessionID },
+              finished,
+            );
+          }
         }
-      }
-      return [text, data.folder_wait_note, data.timeout_cleanup_warning, data.timeout_extension]
-        .filter((line) => typeof line === "string" && line.length > 0)
-        .join("\n");
+        return [text, data.folder_wait_note, data.timeout_cleanup_warning, data.timeout_extension]
+          .filter((line) => typeof line === "string" && line.length > 0)
+          .join("\n");
+      };
+      const taskId = args.taskId as string;
+      // A concrete ID (and any timeout change) is answered from one snapshot of
+      // that task: never another task, and never a wait for a sibling to start.
+      return extendTimeout === undefined && isPlaceholderTaskId(taskId)
+        ? await withMessageTask("bash_status", taskId, context, run)
+        : await run(taskId);
     },
   };
 }
 
+export const BASH_KILL_DESCRIPTION_PARTS: DescriptionParts = [
+  "Terminate a running background bash task",
+  needsTools("bash", [" spawned with ", toolName("bash"), "({ background: true })"]),
+  "; a remote job ID works too. Returns confirmation of kill or an error if the task already finished.",
+];
+
 export function createBashKillTool(ctx: PluginContext): ToolDefinition {
   return {
-    description:
-      "Terminate a running background bash task spawned with bash({ background: true }); a remote job ID works too. Returns confirmation of kill or an error if the task already finished.",
+    description: renderDescription(BASH_KILL_DESCRIPTION_PARTS, (name) =>
+      toolEnabled(ctx.config, name) ? name : undefined,
+    ),
     args: {
       taskId: z
         .string()
@@ -911,6 +857,7 @@ export function createBashKillTool(ctx: PluginContext): ToolDefinition {
         .filter((value) => typeof value === "string")
         .map((value) => `\n${value}`)
         .join("");
+      if (typeof data.cancel_pending === "string") return `${data.cancel_pending}${warning}`;
       if (data.kill_signaled === true) {
         return `Task ${args.taskId}: kill_signaled · reached ${String(data.kill_reached ?? 0)} live descendants${warning}`;
       }

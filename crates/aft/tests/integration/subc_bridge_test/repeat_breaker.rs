@@ -58,7 +58,10 @@ fn bash_repeat_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
 /// outlives the wait.
 async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {
-        mut stream, root1, ..
+        mut stream,
+        root1,
+        executor,
+        ..
     } = open_fake_daemon_session(input).await;
     fixture::write_rewritten_grep_fixture(&root1);
     send_route_bind_with_session_and_doc(
@@ -74,6 +77,7 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
     )
     .await;
     expect_route_bind_ack(&mut stream, 10).await;
+    fixture::shorten_repeat_span(&executor, &root1);
 
     let gate = tempfile::tempdir().expect("repeat promotion gate");
     let started = gate.path().join("started");
@@ -147,10 +151,10 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
             }
         }
         if index == 0 {
-            // The breaker requires 30 seconds from first to third observation.
             // The first replies have all been observed by this point, and the
-            // second round can use part of that interval.
-            third_round_after = Some(Instant::now() + Duration::from_secs(30));
+            // second round can use part of the span that the breaker requires
+            // between the first and the third observation.
+            third_round_after = Some(Instant::now() + fixture::REPEAT_SPAN);
         }
     }
 

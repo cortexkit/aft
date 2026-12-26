@@ -1,6 +1,6 @@
 [package]
 name = "agent-file-tools"
-version = "0.75.0"
+version = "0.76.0"
 edition = "2021"
 default-run = "aft"
 description = "Agent Foundational Toolkit — tree-sitter powered code analysis for AI agents"
@@ -75,6 +75,10 @@ path = "tests/integration/main.rs"
 name = "watcher_integration"
 path = "tests/watcher_integration/main.rs"
 
+[[test]]
+name = "windows_program_info"
+path = "tests/windows_program_info.rs"
+
 # CI runs sandbox probes single-threaded with mandatory Landlock on Linux.
 [[test]]
 name = "sandbox_launch_probe"
@@ -125,8 +129,7 @@ path = "tests/semantic_chunk_census.rs"
 required-features = ["semantic-chunk-census"]
 
 [lints.rust]
-# The ignored navigation profile is enabled explicitly for manual measurements.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_fake_lsp_helper)'] }
 
 [features]
 # Windows release builds only; see the feature in aft-shell.
@@ -149,17 +152,17 @@ secret-test-fake = ["aft-engine/secret-test-fake", "aft-base/secret-test-fake", 
 semantic-chunk-census = ["aft-engine/semantic-chunk-census"]
 
 [dependencies]
-aft-tools = { path = "../aft-tools", version = "=0.75.0" }
-aft-subc = { path = "../aft-subc", version = "=0.75.0" }
-aft-engine = { path = "../aft-engine", version = "=0.75.0" }
-aft-github = { path = "../aft-github", version = "0.75.0" }
-aft-base = { path = "../aft-base", version = "0.75.0" }
-aft-net = { path = "../aft-net", version = "0.75.0" }
-aft-index = { path = "../aft-index", version = "0.75.0" }
-aft-compress = { path = "../aft-compress", version = "0.75.0" }
-aft-db = { path = "../aft-db", version = "0.75.0" }
-aft-parse = { path = "../aft-parse", version = "0.75.0" }
-aft-store = { path = "../aft-store", version = "0.75.0" }
+aft-tools = { path = "../aft-tools", version = "=0.76.0" }
+aft-subc = { path = "../aft-subc", version = "=0.76.0" }
+aft-engine = { path = "../aft-engine", version = "=0.76.0" }
+aft-github = { path = "../aft-github", version = "0.76.0" }
+aft-base = { path = "../aft-base", version = "0.76.0" }
+aft-net = { path = "../aft-net", version = "0.76.0" }
+aft-index = { path = "../aft-index", version = "0.76.0" }
+aft-compress = { path = "../aft-compress", version = "0.76.0" }
+aft-db = { path = "../aft-db", version = "0.76.0" }
+aft-parse = { path = "../aft-parse", version = "0.76.0" }
+aft-store = { path = "../aft-store", version = "0.76.0" }
 log = "0.4"
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
@@ -172,16 +175,14 @@ libc = "0.2"
 tree-sitter = "=0.26.13"
 tree-sitter-typescript = "0.23.2"
 tree-sitter-javascript = "0.25"
-tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
-tree-sitter-go = "0.25"
 notify = "8"
 regex = "1"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 sha2 = { version = "0.10", features = ["compress"] }
 blake3 = "1"
 rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
-aft-tokenizer = { path = "../aft-tokenizer", version = "0.75.0" }
+aft-tokenizer = { path = "../aft-tokenizer", version = "0.76.0" }
 bytes = "1"
 futures-util = "0.3"
 async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib", "brotli"] }
@@ -207,19 +208,19 @@ rustls.workspace = true
 # tokenizers. The pure-Rust fancy-regex backend satisfies tokenizers
 # compile-time regex selection without pulling in onig's C library.
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
-cortexkit-role-tool-provider = "=0.15.42"
-cortexkit-role-llm-runner = "=0.10.72"
+cortexkit-role-tool-provider = "=0.15.45"
+cortexkit-role-llm-runner = "=0.10.83"
 cortexkit-role-tool-display = "=0.1.18"
 cortexkit-doctor = "=0.7.0"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 jsonschema = { version = "0.33", default-features = false }
-subc-protocol = "=0.40.0"
-subc-transport = "=0.20.0"
-subc-client-rs = ">=0.49.1, <0.50"
+subc-protocol = "=0.40.14"
+subc-transport = "=0.20.3"
+subc-client-rs = ">=0.52.32, <0.53"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
-subc-os = { version = "=0.1.63", features = ["tokio"] }
+subc-os = { version = "=0.1.93", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -245,22 +246,25 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
 ] }
 
+[build-dependencies]
+cortexkit-windows-program-info = "=0.1.1"
+
 [dev-dependencies]
-aft-tools = { path = "../aft-tools", version = "=0.75.0", features = ["test-support"] }
-aft-engine = { path = "../aft-engine", version = "=0.75.0", features = ["test-support"] }
-aft-github = { path = "../aft-github", version = "0.75.0", features = ["test-support"] }
-aft-inspect = { path = "../aft-inspect", version = "0.75.0", features = ["test-support"] }
-aft-base = { path = "../aft-base", version = "0.75.0", features = ["test-support"] }
-aft-net = { path = "../aft-net", version = "0.75.0", features = ["test-support"] }
-aft-db = { path = "../aft-db", version = "0.75.0", features = ["test-support"] }
-aft-parse = { path = "../aft-parse", version = "0.75.0", features = ["test-support"] }
+aft-tools = { path = "../aft-tools", version = "=0.76.0", features = ["test-support"] }
+aft-engine = { path = "../aft-engine", version = "=0.76.0", features = ["test-support"] }
+aft-github = { path = "../aft-github", version = "0.76.0", features = ["test-support"] }
+aft-inspect = { path = "../aft-inspect", version = "0.76.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.76.0", features = ["test-support"] }
+aft-net = { path = "../aft-net", version = "0.76.0", features = ["test-support"] }
+aft-db = { path = "../aft-db", version = "0.76.0", features = ["test-support"] }
+aft-parse = { path = "../aft-parse", version = "0.76.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 graphql-parser = "0.4.1"
 hf-hub = { version = "0.4", default-features = false, features = ["tokio"] }
-cortexkit-role-tool-provider-conformance = "=0.15.47"
-cortexkit-role-tool-provider = { version = "=0.15.42", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.50"
+cortexkit-role-tool-provider = { version = "=0.15.45", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
-cortexkit-role-harness = "=0.1.0"
+cortexkit-role-harness = "=0.1.1"
 cortexkit-doctor-conformance = "=0.7.0"
 async-trait = "0.1"
 tokio = { version = "1", features = ["test-util"] }
@@ -268,6 +272,7 @@ tempfile = "3"
 filetime = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]
+cortexkit-windows-program-info = "=0.1.1"
 # The sandbox's local-secret tests serve synthetic HTTPS and SSH hosts.
 rcgen = "0.13"
 zeroize = "1"

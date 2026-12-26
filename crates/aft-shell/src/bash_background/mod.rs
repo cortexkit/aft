@@ -53,6 +53,7 @@ pub use registry::awaited_work::{AwaitedSpawn, OpenOutcome};
 pub mod runner_notice_scheduler;
 #[doc(hidden)]
 pub mod sandbox_refusal;
+mod saved_key_write;
 #[cfg(unix)]
 mod scope_start;
 #[doc(hidden)]
@@ -1768,7 +1769,7 @@ pub fn spawn_with_secrets(
     // revoking one of them can stop it. A build-server job runs under no
     // local sandbox and records none.
     let recorded_folder_grants = if remote.is_none() {
-        registry::folder_grants::for_plan(ctx, &spawn_plan)
+        registry::folder_grants::for_plan(&spawn_plan)
     } else {
         None
     };

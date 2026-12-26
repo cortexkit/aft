@@ -1,5 +1,6 @@
 //! Display wakes share the process-lived bus connection, never the reply path.
 use aft_base::protocol::catalog_presence::{advertises, CatalogPresence};
+use aft_base::protocol::module_list::ModuleList;
 use cortexkit_bus_client::BusClient;
 use cortexkit_role_tool_display::{
     DisplayRecordReady, DISPLAY_RECORD_READY_EVENT, DISPLAY_RECORD_READY_VERSION,
@@ -165,9 +166,12 @@ pub(crate) fn with_test_reader<T>(reader: Option<&str>, run: impl FnOnce() -> T)
     run()
 }
 
+/// The one `catalog.watch` of this process. It keeps the shared module list
+/// current and tells everything that depends on the list about each change.
 pub(super) async fn watch_reader(
     consumer: Arc<subc_client_rs::SubcConsumer>,
     connected: Arc<AtomicBool>,
+    list: Arc<ModuleList>,
 ) {
     let mut delay = Duration::from_secs(1);
     loop {
@@ -176,27 +180,38 @@ pub(super) async fn watch_reader(
             if let Ok(Ok(mut watch)) =
                 tokio::time::timeout(super::IO_TIMEOUT, consumer.catalog_watch()).await
             {
-                if let Ok(Ok(Some(_))) = tokio::time::timeout(super::IO_TIMEOUT, watch.next()).await
+                if let Ok(Ok(Some(event))) =
+                    tokio::time::timeout(super::IO_TIMEOUT, watch.next()).await
                 {
+                    let watching = list.watch(event.generation);
                     loop {
                         let epoch = READER.lock().epoch;
-                        let Ok(Ok(mut catalog)) =
-                            tokio::time::timeout(super::IO_TIMEOUT, consumer.catalog_list()).await
+                        // After a timer or a display read without a reader the
+                        // list is usually unchanged. Then this costs a request
+                        // for one module; otherwise the whole list follows it.
+                        let Ok(Ok(listing)) =
+                            tokio::time::timeout(2 * super::IO_TIMEOUT, list.current(&consumer))
+                                .await
                         else {
                             break;
                         };
                         if !connected.load(Ordering::Relaxed) {
                             break;
                         }
-                        let refresh_after = READER.lock().update(epoch, &mut catalog.modules);
+                        let refresh_after =
+                            READER.lock().update(epoch, &mut listing.modules.to_vec());
                         let refresh_at = tokio::time::Instant::now()
                             + refresh_after.unwrap_or(Duration::from_secs(5 * 60));
                         delay = Duration::from_secs(1);
                         let changed = loop {
                             tokio::select! {
                                 event = watch.next() => match event {
-                                    Ok(Some(event)) if event.generation <= catalog.generation => continue,
-                                    Ok(Some(_)) => break true,
+                                    Ok(Some(event)) => {
+                                        watching.announced(event.generation);
+                                        if event.generation != listing.generation {
+                                            break true;
+                                        }
+                                    }
                                     _ => break false,
                                 },
                                 _ = REFRESH_READER.notified() => break true,

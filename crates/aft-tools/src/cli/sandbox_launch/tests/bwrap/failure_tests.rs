@@ -12,7 +12,12 @@ use std::os::unix::process::CommandExt;
 
 const UNAVAILABLE: &str = "sandbox_unavailable";
 const CHILD: &str = "AFT_BWRAP_FAILURE_TEST_CHILD";
-const NO_USERNS: &str = "bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.";
+/// The two ways in which bubblewrap says that it may not work here. Ubuntu and Debian
+/// ship the second one.
+const NO_USERNS: [&str; 2] = [
+    "bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.",
+    "bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.",
+];
 
 /// The fallback cause this host produces, or `None` when bubblewrap works
 /// here and launches never take the direct Landlock fallback.
@@ -35,12 +40,54 @@ fn host_fallback_cause() -> Option<&'static str> {
         .output()
         .unwrap();
     if output.status.code() == Some(1)
-        && String::from_utf8_lossy(&output.stderr).starts_with(NO_USERNS)
+        && NO_USERNS
+            .iter()
+            .any(|text| output.stderr.starts_with(text.as_bytes()))
     {
         return Some("bwrap_user_namespace_unavailable");
     }
     eprintln!("skipped direct Landlock fallback test: bubblewrap works on this host");
     None
+}
+
+/// Whether the launcher that `command` starts has a list of local sockets. With `refused`
+/// it runs as in a container that forbids what the list needs, and has none.
+fn has_socket_list(command: &mut Command, refused: bool) -> bool {
+    if refused {
+        // SAFETY: the closure makes only system calls, with data of its own.
+        unsafe {
+            command.pre_exec(|| {
+                let step = |code: u32, jf, k| libc::sock_filter {
+                    code: code as u16,
+                    jt: 0,
+                    jf,
+                    k,
+                };
+                let answer = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+                let call = libc::SYS_pidfd_getfd as u32;
+                let mut filter = [
+                    step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+                    step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, call),
+                    step(libc::BPF_RET | libc::BPF_K, 0, answer),
+                    step(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+                ];
+                let program = libc::sock_fprog {
+                    len: filter.len() as u16,
+                    filter: filter.as_mut_ptr(),
+                };
+                let one: libc::c_ulong = 1;
+                let mode = libc::SECCOMP_MODE_FILTER as libc::c_ulong;
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, one, 0, 0, 0) != 0
+                    || libc::prctl(libc::PR_SET_SECCOMP, mode, &program) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+        };
+    }
+    // This computer can have such a filter itself.
+    !refused && aft::sandbox_spawn::native_profile::service_calls::refused_call().is_none()
 }
 
 #[test]
@@ -251,7 +298,7 @@ fn bwrap_failures_permissive_fallback_enforces_read_denies_but_keeps_broad_write
     }
     fs::create_dir(&cargo).unwrap();
     for mode in [SandboxMode::Credentials, SandboxMode::Standard] {
-        {
+        for refused in [false, true] {
             let mut profile = fixture(root, mode);
             profile.worker_jail = true;
             let mut mounts = LinuxMountPolicy {
@@ -263,8 +310,6 @@ fn bwrap_failures_permissive_fallback_enforces_read_denies_but_keeps_broad_write
                 token.into(),
                 format!("mask:{}*", cargo.join("credentials").display()),
                 format!("operator gh fence: unenforced ({mode} profile)"),
-                "app_launch".into(),
-                "session_dbus_keyring".into(),
             ];
             if mode == SandboxMode::Standard {
                 mounts.read_masks.push(read_mask.clone());
@@ -292,7 +337,7 @@ fn bwrap_failures_permissive_fallback_enforces_read_denies_but_keeps_broad_write
                 profile.worker_gh_fence = Some(WorkerGhFence::Unenforced);
             }
             profile.linux_mounts = Some(mounts);
-            let sentinel = root.join(format!("started-{mode}-{}", token));
+            let sentinel = root.join(format!("started-{mode}-{refused}-{token}"));
             let marker = sentinel.with_extension("marker");
             let fd_contents = sentinel.with_extension("fd");
             let script = format!(
@@ -335,6 +380,7 @@ del sys.argv[-3:]
             ];
             let mut cmd = child("fallback", &profile, &marker, &payload);
             install_marker(&mut cmd, &fd_contents, 4);
+            let listed = has_socket_list(&mut cmd, refused);
             let output = cmd.output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(78), "{stderr}");
@@ -366,6 +412,14 @@ del sys.argv[-3:]
             );
             for block in expected {
                 assert!(stderr.contains(&block), "missing {block} in {stderr}");
+            }
+            // Only the list keeps a command from the session's services.
+            for open in [
+                "app_launch",
+                "session_dbus_keyring",
+                "local_sockets=unavailable",
+            ] {
+                assert_eq!(stderr.contains(open), !listed, "{open}: {stderr}");
             }
         }
     }
@@ -405,7 +459,10 @@ for path in (denied, key, new):
     else:
         raise AssertionError(f'{path} is readable')
 "#;
-    for mode in [SandboxMode::Credentials, SandboxMode::Standard] {
+    let cases = [SandboxMode::Credentials, SandboxMode::Standard]
+        .into_iter()
+        .flat_map(|mode| [(mode, false), (mode, true)]);
+    for (mode, refused) in cases {
         let mut profile = fixture(root, mode);
         // The profile carries exact read denies for built-in credential paths.
         profile.read_deny = vec![ssh.clone()];
@@ -433,17 +490,15 @@ for path in (denied, key, new):
         ];
         let mut cmd = child("fallback", &profile, &marker, &payload);
         install_marker(&mut cmd, &fd_contents, 4);
+        let listed = has_socket_list(&mut cmd, refused);
         let output = cmd.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{mode}: {stderr}");
         assert!(stderr.contains(token), "{stderr}");
-        assert!(
-            stderr.lines().any(|line| line
-                == format!(
-                    "sandbox-launch: profile={mode} backend=landlock unenforced=[app_launch]"
-                )),
-            "{stderr}"
-        );
+        // Only the list keeps a command from the session's services.
+        let open = if listed { "" } else { "app_launch" };
+        let report = format!("sandbox-launch: profile={mode} backend=landlock unenforced=[{open}]");
+        assert!(stderr.lines().any(|line| line == report), "{stderr}");
         for path in [&denied, &ssh] {
             assert!(!stderr.contains(path.to_str().unwrap()), "{stderr}");
         }

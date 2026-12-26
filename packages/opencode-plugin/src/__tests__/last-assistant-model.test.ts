@@ -1,6 +1,6 @@
 /// <reference path="../bun-test.d.ts" />
 import { describe, expect, test } from "bun:test";
-import { getLastAssistantModel, resolvePromptContext } from "../shared/last-assistant-model.js";
+import { resolvePromptContext } from "../shared/last-assistant-model.js";
 
 function makeClient(messages: unknown[]) {
   return {
@@ -229,49 +229,6 @@ describe("resolvePromptContext (xtra-style: reads from messages API)", () => {
       },
     ]);
     expect(await resolvePromptContext(client, "s1")).toBeNull();
-  });
-});
-
-describe("getLastAssistantModel (compatibility shim)", () => {
-  test("returns the resolved model + variant", async () => {
-    const client = makeClient([
-      {
-        info: {
-          role: "assistant",
-          providerID: "anthropic",
-          modelID: "claude-opus-4-7",
-          variant: "thinking",
-        },
-      },
-    ]);
-    expect(await getLastAssistantModel(client, "s1")).toEqual({
-      providerID: "anthropic",
-      modelID: "claude-opus-4-7",
-      variant: "thinking",
-    });
-  });
-
-  test("returns null when no model can be resolved", async () => {
-    const client = makeClient([{ info: { role: "assistant", agent: "build" } }]);
-    expect(await getLastAssistantModel(client, "s1")).toBeNull();
-  });
-
-  test("omits variant key when none was found", async () => {
-    const client = makeClient([
-      {
-        info: {
-          role: "assistant",
-          providerID: "anthropic",
-          modelID: "claude-opus-4-7",
-        },
-      },
-    ]);
-    const result = await getLastAssistantModel(client, "s1");
-    expect(result).toEqual({
-      providerID: "anthropic",
-      modelID: "claude-opus-4-7",
-    });
-    expect("variant" in (result as object)).toBe(false);
   });
 });
 

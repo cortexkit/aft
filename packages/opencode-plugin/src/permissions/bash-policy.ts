@@ -139,11 +139,3 @@ export async function v1HostPermissionRuleSets(
     return undefined;
   }
 }
-
-export async function v1BashRestrictions(
-  client: PluginContext["client"],
-  context: { sessionID?: string; agent?: string; directory?: string },
-): Promise<boolean | undefined> {
-  const rules = await v1HostPermissionRuleSets(client, context);
-  return rules && hostRuleSetsRestrictBash(rules, 1);
-}

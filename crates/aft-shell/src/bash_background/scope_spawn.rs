@@ -12,6 +12,10 @@ pub(super) fn attach_sandbox_metadata(metadata: &mut PersistedTask, spawn_plan: 
     metadata.sandbox_native = spawn_plan.is_native_launcher();
     metadata.app_launch_denied = spawn_plan.enforced_level().is_some();
     metadata.sandbox_temp_dir = spawn_plan.temp_dir().map(Path::to_path_buf);
+    #[cfg(unix)]
+    {
+        metadata.sandbox_confines_saved_keys = spawn_plan.confines_saved_keys();
+    }
 }
 
 pub(super) fn write_unenforced_sandbox_warning(
@@ -80,14 +84,15 @@ pub(super) fn spawn_detached_child(
             (stdout, stderr)
         };
         if crate::local_secret::sudo::pending() {
+            use crate::local_secret::refusal::Program;
             crate::local_secret::sudo::name_task(&paths.task_id);
             let give_way = crate::give_way::requested(env);
             return crate::local_secret::sudo::spawn(command, workdir, stdout, stderr, give_way)
                 .map_err(|refusal| {
                     crate::local_secret::sudo::record_spawn_refusal(refusal);
-                    format!("{}: {}", refusal.code(), refusal.render())
+                    format!("{}: {}", refusal.code(), refusal.render_for(Program::Sudo))
                 })?
-                .ok_or_else(|| "secret_not_approved: sudo handoff disappeared".to_owned());
+                .ok_or_else(|| "sudo_not_started: sudo handoff disappeared".to_owned());
         }
         let prepared = spawn_plan
             .prepared_task()
@@ -127,20 +132,22 @@ pub(super) fn spawn_detached_child(
                 .into_os_string(),
         ]);
         let manager_session = scope.map(|_| ManagerSession::for_plan(spawn_plan, env));
-        let (executable, args) = match (scope, &manager_session) {
-            (Some(scope), Some(session)) => {
-                let (program, args) = session.with_command_environment(&base_executable, base_args);
-                scope.argv(&program, &args)
-            }
-            _ => (base_executable, base_args),
-        };
+        // `systemd-run` goes around the sandbox launcher: it needs the user's
+        // session bus, which a sandboxed command must not reach.
         let (mut child_command, report) = crate::sandbox_spawn::detached_command_for_plan(
             spawn_plan,
-            executable.as_os_str(),
-            &args,
+            base_executable.as_os_str(),
+            &base_args,
             &paths.json,
             crate::sandbox_spawn::CHILD_EXIT_FD,
             crate::sandbox_spawn::CHILD_FAILURE_FD,
+            |program, args| match (scope, &manager_session) {
+                (Some(scope), Some(session)) => {
+                    let (program, args) = session.with_command_environment(&program, args);
+                    scope.argv(&program, &args)
+                }
+                _ => (program, args),
+            },
         )?;
         io_handles.launch_report = report;
         child_command.current_dir(workdir);
@@ -157,6 +164,9 @@ pub(super) fn spawn_detached_child(
             super::super::process::PAYLOAD_WRAPPER_ENV,
             &payload.wrapper_text,
         );
+        // Closes here with the end of this function. The runtime keeps its own until
+        // the command has started.
+        let agent_channel = spawn_plan.agent_channel();
         let child = super::super::start_error::or_injected(|| {
             crate::sandbox_spawn::spawn_detached_for_plan(
                 spawn_plan,
@@ -168,6 +178,7 @@ pub(super) fn spawn_detached_child(
                     stderr: &stderr,
                     exit: exit.as_raw_fd(),
                     failure: failure.as_raw_fd(),
+                    channel: agent_channel.as_ref().map(AsRawFd::as_raw_fd),
                 },
             )
         })
@@ -447,7 +458,7 @@ fn detached_shell_command_for(
             .unwrap_or("wrapper"),
         wrapper_ext
     ));
-    let mut cmd = Command::new(shell.binary().as_ref());
+    let mut cmd = Command::new(shell.launch_program());
     let mut waiter_environment = None;
     match shell {
         WindowsShell::Pwsh | WindowsShell::Powershell => {

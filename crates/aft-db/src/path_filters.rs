@@ -6,6 +6,46 @@ pub struct PathFilters {
     directory: Option<PathBuf>,
     file: Option<PathBuf>,
     filter_root: Option<PathBuf>,
+    named_paths: Option<Arc<[NamedPath]>>,
+}
+
+/// A path that a search request names: everything below `folder`, or only
+/// what matches `pattern` there.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct NamedPath {
+    folder: PathBuf,
+    pattern: Option<GlobSet>,
+}
+
+impl NamedPath {
+    /// `pattern` is relative to `folder`. It names files, or folders with all
+    /// they hold; a `*` stays within one path component and a `**` doesn't.
+    #[doc(hidden)]
+    pub fn new(folder: &Path, pattern: Option<&str>) -> Result<Self, String> {
+        let pattern = pattern
+            .map(|pattern| {
+                let mut globs = GlobSetBuilder::new();
+                for glob in [pattern.to_string(), format!("{pattern}/**")] {
+                    let glob = GlobBuilder::new(&glob).literal_separator(true).build();
+                    globs.add(glob.map_err(|error| error.to_string())?);
+                }
+                globs.build().map_err(|error| error.to_string())
+            })
+            .transpose()?;
+        Ok(Self {
+            folder: normalize_path(folder),
+            pattern,
+        })
+    }
+
+    fn holds(&self, path: &Path) -> bool {
+        path.strip_prefix(&self.folder).is_ok_and(|below| {
+            self.pattern
+                .as_ref()
+                .is_none_or(|pattern| pattern.is_match(to_glob_path(below)))
+        })
+    }
 }
 
 #[doc(hidden)]
@@ -16,6 +56,7 @@ pub fn build_path_filters(include: &[String], exclude: &[String]) -> Result<Path
         directory: None,
         file: None,
         filter_root: None,
+        named_paths: None,
     })
 }
 
@@ -46,6 +87,13 @@ impl PathFilters {
         self
     }
 
+    /// Admit only files that one of `paths` names.
+    #[doc(hidden)]
+    pub fn with_named_paths(mut self, paths: Vec<NamedPath>) -> Self {
+        self.named_paths = Some(paths.into());
+        self
+    }
+
     /// Keep ancestors of the selected folder so a project-root walk can
     /// reach it, but never admit files from those ancestors.
     #[doc(hidden)]
@@ -73,6 +121,12 @@ impl PathFilters {
     pub fn matches(&self, root: &Path, path: &Path) -> bool {
         if !self.admits_walk_entry(path, false) || !crate::task_entry::safe_task_entry(path) {
             return false;
+        }
+        if let Some(named) = &self.named_paths {
+            let path = normalize_path(path);
+            if !named.iter().any(|named| named.holds(&path)) {
+                return false;
+            }
         }
         if self.includes.is_none() && self.excludes.is_none() {
             return true;
@@ -122,8 +176,9 @@ pub fn to_glob_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 use crate::path_identity::{lexical_normalize, normalize_path};
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(any(test, feature = "test-support"))]
 use crate::executor::audit::audit_record;

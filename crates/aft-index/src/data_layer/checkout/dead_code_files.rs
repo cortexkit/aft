@@ -7,6 +7,7 @@ use std::sync::Arc;
 use aft_store::content::{CallSymbols, ContentRecord};
 
 use super::{FileResolution, ParseBlob, PathKind, ViewGraphFiles};
+use crate::callgraph_store::join::dispatch::declared::DeclaredMethods;
 use crate::callgraph_store::join::BlobRef;
 use crate::data_layer::dead_code_graph::CallGraphFiles;
 
@@ -90,6 +91,38 @@ impl CallGraphFiles for ViewGraphFiles<'_> {
             .resolution_of(path)
             .map(Arc::new)
             .ok_or_else(|| format!("no stored resolution for {path}"))
+    }
+
+    fn declared_methods(&self, path: &str) -> Result<DeclaredMethods, String> {
+        if let Some(file) = self
+            .refreshed
+            .and_then(|refreshed| refreshed.replaced.get(path))
+        {
+            return file
+                .resolution
+                .declared()
+                .map_err(|error| error.to_string());
+        }
+        self.published
+            .declared_of(path)
+            .ok_or_else(|| format!("no stored method rows for {path}"))
+    }
+
+    fn files_with_method(&self, name: &str) -> Result<Vec<String>, String> {
+        let mut files = self
+            .published
+            .files_recording(aft_store::graph::TermKind::MethodName, name.as_bytes());
+        let failures = self.published.failures();
+        if !failures.is_empty() {
+            return Err(failures.join("; "));
+        }
+        if let Some(refreshed) = self.refreshed {
+            files.retain(|file| {
+                !refreshed.removed.contains(file) && !refreshed.replaced.contains_key(file)
+            });
+            files.extend(refreshed.replaced.keys().cloned());
+        }
+        Ok(files.into_iter().collect())
     }
 
     fn dead_code_facts(&self, path: &str) -> Result<Option<Vec<u8>>, String> {

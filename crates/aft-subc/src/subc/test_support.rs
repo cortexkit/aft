@@ -1,12 +1,13 @@
 //! Fixtures shared by daemon-edge unit tests.
 
-/// Write user configuration with indexes and views disabled for transport tests.
-/// Default configure can start index builds that these tests do not exercise.
+/// Write user configuration for transport tests, without indexes and without
+/// language server installs. These tests exercise neither, and an install asks
+/// the network, which can keep the project open for more than a minute.
 pub(super) fn bind_config_without_indexes(root: &std::path::Path) -> std::path::PathBuf {
     let path = root.join("protocol-user-config.json");
     std::fs::write(
         &path,
-        r#"{"indexes":{"trigram":false,"semantic":false,"callgraph":false}}"#,
+        r#"{"indexes":{"trigram":false,"semantic":false,"callgraph":false},"lsp":{"auto_install":false}}"#,
     )
     .unwrap();
     path

@@ -99,6 +99,10 @@ fn expand_with_limits(
     let held = held::HeldPaths::below(&config.project_root);
     let worktrees = NestedWorktreeBoundary::for_root(&config.project_root);
     for path in &event.paths {
+        // Control markers never start a directory discovery.
+        if crate::watcher_markers::is_marker_path(path) {
+            continue;
+        }
         // Use the same root-relative rules as ordinary watcher paths before
         // opening a directory. The boundary also rejects symlinked parents.
         if intake.skip_high_churn(&config.project_root, path) {
@@ -204,6 +208,10 @@ fn scan(
                 Err(_) => return Err("read_error"),
             };
             let path = found.path();
+            if crate::watcher_markers::is_marker_path(&path) {
+                entry = budget.next(&mut entries)?;
+                continue;
+            }
             let kind = match found.file_type() {
                 Ok(kind) => Some(kind),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -266,6 +274,48 @@ mod tests {
         notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::Folder))
             .set_info(DIRECTORY_ARRIVAL_INFO)
             .add_path(path.to_path_buf())
+    }
+
+    #[test]
+    fn directory_arrival_skips_marker_folders() {
+        let (_temp, config, matcher) = fixture();
+        for name in [".aft-flush-123-45", ".aft-cookie-123-nonce"] {
+            let marker = config.project_root.join(name);
+            fs::create_dir(&marker).unwrap();
+            fs::write(marker.join("inside.rs"), b"source").unwrap();
+            super::super::EXCLUSION_TEST_OPENS.with(|opens| opens.borrow_mut().clear());
+            assert!(expand(
+                &config,
+                &matcher,
+                &arrival(&marker),
+                &mut intake::Intake::default(),
+            )
+            .unwrap()
+            .is_empty());
+            assert!(super::super::EXCLUSION_TEST_OPENS.with(|opens| opens.borrow().is_empty()));
+        }
+
+        // Even when a parent listing meets a marker folder, it neither enters
+        // nor opens it, wherever in the tree the marker-named folder stands.
+        let parent = config.project_root.join("parent");
+        fs::create_dir(&parent).unwrap();
+        let marker_child = parent.join(".aft-cookie-123-child");
+        fs::create_dir(&marker_child).unwrap();
+        fs::write(marker_child.join("hidden.rs"), b"source").unwrap();
+        fs::write(parent.join("visible.rs"), b"source").unwrap();
+        super::super::EXCLUSION_TEST_OPENS.with(|opens| opens.borrow_mut().clear());
+        assert_eq!(
+            expand(
+                &config,
+                &matcher,
+                &arrival(&parent),
+                &mut intake::Intake::default(),
+            )
+            .unwrap(),
+            vec![parent.join("visible.rs")]
+        );
+        let opened = super::super::EXCLUSION_TEST_OPENS.with(|opens| opens.borrow().clone());
+        assert!(!opened.contains(&marker_child), "{opened:?}");
     }
 
     #[test]

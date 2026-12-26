@@ -257,18 +257,34 @@ impl Snapshot {
         &self,
         checkout: CheckoutId,
     ) -> Result<Option<CheckoutState>, FamilyError> {
+        self.checkout_state_with_paths(checkout, |_| {})
+    }
+
+    /// Like [`Self::checkout_state`], with a visit as each path is reconstructed.
+    /// Discard the visitor's results if decoding fails.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::checkout_state`].
+    pub fn checkout_state_with_paths(
+        &self,
+        checkout: CheckoutId,
+        visit: impl FnMut(&crate::checkout::PathRecord),
+    ) -> Result<Option<CheckoutState>, FamilyError> {
         let Some(payload) = self.read_state(checkout)? else {
             return Ok(None);
         };
-        CheckoutState::decode(&payload).map(Some).map_err(|error| {
-            let path = self
-                .manifest
-                .checkout(checkout)
-                .map_or_else(PathBuf::new, |state| {
-                    self.layout.state(checkout, state.number)
-                });
-            FamilyError::record(&path, error)
-        })
+        CheckoutState::decode_with_paths(&payload, visit)
+            .map(Some)
+            .map_err(|error| {
+                let path = self
+                    .manifest
+                    .checkout(checkout)
+                    .map_or_else(PathBuf::new, |state| {
+                        self.layout.state(checkout, state.number)
+                    });
+                FamilyError::record(&path, error)
+            })
     }
 }
 

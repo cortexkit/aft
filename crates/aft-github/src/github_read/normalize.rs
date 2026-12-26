@@ -85,6 +85,7 @@ pub fn normalize_structured_document(
         head_ref_name: None,
         review_decision: None,
         timeline: Vec::new(),
+        timeline_unavailable: false,
         timeline_cut_at_bytes: None,
         review_pages_cut_after: None,
     };
@@ -322,7 +323,7 @@ fn review_comment_sections_from(value: Option<&Value>) -> Vec<GithubReviewCommen
 }
 
 /// Normalize the selected state-changing event records from one or more pages
-/// returned by `gh api --paginate --slurp`.
+/// returned by GitHub's issue timeline endpoint.
 pub fn normalize_timeline_events(json: &Value) -> Vec<GithubTimelineEvent> {
     let mut values = Vec::new();
     collect_timeline_values(json, &mut values);

@@ -33,9 +33,10 @@ use rayon::prelude::*;
 use crate::callgraph_store::facts::{
     BlobKey, DirEntry, EntryKind, FactPaths, JsPackages, ProjectFacts,
 };
+use crate::callgraph_store::join::dispatch::declared::DeclaredMethods;
 use crate::callgraph_store::join::dispatch::{
     associated_reference, dependency, DispatchFiles, MemoizedResolver, Resolution, Resolver,
-    SiteHint,
+    SharedRows, SiteHint,
 };
 use crate::callgraph_store::join::{
     bind_file, dispatch_type_targets_for, finish_binding, resolve_file, BlobRef, BlobRefKind,
@@ -48,6 +49,7 @@ use crate::callgraph_store::{
 };
 
 mod binding_batch;
+pub(super) mod declared;
 #[cfg(test)]
 pub(crate) mod decode_counts;
 mod js_workspaces;
@@ -764,6 +766,11 @@ impl EncodedResolution {
         })
     }
 
+    /// The method rows of the resolution this encodes.
+    pub(crate) fn declared(&self) -> Result<DeclaredMethods, aft_store::content::DecodeError> {
+        super::fragment::decode_declared_methods(&self.bytes)
+    }
+
     /// The parse key of the file whose resolution this encodes.
     #[must_use]
     pub(crate) fn record_key(&self) -> &str {
@@ -1091,6 +1098,8 @@ pub struct FileResolution {
     pub sites: Vec<SiteResolution>,
     /// Pass 4: the dependency keys its site resolutions read.
     pub(crate) site_dependencies: BTreeSet<String>,
+    /// What method calls elsewhere read about the methods the file declares.
+    pub(crate) methods: DeclaredMethods,
 }
 
 /// One file's pass-1 results: its bound surface, and its binding before
@@ -1293,9 +1302,13 @@ struct BoundSet {
     /// second-chance sweep visits them; empty when unbounded.
     limit: Option<usize>,
     order: std::collections::VecDeque<String>,
-    /// Bound files and their map keys. The bounded cache uses the same count
-    /// for its limit, without charging for the table or sweep queue.
+    /// Bound files and their map keys, without what `shared` counts. The
+    /// bounded cache uses the same count for its limit, without charging for
+    /// the table or sweep queue.
     held: usize,
+    /// The surfaces the process counts once for all the engines that hold them
+    /// (see [`super::shared_files`]).
+    shared: usize,
     /// Heap bytes of the sweep queue's path strings, including stale paths
     /// that still wait for the sweep after an explicit removal.
     order_path_bytes: usize,
@@ -1307,21 +1320,32 @@ struct BoundSet {
 #[derive(Debug)]
 struct BoundEntry {
     bound: Arc<BoundFile>,
-    /// Heap bytes of the binding and its map key (a right-sized path clone).
+    /// Heap bytes of the binding and its map key (a right-sized path clone),
+    /// without a surface that `shared` counts.
     bytes: usize,
+    /// Heap bytes of the surface, when the process counts it once.
+    shared: usize,
     /// Read since the sweep last passed it.
     used: std::sync::atomic::AtomicBool,
 }
 
 impl BoundEntry {
-    fn new(path: &str, bound: BoundFile) -> Self {
-        let bound = Arc::new(bound);
+    /// An entry whose surface is shared with the engines that have an equal
+    /// one, if `share` says so.
+    fn new(path: &str, mut bound: BoundFile, share: bool) -> Self {
         // The binding and its surface are created for this cache entry. No
         // other field of the checkout retains either allocation.
-        let bytes = aft_store::heap::heap_bytes_of(&bound) + path.len();
+        let surface = aft_store::heap::heap_bytes_of(&bound.surface);
+        let mut listed = false;
+        if share {
+            (bound.surface, listed) = super::shared_files::keep_surface(bound.surface, surface);
+        }
+        let shared = if listed { surface } else { 0 };
+        let bound = Arc::new(bound);
         Self {
+            bytes: aft_store::heap::heap_bytes_of(&bound).saturating_sub(shared) + path.len(),
             bound,
-            bytes,
+            shared,
             used: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -1330,8 +1354,10 @@ impl BoundEntry {
 impl BoundSet {
     fn insert(&mut self, path: String, entry: BoundEntry) {
         let bytes = entry.bytes;
+        self.shared += entry.shared;
         if let Some(old) = self.map.insert(path.clone(), entry) {
             self.held -= old.bytes;
+            self.shared -= old.shared;
         } else if self.limit.is_some() {
             self.order_path_bytes += path.capacity();
             self.order.push_back(path);
@@ -1362,6 +1388,7 @@ impl BoundSet {
             self.order_path_bytes -= path.capacity();
             let entry = self.map.remove(&path).expect("found above");
             self.held -= entry.bytes;
+            self.shared -= entry.shared;
             self.evicted += 1;
         }
     }
@@ -1369,13 +1396,20 @@ impl BoundSet {
     fn remove(&mut self, path: &str) {
         if let Some(entry) = self.map.remove(path) {
             self.held -= entry.bytes;
+            self.shared -= entry.shared;
         }
     }
 }
 
 impl aft_store::heap::HeapBytes for BoundSet {
-    fn heap_bytes(&self, _seen: &mut aft_store::heap::Seen) -> usize {
+    fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
+        let shared = if seen.leaves_out_process_shared() {
+            0
+        } else {
+            self.shared
+        };
         self.held
+            + shared
             + self.map.len() * std::mem::size_of::<(String, BoundEntry)>()
             + self.order.capacity() * std::mem::size_of::<String>()
             + self.order_path_bytes
@@ -1512,7 +1546,8 @@ impl BindCache {
     /// read only when the file itself is resolved or bound again, and took
     /// about two thirds of the cache. So they are kept only for files given
     /// to [`Self::set`], and an update binds a file again for its binding
-    /// when it needs one that was not kept.
+    /// when it needs one that was not kept. A surface equal to one another
+    /// engine holds is that one (see [`super::shared_files::keep_surface`]).
     pub(crate) fn surfaces() -> Self {
         Self {
             surfaces: true,
@@ -1548,7 +1583,7 @@ impl BindCache {
 
     /// Records `bound` as `path`'s binding, replacing any earlier one.
     pub(crate) fn set(&self, path: String, bound: BoundFile) -> Arc<BoundFile> {
-        let entry = BoundEntry::new(&path, bound);
+        let entry = BoundEntry::new(&path, bound, self.surfaces);
         let bound = Arc::clone(&entry.bound);
         self.files
             .lock()
@@ -1563,7 +1598,7 @@ impl BindCache {
         if self.surfaces {
             bound.binding = None;
         }
-        let new = BoundEntry::new(path, bound);
+        let new = BoundEntry::new(path, bound, self.surfaces);
         let mut files = self.files.lock().expect("no panics while holding it");
         if let Some(entry) = files.map.get(path) {
             return Arc::clone(&entry.bound);
@@ -1871,7 +1906,7 @@ impl<'a> BoundFiles<'a> {
         // update's resolution reaches many files it binds this way.
         let (_, parse) = self.inputs.parses.read(path)?;
         self.cache.bound_on_first_use.note(path);
-        match bind_file(path, &parse, &self.facts, None) {
+        match bind_file(path, &parse, &self.facts) {
             Ok(bound) => Some(self.cache.set_new(path, BoundFile::new(bound))),
             Err(error) => {
                 self.error.borrow_mut().get_or_insert(error);
@@ -1890,7 +1925,7 @@ impl<'a> BoundFiles<'a> {
             return Some(bound);
         }
         let (_, parse) = self.inputs.parses.read(path)?;
-        match bind_file(path, &parse, &self.facts, None) {
+        match bind_file(path, &parse, &self.facts) {
             Ok(bound) => Some(self.cache.set(path.to_string(), BoundFile::new(bound))),
             Err(error) => {
                 self.error.borrow_mut().get_or_insert(error);
@@ -2408,7 +2443,7 @@ pub(crate) fn resolve_checkout_into(
                     .into_par_iter()
                     .map(|(path, bytes, site_results)| {
                         let _label = carry.enter();
-                        let record = source.read_path(&path)?;
+                        let (record, methods) = source.read_path(&path)?;
                         #[cfg(feature = "callgraph-shape-census")]
                         let mut census = super::shape_census::Census::default();
                         let (sites, dependencies) = answers.assemble(
@@ -2429,6 +2464,7 @@ pub(crate) fn resolve_checkout_into(
                             .map_err(|error| ManifestJoinError::Parse(error.to_string()))?;
                         file.sites = sites;
                         file.site_dependencies = dependencies;
+                        file.methods = methods;
                         #[cfg(feature = "test-hooks")]
                         super::checkout::exactness::flip_site_for_control(&path, &mut file);
                         Ok((path, file))
@@ -2640,7 +2676,7 @@ pub(super) fn bind_all_checked(
                     .parses
                     .read(path)
                     .unwrap_or_else(|| panic!("{path} is not a parsed file"));
-                let bound = bind_file(path, &parse, facts, None)?;
+                let bound = bind_file(path, &parse, facts)?;
                 Ok(((*path).clone(), BoundFile::new(bound)))
             },
         )
@@ -3189,9 +3225,14 @@ impl MethodCallInputs {
         }
         let source = SiteSource::new(inputs, resolved, self, guard)?;
         let projects = inputs.csharp_projects();
+        // What the resolvers below work out about the methods they find, once
+        // for all of them.
+        let rows = SharedRows::default();
         let results = if paths.len() <= SMALL_SITE_RUN {
             source.load_declarers(paths, guard)?;
-            let resolver = Resolver::over(&source).with_csharp_projects(&projects);
+            let resolver = Resolver::over(&source)
+                .with_csharp_projects(&projects)
+                .with_shared_rows(&rows);
             resolve_chunk(
                 &source,
                 &resolver,
@@ -3212,20 +3253,16 @@ impl MethodCallInputs {
                     let _label = carry.enter();
                     // The resolver and its memo are single-threaded caches
                     // over the shared source: one per chunk of files.
-                    let resolver = Resolver::over(&source).with_csharp_projects(&projects);
+                    let resolver = Resolver::over(&source)
+                        .with_csharp_projects(&projects)
+                        .with_shared_rows(&rows);
                     resolve_chunk(&source, &resolver, chunk, guard, memo_bytes, hold, finish)
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map(|chunks| chunks.into_iter().flatten().collect())
         }?;
-        if let Some(error) = source
-            .error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            return Err(ManifestJoinError::Parse(error).into());
-        }
+        drop(rows);
+        source.take_error()?;
         let loaded = source.into_loaded(guard)?;
         for (path, file) in loaded {
             guard.file()?;
@@ -3327,6 +3364,15 @@ impl<'s> SiteSource<'s> {
             loaded: HashMap::new(),
             error: Mutex::new(None),
         }
+    }
+
+    /// Fails when an input could not be read.
+    fn take_error(&self) -> Result<(), ManifestJoinError> {
+        self.error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .map_or(Ok(()), |error| Err(ManifestJoinError::Parse(error)))
     }
 
     fn site(&self, path: &str) -> Option<&SiteFile> {
@@ -3446,21 +3492,6 @@ impl<'s> SiteSource<'s> {
         })
     }
 
-    /// The stored files filed under `term` that are not filed in memory.
-    fn stored_files(&self, kind: aft_store::graph::TermKind, term: &str) -> BTreeSet<String> {
-        self.calls
-            .stored
-            .as_ref()
-            .map(|stored| {
-                stored
-                    .files_recording(kind, term.as_bytes())
-                    .into_iter()
-                    .filter(|file| !self.calls.own.contains(file))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
     fn into_loaded(
         self,
         guard: Option<&RefreshMemory>,
@@ -3482,15 +3513,13 @@ impl<'a, 's: 'a> DispatchFiles<'a> for SiteSource<'s> {
     }
 
     fn files_with_method(&self, name: &str) -> Vec<String> {
-        let mut files = self.stored_files(aft_store::graph::TermKind::MethodName, name);
-        if let Some(own) = self.calls.methods.get(name) {
-            files.extend(own.iter().cloned());
-        }
-        files.into_iter().collect()
+        self.calls.files_with_method(name).into_iter().collect()
     }
 
     fn files_with_static_type(&self, key: &str) -> Vec<String> {
-        let mut files = self.stored_files(aft_store::graph::TermKind::StaticType, key);
+        let mut files = self
+            .calls
+            .stored_files(aft_store::graph::TermKind::StaticType, key);
         if let Some(own) = self.calls.static_types.get(key) {
             files.extend(own.iter().cloned());
         }
@@ -3513,7 +3542,9 @@ impl<'a, 's: 'a> DispatchFiles<'a> for SiteSource<'s> {
     }
 
     fn go_files_requiring(&self, name: &str) -> Vec<String> {
-        let mut files = self.stored_files(aft_store::graph::TermKind::GoRequired, name);
+        let mut files = self
+            .calls
+            .stored_files(aft_store::graph::TermKind::GoRequired, name);
         if let Some(own) = self.calls.go_required.get(name) {
             files.extend(own.iter().cloned());
         }
@@ -3913,6 +3944,7 @@ aft_store::heap_bytes_of_fields!(FileResolution {
     dispatch,
     sites,
     site_dependencies,
+    methods,
 });
 aft_store::heap_bytes_of_fields!(SiteResolution { site, resolution });
 aft_store::heap_bytes_of_fields!(BoundFile { surface, binding });

@@ -7,6 +7,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,6 +19,10 @@ SPEC = importlib.util.spec_from_file_location("ci_deps_cache", ROOT / "scripts/c
 assert SPEC is not None and SPEC.loader is not None
 deps = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(deps)
+GATES_SPEC = importlib.util.spec_from_file_location("workflow_gates", ROOT / "scripts/lib/workflow-gates.py")
+assert GATES_SPEC is not None and GATES_SPEC.loader is not None
+gates = importlib.util.module_from_spec(GATES_SPEC)
+GATES_SPEC.loader.exec_module(gates)
 
 LOCK = '''version = 4
 
@@ -137,12 +143,57 @@ class KeyTests(unittest.TestCase):
             base = digest()
             self.assertNotEqual(base, digest(rustc="rustc 1.101.0"))
             self.assertNotEqual(base, digest(RUSTFLAGS="-D warnings"))
+            self.assertNotEqual(base, digest(LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"))
             self.assertNotEqual(base, digest(ImageOS="macos27"))
             # Both Linux images share the folder written on the older one.
             self.assertEqual(digest(RUNNER_OS="Linux", ImageOS="ubuntu22"),
                              digest(RUNNER_OS="Linux", ImageOS="ubuntu24"))
         finally:
             os.chdir(cwd)
+
+
+class SqliteWithoutFlushesTests(unittest.TestCase):
+    """Only Windows test builds may compile SQLite without its disk flushes."""
+
+    ACTION = "./.github/actions/windows-ci-sqlite"
+
+    def workflow(self, name: str) -> dict:
+        return gates.parse_workflow(str(ROOT / ".github/workflows" / name))["jobs"]
+
+    def test_only_these_jobs_use_it_and_nothing_else_sets_the_flag(self):
+        listed = subprocess.check_output(
+            ["git", "ls-files", ".github", ".cargo", "scripts", "Cargo.toml", "crates/*/Cargo.toml", "crates/*/build.rs"],
+            cwd=ROOT, encoding="utf-8").splitlines()
+        self.assertIn(".github/workflows/release.yml", listed)
+        text = {path: (ROOT / path).read_text(encoding="utf-8", errors="replace") for path in listed if (ROOT / path).is_file()}
+        self.assertEqual({path for path in text if re.search(r"LIBSQLITE3_FLAGS|SQLITE_NO_SYNC", text[path])}, {
+            ".github/actions/windows-ci-sqlite/action.yml", ".github/workflows/_unit-suite.yml",
+            "scripts/ci-deps-cache.py", "scripts/lib/test_ci_deps_cache.py"})
+        self.assertEqual({path for path in text if path.startswith(".github/") and "uses: " + self.ACTION in text[path]}, {
+            ".github/workflows/_unit-suite.yml", ".github/workflows/cost-gate.yml", ".github/workflows/dependency-cache.yml"})
+        jobs = self.workflow("_unit-suite.yml")
+        users = {name for name, job in jobs.items() for step in job.get("steps", []) if step.get("uses") == self.ACTION}
+        self.assertEqual(users, {"unit-windows-nextest-archive", "unit-windows-native-inputs",
+                                 "unit-windows-watcher", "unit-windows-bash"})
+        readers = {name for name, job in jobs.items() for step in job.get("steps", [])
+                   if "windows-x64-dev" in str(step.get("with", {}).get("folder"))}
+        self.assertEqual(users, readers, "readers of the Windows test crates must build SQLite the same way")
+
+    def test_the_program_of_the_bash_end_to_end_test_flushes(self):
+        steps = self.workflow("_unit-suite.yml")["unit-windows-bash"]["steps"]
+        [build] = [step for step in steps if "cargo " in step.get("run", "")]
+        self.assertEqual(build["env"]["LIBSQLITE3_FLAGS"], "")
+
+    def test_it_comes_before_the_key_and_leaves_the_end_to_end_folder_alone(self):
+        for name, job, condition in (("dependency-cache.yml", "save", "endsWith(matrix.folder, '-dev')"),
+                                     ("cost-gate.yml", "stress-tests", None), ("_unit-suite.yml", "unit-windows-watcher", None)):
+            with self.subTest(workflow=name):
+                steps = self.workflow(name)[job]["steps"]
+                [setting] = [index for index, step in enumerate(steps) if step.get("uses") == self.ACTION]
+                self.assertEqual(steps[setting].get("if"), condition)
+                key = next(index for index, step in enumerate(steps)
+                           if step.get("id") == "key" or str(step.get("uses", "")).endswith("deps-cache-restore"))
+                self.assertLess(setting, key)
 
 
 class ReplaceTests(unittest.TestCase):
@@ -187,9 +238,12 @@ class HealthTests(unittest.TestCase):
         def api(method, endpoint, **params):
             self.assertEqual(method, "GET")
             if endpoint.endswith("/tests.yml/runs"):
-                self.assertEqual(params["branch"], "main")
-                listed = [{"id": 99, "conclusion": "cancelled", "head_sha": "c" * 40}]
-                listed += [{"id": i, "conclusion": "success", "head_sha": "a" * 40} for i in range(len(runs))]
+                self.assertEqual(params["event"], "push")
+                listed = [{"id": 99, "conclusion": "cancelled", "head_sha": "c" * 40, "head_branch": "main"},
+                          # No jobs are defined for this run, so reading it fails the test.
+                          {"id": 98, "conclusion": "success", "head_sha": "b" * 40, "head_branch": "ci-speed/x"}]
+                listed += [{"id": i, "conclusion": "success", "head_sha": "a" * 40,
+                            "head_branch": "train/post1" if i % 2 else "main"} for i in range(len(runs))]
                 return json.dumps({"workflow_runs": listed}).encode()
             parts = endpoint.split("/")
             if parts[2] == "runs":
@@ -207,7 +261,7 @@ class HealthTests(unittest.TestCase):
             status = deps.health(api)
         return status, output.getvalue()
 
-    def test_fails_only_when_three_main_runs_in_a_row_got_nothing(self):
+    def test_fails_only_when_three_main_or_train_runs_in_a_row_got_nothing(self):
         good, bad = [job_log("exact", 10)] * 3, [job_log("none", 500)] * 2 + [job_log("exact", 10)]
         status, output = self.health([bad, bad, bad, good])
         self.assertEqual(status, 1)
@@ -217,6 +271,37 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(self.health([bad, bad])[0], 0, "too few runs to judge")
         # Runs from before the stored folders have no marker and don't count.
         self.assertEqual(self.health([bad, bad, [], bad])[0], 1)
+
+
+class GitHubRequests(unittest.TestCase):
+    def ask(self, method, *answers):
+        """Ask GitHub once, with these status codes as its answers in order."""
+        asked = []
+
+        class Opener:
+            def open(self, req, timeout):
+                asked.append(req)
+                code = answers[len(asked) - 1]
+                if code != 200:
+                    raise deps.HTTPError(req.full_url, code, "", None, io.BytesIO())
+                return io.BytesIO(b"read")
+
+        env = {"GITHUB_API_URL": "https://api.example", "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "t"}
+        with patch.object(deps, "build_opener", lambda _: Opener()), \
+                patch.object(deps.time, "sleep"), patch.dict(os.environ, env):
+            try:
+                return deps.github(method, "/x"), len(asked)
+            except deps.HTTPError as error:
+                error.close()
+                return error.code, len(asked)
+
+    def test_a_read_that_github_cannot_serve_is_tried_again(self):
+        self.assertEqual(self.ask("GET", 502, 200), (b"read", 2))
+        self.assertEqual(self.ask("GET", 502, 503, 502), (502, 3))
+        self.assertEqual(self.ask("GET", 404), (404, 1))
+
+    def test_a_delete_is_sent_once(self):
+        self.assertEqual(self.ask("DELETE", 502), (502, 1))
 
 
 if __name__ == "__main__":

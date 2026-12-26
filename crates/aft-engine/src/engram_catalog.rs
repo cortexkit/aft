@@ -27,6 +27,7 @@
 //! | `<harness>/backups` | `aft/backups-<label>` | [`UNDO_BACKUPS_CLASS`] filetree |
 //! | `<harness>/backups.parked-<suffix>` | `aft/backups-<label>-parked`, later ones `aft/backups-<label>-parked-<suffix>` | [`UNDO_BACKUPS_CLASS`] filetree |
 //! | `<harness>/checkpoints` | `aft/checkpoints-<label>` | excluded filetree |
+//! | `<harness>/automatic-checkpoints` | `aft/automatic-checkpoints-<label>` | excluded filetree |
 //! | `<harness>/bash-tasks` | `aft/bash-tasks-<label>` | excluded filetree |
 //! | `<name>` from [`EXCLUDED_ROOT_DIRS`] | `aft/excluded-<name>` | excluded filetree |
 //! | `saved-task-scan.bin` | `aft/excluded-saved-task-scan` | excluded filetree (one file) |
@@ -387,10 +388,12 @@ fn collect_harness_candidates(
                 writer_interaction: None,
                 reason: backups_reason,
             });
-        } else if child == CHECKPOINTS_DIR {
+        } else if child == CHECKPOINTS_DIR
+            || child == aft_edit::checkpoint::AUTOMATIC_CHECKPOINTS_DIR
+        {
             candidates.push(Candidate::excluded(
-                format!("aft/checkpoints-{label}"),
-                format!("aft/checkpoints-{long_label}"),
+                format!("aft/{child}-{label}"),
+                format!("aft/{child}-{long_label}"),
                 path,
                 CHECKPOINTS_REASON,
             ));
@@ -868,6 +871,7 @@ pub mod tests {
         for rel in [
             "opencode/backups",
             "opencode/checkpoints",
+            "opencode/automatic-checkpoints",
             "opencode/bash-tasks",
             "pi/checkpoints",
             &format!("{LIVE_MCP_DIR}/bash-tasks"),
@@ -934,6 +938,12 @@ pub mod tests {
                 "excluded",
                 "filetree",
                 "opencode/checkpoints",
+            ),
+            (
+                "aft/automatic-checkpoints-opencode",
+                "excluded",
+                "filetree",
+                "opencode/automatic-checkpoints",
             ),
             (
                 "aft/bash-tasks-opencode",

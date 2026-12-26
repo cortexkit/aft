@@ -136,6 +136,97 @@ fn audit_resolution_dotted_typescript_import_refreshes_when_target_appears() {
     );
 }
 
+/// `user.service.js` sorts before `user.service.ts`, but an import that names
+/// neither extension means the TypeScript file while it exists. Each step
+/// checks the target itself: an update and a cold build that agree can still
+/// both name the wrong file.
+#[test]
+fn an_import_keeps_the_typescript_file_over_its_javascript_sibling() {
+    let caller = (
+        "run.ts",
+        "import { work } from './user.service';\nexport function run() { work(); }\n",
+    );
+    assert_typescript_target_is_kept(&[caller]);
+}
+
+/// A re-export takes its target from the same binding as an import, so a call
+/// that reaches `work` through one goes to the same file.
+#[test]
+fn a_reexport_keeps_the_typescript_file_over_its_javascript_sibling() {
+    let caller = (
+        "run.ts",
+        "import { work } from './barrel';\nexport function run() { work(); }\n",
+    );
+    let named = ("barrel.ts", "export { work } from './user.service';\n");
+    let wildcard = ("barrel.ts", "export * from './user.service';\n");
+    for barrel in [named, wildcard] {
+        assert_typescript_target_is_kept(&[caller, barrel]);
+    }
+}
+
+/// The files recorded as able to change an import's target include Rust
+/// modules its path could spell. A TypeScript import never means one of them:
+/// not a same-named file, nor the crate root for a package AFT cannot find.
+#[test]
+fn a_typescript_import_never_binds_to_a_rust_file() {
+    let caller = (
+        "src/run.ts",
+        "import { work } from './sample';\nimport { other } from 'package';\nexport function run() { work(); other(); }\n",
+    );
+    let ts = ("src/sample.ts", "export function work() {}\n");
+    let sample = ("src/sample.rs", "pub fn work() {}\n");
+    let root = ("src/lib.rs", "pub mod sample;\npub fn other() {}\n");
+    let rows = update_matches_cold(
+        checkout(&[caller, ts], &[]),
+        checkout(&[caller, ts, sample, root], &[]),
+        &[sample.0, root.0],
+        caller.0,
+    );
+    let resolved = rows
+        .iter()
+        .filter(|(status, _, _)| *status == ResolutionStatus::Resolved)
+        .map(|(_, path, symbol)| (path.as_deref().unwrap(), symbol.as_deref().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(resolved, [(ts.0, "work")]);
+}
+
+/// Checks which file the call of `work` in `run.ts` reaches while
+/// `user.service.ts` and `user.service.js` come and go beside `importers`.
+fn assert_typescript_target_is_kept(importers: &[(&str, &str)]) {
+    let ts = ("user.service.ts", "export function work() {}\n");
+    let js = ("user.service.js", "export function work() { return 1; }\n");
+    let with = |targets: &[(&'static str, &'static str)]| {
+        let files = [importers, targets].concat();
+        checkout(&files, &[])
+    };
+    let resolved = |before: &[(&'static str, &'static str)],
+                    after: &[(&'static str, &'static str)],
+                    changed: &str| {
+        update_matches_cold(with(before), with(after), &[changed], "run.ts")
+            .into_iter()
+            .filter(|(status, _, _)| *status == ResolutionStatus::Resolved)
+            .map(|(_, path, symbol)| (path.unwrap(), symbol.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let target = |path: &str| vec![(path.to_string(), "work".to_string())];
+
+    assert_eq!(
+        resolved(&[ts], &[ts, js], js.0),
+        target(ts.0),
+        "the JavaScript file was created later: {importers:?}"
+    );
+    assert_eq!(
+        resolved(&[js], &[ts, js], ts.0),
+        target(ts.0),
+        "the TypeScript file was created later: {importers:?}"
+    );
+    assert_eq!(
+        resolved(&[ts, js], &[js], ts.0),
+        target(js.0),
+        "the TypeScript file was removed: {importers:?}"
+    );
+}
+
 /// Updates a live resolution of `before` to `after`, whose `changed` paths
 /// differ, and checks it against a cold resolution of `after`. Returns the
 /// cold resolution's rows of `caller` as (status, target path, symbol).
@@ -229,6 +320,7 @@ fn assert_same_as_cold(
             ours.site_dependencies, theirs.site_dependencies,
             "{path}: site dependencies"
         );
+        assert_eq!(ours.methods, theirs.methods, "{path}: method rows");
         if compare_bytes {
             assert_eq!(
                 super::fragment::encode(&ours),

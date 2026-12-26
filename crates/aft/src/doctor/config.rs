@@ -12,6 +12,7 @@ use aft_base::config_fix::{
     acquire_pinned_user_config_migration_lock, check_settings_syntax, migrate_config_text,
     write_backup, FixTier,
 };
+use aft_base::feature_config::CARD_CHECK_KEY;
 use aft_base::pinned_dir::PinnedDir;
 use aft_base::subc_config::read_bounded_config;
 use cortexkit_doctor::module::{FixOutcome, FixRefusal, PreflightError};
@@ -19,6 +20,32 @@ use cortexkit_doctor::{Evidence, EvidenceValue, Finding, FindingId, Fix, PathCat
 
 const NAME: &str = "aft.jsonc";
 const CONFIG_LIMIT: usize = 1024 * 1024;
+
+pub(super) fn card_check_move_finding(home: &PinnedDir) -> Option<Finding> {
+    let dir = home.open_dir_at(OsStr::new("cortexkit")).ok()?;
+    let file = dir.open_file(OsStr::new(NAME), false).ok()?;
+    let text = read_bounded_config(file, CONFIG_LIMIT).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&aft_base::jsonc::strip_jsonc(&text)).ok()?;
+    let asks_for_check = |block: &serde_json::Value| {
+        block
+            .pointer("/approvals/card_check")
+            .and_then(serde_json::Value::as_str)
+            == Some("tap_and_check")
+    };
+    if !asks_for_check(&doc)
+        && !doc["harnesses"]
+            .as_object()
+            .is_some_and(|blocks| blocks.values().any(asks_for_check))
+    {
+        return None;
+    }
+    Some(super::finding(
+        "config.card_check_moved",
+        Severity::Info,
+        "The check that it's you before an approval is a setting of Approvals now. AFT no longer reads approvals.card_check.",
+        Vec::new(),
+    ))
+}
 
 fn retired_finding(names: &BTreeSet<String>) -> Finding {
     let id = FindingId::new("config.retired_keys").expect("valid built-in finding id");
@@ -83,9 +110,12 @@ impl Migration {
                 .rsplit_once(" at line ")
                 .map_or_else(|| error.reason.clone(), |(reason, _)| reason.to_owned()),
         })?;
-        let Ok(migration) = migrate_config_text(&before, FixTier::User) else {
+        let Ok(mut migration) = migrate_config_text(&before, FixTier::User) else {
             return Ok(None);
         };
+        // AFT accepts the moved setting, so it does not justify a repair on its
+        // own. If another old key needs a fix, keep clearing it in that rewrite.
+        migration.retired_keys.remove(CARD_CHECK_KEY);
         Ok(
             (migration.changed && !migration.retired_keys.is_empty()).then_some(Self {
                 dir,
@@ -370,6 +400,45 @@ mod tests {
 
     fn preview(home: &Path) -> Result<Option<Migration>, Unreadable> {
         Migration::preview(&PinnedDir::open(home).unwrap())
+    }
+
+    #[test]
+    fn doctor_config_reports_moved_card_check_only_when_enabled() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("cortexkit/aft.jsonc");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let pinned = PinnedDir::open(home.path()).unwrap();
+        for (text, expected) in [
+            ("{}", false),
+            (r#"{"approvals":{"card_check":"tap"}}"#, false),
+            (r#"{"approvals":{"card_check":"unknown"}}"#, false),
+            (r#"{"approvals":{"card_check":"tap_and_check",}}"#, true),
+            (
+                r#"{"harnesses":{"pi":{"approvals":{"card_check":"tap_and_check"}}}}"#,
+                true,
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let finding = card_check_move_finding(&pinned);
+            assert_eq!(finding.is_some(), expected, "{text}");
+            if let Some(finding) = finding {
+                assert_eq!(finding.severity(), Severity::Info);
+                assert_eq!(finding.summary(), "The check that it's you before an approval is a setting of Approvals now. AFT no longer reads approvals.card_check.");
+            }
+            assert!(preview(home.path()).unwrap().is_none());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        std::fs::write(
+            &path,
+            r#"{"tool_surface":"all","approvals":{"card_check":"tap_and_check"}}"#,
+        )
+        .unwrap();
+        let migration = preview(home.path()).unwrap().unwrap();
+        assert_eq!(
+            migration.retired_keys,
+            BTreeSet::from(["tool_surface".to_owned()])
+        );
+        assert!(!migration.after.contains("card_check"));
     }
 
     #[test]

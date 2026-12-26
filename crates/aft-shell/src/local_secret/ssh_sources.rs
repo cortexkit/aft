@@ -2,10 +2,9 @@
 //! Vault key listings are supplied by an injected `EnrolledKeys` implementation.
 
 use super::approval::{self, ApprovalFuture, Broker, Consent, Context, SshKey, SshSigner};
-use super::card_log::CardEnd;
 use super::cards::CardDb;
 use super::known_hosts::{put_string, Reader};
-use super::refusal::{Program, Refusal};
+use super::refusal::{NothingGiven, Program, Refusal};
 use super::ssh_agent::{Backend, BackendFuture, Delivery, Identity, Login};
 use super::statement::SshTarget;
 use super::trusted_binary::FileIdentity;
@@ -131,11 +130,8 @@ impl Sources {
         lost: tokio::sync::watch::Receiver<bool>,
         refusals: RefusalSink,
     ) -> Result<Self> {
-        let authorization = super::authorization::for_call(&context.stamp, lifetime).ok_or(
-            Refusal::SecretNotApproved {
-                program: Program::Ssh,
-            },
-        )?;
+        let authorization = super::authorization::for_call(&context.stamp, lifetime)
+            .ok_or(Refusal::nothing(Program::Ssh, NothingGiven::AskerEnded))?;
         Ok(Self {
             context,
             authorization,
@@ -308,7 +304,7 @@ impl Backend for Sources {
             approved
                 .deliver(|signature| deliver(signature.expose()))
                 .await?
-                .map_err(|error| log.refused(CardEnd::of_handoff(&error), error))?;
+                .map_err(|error| log.refuse(error))?;
             log.delivered();
             Ok(())
         })
@@ -354,7 +350,10 @@ impl SshSigner for RequestSigner {
                 .file
                 .as_ref()
                 .filter(|f| f.path == Path::new(path))
-                .ok_or(Refusal::SecretNotDelivered)?;
+                .ok_or(Refusal::nothing(
+                    Program::Ssh,
+                    NothingGiven::KeyFileUnsigned,
+                ))?;
             file.sign(key, data, self.flags, passphrase)
         })
     }
@@ -435,19 +434,19 @@ impl KeyFile {
         flags: u32,
         passphrase: Material,
     ) -> Result<Material> {
-        let (identity, bytes) = Self::read(&self.path)?;
+        let unsigned = Refusal::nothing(Program::Ssh, NothingGiven::KeyFileUnsigned);
+        let (identity, bytes) = Self::read(&self.path).map_err(|_| unsigned)?;
         if identity != self.identity
             || <[u8; 32]>::from(Sha256::digest(&bytes)) != self.digest
             || encrypted_header(&bytes).as_deref() != Some(public_key)
         {
-            return Err(Refusal::SecretNotDelivered);
+            return Err(unsigned);
         }
-        let encrypted =
-            ssh_key::PrivateKey::from_openssh(&bytes).map_err(|_| Refusal::SecretNotDelivered)?;
+        let encrypted = ssh_key::PrivateKey::from_openssh(&bytes).map_err(|_| unsigned)?;
         let private = encrypted
             .decrypt(passphrase.expose())
-            .map_err(|_| Refusal::SecretNotDelivered)?;
-        let signature = sign_private(&private, data, flags)?;
+            .map_err(|_| Refusal::nothing(Program::Ssh, NothingGiven::KeyFileLocked))?;
+        let signature = sign_private(&private, data, flags).map_err(|_| unsigned)?;
         // Both types erase private material on drop, before socket delivery or
         // any later sign request can run. No passphrase/key cache exists.
         drop(private);

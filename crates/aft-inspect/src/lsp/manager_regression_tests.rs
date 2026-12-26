@@ -1875,6 +1875,7 @@ fn recreated_rust_file_keeps_compiler_errors_and_rejects_an_older_receipt() {
             env: HashMap::new(),
             options: None,
             launch_env: None,
+            sandbox: None,
             validation_gate: None,
         },
     )

@@ -266,11 +266,12 @@ impl BgTaskRegistry {
         let saved = id
             .clone()
             .map_or(FinishNotice::WithoutCard, FinishNotice::Card);
-        state.metadata = self.update_task_metadata_locked(task, &mut db, |metadata| {
-            if let Some(State::Finish { notice, .. }) = &mut metadata.awaited_work {
-                *notice = Some(saved);
-            }
-        })?;
+        state.metadata =
+            self.update_task_metadata_locked(task, &state.metadata, &mut db, |metadata| {
+                if let Some(State::Finish { notice, .. }) = &mut metadata.awaited_work {
+                    *notice = Some(saved);
+                }
+            })?;
         drop(state);
         // The task's metadata file already holds the durable decision. Its
         // SQLite mirror shares a pool with the card and must not delay finish.
@@ -397,7 +398,7 @@ impl BgTaskRegistry {
         state: &mut BgTaskState,
         db: &mut DeferredDbWrites<'_>,
     ) {
-        match self.update_task_metadata_locked(task, db, |metadata| {
+        match self.update_task_metadata_locked(task, &state.metadata, db, |metadata| {
             if metadata.has_pending_fallback_cancel() {
                 metadata.awaited_work = None;
             } else if metadata.awaited_work.is_some() {

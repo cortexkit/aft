@@ -74,6 +74,49 @@ describe("the -opencode.tool.shell entry", () => {
     expect(config).toEqual({});
   });
 
+  test("only OpenCode's own harness block changes the decision, joined with the top level", () => {
+    const both = { disabled_tools: ["bash", "apply_patch"] };
+    for (const hostTool of ["shell", "patch"] as const) {
+      expect(aftHostReplacementEnabled({ harnesses: { opencode: both } }, hostTool)).toBe(false);
+      expect(aftHostReplacementEnabled({ harnesses: { pi: both } }, hostTool)).toBe(true);
+      // A harness block adds disables; an empty list there re-enables nothing.
+      expect(
+        aftHostReplacementEnabled(
+          { ...both, harnesses: { opencode: { disabled_tools: [] } } },
+          hostTool,
+        ),
+      ).toBe(false);
+      expect(
+        aftHostReplacementEnabled({ harnesses: { opencode: { enabled: false } } }, hostTool),
+      ).toBe(false);
+      expect(aftHostReplacementEnabled({ harnesses: { pi: { enabled: false } } }, hostTool)).toBe(
+        true,
+      );
+    }
+    // The plugin still accepts the former `aft_` tool names in the list.
+    expect(
+      aftHostReplacementEnabled(
+        { harnesses: { opencode: { disabled_tools: ["aft_bash"] } } },
+        "shell",
+      ),
+    ).toBe(false);
+  });
+
+  test("the harness block's bash gate wins over the top level", () => {
+    expect(aftBashEnabled({ harnesses: { opencode: { bash: false } } })).toBe(false);
+    expect(aftBashEnabled({ harnesses: { opencode: { bash: { enabled: false } } } })).toBe(false);
+    expect(aftBashEnabled({ harnesses: { pi: { bash: false } } })).toBe(true);
+    expect(aftBashEnabled({ bash: false, harnesses: { opencode: { bash: true } } })).toBe(true);
+    // A block that sets another bash option leaves the top level's gate alone.
+    expect(
+      aftBashEnabled({ bash: false, harnesses: { opencode: { bash: { compress: true } } } }),
+    ).toBe(false);
+  });
+
+  test("the retired enabled switch does nothing beside an explicit disabled list", () => {
+    expect(aftBashEnabled({ enabled: false, disabled_tools: [] })).toBe(true);
+  });
+
   test("AFT's bash counts as enabled unless it is disabled as a tool or at runtime", () => {
     expect(aftBashEnabled(null)).toBe(true);
     expect(aftBashEnabled({})).toBe(true);
@@ -203,6 +246,13 @@ describe("setup and doctor offer to disable OpenCode's own shell tool", () => {
     expect(serverConfig(instance).plugins).toEqual(["x"]);
   });
 
+  test("an unreadable AFT config keeps the host's shell, because no AFT tool will load", async () => {
+    const instance = adapter("v2", { plugins: ["x"] }, {});
+    writeFileSync(instance.detectConfigPaths().aftConfig, "{ not json");
+    expect(await offerHostShellDisable(instance, ["--yes"])).toBe("ok");
+    expect(serverConfig(instance).plugins).toEqual(["x"]);
+  });
+
   test("--yes applies the default without asking", async () => {
     const instance = adapter("v2", { plugins: [] });
     await offerHostShellDisable(instance, ["--yes"], {
@@ -310,6 +360,36 @@ describe("setup and doctor offer to disable OpenCode's own shell tool", () => {
         text: `OpenCode's own ${hostTool} tool: disabled (-opencode.tool.${hostTool} is set); agents use AFT's ${aftTool}`,
       });
       expect(hostToolDoctorLine(adapter("v1", { plugin: [] }), hostTool)).toBeNull();
+    });
+
+    test(`setup --yes follows OpenCode's harness block for host ${hostTool}`, async () => {
+      const off = { disabled_tools: ["bash", "apply_patch"] };
+      const removal = `-opencode.tool.${hostTool}`;
+
+      const kept = adapter("v2", { plugins: ["x"] }, { harnesses: { opencode: off } });
+      expect(await offerHostToolDisable(kept, hostTool, ["--yes"])).toBe("ok");
+      expect(serverConfig(kept).plugins).toEqual(["x"]);
+
+      const other = adapter("v2", { plugins: ["x"] }, { harnesses: { pi: off } });
+      expect(await offerHostToolDisable(other, hostTool, ["--yes"])).toBe("ok");
+      expect(serverConfig(other).plugins).toEqual(["x", removal]);
+    });
+
+    test(`doctor says when neither host ${hostTool} nor AFT ${aftTool} is left`, async () => {
+      const instance = adapter(
+        "v2",
+        { plugins: [`-opencode.tool.${hostTool}`] },
+        { harnesses: { opencode: { disabled_tools: [aftTool] } } },
+      );
+      const line = hostToolDoctorLine(instance, hostTool);
+      expect(line?.level).toBe("warn");
+      expect(line?.text).toContain("agents have neither");
+      expect(line?.text).toContain(instance.detectConfigPaths().aftConfig);
+      // The advice works: a setup run restores the host's tool.
+      expect(await offerHostToolDisable(instance, hostTool, ["--yes"])).toBe("ok");
+      expect(hostToolDoctorLine(instance, hostTool)?.text).toBe(
+        `OpenCode's own ${hostTool} tool: enabled (AFT's ${aftTool} is disabled, so it stays)`,
+      );
     });
 
     test(`setup skips host ${hostTool} on OpenCode 1`, async () => {

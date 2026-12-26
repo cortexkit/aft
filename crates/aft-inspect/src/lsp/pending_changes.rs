@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::lsp::manager::{start_servers_for_file_unlocked, LspManager, WatchedFileStamps};
 
 use super::event_ingress::EventIngress;
+use super::server_start::{self, ServerStart};
 
 /// How many distinct documents may wait for the manager lock. Past this the
 /// backlog stops listing documents and instead resyncs every open document
@@ -117,8 +118,9 @@ pub struct PendingLspChanges {
     documents: Vec<PathBuf>,
     seen: HashSet<PathBuf>,
     /// Documents whose change may start a server (a resync after a change
-    /// outside AFT); the others go to servers already running.
-    start_servers: HashSet<PathBuf>,
+    /// outside AFT), with the caller it would start for; the others go to
+    /// servers already running.
+    start_servers: HashMap<PathBuf, Option<ServerStart>>,
     /// One entry per path. The most recent wire event wins; `None` means
     /// only TypeScript project membership may have changed.
     watched: Vec<(PathBuf, Option<FileChangeType>)>,
@@ -145,7 +147,11 @@ impl PendingLspChanges {
             return;
         }
         if start_servers {
-            self.start_servers.insert(path.to_path_buf());
+            let caller = self.start_servers.remove(path).flatten();
+            self.start_servers.insert(
+                path.to_path_buf(),
+                server_start::stronger(caller, server_start::current()),
+            );
         }
         if self.seen.insert(path.to_path_buf()) {
             self.documents.push(path.to_path_buf());
@@ -240,10 +246,10 @@ impl PendingLspChanges {
 
     /// The queued documents that may start a server, so the caller can start
     /// those servers before taking the manager lock.
-    fn documents_starting_servers(&self) -> impl Iterator<Item = &PathBuf> {
+    fn documents_starting_servers(&self) -> impl Iterator<Item = (&PathBuf, &Option<ServerStart>)> {
         self.documents
             .iter()
-            .filter(|path| self.start_servers.contains(*path))
+            .filter_map(|path| Some((path, self.start_servers.get(path)?)))
     }
 
     /// Deliver the backlog: configuration events first (as an edit does),
@@ -304,12 +310,14 @@ impl PendingLspChanges {
                     hook(path, &content);
                 }
             }
+            let caller = self.start_servers.get(path);
+            let _caller = server_start::enter(caller.cloned().flatten());
             let sent = lsp.notify_captured_file_change(
                 path,
                 &content,
                 &config,
                 captured_at,
-                self.start_servers.contains(path),
+                caller.is_some(),
             );
             if let Err(error) = sent {
                 crate::slog_warn!("queued sync error for {}: {error}", path.display());
@@ -423,7 +431,8 @@ pub(crate) fn run_pending_change_helper(
             taken
         };
         let config = backlog.config.clone().unwrap_or_default();
-        for path in backlog.documents_starting_servers() {
+        for (path, caller) in backlog.documents_starting_servers() {
+            let _caller = server_start::enter(caller.clone());
             start_servers_for_file_unlocked(|| manager.lock(), path, &config);
         }
         backlog.apply(&mut manager.lock());
@@ -440,7 +449,7 @@ mod tests {
         backlog.queue_document(Path::new("/a.rs"), false);
         backlog.queue_document(Path::new("/a.rs"), true);
         assert_eq!(backlog.documents, vec![PathBuf::from("/a.rs")]);
-        assert!(backlog.start_servers.contains(Path::new("/a.rs")));
+        assert!(backlog.start_servers.contains_key(Path::new("/a.rs")));
 
         for index in 0..=PENDING_LSP_DOCUMENTS_CAP {
             backlog.queue_document(&PathBuf::from(format!("/f{index}.rs")), false);

@@ -7,9 +7,11 @@
 //! root never share tags, stores, or schemas. Effective-value changes drain
 //! in-flight guards before clearing stores.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+use aft_base::edit_registration::{EditFormat, EditRegistration};
 
 use crate::hashline::apply::RegisterStore;
 use crate::hashline::snapshot::SnapshotStore;
@@ -301,6 +303,25 @@ struct BindingRegistryInner {
 #[derive(Default)]
 struct RegistryState {
     bindings: HashMap<SessionKey, Arc<BindingSlot>>,
+    lease_holds: HashMap<SessionKey, LeaseHold>,
+    /// Leases whose project has closed. A call still running at that moment
+    /// can bind its session afterwards; it must not hold the session, because
+    /// nothing would release that hold again.
+    released_leases: HashSet<String>,
+}
+
+/// The open host registrations a session's calls came from. They all use one
+/// edit format, and the session keeps it while at least one of them is open.
+struct LeaseHold {
+    format: EditFormat,
+    leases: HashSet<String>,
+}
+
+/// A call carried another edit format than the one its live session uses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EditFormatConflict {
+    pub registered: EditFormat,
+    pub requested: EditFormat,
 }
 
 /// Process-wide (or test-local) registry of session hashline bindings.
@@ -346,8 +367,85 @@ impl BindingRegistry {
         self.register_key(key, request, || {})
     }
 
+    /// Bind a session to the edit format of the host registration (lease) its
+    /// call came from.
+    ///
+    /// The lease decides alone: the root's config may have changed since the
+    /// host showed the model its tools, and the shown tools don't change with
+    /// it. `configured_enabled` only tells whether a standard registration is a
+    /// downgrade worth reporting. While a lease that used the session is open,
+    /// a call with the other format is refused and changes nothing.
+    pub fn register_for_lease(
+        &self,
+        root: impl AsRef<Path>,
+        session_id: impl Into<String>,
+        registration: &EditRegistration,
+        configured_enabled: bool,
+    ) -> Result<RegistrationOutcome, EditFormatConflict> {
+        let key = SessionKey::new(root.as_ref().to_path_buf(), session_id.into());
+        let mut state = self.lock();
+        if let Some(hold) = state.lease_holds.get(&key) {
+            if hold.format != registration.format {
+                return Err(EditFormatConflict {
+                    registered: hold.format,
+                    requested: registration.format,
+                });
+            }
+        }
+        let hashline = registration.format == EditFormat::Hashline;
+        let outcome = Self::install(
+            &mut state,
+            key.clone(),
+            RegistrationRequest {
+                configured_enabled: configured_enabled || hashline,
+                edit_slot_survives: hashline,
+                read_slot_survives: true,
+            },
+            || {},
+        );
+        if !state.released_leases.contains(&registration.lease) {
+            state
+                .lease_holds
+                .entry(key)
+                .or_insert_with(|| LeaseHold {
+                    format: registration.format,
+                    leases: HashSet::new(),
+                })
+                .leases
+                .insert(registration.lease.clone());
+        }
+        Ok(outcome)
+    }
+
+    /// Forget a closed host registration and return how many sessions it held.
+    /// A session no other open registration holds keeps its tags, and its next
+    /// call may bring either format.
+    pub fn release_lease(&self, lease: &str) -> usize {
+        let mut state = self.lock();
+        state.released_leases.insert(lease.to_string());
+        let mut released = 0;
+        state.lease_holds.retain(|_, hold| {
+            released += usize::from(hold.leases.remove(lease));
+            !hold.leases.is_empty()
+        });
+        released
+    }
+
     fn register_key(
         &self,
+        key: SessionKey,
+        request: RegistrationRequest,
+        after_existing_read: impl FnOnce(),
+    ) -> RegistrationOutcome {
+        Self::install(&mut self.lock(), key, request, after_existing_read)
+    }
+
+    /// Install under the caller's registry lock, which serializes the
+    /// existing-value read, comparison, and binding update. A guard may finish
+    /// while this lock is held because guard release only takes the binding
+    /// lock and signals the drain condition variable.
+    fn install(
+        state: &mut RegistryState,
         key: SessionKey,
         request: RegistrationRequest,
         after_existing_read: impl FnOnce(),
@@ -355,17 +453,13 @@ impl BindingRegistry {
         let effective = request.effective();
         let downgrade = request.downgrade_warning();
 
-        // Serialize the existing-value read, comparison, and binding update. A
-        // guard may finish while this lock is held because guard release only
-        // takes the binding lock and signals the drain condition variable.
-        let mut state = self.lock();
         let existing = state.bindings.get(&key).cloned();
         let previous_effective = existing.as_ref().map(|binding| binding.lock().effective());
         after_existing_read();
 
         let (stores_cleared, stores_preserved) = if let Some(existing) = existing {
             if previous_effective != Some(effective) {
-                self.drain_in_flight(&existing);
+                existing.drain_in_flight();
                 {
                     let mut binding = existing.lock();
                     binding.configured_enabled = request.configured_enabled;
@@ -443,6 +537,7 @@ impl BindingRegistry {
         let key = SessionKey::new(root.as_ref().to_path_buf(), session_id.into());
         let existing = {
             let mut state = self.lock();
+            state.lease_holds.remove(&key);
             state.bindings.remove(&key)
         };
         let Some(existing) = existing else {
@@ -452,7 +547,7 @@ impl BindingRegistry {
         // Remove the slot before waiting so no new request can capture the
         // binding while teardown is draining its existing guards. A concurrent
         // registration may install a new slot without being removed afterward.
-        self.drain_in_flight(&existing);
+        existing.drain_in_flight();
         true
     }
 
@@ -463,10 +558,6 @@ impl BindingRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    fn drain_in_flight(&self, binding: &Arc<BindingSlot>) {
-        binding.drain_in_flight();
     }
 }
 
@@ -516,6 +607,73 @@ mod tests {
                 .wait_timeout(guard, Duration::from_millis(1))
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(timeout.timed_out());
+        }
+    }
+
+    fn registration(lease: &str, format: EditFormat) -> EditRegistration {
+        EditRegistration {
+            lease: lease.into(),
+            format,
+        }
+    }
+
+    #[test]
+    fn a_session_keeps_its_edit_format_until_every_lease_it_used_is_released() {
+        use EditFormat::{Hashline, Standard};
+        let registry = BindingRegistry::new();
+        let root = Path::new("/tmp/hashline-leases");
+        let bind = |lease, format| {
+            registry.register_for_lease(root, "session", &registration(lease, format), false)
+        };
+
+        // The root's config says standard, but the lease shows the model hashline.
+        assert!(bind("first", Hashline).unwrap().effective);
+        assert!(bind("first", Hashline).unwrap().stores_preserved);
+        assert!(bind("second", Hashline).unwrap().stores_preserved);
+
+        let conflict = EditFormatConflict {
+            registered: Hashline,
+            requested: Standard,
+        };
+        assert_eq!(bind("third", Standard), Err(conflict));
+        assert!(registry.peek(root, "session").unwrap().effective());
+
+        assert_eq!(registry.release_lease("first"), 1);
+        assert_eq!(bind("third", Standard), Err(conflict));
+        assert_eq!(registry.release_lease("second"), 1);
+        assert!(bind("third", Standard).unwrap().stores_cleared);
+        assert!(!registry.peek(root, "session").unwrap().effective());
+    }
+
+    #[test]
+    fn a_call_that_outlives_its_lease_does_not_hold_the_session() {
+        let registry = BindingRegistry::new();
+        let root = Path::new("/tmp/hashline-late-lease");
+        assert_eq!(registry.release_lease("closed"), 0);
+        for (lease, format) in [
+            ("closed", EditFormat::Hashline),
+            ("open", EditFormat::Standard),
+        ] {
+            registry
+                .register_for_lease(root, "session", &registration(lease, format), false)
+                .expect("a closed lease must not block an open one");
+        }
+        assert!(!registry.peek(root, "session").unwrap().effective());
+    }
+
+    #[test]
+    fn only_a_standard_lease_under_a_hashline_config_is_a_downgrade() {
+        let registry = BindingRegistry::new();
+        let root = Path::new("/tmp/hashline-lease-downgrade");
+        for (session, format, configured, downgraded) in [
+            ("a", EditFormat::Standard, true, true),
+            ("b", EditFormat::Standard, false, false),
+            ("c", EditFormat::Hashline, true, false),
+        ] {
+            let outcome = registry
+                .register_for_lease(root, session, &registration("lease", format), configured)
+                .unwrap();
+            assert_eq!(outcome.downgrade.is_some(), downgraded, "{session}");
         }
     }
 

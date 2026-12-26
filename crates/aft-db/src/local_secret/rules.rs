@@ -5,6 +5,7 @@
 //! startup pruning. A lifetime scope remaining live cannot extend authorization.
 
 use super::cards::{decode_stamp, encode, AuthorizationStamp};
+use aft_base::clock::MAX_FUTURE_SKEW_MS;
 pub use aft_base::local_secret_types::{GitOperation, RuleLease};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -119,29 +120,37 @@ pub fn lease(
     }
     let (owner, kind, reference, epoch) = scope_columns(scope)?;
     let (program, use_name) = key.program_and_use();
+    let target = encode(key)?;
     let expiry = conn
         .query_row(
             "SELECT expires_at_ms FROM local_secret_source_a_rules
              WHERE scope_owner = ?1 AND scope_kind = ?2 AND scope_ref = ?3
                AND scope_epoch = ?4 AND program = ?5 AND use_name = ?6 AND target = ?7",
-            params![
-                owner,
-                kind,
-                reference,
-                epoch,
-                program,
-                use_name,
-                encode(key)?
-            ],
+            params![owner, kind, reference, epoch, program, use_name, target],
             |row| row.get::<_, Option<i64>>(0),
         )
         .optional()?;
+    if expiry.is_some_and(|expires| expires.is_some_and(|e| expiry_too_far_ahead(e, now_ms))) {
+        conn.execute(
+            "DELETE FROM local_secret_source_a_rules
+             WHERE scope_owner = ?1 AND scope_kind = ?2 AND scope_ref = ?3
+               AND scope_epoch = ?4 AND program = ?5 AND use_name = ?6 AND target = ?7",
+            params![owner, kind, reference, epoch, program, use_name, target],
+        )?;
+        return Ok(None);
+    }
     Ok(expiry
         .filter(|expiry| expiry.is_none_or(|expires| now_ms < expires))
         .map(|expires_at_ms| RuleLease {
             scope: scope.clone(),
             expires_at_ms,
         }))
+}
+
+fn expiry_too_far_ahead(expires_at_ms: i64, now_ms: i64) -> bool {
+    // Keep an hour grant through ordinary clock jitter, but discard one made
+    // with a clock too far ahead to trust.
+    expires_at_ms.saturating_sub(now_ms) > HOUR_MS + MAX_FUTURE_SKEW_MS as i64
 }
 
 pub fn remove_scope(conn: &Connection, scope: &AuthorizationStamp) -> rusqlite::Result<usize> {
@@ -175,7 +184,9 @@ pub fn prune_startup(
     };
     let mut removed = 0;
     for (rowid, scope, expiry) in rows {
-        if expiry.is_some_and(|expires| now_ms >= expires) || !is_live(&scope) {
+        if expiry.is_some_and(|expires| now_ms >= expires || expiry_too_far_ahead(expires, now_ms))
+            || !is_live(&scope)
+        {
             removed += tx.execute(
                 "DELETE FROM local_secret_source_a_rules WHERE rowid = ?1",
                 [rowid],
@@ -376,5 +387,78 @@ mod tests {
         assert_eq!(count, 1);
         assert!(matches(&conn, &stamp("agent", 2), &ssh(), HOUR_MS, |_| true).unwrap());
         assert!(!matches(&conn, &stamp("agent", 1), &ssh(), HOUR_MS, |_| true).unwrap());
+    }
+
+    #[test]
+    fn hour_rule_beyond_the_clock_skew_tolerance_is_deleted() {
+        let conn = database();
+        let scope = stamp("agent", 1);
+        let ssh = ssh();
+        let now = 10 * HOUR_MS;
+
+        // Granted an hour at a clock a year ahead, read after the clock was fixed.
+        let ahead = now + 365 * 24 * HOUR_MS;
+        grant(&conn, &scope, &ssh, RuleDuration::Hour, ahead).unwrap();
+        assert!(!matches(&conn, &scope, &ssh, now, |_| true).unwrap());
+        fn rule_count(conn: &Connection) -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM local_secret_source_a_rules",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        }
+        assert_eq!(
+            rule_count(&conn),
+            0,
+            "over-long rule must be deleted, not only hidden"
+        );
+        // Even once the wrong clock arrives it never comes back.
+        assert!(!matches(&conn, &scope, &ssh, ahead + 1, |_| true).unwrap());
+
+        let just_outside_tolerance = now + 60_001;
+        grant(
+            &conn,
+            &scope,
+            &ssh,
+            RuleDuration::Hour,
+            just_outside_tolerance,
+        )
+        .unwrap();
+        assert!(!matches(&conn, &scope, &ssh, now, |_| true).unwrap());
+        assert_eq!(rule_count(&conn), 0);
+
+        // Session rules have no hour length and are untouched by this bound.
+        let fetch = git(GitOperation::Fetch);
+        grant(&conn, &scope, &fetch, RuleDuration::Session, now).unwrap();
+        assert!(matches(&conn, &scope, &fetch, i64::MAX, |_| true).unwrap());
+
+        // Startup pruning removes the same over-long rules and keeps valid ones.
+        let mut conn = conn;
+        grant(
+            &conn,
+            &scope,
+            &ssh,
+            RuleDuration::Hour,
+            just_outside_tolerance,
+        )
+        .unwrap();
+        assert_eq!(prune_startup(&mut conn, now, |_| true).unwrap(), 1);
+        assert_eq!(rule_count(&conn), 1);
+    }
+
+    #[test]
+    fn hour_rule_survives_up_to_a_minute_of_backward_clock_skew() {
+        let mut conn = database();
+        let scope = stamp("agent", 1);
+        let key = ssh();
+        let granted = 10 * HOUR_MS;
+        for skew in [1, 60_000] {
+            grant(&conn, &scope, &key, RuleDuration::Hour, granted).unwrap();
+            let now = granted - skew;
+            assert_eq!(prune_startup(&mut conn, now, |_| true).unwrap(), 0);
+            let saved = lease(&conn, &scope, &key, now, |_| true).unwrap().unwrap();
+            assert_eq!(saved.expires_at_ms, Some(granted + HOUR_MS));
+        }
     }
 }

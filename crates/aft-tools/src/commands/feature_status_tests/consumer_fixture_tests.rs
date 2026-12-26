@@ -292,7 +292,15 @@ fn aft_callgraph_matches_the_shared_fixtures() {
     for name in SCENARIOS {
         let expected = expected("aft_callgraph", name);
         let scenario = scenario(name, &[EXAMPLE_FUNCTION]);
-        let file = scenario.root().join("src/example.ts");
+        let root = scenario.root();
+        // Two scenarios hold the build back for the whole call, so the call
+        // always waits its limit out.
+        let _short_wait =
+            aft_engine::test_bridge::display_data::data_layer::runtime::set_callgraph_wait_for_test(
+                &root,
+                std::time::Duration::from_secs(1),
+            );
+        let file = root.join("src/example.ts");
         let response = crate::commands::callers::handle_callers(
             &request("callers", json!({ "file": file, "symbol": "example" })),
             &scenario.ctx,

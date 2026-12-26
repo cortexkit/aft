@@ -1,6 +1,6 @@
 [package]
 name = "aft-parse"
-version = "0.75.0"
+version = "0.76.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -9,15 +9,15 @@ description = "Syntax parsing, imports and call resolution for Agent Foundationa
 autotests = false
 
 [features]
-test-support = ["aft-base/test-support", "dep:tempfile", "dep:rayon"]
+test-support = ["aft-base/test-support", "dep:tempfile"]
 test-hooks = ["aft-base/test-hooks"]
 test-timing-hooks = ["aft-base/test-timing-hooks"]
 callgraph-shape-census = ["aft-base/callgraph-shape-census"]
 wasm-grammars = ["tree-sitter/wasm", "dep:wasmtime", "dep:wasmtime-c-api-impl", "dep:reqwest", "dep:getrandom"]
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.75.0" }
-aft-store = { path = "../aft-store", version = "0.75.0" }
+aft-base = { path = "../aft-base", version = "0.76.0" }
+aft-store = { path = "../aft-store", version = "0.76.0" }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -69,14 +69,11 @@ notify = "8"
 rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
 libc = "0.2"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 tempfile = { version = "3", optional = true }
-rayon = { version = "1", optional = true }
 reqwest = { workspace = true, optional = true }
 wasmtime = { version = "=36.0.20", optional = true, default-features = false, features = ["pulley", "parallel-compilation"] }
 wasmtime-c-api-impl = { version = "=36.0.20", optional = true, default-features = false }
 
 [dev-dependencies]
-aft-base = { path = "../aft-base", version = "0.75.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.76.0", features = ["test-support"] }
 tempfile = "3"
-rayon = "1"

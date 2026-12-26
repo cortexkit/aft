@@ -5,12 +5,17 @@ import {
   BASH_HOST_FALLBACK_REFUSAL,
   BASH_RETURN_PATHS_DESCRIPTION,
   BASH_RUNON_DESCRIPTION,
+  BASH_STATUS_WAIT_PART,
   BASH_WAIT_DESCRIPTION,
-  BashOutputPageDecoder,
+  BASH_WRITE_DESCRIPTION_PARTS,
   BashPermissionLoopError,
+  type BashStatusWaited,
+  type BashWaitPattern,
+  BashWatchScan,
   type BridgeRequestOptions,
   bashHostFallbackAskPattern,
   bashToolDescription,
+  bashWatchDescriptionParts,
   carryFolderWaitNote,
   classifyBashHostFallbackError,
   coerceBoolean,
@@ -26,20 +31,24 @@ import {
   isLiveBackgroundTaskReply,
   isTerminalStatus,
   LONGEST_TIMER_DELAY_MS,
+  listenForForegroundAbort,
   maxWatchTimeoutMs,
   maybeAppendConflictsHint,
   maybeAppendGrepSearchHint,
-  REGEX_WINDOW_SCAN_INCOMPLETE_TEXT,
+  needsTools,
+  parseBashWaitPattern,
   refuseAftModuleOptionWithoutFallback,
+  renderDescription,
   resolveBashTaskId,
   resolveWatchTimeoutMs,
   runBashHostFallback,
   runningTaskStatusHint,
+  scanIncompleteText,
   TERMINAL_SCAN_INCOMPLETE_TEXT,
   taskKillDeadlineText,
   taskKillDeadlineWithinHandoffMargin,
+  toolName,
   WATCH_EACH_LINE_NEEDS_BACKGROUND,
-  WATCH_SYNC_DEFAULTS_DESCRIPTION,
   WATCH_TIMEOUT_PARAM_DESCRIPTION,
   WATCH_UNAVAILABLE_GIVE_UP_MS,
   type WatchCallerRole,
@@ -72,6 +81,7 @@ import {
   unmarkTaskWaiting,
 } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
+import { flushLogs, sessionLog, sessionWarn } from "../logger.js";
 import { isNestedToolCall } from "../nested-calls.js";
 import { isPiWorkerSession } from "../session-kind.js";
 import { clearSyncWatchAbort, isSyncWatchAborted } from "../sync-watch-abort.js";
@@ -88,6 +98,7 @@ import {
   textResult,
   withHostPermissionGrants,
   withOutsidePermissionOperation,
+  withPathAliasPreparation,
 } from "./_shared.js";
 import { asString, collapsibleResult, type RenderResultOptionsLike } from "./render-helpers.js";
 import {
@@ -102,16 +113,6 @@ export function appendBashStreamTail(previous: string, chunk: string): string {
   const cap = 64 * 1024;
   return (previous + chunk.slice(-cap)).slice(-cap);
 }
-
-const REGEX_WAIT_SCAN_WINDOW_BYTES = 64 * 1024;
-/**
- * Most bytes a held regex match may keep in the scan buffer: the window plus
- * one 64 KiB bash_status page. The engine's own watch never holds more than
- * that either (it cuts to its window after every page). A held match that
- * would need more is let go, the buffer is trimmed as usual, and the trimmed
- * bytes mark the scan incomplete.
- */
-const REGEX_WAIT_HELD_MATCH_CAP_BYTES = 2 * REGEX_WAIT_SCAN_WINDOW_BYTES;
 
 /**
  * Decide whether a bash_watch caller should be treated as a delegated worker.
@@ -546,20 +547,6 @@ interface BashDetails {
   bg_completions?: BgCompletion[];
 }
 
-interface BashStatusWaited {
-  reason: "matched" | "exited" | "timeout" | "user_message" | "unavailable" | "aborted";
-  /** Real time the watch held the call, measured on a monotonic clock. */
-  elapsed_ms: number;
-  /** Longest time this watch was allowed to hold the call; absent when it had no deadline. */
-  limit_ms?: number;
-  match?: string;
-  match_offset?: number;
-  match_stream?: "stdout" | "stderr";
-  /** The task exited without a match, but a regex scan dropped older output
-   * from its window, so the non-match is not a complete answer. */
-  scan_incomplete?: boolean;
-}
-
 /**
  * Minimal snapshot used when a watch ends without ever reading task status
  * (the bridge stayed busy past our deadline). Keeps the formatter from
@@ -639,11 +626,94 @@ function piPowerShellAskText(command: string): string {
 }
 
 /**
+ * The signal that cancels this bash call: the one Pi or OMP passes to the
+ * tool, the session's own, or both.
+ */
+function callCancelSignal(
+  signal: AbortSignal | undefined,
+  extCtx: ExtensionContext,
+): AbortSignal | undefined {
+  const sessionSignal = extCtx.signal;
+  if (!signal || !sessionSignal || signal === sessionSignal) return signal ?? sessionSignal;
+  return AbortSignal.any([signal, sessionSignal]);
+}
+
+/**
+ * What stopping a cancelled call's command needs, read before the call starts:
+ * the person may cancel by opening another session, and Pi's context then
+ * names that one.
+ */
+interface CancellableCall {
+  bridge: AftProjectTransport;
+  sessionID: string | undefined;
+  directory: string;
+}
+
+/**
+ * Send a request that stops the command of a cancelled call. `callBridge` sends
+ * nothing more for a cancelled call, which would hold back this request too.
+ */
+function sendForCancelledCall(
+  { bridge, sessionID }: CancellableCall,
+  command: "bash_abort_inflight" | "bash_kill",
+  params: Record<string, unknown>,
+  transportTimeoutMs: number,
+): Promise<Record<string, unknown>> {
+  return bridge.send(
+    command,
+    { ...params, ...(sessionID ? { session_id: sessionID } : {}) },
+    { transportTimeoutMs, keepBridgeOnTimeout: true },
+  );
+}
+
+/**
+ * Stop a foreground command that AFT handed back as a background task although
+ * its call was cancelled. Returns the text for the cancelled call, or
+ * `undefined` when the command could not be stopped: it then runs on as an
+ * ordinary background task.
+ */
+async function stopCancelledTask(
+  ctx: PluginContext,
+  call: CancellableCall,
+  taskId: string,
+): Promise<string | undefined> {
+  const { sessionID, directory } = call;
+  // The end of this command must not wake the agent the person just stopped.
+  markTaskWaiting(sessionID, taskId);
+  try {
+    const reply = await sendForCancelledCall(
+      call,
+      "bash_kill",
+      { task_id: taskId },
+      BASH_TRANSPORT_TIMEOUT_MS,
+    );
+    if (reply.success === false) throw new Error(String(reply.message ?? "bash_kill failed"));
+    if (typeof reply.cancel_pending === "string") {
+      // The build server has not confirmed the stop, so the job may still run
+      // and its end is worth a reminder.
+      unmarkTaskWaiting(sessionID, taskId);
+      return `The command was cancelled. ${reply.cancel_pending}`;
+    }
+    await markBgCompletionDelivered({ ctx, directory, sessionID }, taskId);
+    return typeof reply.remote_cancel === "string"
+      ? `The command was cancelled. ${reply.remote_cancel}`
+      : "The command was cancelled and stopped.";
+  } catch (error) {
+    unmarkTaskWaiting(sessionID, taskId);
+    sessionWarn(
+      sessionID ?? "",
+      `[bash] could not stop cancelled task ${taskId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return undefined;
+  }
+}
+
+/**
  * Wait for a script's bash task to finish after AFT handed it back still
  * running, then return its terminal status with the structured output. The
  * wait marks the task as consumed so its completion is not also announced to
- * the model. Returns `undefined` when the call is cancelled first; the task
- * then stays an ordinary background task.
+ * the model. Returns `undefined` when the call is cancelled first; the caller
+ * then has to stop the task.
  */
 async function waitForNestedBash(
   ctx: PluginContext,
@@ -675,6 +745,8 @@ async function waitForNestedBash(
     }
   } catch (error) {
     unmarkTaskWaiting(sessionID, taskId);
+    // A cancellation also refuses a status request that is about to be sent.
+    if (signal?.aborted) return undefined;
     throw error;
   }
 }
@@ -939,6 +1011,29 @@ export function registerBashTool(
       let streamed = "";
       let usedHostFallback = false;
       let response: Record<string, unknown>;
+      // Pi waits for this call to return even after the person cancelled it, so
+      // the command has to be killed for the session to come free. A call that
+      // is already cancelled here never sends its command, so it needs no abort.
+      const cancelSignal = callCancelSignal(signal, extCtx);
+      const cancellable = {
+        bridge,
+        sessionID: resolveSessionId(extCtx),
+        directory: extCtx.cwd,
+      };
+      const stopListeningForAbort =
+        effectiveBackground || cancelSignal?.aborted
+          ? () => {}
+          : listenForForegroundAbort({
+              signal: cancelSignal,
+              requestAbort: (transportTimeoutMs) =>
+                sendForCancelledCall(cancellable, "bash_abort_inflight", {}, transportTimeoutMs),
+              // Pi may exit right after a cancelled call, before a buffered
+              // log line would be written.
+              report: async (message, data) => {
+                sessionLog(cancellable.sessionID ?? "", message, data);
+                await flushLogs();
+              },
+            });
       try {
         // Pi registers this tool directly as well as through the funnel, so
         // bind the call's own cancellation signal and outside-access policy
@@ -995,7 +1090,7 @@ export function registerBashTool(
           // Registered directly (not through the funnel) this call has no
           // policy yet, so take it from the current config.
           currentOutsideAccessPolicy() ?? outsideAccessPolicyFor(ctx),
-        );
+        ).finally(stopListeningForAbort);
       } catch (error) {
         const fallbackCause = classifyBashHostFallbackError(error);
         if (fallbackCause === undefined) throw error;
@@ -1093,7 +1188,7 @@ export function registerBashTool(
         // A script's call that reached AFT's blocking-wait limit (or a remote
         // hand-back) is still waited out here, so the script gets the result.
         const finished = nestedForeground
-          ? await waitForNestedBash(ctx, bridge, extCtx, response.task_id, signal)
+          ? await waitForNestedBash(ctx, bridge, extCtx, response.task_id, cancelSignal)
           : undefined;
         if (finished) {
           return withStructuredContent(
@@ -1104,6 +1199,13 @@ export function registerBashTool(
             }),
             bashFinishedContent(finished),
           );
+        }
+        // Cancelled while AFT was handing the command back, or after that: an
+        // abort request no longer finds the command, so stop it by its task ID.
+        // A task the agent asked to run in the background is left alone.
+        if (!effectiveBackground && cancelSignal?.aborted) {
+          const stopped = await stopCancelledTask(ctx, cancellable, response.task_id);
+          if (stopped !== undefined) throw new Error(stopped);
         }
         trackBgTask(resolveSessionId(extCtx), response.task_id);
         // The Rust engine words this hand-off text for the caller's role
@@ -1171,7 +1273,9 @@ export function registerBashCompanionTools(
 ): void {
   if (!resolveBashConfig(ctx.config).background) return;
   if (enabled.bashStatus) {
-    pi.registerTool<typeof BashStatusParams, BashStatusDetails>(createBashStatusTool(ctx));
+    pi.registerTool<typeof BashStatusParams, BashStatusDetails>(
+      withPathAliasPreparation(createBashStatusTool(ctx)),
+    );
   }
   if (enabled.bashWatch) {
     pi.registerTool<typeof BashWatchParams, BashWatchDetails>(createBashWatchTool(ctx));
@@ -1212,8 +1316,13 @@ export function createBashStatusTool(ctx: PluginContext) {
   return {
     name: "bash_status",
     label: "bash_status",
-    // Point at bash_watch for waiting only when the model can call it.
-    description: `Snapshot of a background bash task; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.${bashCompanionRegistered(ctx.config, "bash_watch") ? " To wait, use bash_watch." : ""}`,
+    description: renderDescription(
+      [
+        "Snapshot of a background bash task; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.",
+        BASH_STATUS_WAIT_PART,
+      ],
+      (name) => (bashCompanionRegistered(ctx.config, "bash_watch") ? name : undefined),
+    ),
     promptSnippet: "Inspect a background bash task by task_id",
     parameters: BashStatusParams,
     async execute(
@@ -1277,8 +1386,11 @@ export function createBashWatchTool(ctx: PluginContext) {
   return {
     name: "bash_watch",
     label: "bash_watch",
-    // The polling warning names bash_status only when the model can call it.
-    description: `Watch a background bash task; a remote job ID works too. ${WATCH_SYNC_DEFAULTS_DESCRIPTION}. In a main session sync waits are for a short remaining wait on a task; for anything longer, first do the work that doesn't need the result, end the turn only when everything left needs it, and let the completion reminder wake you, or use \`bash({wait:true})\` when the result is needed before anything else. The user can interrupt anytime; the wait auto-converts to an async notification. Async (background:true, requires pattern) registers a non-blocking notification and returns immediately — use when you have parallel work or want to end your turn.${bashCompanionRegistered(ctx.config, "bash_status") ? " Never loop bash_status to wait." : ""}`,
+    description: renderDescription(bashWatchDescriptionParts("primary"), (name) =>
+      name === "bash_status" && !bashCompanionRegistered(ctx.config, "bash_status")
+        ? undefined
+        : name,
+    ),
     promptSnippet: "Wait for or watch a background bash task",
     parameters: BashWatchParams,
     async execute(
@@ -1295,7 +1407,7 @@ export function createBashWatchTool(ctx: PluginContext) {
           callBashBridge(bridge, "bash_status", { task_id: reference }, extCtx),
         ),
       };
-      const waitFor = parseWaitPattern(params.pattern);
+      const waitFor = parseBashWaitPattern(params.pattern);
       const bashCfg = resolveBashConfig(ctx.config);
       // A worker that may not background also may not park an async watch it
       // will never be woken by; the watch becomes a sync wait like any worker
@@ -1475,13 +1587,9 @@ export function createBashWriteTool(ctx: PluginContext) {
   return {
     name: "bash_write",
     label: "bash_write",
-    description:
-      // Suggest checking the task mode first only when bash_status is callable.
-      `Write input bytes to a running PTY bash task. PTY-only${bashCompanionRegistered(ctx.config, "bash_status") ? '; check bash_status reports mode: "pty" first.' : "."} ` +
-      'Input is either a string (verbatim bytes) or an array mixing strings and { key: "esc" | "enter" | "up" | "ctrl-c" | ... } objects ' +
-      'for atomic text+key sequences such as [ "iHello", { key: "esc" }, ":wq", { key: "enter" } ]. ' +
-      "Named keys cover enter/return/tab/space/backspace/esc/escape, arrows, home/end/page-up/page-down/delete/insert, f1..f12, and ctrl-a..ctrl-z. " +
-      "Maximum 1 MiB per call (post-expansion).",
+    description: renderDescription(BASH_WRITE_DESCRIPTION_PARTS, (name) =>
+      bashCompanionRegistered(ctx.config, "bash_status") ? name : undefined,
+    ),
     promptSnippet: "Write keystrokes/input to a PTY bash task",
     parameters: BashWriteParams,
     async execute(
@@ -1510,8 +1618,14 @@ export function createBashKillTool(ctx: PluginContext) {
   return {
     name: "bash_kill",
     label: "bash_kill",
-    description:
-      "Terminate a running background bash task spawned with bash({ background: true }); a remote job ID works too.",
+    description: renderDescription(
+      [
+        "Terminate a running background bash task",
+        needsTools("bash", [" spawned with ", toolName("bash"), "({ background: true })"]),
+        "; a remote job ID works too.",
+      ],
+      (name) => (toolEnabled(ctx.config, name) ? name : undefined),
+    ),
     promptSnippet: "Kill a background bash task by task_id",
     parameters: BashTaskParams,
     async execute(
@@ -1531,6 +1645,9 @@ export function createBashKillTool(ctx: PluginContext) {
         .filter((value) => typeof value === "string")
         .map((value) => `\n${value}`)
         .join("");
+      if (typeof data.cancel_pending === "string") {
+        return bashKillResult(`${data.cancel_pending}${warning}`, details);
+      }
       if (details.kill_signaled === true) {
         return bashKillResult(
           `Task ${params.task_id}: kill_signaled · reached ${details.kill_reached ?? 0} live descendants${warning}`,
@@ -1584,24 +1701,13 @@ function bashKillResult(
   };
 }
 
-type BashWaitPattern = { kind: "substring"; value: string } | { kind: "regex"; source: string };
-type OutputStream = "output" | "stderr";
-type OutputCursor = { output: number; stderr: number };
-type OutputScanChunk = { stream: OutputStream; text: string; baseOffset: number };
-/**
- * One stream's scan buffer. `context` is the character just before a trimmed
- * regex window: it is sent with the text but the search starts after it, so
- * the trimmed start never looks like the start of the output.
- */
-type OutputScanState = Record<OutputStream, { text: string; baseOffset: number; context: string }>;
-
 async function bashStatusSnapshot(
   bridge: AftProjectTransport,
   extCtx: ExtensionContext,
   taskId: string,
   outputMode: string | undefined,
   options?: BridgeRequestOptions,
-  cursor?: OutputCursor,
+  cursor?: BashWatchScan["cursor"],
 ): Promise<Record<string, unknown>> {
   return await callBashBridge(
     bridge,
@@ -1654,29 +1760,14 @@ async function waitForBashStatus(
     ...(effectiveWaitMs === undefined ? {} : { limit_ms: effectiveWaitMs }),
     ...extra,
   });
-  let spillCursor: OutputCursor = { output: 0, stderr: 0 };
-  // One decoder per stream, so a character split across two pages decodes whole.
-  const decoders = { output: new BashOutputPageDecoder(), stderr: new BashOutputPageDecoder() };
-  const scanState: OutputScanState = {
-    output: { text: "", baseOffset: 0, context: "" },
-    stderr: { text: "", baseOffset: 0, context: "" },
-  };
-  // Stream byte offset of a regex match held back at a page edge, per stream
-  // (see the scan below).
-  const heldMatchAt: Record<OutputStream, number | undefined> = {
-    output: undefined,
-    stderr: undefined,
-  };
-  // Set once a regex scan trims older output out of its window; a later
-  // no-match exit then cannot rule out a match longer than the window.
-  let regexWindowDropped = false;
+  const scan = waitFor
+    ? new BashWatchScan(waitFor, (params) => matchRegexWithBridge(bridge, extCtx, params))
+    : undefined;
   const bridgeOptions = {
     keepBridgeOnTimeout: true,
     transportTimeoutMs: BASH_TRANSPORT_TIMEOUT_MS,
   };
-  if (waitFor?.kind === "regex") {
-    await validateWaitRegex(bridge, extCtx, waitFor);
-  }
+  await scan?.validate();
 
   // Pre-mark BEFORE first poll: ingestBgCompletions will suppress any push
   // frame that arrives while we're waiting, so no wake is ever scheduled for
@@ -1703,7 +1794,7 @@ async function waitForBashStatus(
           taskId,
           outputMode,
           bridgeOptions,
-          waitFor ? spillCursor : undefined,
+          scan?.cursor,
         );
       } catch (err) {
         // A single poll's transport timeout means the bridge is *busy*, not
@@ -1732,75 +1823,22 @@ async function waitForBashStatus(
       lastData = data;
       const terminal = isTerminalStatus(data.status);
 
-      if (waitFor) {
-        const scan = await readNewTaskOutput(data, spillCursor, decoders);
-        spillCursor = scan.nextCursor;
-        // Independent buffers prevent a stdout suffix and stderr prefix from
-        // becoming a fabricated match. When both streams match in one poll,
-        // stdout is checked first and wins.
-        for (const stream of OUTPUT_STREAMS) {
-          const chunk = scan.chunks.find((candidate) => candidate.stream === stream);
-          const more = streamHasMore(data, stream);
-          // A held-back match is checked again once its stream is known to end there.
-          const held = heldMatchAt[stream];
-          if (!chunk && !(held !== undefined && !more)) continue;
-          heldMatchAt[stream] = undefined;
-          const state = scanState[stream];
-          if (chunk) {
-            if (state.text.length === 0) state.baseOffset = chunk.baseOffset;
-            state.text += chunk.text;
-            if (waitFor.kind === "regex") {
-              const trimmed = trimWaitScanBuffer(
-                state.text,
-                state.baseOffset,
-                waitFor,
-                held,
-                state.context,
-              );
-              if (trimmed.baseOffset !== state.baseOffset) regexWindowDropped = true;
-              state.text = trimmed.text;
-              state.baseOffset = trimmed.baseOffset;
-              state.context = trimmed.context;
-            }
-          }
-          const match = await findWaitMatch(bridge, extCtx, state.text, waitFor, state.context);
-          if (match && more && regexMatchReachesBufferEnd(waitFor, match, state.text)) {
-            // A page ends where the read stopped, not where the output ends.
-            // A regex match reaching the end of the buffer may depend on what
-            // follows ($, \z, \b, a greedy repeat), so it waits for the next page.
-            heldMatchAt[stream] = state.baseOffset + match.byteOffset;
-          } else if (match) {
-            if (waitForExit && terminal) {
-              sawTerminal = true;
-              consumeBgCompletion(sessionId, taskId);
-              await markBgCompletionDelivered(
-                { ctx, directory: extCtx.cwd, sessionID: sessionId },
-                taskId,
-              );
-            }
-            const matchStream: "stdout" | "stderr" | undefined =
-              data.mode === "pty" ? undefined : stream === "output" ? "stdout" : "stderr";
-            return withWaited(
-              data,
-              waited("matched", {
-                match: match.text,
-                match_offset: state.baseOffset + match.byteOffset,
-                match_stream: matchStream,
-              }),
-            );
-          }
-          if (waitFor.kind === "substring") {
-            const trimmed = trimWaitScanBuffer(state.text, state.baseOffset, waitFor);
-            state.text = trimmed.text;
-            state.baseOffset = trimmed.baseOffset;
-          }
+      const match = await scan?.scan(data);
+      if (match) {
+        if (waitForExit && terminal) {
+          sawTerminal = true;
+          consumeBgCompletion(sessionId, taskId);
+          await markBgCompletionDelivered(
+            { ctx, directory: extCtx.cwd, sessionID: sessionId },
+            taskId,
+          );
         }
+        return withWaited(data, waited("matched", match));
       }
 
       // An exited task can still have captured output past this page. Scan
       // it all, within the watch's deadline, before reporting the exit.
-      const outputPending =
-        !!waitFor && (data.output_has_more === true || data.stderr_has_more === true);
+      const outputPending = scan?.hasMore === true;
       if (terminal && !outputPending) {
         if (waitForExit) {
           sawTerminal = true;
@@ -1810,10 +1848,7 @@ async function waitForBashStatus(
             taskId,
           );
         }
-        return withWaited(
-          data,
-          waited("exited", regexWindowDropped ? { scan_incomplete: true } : {}),
-        );
+        return withWaited(data, waited("exited", scan?.incomplete(true)));
       }
 
       // User-message abort: if the user sent a message while we were
@@ -1828,7 +1863,7 @@ async function waitForBashStatus(
         watchClock.now() >= deadline &&
         taskKillDeadlineWithinHandoffMargin(data);
       if (watchClock.now() >= deadline && !waitPastDeadline) {
-        return withWaited(data, waited("timeout"));
+        return withWaited(data, waited("timeout", scan?.incomplete(false)));
       }
       if (outputPending) continue;
       await pause(waitPastDeadline);
@@ -1838,262 +1873,19 @@ async function waitForBashStatus(
   }
 }
 
-async function readNewTaskOutput(
-  data: Record<string, unknown>,
-  cursor: OutputCursor,
-  decoders: Record<OutputStream, BashOutputPageDecoder>,
-): Promise<{ chunks: OutputScanChunk[]; nextCursor: OutputCursor }> {
-  const stdoutBytes =
-    typeof data.output_chunk_base64 === "string"
-      ? Buffer.from(data.output_chunk_base64, "base64")
-      : Buffer.alloc(0);
-  const stderrBytes =
-    typeof data.stderr_chunk_base64 === "string"
-      ? Buffer.from(data.stderr_chunk_base64, "base64")
-      : Buffer.alloc(0);
-  // A stream really ends only when its task has exited and no captured
-  // bytes remain; only then may a held-back partial character be flushed.
-  const terminal = isTerminalStatus(data.status);
-  const stdout = decoders.output.decode(
-    stdoutBytes,
-    cursor.output,
-    terminal && data.output_has_more !== true,
-  );
-  const stderr = decoders.stderr.decode(
-    stderrBytes,
-    cursor.stderr,
-    terminal && data.stderr_has_more !== true,
-  );
-  const chunks: OutputScanChunk[] = [];
-  if (stdout.text.length > 0) {
-    chunks.push({ stream: "output", text: stdout.text, baseOffset: stdout.baseOffset });
-  }
-  if (stderr.text.length > 0) {
-    chunks.push({ stream: "stderr", text: stderr.text, baseOffset: stderr.baseOffset });
-  }
-  return {
-    chunks,
-    nextCursor: {
-      output:
-        typeof data.output_next_offset === "number"
-          ? data.output_next_offset
-          : cursor.output + stdoutBytes.length,
-      stderr:
-        typeof data.stderr_next_offset === "number"
-          ? data.stderr_next_offset
-          : cursor.stderr + stderrBytes.length,
-    },
-  };
-}
-
-function parseWaitPattern(value: unknown): BashWaitPattern | undefined {
-  if (typeof value === "string") return { kind: "substring", value };
-  if (isRegexWaitObject(value)) return { kind: "regex", source: value.regex };
-  return undefined;
-}
-
-export function __parseWaitPatternForTests(value: unknown): BashWaitPattern | undefined {
-  return parseWaitPattern(value);
-}
-
-function isRegexWaitObject(value: unknown): value is { regex: string } {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "regex" in value &&
-    typeof (value as { regex?: unknown }).regex === "string"
-  );
-}
-
-type WaitMatch = { text: string; byteOffset: number };
-
-const OUTPUT_STREAMS: readonly OutputStream[] = ["output", "stderr"];
-
-/** Whether bash_status reported captured bytes past this page for `stream`. */
-function streamHasMore(data: Record<string, unknown>, stream: OutputStream): boolean {
-  return (stream === "output" ? data.output_has_more : data.stderr_has_more) === true;
-}
-
-/** A regex match that ends exactly at the end of the scanned text. A literal
- * is complete once its bytes are in, so it never qualifies. */
-function regexMatchReachesBufferEnd(
-  pattern: BashWaitPattern,
-  match: WaitMatch,
-  text: string,
-): boolean {
-  return (
-    pattern.kind === "regex" &&
-    match.byteOffset + Buffer.byteLength(match.text, "utf8") === Buffer.byteLength(text, "utf8")
-  );
-}
-
-async function validateWaitRegex(
-  bridge: AftProjectTransport,
-  extCtx: ExtensionContext,
-  pattern: Extract<BashWaitPattern, { kind: "regex" }>,
-): Promise<void> {
-  await matchRegexWithBridge(bridge, extCtx, pattern.source, "");
-}
-
-async function findWaitMatch(
-  bridge: AftProjectTransport,
-  extCtx: ExtensionContext,
-  text: string,
-  pattern: BashWaitPattern,
-  context = "",
-): Promise<WaitMatch | undefined> {
-  if (pattern.kind === "substring") {
-    const index = text.indexOf(pattern.value);
-    return index >= 0
-      ? { text: pattern.value, byteOffset: Buffer.byteLength(text.slice(0, index), "utf8") }
-      : undefined;
-  }
-  return await matchRegexWithBridge(bridge, extCtx, pattern.source, text, context);
-}
-
 async function matchRegexWithBridge(
   bridge: AftProjectTransport,
   extCtx: ExtensionContext,
-  pattern: string,
-  text: string,
-  context = "",
-): Promise<WaitMatch | undefined> {
-  const start = Buffer.byteLength(context, "utf8");
+  params: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
   try {
-    const result = await callBashBridge(
-      bridge,
-      "bash_regex_match",
-      start === 0 ? { pattern, text } : { pattern, text: context + text, start },
-      extCtx,
-    );
-    if (result.matched !== true) return undefined;
-    return contextRelativeMatch(result, start);
+    return await callBashBridge(bridge, "bash_regex_match", params, extCtx);
   } catch (err) {
     if (err instanceof BridgeError && err.code === "invalid_regex") {
       throw new Error(`invalid_request: invalid_regex: ${err.message}`);
     }
     throw err;
   }
-}
-
-/**
- * A bash_regex_match reply as a match in the text after `start` bytes of
- * context. An engine that echoes `start` searched from there. An older engine
- * ignores `start` and searches from the beginning, so a match it reports
- * inside the context may rest on a false start of input; it is dropped,
- * missing a match rather than inventing one.
- */
-function contextRelativeMatch(
-  result: Record<string, unknown>,
-  start: number,
-): WaitMatch | undefined {
-  const offset = coerceMatchOffset(result.match_offset);
-  if (offset < start) return undefined;
-  return {
-    text: typeof result.match_text === "string" ? result.match_text : "",
-    byteOffset: offset - start,
-  };
-}
-
-function coerceMatchOffset(value: unknown): number {
-  const offset = typeof value === "number" ? value : Number(value ?? 0);
-  return Number.isFinite(offset) && offset >= 0 ? offset : 0;
-}
-
-/**
- * Trims the scan buffer to what a later match still needs. `heldAt`, the
- * stream byte offset of a regex match held back at a page edge, keeps that
- * match whole until the next page settles it, as long as the kept text stays
- * within REGEX_WAIT_HELD_MATCH_CAP_BYTES. An open-ended match (for example
- * `BEGIN[\s\S]*`) would otherwise pin the buffer start and grow it by a page
- * on every poll.
- */
-function trimWaitScanBuffer(
-  text: string,
-  baseOffset: number,
-  pattern: BashWaitPattern,
-  heldAt?: number,
-  context = "",
-): { text: string; baseOffset: number; context: string } {
-  let keepFrom =
-    pattern.kind === "substring"
-      ? substringKeepStart(text, pattern.value)
-      : regexKeepStart(text, REGEX_WAIT_SCAN_WINDOW_BYTES);
-  if (
-    heldAt !== undefined &&
-    heldAt >= baseOffset &&
-    Buffer.byteLength(text, "utf8") - (heldAt - baseOffset) <= REGEX_WAIT_HELD_MATCH_CAP_BYTES
-  ) {
-    keepFrom = Math.min(keepFrom, charIndexAtByteOffset(text, heldAt - baseOffset));
-  }
-  if (keepFrom <= 0) return { text, baseOffset, context };
-
-  return {
-    text: text.slice(keepFrom),
-    baseOffset: baseOffset + Buffer.byteLength(text.slice(0, keepFrom), "utf8"),
-    context: characterBefore(text, keepFrom),
-  };
-}
-
-/**
- * The whole character (one or two UTF-16 units) just before `index`. A lone
- * surrogate is never returned, because it cannot be sent as JSON text.
- */
-function characterBefore(text: string, index: number): string {
-  if (index <= 0) return "";
-  const last = text.charCodeAt(index - 1);
-  if (isLowSurrogate(last)) {
-    return index >= 2 && isHighSurrogate(text.charCodeAt(index - 2))
-      ? text.slice(index - 2, index)
-      : "";
-  }
-  return isHighSurrogate(last) ? "" : text.slice(index - 1, index);
-}
-
-/** The string index of the character that starts `byteOffset` bytes into `text`. */
-function charIndexAtByteOffset(text: string, byteOffset: number): number {
-  return Buffer.from(text, "utf8").subarray(0, byteOffset).toString("utf8").length;
-}
-
-function substringKeepStart(text: string, pattern: string): number {
-  const keepChars = Math.max(0, pattern.length - 1);
-  return text.length > keepChars ? text.length - keepChars : 0;
-}
-
-function regexKeepStart(text: string, maxBytes: number): number {
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return 0;
-
-  let low = 0;
-  let high = text.length;
-  while (low < high) {
-    const mid = Math.floor((low + high) / 2);
-    if (Buffer.byteLength(text.slice(mid), "utf8") > maxBytes) {
-      low = mid + 1;
-    } else {
-      high = mid;
-    }
-  }
-  // Never start the window inside a surrogate pair: a lone surrogate cannot
-  // be sent as JSON text. Moving forward past the pair keeps the byte bound.
-  return isLowSurrogate(text.charCodeAt(low)) && isHighSurrogate(text.charCodeAt(low - 1))
-    ? low + 1
-    : low;
-}
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-export function __trimWaitScanBufferForTests(
-  text: string,
-  baseOffset: number,
-  pattern: BashWaitPattern,
-): { text: string; baseOffset: number; context: string } {
-  return trimWaitScanBuffer(text, baseOffset, pattern);
 }
 
 /**
@@ -2141,7 +1933,7 @@ function formatWaitSummary(
   if (waited.reason === "timeout" && isTerminalStatus(details.status)) {
     // The task exited, but the watch ran out of time before it scanned all
     // of the captured output: neither "still running" nor "no match" is true.
-    return `${waitedText}; ${watchRole.completionOnly ? "task already exited." : TERMINAL_SCAN_INCOMPLETE_TEXT}`;
+    return `${waitedText}; ${watchRole.completionOnly ? "task already exited." : TERMINAL_SCAN_INCOMPLETE_TEXT + scanIncompleteText(waited)}`;
   }
   if (completionOnlyTimeout && watchRole.role === "primary") {
     return `${waitedText}. Do other work or end your turn; the completion reminder wakes you.`;
@@ -2175,8 +1967,7 @@ function formatWaitSummary(
     return `${waitedText}; the watch was cancelled. The task keeps running.`;
   }
   const exit = typeof details.exit_code === "number" ? `, exit ${details.exit_code}` : "";
-  const incomplete = waited.scan_incomplete ? ` ${REGEX_WINDOW_SCAN_INCOMPLETE_TEXT}` : "";
-  return `${waitedText}; task exited (${details.status}${exit}).${incomplete}`;
+  return `${waitedText}; task exited (${details.status}${exit}).${scanIncompleteText(waited)}`;
 }
 
 /** Role and resolved sync cap used to word a bash_watch timeout reply. */

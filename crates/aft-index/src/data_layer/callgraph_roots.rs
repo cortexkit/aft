@@ -246,7 +246,7 @@ impl<'a> Roots<'a> {
             // As without a policy, the nearest manifest that is a file owns
             // `file`, even when its text cannot be read.
             let text = aft_base::bounded_io::with_private_read_diagnostics(|| {
-                match aft_base::bounded_io::read_to_string(&manifest) {
+                match aft_base::bounded_io::read_content_to_string(&manifest) {
                     Ok(text) => Some(Some(text)),
                     Err(_)
                         if aft_base::bounded_io::metadata(&manifest)

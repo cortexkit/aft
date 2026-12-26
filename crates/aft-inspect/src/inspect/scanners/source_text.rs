@@ -492,54 +492,6 @@ mod tests {
         assert_eq!(*budget.in_flight.lock().unwrap(), 0);
     }
 
-    /// Measure native parser allocations in an isolated Linux test process;
-    /// Rust-only allocation counters do not include tree-sitter's C allocations.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "native parse-memory probe; requires AFT_TREE_MEMORY_LANGUAGE on Linux"]
-    fn source_tree_memory_probe() {
-        let language = std::env::var("AFT_TREE_MEMORY_LANGUAGE").unwrap();
-        let (language_id, source) = match language.as_str() {
-            "json" => (
-                crate::parser::LangId::Json,
-                format!(
-                    "[{}0]",
-                    "{\"k\":1},".repeat(MAX_SOURCE_BYTES as usize / 8 - 1)
-                ),
-            ),
-            "rust" => {
-                let mut source = String::new();
-                let mut index = 0;
-                while source.len() < MAX_SOURCE_BYTES as usize - 100 {
-                    source.push_str(&format!(
-                        "fn f{index}(x:i32)->i32{{if x>0{{x+1}}else{{x-1}}}}\n"
-                    ));
-                    index += 1;
-                }
-                (crate::parser::LangId::Rust, source)
-            }
-            _ => panic!("expected json or rust"),
-        };
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&crate::parser::grammar_for(language_id).unwrap())
-            .unwrap();
-        let in_use = || {
-            crate::memory::AllocatorObservation::measure()
-                .snapshot
-                .bytes_in_use
-                .expect("native allocator census")
-        };
-        let before = in_use();
-        let tree = parser.parse(&source, None).unwrap();
-        assert!(!tree.root_node().has_error());
-        let live = in_use();
-        std::hint::black_box(&tree);
-        drop(tree);
-        let after_tree_drop = in_use();
-        eprintln!("TREE_MEMORY language={language} source_bytes={} parse_live_bytes={} tree_owned_bytes={} parser_retained_bytes={} live_multiple={:.2}", source.len(), live.saturating_sub(before), live.saturating_sub(after_tree_drop), after_tree_drop.saturating_sub(before), live.saturating_sub(before) as f64 / source.len() as f64);
-    }
-
     #[test]
     fn source_size_limit_is_pinned_and_enforced_before_open() {
         assert_eq!(MAX_SOURCE_BYTES, 1_048_576);

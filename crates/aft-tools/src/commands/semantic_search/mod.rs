@@ -24,6 +24,7 @@ pub use crate::search_state::memo;
 pub(crate) mod matching_source_cache;
 mod meaning_off;
 pub(crate) use meaning_off::end_with_meaning_off;
+mod embed_refusal;
 mod nearest_names;
 pub mod paging;
 mod path_lookup;
@@ -6945,11 +6946,11 @@ fn execute_degraded_grep_fallback(
             walk_truncated: walk_budget_reached,
             skipped_foreign_mounts,
             missing_on_disk: 0,
-            // The degraded walk's time budget is reported through
-            // `walk_truncated` above.
+            // The walk's time budget is reported through `walk_truncated` above.
             scan_deadline_reached: false,
             files_read_directly: files_searched,
             walk_bound: walk_budget_reached.then_some(crate::search_index::WalkBound::TimeBudget),
+            file_kinds: Default::default(),
         },
         file_cap_reached,
         file_limit: DEGRADED_GREP_FILE_LIMIT,
@@ -7049,13 +7050,8 @@ fn read_degraded_grep_file(
                 total += 1;
             }
             if rows.len() < max_results {
-                rows.push(GrepMatch {
-                    file: file.to_path_buf(),
-                    line,
-                    column,
-                    line_text,
-                    match_text: lines.match_text(start, end),
-                });
+                let match_text = lines.match_text(start, end);
+                rows.push(GrepMatch::new(file, line, column, line_text, match_text));
             }
             MatchVisit::Recorded { next_line_start }
         },
@@ -7671,13 +7667,7 @@ fn record_degraded_grep_match(
         return (true, false);
     }
 
-    matches.push(GrepMatch {
-        file: file.to_path_buf(),
-        line,
-        column,
-        line_text,
-        match_text,
-    });
+    matches.push(GrepMatch::new(file, line, column, line_text, match_text));
     (true, true)
 }
 
@@ -7802,9 +7792,6 @@ struct ClassifiedEmbedQueryError {
     footer_reason: std::borrow::Cow<'static, str>,
 }
 
-const PAUSED_EMBEDDING_DETAIL: &str =
-    "Semantic search unavailable: the embedding model is paused; using keyword search only.";
-
 /// Footer reason shown when Synapse refuses the embedding request for a
 /// query because it is compiling a new input shape or loading the model
 /// (`shape_compiling`, `model_loading`).
@@ -7839,7 +7826,7 @@ fn classify_embed_query_error(error: &str) -> ClassifiedEmbedQueryError {
             };
         }
         ClassifiedEmbedQueryError {
-            detail: PAUSED_EMBEDDING_DETAIL.to_string(),
+            detail: embed_refusal::fallback_detail(pause.cause).into(),
             footer_reason: "unavailable".into(),
         }
     } else if let Some(timeout_ms) = query_embedding_timeout_budget(error) {
@@ -8652,7 +8639,7 @@ fn read_bounded_snippet_lines(path: &Path, plan: SnippetReadPlan) -> Option<Snip
         return bounded_snippet_lines_from(&mut file.bytes(), plan);
     }
     let _read = waits::time(waits::SearchWait::FileRead);
-    let file = fs::File::open(path).ok()?;
+    let file = aft_base::call_places::open(path).ok()?;
     #[cfg(test)]
     crate::search_hot_path_measurements::record_file_read_path(path);
     #[cfg(test)]
@@ -11343,6 +11330,32 @@ mod tests {
     }
 
     #[test]
+    fn query_refusals_only_say_paused_for_an_actual_pause() {
+        use aft_engine::test_bridge::search_misc::semantic::pause_test_support::*;
+        for (code, details, expected) in [
+            ("engine_crashed", serde_json::json!({"reason":"device_memory_exhausted"}),
+             "Semantic search unavailable: the graphics card has no memory left for the embedding model; using keyword search only. It works again when another program, such as a game, frees memory."),
+            ("queue_full", serde_json::Value::Null,
+             "Semantic search unavailable: the embedding model can't answer at the moment; using keyword search only."),
+        ] {
+            aft_engine::test_bridge::search_misc::semantic::with_lane_pause_clock(START, |clock| {
+                with_fake_synapse_refusing(clock.clone(), u64::MAX, move |_| {
+                    serde_json::json!({"code":code,"message":"embedding request refused","detail":{"class":"transient","details":details}})
+                }, |semantic, _requests| {
+                    let (_project, _storage, ctx, _model_free) = served_over_fake_synapse(semantic);
+                    let response = response_value(handle_semantic_search(
+                        &semantic_request("where remix panel mounted option switching handled", 5), &ctx,
+                    ));
+                    assert_eq!(response["lexical_only_fallback"], true, "{response}");
+                    let text = response["text"].as_str().unwrap();
+                    assert!(text.contains(expected), "{text}");
+                    assert!(!text.contains("embedding model is paused"), "{text}");
+                });
+            });
+        }
+    }
+
+    #[test]
     fn shape_compiling_query_falls_back_at_once_and_names_the_warm_up() {
         use aft_engine::test_bridge::search_misc::semantic::pause_test_support::*;
         aft_engine::test_bridge::search_misc::semantic::with_lane_pause_clock(START, |clock| {
@@ -12837,6 +12850,7 @@ mod tests {
             scan_deadline_reached: false,
             files_read_directly: 0,
             walk_bound: None,
+            file_kinds: Default::default(),
         };
         let text = format_grep_lexical_unavailable_text(
             "Semantic index is loading.",
@@ -14693,46 +14707,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "opt-in frozen-checkout ranking parse measurement"]
-    fn measurement_prose_identifier_frozen_checkout() {
-        let root = PathBuf::from(std::env::var_os("AFT_HOT_SPOT_CORPUS").expect("frozen corpus"));
-        let cpu = || {
-            let mut time = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            assert_eq!(
-                unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) },
-                0
-            );
-            time.tv_sec as f64 + time.tv_nsec as f64 / 1e9
-        };
-        for repeat in 0..3 {
-            let mut parser = crate::parser::FileParser::new();
-            let before = crate::parser::work_counters::tree_parses();
-            let cpu_started = cpu();
-            let started = std::time::Instant::now();
-            for (file, identifier) in [
-                ("crates/aft/src/views/semantic.rs", "SemanticPlane"),
-                ("crates/aft/src/fs_lock.rs", "LockGuard"),
-                ("crates/aft/src/context.rs", "AppContext"),
-                ("crates/aft/src/parser.rs", "FileParser"),
-                ("crates/aft/src/search_index.rs", "SearchIndex"),
-            ] {
-                assert!(identifier_has_code_reference(
-                    &root.join(file),
-                    identifier,
-                    &mut parser
-                ));
-            }
-            eprintln!("RANKING_PARSE_MEASUREMENT repeat={} files=5 tree_parses={} wall_ms={:.3} thread_cpu_ms={:.3}",
-                repeat, crate::parser::work_counters::tree_parses() - before,
-                started.elapsed().as_secs_f64() * 1000.0, (cpu() - cpu_started) * 1000.0);
-        }
-    }
-
     #[test]
     fn higher_scoring_file_summary_does_not_hide_lexical_winner_symbol() {
         let project = tempfile::tempdir().unwrap();
@@ -15989,38 +15963,6 @@ mod tests {
             Some("shown 3 of ≥4 results (cap) · narrow: offset, topK, path, includeTests")
         );
     }
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "opt-in lexical exactness allocation benchmark"]
-fn hot_path_lexical_exactness_work_counts() {
-    use crate::search_hot_path_measurements::measure;
-    let temp = tempfile::tempdir().unwrap();
-    let file = temp.path().join("distant.rs");
-    let tokens = vec!["common".to_string(), "rare".to_string()];
-    fs::write(
-        &file,
-        format!("common\n{}rare\n", "unrelated\n".repeat(1000)),
-    )
-    .unwrap();
-    assert_eq!(
-        measure("lexical_exactness/distant", || lexical_candidate_exactness(
-            &file,
-            "common rare",
-            &tokens
-        )),
-        (false, 0, None)
-    );
-    fs::write(&file, "common unrelated\n".repeat(1000)).unwrap();
-    assert_eq!(
-        measure("lexical_exactness/missing", || lexical_candidate_exactness(
-            &file,
-            "common rare",
-            &tokens
-        )),
-        (false, 0, None)
-    );
 }
 
 #[cfg(test)]

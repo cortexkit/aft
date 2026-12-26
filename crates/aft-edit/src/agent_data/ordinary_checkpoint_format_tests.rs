@@ -51,7 +51,8 @@ fn ordinary_checkpoint_matches_origin_main_format() {
         file["original_path"] = json!("/fixture/repo/file.bin");
         file["blob"] = json!("file_1_0_0.blob");
     }
-    let decoded = read_checkpoint_from_disk(&store, &dir, "compat-session", "ordinary").unwrap();
+    let decoded =
+        read_checkpoint_from_disk(&store, &dir, "compat-session", "ordinary", false).unwrap();
     assert!(decoded.imported_guards.is_empty());
     let file = decoded.file_contents.get(&path).unwrap();
     let kind = match file.kind {

@@ -190,6 +190,9 @@ pub struct ConfigureMaintenanceState {
     // Freeze retry eligibility across one full drain so a deferred unit cannot
     // become due again while other units run and monopolize the same drain.
     pub replay_retry_cutoff: Option<Instant>,
+    /// The root's data layer was told of the bind although the scan of saved
+    /// background commands still runs. Only a newly queued job tells it again.
+    pub root_bound_before_scan_ended: bool,
 }
 
 impl ConfigureMaintenanceState {
@@ -224,11 +227,38 @@ impl ConfigureMaintenanceState {
 
     #[doc(hidden)]
     pub fn absorb_enqueued(&mut self, ctx: &AppContext) {
+        let known = self.jobs.len();
         self.jobs.extend(
             ctx.drain_configure_maintenance()
                 .into_iter()
                 .map(ConfigureMaintenanceContinuation::new),
         );
+        if self.jobs.len() > known {
+            self.root_bound_before_scan_ended = false;
+        }
+    }
+
+    /// True when all that is left is the scan of the folders of saved
+    /// background commands: every bound session's own replay has run.
+    #[doc(hidden)]
+    pub fn only_scan_left(&self) -> bool {
+        !self.jobs.is_empty()
+            && self
+                .jobs
+                .iter()
+                .all(|continuation| continuation.stage == ConfigureMaintenanceStage::Status)
+    }
+
+    /// Order the jobs that only continue the folder scan behind the others. A
+    /// session that binds while a scan runs gets its own commands restored
+    /// first, however many batches that scan still needs.
+    #[doc(hidden)]
+    pub fn put_scans_last(&mut self) {
+        let (scans, others): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.jobs)
+            .into_iter()
+            .partition(|continuation| continuation.stage == ConfigureMaintenanceStage::Status);
+        self.jobs = others;
+        self.jobs.extend(scans);
     }
 
     /// True when the next unit to run starts a job or continues one past its

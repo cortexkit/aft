@@ -2,7 +2,7 @@
 //! open checkout holds these lists, so they have to stay small.
 
 use super::*;
-use aft_store::heap::heap_bytes_of;
+use aft_store::heap::{heap_bytes_of, HeapBytes as _, Seen};
 
 const FILES: usize = 300;
 /// Functions per file, each a chunk: one of a single line is not.
@@ -36,25 +36,40 @@ fn the_members_of_two_checkouts_share_names_and_stay_small() {
     for (dir, (checkout, plane)) in dirs.iter().zip(&bound) {
         let members = members_of(plane, checkout);
         assert_eq!(members.files.len(), FILES);
-        let chunks = members.set.as_ref().unwrap().len();
+        let chunks = members.count.unwrap();
         assert!(chunks >= CHUNKS * FILES, "{chunks} chunks");
-        assert!(members.partial.is_empty(), "every chunk has a vector");
-        // 48 bytes a file, and at most 8 a chunk.
-        let before = heap_bytes_of(&*members);
-        let most = 50 * FILES + 8 * chunks + 1000;
-        assert!(before <= most, "{before} bytes, over {most}");
+        assert!(
+            members.files.iter().all(SearchFile::embedded),
+            "every chunk has a vector"
+        );
+        // Where the blocks are, which is all that is not shared.
+        let own = members.heap_bytes(&mut Seen::new().leaving_out_process_shared());
+        assert!(own <= 24 * FILES.div_ceil(8) + 1000, "{own} bytes");
 
-        // What a search that leaves files out keeps, here most of them.
+        // A search that leaves files out keeps its members, here most of
+        // them, for every checkout together: at most 8 bytes a chunk.
         let left_out = dir.path().join("src/part_0");
         let view = checkout.view().unwrap();
         let kept = |path: &Path| !path.starts_with(&left_out);
         plane.search(&view, &query, 5, &kept).unwrap();
-        let after = heap_bytes_of(&*members_of(plane, checkout));
-        let most = before + FILES + 8 * chunks + 200;
-        assert!(
-            before < after && after <= most,
-            "{after} bytes, over {most}"
-        );
+        let after = members_of(plane, checkout);
+        assert!(Arc::ptr_eq(&members, &after));
+        let included = after
+            .files
+            .iter()
+            .map(|file| kept(&dir.path().join(native_path(&file.path).unwrap())))
+            .collect::<Vec<_>>();
+        let (prepared, now) = after
+            .prepared
+            .members(&after.files, included, |_| -> Result<_, DataError> {
+                panic!("the search's members were not kept")
+            })
+            .unwrap();
+        assert!(!now);
+        let bytes = heap_bytes_of(&prepared);
+        let most = FILES + 8 * chunks + 300;
+        assert!(bytes <= most, "{bytes} bytes, over {most}");
+        assert_eq!(prepared.set.len(), chunks / 10 * 9);
     }
     let [first, second] = bound
         .each_ref()
@@ -62,4 +77,7 @@ fn the_members_of_two_checkouts_share_names_and_stay_small() {
     for (a, b) in first.files.iter().zip(&second.files) {
         assert!(std::ptr::eq(&*a.path, &*b.path), "{:?}", a.path);
     }
+    // Two checkouts with the same files hold one list of them.
+    let (shared, blocks) = first.files.shared_blocks(&second.files);
+    assert_eq!(shared, blocks);
 }

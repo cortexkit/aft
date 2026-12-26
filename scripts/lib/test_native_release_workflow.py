@@ -730,7 +730,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
             job = suite["jobs"][f"e2e-{suffix}"]
             self.assertEqual(job["name"], name)
             self.assertNotIn("needs", job)
-            self.assertEqual(job["if"], "${{ github.event_name != 'pull_request' }}")
+            self.assertEqual(parser.landing_condition(job["if"]), "${{ github.event_name != 'pull_request' }}")
             self.assertNotIn("pack-binary", commands(job))
 
     def test_macos_landing_e2e_uses_debug_without_changing_publication(self):
@@ -1088,7 +1088,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         )
         required = {name for name in self.jobs if name.startswith(("build-", "e2e-", "sign-"))}
         # The rehearsal packs the notices that the installer ZIPs carry.
-        self.assertEqual(set(self.rehearsal["needs"]), required | {"installer-assets"})
+        self.assertEqual(set(self.rehearsal["needs"]), required | {"installer-assets", "step-from-release"})
         self.assertNotIn("gate", self.rehearsal["needs"])
         windows_jobs = {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"}
         self.assertTrue(windows_jobs <= required)

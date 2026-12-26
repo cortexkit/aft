@@ -55,6 +55,31 @@ jobs:
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
             cargo test --features test-hooks -p agent-file-tools --test sandbox_acceptance -- \
             stock_landlock_fallback --ignored --nocapture
+      - name: Read GitHub through a worker's broker without bubblewrap
+        if: steps.stock-bwrap.outputs.active == 'false'
+        shell: bash
+        env:
+          AFT_REQUIRE_LANDLOCK: '1'
+        run: |
+          for test in \
+            worker_gh_read_t8_first_bound_read_uses_broker_with_credentials_denied \
+            worker_gh_read_t11_cross_command_capability_file_and_socket_isolation; do
+            bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+              cargo test --features test-hooks -p agent-file-tools --test worker_jail -- \
+              "$test" --exact --nocapture
+          done
+      - name: Sign with an approved SSH key without bubblewrap
+        if: steps.stock-bwrap.outputs.active == 'false'
+        shell: bash
+        env:
+          AFT_TEST_REQUIRE_LANDLOCK: '1'
+        run: |
+          cargo build -p agent-file-tools --bin aft
+          log="$RUNNER_TEMP/known-servers-landlock.log"
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test -p aft-subc --lib -- known_servers_tests --include-ignored --test-threads=1 | tee "$log"
+          # One skipped or renamed test would leave a part of the proof out.
+          grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored;' "$log"
       - name: Permit user namespaces for the enforcing matrix
         if: steps.stock-bwrap.outputs.active == 'false'
         shell: bash
@@ -93,7 +118,7 @@ jobs:
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
             cargo test -p aft-subc --lib -- known_servers_tests --include-ignored --test-threads=1 | tee "$log"
           # One skipped or renamed test would leave a part of the proof out.
-          grep -Eq '^test result: ok\. 8 passed; 0 failed; 0 ignored;' "$log"
+          grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored;' "$log"
       - name: Run active bubblewrap launcher and shell regressions
         shell: bash
         run: |

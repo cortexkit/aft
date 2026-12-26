@@ -323,28 +323,28 @@ impl SemanticEmbeddingModel {
                     .map_err(|error| error.to_string())?,
             ))),
         };
-        let mut query_instruction = config.resolved_query_instruction().map(str::to_string);
-        let (max_batch_size, synapse_default_pin) = match &engine {
+        let (max_batch_size, synapse_default_pin, synapse_default_model) = match &engine {
             SemanticEmbeddingEngine::Synapse(client) => {
                 let client = client
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if config.model.is_empty() && config.query_instruction == "auto" {
-                    // Resolve the instruction from the discovered model without turning
-                    // default selection into an explicit model request.
-                    let discovered = SemanticBackendConfig {
-                        model: client.metadata().model.clone(),
-                        ..config.clone()
-                    };
-                    query_instruction = discovered.resolved_query_instruction().map(str::to_string);
-                }
                 (
                     client.metadata().recommended_rows,
                     config.model.is_empty().then(|| client.identity().clone()),
+                    config
+                        .model
+                        .is_empty()
+                        .then(|| client.metadata().model.clone()),
                 )
             }
-            _ => (max_batch_size, None),
+            _ => (max_batch_size, None, None),
         };
+        let query_instruction = SemanticBackendConfig::resolve_query_instruction(
+            config.backend,
+            synapse_default_model.as_deref().unwrap_or(&config.model),
+            &config.query_instruction,
+        )
+        .map(str::to_string);
 
         Ok(Self {
             backend: config.backend,
@@ -358,6 +358,7 @@ impl SemanticEmbeddingModel {
             dimension: None,
             engine,
             synapse_default_pin,
+            synapse_default_model,
             query_embedding_cache,
             query_flights: Arc::default(),
             local_query_last_ok_log: Arc::default(),
@@ -365,6 +366,53 @@ impl SemanticEmbeddingModel {
             query_instruction_logged: false,
             query_instruction_root: config.route_project_root.clone(),
         })
+    }
+
+    /// A handle that embeds queries with this model's backend, query cache and
+    /// in-flight queries, so a caller can let go of the mutex that holds this
+    /// model before the backend round trip. A query whose vector is cached
+    /// then never waits behind another query's round trip.
+    ///
+    /// The handle shares what must stay single: the query cache, the
+    /// texts being embedded, the local query worker (whose calls still take
+    /// turns) and the Synapse client (whose calls take turns on its mutex).
+    /// An HTTP backend's calls run side by side, each with its own budget.
+    /// What a query learns about the backend (its dimension) stays on the
+    /// handle until [`Self::adopt_query_dimension`] copies it back.
+    /// The handle keeps the instruction selected by the caller's current settings.
+    pub fn share_for_query(&mut self, instruction_setting: &str) -> Self {
+        // Keep the discovered model separate from the configured name so that
+        // auto instructions work without making Synapse's default an explicit model request.
+        let instruction = SemanticBackendConfig::resolve_query_instruction(
+            self.backend,
+            self.synapse_default_model.as_deref().unwrap_or(&self.model),
+            instruction_setting,
+        );
+        if self.query_instruction.as_deref() != instruction {
+            self.query_instruction = instruction.map(str::to_string);
+            self.query_instruction_logged = false;
+        }
+        self.log_query_instruction_once();
+        Self {
+            backend: self.backend,
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+            timeout_ms: self.timeout_ms,
+            max_batch_size: self.max_batch_size,
+            adaptive_build_batch_size: self.adaptive_build_batch_size,
+            successful_build_batches_at_size: self.successful_build_batches_at_size,
+            per_item_ema_ms: self.per_item_ema_ms,
+            dimension: self.dimension,
+            engine: self.engine.share(),
+            synapse_default_pin: self.synapse_default_pin.clone(),
+            synapse_default_model: self.synapse_default_model.clone(),
+            query_embedding_cache: Arc::clone(&self.query_embedding_cache),
+            query_flights: Arc::clone(&self.query_flights),
+            local_query_last_ok_log: Arc::clone(&self.local_query_last_ok_log),
+            query_instruction: self.query_instruction.clone(),
+            query_instruction_logged: true,
+            query_instruction_root: self.query_instruction_root.clone(),
+        }
     }
 }
 
@@ -664,9 +712,14 @@ mod tests {
                     |mut config, _| {
                         config.model = configured_name.into();
                         config.query_instruction = "auto".into();
-                        let model = SemanticEmbeddingModel::from_config_for_query(&config).unwrap();
+                        let mut model =
+                            SemanticEmbeddingModel::from_config_for_query(&config).unwrap();
                         assert_eq!(model.model, configured_name);
-                        model.query_instruction
+                        let original = model.query_instruction.clone();
+                        assert_eq!(model.share_for_query("off").query_instruction, None);
+                        let reselected = model.share_for_query("auto").query_instruction;
+                        assert_eq!(reselected, original);
+                        reselected
                     },
                 )
             };

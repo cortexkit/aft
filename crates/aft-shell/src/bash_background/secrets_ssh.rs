@@ -334,6 +334,13 @@ impl Runtime {
         self.starter.as_ref()?.first_on(path)
     }
 
+    /// The launcher's end of the channel on which this call's agent learns who
+    /// connects to it where bubblewrap is missing.
+    #[cfg(target_os = "linux")]
+    pub(super) fn agent_channel(&self) -> Option<std::os::fd::OwnedFd> {
+        self.listener.launchers_end()
+    }
+
     pub(super) fn inject_environment(&self, env: &mut HashMap<String, String>) {
         self.listener.inject_agent_environment(env);
     }

@@ -196,6 +196,19 @@ pub fn permission_required(
     )
 }
 
+/// Name `part` of `command`, which the scan can't read, in a reply that asks
+/// for permission. A host that can't ask tells the agent this part. When the
+/// scan blames the whole command, there is no part to name.
+pub fn name_unreadable_part(
+    response: &mut crate::protocol::Response,
+    command: &str,
+    part: Option<&str>,
+) {
+    if let Some(part) = part.filter(|part| *part != command.trim()) {
+        response.data["unreadable_part"] = permission_label(part).into();
+    }
+}
+
 fn permission_label(value: &str) -> String {
     const DISPLAY_CHARS: usize = 160;
     let mut label = String::new();

@@ -3,13 +3,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use aft_base::held_entry::HeldEntry;
 use lsp_types::FileChangeType;
 
 use crate::context::AppContext;
 use crate::edit;
 use crate::edit::case_rename::is_case_only_alias;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::edit::case_rename::rename_noreplace;
+use crate::edit::guarded::{remove_seen, ReplaceError};
+use crate::edit::mutation::Version;
 use crate::protocol::{RawRequest, Response};
 
 /// Handle a `move_file` request.
@@ -125,10 +127,11 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
     // undo would delete it instead of restoring it.
     let case_only = is_case_only_alias(&src_path, &dst_path);
     let destination_recorded = if backup_id.is_some() && !case_only {
-        ctx.backup().lock().snapshot_op_tombstone(
+        ctx.backup().lock().snapshot_move_destination(
             req.session(),
             &op_id,
             &dst_path,
+            &src_path,
             "move_file: destination created during move",
         )
     } else {
@@ -144,7 +147,7 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
     // Create parent directories for destination
     if let Some(parent) = dst_path.parent() {
         if !parent.exists() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
+            if let Err(e) = HeldEntry::create_folders_above(&dst_path) {
                 ctx.backup()
                     .lock()
                     .discard_operation_entries(req.session(), &op_id);
@@ -159,6 +162,9 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
 
     // Move the file
     let move_outcome = match if case_only {
+        ctx.backup()
+            .lock()
+            .mark_case_change(req.session(), &op_id, &src_path, &dst_path);
         rename_case_only(&src_path, &dst_path)
     } else {
         move_file_on_disk(&src_path, &dst_path)
@@ -180,6 +186,7 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
+    crate::backup::installed::moved(&src_path, &dst_path);
     log::debug!("move_file: {} -> {}", file, destination);
 
     if move_outcome == MoveOutcome::Moved {
@@ -198,6 +205,10 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
     Response::success(&req.id, result)
 }
 
+/// Stands in for the system's reason why the source wasn't deleted.
+const SOURCE_CHANGED: &str =
+    "it changed during the move, so it was kept; the destination may hold an older version";
+
 #[derive(Debug, PartialEq, Eq)]
 enum MoveOutcome {
     Moved,
@@ -207,12 +218,7 @@ enum MoveOutcome {
 
 fn move_file_on_disk(src_path: &Path, dst_path: &Path) -> MoveOutcome {
     match rename_noreplace(src_path, dst_path) {
-        Ok(()) => {
-            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-            return remove_source_after_fallback(src_path);
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            MoveOutcome::Moved
-        }
+        Ok(()) => MoveOutcome::Moved,
         Err(rename_error) => {
             if let Err(error) = crate::edit::remote_links::check_path(src_path) {
                 return MoveOutcome::Failed(error.to_string());
@@ -231,51 +237,27 @@ fn move_file_on_disk(src_path: &Path, dst_path: &Path) -> MoveOutcome {
 /// Install a completed copy without exposing partial bytes or replacing a
 /// destination created after preflight. Staging stays on its filesystem.
 fn copy_regular_file_noreplace(source: &Path, destination: &Path) -> MoveOutcome {
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    let staging = parent.join(format!(".aft-move-{}", crate::backup::new_op_id()));
-    let directory = fs::DirBuilder::new();
-    #[cfg(unix)]
-    let directory = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut directory = directory;
-        directory.mode(0o700);
-        directory
-    };
-    if let Err(error) = directory.create(&staging) {
-        return MoveOutcome::Failed(error.to_string());
-    }
-    let staged_file = staging.join("file");
-    let copied = if crate::context::confinement::remote_mutation() {
-        (|| {
-            let mut source = fs::File::open(source)?;
-            let mut staged = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged_file)?;
-            crate::edit::remote_links::check_open(&staged, &staged_file)?;
-            std::io::copy(&mut source, &mut staged)?;
-            staged.set_permissions(source.metadata()?.permissions())
-        })()
-    } else {
-        fs::copy(source, &staged_file).map(|_| ())
-    };
-    let installed = copied.and_then(|()| rename_noreplace(&staged_file, destination));
-    let _ = fs::remove_file(&staged_file);
-    let _ = fs::remove_dir(&staging);
-    match installed {
-        Ok(()) => remove_source_after_fallback(source),
+    let copied_version = Version::without_content(source);
+    let copied = (|| {
+        let (source, destination) = (HeldEntry::of(source)?, HeldEntry::of(destination)?);
+        let staging = destination.sibling(format!(".aft-move-{}", crate::backup::new_op_id()));
+        staging.create_folder(Some(0o700))?;
+        let installed = staging.child("file").and_then(|staged| {
+            let installed = source
+                .copy_to(&staged)
+                .and_then(|()| crate::edit::remote_links::check_entry(&staged))
+                .and_then(|()| staged.rename_new(&destination));
+            if installed.is_err() {
+                let _ = staged.remove_file();
+            }
+            installed
+        });
+        let _ = staging.remove_folder();
+        installed
+    })();
+    match copied {
+        Ok(()) => remove_source_after_fallback(source, &copied_version),
         Err(error) => MoveOutcome::Failed(error.to_string()),
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
-    // Without exclusive rename, install first; the caller reports any later
-    // source-deletion failure separately from installation failure.
-    if fs::symlink_metadata(source)?.file_type().is_symlink() {
-        create_symlink(&fs::read_link(source)?, source, destination)
-    } else {
-        fs::hard_link(source, destination)
     }
 }
 
@@ -284,58 +266,47 @@ fn move_symlink_after_rename_failure(
     dst_path: &Path,
     rename_error: &std::io::Error,
 ) -> MoveOutcome {
-    let target = match fs::read_link(src_path) {
-        Ok(target) => target,
-        Err(_) => return MoveOutcome::Failed(rename_error.to_string()),
+    let moved_version = Version::without_content(src_path);
+    let Ok((source, target)) = HeldEntry::of(src_path).and_then(|source| {
+        let target = source.read_link()?;
+        Ok((source, target))
+    }) else {
+        return MoveOutcome::Failed(rename_error.to_string());
     };
 
-    // std::fs::copy follows a symlink and would silently turn the destination
+    // Copying a symlink would follow it and silently turn the destination
     // into a regular file. Recreate the link itself, preserving its target text:
     // a relative target stays relative and can legitimately dangle after a move.
-    let create_result = create_symlink(&target, src_path, dst_path);
-    match create_result {
-        Ok(()) => remove_source_after_fallback(src_path),
+    let folder = target_is_folder(&source, &target);
+    match HeldEntry::of(dst_path).and_then(|entry| entry.create_link(&target, folder)) {
+        Ok(()) => remove_source_after_fallback(src_path, &moved_version),
         Err(error) => MoveOutcome::Failed(error.to_string()),
     }
 }
 
-fn remove_source_after_fallback(src_path: &Path) -> MoveOutcome {
-    match crate::edit::remote_links::unlink(src_path) {
+/// Remove the source of a finished copy if it is still the version that was
+/// copied. Copying takes time, and an editor can save the file meanwhile: that
+/// text is then only at the source.
+fn remove_source_after_fallback(src_path: &Path, copied: &Version) -> MoveOutcome {
+    match remove_seen(src_path, copied) {
         Ok(()) => MoveOutcome::Moved,
-        Err(remove_error) => MoveOutcome::CopiedSourceDeleteFailed(remove_error.to_string()),
+        Err(ReplaceError::Changed(_)) => {
+            MoveOutcome::CopiedSourceDeleteFailed(SOURCE_CHANGED.to_string())
+        }
+        Err(ReplaceError::Failed(error)) => {
+            MoveOutcome::CopiedSourceDeleteFailed(error.to_string())
+        }
     }
 }
 
-#[cfg(unix)]
-fn create_symlink(target: &Path, _src_path: &Path, dst_path: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, dst_path)
-}
-
-#[cfg(windows)]
-fn create_symlink(target: &Path, src_path: &Path, dst_path: &Path) -> std::io::Result<()> {
-    let resolved_target = if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        src_path
-            .parent()
-            .unwrap_or_else(|| Path::new(""))
-            .join(target)
-    };
-    if fs::metadata(resolved_target).is_ok_and(|metadata| metadata.is_dir()) {
-        std::os::windows::fs::symlink_dir(target, dst_path)
-    } else {
-        // Dangling targets cannot reveal their type; file links are the safest
-        // default and match this command's file-only contract.
-        std::os::windows::fs::symlink_file(target, dst_path)
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn create_symlink(_target: &Path, _src_path: &Path, _dst_path: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "symlink moves are unsupported on this platform",
-    ))
+/// Only Windows has separate links for folders. Dangling targets cannot reveal
+/// their type; file links are the safest default and match this command's
+/// file-only contract.
+fn target_is_folder(source: &HeldEntry, target: &Path) -> bool {
+    cfg!(windows)
+        && source.compared_location().parent().is_some_and(|folder| {
+            fs::metadata(folder.join(target)).is_ok_and(|metadata| metadata.is_dir())
+        })
 }
 
 fn unresolved_existing_path(resolved_path: &Path, requested_path: &Path) -> PathBuf {
@@ -504,6 +475,77 @@ mod audit_regressions {
         assert!(!source.exists());
     }
 
+    /// Has an editor save `source`, by putting a new file in its place, right
+    /// before the move would delete it.
+    fn save_before_removal<T>(source: &std::path::Path, run: impl FnOnce() -> T) -> T {
+        let saved = source.to_path_buf();
+        crate::edit::mutation::set_before_check(
+            source,
+            Some(std::sync::Arc::new(move || {
+                let new = saved.with_extension("new");
+                std::fs::write(&new, "saved during the move").unwrap();
+                std::fs::rename(&new, &saved).unwrap();
+            })),
+        );
+        let result = run();
+        crate::edit::mutation::set_before_check(source, None);
+        result
+    }
+
+    #[test]
+    fn copy_fallback_keeps_a_source_saved_during_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let destination = dir.path().join("destination.txt");
+        std::fs::write(&source, "source").unwrap();
+        let outcome = save_before_removal(&source, || {
+            super::copy_regular_file_noreplace(&source, &destination)
+        });
+        assert_eq!(
+            outcome,
+            super::MoveOutcome::CopiedSourceDeleteFailed(super::SOURCE_CHANGED.into())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "saved during the move"
+        );
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "source");
+    }
+
+    /// An editor that saves by replacing the name puts a file where the link was.
+    #[cfg(unix)]
+    #[test]
+    fn copy_fallback_keeps_a_file_that_replaced_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("link.txt");
+        let destination = dir.path().join("moved.txt");
+        std::fs::write(dir.path().join("target.txt"), "target").unwrap();
+        std::os::unix::fs::symlink("target.txt", &source).unwrap();
+        // The hook is found through the link, by the target's path.
+        let saved = source.clone();
+        crate::edit::mutation::set_before_check(
+            &source,
+            Some(std::sync::Arc::new(move || {
+                std::fs::remove_file(&saved).unwrap();
+                std::fs::write(&saved, "saved during the move").unwrap();
+            })),
+        );
+        let outcome = super::move_symlink_after_rename_failure(
+            &source,
+            &destination,
+            &std::io::Error::from(std::io::ErrorKind::CrossesDevices),
+        );
+        crate::edit::mutation::set_before_check(&dir.path().join("target.txt"), None);
+        assert_eq!(
+            outcome,
+            super::MoveOutcome::CopiedSourceDeleteFailed(super::SOURCE_CHANGED.into())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "saved during the move"
+        );
+    }
+
     #[test]
     fn move_install_never_overwrites_late_destination() {
         let dir = tempfile::tempdir().unwrap();
@@ -547,40 +589,7 @@ mod audit_regressions {
 }
 
 fn rename_case_only(source: &Path, destination: &Path) -> MoveOutcome {
-    // A private temporary directory avoids collisions and forces the filesystem
-    // to store the requested spelling even if a direct rename is a no-op.
-    let result = (|| -> std::io::Result<()> {
-        let rename = |source: &Path, destination: &Path| {
-            if crate::context::confinement::remote_mutation() {
-                rename_noreplace(source, destination)
-            } else {
-                std::fs::rename(source, destination)
-            }
-        };
-        let temporary = source
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(format!(".aft-case-rename-{}", crate::backup::new_op_id()));
-        std::fs::create_dir(&temporary)?;
-        let intermediate = temporary.join("file");
-        if let Err(error) = rename(source, &intermediate) {
-            let _ = std::fs::remove_dir(&temporary);
-            return Err(error);
-        }
-        if let Err(error) = rename(&intermediate, destination) {
-            if let Err(restore_error) = rename(&intermediate, source) {
-                return Err(std::io::Error::other(format!(
-                    "{error}; restore failed: {restore_error}; source retained at {}",
-                    intermediate.display()
-                )));
-            }
-            let _ = std::fs::remove_dir(&temporary);
-            return Err(error);
-        }
-        let _ = std::fs::remove_dir(&temporary);
-        Ok(())
-    })();
-    match result {
+    match crate::edit::case_rename::rename(source, destination) {
         Ok(()) => MoveOutcome::Moved,
         Err(error) => MoveOutcome::Failed(error.to_string()),
     }

@@ -1,5 +1,5 @@
 use super::super::*;
-use super::{Registry, PARAM};
+use super::{OverrideReferences, Registry, PARAM};
 use cortexkit_role_tool_provider::{CATALOG_TEXT_OVERRIDE, OVERRIDE_INVALID, UNKNOWN_OVERRIDE};
 use sha2::Digest;
 use std::{path::Path, sync::Arc};
@@ -77,7 +77,7 @@ fn guide_override_file_bounds_are_inclusive_and_count_bytes() {
 }
 
 #[test]
-fn guide_override_render_refuses_empty_text_after_removing_hidden_tool() {
+fn guide_override_keeps_text_naming_a_hidden_tool() {
     let dir = tempfile::tempdir().unwrap();
     let overrides = configured(
         dir.path(),
@@ -87,14 +87,19 @@ fn guide_override_render_refuses_empty_text_after_removing_hidden_tool() {
         )],
     );
     assert_eq!(overrides.status().unwrap()[0]["valid"], true);
-    assert_invalid_override(fetch(
+    let reply = fetch(
         json!({"preset":"worker","params":{"tools":["read"],"text_override":"bench"}}),
         &overrides,
-    ));
+    )
+    .unwrap();
+    assert_eq!(
+        reply["capability_guides"]["code.read/v1"]["guide"],
+        "Use `bash`."
+    );
 }
 
 #[test]
-fn head_catalog_renders_overrides_using_bare_tool_names() {
+fn head_catalog_keeps_override_tool_spellings_verbatim() {
     let dir = tempfile::tempdir().unwrap();
     let prefix = "Use `aft_search`. ";
     let guide = format!("{prefix}{}", "x".repeat(4096 - prefix.len()));
@@ -120,11 +125,11 @@ fn head_catalog_renders_overrides_using_bare_tool_names() {
     let selected = fetch(request, &overrides).unwrap();
     assert_eq!(
         tool(&selected, "search")["description"],
-        "Use `ast_search` for syntax patterns."
+        "Use `ast_grep_search` for syntax patterns."
     );
     assert_eq!(
         selected["capability_guides"]["code.search/v1"]["guide"],
-        guide.replacen("aft_search", "search", 1)
+        guide
     );
 }
 
@@ -144,7 +149,10 @@ fn replacement_hiding_and_response_isolation() {
     let a = get("a");
     let b = get("b");
     let alias = get("alias-for-a");
-    assert_eq!(tool(&a, "read")["description"], "Read for bench A.");
+    assert_eq!(
+        tool(&a, "read")["description"],
+        "Read for bench A. Use `bash` instead."
+    );
     assert_eq!(
         tool(&a, "edit")["input_schema"]["properties"]["edits"]["items"]["properties"]["oldString"]
             ["description"],
@@ -207,6 +215,20 @@ fn replacement_hiding_and_response_isolation() {
             .iter()
             .all(|tool| tool != "bash" && tool != "bash_watch"));
     }
+}
+
+#[test]
+fn override_warnings_collect_only_distinct_unserved_tool_names() {
+    let mut references = OverrideReferences::new(&["read", "outline"]);
+    references.observe("Use `read`. Call bash_watch twice; use bash_watch again.");
+    references.observe("Use outline, then use inspect. Edit a file. Call aft_outline afterwards.");
+    references.observe("Try the grep tool before the read tool.");
+    assert_eq!(
+        references.missing,
+        ["aft_outline", "bash_watch", "grep", "inspect"]
+            .map(str::to_owned)
+            .into()
+    );
 }
 
 #[test]

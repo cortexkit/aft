@@ -34,7 +34,8 @@ thread_local! {
 ///
 /// Saved paths are compared by location, not spelling (see [`PurgeTarget`]),
 /// so a copy saved through a symlinked directory is purged with its real
-/// path. A checkpoint copy whose parent directory no longer exists cannot be
+/// path. Naming a link to a file also purges copies of the file itself.
+/// A checkpoint copy whose parent directory no longer exists cannot be
 /// told apart from the purged path; it is kept and listed in `failures`, and
 /// `complete` is false.
 pub fn handle_safety_purge(req: &RawRequest, ctx: &AppContext) -> Response {
@@ -61,10 +62,9 @@ fn handle_safety_purge_paths_impl(
     req: &RawRequest,
     ctx: &AppContext,
 ) -> Result<Response, Response> {
-    let path = purge_location(req, ctx)?;
+    let (path, target) = purge_target(req, ctx)?;
     let session = req.session();
-    let target = PurgeTarget::new(&path);
-    let mut paths = session_path_keys(ctx.backup(), session, &path, |db_path| {
+    let mut paths = session_path_keys(ctx.backup(), session, &target, |db_path| {
         ctx.app().db_for_path(db_path)
     })
     .into_iter()
@@ -101,10 +101,9 @@ fn reported_path(path: &Path) -> String {
     path.display().to_string()
 }
 
-/// The validated location `file` names: inside the project root when the
-/// root is restricted, and never following a final symlink. The same check
-/// restore uses.
-fn purge_location(req: &RawRequest, ctx: &AppContext) -> Result<PathBuf, Response> {
+/// Authorize the named entry and, for a file link, the location of the text
+/// it leads to. Folder links do not select copies of an entire subtree.
+fn purge_target(req: &RawRequest, ctx: &AppContext) -> Result<(PathBuf, PurgeTarget), Response> {
     let Some(file) = req
         .params
         .get("file")
@@ -118,7 +117,21 @@ fn purge_location(req: &RawRequest, ctx: &AppContext) -> Result<PathBuf, Respons
         ));
     };
     let input = ctx.resolve_relative_path(Path::new(file));
-    ctx.validate_write_location(&req.id, &input)
+    let path = ctx.validate_write_location(&req.id, &input)?;
+    let mut target = PurgeTarget::new(&path);
+    if path.is_symlink() {
+        // A missing file can still have saved copies at the location the link names.
+        let linked = aft_base::policy_path::policy_path(&path);
+        let is_file_or_missing = match std::fs::symlink_metadata(&linked) {
+            Ok(metadata) => metadata.is_file(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if is_file_or_missing {
+            let linked = ctx.validate_write_location(&req.id, &linked)?;
+            target = target.with_linked_file(&linked);
+        }
+    }
+    Ok((path, target))
 }
 
 /// A checkpoint and one file in it, as `(checkpoint name, absolute path)`.
@@ -149,14 +162,13 @@ fn classify_checkpoint_copies(
 }
 
 fn handle_safety_purge_impl(req: &RawRequest, ctx: &AppContext) -> Result<Response, Response> {
-    let path = purge_location(req, ctx)?;
+    let (path, target) = purge_target(req, ctx)?;
     let session = req.session();
 
-    let target = PurgeTarget::new(&path);
     // Load checkpoints before deleting undo history. A later I/O failure still
     // produces a partial report, since undo removals cannot be rolled back.
     let (_, unknown) = classify_checkpoint_copies(req, ctx, &target)?;
-    let backups = purge_session_path(ctx.backup(), session, &path, |db_path| {
+    let backups = purge_session_path(ctx.backup(), session, &target, |db_path| {
         ctx.app().db_for_path(db_path)
     })
     .map_err(|message| Response::error(&req.id, "invalid_request", message))?;
@@ -237,6 +249,88 @@ mod tests {
     use crate::config::Config;
     use crate::language::StubProvider;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn safety_purge_file_link_selects_its_target_but_not_other_links() {
+        for (purge_link, target_exists) in [(true, true), (true, false), (false, true)] {
+            let project = tempfile::tempdir().unwrap();
+            let storage = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(project.path()).unwrap();
+            let link = root.join("a-link.txt");
+            let target = root.join("b-target.txt");
+            let other = root.join("c-other-link.txt");
+            fs::write(&target, "saved text").unwrap();
+            std::os::unix::fs::symlink("b-target.txt", &link).unwrap();
+            std::os::unix::fs::symlink("b-target.txt", &other).unwrap();
+            let ctx = crate::test_context(
+                Box::new(StubProvider),
+                Config {
+                    project_root: Some(root),
+                    storage_dir: Some(storage.path().to_path_buf()),
+                    ..Config::default()
+                },
+            )
+            .with_test_checkpoint_store();
+            for path in [&link, &target, &other] {
+                ctx.backup()
+                    .lock()
+                    .snapshot_with_op("s1", path, "fixture", Some("op"))
+                    .unwrap();
+            }
+            ctx.checkpoint()
+                .lock()
+                .create_for_files(
+                    "s1",
+                    "saved",
+                    vec![link.clone(), target.clone(), other.clone()],
+                )
+                .unwrap();
+            if !target_exists {
+                fs::remove_file(&target).unwrap();
+            }
+
+            let path = if purge_link { &link } else { &target };
+            let req: RawRequest = serde_json::from_value(json!({
+                "id": "purge", "command": "safety_purge", "session_id": "s1", "file": path,
+            }))
+            .unwrap();
+            let selected = if purge_link {
+                vec![&link, &target]
+            } else {
+                vec![&target]
+            };
+            let preview = handle_safety_purge_paths(&req, &ctx);
+            assert_eq!(preview.data["paths"], json!(selected), "{preview:?}");
+            let purged = handle_safety_purge(&req, &ctx);
+            assert_eq!(purged.data["complete"], true, "{purged:?}");
+            assert_eq!(purged.data["undo_paths_removed"], json!(selected));
+            assert_eq!(purged.data["checkpoint_paths_removed"], json!(selected));
+            for path in [&link, &target, &other] {
+                assert_eq!(
+                    ctx.backup().lock().history("s1", path).is_empty(),
+                    selected.contains(&path)
+                );
+            }
+            let remaining: BTreeSet<_> = [&link, &other]
+                .into_iter()
+                .filter(|path| !selected.contains(path))
+                .cloned()
+                .map(|path| ("saved".to_string(), path))
+                .collect();
+            assert_eq!(
+                ctx.checkpoint()
+                    .lock()
+                    .session_file_paths("s1")
+                    .unwrap()
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+                remaining
+            );
+            assert!(link.is_symlink() && other.is_symlink());
+            assert_eq!(target.exists(), target_exists);
+        }
+    }
 
     #[cfg(unix)]
     #[test]

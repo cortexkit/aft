@@ -706,6 +706,7 @@ struct FakeState {
     sandbox_requests: HashMap<String, Value>,
     #[cfg(unix)]
     sandbox_escape_always: bool,
+    sandbox_escape_partly_read: bool,
     report_refusal: Option<String>,
     /// An Approvals version that knows no Windows paths.
     unix_paths_only: bool,
@@ -943,6 +944,25 @@ impl FakeCingulate {
         state.calls.push((method.to_string(), params.clone()));
         match method {
             "consent.request" => {
+                // Approvals only accepts `partly_read` while it declares the
+                // capability, and never with `always_programs`.
+                if params["kind"] == json!("sandbox_escape")
+                    && params["sandbox_escape"].get("partly_read").is_some()
+                    && !state.sandbox_escape_partly_read
+                {
+                    return Err(fake_refusal(
+                        "elicitation_invalid_request",
+                        "sandbox_escape has unknown member partly_read",
+                    ));
+                }
+                if params["sandbox_escape"]["partly_read"] == json!(true)
+                    && params["sandbox_escape"].get("always_programs").is_some()
+                {
+                    return Err(fake_refusal(
+                        "elicitation_invalid_request",
+                        "sandbox_escape always_programs cannot be combined with partly_read",
+                    ));
+                }
                 let filed_path = params["paths"][0]
                     .as_str()
                     .or_else(|| params["sandbox_escape"]["cwd"].as_str());
@@ -1070,6 +1090,11 @@ impl ConsentTransport for SharedFake {
     #[cfg(unix)]
     fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
         let advertised = self.0.state.lock().unwrap().sandbox_escape_always;
+        Box::pin(async move { advertised })
+    }
+
+    fn sandbox_escape_partly_read(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        let advertised = self.0.state.lock().unwrap().sandbox_escape_partly_read;
         Box::pin(async move { advertised })
     }
 

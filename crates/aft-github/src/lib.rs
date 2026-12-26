@@ -1,5 +1,12 @@
 //! GitHub read and shim implementations shared by the engine and shell.
 
+#[cfg(test)]
+use aft_base::test_allocations;
+
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: test_allocations::CountingAllocator = test_allocations::CountingAllocator;
+
 pub mod gh_shim;
 pub mod gh_shim_relay;
 #[doc(hidden)]

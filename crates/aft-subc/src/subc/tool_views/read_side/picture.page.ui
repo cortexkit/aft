@@ -1,0 +1,9 @@
+<CardHeader title={title}$SUBTITLE />
+
+{failure != null ? <ToolText text={failure} tone="danger" />
+ : ended != null ? <ToolText text={ended} tone={warn ? "danger" : "muted"} />
+ : null}
+
+{kind == "picture" && Count(view.media ?? []) > 0
+ ? Each(view.media ?? [], "picture", <Picture media={picture.id} />)
+ : (view.output ?? "") != "" ? <CodeBlock codeString={view.output} /> : null}

@@ -110,6 +110,10 @@ pub trait RerankBackend: Send + Sync {
     /// learn it while it is being built, off the search path; until it is
     /// built no backend is installed, which counts as reranking off.
     fn fingerprint(&self) -> RerankFingerprint;
+    /// Whether the installed pin was refused. This must not do I/O.
+    fn needs_rebuild(&self) -> bool {
+        false
+    }
     fn max_batch(&self) -> usize;
     /// One score per doc, same order; must return by `deadline` or Err(Timeout).
     fn score(

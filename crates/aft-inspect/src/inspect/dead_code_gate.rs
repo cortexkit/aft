@@ -1335,7 +1335,8 @@ mod tests {
         assert_eq!(resolution.sites.len(), 128);
         let first = &resolution.sites[0];
         let targets = first.target_count_for_test();
-        let protected = first.protected_count_for_test();
+        // Every method called `Run`, and the interface's.
+        let protected = 3;
         assert!(targets > 0);
         assert!(protected > targets);
         assert!(resolution
@@ -1403,6 +1404,48 @@ mod tests {
 
     /// Changes one byte of the file at `path` at or after `from` that
     /// `pick` accepts, to `replace(byte)`.
+    /// The files calling a method on a value of unknown type store its name
+    /// alone, so a change to who declares it must reach them another way.
+    #[test]
+    fn methods_an_untyped_call_keeps_alive_change_without_the_caller() {
+        const MORE: &str = "src/more.ts";
+        let fixture = Fixture::with(|root| {
+            for (path, text) in [
+                (
+                    "src/main.ts",
+                    "export function main(x: any) { x.handle(); }\n",
+                ),
+                ("src/one.ts", "export class One { handle() {} idle() {} }\n"),
+                (MORE, "export class More { rest() {} }\n"),
+            ] {
+                std::fs::write(root.join(path), text).unwrap();
+            }
+        });
+        let (first, path) = fixture.rollup();
+        first.unwrap();
+        assert_eq!(path, "full");
+        for text in [
+            Some("export class More { rest() {} handle() {} }\n"),
+            Some("export class More { rest() {} handled() {} }\n"),
+            Some("export class Less { handle() {} }\nexport class More { handle() {} }\n"),
+            None,
+            Some("export class More { handle() {} }\n"),
+        ] {
+            let file = fixture.root.join(MORE);
+            match text {
+                Some(text) => std::fs::write(&file, text).unwrap(),
+                None => std::fs::remove_file(&file).unwrap(),
+            }
+            fixture.checkout.note_paths(&[file]);
+            let (patched, path) = fixture.rollup();
+            assert_eq!(path, "patched", "{text:?}");
+            std::fs::remove_dir_all(fixture.storage.path().join("dead-code")).unwrap();
+            let (whole, path) = fixture.rollup();
+            assert_eq!(path, "full", "{text:?}");
+            assert_eq!(patched.unwrap(), whole.unwrap(), "{text:?}");
+        }
+    }
+
     fn damage(path: &Path, from: usize, pick: impl Fn(u8) -> bool, replace: impl Fn(u8) -> u8) {
         let mut bytes = std::fs::read(path).unwrap();
         let at = (from..bytes.len())

@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aft_store::checkout::{PathKind, PathRecord};
@@ -46,6 +46,39 @@ pub(crate) fn text_view(ctx: &(impl IndexHost + ?Sized)) -> TextView {
         return TextView::Unavailable;
     }
     ctx.text_view()
+}
+
+/// A grep pattern with the trigram query that finds its candidate files. The
+/// query is the same for every checkout, so one request plans it once however
+/// many views it reads, and not at all when it reads none.
+#[doc(hidden)]
+pub struct CandidatePlan<'p> {
+    pattern: &'p CompiledPattern,
+    query: OnceLock<Query>,
+}
+
+impl<'p> CandidatePlan<'p> {
+    #[doc(hidden)]
+    pub fn new(pattern: &'p CompiledPattern) -> Self {
+        Self {
+            pattern,
+            query: OnceLock::new(),
+        }
+    }
+
+    fn query(&self) -> &Query {
+        self.query.get_or_init(|| {
+            #[cfg(any(test, feature = "test-support"))]
+            test_hooks::note_plan();
+            // A pattern the planner cannot parse still has candidates: every
+            // file in scope, which the search reads and checks.
+            plan_pattern(
+                &self.pattern.raw_pattern_for_trigrams(),
+                self.pattern.case_insensitive(),
+            )
+            .unwrap_or(Query::All)
+        })
+    }
 }
 
 /// One search root inside a view's checkout, and the checkout's files under
@@ -160,13 +193,18 @@ impl ViewScope {
     /// When the view's text plane cannot be read.
     #[doc(hidden)]
     pub fn candidates(&self, pattern: &CompiledPattern) -> Result<SearchIndexSnapshot, DataError> {
-        // A pattern the planner cannot parse still has candidates: every
-        // file in scope, which the search reads and checks.
-        let query = plan_pattern(
-            &pattern.raw_pattern_for_trigrams(),
-            pattern.case_insensitive(),
-        )
-        .unwrap_or(Query::All);
+        self.candidates_for(&CandidatePlan::new(pattern))
+    }
+
+    /// [`Self::candidates`] with a plan the request shares between views.
+    ///
+    /// # Errors
+    ///
+    /// When the view's text plane cannot be read.
+    pub(crate) fn candidates_for(
+        &self,
+        plan: &CandidatePlan<'_>,
+    ) -> Result<SearchIndexSnapshot, DataError> {
         let state = self.view.state();
         // A root that names one file searches it alone: the planner is
         // asked about the file's folder, and only the file is kept.
@@ -188,7 +226,7 @@ impl ViewScope {
         };
         let files = self
             .view
-            .text_candidates(&query, scope)?
+            .text_candidates(plan.query(), scope)?
             .into_iter()
             .filter(|path| in_scope(&self.relative, path))
             .filter(|path| admits_data_path(self.close_cortexkit_data, self.view.root(), path))
@@ -409,11 +447,22 @@ pub mod test_hooks {
     thread_local! {
         static TODAY_ONLY: Cell<bool> = const { Cell::new(false) };
         static ANSWERS: Cell<usize> = const { Cell::new(0) };
+        static PLANS: Cell<usize> = const { Cell::new(0) };
     }
 
     #[doc(hidden)]
     pub fn today_only() -> bool {
         TODAY_ONLY.with(Cell::get)
+    }
+
+    /// How many candidate queries this thread planned since the last call.
+    #[doc(hidden)]
+    pub fn take_plans() -> usize {
+        PLANS.with(|plans| plans.replace(0))
+    }
+
+    pub(super) fn note_plan() {
+        PLANS.with(|plans| plans.set(plans.get() + 1));
     }
 
     pub(super) fn note_answer() {

@@ -18,6 +18,7 @@ import { compareSemver, isNpmAvailable, repairRootScopedStorageFile } from "@cor
 import type { PluginInput } from "@opencode-ai/plugin";
 
 import { log, warn } from "../../logger.js";
+import { FUTURE_SKEW_TOLERANCE_MS, savedAgeMs } from "../../shared/saved-age.js";
 import { preparePackageUpdate, resolveInstallContext, runNpmInstallSafe } from "./cache.js";
 import { extractChannel } from "./channel.js";
 import {
@@ -68,6 +69,9 @@ type CheckSlotTestHooks = {
 };
 
 const DEFAULT_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+// npm can't resume a download that ran out of time: each new attempt fetches all
+// of it again. On a connection that slow, trying every hour would only use it up.
+const WAIT_AFTER_TIMED_OUT_INSTALL_MS = 24 * 60 * 60 * 1000; // 1 day
 const CHECK_LOCK_STALE_MS = 60 * 60 * 1000; // 1 hour
 const DEFAULT_INIT_DELAY_MS = 5_000;
 // v0.27 commit 11 deferral: the legacy `last-update-check.json` file is read at
@@ -95,11 +99,11 @@ const TIMESTAMP_FILENAME = "last-update-check.json";
  *     `session.created`.
  *
  * Multi-project coordination is now handled by an on-disk timestamp at
- * `<storageDir>/opencode/last-update-check.json`. Every plugin instance reads
- * the timestamp before checking; if it's within `checkIntervalMs` of
- * now, the check is skipped. The first instance to claim the slot
- * writes the timestamp atomically (temp + rename) so concurrent
- * instances don't all hit npm.
+ * `<storageDir>/opencode/last-update-check.json` plus a lock file held for
+ * the whole check. While one instance holds the lock, others skip. After a
+ * check that reached npm, that instance writes the timestamp atomically
+ * (temp + rename) so later instances skip within `checkIntervalMs`; a check
+ * that could not reach npm saves no timestamp and never suppresses retries.
  *
  * The returned event hook is preserved as a no-op so existing tests
  * that pass synthetic events keep working — the hook itself never
@@ -271,7 +275,6 @@ function claimCheckSlot(
         return null;
       }
 
-      writeCheckTimestamp(file);
       return lock;
     } catch (err) {
       lock.release();
@@ -441,19 +444,58 @@ function releaseCheckLock(lockPath: string, owner: CheckLockOwner): void {
 function hasRecentCheckTimestamp(file: string, intervalMs: number): boolean {
   if (!existsSync(file)) return false;
   try {
-    const raw = JSON.parse(readFileSync(file, "utf-8")) as { lastCheckedMs?: unknown };
-    const last = typeof raw.lastCheckedMs === "number" ? raw.lastCheckedMs : 0;
-    return Number.isFinite(last) && Date.now() - last < intervalMs;
+    const raw = JSON.parse(readFileSync(file, "utf-8")) as {
+      lastCheckedMs?: unknown;
+      waitUntilMs?: unknown;
+    };
+    const now = Date.now();
+    if (typeof raw.waitUntilMs === "number" && Number.isFinite(raw.waitUntilMs)) {
+      // waitUntilMs is a deadline saved as now + 24h after a timed-out install.
+      // One farther ahead than that was written on a clock way in the future.
+      const remainingMs = raw.waitUntilMs - now;
+      if (
+        remainingMs > 0 &&
+        remainingMs <= WAIT_AFTER_TIMED_OUT_INSTALL_MS + FUTURE_SKEW_TOLERANCE_MS
+      ) {
+        return true;
+      }
+    }
+    if (typeof raw.lastCheckedMs !== "number") return false;
+    const ageMs = savedAgeMs(raw.lastCheckedMs, now);
+    return ageMs !== null && ageMs < intervalMs;
   } catch {
-    // Corrupt timestamp file — overwrite it after the lock is acquired.
+    // Corrupt timestamp file — overwrite it after a check that reaches npm.
     return false;
   }
 }
 
-function writeCheckTimestamp(file: string): void {
+function writeCheckTimestamp(file: string, waitUntilMs?: number): void {
   const tmp = `${file}.tmp.${process.pid}`;
-  writeFileSync(tmp, JSON.stringify({ lastCheckedMs: Date.now() }), "utf-8");
+  writeFileSync(tmp, JSON.stringify({ lastCheckedMs: Date.now(), waitUntilMs }), "utf-8");
   renameSync(tmp, file);
+}
+
+/** Call while holding the check lock: the timestamp file has one writer at a time. */
+function recordReachedServerCheck(storageDir: string | null): void {
+  if (!storageDir) return;
+  try {
+    writeCheckTimestamp(repairRootScopedStorageFile(storageDir, "opencode", TIMESTAMP_FILENAME));
+  } catch (err) {
+    warn(`[auto-update-checker] Could not record update check time: ${String(err)}`);
+  }
+}
+
+/** Call while holding the check lock: the timestamp file has one writer at a time. */
+function waitAfterTimedOutInstall(storageDir: string | null): void {
+  if (!storageDir) return;
+  try {
+    writeCheckTimestamp(
+      repairRootScopedStorageFile(storageDir, "opencode", TIMESTAMP_FILENAME),
+      Date.now() + WAIT_AFTER_TIMED_OUT_INSTALL_MS,
+    );
+  } catch (err) {
+    warn(`[auto-update-checker] Could not postpone the next update check: ${String(err)}`);
+  }
 }
 
 /**
@@ -546,6 +588,10 @@ async function runBackgroundUpdateCheck(
     return;
   }
 
+  // Save the time only after a check that reached npm. Offline startups then
+  // retry on the next start instead of counting as checked for an hour.
+  recordReachedServerCheck(options.storageDir);
+
   // Compare as semver, prerelease included. An installed version at or above
   // the channel's dist-tag (a fresh release before the tag moves, or a
   // prerelease build) is current: offering the tagged version would be a
@@ -631,12 +677,15 @@ async function runBackgroundUpdateCheck(
     return;
   }
 
+  if (installResult.timedOut) waitAfterTimedOutInstall(options.storageDir);
   showToast(
     ctx,
     `AFT ${latestVersion}`,
-    `v${latestVersion} available, but auto-update failed to install it. Check logs or retry manually.`,
+    installResult.timedOut
+      ? `v${latestVersion} is available, but npm did not finish installing it within 15 minutes. AFT tries again in a day. To update now, run \`npx @cortexkit/aft doctor --fix\`.`
+      : `v${latestVersion} available, but auto-update failed to install it. Check logs or retry manually.`,
     "error",
-    8000,
+    installResult.timedOut ? 10000 : 8000,
   );
   const failureDetail = installResult.reason ? `: ${installResult.reason}` : "";
   const stderrDetail = installResult.stderrTail

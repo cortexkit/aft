@@ -77,11 +77,12 @@ class MergeQueueWorkflowTests(unittest.TestCase):
             job = jobs[job_id]
             self.assertEqual(job["name"], name)
             self.assertEqual(job["uses"], f"./.github/workflows/{file}")
-            self.assertNotIn("if", job)
+            # A skipped caller would report none of its jobs' names, so it always runs.
+            self.assertEqual(job["if"], "${{ !cancelled() }}")
             called = workflow_gates.parse_workflow(str(ROOT / ".github/workflows" / file))
             self.assertIn("workflow_call", called["on"])
             for nested_id, nested in called["jobs"].items():
-                condition = nested.get("if", "")
+                condition = workflow_gates.landing_condition(nested.get("if", ""))
                 if nested_id == "unit-linux-storm-profile-probe":
                     self.assertEqual(job_id, "unit")
                     self.assertEqual(condition, "${{ inputs.storm_profile_probe && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
@@ -120,9 +121,9 @@ class MergeQueueWorkflowTests(unittest.TestCase):
 
     def test_search_quality_prs_validate_descriptors_without_builds_or_corpora(self) -> None:
         jobs = self.workflow["jobs"]
-        self.assertEqual(jobs["search-quality-binary"].get("if"), "${{ github.event_name != 'pull_request' }}")
+        self.assertEqual(workflow_gates.landing_condition(jobs["search-quality-binary"]["if"]), "${{ github.event_name != 'pull_request' }}")
         gate = jobs["search-quality-gate"]
-        self.assertEqual(gate["if"], "${{ !cancelled() }}")
+        self.assertEqual(workflow_gates.landing_condition(gate["if"]), "${{ !cancelled() }}")
         descriptor = next(step for step in gate["steps"] if step.get("name") == "Validate PR search-quality descriptor")
         self.assertEqual(descriptor["if"], "${{ github.event_name == 'pull_request' }}")
         self.assertIn("--base", descriptor["run"])
@@ -154,7 +155,7 @@ class MergeQueueWorkflowTests(unittest.TestCase):
 
     def test_search_gate_pins_queue_base_head_and_explicit_descriptor(self) -> None:
         gate = self.workflow["jobs"]["search-quality-gate"]
-        self.assertEqual(gate["if"], "${{ !cancelled() }}")
+        self.assertEqual(workflow_gates.landing_condition(gate["if"]), "${{ !cancelled() }}")
         step = next(
             step for step in gate["steps"]
             if step.get("name") == "Evaluate committed search-quality reference"

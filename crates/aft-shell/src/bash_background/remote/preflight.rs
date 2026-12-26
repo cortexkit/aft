@@ -1,9 +1,9 @@
 use super::{
-    append_environment_disclosure, checkout::Workspace, exec, runon_cd_refusal,
-    runon_write_refusal, worker_shell, BgTask, BgTaskRegistry, DeferredDbWrites, Platform,
-    RemoteRequestError, RunRequest,
+    append_environment_disclosure, checkout::Workspace, exec, runon_cd_refusal, runon_new_files,
+    worker_shell, BgTask, BgTaskRegistry, DeferredDbWrites, Platform, RemoteRequestError,
+    RunRequest,
 };
-use crate::bash_background::WorkdirFolderRefresh;
+use crate::bash_background::{persistence::NewServerFile, WorkdirFolderRefresh};
 use aft_base::dir_identity::DirIdentity;
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -31,6 +31,7 @@ impl RequestBuilder {
         published: &[(PathBuf, DirIdentity)],
         refresh: Option<WorkdirFolderRefresh>,
         timings: &mut exec::LaunchTimings,
+        new_files: &mut Vec<NewServerFile>,
     ) -> Request {
         let workspace = match Workspace::resolve(&self.root, &self.workdir) {
             Ok(workspace) => workspace,
@@ -38,7 +39,7 @@ impl RequestBuilder {
         };
         let published = if self.explicit_runon { published } else { &[] };
         if workspace.admits(published) {
-            return Request::Ready(self.finish(workspace, timings));
+            return Request::Ready(self.finish(workspace, timings, new_files));
         }
         if let Some(refresh) = refresh.filter(|_| self.explicit_runon) {
             // Only the miss waits for the registry. Hand it to the remote worker
@@ -54,7 +55,14 @@ impl RequestBuilder {
         }
     }
 
-    fn finish(self, workspace: Workspace, timings: &mut exec::LaunchTimings) -> RequestResult {
+    /// Build the request, and name the new files its command writes on the
+    /// build server in `new_files`.
+    fn finish(
+        self,
+        workspace: Workspace,
+        timings: &mut exec::LaunchTimings,
+        new_files: &mut Vec<NewServerFile>,
+    ) -> RequestResult {
         let request = workspace.build_request(
             &self.workdir,
             &self.command,
@@ -70,9 +78,8 @@ impl RequestBuilder {
             {
                 return Err(RemoteRequestError::CdOutsideCheckout(message));
             }
-            if let Some(message) = runon_write_refusal(&self.command, &request) {
-                return Err(RemoteRequestError::EditsCheckout(message));
-            }
+            *new_files = runon_new_files(&self.command, &request)
+                .map_err(RemoteRequestError::EditsCheckout)?;
         }
         Ok(worker_shell::remote_request(
             request,
@@ -90,7 +97,7 @@ impl PendingRequest {
     pub(super) async fn resolve(
         self,
         mut timings: exec::LaunchTimings,
-    ) -> Result<(RequestResult, exec::LaunchTimings), String> {
+    ) -> Result<(RequestResult, exec::LaunchTimings, Vec<NewServerFile>), String> {
         tokio::task::spawn_blocking(move || {
             timings.enter("project_folders_refresh");
             let fresh = (self.refresh.0)();
@@ -98,10 +105,11 @@ impl PendingRequest {
             // Either checkout could have changed while the registry answered.
             let workspace = Workspace::resolve(&self.builder.root, &self.builder.workdir)
                 .and_then(|workspace| workspace.require_approval(&self.builder.workdir, &fresh));
+            let mut new_files = Vec::new();
             let request = workspace
                 .map_err(RemoteRequestError::Build)
-                .and_then(|workspace| self.builder.finish(workspace, &mut timings));
-            (request, timings)
+                .and_then(|workspace| self.builder.finish(workspace, &mut timings, &mut new_files));
+            (request, timings, new_files)
         })
         .await
         .map_err(|error| error.to_string())
@@ -113,6 +121,7 @@ pub(super) fn persist(
     task: &BgTask,
     stripped: Option<Vec<String>>,
     request: Option<&mut RequestResult>,
+    new_files: Vec<NewServerFile>,
 ) -> Result<(), String> {
     let mut db = DeferredDbWrites::new(registry, task);
     let mut state = task.state.lock().map_err(|_| "task lock poisoned")?;
@@ -123,6 +132,9 @@ pub(super) fn persist(
     // Preflight checks all requested sibling paths, but Windows runners cannot mount them.
     if let Some(Ok(request)) = request {
         task.set_remote_completion_environment(&mut state.metadata, &request.env);
+        if let Some(remote) = state.metadata.remote.as_mut() {
+            remote.capture_notes.new_files = new_files;
+        }
         if request.platform == Some(Platform::Windows) {
             state.metadata.omitted_windows_siblings = std::mem::take(&mut request.siblings);
         }

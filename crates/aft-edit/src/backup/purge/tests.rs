@@ -1,4 +1,5 @@
 use super::*;
+use crate::backup::BackupSkippedReason;
 use crate::db::backups::BackupStackSummary;
 use crate::harness::Harness;
 use std::fs;
@@ -90,9 +91,9 @@ fn final_directory_symlink_purge_selects_only_the_link_entry() {
     live.lock().snapshot(S1, &target_file, "edit").unwrap();
     live.lock().snapshot(S1, &link, "delete").unwrap();
 
-    let selected = session_path_keys(&live, S1, &link, |_| Some(Arc::clone(&fx.db)));
-    assert_eq!(selected, vec![backup_key_for_path(&link)]);
     let target = PurgeTarget::new(&link);
+    let selected = session_path_keys(&live, S1, &target, |_| Some(Arc::clone(&fx.db)));
+    assert_eq!(selected, vec![backup_key_for_path(&link)]);
     assert_eq!(
         target.classify(&link.join("secret.txt"), false),
         SavedPathMatch::Unrelated
@@ -234,6 +235,47 @@ fn session_narrows_a_path_purge() {
     let remaining = fx.db_stacks();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].session_id, S2);
+}
+
+/// The record of changes without a backup goes with the history it belongs to.
+#[test]
+fn purge_forgets_changes_without_a_backup() {
+    let fx = Fixture::new();
+    let path = fx.file("one.txt", "1");
+    let other = fx.file("two.txt", "2");
+    let live = parking_lot::Mutex::new(fx.store());
+    for session in [S1, S2] {
+        let mut store = live.lock();
+        edit(&mut store, session, &path, "1a");
+        for skipped in [&path, &other] {
+            store.record_skipped_without_snapshot(
+                session,
+                skipped,
+                "skipped",
+                BackupSkippedReason::TooLarge,
+            );
+        }
+        store.record_post_mutation_states();
+    }
+    let left = |session| {
+        let skips = fx.store().skips(session);
+        skips.into_iter().map(|skip| skip.path).collect::<Vec<_>>()
+    };
+    let (path, other) = (backup_key_for_path(&path), backup_key_for_path(&other));
+    assert_eq!(left(S1), [path.clone(), other.clone()]);
+
+    let purge = |path: Option<&Path>| {
+        purge_backups(
+            &fx.request(path, Some(S1), false),
+            Some(Arc::clone(&fx.db)),
+            &[&live],
+        )
+    };
+    purge(Some(&path));
+    assert_eq!(left(S1), [other.clone()]);
+    purge(None);
+    assert!(left(S1).is_empty());
+    assert_eq!(left(S2), [path, other]);
 }
 
 #[test]
@@ -455,7 +497,7 @@ fn session_path_purge_removes_only_the_calling_sessions_stacks() {
     edit(&mut live.lock(), S1, &nearby, "o1");
     edit(&mut live.lock(), S2, &secret, "token=3");
 
-    let report = purge_session_path(&live, S1, &secret, |_| None).unwrap();
+    let report = purge_session_path(&live, S1, &PurgeTarget::new(&secret), |_| None).unwrap();
 
     assert!(report.is_complete(), "{:?}", report.failures);
     assert_eq!(report.removed.stacks, 1);
@@ -496,7 +538,8 @@ fn session_path_purge_of_a_store_without_storage_forgets_memory_stacks() {
     edit(&mut live.lock(), S1, &outside, "y1");
     edit(&mut live.lock(), S2, &inside, "x2");
 
-    let report = purge_session_path(&live, S1, &fx.project.path().join("a"), |_| None).unwrap();
+    let target = PurgeTarget::new(&fx.project.path().join("a"));
+    let report = purge_session_path(&live, S1, &target, |_| None).unwrap();
 
     assert_eq!(report.removed.stacks, 1);
     assert_eq!(report.removed.entries, 1);

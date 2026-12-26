@@ -411,12 +411,22 @@ async fn a_silent_list_read_ends_inside_the_callers_budget() {
 
 #[tokio::test]
 async fn a_changed_catalog_entry_is_described_and_read_again() {
+    follows_the_catalog_entry(false).await;
+}
+
+#[tokio::test]
+async fn an_older_daemons_whole_list_is_followed_the_same_way() {
+    follows_the_catalog_entry(true).await;
+}
+
+async fn follows_the_catalog_entry(whole_lists_only: bool) {
     let provider = Provider::new(json!({"capabilities":[]}), recorded_list());
     let module = |version: &str| json!([{"module_id":PLEXUS_MODULE_ID,"module_version":version,"state":"running","roles":[],"control_ops":[]}]);
     let catalog = Arc::new(Mutex::new((1, module("1"))));
     let describes = Arc::new(AtomicUsize::new(0));
     let mut script = provider.script();
     script.catalog = Some(Arc::clone(&catalog));
+    script.whole_lists_only = whole_lists_only;
     let answer = script.reply.take().unwrap();
     let counted = Arc::clone(&describes);
     script.reply = Some(Arc::new(move |body, scope| {
@@ -475,6 +485,15 @@ async fn a_changed_catalog_entry_is_described_and_read_again() {
     }
     assert_eq!(describes.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.lists_read(), 1);
+    // Every change of any module leads to a request, so it must be a small one.
+    let asked = fixture.daemon.log.lock().unwrap().catalog_lists.clone();
+    assert!(asked.len() >= 3, "{asked:?}");
+    assert!(
+        asked
+            .iter()
+            .all(|body| body["module_id"] == PLEXUS_MODULE_ID),
+        "{asked:?}"
+    );
 }
 
 #[tokio::test]

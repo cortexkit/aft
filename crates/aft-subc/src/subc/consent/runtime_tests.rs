@@ -69,6 +69,18 @@ struct Seen {
 }
 
 impl Seen {
+    /// How many connections carried a request about a card. AFT asks on others
+    /// what the vault can do.
+    #[cfg(unix)]
+    fn card_connections(&self) -> usize {
+        let numbers: std::collections::BTreeSet<_> = self
+            .calls
+            .iter()
+            .map(|(connection, _)| connection)
+            .collect();
+        numbers.len()
+    }
+
     fn count(&self, method: &str) -> usize {
         self.calls.iter().filter(|(_, name)| name == method).count()
     }
@@ -204,6 +216,9 @@ impl Connection {
             let reply = if body["op"] == "route.open" {
                 routes += 1;
                 json!({"op":"route.open","route_channel":routes,"route_epoch":1})
+            } else if body["op"] == "catalog.list" {
+                // AFT asks what Cingulate can do. This one offers nothing extra.
+                aft_base::subc_fake::catalog_reply(&body, 1, &json!([]))
             } else {
                 let method = body["method"].as_str().unwrap();
                 let number = {
@@ -555,7 +570,7 @@ fn route_of(root: &Path) -> aft_engine::local_secret::approval::ConsentRoute {
 
 #[cfg(unix)]
 fn declined(program: crate::local_secret::refusal::Program) -> String {
-    crate::local_secret::refusal::Refusal::SecretNotApproved { program }.render()
+    crate::local_secret::refusal::Refusal::SecretDeclined { program }.render()
 }
 
 /// Six bash calls in one AFT, one after another. Each one's client is a process of
@@ -595,7 +610,7 @@ fn six_ssh_commands_in_a_row_each_get_their_own_answer() {
         .load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(signs, 5);
     // A login that waited for a dead connection would have opened another one.
-    assert_eq!(installed.daemon.seen.lock().unwrap().served, 1);
+    assert_eq!(installed.daemon.seen.lock().unwrap().card_connections(), 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -646,5 +661,79 @@ fn six_git_commands_in_a_row_each_get_their_own_answer() {
         let allowed = number - usize::from(number >= 3);
         assert_eq!(logins.0.load(Ordering::SeqCst), allowed, "{number}");
     }
-    assert_eq!(installed.daemon.seen.lock().unwrap().served, 1);
+    assert_eq!(installed.daemon.seen.lock().unwrap().card_connections(), 1);
+}
+
+/// Every everyday card and every sandbox escape asks what Cingulate can do.
+/// Only Unix offers to always allow a sandbox escape.
+#[cfg(unix)]
+#[tokio::test]
+async fn cingulates_capabilities_are_read_without_the_whole_module_list() {
+    let entry = |id: &str| {
+        json!({"module_id":id, "state":"running", "roles":[], "control_ops":[], "capabilities":{
+            "provides":[presence::CAPABILITY, sandbox_escape::ALWAYS_CAPABILITY], "requires":[]}})
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("connection.json");
+    let modules = vec![entry("other"), entry(CINGULATE_MODULE_ID)];
+    let daemon = aft_base::subc_fake::ListDaemon::start(&path, modules).await;
+    let consumer = subc_client_rs::SubcConsumer::connect(&path, Default::default())
+        .await
+        .unwrap();
+    let transport = Arc::new(SubcConsentTransport::new(path));
+    *transport.consumer.lock().await = Some(Arc::new(consumer));
+    let consent = SharedSubcConsent(transport);
+    for older_daemon in [false, true] {
+        if older_daemon {
+            daemon.ignore_the_named_module();
+        }
+        assert!(consent.supports_card_presence(UNARY_TIMEOUT).await);
+        assert!(consent.sandbox_escape_always().await);
+        let asked = daemon.requests();
+        assert!(!asked.is_empty());
+        assert!(
+            asked
+                .iter()
+                .all(|module| module.as_deref() == Some(CINGULATE_MODULE_ID)),
+            "{asked:?}"
+        );
+    }
+
+    // Another module's capability doesn't count.
+    daemon.publish(vec![entry("other")]);
+    assert!(!consent.supports_card_presence(UNARY_TIMEOUT).await);
+}
+
+#[tokio::test]
+async fn partly_read_capability_is_read_from_cingulates_live_entry() {
+    let entry = |id: &str, provides: Vec<&str>| {
+        json!({"module_id":id, "state":"running", "roles":[], "control_ops":[], "capabilities":{
+            "provides": provides, "requires":[]}})
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("connection.json");
+    let modules = vec![
+        entry("other", vec![sandbox_escape::PARTLY_READ_CAPABILITY]),
+        entry(
+            CINGULATE_MODULE_ID,
+            vec![sandbox_escape::PARTLY_READ_CAPABILITY],
+        ),
+    ];
+    let daemon = aft_base::subc_fake::ListDaemon::start(&path, modules).await;
+    let consumer = subc_client_rs::SubcConsumer::connect(&path, Default::default())
+        .await
+        .unwrap();
+    let transport = Arc::new(SubcConsentTransport::new(path));
+    *transport.consumer.lock().await = Some(Arc::new(consumer));
+    let consent = SharedSubcConsent(transport);
+    assert!(consent.sandbox_escape_partly_read().await);
+
+    // An entry without the capability doesn't enable it, nor another module's.
+    daemon.publish(vec![entry(CINGULATE_MODULE_ID, vec![])]);
+    assert!(!consent.sandbox_escape_partly_read().await);
+    daemon.publish(vec![entry(
+        "other",
+        vec![sandbox_escape::PARTLY_READ_CAPABILITY],
+    )]);
+    assert!(!consent.sandbox_escape_partly_read().await);
 }

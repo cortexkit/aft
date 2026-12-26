@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
+import { log } from "./active-logger.js";
 import { BridgeTransportUnavailableError, type VersionMismatchCallback } from "./bridge.js";
 import type { BridgeToolCallRuntime } from "./pool.js";
 import { canonicalizeProjectRoot } from "./project-identity.js";
 import type {
   AftProjectTransport,
   AftTransportPool,
+  EditRegistration,
   ToolCallArguments,
   ToolCallOptions,
   ToolCallResult,
@@ -17,6 +20,8 @@ const RELEASE_LOCATION: unique symbol = Symbol.for(
   "@cortexkit/aft-bridge/location-release/v1",
 ) as never;
 const OWNER_LOCK = "process-global-owner";
+/** How long a closing Location's goodbye to its engine may stay unanswered. */
+const RELEASE_REGISTRATION_TIMEOUT_MS = 5_000;
 
 type TransportMode = "standalone" | "subc";
 type PoolFactory = (options: AftTransportFactoryOptions) => Promise<AftTransportPool>;
@@ -79,6 +84,7 @@ type LifecycleGlobal = typeof globalThis & {
 };
 
 interface ReleasableLocationPool extends AftTransportPool {
+  captureEditRegistration(hashline: boolean): EditRegistration | undefined;
   [RELEASE_LOCATION](): Promise<void>;
 }
 
@@ -131,6 +137,7 @@ class LocationBridgeLease implements ReleasableLocationPool {
   private released = false;
   private releasePromise: Promise<void> | null = null;
   private readonly lifecycleUnsubscribes = new Set<() => void>();
+  private registration: EditRegistration | undefined;
 
   constructor(
     readonly directory: string,
@@ -198,6 +205,29 @@ class LocationBridgeLease implements ReleasableLocationPool {
     this.pool.setConfigureOverride(key, value);
   }
 
+  get editRegistration(): EditRegistration | undefined {
+    return this.registration;
+  }
+
+  captureEditRegistration(hashline: boolean): EditRegistration | undefined {
+    assertLive(this.released);
+    const format: EditRegistration["format"] = hashline ? "hashline" : "standard";
+    if (this.registration && this.registration.format !== format) {
+      throw new Error(
+        `This project is already registered with the ${this.registration.format} edit format, so it cannot also register the ${format} one; close and reopen it to change the format`,
+      );
+    }
+    if (this.mode === "subc") {
+      // This Location has the client to itself, so the client's one setting
+      // for all its calls is already this Location's own.
+      if (!this.registration) this.pool.setConfigureOverride("edit_slot_survives", hashline);
+      this.registration ??= Object.freeze({ lease: randomUUID(), format });
+      return undefined;
+    }
+    this.registration ??= Object.freeze({ lease: randomUUID(), format });
+    return this.registration;
+  }
+
   reconfigure(projectRoot: string, overrides: Record<string, unknown>): Promise<void> {
     assertLive(this.released);
     return this.pool.reconfigure(projectRoot, overrides);
@@ -233,6 +263,33 @@ class LocationBridgeLease implements ReleasableLocationPool {
     this.releasePromise = this.releaseOwner();
     return this.releasePromise;
   }
+}
+
+/**
+ * Tell a project's running engine that a Location closed, so its sessions can
+ * be used by a Location with another edit format. The engine reads requests in
+ * order, so nothing waits for the answer: a later Location's calls arrive
+ * after this one. A process that has not started a call yet knows no sessions.
+ */
+function releaseEditRegistration(
+  pool: AftTransportPool,
+  directory: string,
+  registration: EditRegistration | undefined,
+): void {
+  if (!registration) return;
+  const bridge = pool.getActiveBridgeForRoot(directory);
+  if (!bridge || bridge.getStartupState?.() === "not_started") return;
+  void bridge
+    .send(
+      "release_edit_registration",
+      { lease: registration.lease },
+      { transportTimeoutMs: RELEASE_REGISTRATION_TIMEOUT_MS, keepBridgeOnTimeout: true },
+    )
+    .catch((err: unknown) => {
+      log(
+        `edit registration of ${directory} was not released: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
 }
 
 /**
@@ -279,6 +336,9 @@ export async function acquireBridge(
             projectConfigLoader: (projectRoot) => ({
               ...(configuredLoader?.(projectRoot) ?? {}),
               ...(configByRoot.get(canonicalizeProjectRoot(projectRoot)) ?? {}),
+              // Each Location registers its own edit tool and says so on its
+              // requests; the process start belongs to none of them.
+              edit_registration_per_request: true,
             }),
             // The most recently acquired live Location answers. With none live
             // the last lease is being released and the pool is shutting down,
@@ -318,7 +378,10 @@ export async function acquireBridge(
                 current.referencesByRoot.delete(directory);
                 current.configByRoot.delete(directory);
               }
-              if (current.references > 0) return;
+              if (current.references > 0) {
+                releaseEditRegistration(current.pool, directory, lease.editRegistration);
+                return;
+              }
               lifecycleState().standalone = null;
               await current.pool.shutdown();
             }),
@@ -330,6 +393,25 @@ export async function acquireBridge(
       return lease;
     });
   });
+}
+
+/**
+ * Record which `edit` tool a Location registered with its host. The answer
+ * stays the same until the Location is released; asking for the other one
+ * throws. Returns what the Location's requests must carry, or undefined when
+ * its transport adds the setting to every call itself. A pool that is not a
+ * Location lease takes it as its pool-wide setting.
+ */
+export function captureEditRegistration(
+  pool: Pick<AftTransportPool, "setConfigureOverride">,
+  hashline: boolean,
+): EditRegistration | undefined {
+  const lease = pool as Partial<ReleasableLocationPool>;
+  if (typeof lease.captureEditRegistration === "function") {
+    return lease.captureEditRegistration(hashline);
+  }
+  pool.setConfigureOverride("edit_slot_survives", hashline);
+  return undefined;
 }
 
 /** Release one Location lease. Non-lifecycle pools retain shutdown compatibility. */

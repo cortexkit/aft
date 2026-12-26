@@ -157,11 +157,11 @@ impl Fill {
                 .is_ok_and(|cache| cache.generation() == self.generation)
     }
 
-    /// Whether the checkout holds a published call graph.
+    /// Whether the checkout holds published content records.
     fn published(&self) -> bool {
         self.checkout
             .upgrade()
-            .is_some_and(|checkout| checkout.checkout().status().callgraph_published)
+            .is_some_and(|checkout| checkout.checkout().status().records_published)
     }
 
     fn run(self) {

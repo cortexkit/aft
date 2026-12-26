@@ -274,6 +274,35 @@ fn sandbox_escape_list_covers_only_the_bound_project_and_current_saved_worktrees
     card(&launch(&from_newer, &other));
 }
 
+/// A saved program starts without a card, so nothing that AFT can't work out
+/// may start that way: the person decides on the card.
+#[test]
+fn sandbox_escape_list_leaves_unknown_folders_and_credential_settings_to_the_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    fs::write(project.join("setup.sh"), "").unwrap();
+    let ctx = context(&project, &dir.path().join("storage"));
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let _reader = gate.start_for_test();
+    gate.drain_for_test();
+    grant(&ctx, &project, &[], &["seq"]);
+    let covered = request("seq 2");
+    assert_header(&output(&ctx, &covered, &launch(&covered, &ctx)));
+    for command in [
+        "source ./setup.sh; seq 2",
+        "SSL_CERT_FILE=company.pem seq 2",
+        "env SSL_CERT_FILE=company.pem seq 2",
+        "KUBECONFIG=dev.yaml seq 2",
+    ] {
+        card(&launch(&request(command), &ctx));
+    }
+    let mut setting = request("seq 2");
+    setting.params["params"]["env"]["SSL_CERT_FILE"] = json!("company.pem");
+    card(&launch(&setting, &ctx));
+}
+
 #[test]
 fn sandbox_escape_list_requires_a_drained_reader_and_ignores_disallowed_launches() {
     let dir = tempfile::tempdir().unwrap();

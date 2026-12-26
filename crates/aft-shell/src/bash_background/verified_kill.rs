@@ -30,6 +30,9 @@ pub(super) const WINDOWS_KILL_UNCONFIRMED: &str = "killed; Windows did not confi
 #[cfg(unix)]
 pub(super) const KILL_WITHHELD_NOTE: &str = "AFT could not confirm the kill: the command's processes could no longer be identified after SIGTERM, so SIGKILL was not sent.";
 
+#[cfg(unix)]
+const OUTSIDE_GROUP_NOTE_START: &str = "The kill reached only the command's original process group";
+
 /// Reply note naming recorded processes that a group signal did not reach.
 #[cfg(unix)]
 pub(super) fn outside_group_note(count: usize) -> String {
@@ -39,8 +42,16 @@ pub(super) fn outside_group_note(count: usize) -> String {
         format!("{count} processes")
     };
     format!(
-        "The kill reached only the command's original process group; AFT still sees {processes} it recorded for this command running outside that group."
+        "{OUTSIDE_GROUP_NOTE_START}; AFT still sees {processes} it recorded for this command running outside that group."
     )
+}
+
+/// A group signal's coverage note, dropped if it is the one about processes
+/// outside the group. It was written before a macOS kill ended those one by one;
+/// the check after that says whether any are still running.
+#[cfg(target_os = "macos")]
+pub(super) fn without_outside_group_note(note: Option<String>) -> Option<String> {
+    note.filter(|note| !note.starts_with(OUTSIDE_GROUP_NOTE_START))
 }
 
 /// Join a kill's coverage note to any warning about saving its state.
@@ -112,7 +123,9 @@ impl GroupEvidence {
     /// claim an exit the command made on its own.
     #[cfg(unix)]
     pub(super) fn leader_running(&self) -> bool {
-        self.identities.iter().any(|identity| {
+        self.owned_leader.is_some_and(|pid| {
+            i32::try_from(pid) == Ok(self.pgid) && super::super::process::child_running(pid)
+        }) || self.identities.iter().any(|identity| {
             i32::try_from(identity.pid) == Ok(self.pgid)
                 && super::super::process::is_running_in_group(identity, self.pgid)
                 && !super::super::process::has_exited(identity.pid)
@@ -667,6 +680,12 @@ impl BgTaskRegistry {
                     metadata.pgid
                 };
                 let group_gone = settle_killed_process_group(&metadata.task_id, pgid);
+                // The command is no longer this AFT's child, so nothing that
+                // left its group can be proven to be its own, and none was sought.
+                #[cfg(target_os = "macos")]
+                {
+                    metadata.timeout_cleanup = Some(kill::CLEANUP_UNCHECKED);
+                }
                 if metadata.mode == BgMode::Pty && !group_gone {
                     let reason =
                         note.unwrap_or_else(|| restart_fate_unknown_reason(metadata, paths));
@@ -1007,11 +1026,17 @@ pub(super) fn polling_as_kill() -> bool {
 /// without the task's state lock (listing a group can be slow): the leader is
 /// still running then, so it proves the group, and the members listed then
 /// prove it after the leader is gone. The caller re-checks the leader under
-/// the lock before the hangup.
+/// the lock before the hangup. `leader_unreaped` says that the leader is a child
+/// of this process whose exit nobody has seen. That proves it also where the
+/// system hides it from `/proc`, as it can hide the sandbox launcher.
 #[cfg(unix)]
-pub(super) fn pty_evidence_before_hangup(metadata: &PersistedTask) -> Option<GroupEvidence> {
+pub(super) fn pty_evidence_before_hangup(
+    metadata: &PersistedTask,
+    leader_unreaped: bool,
+) -> Option<GroupEvidence> {
     let pgid = metadata.pgid?;
-    let mut evidence = GroupEvidence::for_task(metadata, pgid, None);
+    let leader = metadata.child_pid.filter(|_| leader_unreaped);
+    let mut evidence = GroupEvidence::for_task(metadata, pgid, leader);
     evidence.remember_members();
     Some(evidence)
 }
@@ -1137,10 +1162,20 @@ pub(super) fn finished_group_is_still_the_tasks(metadata: &PersistedTask, pgid: 
 /// members, why they could not be listed, or both when the listing was
 /// incomplete. An empty list is stored only for a clean check, so `[]` always
 /// means the group was seen to be empty.
+///
+/// Returns whether the record now says something else than before. The first
+/// check always does: a record nobody checked has neither a list nor a reason.
 pub(super) fn record_group_check(
     metadata: &mut PersistedTask,
     check: &Result<GroupListing, LiveDescendantsUnavailable>,
-) {
+) -> bool {
+    let before = (
+        metadata.live_descendants.take(),
+        metadata.live_descendants_omitted,
+        metadata.live_descendants_unavailable,
+        metadata.group_member_identities.clone(),
+        metadata.group_member_identities_truncated,
+    );
     match check {
         Ok(listing) => {
             let found_any = !listing.members.is_empty() || listing.omitted > 0;
@@ -1164,6 +1199,19 @@ pub(super) fn record_group_check(
             metadata.live_descendants_unavailable = Some(*reason);
         }
     }
+    // An identity is compared as a process: a corrected system clock shifts
+    // the start time read for a process that is still the recorded one.
+    let same_identities = before.3.len() == metadata.group_member_identities.len()
+        && before
+            .3
+            .iter()
+            .zip(&metadata.group_member_identities)
+            .all(|(old, new)| old.same_process(new));
+    before.0 != metadata.live_descendants
+        || before.1 != metadata.live_descendants_omitted
+        || before.2 != metadata.live_descendants_unavailable
+        || !same_identities
+        || before.4 != metadata.group_member_identities_truncated
 }
 
 pub(in crate::bash_background) fn log_bash_kill(

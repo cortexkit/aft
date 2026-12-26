@@ -6,7 +6,7 @@
       "open": { "value": "credentials", "line": "Workers' commands can't read passwords or keys" },
       "balanced": { "value": "standard", "line": "Workers' commands also can't touch CortexKit's data or start-up files" },
       "careful": { "value": "standard", "line": "Workers' commands also can't touch CortexKit's data or start-up files" },
-      "locked": { "value": "strict", "line": "Workers' commands write only inside the project" }
+      "locked": { "value": "strict", "line": "Workers' commands write only in the project and other allowed locations" }
     }
   },
   "/properties/sandbox/properties/profile/properties/head": {
@@ -16,7 +16,7 @@
       "open": { "value": "off", "line": "Main agents' commands run without a sandbox" },
       "balanced": { "value": "credentials", "line": "Main agents' commands can't read passwords or keys" },
       "careful": { "value": "credentials", "line": "Main agents' commands can't read passwords or keys" },
-      "locked": { "value": "strict", "line": "Main agents' commands write only inside the project" }
+      "locked": { "value": "strict", "line": "Main agents' commands write only in the project and other allowed locations" }
     }
   },
   "/properties/sandbox/properties/escape": {

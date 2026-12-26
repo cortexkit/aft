@@ -101,7 +101,10 @@ fn compress_mypy(output: &str) -> CompressionResult {
                     previous_error_file = Some(file.to_string());
                 }
                 "note" => {
-                    if previous_error_file.as_deref() == Some(file) {
+                    // A note stands alone when `reveal_type` asked for it.
+                    if previous_error_file.as_deref() == Some(file)
+                        || trimmed.contains("note: Revealed type")
+                    {
                         by_file
                             .entry(file.to_string())
                             .or_default()
@@ -246,6 +249,16 @@ mod tests {
         assert!(compressed.contains("src/a.py:10: note: Expected int"));
         assert!(!compressed.contains("Standalone note"));
         assert!(!compressed.contains("Use `Type[X]`"));
+    }
+
+    #[test]
+    fn keeps_the_answers_of_reveal_type() {
+        // `mypy a.py b.py` of mypy 1.19.1.
+        let output = "a.py:2: note: Revealed type is \"builtins.int\"\nb.py:3: note: Revealed type is \"builtins.str\"\nSuccess: no issues found in 2 source files\n";
+        assert_eq!(
+            compress_mypy(output),
+            "a.py:2: note: Revealed type is \"builtins.int\"\n\nb.py:3: note: Revealed type is \"builtins.str\"\n\nSuccess: no issues found in 2 source files"
+        );
     }
 
     #[test]

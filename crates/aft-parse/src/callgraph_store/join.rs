@@ -1128,12 +1128,17 @@ impl ParseBlob {
         })
     }
 
+    /// This file's references as `path` in the checkout of `facts`, and the
+    /// binding of each module path they name. With `cached`, the references
+    /// take their dependencies from that earlier binding, and the module
+    /// paths it covers are not bound again.
     fn bind_with_dependencies(
         &self,
         path: &str,
         facts: &FactPaths<'_>,
         cached: Option<&BTreeMap<u32, BTreeSet<String>>>,
-    ) -> Result<super::FileExtract, ManifestJoinError> {
+    ) -> Result<(super::FileExtract, HashMap<String, super::ModuleBinding>), ManifestJoinError>
+    {
         let data = self.file_data(path)?;
         // A node id names the file, the scoped name, and which symbol of that
         // name it is (overloads share one). It leaves out the AST position, so
@@ -1158,15 +1163,15 @@ impl ParseBlob {
             .collect::<Vec<_>>();
         let abs = facts.root.join(path);
         let mut raw_refs = Vec::new();
-        // A module path's dependencies are computed once per file and reused
-        // by every reference that names it (imports also produce re-export
+        // A module path is bound once per file, and the binding is reused by
+        // every reference that names it (imports also produce re-export
         // rows). The result is a function of the file, the module path and
         // the checkout, and every read the computation makes is recorded for
         // this file the first time, so a reuse records nothing new. Each
         // computation keeps its own memo: a memo shared between module paths
         // returns cached targets without the candidate paths the dependency
         // set lists.
-        let mut module_dependencies = HashMap::new();
+        let mut module_bindings = HashMap::new();
         for (position, (raw, reference_key)) in
             self.refs.iter().zip(self.reference_keys()).enumerate()
         {
@@ -1187,9 +1192,12 @@ impl ParseBlob {
                 .into_iter()
                 .collect()
             } else if let Some(module) = &raw.module_path {
-                module_dependencies
+                module_bindings
                     .entry(module.clone())
-                    .or_insert_with(|| super::module_dependencies(facts.root, &abs, module, facts))
+                    .or_insert_with(|| {
+                        super::ModuleBinding::resolve(facts.root, path, data.lang, module, facts)
+                    })
+                    .candidates
                     .clone()
             } else {
                 BTreeSet::new()
@@ -1236,13 +1244,14 @@ impl ParseBlob {
                 dependencies,
             });
         }
-        Ok(super::FileExtract {
+        let extract = super::FileExtract {
             rel_path: path.to_string(),
             lang: data.lang,
             data,
             nodes,
             raw_refs,
-        })
+        };
+        Ok((extract, module_bindings))
     }
 }
 
@@ -2252,45 +2261,42 @@ impl ProjectFacts for ViewBindingFacts<'_> {
 /// Binds one file's parse against its checkout's path facts. Returns the
 /// file's resolver surface, and its binding: which paths each reference's
 /// binding probed, and the paths and configuration fields binding consulted.
-/// With `cache`, reference dependencies come from that earlier binding of the
-/// same parse instead of being recorded again.
 pub fn bind_file(
     rel: &str,
     blob: &ParseBlob,
     facts: &ViewBindingFacts<'_>,
-    cache: Option<&ViewBindingDependencies>,
 ) -> Result<(super::DbFileIndex, ViewBindingDependencies), ManifestJoinError> {
     let root = Path::new("/");
     let paths = FactPaths { root, facts };
     facts.take();
     facts.take_config();
     facts.take_answers();
-    let extract = blob.bind_with_dependencies(rel, &paths, cache.map(|cache| &cache.references))?;
-    let mut file_index = super::DbFileIndex::from_extract(root, &extract, &paths);
+    let (extract, module_bindings) = blob.bind_with_dependencies(rel, &paths, None)?;
+    let mut file_index = super::DbFileIndex::from_extract(root, &extract, &module_bindings, &paths);
     file_index.rust_scopes = blob.rust_scopes.clone();
-    let mut binding = cache.cloned().unwrap_or_default();
-    binding.surface = Some(ViewFileSurface::capture(&blob.language, &file_index));
-    if cache.is_none() {
-        binding.references = blob
-            .refs
-            .iter()
-            .zip(&extract.raw_refs)
-            .enumerate()
-            .map(|(position, (_, bound))| {
-                (
-                    u32::try_from(position).expect("reference vector fits u32"),
-                    bound.dependencies.clone(),
-                )
-            })
-            .collect();
-        binding.binding_probes = facts.take();
-        binding.binding_facts = facts.take_config();
-        binding.binding_answers = facts.take_answers();
-        binding.dependencies = binding.references.values().flatten().cloned().collect();
-        binding
-            .dependencies
-            .extend(binding.binding_probes.iter().cloned());
-    }
+    let mut binding = ViewBindingDependencies {
+        surface: Some(ViewFileSurface::capture(&blob.language, &file_index)),
+        ..ViewBindingDependencies::default()
+    };
+    binding.references = blob
+        .refs
+        .iter()
+        .zip(&extract.raw_refs)
+        .enumerate()
+        .map(|(position, (_, bound))| {
+            (
+                u32::try_from(position).expect("reference vector fits u32"),
+                bound.dependencies.clone(),
+            )
+        })
+        .collect();
+    binding.binding_probes = facts.take();
+    binding.binding_facts = facts.take_config();
+    binding.binding_answers = facts.take_answers();
+    binding.dependencies = binding.references.values().flatten().cloned().collect();
+    binding
+        .dependencies
+        .extend(binding.binding_probes.iter().cloned());
     Ok((file_index, binding))
 }
 
@@ -2323,7 +2329,7 @@ pub fn resolve_file(
         .cloned()
         .collect();
     facts.take_answers();
-    let extract = blob.bind_with_dependencies(caller, &paths, Some(&binding.references))?;
+    let (extract, _) = blob.bind_with_dependencies(caller, &paths, Some(&binding.references))?;
     binding.resolution_answers = facts.take_answers();
     let mut caller_work = blob
         .refs

@@ -344,7 +344,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(examples.len(), 32);
-        let pin = crate::subc::tool_views::SHIPPED.keys().next().unwrap();
+        let pin = crate::subc::tool_views::legacy_pins().next().unwrap();
         for example in examples {
             let schema = if example["schema"] == "bash" {
                 bash_schema()

@@ -5,10 +5,9 @@ use aft_base::{
     task_watch_lines,
 };
 use aft_engine::{
-    bash_background, blocking_wait, context, db, executor, hashline, inspect, lifecycle_census,
-    lsp, memory, memory_census, parser, persisted_format, project_content, root_cache,
-    root_identity, semantic_admission, semantic_index, standing_roots, status_push, synapse_embed,
-    watcher_filter,
+    bash_background, blocking_wait, context, db, executor, inspect, lifecycle_census, lsp, memory,
+    memory_census, parser, persisted_format, project_content, root_cache, root_identity,
+    semantic_admission, semantic_index, standing_roots, status_push, synapse_embed, watcher_filter,
 };
 use aft_subc::testing::git_test_support;
 use aft_tools::{

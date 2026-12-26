@@ -117,6 +117,19 @@ describe("host tool names on every bridge request", () => {
     expect(toolCalls[0]).not.toHaveProperty("hostToolNames");
   });
 
+  test("a project's edit registration goes with its tool calls and shell commands", async () => {
+    _resetSubagentCacheForTest();
+    const { ctx, sends, toolCalls } = harness(undefined);
+    const registration = { lease: "project-a", format: "hashline" } as const;
+    ctx.editRegistration = registration;
+    await callBridge(ctx, runtime("ses_edit"), "bash", { command: "cat a.ts" });
+    await callBridge(ctx, runtime("ses_edit"), "bash_status", { task_id: "t" });
+    await callToolCall(ctx, runtime("ses_edit"), "read", { filePath: "a.ts" });
+    expect(sends[0]).toMatchObject({ session_id: "ses_edit", edit_registration: registration });
+    expect(sends[1]).not.toHaveProperty("edit_registration");
+    expect(toolCalls[0]?.editRegistration).toEqual(registration);
+  });
+
   test("a runon tool_call with a down module returns a safe typed refusal", async () => {
     _resetSubagentCacheForTest();
     const { ctx } = harness(

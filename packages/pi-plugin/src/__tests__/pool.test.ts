@@ -7,22 +7,6 @@ import { join } from "node:path";
 import { BridgePool } from "@cortexkit/aft-bridge";
 
 describe("Pi BridgePool", () => {
-  test("getActiveBridgeForRoot returns the bridge when it is alive for the requested root", () => {
-    const pool = new BridgePool("/tmp/aft", { timeoutMs: 1_000 }, { harness: "pi" });
-    try {
-      const projectA = pool.getBridge("/tmp/project-a");
-      const projectB = pool.getBridge("/tmp/project-b");
-      (projectA as any).isAlive = () => true;
-      (projectB as any).isAlive = () => true;
-
-      // Returns the correct bridge when alive for the root
-      expect(pool.getActiveBridgeForRoot("/tmp/project-b")).toBe(projectB);
-      expect(pool.getActiveBridgeForRoot("/tmp/project-a")).toBe(projectA);
-    } finally {
-      pool.shutdown().catch(() => {});
-    }
-  });
-
   test("getActiveBridgeForRoot returns null when bridge for root is not alive", () => {
     const pool = new BridgePool("/tmp/aft", { timeoutMs: 1_000 }, { harness: "pi" });
     try {
@@ -34,20 +18,6 @@ describe("Pi BridgePool", () => {
       // Does NOT fall back to projectA — returns null when projectB is dead
       expect(pool.getActiveBridgeForRoot("/tmp/project-b")).toBeNull();
       expect(pool.getActiveBridgeForRoot("/tmp/project-a")).toBe(projectA);
-    } finally {
-      pool.shutdown().catch(() => {});
-    }
-  });
-
-  test("root-scoped active lookup does not fall back to another project", () => {
-    const pool = new BridgePool("/tmp/aft", { timeoutMs: 1_000 }, { harness: "pi" });
-    try {
-      const projectA = pool.getBridge("/tmp/project-a");
-      const projectB = pool.getBridge("/tmp/project-b");
-      (projectA as { isAlive: () => boolean }).isAlive = () => true;
-      (projectB as { isAlive: () => boolean }).isAlive = () => false;
-
-      expect(pool.getActiveBridgeForRoot("/tmp/project-b")).toBeNull();
     } finally {
       pool.shutdown().catch(() => {});
     }

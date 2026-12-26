@@ -424,17 +424,25 @@ impl Captured {
             if read == 0 {
                 return Ok(());
             }
-            let retained = read.min(FINAL_OUTPUT_CAP_BYTES - self.bytes.len());
+            let retained = read.min(2 * FINAL_OUTPUT_CAP_BYTES - self.bytes.len());
             self.bytes.extend_from_slice(&chunk[..retained]);
             self.omitted = self.omitted.saturating_add(read - retained);
         }
     }
     fn text(self) -> String {
-        let text = String::from_utf8_lossy(&self.bytes);
-        if self.omitted == 0 {
+        let visible = aft_base::text_boundary::preserve_token_boundaries(
+            &self.bytes,
+            0..self.bytes.len().min(FINAL_OUTPUT_CAP_BYTES),
+            FINAL_OUTPUT_CAP_BYTES,
+        );
+        let omitted = self
+            .omitted
+            .saturating_add(self.bytes.len() - visible.len());
+        let text = String::from_utf8_lossy(&self.bytes[visible]);
+        if omitted == 0 {
             text.into_owned()
         } else {
-            format!("{text}\n[{} more output bytes omitted]", self.omitted)
+            format!("{text}\n[{omitted} more output bytes omitted]")
         }
     }
 }

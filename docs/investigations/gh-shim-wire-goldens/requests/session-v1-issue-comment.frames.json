@@ -4,19 +4,31 @@
   "frames": [
     {
       "on_route_channel": false,
-      "body": "{\"op\":\"catalog.list\"}"
+      "body": "{\"op\":\"catalog.list\",\"module_id\":\"aft\"}"
     },
     {
       "on_route_channel": false,
-      "body": "{\"op\":\"route.open\",\"target\":{\"kind\":\"management_surface\",\"module_id\":\"aft\"},\"identity\":{\"project_root\":\"<project_root>\",\"harness\":\"aft-gh-shim\",\"session\":\"gh-shim:alfonso-aft\"}}"
+      "body": "{\"op\":\"route.open\",\"target\":{\"kind\":\"management_surface\",\"module_id\":\"aft\"},\"identity\":{\"harness\":\"aft-gh-shim\",\"session\":\"gh-shim:alfonso-aft\"},\"busy_refusals\":true}"
     },
     {
       "on_route_channel": false,
-      "body": "{\"op\":\"gh_shim.bindings_read\",\"params\":{\"ticket\":\"00112233445566778899aabbccddeeff\",\"connection_id\":\"github-handle-alfonso-aft\"}}"
+      "body": "{\"op\":\"catalog.list\",\"module_id\":\"aft\"}"
+    },
+    {
+      "on_route_channel": false,
+      "body": "{\"op\":\"route.open\",\"target\":{\"kind\":\"management_surface\",\"module_id\":\"aft\"},\"identity\":{\"harness\":\"aft-gh-shim\",\"session\":\"gh-shim:alfonso-aft\"},\"busy_refusals\":true}"
+    },
+    {
+      "on_route_channel": false,
+      "body": "{\"op\":\"gh_shim.bindings_read\",\"params\":{\"ticket\":\"00112233445566778899aabbccddeeff\",\"agent_id\":\"alfonso-aft\",\"purpose\":\"speech\"}}"
     },
     {
       "on_route_channel": true,
-      "body": "{\"operation\":\"gh.route\",\"gh_route_schema\":1,\"action\":\"issue comment\",\"target\":{\"number\":\"42\"},\"body\":{\"body\":\"A governed issue comment.\"},\"repository\":\"cortexkit/aft\",\"manifest_version\":33,\"rung_as_of_unix_secs\":1790303485,\"metadata\":{\"agent_id\":\"alfonso-aft\",\"pid\":<pid>}}"
+      "body": "{\"operation\":\"gh.route\",\"gh_route_schema\":1,\"action\":\"issue comment\",\"target\":{\"number\":\"42\"},\"body\":{\"body\":\"A governed issue comment.\"},\"repository\":\"cortexkit/aft\",\"manifest_version\":34,\"rung_as_of_unix_secs\":1798273128,\"metadata\":{\"agent_id\":\"alfonso-aft\",\"pid\":<pid>}}"
+    },
+    {
+      "on_route_channel": false,
+      "body": "{\"op\":\"gh_shim.bindings_read\",\"params\":{\"ticket\":\"00112233445566778899aabbccddeeff\",\"agent_id\":\"alfonso-aft\",\"purpose\":\"speech\"}}"
     }
   ]
 }
