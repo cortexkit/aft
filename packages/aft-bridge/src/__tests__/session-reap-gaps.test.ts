@@ -176,7 +176,7 @@ test.each([
 function finishedTaskSession() {
   const task_id = "task-read-again";
   const page = { success: true, task_id, status: "completed", output_page_text: "ready" };
-  const replies: Record<string, Record<string, unknown>> = {
+  const replies: Record<string, Record<string, unknown> | Error> = {
     bash: { success: true, task_id, status: "running" },
     bash_status: page,
     bash_drain_completions: {
@@ -187,7 +187,11 @@ function finishedTaskSession() {
     bash_ack_completions: { success: true, acked_task_ids: [task_id] },
     bash_notify: { success: true, watch_id: "watch-1" },
   };
-  const pool = makePool((name) => replies[name] ?? {});
+  const pool = makePool((name) => {
+    const reply = replies[name];
+    if (reply instanceof Error) throw reply;
+    return reply ?? {};
+  });
   observeFreshSessionStart(pool, TEST_PROJECT_ROOT, "fresh", "new");
   return {
     pool,
@@ -203,6 +207,39 @@ function finishedTaskSession() {
   };
 }
 const RELEASED = { sessions: 0, routes: 0, subscriptions: 0 };
+
+test("a refused bash_notify for a guessed task does not pin the session after the real task is ACKed", async () => {
+  const { pool, call, counts, replies, task_id } = finishedTaskSession();
+  const registered = replies.bash_notify;
+  replies.bash_notify = { success: false, code: "invalid_request", message: "task_not_found" };
+  try {
+    await call("bash", { command: "echo ready", background: true });
+    await call("bash_notify", { task_id, pattern: "ready" });
+    expect((await counts()).sessions).toBe(1);
+
+    await call("bash_notify", { task_id: "task-guessed", pattern: "ready" });
+    replies.bash_notify = registered;
+    await call("bash_notify", { task_id, pattern: "ready" });
+    await call("bash_drain_completions", {});
+    await call("bash_ack_completions", { task_ids: [task_id] });
+    expect(await counts()).toEqual(RELEASED);
+  } finally {
+    await pool.shutdown();
+  }
+});
+
+test("bash_notify without a daemon reply conservatively retains the task", async () => {
+  const { pool, call, counts, replies } = finishedTaskSession();
+  replies.bash_notify = new Error("connection failed before a reply arrived");
+  try {
+    await expect(
+      call("bash_notify", { task_id: "task-unconfirmed", pattern: "ready" }),
+    ).rejects.toThrow("connection failed before a reply arrived");
+    expect((await counts()).sessions).toBe(1);
+  } finally {
+    await pool.shutdown();
+  }
+});
 
 test("reading a delivered task's output again does not pin an idle session", async () => {
   const { pool, call, counts } = finishedTaskSession();
