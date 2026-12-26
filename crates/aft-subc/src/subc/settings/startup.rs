@@ -48,6 +48,13 @@ impl FirstViewError {
     }
 }
 
+fn log_startup_waiting(reason: &'static str) {
+    tracing::warn!(
+        reason,
+        "settings startup is waiting for a usable configuration"
+    );
+}
+
 async fn first_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     control: &readiness::DaemonControl,
     op: &str,
@@ -73,9 +80,9 @@ fn first_reply<R>(
                     | "credential_shared"
             ) =>
         {
-            crate::slog_error!(
-                "daemon refused settings startup request {op} ({code}); detail={}",
-                detail.unwrap_or(Value::Null)
+            tracing::error!(
+                operation = op, code = %code, detail = %detail.unwrap_or(Value::Null),
+                "daemon refused a settings startup request"
             );
             Err(FirstViewError::Refused(code))
         }
@@ -108,7 +115,7 @@ impl LegacySettings {
                         }
                     }
                     Err(reason) => {
-                        log::warn!("subc catalog: user config reload rejected ({reason})")
+                        tracing::warn!(path = %watched.display(), error = %reason, "subc catalog could not reload user settings")
                     }
                 }
                 if let Some(executor) = executor.upgrade() {
@@ -153,12 +160,12 @@ impl Hello {
         let gated = manage_settings && supports(CONFIG_GATE_CAPABILITY);
         let project_views = gated && supports(PROJECT_SETTINGS_CAPABILITY);
         if gated {
-            let mode = if project_views {
-                "user and project views"
+            let state = if project_views {
+                "user_and_project_views"
             } else {
-                "user view only"
+                "user_view_only"
             };
-            crate::slog_info!("subc attach: daemon settings mode: {mode}");
+            tracing::info!(state, "subc attach selected a daemon settings mode");
         }
         (gated, project_views)
     }
@@ -221,7 +228,7 @@ pub(in crate::subc) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unp
         None => return Err(SubcError::ClosedBeforeHelloAck),
         Some(frame) => match frame.header.ty {
             FrameType::HelloAck => {
-                log::info!("subc attach: registered (HelloAck received)");
+                tracing::info!("subc attach: registered (HelloAck received)");
                 serde_json::from_slice::<ModuleHelloAckBody>(&frame.body).ok()
             }
             FrameType::Error => {
@@ -319,7 +326,9 @@ pub(super) async fn drive_first_view(
             let (mut view, recovery, file_notice) = loop {
                 match request_reply(control, &ConfigGetRequest::new()).await {
                     Err(error) if own_file::is_file_refusal(&error) => {
-                        log::warn!("the service refused the settings file: {error}");
+                        if let readiness::ControlError::Refused { code, .. } = &error {
+                            tracing::warn!(code = %code, path = %input.user_file, error = %error, "the service refused the settings file");
+                        }
                         // Both rounds of this loop share the time for the answer.
                         let until = *ask_until.get_or_insert_with(|| {
                             tokio::time::Instant::now() + approval::START_TIMEOUT
@@ -328,7 +337,7 @@ pub(super) async fn drive_first_view(
                         match own_file::recover(approval, &input.user_file, schema, rewrite).await {
                             own_file::Recovery::Rewritten => rewrite = false,
                             own_file::Recovery::Own(own) => {
-                                log::warn!("{}", own.notice.detail);
+                                tracing::warn!(reason = ?own.notice.reason, path = %input.user_file, detail = %own.notice.detail, "AFT recovered settings after the service refused the file");
                                 break (own.view, None, Some(own.notice));
                             }
                         }
@@ -340,7 +349,7 @@ pub(super) async fn drive_first_view(
                             own_file::usable(view_from_reply(reply)?, &input.user_file, schema)
                                 .await;
                         if let Some(notice) = &notice {
-                            log::warn!("{}", notice.detail);
+                            tracing::warn!(reason = ?notice.reason, path = %input.user_file, detail = %notice.detail, "AFT could not use the service's settings file as supplied");
                         }
                         break (view, recovery, notice);
                     }
@@ -393,7 +402,7 @@ pub(super) async fn drive_first_view(
                     }
                     Err(error) => {
                         if let FirstViewError::Waiting(reason) = error {
-                            log::warn!("settings startup waiting: {reason}");
+                            log_startup_waiting(reason);
                         }
                         reason = error;
                         break;

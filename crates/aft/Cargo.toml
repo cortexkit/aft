@@ -212,6 +212,7 @@ cortexkit-role-tool-provider = "=0.15.45"
 cortexkit-role-llm-runner = "=0.10.83"
 cortexkit-role-tool-display = "=0.1.18"
 cortexkit-doctor = "=0.7.0"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 jsonschema = { version = "0.33", default-features = false }
 subc-protocol = "=0.40.14"
@@ -266,6 +267,7 @@ cortexkit-role-tool-provider = { version = "=0.15.45", features = ["test-vectors
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.1"
 cortexkit-doctor-conformance = "=0.7.0"
+cortexkit-log = "=0.3.11"
 cortexkit-log-manifest = "=0.3.5"
 async-trait = "0.1"
 tokio = { version = "1", features = ["test-util"] }
@@ -280,5 +282,4 @@ zeroize = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
 subc-daemon = "=0.59.2"
-tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

@@ -741,7 +741,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
             }
             _ = shutdown.notified() => {
                 dispatch_path_metrics.mark_frame_loop_step("run_module_loop/shutdown", "", 0);
-                log::warn!("subc attach: fatal executor response requested teardown");
+                log_fatal_executor_response();
                 break Ok(ModuleLoopExit::SkipSearchFlush);
             }
             error = pending_responses.replies.failed() => break Err(error),
@@ -760,9 +760,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
             } => {
                 let frame = match maybe_frame {
                     None => {
-                        log::warn!(
-                            "subc attach: daemon connection ended without Goodbye; exiting for restart"
-                        );
+                        log_connection_ended_without_goodbye();
                         crate::local_secret::authorization::runtime_ended();
                         break Ok(ModuleLoopExit::ConnectionLost);
                     }
@@ -850,7 +848,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         }
                     }
                     FrameType::Goodbye if frame.header.channel == 0 => {
-                        log::info!("subc attach: received channel-0 Goodbye");
+                        log_daemon_goodbye();
                         crate::local_secret::authorization::runtime_ended();
                         break Ok(ModuleLoopExit::Graceful);
                     }
@@ -1846,9 +1844,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     if let Some(meta) = live_roots.get_mut(&root_id) {
                         meta.maintenance_poisoned = true;
                     }
-                    log::warn!(
-                        "subc attach: maintenance drain observed a fatal actor; deferring teardown until a route request can receive actor_fatal"
-                    );
+                    log_fatal_maintenance_actor();
                 }
             }
             _ = deferred_wake.notified() => {}
@@ -2095,7 +2091,8 @@ pub(super) async fn run_module_loop_with_task_scopes(
         }
     }
     if pending_deferred_setups.count.load(Ordering::SeqCst) != 0 {
-        log::warn!(
+        tracing::warn!(
+            reason = "timeout",
             "subc attach: timed out waiting for deferred response setup registration during shutdown"
         );
     }
@@ -2118,7 +2115,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
             )
             .await
         {
-            log::warn!("subc attach: failed to emit deferred shutdown terminal: {error}");
+            tracing::warn!(code = error.code(), error = %error, "subc failed to send a deferred response during shutdown");
         }
     }
     drop(pending_responses);
@@ -2200,6 +2197,28 @@ pub(super) async fn run_module_loop_with_task_scopes(
     classify_connection_end(loop_result, writer_result, drain_progress.is_some())
 }
 
+fn log_fatal_executor_response() {
+    tracing::warn!(
+        code = "actor_fatal",
+        "subc attach: fatal executor response requested teardown"
+    );
+}
+
+fn log_connection_ended_without_goodbye() {
+    tracing::warn!(
+        reason = "closed_without_goodbye",
+        "subc attach: daemon connection ended without Goodbye; exiting for restart"
+    );
+}
+
+fn log_daemon_goodbye() {
+    tracing::info!("subc attach: received channel-0 Goodbye");
+}
+
+fn log_fatal_maintenance_actor() {
+    tracing::warn!(code = "actor_fatal", "subc maintenance found a fatal actor; deferring teardown until a route request can be refused");
+}
+
 /// Decides how the module loop ended once the connection is gone.
 ///
 /// An I/O failure that only says the daemon closed the socket (see
@@ -2217,7 +2236,7 @@ pub(super) fn classify_connection_end(
 ) -> Result<ModuleLoopExit, SubcError> {
     let exit = match loop_result {
         Err(error) if error.is_connection_closed() => {
-            log::warn!("subc attach: daemon connection closed under the module loop: {error}");
+            tracing::warn!(code = error.code(), error = %error, "subc daemon connection closed during module operation");
             ModuleLoopExit::ConnectionLost
         }
         Err(error) => return Err(error),
@@ -2226,12 +2245,13 @@ pub(super) fn classify_connection_end(
     match writer_result {
         Ok(()) => {}
         Err(error) if error.is_connection_closed() => {
-            log::info!("subc attach: final writes found the daemon connection closed: {error}");
+            tracing::info!(code = error.code(), error = %error, "subc daemon connection was closed during final writes");
         }
         Err(error) => return Err(error),
     }
     if exit == ModuleLoopExit::ConnectionLost && drain_announced {
-        log::info!(
+        tracing::info!(
+            reason = "daemon_draining",
             "subc attach: daemon closed the connection after its module.draining notice; supervisor-initiated shutdown, exiting 0"
         );
         return Ok(ModuleLoopExit::Graceful);
@@ -2262,7 +2282,7 @@ fn spawn_stall_watchdog(
     ) {
         Ok(watchdog) => Some(watchdog),
         Err(error) => {
-            log::warn!("stall watchdog: could not start its thread: {error}");
+            tracing::warn!(code = ?error.kind(), error = %error, "stall watchdog thread could not start");
             None
         }
     }

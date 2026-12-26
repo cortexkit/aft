@@ -208,6 +208,8 @@ fn finding(
 
 #[cfg(test)]
 mod tests {
+    mod log_reports;
+
     use super::*;
     use cortexkit_doctor::Manifest;
     use cortexkit_log_manifest::{generate, generate_many, ManifestMetadata};

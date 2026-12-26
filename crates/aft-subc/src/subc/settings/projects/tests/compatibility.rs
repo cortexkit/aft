@@ -280,11 +280,11 @@ fn settings_gate_without_project_capability_admits_the_user_view() {
     });
     let mode: Vec<_> = logs
         .iter()
-        .filter(|line| line.contains("daemon settings mode:"))
+        .filter(|line| line.contains("subc attach selected a daemon settings mode"))
         .collect();
     assert_eq!(mode.len(), 1, "{logs:?}");
     assert!(
-        mode[0].starts_with("INFO ") && mode[0].ends_with("user view only"),
+        mode[0].starts_with("INFO ") && mode[0].ends_with("state=user_view_only"),
         "{logs:?}"
     );
 }

@@ -344,7 +344,7 @@ RESULT_FILE="$AIMOCK_RUN_DIR/result-scenario1.txt"
 # @biomejs/biome) routinely consume 25-40s before the first AFT tool
 # call can even reach the bridge. With 30s, OpenCode hits the SIGKILL
 # before any model interaction completes — the `Spawning binary` /
-# `started, pid` log lines never appear because the bridge never
+# The bridge's startup log line never appears because the bridge never
 # actually got invoked. 90s gives realistic headroom for cold-cache
 # runs while still bounding total runtime.
 if run_opencode_session \
@@ -396,7 +396,7 @@ check "plugin loaded" "grep -q 'Resolved binary from .*: ' '$PLUGIN_LOG' 2>/dev/
 check "config loaded" "grep -q 'Config loaded' '$PLUGIN_LOG' 2>/dev/null"
 
 # Bridge spawned and survived
-check "bridge spawned" "grep -q 'Spawning binary\|started, pid' '$PLUGIN_LOG' 2>/dev/null"
+check "bridge spawned" "grep -q 'Spawning binary\|started, pid\|standalone bridge started' '$PLUGIN_LOG' 2>/dev/null"
 check "no bridge crash" "! grep -qi 'Binary crashed\|SIGABRT' '$PLUGIN_LOG' 2>/dev/null"
 
 # Search index

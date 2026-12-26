@@ -243,9 +243,10 @@ pub(super) async fn handle_route_bind_completion(
     }
     a0.retire(route_id);
     let Some(pending) = pending_binds.remove(&route_id) else {
-        log::warn!(
-            "subc attach: dropping RouteBind completion for non-pending route {}",
-            completion.route
+        tracing::warn!(
+            route = %completion.route,
+            reason = "not_pending",
+            "subc dropped a route bind completion"
         );
         rollback_pending_bind_actor(
             executor,
@@ -266,11 +267,11 @@ pub(super) async fn handle_route_bind_completion(
     };
 
     if pending.bind_root_id != completion.bind_root_id {
-        log::warn!(
-            "subc attach: pending RouteBind root mismatch for route {} (pending {} completion {})",
-            completion.route,
-            pending.bind_root_id.as_path().display(),
-            completion.bind_root_id.as_path().display()
+        tracing::warn!(
+            route = %completion.route,
+            pending_path = %pending.bind_root_id.as_path().display(),
+            completion_path = %completion.bind_root_id.as_path().display(),
+            "subc route bind completed for a different root than expected"
         );
     }
 
@@ -627,13 +628,13 @@ pub(super) async fn expire_overdue_route_binds(
         if !reserved {
             send_route_bind_error_body_parts(tx, ver, corr, flags, &refusal, metrics).await?;
         }
-        log::warn!(
-            "subc attach: route {} bind for root {} exceeded {}ms deadline (configure_request_id={}, code={})",
-            route,
-            root_id.as_path().display(),
+        tracing::warn!(
+            route = %route,
+            path = %root_id.as_path().display(),
             deadline_ms,
-            configure_request_id,
-            refusal.code
+            configure_request_id = %configure_request_id,
+            code = %refusal.code,
+            "subc route bind exceeded its deadline"
         );
     }
 

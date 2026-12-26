@@ -41,6 +41,7 @@ aft-compress = { path = "../aft-compress", version = "0.76.0" }
 aft-db = { path = "../aft-db", version = "0.76.0" }
 aft-store = { path = "../aft-store", version = "0.76.0" }
 log = "0.4"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 lsp-types = "0.97"

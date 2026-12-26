@@ -1,0 +1,20 @@
+{
+  "aft": 14,
+  "aft-base": 106,
+  "aft-compress": 1,
+  "aft-db": 56,
+  "aft-edit": 132,
+  "aft-engine": 96,
+  "aft-github": 32,
+  "aft-index": 130,
+  "aft-inspect": 127,
+  "aft-lsp-install": 5,
+  "aft-mxc-launch": 0,
+  "aft-net": 13,
+  "aft-parse": 7,
+  "aft-shell": 337,
+  "aft-store": 3,
+  "aft-subc": 404,
+  "aft-tokenizer": 0,
+  "aft-tools": 85
+}

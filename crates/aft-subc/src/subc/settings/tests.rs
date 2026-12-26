@@ -794,7 +794,9 @@ fn check_permanent_startup_refusal(op: &str, code: &str) {
             .unwrap()
             .block_on(permanent_startup_refusal(op, code))
     });
-    let expected = format!("ERROR daemon refused settings startup request {op} ({code}); detail=");
+    let expected = format!(
+        "ERROR daemon refused a settings startup request operation={op} code={code} detail="
+    );
     let refusals: Vec<_> = logs
         .iter()
         .filter_map(|line| line.strip_prefix(&expected))

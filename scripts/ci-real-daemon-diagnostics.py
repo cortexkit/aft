@@ -117,7 +117,10 @@ def child_log(raw, module, stream):
             level = head[1] or head[2]
             if level in ("WARN", "ERROR"):
                 yield time, f"{module}_{stream} {level} (details omitted)"
-            elif module == "aft" and body.startswith("subc attach: authenticated to daemon via "):
+            elif module == "aft" and body.startswith((
+                "subc attach: authenticated to daemon via ",
+                "subc attach authenticated to the daemon path=",
+            )):
                 yield time, "aft_authenticated"
             elif module == "aft" and body == "subc attach: registered (HelloAck received)":
                 yield time, "aft_hello_ack"

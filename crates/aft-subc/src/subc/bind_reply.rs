@@ -36,10 +36,12 @@ pub(super) async fn refuse_undecodable_control_request(
     metrics: &DispatchPathMetrics,
 ) -> Result<(), SubcError> {
     let reason = brief_decode_error(error);
-    log::warn!(
-        "subc attach: refusing channel-0 request corr={} whose body does not decode ({} bytes): {reason}",
-        frame.header.corr,
-        frame.body.len()
+    tracing::warn!(
+        code = UNDECODABLE_CONTROL_REQUEST,
+        correlation = frame.header.corr,
+        body_bytes = frame.body.len(),
+        error = %reason,
+        "subc refused a control request whose body could not be decoded"
     );
     let response = build_error_frame(
         frame.header.ver,
@@ -129,8 +131,7 @@ pub(super) async fn send_route_bind_error_parts(
 /// re-attaches a dead root forever turns this line into the entire readable
 /// tail of the SHARED daemon log (measured 2026-08-09: 2.08M copies, ~40/sec,
 /// 936MB log — other modules' incident lines pushed out of the tail).
-/// The line itself stays byte-identical so external counters keep matching;
-/// repeats inside the window are summarized with a suppressed count on the
+/// Repeats inside the window are summarized with a suppressed count on the
 /// next emission so repeated refusals remain countable without flooding logs.
 fn log_route_bind_rejection(code: &str, message: &str) {
     const WINDOW: Duration = Duration::from_secs(60);
@@ -140,7 +141,7 @@ fn log_route_bind_rejection(code: &str, message: &str) {
         Ok(map) => map,
         // Contended: log unsuppressed rather than blocking or dropping.
         Err(_) => {
-            log::warn!("subc attach: route bind rejected ({code}): {message}");
+            tracing::warn!(code, detail = message, "subc rejected a route bind");
             return;
         }
     };
@@ -157,18 +158,21 @@ fn log_route_bind_rejection(code: &str, message: &str) {
         }
         Some((window_start, suppressed)) => {
             if *suppressed > 0 {
-                log::warn!(
-                    "subc attach: route bind rejected ({code}): {message} (repeated {}x in last 60s)",
-                    *suppressed
+                tracing::warn!(
+                    code,
+                    detail = message,
+                    suppressed_count = *suppressed,
+                    window_ms = WINDOW.as_millis(),
+                    "subc rejected a route bind again"
                 );
             } else {
-                log::warn!("subc attach: route bind rejected ({code}): {message}");
+                tracing::warn!(code, detail = message, "subc rejected a route bind");
             }
             *window_start = now;
             *suppressed = 0;
         }
         None => {
-            log::warn!("subc attach: route bind rejected ({code}): {message}");
+            tracing::warn!(code, detail = message, "subc rejected a route bind");
             map.insert(message.to_string(), (now, 0));
         }
     }
