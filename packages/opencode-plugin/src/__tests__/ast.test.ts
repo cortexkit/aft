@@ -38,7 +38,7 @@ function createSdkContext(directory: string): ToolContext {
 
 describe("AST tool adapters", () => {
   test("both OpenCode AST tool schemas advertise all canonical languages", () => {
-    const tools = astTools({} as PluginContext);
+    const tools = astTools({ config: {} } as PluginContext);
     for (const definition of [tools.ast_grep_search, tools.ast_grep_replace]) {
       expect(tool.schema.toJSONSchema(definition.args.lang, { io: "input" })).toHaveProperty(
         "enum",
