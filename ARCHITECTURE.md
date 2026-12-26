@@ -331,6 +331,10 @@ The canonical field list is the `Response` doc comment in
   own bash output files). Restriction is on with `restrict_to_project_root`
   and always forced for untrusted binds; symlinks are resolved so they cannot
   escape the root.
+- **Check a Windows network path by its text first.** Opening or resolving one
+  signs in to the server (`crates/aft-base/src/network_share.rs`).
+- **Internet connections use `aft_base::outbound_proxy`.** A failed proxy never
+  falls back to a direct attempt.
 - **Never open a second file descriptor on a live SQLite file set.** Closing
   any descriptor to a file releases every POSIX advisory lock the process holds
   on it, so another process can reset the shared-memory file under a live
