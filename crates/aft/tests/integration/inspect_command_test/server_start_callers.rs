@@ -1,0 +1,297 @@
+//! What `inspect` does for callers with fewer rights than the person.
+
+use super::*;
+use aft::lsp::server_start::{enter, ServerStart, NOT_FOR_THIS_CALLER_REASON};
+
+fn rust_project() -> (tempfile::TempDir, PathBuf) {
+    let (temp, root) = fixture_project();
+    write_file(&root, "Cargo.toml", "[package]\nname = \"callers\"\n");
+    write_file(&root, "src/main.rs", "fn main() {}\n");
+    write_file(&root, "src/other.rs", "pub fn other() {}\n");
+    (temp, root)
+}
+
+#[test]
+fn inspect_for_a_connected_app_names_the_gap_and_leaves_servers_alone() {
+    let (_temp, root) = rust_project();
+    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    configure_fake_rust_lsp(&ctx);
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
+    let as_app = |id: &str, scope: &str| {
+        let _caller = enter(Some(ServerStart::Refused));
+        scoped_diagnostics_inspect(&ctx, id, scope)
+    };
+    let names_the_gap = |response: &Value| {
+        assert_eq!(response["complete"], false, "{response:#}");
+        assert!(
+            response["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(NOT_FOR_THIS_CALLER_REASON)),
+            "{response:#}"
+        );
+    };
+
+    names_the_gap(&as_app("app-cold", "src/main.rs"));
+    assert!(ctx.lsp().active_server_keys().is_empty());
+
+    // With the person's server running, the app still opens nothing in it.
+    let person = {
+        let _caller = enter(Some(ServerStart::Person));
+        scoped_diagnostics_inspect(&ctx, "person", "src/main.rs")
+    };
+    assert_eq!(ctx.lsp().active_server_keys().len(), 1, "{person:#}");
+    let other = root.join("src/other.rs");
+    names_the_gap(&as_app("app-warm", "src/other.rs"));
+    assert!(!ctx.lsp().document_is_open_for_test(&other));
+    assert!(!ctx.lsp().has_diagnostic_report_for_file(&other));
+}
+
+#[test]
+fn an_edit_for_a_connected_app_says_why_there_are_no_diagnostics() {
+    let (_temp, root) = rust_project();
+    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    configure_fake_rust_lsp(&ctx);
+    let file = root.join("src/main.rs");
+    let _caller = enter(Some(ServerStart::Refused));
+    let outcome =
+        ctx.lsp_notify_and_collect_diagnostics(&file, "fn main() {}\n", Duration::from_secs(5));
+    assert!(outcome.not_for_this_caller && !outcome.complete());
+    assert!(outcome.pending_servers.is_empty(), "{outcome:?}");
+    assert!(ctx.lsp().active_server_keys().is_empty());
+}
+
+/// Real launches through the AFT program. Linux only: on macOS the worker's
+/// profile keeps a marker file in the account's home.
+#[cfg(target_os = "linux")]
+mod sandboxed {
+    use super::*;
+    use aft::config::SandboxMode;
+    use aft::executor::ExecutorContext as _;
+    use aft::sandbox_spawn::{install_sandbox_launcher_for_test, AuthenticatedPrincipal};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Worker {
+        ctx: Arc<AppContext>,
+        root: PathBuf,
+        /// Next to the checkout, where the sandbox lets nobody write.
+        outside: PathBuf,
+        _launcher: Box<dyn std::any::Any>,
+        _temp: tempfile::TempDir,
+    }
+
+    impl Worker {
+        fn new(level: SandboxMode) -> Self {
+            let (temp, root) = fixture_project();
+            let root = root.canonicalize().unwrap();
+            // Without this, Git's folder lookup could leave the fixture.
+            assert!(std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success());
+            let outside = root.parent().unwrap().join("outside");
+            let storage = root.parent().unwrap().join("storage");
+            for folder in [&outside, &storage] {
+                fs::create_dir(folder).unwrap();
+            }
+            let ctx = Arc::new(configured_context_with_diagnostics_timeout(&root, 60_000));
+            ctx.bind_status_context();
+            ctx.update_config(|config| {
+                config.storage_dir = Some(storage.clone());
+                config.sandbox.profile.worker = level;
+                config.sandbox.profile_explicit.worker = true;
+                config.github.shim = false;
+                config.git.co_author = "off".into();
+            });
+            let launcher = install_sandbox_launcher_for_test(
+                &root,
+                crate::test_helpers::aft_binary::aft_binary(),
+            );
+            Self {
+                ctx,
+                root,
+                outside,
+                _launcher: Box::new(launcher),
+                _temp: temp,
+            }
+        }
+
+        fn caller(&self) -> ServerStart {
+            self.ctx
+                .server_start_for(&AuthenticatedPrincipal::FirstParty, true)
+        }
+
+        fn inspect(&self, id: &str, scope: &str) -> Value {
+            let caller = self.caller();
+            assert!(matches!(caller, ServerStart::Confined(_)), "{caller:?}");
+            let _caller = enter(Some(caller));
+            let mut payload = json!({
+                "id": id,
+                "command": "inspect",
+                "scope": scope,
+                "sections": "diagnostics",
+                "topK": 20,
+            });
+            payload[aft::protocol::WORKER_SESSION_FIELD] = json!(true);
+            inspect_tool_call(&self.ctx, payload)
+        }
+
+        /// The folders that belong to running servers.
+        fn server_folders(&self) -> usize {
+            fs::read_dir(self.ctx.storage_dir().join("language-servers"))
+                .map_or(0, |entries| entries.count())
+        }
+    }
+
+    /// A server program that the worker itself put into the checkout. It tries
+    /// to write next to the checkout, then serves like any other.
+    fn install_curious_server(worker: &Worker) {
+        let server = worker.root.join("real-server");
+        fs::copy(fake_server_path(), &server).unwrap();
+        let script = write_file(
+            &worker.root,
+            "node_modules/.bin/yaml-language-server",
+            &format!(
+                "#!/bin/sh\necho ran > '{}/ran'\necho out > '{}/escaped'\nexec '{}' \"$@\"\n",
+                worker.root.display(),
+                worker.outside.display(),
+                server.display()
+            ),
+        );
+        for program in [&server, &script] {
+            fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        write_file(&worker.root, "settings.yaml", "color: blue\n");
+    }
+
+    #[test]
+    fn a_workers_own_server_program_serves_but_cannot_leave_the_sandbox() {
+        let worker = Worker::new(SandboxMode::Strict);
+        install_curious_server(&worker);
+        let response = worker.inspect("strict-worker", "settings.yaml");
+        assert!(
+            worker.root.join("ran").exists(),
+            "the server never started: {response:#}"
+        );
+        assert!(
+            !worker.outside.join("escaped").exists(),
+            "the server wrote outside the worker's sandbox"
+        );
+        assert_eq!(
+            worker.ctx.lsp().active_server_keys().len(),
+            1,
+            "{response:#}"
+        );
+        assert_eq!(worker.server_folders(), 1);
+
+        // The head's own program check: the same file without the sandbox
+        // does write there, so the assertion above can fail.
+        worker.ctx.lsp().shutdown_all();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while worker.server_folders() > 0 {
+            assert!(Instant::now() < deadline, "server folders were kept");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _person = enter(Some(ServerStart::Person));
+        let head = scoped_diagnostics_inspect(&worker.ctx, "head", "settings.yaml");
+        assert!(worker.outside.join("escaped").exists(), "{head:#}");
+    }
+
+    #[test]
+    fn a_worker_whose_level_is_off_starts_servers_as_before() {
+        let worker = Worker::new(SandboxMode::Off);
+        let caller = worker.caller();
+        assert!(matches!(caller, ServerStart::Person), "{caller:?}");
+    }
+
+    #[test]
+    fn a_sandbox_that_cannot_start_a_server_leaves_a_named_gap() {
+        let worker = Worker::new(SandboxMode::Strict);
+        install_curious_server(&worker);
+        // The launcher ends before it runs anything.
+        let _broken = install_sandbox_launcher_for_test(&worker.root, "/bin/false".into());
+        let response = worker.inspect("broken-sandbox", "settings.yaml");
+        assert_eq!(response["complete"], false, "{response:#}");
+        assert!(
+            response["gaps"]
+                .to_string()
+                .contains("yaml-language-server"),
+            "{response:#}"
+        );
+        assert!(
+            !worker.root.join("ran").exists(),
+            "started without the sandbox"
+        );
+        assert!(!worker.outside.join("escaped").exists());
+    }
+
+    fn assert_one_error(response: &Value, server: &str) {
+        eprintln!("{server} for a worker: {}", response["text"]);
+        assert_eq!(
+            response["summary"]["diagnostics"]["coverage"]["authoritative"], 1,
+            "{response:#}"
+        );
+        assert!(
+            response["summary"]["diagnostics"]["errors"]
+                .as_u64()
+                .is_some_and(|errors| errors > 0),
+            "{response:#}"
+        );
+    }
+
+    #[test]
+    fn real_rust_analyzer_reports_to_a_worker_at_standard_and_strict() {
+        if !crate::helpers::real_rust_analyzer_available("worker_rust_analyzer") {
+            return;
+        }
+        for level in [SandboxMode::Standard, SandboxMode::Strict] {
+            let worker = Worker::new(level);
+            write_file(
+                &worker.root,
+                "Cargo.toml",
+                "[package]\nname = \"worker-check\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write_file(
+                &worker.root,
+                "src/lib.rs",
+                "pub fn broken() { let x = ; }\n",
+            );
+            let started = Instant::now();
+            let response = worker.inspect("worker-rust", "src/lib.rs");
+            eprintln!("rust-analyzer {level}: {:?}", started.elapsed());
+            assert_one_error(&response, "rust-analyzer");
+            // Longer than the interval at which Node servers look for AFT.
+            assert_eq!(worker.server_folders(), 1);
+        }
+    }
+
+    #[test]
+    fn real_typescript_reports_to_a_worker_at_standard_and_strict() {
+        let Some(bin) = std::env::var_os("AFT_TEST_LSP_BIN_DIR").map(PathBuf::from) else {
+            eprintln!("SKIP worker_typescript: AFT_TEST_LSP_BIN_DIR not set (requires typescript-language-server and typescript)");
+            return;
+        };
+        for level in [SandboxMode::Standard, SandboxMode::Strict] {
+            let worker = Worker::new(level);
+            std::os::unix::fs::symlink(bin.parent().unwrap(), worker.root.join("node_modules"))
+                .unwrap();
+            write_file(
+                &worker.root,
+                "package.json",
+                "{\"devDependencies\":{\"typescript\":\"*\"}}",
+            );
+            write_file(&worker.root, "tsconfig.json", "{}");
+            write_file(&worker.root, "index.ts", "const value: number = 'wrong';\n");
+            let started = Instant::now();
+            let response = worker.inspect("worker-ts", "index.ts");
+            eprintln!("typescript {level}: {:?}", started.elapsed());
+            assert_one_error(&response, "typescript");
+            // Node servers look for their parent process every few seconds.
+            thread::sleep(Duration::from_secs(8));
+            let mut lsp = worker.ctx.lsp();
+            lsp.drain_events();
+            assert_eq!(lsp.active_server_keys().len(), 1, "the server ended itself");
+        }
+    }
+}

@@ -137,3 +137,65 @@ fn head_session(identity: &RouteIdentity) -> Option<&str> {
         && access_grants::scope_grants_denial(session).is_none())
     .then_some(session.session.as_str())
 }
+
+#[cfg(test)]
+mod server_caller_tests {
+    use super::*;
+    use crate::config::SandboxMode;
+    use crate::lsp::server_start::{current, ServerStart};
+
+    fn caller(identity: &RouteIdentity, trust: BindTrust, level: SandboxMode) -> ServerStart {
+        let ctx = AppContext::from_app(crate::test_app(), crate::config::Config::default());
+        ctx.update_config(|config| {
+            config.sandbox.profile.worker = level;
+            config.sandbox.profile_explicit.worker = true;
+        });
+        let _caller = server_caller_guard(&ctx, identity, trust);
+        current().expect("the call names a caller")
+    }
+
+    #[test]
+    fn each_route_starts_language_servers_with_its_own_rights() {
+        use super::super::route_test_fixtures::route_identity_with_trust;
+        let dir = tempfile::tempdir().unwrap();
+        let root = ProjectRootId::from_path(dir.path()).unwrap();
+        let route = |trust| route_identity_with_trust(&root, "session", trust);
+
+        let app = route(BindTrust::Untrusted);
+        assert!(matches!(
+            caller(&app, BindTrust::Untrusted, SandboxMode::Standard),
+            ServerStart::Refused
+        ));
+        let head = route(BindTrust::FirstParty);
+        assert!(matches!(
+            caller(&head, BindTrust::FirstParty, SandboxMode::Standard),
+            ServerStart::Person
+        ));
+        let mut worker = route(BindTrust::FirstParty);
+        Arc::get_mut(&mut worker.0).unwrap().scope = Some(
+            serde_json::from_value(json!({
+                "owner": {"kind": "reserved", "module_id": "prefrontal"},
+                "ref": "worker", "scope_epoch": 1, "kind": "worker",
+                "owner_authorized": true,
+            }))
+            .unwrap(),
+        );
+        assert!(access_grants::alfonso_worker(&worker));
+        assert!(matches!(
+            caller(&worker, BindTrust::FirstParty, SandboxMode::Off),
+            ServerStart::Person
+        ));
+        #[cfg(unix)]
+        assert!(matches!(
+            caller(&worker, BindTrust::FirstParty, SandboxMode::Standard),
+            ServerStart::Confined(_)
+        ));
+        // Edits from another computer are refused under any name.
+        aft_db::read_fence::with_remote_mutation(true, || {
+            assert!(matches!(
+                caller(&head, BindTrust::FirstParty, SandboxMode::Standard),
+                ServerStart::Refused
+            ));
+        });
+    }
+}

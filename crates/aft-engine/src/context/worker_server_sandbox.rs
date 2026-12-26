@@ -80,6 +80,15 @@ impl ServerSandbox for WorkerServerSandbox {
 }
 
 impl AppContext {
+    /// The owning handle of this context, empty until it is registered.
+    pub(super) fn weak_handle(&self) -> Weak<Self> {
+        self.status_emitter
+            .context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// How language servers start for a call of `principal`. `worker` says
     /// that the call comes from a worker's session.
     pub fn server_start_for(

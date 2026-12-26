@@ -2442,15 +2442,6 @@ impl AppContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(self);
     }
 
-    /// The owning handle of this context, empty until it is registered.
-    fn weak_handle(&self) -> std::sync::Weak<Self> {
-        self.status_emitter
-            .context
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
     pub(crate) fn status_completion_notifier(&self) -> Arc<dyn Fn() + Send + Sync> {
         let context = self.weak_handle();
         Arc::new(move || {
