@@ -4,7 +4,7 @@
 //! answer for.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -402,8 +402,7 @@ fn waiting_answer_bytes(root: &Path) -> usize {
     WAITING_ANSWER_BYTES
 }
 
-/// How long the searches of the child repositories that are searched together
-/// may take, those that run a second time included.
+/// How long all the sources of a parent grep may take together.
 fn scan_budget(root: &Path) -> Duration {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(budget) = held_answers_for_test::scan_budget(root) {
@@ -413,6 +412,7 @@ fn scan_budget(root: &Path) -> Duration {
     crate::search_index::INDEXED_GREP_SCAN_BUDGET
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn row_bytes(row: &GrepMatch) -> usize {
     std::mem::size_of_val(row)
         + row.file.as_os_str().len()
@@ -420,6 +420,7 @@ fn row_bytes(row: &GrepMatch) -> usize {
         + row.match_text.capacity()
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn answer_bytes(rows: &[GrepMatch]) -> usize {
     rows.iter().map(row_bytes).sum()
 }
@@ -428,28 +429,42 @@ fn answer_bytes(rows: &[GrepMatch]) -> usize {
 struct ChildAnswer<'a> {
     has_files: bool,
     result: GrepResult,
-    /// What to search again when `result` has only this child's share of the
-    /// rows that may wait.
+    /// What to search again when the waiting pool could not hold more rows.
     unfinished: Option<Cow<'a, SearchIndexSnapshot>>,
     timings: GrepQueryPhaseTimings,
 }
 
-/// Leaves only as many rows of `result` as fit in `bytes`.
-fn shorten(root: &Path, result: &mut GrepResult, bytes: usize) {
-    let mut held = 0;
-    let fitting = result
-        .matches
-        .iter()
-        .take_while(|row| {
-            held += row_bytes(row);
-            held <= bytes
-        })
-        .count();
-    if fitting < result.matches.len() {
-        let dropped = result.matches.split_off(fitting);
-        result.matches.shrink_to_fit();
-        result.truncated = true;
-        note_rows_gone(root, &dropped);
+#[derive(Clone, Copy)]
+struct AnswerRoom {
+    rows: usize,
+    bytes: usize,
+}
+
+impl AnswerRoom {
+    /// Borrow only unreserved room. Each sibling can still use its own share.
+    fn admit(&mut self, shared: &std::sync::Mutex<Self>, bytes: usize) -> bool {
+        if self.rows > 0 && self.bytes >= bytes {
+            self.rows -= 1;
+            self.bytes -= bytes;
+            return true;
+        }
+        let rows_needed = usize::from(self.rows == 0);
+        let bytes_needed = bytes.saturating_sub(self.bytes);
+        let mut free = shared.lock().unwrap();
+        if free.rows < rows_needed || free.bytes < bytes_needed {
+            return false;
+        }
+        free.rows -= rows_needed;
+        free.bytes -= bytes_needed;
+        self.rows = self.rows.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(bytes);
+        true
+    }
+
+    fn release_unused(self, shared: &std::sync::Mutex<Self>) {
+        let mut free = shared.lock().unwrap();
+        free.rows += self.rows;
+        free.bytes += self.bytes;
     }
 }
 
@@ -458,6 +473,29 @@ fn add_query_timings(phases: &mut GrepExecutionPhaseTimings, timings: GrepQueryP
     phases.query.pread_verify += timings.pread_verify;
     phases.query.candidate_count += timings.candidate_count;
     phases.query.bytes_verified += timings.bytes_verified;
+}
+
+fn keep_replayed_remainder(first: &mut GrepResult, mut replay: GrepResult) {
+    let rows = first
+        .matches
+        .iter()
+        .map(|row| (row.file.as_path(), row.line))
+        .collect::<HashSet<_>>();
+    replay
+        .matches
+        .retain(|row| !rows.contains(&(row.file.as_path(), row.line)));
+    first.matches.append(&mut replay.matches);
+    std::mem::swap(&mut first.matches, &mut replay.matches);
+    replay.file_kinds.extend(first.file_kinds.drain());
+    if replay.scan_deadline_reached || replay.engine_capped {
+        replay.total_matches = replay
+            .total_matches
+            .max(first.total_matches)
+            .max(replay.matches.len());
+        replay.files_searched = replay.files_searched.max(first.files_searched);
+        replay.files_with_matches = replay.files_with_matches.max(first.files_with_matches);
+    }
+    *first = replay;
 }
 
 /// A child's search has finished and its rows are in memory.
@@ -586,6 +624,14 @@ pub fn grep_fan_out(
     order: crate::search_index::GrepScanOrder,
 ) -> Option<(GrepResult, GrepExecutionPhaseTimings, Vec<Value>)> {
     let project_root = crate::grep_executor::project_root(ctx);
+    let budget = scan_budget(&project_root);
+    let deadline = Instant::now() + budget;
+    let mut io =
+        crate::bounded_io::current().unwrap_or_else(|| crate::bounded_io::Budget::after(budget));
+    io.deadline = io.deadline.min(deadline);
+    let deadline = io.deadline;
+    let _io = crate::bounded_io::enter(Some(io));
+    let io = crate::bounded_io::capture();
     let query = crate::search_index::decompose_grep_pattern(pattern);
     let mut merge = crate::grep_executor::merge::GrepMerge::new(&project_root, params.max_results);
     let plan = CandidatePlan::new(pattern);
@@ -594,6 +640,11 @@ pub fn grep_fan_out(
     let mut scope_has_files = false;
     let coverage = session.coverage();
     for root in &scope.roots {
+        if Instant::now() >= deadline {
+            merge.scan_deadline_reached();
+            scope_has_files = true;
+            break;
+        }
         let search_root = &root.search_root;
         if root.uses_held_checkout()
             || search_root.is_file()
@@ -663,6 +714,10 @@ pub fn grep_fan_out(
                     .get_or_insert_with(Default::default)
                     .add(counts);
                 merge.add(result);
+                if Instant::now() >= deadline {
+                    merge.scan_deadline_reached();
+                    break;
+                }
                 continue;
             }
             if text.has_files(search_root) {
@@ -681,10 +736,12 @@ pub fn grep_fan_out(
             (
                 crate::data_layer::read_fence::own_workspace_guard(own_workspace.clone()),
                 crate::data_layer::read_fence::carry_judged_call(judged.clone()),
+                crate::bounded_io::enter(io.clone()),
             )
         };
         let job = crate::executor::current_job_cancellation();
-        let search = |snapshot: &SearchIndexSnapshot, max_results: usize, deadline: Instant| {
+        let search = |snapshot: &SearchIndexSnapshot,
+                      admit: Option<&mut dyn FnMut(usize) -> bool>| {
             let (result, timings) = snapshot
                 .search_grep_profiled_with_filters_and_query_in_order_with_row_budget(
                     pattern,
@@ -697,6 +754,7 @@ pub fn grep_fan_out(
                     row_budget,
                     deadline.saturating_duration_since(Instant::now()),
                     job.clone(),
+                    admit,
                 )
                 .unwrap_or_else(|error| {
                     (
@@ -710,23 +768,36 @@ pub fn grep_fan_out(
         // As many children at once as there are threads to search them, so that
         // the rows of the others are not held until the last one is done.
         for group in sources.chunks(rayon::current_num_threads().max(1)) {
-            let deadline = Instant::now() + scan_budget(&project_root);
-            // The answers are merged in the order of the children, so all but
-            // the first have to wait. Together the waiting ones may hold as
-            // many rows as the reply itself. A child with more than its share
-            // keeps only that, and is searched again, alone, when its turn
-            // comes and there is time left.
-            let waiting_rows = (max_results / group.len()).max(1);
-            let waiting_bytes = waiting_answer_bytes(&project_root) / group.len();
+            if Instant::now() >= deadline {
+                merge.scan_deadline_reached();
+                scope_has_files = true;
+                break;
+            }
+            // The first answer is next to merge. Reserve part of the waiting
+            // pool for each other child, and share the room they leave unused.
+            let waiting = group.len().saturating_sub(1).max(1);
+            let bytes = waiting_answer_bytes(&project_root);
+            let share = AnswerRoom {
+                rows: max_results / waiting,
+                bytes: bytes / waiting,
+            };
+            let free = std::sync::Mutex::new(AnswerRoom {
+                rows: max_results % waiting,
+                bytes: bytes % waiting,
+            });
             let answers = group
                 .par_iter()
                 .enumerate()
                 .map(|(place, (child, text))| {
                     let _call = as_this_call();
+                    let mut room = share;
                     let has_files = text.has_files_matching(search_root, filters);
                     let snapshot = match text.candidates(&plan) {
                         Ok(snapshot) => snapshot,
                         Err(error) => {
+                            if place > 0 {
+                                room.release_unused(&free);
+                            }
                             // A child view that cannot be read fails the call
                             // with its cause, as a single checkout's does.
                             let error = session.note_child_failure(child, "parent_trigram", &error);
@@ -742,25 +813,22 @@ pub fn grep_fan_out(
                             };
                         }
                     };
-                    let allowed_rows = if place == 0 {
-                        max_results
-                    } else {
-                        waiting_rows
+                    let mut pool_full = false;
+                    let mut admit = |bytes| {
+                        pool_full = !room.admit(&free, bytes);
+                        !pool_full
                     };
-                    let (mut result, timings) = search(&snapshot, allowed_rows, deadline);
-                    // Only a search that its row limit stopped can answer
-                    // differently when it may keep more rows.
-                    let rows_cut = allowed_rows < max_results
-                        && result.truncated
-                        && result.matches.len() >= allowed_rows;
-                    let bytes_cut = place > 0 && answer_bytes(&result.matches) > waiting_bytes;
-                    if bytes_cut {
-                        shorten(&project_root, &mut result, waiting_bytes);
-                    }
+                    let (result, timings) = if place == 0 {
+                        search(&snapshot, None)
+                    } else {
+                        let answer = search(&snapshot, Some(&mut admit));
+                        room.release_unused(&free);
+                        answer
+                    };
                     ChildAnswer {
                         has_files,
                         result,
-                        unfinished: (rows_cut || bytes_cut).then_some(snapshot),
+                        unfinished: pool_full.then_some(snapshot),
                         timings,
                     }
                 })
@@ -770,6 +838,7 @@ pub fn grep_fan_out(
                 scope_has_files |= answer.has_files;
                 add_query_timings(&mut phases, answer.timings);
                 let mut result = answer.result;
+                let mut released = false;
                 if let Some(snapshot) = answer.unfinished {
                     let cancelled = job
                         .as_ref()
@@ -778,26 +847,28 @@ pub fn grep_fan_out(
                     if !cancelled && !out_of_time {
                         let again = || {
                             let _call = as_this_call();
-                            search(&snapshot, max_results, deadline)
+                            search(&snapshot, None)
                         };
                         // On a thread of the pool, as the first time: this
                         // thread may carry limits of the call that those don't.
-                        let ((mut whole, mut timings), ()) = rayon::join(again, || ());
+                        let ((whole, mut timings), ()) = rayon::join(again, || ());
                         // The first search counted the same files.
                         timings.candidate_count = 0;
                         add_query_timings(&mut phases, timings);
                         out_of_time = whole.scan_deadline_reached;
-                        if !out_of_time || whole.matches.len() >= result.matches.len() {
-                            std::mem::swap(&mut result, &mut whole);
-                        }
+                        note_rows_gone(&project_root, &result.matches);
                         note_rows_gone(&project_root, &whole.matches);
+                        keep_replayed_remainder(&mut result, whole);
+                        released = true;
                     }
                     // Marked the way the search of a single repository is when
                     // it stops before its last file.
                     result.scan_deadline_reached |= out_of_time;
                     result.engine_capped |= out_of_time || cancelled;
                 }
-                note_rows_gone(&project_root, &result.matches);
+                if !released {
+                    note_rows_gone(&project_root, &result.matches);
+                }
                 merge.add(result);
             }
         }

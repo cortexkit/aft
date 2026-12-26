@@ -18,8 +18,8 @@ use crate::lsp::typescript_project::{typescript_for_server, NATIVE_SERVER_ARGS};
 /// 1. `<project_root>/node_modules/.bin/<binary>` — project devDependency
 /// 2. Each path in `extra_paths` joined with `<binary>` — the folders of the
 ///    servers AFT installed, such as
-///    `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`. The installer leaves
-///    out a server from GitHub that step 3 finds, unless `lsp.versions` pins it.
+///    `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`. The startup manager
+///    tries PATH before these folders for unpinned GitHub servers.
 /// 3. The search path via `effective_path::which`
 ///
 /// On Windows, candidate directories are also probed with `.cmd`, `.exe`,
@@ -31,21 +31,21 @@ pub fn resolve_lsp_binary(
     extra_paths: &[PathBuf],
 ) -> Option<PathBuf> {
     // 1. Project-local node_modules/.bin
-    if let Some(root) = project_root {
-        let local_bin = root.join("node_modules").join(".bin");
-        if let Some(found) = probe_dir(&local_bin, binary) {
-            return Some(found);
-        }
-    }
+    project_lsp_binary(binary, project_root)
+        .or_else(|| managed_lsp_binary(binary, extra_paths))
+        .or_else(|| path_lsp_binary(binary))
+}
 
-    // 2. Servers AFT installed
-    for dir in extra_paths {
-        if let Some(found) = probe_dir(dir, binary) {
-            return Some(found);
-        }
-    }
+pub(super) fn project_lsp_binary(binary: &str, project_root: Option<&Path>) -> Option<PathBuf> {
+    probe_dir(&project_root?.join("node_modules").join(".bin"), binary)
+}
 
-    // 3. PATH fallback. An Apple developer-tools launcher (clangd,
+pub(super) fn managed_lsp_binary(binary: &str, folders: &[PathBuf]) -> Option<PathBuf> {
+    folders.iter().find_map(|dir| probe_dir(dir, binary))
+}
+
+pub(super) fn path_lsp_binary(binary: &str) -> Option<PathBuf> {
+    // An Apple developer-tools launcher (clangd,
     // sourcekit-lsp, ... in /usr/bin) on a Mac without the tools counts as
     // not installed: running it would open the install dialog.
     crate::effective_path::which(binary)

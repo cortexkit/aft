@@ -75,6 +75,11 @@ impl<'a, C: FnMut(&Path) -> PathBuf> GrepMerge<'a, C> {
         }
     }
 
+    pub(crate) fn scan_deadline_reached(&mut self) {
+        self.merged.scan_deadline_reached = true;
+        self.merged.engine_capped = true;
+    }
+
     pub(crate) fn add(&mut self, result: GrepResult) {
         self.sources += 1;
         self.unavailable_sources += usize::from(result.index_sources_unavailable);
