@@ -1896,11 +1896,21 @@ fn expand_braces(pattern: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether the engine kept a bounded prefix and the truncation marker.
+/// Whether the engine kept a bounded prefix and the truncation marker. A cut
+/// that moved back to the start of a key-shaped run leaves fewer characters,
+/// and none of that kind at the end; another short line only ends like this.
 fn line_text_was_cut(line_text: &str) -> bool {
     line_text
         .strip_suffix(GREP_LINE_TRUNCATED_MARKER)
-        .is_some_and(|kept| kept.chars().count() <= GREP_MAX_LINE_CHARS)
+        .is_some_and(|kept| match kept.chars().count() {
+            GREP_MAX_LINE_CHARS => true,
+            fewer => {
+                fewer < GREP_MAX_LINE_CHARS
+                    && !kept.ends_with(|last: char| {
+                        u8::try_from(last).is_ok_and(aft_base::text_boundary::is_token_byte)
+                    })
+            }
+        })
 }
 
 /// The printed text of each row: the whole line when it is short, else a

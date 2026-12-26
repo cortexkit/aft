@@ -16,6 +16,11 @@ pub fn ceil_char_boundary(input: &str, mut index: usize) -> usize {
     index
 }
 
+/// Whether a key can contain this byte.
+pub fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'+' | b'/' | b'=' | b'-')
+}
+
 /// Shrink a display window rather than expose a fragment of a key-shaped run.
 /// The caller supplies the original, UTF-8-safe byte range and its capacity
 /// (in bytes for byte limits, or characters for character limits). These runs
@@ -25,10 +30,6 @@ pub fn preserve_token_boundaries(
     window: Range<usize>,
     capacity: usize,
 ) -> Range<usize> {
-    fn is_token_byte(byte: u8) -> bool {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'+' | b'/' | b'=' | b'-')
-    }
-
     fn crossing_run(input: &[u8], cut: usize, capacity: usize) -> Option<Range<usize>> {
         if cut == 0
             || cut >= input.len()

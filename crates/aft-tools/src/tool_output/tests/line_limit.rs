@@ -254,7 +254,7 @@ fn tool_output_cap_ranged_read_with_a_clipped_line_names_rows_dropped_by_line_li
     // rather than a note about omitted rows.
     let source: String = (1..=2000)
         .map(|line| match line {
-            1000 => format!("row {line} {}\n", "x".repeat(3000)),
+            1000 => format!("row {line} {}\n", "x".repeat(5000)),
             _ => format!("row {line}\n"),
         })
         .collect();
