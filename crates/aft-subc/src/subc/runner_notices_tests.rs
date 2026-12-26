@@ -1407,7 +1407,7 @@ fn runner_notices_completion_wire_expiry_uses_offer_time_and_saturates() {
 
 #[test]
 fn runner_notices_only_count_reachable_awake_time_and_keep_account_refusals_longer() {
-    let hours = |hours| Duration::from_secs(hours * 60 * 60);
+    let hours = |hours: u64| Duration::from_secs(hours * 60 * 60);
     let mut window = CompletionWindow::default();
     assert_eq!(window.observe(hours(0), &Outcome::Pending), Some(hours(24)));
     assert_eq!(window.observe(hours(3), &Outcome::Pending), Some(hours(21)));

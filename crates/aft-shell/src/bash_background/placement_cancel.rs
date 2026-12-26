@@ -341,7 +341,7 @@ async fn remote_admission_expired_at_restart_follows_a_job_whose_attach_failed()
     restarted.replay_session(dir.path(), "session").unwrap();
     let backoff = tokio::select! {
         pause = pauses.wait_for(|delay| !delay.is_zero()) => *pause.unwrap(),
-        () = daemon.wait_for_requests("exec.cancel", 1) => panic!("a failed attach does not authorize cancellation"),
+        () = remote_worker_exited(&task_id) => panic!("the failed first attach must schedule another observation"),
     };
     clock.advance(backoff);
     remote_worker_exited(&task_id).await;
