@@ -7,11 +7,10 @@
 //! comment, so deletion runs under the person's login with an audit line and
 //! only with `GH_SHIM_BYPASS=operator`.
 //!
-//! Only that one spelling of each request is admitted. Other DELETE requests
-//! aimed at comments, issues or reviews are refused whatever the environment
-//! says, rather than allowed by the fallback that lets the person run writes
-//! the list doesn't name. Reads and bot-speech edits of comments keep their
-//! own routes.
+//! Only the exact two endpoint paths with a single id segment and DELETE are
+//! this module's business. Within them only the strict spelling runs; every
+//! other DELETE returns `None` and keeps the route and answer it had before.
+//! Reads and bot-speech edits of comments likewise keep their own routes.
 
 use super::api_rules::{api_args, with_path_segments, Invocation};
 use super::repo_scope::valid_repository_component;
@@ -69,57 +68,42 @@ fn is_comment_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Whether an endpoint, however it is spelled, sits in a repository's issues,
-/// reviews or comments. Only used to refuse odd DELETE calls before another
-/// route could run them, so matching a whole neighbourhood here is deliberate;
-/// `admitted` alone decides what may run.
-fn names_comment_area(endpoint: &str) -> bool {
-    with_path_segments(endpoint, |segments| {
-        for (index, part) in segments.iter().enumerate() {
-            let skip = if part.eq_ignore_ascii_case("repos") {
-                3
-            } else if part.eq_ignore_ascii_case("repositories") {
-                2
-            } else {
-                continue;
-            };
-            let rest = segments.get(index + skip..).unwrap_or(&[]);
-            let head_is = |words: &[&str]| {
-                rest.first().is_some_and(|head| {
-                    words.iter().any(|word| head.eq_ignore_ascii_case(word))
-                })
-            };
-            let pull_target = match rest {
-                [one] => one.eq_ignore_ascii_case("pulls"),
-                [one, id] => one.eq_ignore_ascii_case("pulls") && is_comment_id(id),
-                _ => false,
-            };
-            if head_is(&["issues", "comments"])
-                || pull_target
-                || (head_is(&["pulls"])
-                    && rest.iter().any(|part| {
-                        part.eq_ignore_ascii_case("comments") || part.eq_ignore_ascii_case("reviews")
-                    }))
-            {
-                return true;
+/// Whether `endpoint` names one of the two comment deletion endpoints
+/// (`repos/OWNER/REPO/issues/comments/<one segment>` or the `pulls` path), in
+/// any spelling: with a leading slash, dot segments, escapes, or letter case.
+/// Anything with another segment count or a different tail (a label, a
+/// reaction under a comment, a review) is `false` and keeps its old route.
+fn names_comment_endpoint(endpoint: &str) -> bool {
+    fn named(segments: &[&str]) -> bool {
+        match segments {
+            [repos, owner, name, kind, comments, id] => {
+                repos.eq_ignore_ascii_case("repos")
+                    && !owner.is_empty()
+                    && !name.is_empty()
+                    && (kind.eq_ignore_ascii_case("issues") || kind.eq_ignore_ascii_case("pulls"))
+                    && comments.eq_ignore_ascii_case("comments")
+                    && !id.is_empty()
             }
+            _ => false,
         }
-        false
-    })
-    // An escape that can't be decoded hides the path.
-    .unwrap_or_else(|| {
-        let lower = endpoint.to_ascii_lowercase();
-        ["comments", "issues", "reviews"].into_iter().any(|word| lower.contains(word))
-    })
+    }
+
+    let raw_path = endpoint.split(['?', '#']).next().unwrap_or(endpoint);
+    let raw_path = raw_path.strip_prefix('/').unwrap_or(raw_path);
+    if named(&raw_path.split('/').collect::<Vec<_>>()) {
+        return true;
+    }
+    with_path_segments(endpoint, |segments| named(segments)).unwrap_or(false)
 }
 
 /// How a call is judged for comment deletion. `None` for any other call, which
-/// keeps comment reads and the bot's own-comment PATCH on their routes.
+/// keeps every other DELETE, comment read and bot edit on today's route.
 fn judge(args: &[OsString]) -> Option<Option<Request>> {
     let api = api_args(args)?;
     match Invocation::parse(api) {
         Some(invocation) => {
-            if invocation.effective_method() != "DELETE" || !names_comment_area(invocation.endpoint)
+            if invocation.effective_method() != "DELETE"
+                || !names_comment_endpoint(invocation.endpoint)
             {
                 return None;
             }
@@ -134,7 +118,7 @@ fn judge(args: &[OsString]) -> Option<Option<Request>> {
                 let lower = word.to_ascii_lowercase();
                 lower == "delete" || (lower.starts_with('-') && lower.contains("delete"))
             });
-            (delete_like && words().any(names_comment_area)).then_some(None)
+            (delete_like && words().any(names_comment_endpoint)).then_some(None)
         }
     }
 }

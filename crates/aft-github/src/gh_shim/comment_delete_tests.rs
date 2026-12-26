@@ -213,31 +213,6 @@ fn other_deletes_and_odd_spellings_are_refused_with_and_without_the_marker() {
             cases.push((words.iter().map(|word| word.to_string()).collect(), reason));
         }
         for path in [
-            format!("{repo}/issues/comments"),
-            format!("{repo}/issues/comments/"),
-            format!("{repo}/issues/7/comments"),
-            format!("{repo}/pulls/comments"),
-            format!("{repo}/pulls/7/comments"),
-            format!("{repo}/issues/comments/123/reactions/+1"),
-            format!("{repo}/issues/comments/123/reactions"),
-            format!("{repo}/pulls/comments/456/reactions/1"),
-            format!("{repo}/comments/123"),
-            format!("{repo}/comments/123/reactions/heart"),
-            format!("{repo}/comments"),
-            format!("{repo}/issues/123"),
-            format!("{repo}/issues"),
-            format!("{repo}/pulls/7/reviews/123"),
-            format!("{repo}/pulls/7/reviews/123/comments"),
-            format!("{repo}/pulls/7/comments/123"),
-            format!("{repo}/pulls/7"),
-        ] {
-            push(
-                &mut cases,
-                &["api", "-X", "DELETE", &path],
-                "gh_shim_unclassified",
-            );
-        }
-        for path in [
             format!("{repo}/issues/comments/abc"),
             format!("{repo}/issues/comments/123a"),
             format!("{repo}/issues/comments/-1"),
@@ -252,10 +227,6 @@ fn other_deletes_and_odd_spellings_are_refused_with_and_without_the_marker() {
             format!("{repo}/Issues/comments/123"),
             format!("{repo}/issues/Comments/123"),
             format!("//repos/test-org/unbound/issues/comments/123"),
-            format!("repositories/123/issues/comments/123"),
-            format!("https://api.github.com/{repo}/issues/comments/123"),
-            format!("https://github.com/{repo}/issues/comments/123"),
-            format!("{repo}/pulls/comments/456/extra"),
             format!("{ISSUE_COMMENT}?x=1"),
             format!("{ISSUE_COMMENT}#x"),
             format!("{PULL_COMMENT}?"),
@@ -350,6 +321,100 @@ fn other_deletes_and_odd_spellings_are_refused_with_and_without_the_marker() {
         for (words, reason) in &cases {
             let raw: Vec<&str> = words.iter().map(String::as_str).collect();
             fixture.refuses(&raw, reason);
+        }
+    }
+}
+
+/// A DELETE outside the two comment endpoints keeps the route and answer it
+/// had before this module existed, in a repository with a bot and without one.
+#[test]
+fn neighbouring_deletes_keep_their_old_answer_with_or_without_a_bot() {
+    let fixture = Fixture::new();
+    let repo_key = "test-org/project";
+    let repo = format!("repos/{repo_key}");
+    let suffixes = [
+        "/issues/5/labels/bug",
+        "/issues/comments/123/reactions/+1",
+        "/issues/comments/123/reactions",
+        "/pulls/comments/456/reactions/1",
+        "/issues/5",
+        "/issues",
+        "/issues/comments",
+        "/issues/comments/",
+        "/issues/7/comments",
+        "/pulls/comments",
+        "/pulls/7/comments",
+        "/comments/123",
+        "/pulls/7/reviews/123",
+        "/pulls/7/comments/123",
+        "/pulls/7",
+    ];
+
+    for bound in [false, true] {
+        let repositories = if bound {
+            json!({repo_key: "bot-agent"})
+        } else {
+            json!({})
+        };
+        crate::gh_shim::live_owners::decide_for_test(
+            &fixture.paths.root,
+            Some(&json!({
+                "format_version": 1,
+                "generation": 1,
+                "repositories": repositories,
+            })),
+        );
+        assert_eq!(
+            list_in_force(&fixture.paths)
+                .unwrap()
+                .bindings
+                .contains_key(repo_key),
+            bound,
+            "binding fixture setup"
+        );
+
+        for bypass in [None, Some("operator")] {
+            let _env = Env::set("GH_SHIM_BYPASS", bypass);
+            for suffix in suffixes {
+                let endpoint = format!("{repo}{suffix}");
+                let raw = vec!["api", "-X", "DELETE", endpoint.as_str()];
+                assert!(judge(&argv(&raw)).is_none(), "module claimed {endpoint}");
+                let _ = fs::remove_file(&fixture.paths.bypass_audit);
+                let (status, forwarded, lines) = fixture.run(&raw);
+                assert_eq!(
+                    forwarded.is_none(),
+                    bound || bypass.is_none(),
+                    "{raw:?}: {lines:?}"
+                );
+                if bound {
+                    // Unclassified write in a repository that has a bot.
+                    assert_eq!(status, REFUSAL_EXIT_STATUS, "{raw:?}: {lines:?}");
+                    assert_eq!(
+                        lines,
+                        [format!(
+                            "gh-shim: gh_shim_unclassified: {}",
+                            command_list::texts::undeclared(&argv(&raw))
+                        )]
+                    );
+                    assert!(!fixture.paths.bypass_audit.exists());
+                } else if bypass.is_some() {
+                    // Today's fallback for an undeclared write with no bot:
+                    // the operator's own gh runs, audited, without the shim's
+                    // --hostname pin.
+                    assert_eq!(status, 23, "{raw:?}: {lines:?}");
+                    assert_eq!(lines, Vec::<String>::new());
+                    let audit = read_bypass_audit(&fixture.paths).0.unwrap();
+                    assert_eq!(audit.len(), 1);
+                    assert_eq!(audit[0]["repository"], repo_key);
+                } else {
+                    assert_eq!(status, REFUSAL_EXIT_STATUS, "{raw:?}: {lines:?}");
+                    assert!(
+                        matches!(lines.as_slice(), [line] if line.starts_with("gh-shim: gh_shim_unbound_target:") && line.contains("GH_SHIM_BYPASS=operator")),
+                        "{raw:?}: {lines:?}"
+                    );
+                    assert!(!fixture.paths.bypass_audit.exists());
+                }
+            }
         }
     }
 }

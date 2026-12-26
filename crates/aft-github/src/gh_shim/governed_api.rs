@@ -71,3 +71,43 @@ fn own_comment_patch_canonicalization() -> Canonicalization {
         body_fields: vec!["body".to_string()],
     }
 }
+
+/// Split `/repos/<owner>/<repo>/issues/comments/<id>` into the canonical
+/// repository key and the comment id. Anything else - a full URL, a trailing
+/// segment, a non-numeric id - is not the declared endpoint.
+pub(super) fn own_comment_patch_target(path: &str) -> Option<(String, String)> {
+    let mut segments = path.strip_prefix('/').unwrap_or(path).split('/');
+    (segments.next()? == "repos").then_some(())?;
+    let owner = segments.next()?;
+    let name = segments.next()?;
+    (segments.next()? == "issues").then_some(())?;
+    (segments.next()? == "comments").then_some(())?;
+    let comment_id = segments.next()?;
+    if segments.next().is_some() {
+        return None;
+    }
+    if comment_id.is_empty() || !comment_id.chars().all(|value| value.is_ascii_digit()) {
+        return None;
+    }
+    let repository = canonical_repository_key(&format!("{owner}/{name}"))?;
+    Some((repository, comment_id.to_string()))
+}
+
+/// Read the replacement `body` text of an own-comment PATCH from `-f`/`--raw-field`
+/// or a JSON `--input` document, refusing any other field or flag.
+pub(super) fn own_comment_patch_payload<R: Read>(
+    args: &[OsString],
+    body_field: &str,
+    stdin: &mut R,
+) -> Result<String, CanonicalizeError> {
+    let mut fields =
+        v22_rows::api_fields_payload(args, &[body_field], "the governed comment PATCH", stdin)?;
+    fields
+        .remove(body_field)
+        .and_then(|value| value.as_str().map(str::to_string))
+        .ok_or_else(|| {
+            CanonicalizeError::unclassified(format!(
+                "the governed comment PATCH requires a {body_field}"
+            ))
+        })
+}

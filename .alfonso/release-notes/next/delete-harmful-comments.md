@@ -1,0 +1,1 @@
+- With your GitHub login (`GH_SHIM_BYPASS=operator`), an agent can delete a harmful comment on an issue or pull request. Deleting can't be undone, so save its text first.

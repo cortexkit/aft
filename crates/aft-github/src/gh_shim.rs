@@ -109,7 +109,10 @@ use captured_dispatch::run_captured_protected;
 #[cfg(test)]
 use captured_dispatch::{captured_plan, captured_rung_refusal};
 use command_list::list_in_force;
-use governed_api::{governed_api_canonicalization, is_reviewed_governed_api_rule};
+use governed_api::{
+    governed_api_canonicalization, is_reviewed_governed_api_rule, own_comment_patch_payload,
+    own_comment_patch_target,
+};
 #[cfg(test)]
 use operator_refusal::admin_refusal_text;
 use operator_refusal::{admin_tier_refusal_text, refuse_operator_command};
@@ -700,6 +703,7 @@ pub fn is_shim_invocation(program: &OsStr, args: &[OsString]) -> bool {
     crate::gh_shim_paths::started_as_gh(Some(program))
         || args.first().is_some_and(|arg| arg == OsStr::new("gh-shim"))
 }
+
 pub fn is_shim_invocation_from_env() -> bool {
     let mut argv = std::env::args_os();
     let Some(program) = argv.next() else {
@@ -2102,6 +2106,7 @@ fn is_reserved_self_report(args: &[OsString]) -> bool {
         .and_then(|arg| arg.to_str())
         .is_some_and(|arg| RESERVED_SELF_REPORT.contains(&arg))
 }
+
 fn status_audit_requested(args: &[OsString]) -> bool {
     args.first().and_then(|arg| arg.to_str()) == Some("--status") && has_exact_flag(args, "--audit")
 }
@@ -3285,15 +3290,18 @@ fn is_fields_only(canonical: &Canonicalization) -> bool {
         .iter()
         .any(|form| form == FIELDS_ONLY_FORM)
 }
+
 fn is_target_and_state(canonical: &Canonicalization) -> bool {
     canonical
         .argv_forms
         .iter()
         .any(|form| form == TARGET_AND_STATE_FORM)
 }
+
 fn is_reviewed_edit_last_tuple(manifest_version: u64, tuple: &str) -> bool {
     manifest_version >= 10 && V10_EDIT_LAST_TUPLES.contains(&tuple)
 }
+
 fn has_exact_flag(args: &[OsString], flag: &str) -> bool {
     args.iter().any(|arg| arg.to_str() == Some(flag))
 }
@@ -4401,44 +4409,6 @@ fn canonicalize_governed_api_from<R: Read>(
     })
 }
 
-/// Split `/repos/<owner>/<repo>/issues/comments/<id>` into the canonical
-/// repository key and the comment id. Anything else - a full URL, a trailing
-/// segment, a non-numeric id - is not the declared endpoint.
-fn own_comment_patch_target(path: &str) -> Option<(String, String)> {
-    let mut segments = path.strip_prefix('/').unwrap_or(path).split('/');
-    (segments.next()? == "repos").then_some(())?;
-    let owner = segments.next()?;
-    let name = segments.next()?;
-    (segments.next()? == "issues").then_some(())?;
-    (segments.next()? == "comments").then_some(())?;
-    let comment_id = segments.next()?;
-    if segments.next().is_some() {
-        return None;
-    }
-    if comment_id.is_empty() || !comment_id.chars().all(|value| value.is_ascii_digit()) {
-        return None;
-    }
-    let repository = canonical_repository_key(&format!("{owner}/{name}"))?;
-    Some((repository, comment_id.to_string()))
-}
-
-fn own_comment_patch_payload<R: Read>(
-    args: &[OsString],
-    body_field: &str,
-    stdin: &mut R,
-) -> Result<String, CanonicalizeError> {
-    let mut fields =
-        v22_rows::api_fields_payload(args, &[body_field], "the governed comment PATCH", stdin)?;
-    fields
-        .remove(body_field)
-        .and_then(|value| value.as_str().map(str::to_string))
-        .ok_or_else(|| {
-            CanonicalizeError::unclassified(format!(
-                "the governed comment PATCH requires a {body_field}"
-            ))
-        })
-}
-
 fn declared_body_value<R: Read>(
     value: &str,
     canonical: &Canonicalization,
@@ -4536,12 +4506,14 @@ fn unsupported_create_flag(value: &str) -> Option<&'static str> {
         .copied()
         .find(|flag| value == *flag || value.starts_with(&format!("{flag}=")))
 }
+
 fn unsupported_issue_edit_flag(value: &str) -> Option<&'static str> {
     ISSUE_EDIT_DESTRUCTIVE_FLAGS
         .iter()
         .copied()
         .find(|flag| value == *flag || value.starts_with(&format!("{flag}=")))
 }
+
 fn declared_issue_edit_repeated_value(
     value: &str,
     next: Option<&OsString>,
