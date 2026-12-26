@@ -4,6 +4,41 @@ use std::path::{Path, PathBuf};
 
 use crate::context::AppContext;
 
+/// The undo steps of an operation that saves one for each file before it writes
+/// the first. If it stops before that, for example because saving the next one
+/// failed, dropping this discards them: the next undo would otherwise restore
+/// files that never changed, and not the last real change.
+#[must_use]
+pub(super) struct UnwrittenSteps<'a> {
+    ctx: &'a AppContext,
+    session: &'a str,
+    op_id: &'a str,
+}
+
+impl<'a> UnwrittenSteps<'a> {
+    pub(super) fn new(ctx: &'a AppContext, session: &'a str, op_id: &'a str) -> Self {
+        Self {
+            ctx,
+            session,
+            op_id,
+        }
+    }
+
+    /// Keep the steps, because the files are written from here on.
+    pub(super) fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for UnwrittenSteps<'_> {
+    fn drop(&mut self) {
+        self.ctx
+            .backup()
+            .lock()
+            .discard_operation_entries(self.session, self.op_id);
+    }
+}
+
 /// Discard the undo steps that the failed operation `op_id` saved for `files`,
 /// except for the ones in `left`, which a rollback could not put back. Undo
 /// still offers their old text. A step for any other file would restore

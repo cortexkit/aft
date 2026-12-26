@@ -12,7 +12,7 @@ use aft_base::held_entry::HeldEntry;
 
 use crate::access_policy::AccessOperation;
 use crate::backup::CapturedRegularFile;
-use crate::commands::multi_file::discard_undo_steps_except;
+use crate::commands::multi_file::{discard_undo_steps_except, UnwrittenSteps};
 use crate::commands::rollback_outcome::RollbackOutcome;
 use crate::context::AppContext;
 use crate::edit::guarded::ReplacedFiles;
@@ -1210,6 +1210,7 @@ fn handle_glob_edit_match_inner(
         name
     };
 
+    let undo_steps = UnwrittenSteps::new(ctx, req.session(), op_id);
     for edit in &pending {
         let description = format!("glob_edit_match: {}", match_str);
         let backup_result =
@@ -1232,6 +1233,8 @@ fn handle_glob_edit_match_inner(
             return Response::error(&req.id, e.code(), e.to_string());
         }
     }
+
+    undo_steps.keep();
 
     // If one file can't be written, put back the ones before it, so callers
     // never observe a partially-applied glob edit. Saving the checkpoint and the

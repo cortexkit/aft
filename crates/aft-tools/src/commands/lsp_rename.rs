@@ -10,7 +10,7 @@ use lsp_types::{
 use serde::Deserialize;
 
 use crate::backup::CapturedRegularFile;
-use crate::commands::multi_file::discard_undo_steps_except;
+use crate::commands::multi_file::{discard_undo_steps_except, UnwrittenSteps};
 use crate::context::AppContext;
 use crate::edit::guarded::{ReplaceError, ReplacedFiles};
 use crate::edit::mutation;
@@ -413,6 +413,7 @@ fn snapshot_affected_files(
             })?;
     }
 
+    let undo_steps = UnwrittenSteps::new(ctx, session, op_id);
     let snapshot_result = (|| -> Result<(), LspError> {
         let mut backup = ctx.backup().lock();
         for path in &files {
@@ -438,6 +439,7 @@ fn snapshot_affected_files(
         delete_rename_checkpoint(ctx, session, &checkpoint_name);
         return Err(error);
     }
+    undo_steps.keep();
 
     Ok(RenameRollback {
         checkpoint_name,

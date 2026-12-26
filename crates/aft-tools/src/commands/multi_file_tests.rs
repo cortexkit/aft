@@ -243,3 +243,51 @@ fn glob_edit_rollback_keeps_a_save_and_names_its_checkpoint() {
     );
     assert_eq!(project.undoable(), [first]);
 }
+
+/// When the undo step of the second file can't be saved, nothing is written,
+/// and the next undo still belongs to the last real change.
+#[test]
+fn a_failed_undo_step_leaves_no_step_for_the_files_before_it() {
+    for glob in [false, true] {
+        let project = Project::new();
+        let first = project.file("a.ts", "before(1);\n");
+        let second = project.file("b.ts", "before(2);\nreal(1);\n");
+        let real = project.call(
+            "edit_match",
+            json!({ "file": second, "match": "real(1)", "replacement": "real(2)" }),
+            super::edit_match::handle_edit_match,
+        );
+        assert!(real.success, "{real:?}");
+        // No step can be added to a history that a newer version wrote.
+        let history = project
+            .ctx
+            .backup()
+            .lock()
+            .history_meta_path_for_test(SESSION, &second)
+            .unwrap();
+        let readable = text(&history);
+        let mut newer: Value = serde_json::from_str(&readable).unwrap();
+        newer["schema_version"] = json!(99);
+        std::fs::write(&history, newer.to_string()).unwrap();
+
+        let response = if glob {
+            project.glob_edit("*.ts")
+        } else {
+            project.ast_replace(false, &[&first, &second])
+        };
+
+        assert!(!response.success, "{response:?}");
+        assert_eq!(text(&first), "before(1);\n");
+        assert_eq!(text(&second), "before(2);\nreal(2);\n");
+        let had_a_step = project
+            .ctx
+            .backup()
+            .lock()
+            .discard_paths_for_tests()
+            .iter()
+            .any(|path| path.ends_with("a.ts"));
+        assert!(had_a_step, "the first file's step was never saved");
+        std::fs::write(&history, readable).unwrap();
+        assert_eq!(project.undoable(), [second]);
+    }
+}

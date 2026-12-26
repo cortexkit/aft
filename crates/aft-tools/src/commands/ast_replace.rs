@@ -15,7 +15,7 @@ use crate::commands::ast_scope::language::{
     hdl_gap, hdl_timeout_gap, hdl_timeout_response, io_error, within_deadline, AstDocument,
     AstLanguage,
 };
-use crate::commands::multi_file::{describe_left, discard_undo_steps_except};
+use crate::commands::multi_file::{describe_left, discard_undo_steps_except, UnwrittenSteps};
 use crate::context::AppContext;
 use crate::edit::guarded::ReplacedFiles;
 use crate::error::AftError;
@@ -501,6 +501,7 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
 
     // Phase 2 — serial apply. Backup + write must touch shared state (BackupStore
     // is `RefCell`-wrapped on AppContext) so this stays on the main thread.
+    let undo_steps = (!dry_run).then(|| UnwrittenSteps::new(ctx, req.session(), &op_id));
     let mut changes_to_apply: Vec<(FileChange, PathBuf, Option<String>)> = Vec::new();
     for change in computed {
         total_replacements += change.replacement_count;
@@ -574,9 +575,6 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                 }),
             );
         }
-        ctx.backup()
-            .lock()
-            .discard_operation_entries(req.session(), &op_id);
         return Response::error_with_data(
             &req.id,
             "invalid_rewrite",
@@ -597,9 +595,6 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
             if let Err(e) = HeldEntry::for_content(validated_path.as_path())
                 .and_then(|entry| entry.open(false, true))
             {
-                ctx.backup()
-                    .lock()
-                    .discard_operation_entries(req.session(), &op_id);
                 return Response::error_with_data(
                     &req.id,
                     "io_error",
@@ -614,6 +609,10 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                     }),
                 );
             }
+        }
+
+        if let Some(undo_steps) = undo_steps {
+            undo_steps.keep();
         }
 
         // Saving the undo steps and writing the files before this one took
