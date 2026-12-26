@@ -1,3 +1,4 @@
+import { isTerminalStatus } from "@cortexkit/aft-bridge";
 import { Cause, Effect, Stream } from "effect";
 import { bgCompletionConsumed, markHeldBgCompletions } from "./bg-notifications.js";
 import { error as logError, warn } from "./logger.js";
@@ -91,6 +92,11 @@ export function _v2SessionCountForTest(client: object): number {
   return locations.get(client)?.size ?? 0;
 }
 
+/** Test-only count of the background tasks that a session still owns. */
+export function _v2TaskCountForTest(client: object, sessionID: string): number {
+  return locations.get(client)?.get(sessionID)?.tasks.size ?? 0;
+}
+
 function newSessionWatches(): SessionWatches {
   return {
     stopped: false,
@@ -130,9 +136,32 @@ export function v2StopEpoch(client: unknown, sessionID: string): number {
   return stateFor(client, sessionID)?.stopEpoch ?? 0;
 }
 
+/** The parts of a tool call that a later request for its session needs. */
+interface SessionRuntime {
+  hostVersion?: 2;
+  sessionID: string;
+  directory: string;
+  worktree?: string;
+  directoryIsSessionRoot?: boolean;
+}
+
+/**
+ * A copy to keep after the call. The host's context of a call also holds its
+ * signal and the chat of its step, so to keep the context keeps all of these
+ * in memory for as long as the task or the watch.
+ *
+ * Make a function to keep only in a function that never gets the context, as
+ * `killLater` and `cancelLater` do. In Bun, a function made in an async
+ * function keeps all parameters of that function, also those it doesn't use.
+ */
+function runtimeToKeep(call: SessionRuntime): SessionRuntime {
+  const { hostVersion, sessionID, directory, worktree, directoryIsSessionRoot } = call;
+  return { hostVersion, sessionID, directory, worktree, directoryIsSessionRoot };
+}
+
 async function killBackgroundTask(
   ctx: PluginContext,
-  runtime: { sessionID: string; directory: string },
+  runtime: SessionRuntime,
   taskId: string,
 ): Promise<void> {
   stateFor(ctx.client, runtime.sessionID, false)?.stoppedTasks.add(taskId);
@@ -155,16 +184,20 @@ async function killBackgroundTask(
   markHeldBgCompletions(runtime.sessionID);
 }
 
+function killLater(ctx: PluginContext, runtime: SessionRuntime, taskId: string) {
+  return () => killBackgroundTask(ctx, runtime, taskId);
+}
+
 /** Only a command's spawning call records ownership; watching another session's task does not. */
 export async function trackV2BackgroundTask(
   ctx: PluginContext,
-  runtime: { sessionID: string; directory: string },
+  call: SessionRuntime,
   taskId: string,
   startedEpoch: number,
 ): Promise<void> {
-  const state = stateFor(ctx.client, runtime.sessionID);
+  const state = stateFor(ctx.client, call.sessionID);
   if (!state) return;
-  const kill = () => killBackgroundTask(ctx, runtime, taskId);
+  const kill = killLater(ctx, runtimeToKeep(call), taskId);
   // A background spawn can answer after its tool was interrupted, even after
   // a new execution started. A deliberate stop still owns that late task.
   if (state.stopped || state.stopEpoch !== startedEpoch) {
@@ -172,6 +205,28 @@ export async function trackV2BackgroundTask(
     return;
   }
   state.tasks.set(taskId, kill);
+}
+
+/**
+ * Ends the ownership of a task whose end the agent got from bash_status,
+ * bash_watch or bash_kill, because a stop has nothing to kill. Its completion
+ * may never be delivered, so nothing else would. Wakes and watches stay.
+ * A task stays while a process that it started still runs, or while AFT can't
+ * tell, because a stop must kill that process.
+ */
+export function noteV2TaskStatus(
+  client: unknown,
+  sessionID: string,
+  taskId: string,
+  data: Record<string, unknown>,
+): void {
+  const { status, live_descendants: left, live_descendants_unavailable: unchecked } = data;
+  if (!isTerminalStatus(status) || status === "fate_unknown") return;
+  if (!Array.isArray(left) || left.length > 0 || unchecked) return;
+  const tasks = stateFor(client, sessionID, false)?.tasks;
+  tasks?.delete(taskId);
+  // The agent can name a remote task by its job ID.
+  if (typeof data.task_id === "string") tasks?.delete(data.task_id);
 }
 
 async function killStoppedBackgroundTasks(
@@ -331,15 +386,8 @@ export function forgetV2Watch(client: unknown, sessionID: string, taskId: string
   }
 }
 
-export async function trackV2Watch(
-  ctx: PluginContext,
-  runtime: { sessionID: string; directory: string },
-  taskId: string,
-  watchId: unknown,
-): Promise<void> {
-  const state = stateFor(ctx.client, runtime.sessionID);
-  if (!state || typeof watchId !== "string") return;
-  const cancel = () =>
+function cancelLater(ctx: PluginContext, runtime: SessionRuntime, taskId: string, watchId: string) {
+  return () =>
     callBashBridge(
       ctx,
       runtime,
@@ -347,10 +395,22 @@ export async function trackV2Watch(
       { task_id: taskId, watch_id: watchId },
       { abortSignal: undefined },
     );
+}
+
+export async function trackV2Watch(
+  ctx: PluginContext,
+  call: SessionRuntime,
+  taskId: string,
+  watchId: unknown,
+): Promise<void> {
+  const { sessionID } = call;
+  const state = stateFor(ctx.client, sessionID);
+  if (!state || typeof watchId !== "string") return;
+  const cancel = cancelLater(ctx, runtimeToKeep(call), taskId, watchId);
   // Registration may finish after the execution's stop event was pulled.
   if (state.stopped) {
     await cancel();
-    if (sessionDeleted(ctx.client, runtime.sessionID)) releaseSessionState(runtime.sessionID);
+    if (sessionDeleted(ctx.client, sessionID)) releaseSessionState(sessionID);
     return;
   }
   state.wakes.add(taskId);
