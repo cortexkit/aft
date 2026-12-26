@@ -754,7 +754,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                 );
                 lines.extend(
                     evicted_checkpoints(response)
-                        .map(|names| format!("evicted older checkpoint {names}")),
+                        .map(|names| format!("removed older checkpoint to make room: {names}")),
                 );
                 lines.join("\n")
             } else {
@@ -779,7 +779,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                 }
                 lines.extend(
                     evicted_checkpoints(response)
-                        .map(|names| format!("evicted older checkpoint {names}")),
+                        .map(|names| format!("removed older checkpoint to make room: {names}")),
                 );
                 lines.join("\n")
             }
@@ -5501,7 +5501,7 @@ mod safety_checkpoint_format_tests {
             response["evicted"] = json!(["old-1", "old-2"]);
             assert_eq!(
                 render("undo", response),
-                format!("{restored}\nevicted older checkpoint old-1, old-2")
+                format!("{restored}\nremoved older checkpoint to make room: old-1, old-2")
             );
         }
     }

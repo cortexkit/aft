@@ -256,6 +256,8 @@ fn save_external_change(
 /// Why there is nothing to restore for an edit that an older version made
 /// through a link: it saved the link instead of the text.
 const ONLY_A_LINK: &str = "link_only";
+const ONLY_A_LINK_SAVED: &str =
+    "an older version of AFT made it through a link and saved only the link, not the text";
 
 /// Check the location whose newest undo step the caller means with `named`,
 /// which was checked already. An edit through a link is saved for the file the
@@ -418,7 +420,7 @@ fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Respon
                 Ok(Some(mut operation)) => {
                     operation.warnings.extend(without_text.iter().map(|path| {
                         format!(
-                            "{}: undo unavailable because backup was skipped ({ONLY_A_LINK})",
+                            "{}: undo unavailable for this change: {ONLY_A_LINK_SAVED}",
                             path.display()
                         )
                     }));
@@ -509,9 +511,13 @@ fn backup_skipped_response(req: &RawRequest, reason: &str) -> Response {
     Response::error_with_data(
         &req.id,
         "no_undo_history",
-        format!(
-            "undo is unavailable for this change because its backup snapshot was skipped ({reason})"
-        ),
+        if reason == ONLY_A_LINK {
+            format!("undo is unavailable for this change: {ONLY_A_LINK_SAVED}")
+        } else {
+            format!(
+                "undo is unavailable for this change because its backup snapshot was skipped ({reason})"
+            )
+        },
         serde_json::json!({ "backup_skipped_reason": reason }),
     )
 }
