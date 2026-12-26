@@ -529,7 +529,9 @@ mod unix {
         *time.lock() += LOCK_POLL;
         coordinator.drive();
         let event = next_task(&mut coordinator).await;
-        assert!(matches!(event, Event::Validated(s, _, Ok(CacheStatus::Busy)) if s.id == spec.id));
+        assert!(
+            matches!(event, Event::Validated(s, _, Ok(CacheStatus::Busy), None) if s.id == spec.id)
+        );
         coordinator.complete(event);
         coordinator.drive();
         assert!(coordinator.tasks.is_empty(), "must wait for the next poll");
@@ -538,7 +540,9 @@ mod unix {
         *time.lock() += LOCK_POLL;
         coordinator.drive();
         let event = next_task(&mut coordinator).await;
-        assert!(matches!(event, Event::Validated(s, _, Ok(CacheStatus::Miss)) if s.id == spec.id));
+        assert!(
+            matches!(event, Event::Validated(s, _, Ok(CacheStatus::Miss), None) if s.id == spec.id)
+        );
         coordinator.complete(event);
         assert!(
             coordinator.due(spec, *time.lock()),
@@ -551,7 +555,7 @@ mod unix {
         coordinator.complete(event);
         let event = next_task(&mut coordinator).await;
         assert!(
-            matches!(event, Event::Validated(s, _, Ok(CacheStatus::Hit(_))) if s.id == spec.id)
+            matches!(event, Event::Validated(s, _, Ok(CacheStatus::Hit(_)), None) if s.id == spec.id)
         );
         coordinator.complete(event);
         coordinator.drive();
