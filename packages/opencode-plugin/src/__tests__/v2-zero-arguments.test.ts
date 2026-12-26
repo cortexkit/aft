@@ -14,6 +14,7 @@ async function check(value: unknown) {
       batch: z.array(z.string()).min(1),
       contextLines: optionalInt(1, 100),
       offset: optionalInt(0, 100),
+      topK: z.number().positive().optional(),
       line: z.number().int().min(1),
     },
     execute: async () => "",
@@ -23,7 +24,7 @@ async function check(value: unknown) {
 }
 
 test("a 0 for an optional number above 0 counts as not given", async () => {
-  expect(await check({ batch: ["a"], line: 2, contextLines: 0, offset: 0 })).toEqual({
+  expect(await check({ batch: ["a"], line: 2, contextLines: 0, offset: 0, topK: 0 })).toEqual({
     value: { batch: ["a"], line: 2, offset: 0 },
   });
 });
