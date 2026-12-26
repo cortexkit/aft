@@ -696,10 +696,21 @@ impl GithubReadEngine {
                         "GitHub read worker stopped before completing".to_string(),
                     ))
                 });
-                let waiters = state.lock().flights.remove(&slot).unwrap_or_default();
+                let mut waiters = state.lock().flights.remove(&slot).unwrap_or_default();
+                // The text is ready now, but images can take longer than any
+                // reader waits, so readers without images are answered first.
+                waiters.sort_by_key(|waiter| wants_images(&waiter.request, waiter.view));
                 // Coalesced readers share one download of each image.
                 let downloads = FlightImageDownloads::new(downloader.as_ref());
                 for waiter in waiters {
+                    let receiver = waiter.sender.receiver();
+                    if receiver.is_gone() {
+                        continue;
+                    }
+                    let downloads = AwaitedImageDownloads {
+                        inner: &downloads,
+                        receiver,
+                    };
                     let _names = waiter.reply_names.enter();
                     let result = match &fetched {
                         Ok(document) => {
@@ -803,6 +814,30 @@ enum DocumentSource<'a> {
     Cached(&'a GithubReadCacheEntry),
 }
 
+fn wants_images(request: &GithubReadRequest, view: GithubReadView) -> bool {
+    view == GithubReadView::Document && request.vision_capability == Some(true)
+}
+
+/// Stops starting downloads once the reader they are for no longer waits. The
+/// fetched document is in the cache by then, and images are never stored.
+struct AwaitedImageDownloads<'a> {
+    inner: &'a dyn GithubImageDownloader,
+    receiver: crate::pending_response::ReceiverWatch,
+}
+
+impl GithubImageDownloader for AwaitedImageDownloads<'_> {
+    fn download(
+        &self,
+        url: &url::Url,
+        maximum_bytes: usize,
+    ) -> Result<Option<super::attachments::DownloadedGithubImage>, String> {
+        if self.receiver.is_gone() {
+            return Err("nobody waits for this image any more".to_string());
+        }
+        self.inner.download(url, maximum_bytes)
+    }
+}
+
 fn complete_with_optional_attachments(
     request: &GithubReadRequest,
     selector: GithubReadSelector,
@@ -811,8 +846,7 @@ fn complete_with_optional_attachments(
     view: GithubReadView,
     source: DocumentSource<'_>,
 ) -> Result<GithubReadCompletion, GithubReadError> {
-    let attachments = if view == GithubReadView::Document && request.vision_capability == Some(true)
-    {
+    let attachments = if wants_images(request, view) {
         download_github_image_attachments(&canonical_text, downloader)
     } else {
         Vec::new()

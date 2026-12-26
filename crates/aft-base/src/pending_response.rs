@@ -61,6 +61,7 @@ pub fn deferred_completion_wake() -> DeferredCompletionWake {
 pub struct PendingResponseSender<T> {
     // Field drop order matters: disconnect before publishing the wake.
     sender: std::sync::mpsc::SyncSender<T>,
+    receiver: ReceiverWatch,
     _completion_wake: DeferredCompletionWake,
 }
 
@@ -68,10 +69,27 @@ impl<T> PendingResponseSender<T> {
     pub fn send(self, value: T) -> Result<(), std::sync::mpsc::SendError<T>> {
         self.sender.send(value)
     }
+
+    /// For a producer whose work is of no use once nobody waits for the value.
+    pub fn receiver(&self) -> ReceiverWatch {
+        self.receiver.clone()
+    }
+}
+
+/// Tells whether the receiver of a pending response still exists.
+#[derive(Clone)]
+pub struct ReceiverWatch(std::sync::Weak<()>);
+
+impl ReceiverWatch {
+    pub fn is_gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
 }
 
 pub struct PendingResponseReceiver<T> {
     receiver: std::sync::mpsc::Receiver<T>,
+    /// Dropped with the receiver, which [`ReceiverWatch`] sees.
+    _exists: std::sync::Arc<()>,
     pub wake_installed: bool,
 }
 
@@ -95,13 +113,16 @@ pub fn pending_response_channel<T>() -> (PendingResponseSender<T>, PendingRespon
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     let completion_wake = deferred_completion_wake();
     let wake_installed = completion_wake.0.is_some();
+    let exists = std::sync::Arc::new(());
     (
         PendingResponseSender {
             sender,
+            receiver: ReceiverWatch(std::sync::Arc::downgrade(&exists)),
             _completion_wake: completion_wake,
         },
         PendingResponseReceiver {
             receiver,
+            _exists: exists,
             wake_installed,
         },
     )

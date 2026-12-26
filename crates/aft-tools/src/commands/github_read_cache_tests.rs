@@ -822,6 +822,145 @@ fn coalesced_vision_readers_download_each_image_once() {
     assert_eq!(downloader.0.load(Ordering::SeqCst), 2);
 }
 
+/// Reports each download and holds it until the test drops its release sender.
+struct HeldDownloader {
+    started: std::sync::mpsc::SyncSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl GithubImageDownloader for HeldDownloader {
+    fn download(
+        &self,
+        _url: &url::Url,
+        _maximum_bytes: usize,
+    ) -> Result<Option<DownloadedGithubImage>, String> {
+        let _ = self.started.send(());
+        let _ = self.release.lock().recv();
+        Ok(None)
+    }
+}
+
+/// One fetch of a document with two images, held until the test releases it.
+/// The receivers report the start of the fetch and of each download.
+struct HeldImageRead {
+    engine: GithubReadEngine,
+    downloader: Arc<HeldDownloader>,
+    fetch_started: std::sync::mpsc::Receiver<()>,
+    release_fetch: std::sync::mpsc::SyncSender<()>,
+    download_started: std::sync::mpsc::Receiver<()>,
+    release_downloads: std::sync::mpsc::SyncSender<()>,
+}
+
+const HELD_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl HeldImageRead {
+    fn new() -> Self {
+        let (fetch_tx, fetch_started) = std::sync::mpsc::sync_channel(8);
+        let (release_fetch, fetch_rx) = std::sync::mpsc::sync_channel(1);
+        let (download_tx, download_started) = std::sync::mpsc::sync_channel(8);
+        let (release_downloads, download_rx) = std::sync::mpsc::sync_channel(1);
+        let downloader = Arc::new(HeldDownloader {
+            started: download_tx,
+            release: Mutex::new(download_rx),
+        });
+        let engine = GithubReadEngine::new(
+            Arc::new(MemoryCache::default()),
+            Arc::new(ImageFetcher {
+                started: fetch_tx,
+                release: Mutex::new(Some(fetch_rx)),
+            }),
+            downloader.clone(),
+            Arc::new(FixtureClock::new(2_000)),
+        );
+        Self {
+            engine,
+            downloader,
+            fetch_started,
+            release_fetch,
+            download_started,
+            release_downloads,
+        }
+    }
+
+    fn read_with_images(&self) -> GithubReadStart {
+        self.engine
+            .start(
+                &enabled_gh_read(),
+                request(Some(true)),
+                GithubReadSelector::default(),
+            )
+            .unwrap()
+    }
+
+    /// The thread that answers the readers has let go of the downloader.
+    fn wait_for_the_end_of_the_flight(&self) {
+        let deadline = std::time::Instant::now() + HELD_READ_LIMIT;
+        // One count is this test's, one the engine's.
+        while Arc::strong_count(&self.downloader) > 2 {
+            assert!(std::time::Instant::now() < deadline, "the flight ends");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn an_outline_of_the_same_fetch_does_not_wait_for_the_images_of_a_reader() {
+    let read = HeldImageRead::new();
+    let with_images = read.read_with_images();
+    read.fetch_started
+        .recv_timeout(HELD_READ_LIMIT)
+        .expect("live fetch started");
+    let outline = read
+        .engine
+        .start_with_view(
+            &enabled_gh_read(),
+            request(Some(true)),
+            GithubReadSelector::default(),
+            GithubReadView::Outline,
+        )
+        .unwrap();
+    read.release_fetch.send(()).unwrap();
+    read.download_started
+        .recv_timeout(HELD_READ_LIMIT)
+        .expect("the images are downloaded for the reader that wants them");
+    let GithubReadStart::Deferred(outline) = outline else {
+        panic!("live reads must be deferred");
+    };
+    let answered = outline.try_complete();
+    drop(read.release_downloads);
+    assert!(
+        answered.is_some_and(|answer| answer.is_ok()),
+        "the outline was answered before the first download"
+    );
+    fetched_text(with_images);
+}
+
+#[test]
+fn images_are_not_downloaded_for_a_reader_that_stopped_waiting() {
+    // Stopped before the document arrived: no download at all.
+    let read = HeldImageRead::new();
+    let abandoned = read.read_with_images();
+    read.fetch_started
+        .recv_timeout(HELD_READ_LIMIT)
+        .expect("live fetch started");
+    drop(abandoned);
+    read.release_fetch.send(()).unwrap();
+    read.wait_for_the_end_of_the_flight();
+    assert!(read.download_started.try_recv().is_err());
+
+    // Stopped during the first of two downloads: the second never starts.
+    let read = HeldImageRead::new();
+    let abandoned = read.read_with_images();
+    read.release_fetch.send(()).unwrap();
+    read.download_started
+        .recv_timeout(HELD_READ_LIMIT)
+        .expect("first download started");
+    drop(abandoned);
+    read.release_downloads.send(()).unwrap();
+    read.wait_for_the_end_of_the_flight();
+    assert!(read.download_started.try_recv().is_err());
+}
+
 /// A gated fetcher whose live fetch stays running until the test lets it
 /// finish, the sender that does so, and the receiver of its start reports
 /// (kept alive so the fetcher can report).
