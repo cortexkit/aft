@@ -118,7 +118,7 @@ fn similar_names(folder: &Path, wanted: &str, only_folders: bool) -> std::io::Re
         else {
             continue;
         };
-        if only_folders && !entry.path().is_dir() {
+        if only_folders && !is_folder(&entry) {
             continue;
         }
         if let Some(score) = distance(&wanted, &name.to_lowercase()) {
@@ -132,6 +132,14 @@ fn similar_names(folder: &Path, wanted: &str, only_folders: bool) -> std::io::Re
         .map(|(_, name)| name)
         .filter(|name| !has_other_names(&folder.join(name)))
         .collect())
+}
+
+/// Whether an entry is a folder. On Windows a link isn't followed: it can lead to
+/// another computer, which Windows would sign in to before anybody was asked.
+fn is_folder(entry: &fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|kind| {
+        kind.is_dir() || (cfg!(unix) && kind.is_symlink() && entry.path().is_dir())
+    })
 }
 
 fn listed(folder: &Path) -> std::io::Result<impl Iterator<Item = std::io::Result<fs::DirEntry>>> {
