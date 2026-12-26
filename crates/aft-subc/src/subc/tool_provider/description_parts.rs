@@ -20,12 +20,26 @@ fn name_in<'a>(key: &str, served: &'a [&str]) -> Option<&'a str> {
 }
 
 pub(in crate::subc) fn render(parts: &Value, served: &[&str]) -> String {
+    render_with_awaited_work(parts, served, false)
+}
+
+fn render_with_awaited_work(parts: &Value, served: &[&str], awaited_work: bool) -> String {
     let mut output = String::new();
-    render_into(parts, &|key| name_in(key, served), &mut output);
+    render_into(
+        parts,
+        &|key| name_in(key, served),
+        awaited_work,
+        &mut output,
+    );
     output
 }
 
-fn render_into<'a>(parts: &Value, name_of: &impl Fn(&str) -> Option<&'a str>, out: &mut String) {
+fn render_into<'a>(
+    parts: &Value,
+    name_of: &impl Fn(&str) -> Option<&'a str>,
+    awaited_work: bool,
+    out: &mut String,
+) {
     for part in parts.as_array().expect("description parts are a list") {
         if let Some(text) = part.as_str() {
             out.push_str(text);
@@ -47,7 +61,13 @@ fn render_into<'a>(parts: &Value, name_of: &impl Fn(&str) -> Option<&'a str>, ou
                 name_of(key.as_str().expect("description dependency names a tool")).is_some()
             });
             if let Some(branch) = part.get(if available { "parts" } else { "else" }) {
-                render_into(branch, name_of, out);
+                render_into(branch, name_of, awaited_work, out);
+            }
+        } else if let Some(capability) = part.get("needs_capability").and_then(Value::as_str) {
+            let available =
+                capability == cortexkit_role_agent_orchestrator::AWAITED_WORK && awaited_work;
+            if let Some(branch) = part.get(if available { "parts" } else { "else" }) {
+                render_into(branch, name_of, awaited_work, out);
             }
         } else if let Some(separator) = part.get("join").and_then(Value::as_str) {
             let mut prefix = part.get("before").and_then(Value::as_str).unwrap_or("");
@@ -56,7 +76,7 @@ fn render_into<'a>(parts: &Value, name_of: &impl Fn(&str) -> Option<&'a str>, ou
                 .as_array()
                 .expect("description join has an item list")
             {
-                render_into(item, name_of, &mut item_text);
+                render_into(item, name_of, awaited_work, &mut item_text);
                 if !item_text.is_empty() {
                     out.push_str(prefix);
                     out.push_str(&item_text);
@@ -78,6 +98,7 @@ pub(super) struct CatalogDescriptions {
     pub confined: bool,
     pub hashline: bool,
     pub worker_watch: bool,
+    pub awaited_work: bool,
 }
 
 impl CatalogDescriptions {
@@ -100,7 +121,7 @@ impl CatalogDescriptions {
                 self.revision_reads,
                 self.local_secrets,
             ) {
-                let mut description = render(parts, &served);
+                let mut description = render_with_awaited_work(parts, &served, self.awaited_work);
                 if self.confined {
                     confined::trim(&mut description);
                 }

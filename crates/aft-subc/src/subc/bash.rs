@@ -17,7 +17,10 @@ pub(super) use retained_handoff::{
     background_handoff_result, person_detach_message, DisplayHandoff,
 };
 
-use super::awaited_work::Promotion as AwaitedPromotion;
+use super::awaited_work::{
+    finalize_timed_promotion_reply, promoted_task, set_awaited_handoff_text,
+    Promotion as AwaitedPromotion,
+};
 use super::*;
 mod finished_reply;
 mod handoff;
@@ -182,7 +185,7 @@ enum BashSpawnControl {
 enum BashPollControl {
     Done,
     HandedOff,
-    TimedHandback,
+    AwaitedHandback,
     Promote,
     Wait,
     /// The module loop already answered the call; the poll changed nothing.
@@ -3153,6 +3156,7 @@ fn submit_admitted_bash(
         };
         tokio::pin!(spawn_future);
         let mut answered_startup = false;
+        let mut explicit_open_at_startup = false;
         let spawn_response = tokio::select! {
             biased;
             response = &mut spawn_future => response,
@@ -3225,7 +3229,12 @@ fn submit_admitted_bash(
                         });
                         let caller_waits = !cancel.connection.is_cancelled() && !cancel.route.is_cancelled() && claim.try_claim_for_wait_task();
                         let mut result = if caller_waits {
-                            let result = bash_result_from_response(response, &format_context);
+                            let mut result = bash_result_from_response(response, &format_context);
+                            if let (Some(candidate), Some(key)) = (&awaited, promoted_task(&result.response)) {
+                                let opened = candidate.open(spawn_ctx.bash_background(), key, Some(reply_budget)).await;
+                                explicit_open_at_startup = true;
+                                set_awaited_handoff_text(&mut result, opened);
+                            }
                             let awaited = awaited_promotion.as_ref().filter(|_| !cancel.drain.is_active());
                             Some(finalize_timed_promotion_reply(result, spawn_ctx.bash_background(), awaited, None, reply_budget).await)
                         } else {
@@ -3248,12 +3257,26 @@ fn submit_admitted_bash(
                 && !claim.claimed_by_module_loop()
                 && !cancel.connection.is_cancelled()
                 && !cancel.route.is_cancelled();
-            if let Some(key) = key {
-                if candidate
-                    .open(spawn_ctx.bash_background(), key, caller_waits)
-                    .await
-                {
-                    let response = match &spawn_control {
+            if let Some(key) = key.filter(|_| !explicit_open_at_startup) {
+                let handing_back = caller_waits && promoted_task(&spawn_response).is_some();
+                let opened = candidate
+                    .open(
+                        spawn_ctx.bash_background(),
+                        key,
+                        handing_back.then_some(reply_budget),
+                    )
+                    .await;
+                // A server-owned call that also asked to block still has an
+                // inline result if registration fails. It has not handed back a task.
+                let stays_held = matches!(
+                    &spawn_control,
+                    Ok(BashSpawnControl::Foreground {
+                        blocking_intent: true,
+                        ..
+                    })
+                );
+                if handing_back && (opened || !stays_held) {
+                    let mut response = match &spawn_control {
                         Ok(BashSpawnControl::Foreground {
                             detach_on_user_message,
                             ..
@@ -3324,6 +3347,9 @@ fn submit_admitted_bash(
                             })
                         }
                     };
+                    if let Some(result) = &mut response {
+                        set_awaited_handoff_text(result, opened);
+                    }
                     send_bash_deferred_completion(
                         &completion_tx,
                         &task_metrics,
@@ -3367,7 +3393,7 @@ fn submit_admitted_bash(
             )
             .await
             {
-                let (response, promoted) = foreground_runon_reply(
+                let (response, _) = foreground_runon_reply(
                     response,
                     foreground_runon_deadline.map(|at| reply_budget.io_deadline(at)),
                     background_runon,
@@ -3382,7 +3408,9 @@ fn submit_admitted_bash(
                 );
                 let mut result = if claim.try_claim_for_wait_task() {
                     let result = bash_result_from_response(response, &format_context);
-                    let awaited = awaited_promotion.as_ref().filter(|_| promoted);
+                    let awaited = awaited_promotion
+                        .as_ref()
+                        .filter(|_| !cancel.drain.is_active());
                     Some(
                         finalize_timed_promotion_reply(
                             result,
@@ -4380,6 +4408,9 @@ async fn run_deferred_bash_wait(
                                 if claim_for_poll.answered_elsewhere() {
                                     return abandon_bash_poll(request_id_for_poll, &mut poll_control_tx);
                                 }
+                                if let Some(awaited) = &awaited_for_poll {
+                                    awaited.prepare(ctx.bash_background(), &task_id_for_poll);
+                                }
                                 let response = crate::commands::bash_orchestrate::detach_wait_mode_bash(
                                     ctx,
                                     &task_id_for_poll,
@@ -4403,7 +4434,7 @@ async fn run_deferred_bash_wait(
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
                                     allow_bg_completions,
-                                    BashPollControl::HandedOff,
+                                    BashPollControl::AwaitedHandback,
 
                                 );
                             }
@@ -4447,7 +4478,7 @@ async fn run_deferred_bash_wait(
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
                                     allow_bg_completions,
-                                    BashPollControl::TimedHandback,
+                                    BashPollControl::AwaitedHandback,
                                 );
                             }
                             match crate::commands::bash_orchestrate::decide_bash_step(
@@ -4554,7 +4585,7 @@ async fn run_deferred_bash_wait(
                 )
                 .await;
                 match poll_control_rx.await.unwrap_or(BashPollControl::Done) {
-                    control @ (BashPollControl::Done | BashPollControl::HandedOff | BashPollControl::TimedHandback) => {
+                    control @ (BashPollControl::Done | BashPollControl::HandedOff | BashPollControl::AwaitedHandback) => {
                         if !matches!(control, BashPollControl::Done) {
                             metrics.step_order.moved_to_background(route, corr);
                         }
@@ -4586,7 +4617,7 @@ async fn run_deferred_bash_wait(
                             &task_id,
                             &session_id,
                             log_issuer.as_deref(),
-                            awaited_promotion.as_ref().filter(|_| matches!(control, BashPollControl::TimedHandback)),
+                            awaited_promotion.as_ref().filter(|_| matches!(control, BashPollControl::AwaitedHandback)),
                             reply_budget,
                         )
                         .await;
@@ -4973,34 +5004,6 @@ async fn send_ready_bash_result(
     }
 }
 
-fn promoted_task(response: &Response) -> Option<&str> {
-    if response.success && crate::commands::bash_orchestrate::reply_announces_live_task(response) {
-        response.data["task_id"].as_str()
-    } else {
-        None
-    }
-}
-
-async fn finalize_timed_promotion_reply(
-    result: ToolCallResult,
-    registry: &crate::bash_background::BgTaskRegistry,
-    awaited: Option<&AwaitedPromotion>,
-    prepared_key: Option<&str>,
-    reply_budget: crate::blocking_wait::ReplyBudget,
-) -> ToolCallResult {
-    let task = promoted_task(&result.response);
-    let key = prepared_key.or(task);
-    if let (Some(awaited), Some(key)) = (awaited, key) {
-        let opened = awaited
-            .before_reply(registry, key, (task == Some(key)).then_some(reply_budget))
-            .await;
-        // The text is unchanged for both outcomes. The Open result, not the
-        // task's running status, tells us how its completion will be delivered.
-        log::debug!("awaited-work promotion for {key}: opened={opened}");
-    }
-    result
-}
-
 #[cfg(all(test, unix))]
 pub(super) async fn committed_startup_reply_for_test(
     awaited: &AwaitedPromotion,
@@ -5302,6 +5305,9 @@ pub(super) async fn assert_deferred_wait_entrypoint_for_test(
 ) {
     grant_path_tests::assert_deferred_wait_entrypoint(command, Some(release)).await;
 }
+
+#[cfg(all(test, unix))]
+pub(super) use grant_path_tests::{capture_fixture, remote_runon_stub};
 
 #[cfg(test)]
 mod grant_path_tests {
@@ -6924,7 +6930,7 @@ mod grant_path_tests {
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
     /// Runs the bash handler with a remote policy pointing at the fake runner.
-    fn remote_runon_stub(mut req: RawRequest, ctx: &AppContext) -> Response {
+    pub(in crate::subc) fn remote_runon_stub(mut req: RawRequest, ctx: &AppContext) -> Response {
         req.params
             .as_object_mut()
             .unwrap()
@@ -7445,7 +7451,7 @@ mod grant_path_tests {
         }
     }
 
-    async fn capture_fixture(
+    pub(in crate::subc) async fn capture_fixture(
         script: aft_engine::test_bridge::bash_remote::remote_wire::Script,
     ) -> (
         aft_engine::test_bridge::bash_remote::remote_wire::Daemon,

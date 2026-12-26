@@ -285,8 +285,8 @@ pub(super) fn tools(disabled: &[String], powershell_available: bool) -> Vec<Cata
 pub(crate) enum CatalogPreset {
     /// A primary session: every tool, with the wording the catalog always had.
     Head,
-    /// A delegated worker: the head tools plus `bash_watch`, worded for a
-    /// session that no completion reminder ever wakes.
+    /// A delegated worker: the head tools plus `bash_watch`. The bash text says
+    /// whether a completion can wake the worker when the catalog is fetched.
     Worker,
     /// A read-only session: only the tools that read or search code.
     Reader,
@@ -924,6 +924,7 @@ pub(super) fn catalog_for_route_with_override(
             confined,
             rich_ui: false,
             custody,
+            awaited_work: preset == CatalogPreset::Worker && super::awaited_work::available(),
             head,
         },
         text_override,
@@ -951,6 +952,7 @@ pub(super) fn catalog_for_rich_ui_request(
             confined,
             rich_ui: true,
             custody: false,
+            awaited_work: false,
             head,
         },
         text_override,
@@ -972,6 +974,7 @@ struct RenderOptions {
     confined: bool,
     rich_ui: bool,
     custody: bool,
+    awaited_work: bool,
     /// What a runner head's catalog follows; unused for every other catalog.
     head: HeadSettings,
 }
@@ -1287,6 +1290,7 @@ fn render_catalog_answer(
         confined: options.confined,
         hashline: hashline_enabled,
         worker_watch,
+        awaited_work: options.awaited_work,
     }
     .render(&mut answer.tools);
     let selects_tools = request.params.contains_key("tools");
@@ -4723,6 +4727,68 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn worker_awaited_work_catalog_changes_only_bash_text_and_leaves_views_pinned() {
+        for (runon, local_secrets) in [(false, false), (true, false), (false, true), (true, true)] {
+            let render = |awaited_work| {
+                let (request, preset) = validate_catalog_request(preset_request("worker")).unwrap();
+                render_catalog(
+                    request,
+                    preset,
+                    &[],
+                    false,
+                    (runon, false),
+                    crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+                    RenderOptions {
+                        confined: false,
+                        rich_ui: false,
+                        custody: false,
+                        awaited_work,
+                        head: HeadSettings {
+                            local_secrets,
+                            ..HeadSettings::from_config(&crate::config::Config::default())
+                        },
+                    },
+                    None,
+                )
+                .unwrap()
+                .answer
+            };
+            let old = render(false);
+            let mut active = render(true);
+            let old_text = description(&old, "bash");
+            let expected = old_text
+                .replace("One that runs long moves to the background as a task that never wakes you.", "One that runs long moves to the background, and its result reaches you when it ends, even after you end your turn.")
+                .replace(", then wait on it with bash_watch before you report; never poll bash_status in a loop", "; never poll bash_status in a loop");
+            assert_ne!(expected, old_text);
+            assert_eq!(description(&active, "bash"), expected);
+            for catalog in [&old, &active] {
+                let bash = catalog["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["name"] == "bash")
+                    .unwrap();
+                let tool: CatalogTool = serde_json::from_value(bash.clone()).unwrap();
+                let pin = tool.schema_pin().encode().unwrap();
+                let answer = super::super::tool_views::answer(json!({"pins":[pin]})).unwrap();
+                let view: cortexkit_role_tool_provider::views::ViewManifest =
+                    serde_json::from_value(answer["views"][&pin].clone()).unwrap();
+                assert!(view.check_pin(&pin).unwrap());
+            }
+            for field in ["generation", "catalog_digest"] {
+                active[field] = old[field].clone();
+            }
+            active["tools"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|entry| entry["name"] == "bash")
+                .unwrap()["description"] = json!(old_text);
+            assert_eq!(active, old, "runon={runon} local_secrets={local_secrets}");
         }
     }
 
