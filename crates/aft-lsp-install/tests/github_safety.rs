@@ -378,6 +378,42 @@ async fn a_slow_download_that_keeps_moving_is_installed() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn a_download_shares_two_minutes_between_redirect_and_first_byte() {
+    let mut fixture = Fixture::new().await;
+    let script = b"#!/bin/sh\ntest \"$1\" = --version\n";
+    for (before_redirect, after_headers, installs) in
+        [(70, 40, true), (40, 70, true), (70, 51, false)]
+    {
+        let cache = Cache::new();
+        let attempt = start(&fixture, &cache, Some("v1"));
+        fixture.next(TAG).await.respond(Reply::ok(released(None)));
+        let request = fixture.next("/download").await;
+        shift_clock(before_redirect).await;
+        request.respond(Reply::redirect("/late-download"));
+        let (step, steps) = mpsc::unbounded_channel();
+        fixture.next("/late-download").await.respond(Reply::Paced {
+            body: tar_gz(&[("texlab", tar::EntryType::Regular, "", script)]),
+            steps,
+        });
+        await_downloaded(&cache, 0).await;
+        shift_clock(after_headers).await;
+        if installs {
+            drop(step);
+            let result = finish(attempt).await.unwrap();
+            assert!(
+                matches!(result, GithubOutcome::Installed { .. }),
+                "{result:?}"
+            );
+        } else {
+            failed(finish(attempt).await, "download received no data for 120 s");
+            drop(step);
+        }
+        cache.assert_clean();
+    }
+}
+
+#[tokio::test]
 async fn a_download_ends_after_a_minute_without_data() {
     let mut fixture = Fixture::new().await;
     let cache = Cache::new();

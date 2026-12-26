@@ -15,11 +15,10 @@ use std::time::{Duration, Instant};
 
 use crate::outbound_proxy::{for_target, Proxy, ProxyKind, ProxySource};
 
-/// How long a reading counts. The proxy itself comes from a cache that is up to 30
-/// seconds old, so a change of the settings reaches commands within a minute.
+/// How long a reading counts before the next command requests a refresh.
 const FRESH: Duration = Duration::from_secs(30);
-/// How long a command may wait for a reading if the system doesn't answer.
-const LIMIT: Duration = Duration::from_secs(3);
+/// How long the first command may wait for the startup reading.
+const LIMIT: Duration = Duration::from_millis(250);
 
 /// What AFT treats as local for its own connections, whatever the settings say.
 /// Without these entries a command's request to its own test server would go to the
@@ -57,23 +56,28 @@ pub struct ProxyForCommands {
     pub in_local_network: bool,
 }
 
-/// What the settings say now, or `None` without a proxy there. On Linux there are no
-/// such settings.
-///
-/// Cheap for all but one call in 30 seconds. That one waits for the system, for up to
-/// 3 seconds if it doesn't answer.
+fn cache() -> Option<&'static Arc<Cache>> {
+    static CACHE: OnceLock<Arc<Cache>> = OnceLock::new();
+    cfg!(any(target_os = "macos", windows))
+        .then(|| CACHE.get_or_init(|| Cache::new(Box::new(read), FRESH, LIMIT)))
+}
+
+/// Start reading system proxy settings without waiting for them.
+pub fn prime() {
+    if let Some(cache) = cache() {
+        cache.refresh();
+    }
+}
+
+/// The last known settings, or `None` if unknown or no proxy is set. Only the
+/// first call may wait for the initial reading. Stale settings refresh in the
+/// background while commands continue using the last answer.
 pub fn current() -> Option<Arc<SystemProxies>> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(proxies) = lock(&FOR_TEST).clone() {
         return proxies.map(Arc::new);
     }
-    if !cfg!(any(target_os = "macos", windows)) {
-        return None;
-    }
-    static CACHE: OnceLock<Arc<Cache>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| Cache::new(Box::new(read), FRESH, LIMIT))
-        .current()
+    cache()?.current()
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -224,7 +228,8 @@ struct State {
     /// What the last successful reading gave.
     known: Option<Arc<SystemProxies>>,
     last_ended: Option<Instant>,
-    running_since: Option<Instant>,
+    running: bool,
+    first_command_seen: bool,
     failure_logged: bool,
 }
 
@@ -239,32 +244,42 @@ impl Cache {
         })
     }
 
-    fn current(self: &Arc<Self>) -> Option<Arc<SystemProxies>> {
-        let mut state = lock(&self.state);
-        let is_fresh = state
-            .last_ended
-            .is_some_and(|ended| ended.elapsed() < self.fresh);
-        if is_fresh {
-            return state.known.clone();
-        }
-        if state.running_since.is_none() {
-            state.running_since = Some(Instant::now());
-            drop(state);
-            self.start_reading();
-            state = lock(&self.state);
-        }
-        // The limit counts from the start of the reading. So a system that never
-        // answers holds up the first commands once, and not every later one again.
-        while let Some(since) = state.running_since {
-            let left = self.limit.saturating_sub(since.elapsed());
-            if left.is_zero() {
-                break;
+    fn refresh(self: &Arc<Self>) {
+        let start = {
+            let mut state = lock(&self.state);
+            let fresh = state
+                .last_ended
+                .is_some_and(|ended| ended.elapsed() < self.fresh);
+            if fresh || state.running {
+                false
+            } else {
+                state.running = true;
+                true
             }
-            state = self
+        };
+        if start {
+            self.start_reading();
+        }
+    }
+
+    fn current(self: &Arc<Self>) -> Option<Arc<SystemProxies>> {
+        let deadline = Instant::now() + self.limit;
+        let wait_for_startup = {
+            let mut state = lock(&self.state);
+            !std::mem::replace(&mut state.first_command_seen, true) && state.last_ended.is_none()
+        };
+        self.refresh();
+        let state = lock(&self.state);
+        if wait_for_startup {
+            let (state, _) = self
                 .ended
-                .wait_timeout(state, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+                .wait_timeout_while(
+                    state,
+                    deadline.saturating_duration_since(Instant::now()),
+                    |state| state.last_ended.is_none(),
+                )
+                .unwrap_or_else(PoisonError::into_inner);
+            return state.known.clone();
         }
         state.known.clone()
     }
@@ -288,20 +303,20 @@ impl Cache {
     /// After an error the last known settings stay. Only the first one is logged.
     fn finish_reading(&self, reading: Reading) {
         let mut state = lock(&self.state);
-        match reading {
-            Ok(proxies) => state.known = proxies.map(Arc::new),
-            Err(error) => {
-                if !std::mem::replace(&mut state.failure_logged, true) {
-                    log::warn!(
-                        "the proxy settings for sandboxed commands couldn't be read: {error}"
-                    );
-                }
+        let warning = match reading {
+            Ok(proxies) => {
+                state.known = proxies.map(Arc::new);
+                None
             }
-        }
-        state.running_since = None;
+            Err(error) => (!std::mem::replace(&mut state.failure_logged, true)).then_some(error),
+        };
+        state.running = false;
         state.last_ended = Some(Instant::now());
         drop(state);
         self.ended.notify_all();
+        if let Some(error) = warning {
+            log::warn!("the proxy settings for sandboxed commands couldn't be read: {error}");
+        }
     }
 }
 

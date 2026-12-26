@@ -128,10 +128,25 @@ fn many_commands_share_one_reading_and_a_later_one_sees_the_change() {
 
     let old = cache(Duration::ZERO);
     assert_eq!(*old.current().unwrap(), proxies("http://proxy1.test:80"));
-    assert_eq!(*old.current().unwrap(), proxies("http://proxy2.test:80"));
+    old.current();
+    wait_for_reading(&old);
+    assert_eq!(
+        *lock(&old.state).known.clone().unwrap(),
+        proxies("http://proxy2.test:80")
+    );
 
     // The proxy itself comes from a cache that is up to 30 seconds old.
     assert!(FRESH + Duration::from_secs(30) <= Duration::from_secs(60));
+}
+
+fn wait_for_reading(cache: &Cache) {
+    let (_state, timed_out) = cache
+        .ended
+        .wait_timeout_while(lock(&cache.state), Duration::from_secs(5), |state| {
+            state.running
+        })
+        .unwrap();
+    assert!(!timed_out.timed_out());
 }
 
 #[test]
@@ -145,15 +160,19 @@ fn a_failed_reading_keeps_the_last_proxy_and_a_switched_off_proxy_goes() {
     let cache = Cache::new(Box::new(reader), Duration::ZERO, Duration::from_secs(60));
     let expected = Some(Arc::new(proxies("http://proxy.test:80")));
     assert_eq!(cache.current(), expected);
-    assert_eq!(cache.current(), expected);
-    assert_eq!(cache.current(), None);
+    cache.current();
+    wait_for_reading(&cache);
+    assert_eq!(lock(&cache.state).known, expected);
+    cache.current();
+    wait_for_reading(&cache);
+    assert_eq!(lock(&cache.state).known, None);
     // A panic ends the reading too, instead of holding every later command.
     assert_eq!(cache.current(), None);
-    assert!(lock(&cache.state).running_since.is_none());
+    wait_for_reading(&cache);
 }
 
 #[test]
-fn a_system_that_never_answers_holds_up_only_the_first_commands() {
+fn a_system_that_never_answers_holds_up_only_the_first_command() {
     let (answer, wait) = mpsc::channel::<()>();
     let wait = Mutex::new(wait);
     let count = Arc::new(AtomicUsize::new(0));
@@ -181,6 +200,70 @@ fn a_system_that_never_answers_holds_up_only_the_first_commands() {
         assert!(Instant::now() < deadline, "the late answer was lost");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn a_second_command_does_not_wait_behind_the_first() {
+    let (release, wait) = mpsc::channel::<()>();
+    let (entered, started) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let cache = Cache::new(
+        Box::new(move || {
+            entered.send(()).unwrap();
+            lock(&wait).recv().unwrap();
+            Ok(Some(proxies("http://proxy.test:80")))
+        }),
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+    );
+    let first = cache.clone();
+    let first = std::thread::spawn(move || first.current());
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (answer, result) = mpsc::channel();
+    let later = std::thread::spawn(move || answer.send(cache.current()).unwrap());
+    let previous = result.recv_timeout(Duration::from_secs(2));
+    release.send(()).unwrap();
+    later.join().unwrap();
+    assert_eq!(previous.unwrap(), None);
+    assert_eq!(
+        *first.join().unwrap().unwrap(),
+        proxies("http://proxy.test:80")
+    );
+}
+
+#[test]
+fn startup_and_stale_refresh_read_in_the_background() {
+    let (release, wait) = mpsc::channel::<()>();
+    let (entered, started) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let count = AtomicUsize::new(0);
+    let cache = Cache::new(
+        Box::new(move || {
+            let number = count.fetch_add(1, Ordering::SeqCst);
+            entered.send(number).unwrap();
+            lock(&wait).recv().unwrap();
+            Ok(Some(proxies(&format!("http://proxy{number}.test:80"))))
+        }),
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+    );
+    cache.refresh();
+    assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+    release.send(()).unwrap();
+    wait_for_reading(&cache);
+    let first = cache.current().unwrap();
+    lock(&cache.state).last_ended = Some(Instant::now() - Duration::from_secs(3601));
+
+    let lookup = cache.clone();
+    let (answer, result) = mpsc::channel();
+    let command = std::thread::spawn(move || answer.send(lookup.current()).unwrap());
+    assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    let previous = result.recv_timeout(Duration::from_secs(2));
+    release.send(()).unwrap();
+    command.join().unwrap();
+    assert_eq!(previous.unwrap(), Some(first));
+    wait_for_reading(&cache);
+    assert_eq!(*cache.current().unwrap(), proxies("http://proxy1.test:80"));
 }
 
 /// The settings differ from computer to computer, but reading them has to work.

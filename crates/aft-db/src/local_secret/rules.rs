@@ -5,6 +5,7 @@
 //! startup pruning. A lifetime scope remaining live cannot extend authorization.
 
 use super::cards::{decode_stamp, encode, AuthorizationStamp};
+use aft_base::clock::MAX_FUTURE_SKEW_MS;
 pub use aft_base::local_secret_types::{GitOperation, RuleLease};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -129,10 +130,7 @@ pub fn lease(
             |row| row.get::<_, Option<i64>>(0),
         )
         .optional()?;
-    if expiry.is_some_and(|expires| expires.is_some_and(|e| rest_exceeds_hour(e, now_ms))) {
-        // "Allow for an hour" can never have more than an hour left from now.
-        // More means the clock was ahead when it was granted; delete the rule
-        // rather than honour it until that clock catches up.
+    if expiry.is_some_and(|expires| expires.is_some_and(|e| expiry_too_far_ahead(e, now_ms))) {
         conn.execute(
             "DELETE FROM local_secret_source_a_rules
              WHERE scope_owner = ?1 AND scope_kind = ?2 AND scope_ref = ?3
@@ -149,8 +147,10 @@ pub fn lease(
         }))
 }
 
-fn rest_exceeds_hour(expires_at_ms: i64, now_ms: i64) -> bool {
-    expires_at_ms.saturating_sub(now_ms) > HOUR_MS
+fn expiry_too_far_ahead(expires_at_ms: i64, now_ms: i64) -> bool {
+    // Keep an hour grant through ordinary clock jitter, but discard one made
+    // with a clock too far ahead to trust.
+    expires_at_ms.saturating_sub(now_ms) > HOUR_MS + MAX_FUTURE_SKEW_MS as i64
 }
 
 pub fn remove_scope(conn: &Connection, scope: &AuthorizationStamp) -> rusqlite::Result<usize> {
@@ -184,7 +184,7 @@ pub fn prune_startup(
     };
     let mut removed = 0;
     for (rowid, scope, expiry) in rows {
-        if expiry.is_some_and(|expires| now_ms >= expires || rest_exceeds_hour(expires, now_ms))
+        if expiry.is_some_and(|expires| now_ms >= expires || expiry_too_far_ahead(expires, now_ms))
             || !is_live(&scope)
         {
             removed += tx.execute(
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn hour_rule_with_more_than_an_hour_left_from_now_is_deleted() {
+    fn hour_rule_beyond_the_clock_skew_tolerance_is_deleted() {
         let conn = database();
         let scope = stamp("agent", 1);
         let ssh = ssh();
@@ -416,11 +416,15 @@ mod tests {
         // Even once the wrong clock arrives it never comes back.
         assert!(!matches(&conn, &scope, &ssh, ahead + 1, |_| true).unwrap());
 
-        // Exactly an hour left is still allowed; one millisecond more is not.
-        grant(&conn, &scope, &ssh, RuleDuration::Hour, now).unwrap();
-        assert!(matches(&conn, &scope, &ssh, now, |_| true).unwrap());
-        assert_eq!(rule_count(&conn), 1);
-        grant(&conn, &scope, &ssh, RuleDuration::Hour, now + 1).unwrap();
+        let just_outside_tolerance = now + 60_001;
+        grant(
+            &conn,
+            &scope,
+            &ssh,
+            RuleDuration::Hour,
+            just_outside_tolerance,
+        )
+        .unwrap();
         assert!(!matches(&conn, &scope, &ssh, now, |_| true).unwrap());
         assert_eq!(rule_count(&conn), 0);
 
@@ -431,8 +435,30 @@ mod tests {
 
         // Startup pruning removes the same over-long rules and keeps valid ones.
         let mut conn = conn;
-        grant(&conn, &scope, &ssh, RuleDuration::Hour, now + 60_000).unwrap();
+        grant(
+            &conn,
+            &scope,
+            &ssh,
+            RuleDuration::Hour,
+            just_outside_tolerance,
+        )
+        .unwrap();
         assert_eq!(prune_startup(&mut conn, now, |_| true).unwrap(), 1);
         assert_eq!(rule_count(&conn), 1);
+    }
+
+    #[test]
+    fn hour_rule_survives_up_to_a_minute_of_backward_clock_skew() {
+        let mut conn = database();
+        let scope = stamp("agent", 1);
+        let key = ssh();
+        let granted = 10 * HOUR_MS;
+        for skew in [1, 60_000] {
+            grant(&conn, &scope, &key, RuleDuration::Hour, granted).unwrap();
+            let now = granted - skew;
+            assert_eq!(prune_startup(&mut conn, now, |_| true).unwrap(), 0);
+            let saved = lease(&conn, &scope, &key, now, |_| true).unwrap().unwrap();
+            assert_eq!(saved.expires_at_ms, Some(granted + HOUR_MS));
+        }
     }
 }

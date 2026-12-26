@@ -343,6 +343,14 @@ for arg in "$@"; do
 done
 case "$1:$2" in
   pr:view)
+    case "$*" in
+      *'--json headRefOid,changedFiles,url')
+        [ ! -e "$0.probed" ] || {{ echo 'unsupported fields probed twice' >&2; exit 1; }}
+        : > "$0.probed"
+        echo 'Unknown JSON field: "headRefOid"' >&2
+        exit 1
+        ;;
+    esac
     [ "$*" = 'pr view 42 --json url' ] || exit 1
     cat <<'JSON'
 {view}
