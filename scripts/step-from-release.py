@@ -218,6 +218,8 @@ def configure(aft: Program, project: Path, user: Path, session: str):
                    cortexkit_user_config_path=str(user))
     aft.checks.equal(f"{session} rejected config keys", [], reply.get("config_dropped_keys", []))
     status = aft.ok(session, "status", session)
+    # Standalone has one active project even when several sessions use it.
+    aft.checks.equal(f"{session} reports the project just bound", project, Path(status["project_root"]).resolve())
     aft.checks.equal(f"{session} uses the isolated storage", project.parent / "store",
                      Path(status["storage_dir"]).resolve())
     aft.checks.equal(f"{session} data readable at configure and status", False,
@@ -403,7 +405,7 @@ def check_tasks(aft, project, session, tasks):
                    lambda r: r.get("status") == "completed" and r.get("exit_code") == 0
                    and "finished-on-request" in task_output(r), params={"task_id": running})
     else:
-        aft.checks.equal("interrupted run did not invent successful completion", True,
+        aft.checks.equal(f"interrupted run reports an honest terminal state ({actual})", True,
                          True if actual in ("killed", "fate_unknown") and status.get("exit_code") != 0 else status)
     aft.checks.equal("interrupted run kept its output", True, "still-running" in task_output(status))
 
@@ -483,6 +485,8 @@ def rehearse(old: Path, new: Path, root: Path, checks: Checks):
                 old_entries[session] = inventory(aft, project / cohort, session, case)
             old_answers[project] = answers(aft, project, f"step-{project.name}-forward")
         main_session = "step-git-forward"
+        checks.equal("Git settings on return to the command project", old_features[main_session],
+                     configure(aft, projects[0], user, main_session))
         check_read_deny(aft, projects[0], main_session)
         checks.skip("saved folder grant", "standalone can query a saved grant but cannot record a person's approval")
         tasks = seed_tasks(aft, main_session)
@@ -496,6 +500,12 @@ def rehearse(old: Path, new: Path, root: Path, checks: Checks):
                      configure(aft, projects[0], user, main_session))
         # Inspect the interrupted process as soon as its project is bound.
         check_tasks(aft, projects[0], main_session, tasks)
+        check_read_deny(aft, projects[0], main_session)
+        greeting = "Write-Output $env:FIXTURE_GREETING" if os.name == "nt" else 'printf "%s\\n" "$FIXTURE_GREETING"'
+        task = launch(aft, main_session, "new command with old settings", greeting, 15000)
+        done = wait_reply(aft, "bash_status", main_session, "new command completed",
+                          lambda r: r.get("status") == "completed", params={"task_id": task})
+        checks.equal("new process uses saved bash.env", "old-release-environment", task_output(done).strip())
         for project in projects:
             for cohort in ("forward", "rollback"):
                 session = f"step-{project.name}-{cohort}"
@@ -504,14 +514,9 @@ def rehearse(old: Path, new: Path, root: Path, checks: Checks):
                                  configure(aft, project, user, session))
                 checks.equal(f"{session} retains every undo entry and checkpoint", old_entries[session],
                              inventory(aft, project / cohort, session, case))
-        check_read_deny(aft, projects[0], main_session)
-        greeting = "Write-Output $env:FIXTURE_GREETING" if os.name == "nt" else 'printf "%s\\n" "$FIXTURE_GREETING"'
-        task = launch(aft, main_session, "new command with old settings", greeting, 15000)
-        done = wait_reply(aft, "bash_status", main_session, "new command completed",
-                          lambda r: r.get("status") == "completed", params={"task_id": task})
-        checks.equal("new process uses saved bash.env", "old-release-environment", task_output(done).strip())
         for project in projects:
             session = f"step-{project.name}-forward"
+            configure(aft, project, user, session)
             for name, actual in answers(aft, project, session).items():
                 checks.equal(f"{session} {name} answer after upgrade", old_answers[project][name], actual)
             undo_fixture(aft, project / "forward", session, case)
