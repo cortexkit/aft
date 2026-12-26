@@ -126,6 +126,7 @@ describe("auto-update-checker/cache", () => {
           writes.push(String(data));
         },
       );
+      const renameSpy = spyOn(fs, "renameSync").mockImplementation(() => {});
       const rmSpy = spyOn(fs, "rmSync").mockReturnValue(undefined);
       const restoreSnapshotFs = stubSnapshotFs();
       const { preparePackageUpdate } = await freshCacheImport();
@@ -140,6 +141,7 @@ describe("auto-update-checker/cache", () => {
       expect(JSON.parse(writes[0])).toEqual({
         dependencies: { "@cortexkit/aft-opencode": "0.17.2" },
       });
+      expect(renameSpy).toHaveBeenCalledWith(expect.any(String), `${root}/package.json`);
       expect(rmSpy).toHaveBeenCalledWith(`${root}/node_modules/@cortexkit/aft-opencode`, {
         recursive: true,
         force: true,
@@ -148,6 +150,7 @@ describe("auto-update-checker/cache", () => {
       existsSpy.mockRestore();
       readSpy.mockRestore();
       writeSpy.mockRestore();
+      renameSpy.mockRestore();
       rmSpy.mockRestore();
       restoreSnapshotFs();
     });
@@ -354,6 +357,7 @@ describe("auto-update-checker/cache", () => {
         return "";
       });
       const writeSpy = spyOn(fs, "writeFileSync").mockImplementation(() => {});
+      const renameSpy = spyOn(fs, "renameSync").mockImplementation(() => {});
       const rmSpy = spyOn(fs, "rmSync").mockReturnValue(undefined);
       const mkdtempSpy = spyOn(fs, "mkdtempSync").mockReturnValue(
         join(tmpdir(), "aft-test-pre-spawn-snapshot"),
@@ -375,6 +379,7 @@ describe("auto-update-checker/cache", () => {
       cpSpy.mockRestore();
       mkdtempSpy.mockRestore();
       rmSpy.mockRestore();
+      renameSpy.mockRestore();
       writeSpy.mockRestore();
       readSpy.mockRestore();
       existsSpy.mockRestore();
@@ -396,6 +401,7 @@ describe("auto-update-checker/cache", () => {
         return "";
       });
       const writeSpy = spyOn(fs, "writeFileSync").mockImplementation(() => {});
+      const renameSpy = spyOn(fs, "renameSync").mockImplementation(() => {});
       const rmSpy = spyOn(fs, "rmSync").mockReturnValue(undefined);
       const mkdtempSpy = spyOn(fs, "mkdtempSync").mockReturnValue(
         join(tmpdir(), "aft-test-snapshot"),
@@ -427,6 +433,7 @@ describe("auto-update-checker/cache", () => {
       cpSpy.mockRestore();
       mkdtempSpy.mockRestore();
       rmSpy.mockRestore();
+      renameSpy.mockRestore();
       writeSpy.mockRestore();
       readSpy.mockRestore();
       existsSpy.mockRestore();
@@ -502,6 +509,10 @@ describe("auto-update-checker/cache", () => {
           writes.push({ path: String(path), data: String(data) });
         },
       );
+      const renames: { from: string; to: string }[] = [];
+      const renameSpy = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+        renames.push({ from: String(from), to: String(to) });
+      });
       const rmSpy = spyOn(fs, "rmSync").mockReturnValue(undefined);
       const restoreSnapshotFs = stubSnapshotFs();
 
@@ -512,7 +523,9 @@ describe("auto-update-checker/cache", () => {
         `${root}/node_modules/@cortexkit/aft-opencode/package.json`,
       );
 
-      const lockWrite = writes.find((w) => w.path === lockPath);
+      const lockRename = renames.find((r) => r.to === lockPath);
+      expect(lockRename).toBeDefined();
+      const lockWrite = writes.find((w) => w.path === lockRename?.from);
       expect(lockWrite).toBeDefined();
       const updatedLock = JSON.parse(lockWrite?.data ?? "{}");
       // Our package's `node_modules/...` entry should be gone — `npm install`
@@ -526,6 +539,7 @@ describe("auto-update-checker/cache", () => {
       existsSpy.mockRestore();
       readSpy.mockRestore();
       writeSpy.mockRestore();
+      renameSpy.mockRestore();
       rmSpy.mockRestore();
       restoreSnapshotFs();
     });
@@ -563,6 +577,10 @@ describe("auto-update-checker/cache", () => {
           writes.push({ path: String(path), data: String(data) });
         },
       );
+      const renames: { from: string; to: string }[] = [];
+      const renameSpy = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+        renames.push({ from: String(from), to: String(to) });
+      });
       const rmSpy = spyOn(fs, "rmSync").mockReturnValue(undefined);
       const restoreSnapshotFs = stubSnapshotFs();
 
@@ -573,7 +591,9 @@ describe("auto-update-checker/cache", () => {
         `${root}/node_modules/@cortexkit/aft-opencode/package.json`,
       );
 
-      const lockWrite = writes.find((w) => w.path === lockPath);
+      const lockRename = renames.find((r) => r.to === lockPath);
+      expect(lockRename).toBeDefined();
+      const lockWrite = writes.find((w) => w.path === lockRename?.from);
       expect(lockWrite).toBeDefined();
       const updatedLock = JSON.parse(lockWrite?.data ?? "{}");
       expect(updatedLock.dependencies["@cortexkit/aft-opencode"]).toBeUndefined();
@@ -582,6 +602,7 @@ describe("auto-update-checker/cache", () => {
       existsSpy.mockRestore();
       readSpy.mockRestore();
       writeSpy.mockRestore();
+      renameSpy.mockRestore();
       rmSpy.mockRestore();
       restoreSnapshotFs();
     });
@@ -613,6 +634,7 @@ describe("auto-update-checker/cache", () => {
         },
       );
       const rmSpy = spyOn(fs, "rmSync").mockReturnValue(undefined);
+      const renameSpy = spyOn(fs, "renameSync").mockImplementation(() => {});
 
       const { preparePackageUpdate } = await freshCacheImport();
       preparePackageUpdate(
@@ -628,6 +650,110 @@ describe("auto-update-checker/cache", () => {
       readSpy.mockRestore();
       writeSpy.mockRestore();
       rmSpy.mockRestore();
+      renameSpy.mockRestore();
     });
+  });
+});
+
+describe("auto-update-checker atomic manifest writes", () => {
+  const pkgName = "@cortexkit/aft-opencode";
+
+  function makeInstallRoot() {
+    const root = fs.mkdtempSync(join(tmpdir(), "aft-atomic-manifest-"));
+    const packageDir = join(root, "node_modules", "@cortexkit", "aft-opencode");
+    fs.mkdirSync(packageDir, { recursive: true });
+    const packageJsonPath = join(root, "package.json");
+    const lockPath = join(root, "package-lock.json");
+    const originalPackage = JSON.stringify({ dependencies: { [pkgName]: "0.17.1" } });
+    const originalLock = JSON.stringify(
+      {
+        lockfileVersion: 3,
+        packages: {
+          "": { dependencies: { [pkgName]: "0.17.1" } },
+          "node_modules/@cortexkit/aft-opencode": { version: "0.17.1" },
+        },
+        dependencies: { [pkgName]: { version: "0.17.1" } },
+      },
+      null,
+      2,
+    );
+    fs.writeFileSync(packageJsonPath, originalPackage, "utf-8");
+    fs.writeFileSync(lockPath, originalLock, "utf-8");
+    fs.writeFileSync(
+      join(packageDir, "package.json"),
+      JSON.stringify({ name: pkgName, version: "0.17.1" }),
+      "utf-8",
+    );
+    const runtimePath = join(packageDir, "package.json");
+    return {
+      root,
+      packageDir,
+      packageJsonPath,
+      lockPath,
+      originalPackage,
+      originalLock,
+      runtimePath,
+    };
+  }
+
+  test("package.json and package-lock.json are replaced by rename, not overwritten in place", async () => {
+    const f = makeInstallRoot();
+    try {
+      const pkgLink = join(f.root, "pkg-hardlink");
+      const lockLink = join(f.root, "lock-hardlink");
+      fs.linkSync(f.packageJsonPath, pkgLink);
+      fs.linkSync(f.lockPath, lockLink);
+      const originalPkgIno = fs.statSync(f.packageJsonPath).ino;
+
+      const { preparePackageUpdate } = await freshCacheImport();
+      expect(preparePackageUpdate("0.17.2", pkgName, f.runtimePath)).toBe(f.root);
+
+      // A rename installs a fresh inode while the hard link still names the
+      // old, untouched file. An in-place write would share both inode and bytes.
+      expect(fs.statSync(f.packageJsonPath).ino).not.toBe(fs.statSync(pkgLink).ino);
+      expect(fs.statSync(f.packageJsonPath).ino).not.toBe(originalPkgIno);
+      expect(fs.readFileSync(pkgLink, "utf-8")).toBe(f.originalPackage);
+      expect(JSON.parse(fs.readFileSync(f.packageJsonPath, "utf-8")).dependencies[pkgName]).toBe(
+        "0.17.2",
+      );
+
+      expect(fs.statSync(f.lockPath).ino).not.toBe(fs.statSync(lockLink).ino);
+      expect(fs.readFileSync(lockLink, "utf-8")).toBe(f.originalLock);
+      const nextLock = JSON.parse(fs.readFileSync(f.lockPath, "utf-8"));
+      expect(nextLock.packages["node_modules/@cortexkit/aft-opencode"]).toBeUndefined();
+
+      expect(fs.readdirSync(f.root).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  test("restoring a snapshot also replaces both files by rename", async () => {
+    const f = makeInstallRoot();
+    try {
+      const { preparePackageUpdate, runNpmInstallSafe } = await freshCacheImport();
+      expect(preparePackageUpdate("0.17.2", pkgName, f.runtimePath)).toBe(f.root);
+      const pkgLink = join(f.root, "pkg-link-before-restore");
+      const lockLink = join(f.root, "lock-link-before-restore");
+      fs.linkSync(f.packageJsonPath, pkgLink);
+      fs.linkSync(f.lockPath, lockLink);
+      const beforeRestorePkg = fs.readFileSync(pkgLink, "utf-8");
+      const beforeRestoreLock = fs.readFileSync(lockLink, "utf-8");
+      expect(beforeRestorePkg).not.toBe(f.originalPackage);
+
+      const controller = new AbortController();
+      controller.abort();
+      const result = await runNpmInstallSafe(f.root, { signal: controller.signal });
+      expect(result).toEqual({ ok: false, reason: "aborted" });
+
+      expect(fs.readFileSync(f.packageJsonPath, "utf-8")).toBe(f.originalPackage);
+      expect(fs.readFileSync(f.lockPath, "utf-8")).toBe(f.originalLock);
+      // Hard links to the pre-restore inodes kept the pre-restore bytes.
+      expect(fs.readFileSync(pkgLink, "utf-8")).toBe(beforeRestorePkg);
+      expect(fs.readFileSync(lockLink, "utf-8")).toBe(beforeRestoreLock);
+      expect(fs.readdirSync(f.root).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
   });
 });

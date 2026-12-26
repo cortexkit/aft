@@ -1,0 +1,4 @@
+- Withdrawing a folder permission now removes it even if it was saved while the computer's clock was set ahead, and an "allow for an hour" SSH or Git approval with more than an hour left is removed.
+- Cached GitHub route checks and downloaded pages stamped far in the future are fetched again instead of served as current until the clock catches up.
+- A plugin update check that could not reach npm tries again on the next start instead of waiting an hour, and OpenCode's `package.json` and `package-lock.json` updates no longer cut these files off mid-write.
+- Locks for undo history, checkpoints, and indexes survive a computer's network name change, and stale locks or leftover lock cleanup files from other computers stop blocking instead of waiting for a future clock.

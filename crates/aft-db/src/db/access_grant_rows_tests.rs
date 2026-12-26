@@ -613,3 +613,93 @@ fn holders_asked_together_match_the_ones_asked_alone() {
     }
     assert!(holders_for_scopes(&conn, &[]).unwrap().is_empty());
 }
+
+#[test]
+fn withdrawal_deletes_grants_saved_on_a_clock_ahead_of_afts_now() {
+    let (dir, conn) = fixture();
+    let now = 1_700_000_000_000_i64;
+    let x = work(&dir, "x");
+
+    store::insert(&conn, &key("head", 7), &folder(&x, AccessOperation::Read)).unwrap();
+    let id = live_rows(&conn).unwrap().remove(0).grant_id;
+
+    // Saved a year ahead while the clock was wrong; clock now back to `now`.
+    conn.execute(
+        "UPDATE access_grants SET granted_at_ms=?1",
+        params![now + 365 * 24 * 3_600_000],
+    )
+    .unwrap();
+    assert!(matches!(
+        revoke_live_through_at(&conn, &id, Some(now), now).unwrap(),
+        Revoke::Revoked(_)
+    ));
+    assert!(live_rows(&conn).unwrap().is_empty());
+
+    // Future save time counts as before the request even if the click's
+    // timestamp is also ahead of AFT's clock.
+    store::insert(&conn, &key("head", 7), &folder(&x, AccessOperation::Read)).unwrap();
+    let id = live_rows(&conn).unwrap().remove(0).grant_id;
+    conn.execute(
+        "UPDATE access_grants SET granted_at_ms=?1",
+        params![now + 10_000],
+    )
+    .unwrap();
+    assert!(matches!(
+        revoke_live_through_at(&conn, &id, Some(now + 5_000), now).unwrap(),
+        Revoke::Revoked(_)
+    ));
+
+    // A real re-grant after the request on a sane clock is still kept.
+    store::insert(&conn, &key("head", 7), &folder(&x, AccessOperation::Read)).unwrap();
+    let id = live_rows(&conn).unwrap().remove(0).grant_id;
+    conn.execute(
+        "UPDATE access_grants SET granted_at_ms=?1",
+        params![now - 100],
+    )
+    .unwrap();
+    assert_eq!(
+        revoke_live_through_at(&conn, &id, Some(now - 200), now).unwrap(),
+        Revoke::KeptRegranted
+    );
+    assert_eq!(live_rows(&conn).unwrap().len(), 1);
+}
+
+#[test]
+fn remote_withdrawal_deletes_grants_saved_on_a_clock_ahead_of_afts_now() {
+    use crate::db::remote_grant_rows::{self, Mode};
+
+    let (dir, conn) = fixture();
+    let now = 1_700_000_000_000_i64;
+    let key = remote_grant_rows::Key {
+        pairing_id: "pair".into(),
+        caller_id: "caller".into(),
+        project_id: "project".into(),
+        root_kind: "main",
+        root_key: "root".into(),
+    };
+    let folder = work(&dir, "remote").to_string_lossy().into_owned();
+    let id = remote_grant_rows::save(&conn, &key, &folder, Mode::Read, "read", "card").unwrap();
+
+    conn.execute(
+        "UPDATE remote_folder_grants SET granted_at_ms=?1",
+        params![now + 86_400_000],
+    )
+    .unwrap();
+    assert_eq!(
+        remote_grant_rows::revoke_through_at(&conn, &id, Some(now - 1_000), now).unwrap(),
+        Revoke::Revoked(())
+    );
+    assert!(!remote_grant_rows::exists(&conn, &id).unwrap());
+
+    let id = remote_grant_rows::save(&conn, &key, &folder, Mode::Read, "read", "card").unwrap();
+    conn.execute(
+        "UPDATE remote_folder_grants SET granted_at_ms=?1",
+        params![now - 100],
+    )
+    .unwrap();
+    assert_eq!(
+        remote_grant_rows::revoke_through_at(&conn, &id, Some(now - 200), now).unwrap(),
+        Revoke::KeptRegranted
+    );
+    assert!(remote_grant_rows::exists(&conn, &id).unwrap());
+}

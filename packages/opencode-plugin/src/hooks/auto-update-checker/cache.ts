@@ -1,4 +1,13 @@
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
@@ -68,15 +77,34 @@ function createAutoUpdateSnapshot(
 function restoreAutoUpdateSnapshot(snapshot: AutoUpdateSnapshot): void {
   try {
     if (snapshot.packageJson === null) rmSync(snapshot.packageJsonPath, { force: true });
-    else writeFileSync(snapshot.packageJsonPath, snapshot.packageJson);
+    else writeFileAtomically(snapshot.packageJsonPath, snapshot.packageJson);
     if (snapshot.lockfile === null) rmSync(snapshot.lockfilePath, { force: true });
-    else writeFileSync(snapshot.lockfilePath, snapshot.lockfile);
+    else writeFileAtomically(snapshot.lockfilePath, snapshot.lockfile);
     rmSync(snapshot.packageDir, { recursive: true, force: true });
     if (snapshot.stagedPackageDir) {
       cpSync(snapshot.stagedPackageDir, snapshot.packageDir, { recursive: true });
     }
   } finally {
     rmSync(snapshot.tempDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Write a manifest or lockfile through a temporary file in the same directory
+ * and a rename (as config-file-migration.ts does), so a full disk or a crash
+ * mid-write never truncates OpenCode's package.json or package-lock.json.
+ */
+function writeFileAtomically(targetPath: string, content: string): void {
+  const tmpPath = join(
+    dirname(targetPath),
+    `.${basename(targetPath)}.${process.pid}.${randomUUID()}.tmp`,
+  );
+  try {
+    writeFileSync(tmpPath, content, "utf-8");
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
   }
 }
 
@@ -124,7 +152,7 @@ function removeFromPackageLock(installDir: string, packageName: string): boolean
     }
 
     if (modified) {
-      writeFileSync(lockPath, JSON.stringify(lock, null, 2));
+      writeFileAtomically(lockPath, JSON.stringify(lock, null, 2));
       log(`[auto-update-checker] Removed from package-lock.json: ${packageName}`);
     }
 
@@ -152,7 +180,7 @@ function ensureDependencyVersion(
 
     dependencies[packageName] = version;
     nextPackageJson.dependencies = dependencies;
-    writeFileSync(packageJsonPath, JSON.stringify(nextPackageJson, null, 2));
+    writeFileAtomically(packageJsonPath, JSON.stringify(nextPackageJson, null, 2));
     log(`[auto-update-checker] Updated dependency in package.json: ${packageName} → ${version}`);
     return true;
   } catch (err) {

@@ -443,11 +443,23 @@ pub enum Revoke<T> {
 }
 
 /// Revoke the live row unless it was granted after the operator requested it.
-/// A grant written in the same millisecond is revoked.
+/// A grant written in the same millisecond is revoked. A `granted_at_ms` after
+/// AFT's own clock counts as granted before the request: the clock was ahead
+/// when it was saved, so treating it as newer would keep the grant until the
+/// clock catches up.
 pub fn revoke_live_through(
     conn: &Connection,
     grant_id: &str,
     requested_at_ms: Option<i64>,
+) -> rusqlite::Result<Revoke<GrantRow>> {
+    revoke_live_through_at(conn, grant_id, requested_at_ms, now_ms())
+}
+
+fn revoke_live_through_at(
+    conn: &Connection,
+    grant_id: &str,
+    requested_at_ms: Option<i64>,
+    now_ms: i64,
 ) -> rusqlite::Result<Revoke<GrantRow>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let raw = tx
@@ -460,7 +472,9 @@ pub fn revoke_live_through(
     let Some(raw) = raw else {
         return Ok(Revoke::NotFound);
     };
-    if requested_at_ms.is_some_and(|requested| raw.row.granted_at_ms > requested) {
+    if requested_at_ms
+        .is_some_and(|requested| granted_after_request(raw.row.granted_at_ms, requested, now_ms))
+    {
         return Ok(Revoke::KeptRegranted);
     }
     let row = resolve(&tx, raw)?;
@@ -478,12 +492,27 @@ pub(super) fn revoke_through(
     requested_at_ms: Option<i64>,
     delete: impl FnOnce() -> rusqlite::Result<bool>,
 ) -> rusqlite::Result<Revoke<()>> {
+    revoke_through_at(timestamp, requested_at_ms, now_ms(), delete)
+}
+
+pub(super) fn revoke_through_at(
+    timestamp: Option<i64>,
+    requested_at_ms: Option<i64>,
+    now_ms: i64,
+    delete: impl FnOnce() -> rusqlite::Result<bool>,
+) -> rusqlite::Result<Revoke<()>> {
     match (timestamp, requested_at_ms) {
-        (Some(granted), Some(requested)) if granted > requested => Ok(Revoke::KeptRegranted),
+        (Some(granted), Some(requested)) if granted_after_request(granted, requested, now_ms) => {
+            Ok(Revoke::KeptRegranted)
+        }
         (None, Some(_)) => Ok(Revoke::NotFound),
         _ if delete()? => Ok(Revoke::Revoked(())),
         _ => Ok(Revoke::NotFound),
     }
+}
+
+fn granted_after_request(granted_ms: i64, requested_ms: i64, now_ms: i64) -> bool {
+    granted_ms <= now_ms && granted_ms > requested_ms
 }
 
 #[cfg(test)]

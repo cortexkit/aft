@@ -2467,7 +2467,7 @@ fn determine_rung_for_target(
 
     let provenance = RungRecordProvenance::for_target(target, cwd);
     let owners = live_owners::view(paths);
-    let cached = rung_cache::for_target(paths, &provenance, &owners);
+    let cached = rung_cache::for_target(paths, &provenance, &owners, now);
     if std::time::Instant::now() >= deadline {
         let budget_ms = DISCOVERY_BUDGET.as_millis();
         let stage = ProbeStage::Connect;
