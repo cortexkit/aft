@@ -1,0 +1,1 @@
+- Your answer to a permission card now counts even if it comes just as AFT takes the question back, so the Fonso doesn't ask for the same again.
