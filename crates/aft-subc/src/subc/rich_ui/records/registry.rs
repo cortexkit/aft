@@ -65,6 +65,7 @@ pub(in crate::subc::rich_ui) fn lookup(tool: &str) -> Option<Entry> {
 }
 
 /// The record schema a read-side tool's view declares.
+#[cfg(test)]
 pub(in crate::subc) fn schema(tool: &str) -> Option<RecordSchema> {
     lookup(tool).map(|entry| (entry.schema)())
 }
