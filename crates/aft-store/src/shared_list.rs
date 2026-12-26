@@ -82,9 +82,14 @@ pub struct BlocksMemory {
     pub bytes: usize,
 }
 
+impl<E: ListEntry> Default for BlockTable<E> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<E: ListEntry> BlockTable<E> {
     #[must_use]
-    #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
         Self(Mutex::new(State {
             slots: None,
