@@ -743,11 +743,8 @@ async fn sandbox_escape_partly_read_marked_and_offers_table() {
                 cfg.sandbox.profile.head = SandboxMode::Credentials;
                 cfg.bash_permissions = false;
             });
-            std::fs::write(
-                f.ctx.config().project_root.unwrap().join("build.sh"),
-                "echo hi\n",
-            )
-            .unwrap();
+            let root = f.ctx.config().project_root.clone().unwrap();
+            std::fs::write(root.join("build.sh"), "echo hi\n").unwrap();
             (f, _running_guard, gate)
         }};
     }
