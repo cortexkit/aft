@@ -575,7 +575,13 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
                 Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
             }
         }
-        if source_recorded && !dest_existed {
+        if source_recorded && dest_existed {
+            if let Err(e) =
+                backup_store.mark_move_destination(req.session(), &op_id, dest_path, source_path)
+            {
+                return Response::error(&req.id, e.code(), e.to_string());
+            }
+        } else if source_recorded {
             match backup_store.snapshot_move_destination(
                 req.session(),
                 &op_id,

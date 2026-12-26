@@ -183,7 +183,7 @@ impl BackupStore {
         if live == PathFingerprint::Absent {
             return false;
         }
-        if self.deletes_the_only_copy(session, top, &live) {
+        if self.deletes_the_only_copy(session, top, &live, restoring) {
             return true;
         }
         // `Other` names no particular content, so it never proves a match.

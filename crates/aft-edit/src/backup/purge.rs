@@ -596,15 +596,16 @@ fn lock_namespace_stores<'a>(
         .collect()
 }
 
-/// Whether undoing `entry` deletes a file that was moved from a path whose
-/// history is in `purged`.
+/// Whether undoing `entry` only deletes a file that was moved from a path whose
+/// history is in `purged`. A step that also puts an older file back is kept.
 fn moved_from_purged(
     purged: &BTreeSet<(String, PathBuf)>,
     session: &str,
     entry: &BackupEntry,
 ) -> bool {
-    super::moves::moved_from(entry)
-        .is_some_and(|source| purged.contains(&(session.to_owned(), source.clone())))
+    entry.kind == super::BackupEntryKind::Tombstone
+        && super::moves::moved_from(entry)
+            .is_some_and(|source| purged.contains(&(session.to_owned(), source.clone())))
 }
 
 /// Undo can no longer bring back a moved file once the history of its old path

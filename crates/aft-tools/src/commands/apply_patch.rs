@@ -465,6 +465,12 @@ fn snapshot_for_write_once(
     backed_paths: &mut HashSet<PathBuf>,
 ) -> Result<bool, String> {
     if backed_paths.contains(path) {
+        if let Some(source) = moved_from {
+            ctx.backup()
+                .lock()
+                .mark_move_destination(req.session(), op_id, path, source)
+                .map_err(|error| error.to_string())?;
+        }
         return Ok(false);
     }
 

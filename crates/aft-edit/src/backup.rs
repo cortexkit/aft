@@ -335,8 +335,8 @@ pub struct BackupEntry {
     /// the undo overwrote it (restore it with `aft_safety restore`).
     pub external_change_checkpoint: Option<String>,
     /// For a [`BackupEntryKind::HardLink`] entry: the key of the entry in the
-    /// same operation that carries the shared content; undo links to it. For a
-    /// tombstone: the key of the file that the operation moved here.
+    /// same operation that carries the shared content; undo links to it. For any
+    /// other entry: the key of the file that the operation moved here.
     pub link_to: Option<PathBuf>,
     /// For a content entry of a hard-linked file that also had links outside
     /// the deleted tree: undo can restore the content, but only as an

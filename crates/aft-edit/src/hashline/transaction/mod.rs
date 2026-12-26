@@ -979,6 +979,21 @@ fn execute_mv(
             ctx.backups
                 .preserve_before_undo(ctx.session, op_id, &mv.dest_canonical);
         }
+    } else if mv.dest_kind == MvDestinationKind::RemovedEarlier
+        && ctx
+            .backups
+            .mark_move_destination(ctx.session, op_id, &mv.dest_canonical, &mv.source_canonical)
+            .is_err()
+    {
+        discard_mv_undo_entry(ctx, op_id, &mv.source_canonical);
+        return StepExec::Stopped {
+            outcomes: mv_failed_pair(
+                &mv,
+                FileClassification::FailedBackup,
+                FileClassification::NotAttempted,
+            ),
+            reason: "failed_backup",
+        };
     }
 
     // Recheck the source and destination while holding the file locks.
@@ -2104,6 +2119,93 @@ mod tests {
             mv_destination: Some(MvDestinationInput::observe(source, dest, None, "dest.txt")),
         }];
         plan_transaction(&sections, &RegisterStore::new(), true).unwrap()
+    }
+
+    /// Undo puts the removed file back over the moved one. When the moved file's
+    /// own backup is gone, it is the only copy and must be saved first.
+    #[test]
+    fn undo_of_a_move_over_a_removed_file_saves_the_only_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("src.txt");
+        let dest = temp.path().join("dest.txt");
+        write_file(&source, b"moved\n");
+        write_file(&dest, b"removed\n");
+        let snapshots = [b"removed\n".as_slice(), b"moved\n".as_slice()].map(whole_snapshot);
+        let baselines = [b"removed\n".to_vec(), b"moved\n".to_vec()].map(Baseline::from_bytes);
+        let operations = [
+            Operation::Rem(crate::hashline::syntax::RemOperation { line: 1 }),
+            Operation::Mv(MvOperation {
+                destination: "dest.txt".into(),
+                line: 2,
+            }),
+        ];
+        let resolved = [0, 1].map(|index| resolve_one(&snapshots[index], &operations[index]));
+        let sections = [
+            section_put(
+                &dest,
+                "dest.txt",
+                &baselines[0],
+                &snapshots[0],
+                &operations[..1],
+                &resolved[..1],
+            ),
+            TransactionSectionInput {
+                mv_destination: Some(MvDestinationInput::observe(
+                    &source, &dest, None, "dest.txt",
+                )),
+                ..section_put(
+                    &source,
+                    "src.txt",
+                    &baselines[1],
+                    &snapshots[1],
+                    &operations[1..],
+                    &resolved[1..],
+                )
+            },
+        ];
+        let plan = plan_transaction(&sections, &RegisterStore::new(), true).unwrap();
+        let mut backups = backup_store(&temp.path().join("backups"));
+        backups.set_policy(BackupPolicy {
+            max_depth: 1,
+            ..BackupPolicy::default()
+        });
+        let result = execute_transaction(
+            plan,
+            &mut ctx(
+                &mut backups,
+                &mut SnapshotStore::new(),
+                &mut RegisterStore::new(),
+                true,
+                None,
+            ),
+        );
+        assert!(result.success, "{:?}", result.stop_reason);
+        backups.finish_undo_steps();
+        assert_eq!(fs::read(&dest).unwrap(), b"moved\n");
+
+        // A new file at the old path pushes the moved file's backup out.
+        write_file(&source, b"unrelated\n");
+        backups
+            .snapshot_with_op(SESSION, &source, "later edit", Some("later"))
+            .unwrap()
+            .unwrap();
+        backups.finish_undo_steps();
+        assert_eq!(
+            backups.restore_last_operation(SESSION).unwrap().op_id,
+            "later"
+        );
+        fs::remove_file(&source).unwrap();
+
+        let mut saved = Vec::new();
+        let undone = backups
+            .restore_last_operation_preserving(SESSION, &mut |paths| {
+                saved.extend(paths.iter().map(|path| fs::read(path).unwrap()));
+                Ok("saved".into())
+            })
+            .unwrap();
+        assert_eq!(Some(undone.op_id), result.op_id);
+        assert_eq!(saved, [b"moved\n"]);
+        assert_eq!(fs::read(&dest).unwrap(), b"removed\n");
     }
 
     #[test]
