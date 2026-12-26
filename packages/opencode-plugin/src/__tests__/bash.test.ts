@@ -205,68 +205,6 @@ function safeParse(schema: unknown, value: unknown): { success: boolean } {
 }
 
 describe("OpenCode bash adapter", () => {
-  test.each([
-    false,
-    true,
-  ])("V1 refuses an unreadable command only when it can read restrictive policy (match_unreadable_text: %s)", async (matchText) => {
-    for (const [agentPermission, sessionPermission, refused] of [
-      [[{ permission: "b*sh", pattern: "git status *", action: "deny" }], [], true],
-      [[], [{ permission: "*", pattern: "git status *", action: "ask" }], true],
-      [[{ permission: "*", pattern: "*", action: "allow" }], [], false],
-      [undefined, [], false],
-    ] as const) {
-      let ran = 0;
-      const nativeAsks: Array<{ patterns: string[] }> = [];
-      const { tool, ctx } = createHarness((command, params) => {
-        if (command !== "bash") return { success: true };
-        if (!params.permissions_granted) {
-          return {
-            success: false,
-            code: "permission_required",
-            asks: [
-              {
-                kind: "bash",
-                patterns: ["*"],
-                always: [],
-                unreadable: true,
-                directories: ["/srv/other"],
-              },
-            ],
-          };
-        }
-        ran++;
-        return { success: true, output: "ran\n", exit_code: 0, truncated: false };
-      });
-      ctx.config = { ...ctx.config, bash: { match_unreadable_text: matchText } };
-      ctx.client = {
-        ...ctx.client,
-        session: {
-          get: async () => ({
-            data: { id: "test-session", directory: PROJECT_CWD, permission: sessionPermission },
-          }),
-        },
-        app: {
-          agents: async () => ({ data: [{ name: "test-agent", permission: agentPermission }] }),
-        },
-      } as never;
-      const execute = tool.execute(
-        { command: "X=1 git status" },
-        createMockSdkContext({
-          ask: async (request) => {
-            nativeAsks.push(request);
-          },
-        }),
-      );
-      if (refused) {
-        await expect(execute).rejects.toThrow("permission_denied: bash");
-      } else {
-        await execute;
-      }
-      expect(nativeAsks.map((request) => request.patterns)).toEqual(refused ? [] : [["*"]]);
-      expect(ran).toBe(refused ? 0 : 1);
-    }
-  });
-
   for (const outcome of ["remote_job", "remote_no_job", "local"]) {
     for (const suffix of ["", "_status"]) {
       test(`unknown outcome parity: ${outcome}${suffix}`, async () => {

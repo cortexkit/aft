@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::super::scan::scan_with_project_root;
-use super::{scan, Active, Place, Reason, Report, Shell, MAX_ENTRIES};
+use super::{quietly, scan, unreadable_part_of, Active, Place, Reason, Report, Shell, MAX_ENTRIES};
 use crate::access_policy::AccessOperation::{self, Read, Write};
 
 const TIME: Duration = Duration::from_secs(60);
@@ -130,6 +130,26 @@ const LINES: &[&str] = &[
     "cp ../archive/$X .",
     "echo `rm \\$x`",
 ];
+
+#[test]
+fn a_scan_that_asks_names_the_first_part_it_cannot_read() {
+    let world = world();
+    let read = |line: &str| scan_with_project_root(line, &world.project, &world.project);
+    for (line, expected) in [
+        ("ls src && cat notes.txt", None),
+        ("ls; cat \"$FILE\"", Some("\"$FILE\"")),
+        ("ls; $TOOL x; $OTHER y", Some("$TOOL x")),
+        ("eval \"$CMD\" && git stash", Some("eval \"$CMD\"")),
+        // The syntax is wrong, so no single part is to blame.
+        ("if [ -f x ]; then", None),
+    ] {
+        let (_, part) = unreadable_part_of(|| read(line));
+        assert_eq!(part.as_deref(), expected, "{line}");
+    }
+    // A reading for another purpose doesn't count.
+    let (_, quiet) = unreadable_part_of(|| quietly(|| read("cat \"$FILE\"")));
+    assert_eq!(quiet, None);
+}
 
 #[test]
 fn a_report_changes_no_decision() {

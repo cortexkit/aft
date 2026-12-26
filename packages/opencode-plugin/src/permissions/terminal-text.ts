@@ -32,7 +32,8 @@ export const TERMINAL_TEXT_NEEDS_STRING =
 /** Characters that don't show, or change how the text around them shows. */
 const HIDDEN_CHARACTERS = /[\p{Cc}\p{Cf}]/gu;
 
-function visible(text: string): string {
+/** `text` with each hidden character except a line end written as its code. */
+export function visible(text: string): string {
   return text.replace(HIDDEN_CHARACTERS, (character) =>
     character === "\n"
       ? character

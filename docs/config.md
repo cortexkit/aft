@@ -841,9 +841,22 @@ The removed `opencode.server_url` and `opencode.server_password_env` settings no
 
 ### Shell commands AFT cannot read
 
-Some shell commands contain a part that AFT cannot read, for example a variable or a command substitution. If your rules restrict the shell, AFT asks you about each of these commands, also when your rules allow all other commands. It asks because a denied command can hide in the part that it cannot read.
+Some shell commands contain a part that AFT cannot read, for example a variable or a command substitution. If you have a `deny` or `ask` rule for shell commands, AFT asks you about each of these commands, also when your rules allow all other commands. It asks because a denied command can hide in the part that it cannot read. Commands for a build server (`runon`) follow the same rules.
 
-An agent that works alone can stop on many of these questions. `bash.match_unreadable_text: true` makes AFT compare the text of the command with your rules instead:
+With only `allow` rules, AFT asks in two cases:
+
+- **OpenCode 2 before 2.4.4:** AFT asks about each of these commands, whatever your rules are. A managed policy of your organization can deny shell commands, these versions do not check it for a command that AFT cannot read, and AFT cannot find out if there is such a policy. Update OpenCode to stop these questions.
+- **AFT cannot get your rules from OpenCode 2:** it then asks to be safe.
+
+OpenCode 1 also asks if you have a `deny` or `ask` rule for shell commands, but it cannot ask when another rule, such as `"*": "allow"`, allows the command first. AFT then does not run the command, and tells the agent which part it cannot read. To get the question, add a rule for `unreadable` as the last one. With `"allow"` in place of `"ask"`, these commands run without a question:
+
+```jsonc
+"permission": {
+  "bash": { "*": "allow", "git stash *": "deny", "unreadable *": "ask" }
+}
+```
+
+An agent that works alone can stop on many of these questions. In OpenCode 2, `bash.match_unreadable_text: true` makes AFT compare the text of the command with your rules instead:
 
 - A rule is compared with each line of the command and with the text from each position where a program can start: after a separator such as `;` or `&&`, in a substitution, after a wrapper such as `env`, `timeout` or `sudo`, and in a quoted script such as the text of `bash -c`. AFT also compares forms without the folder of a program, without Git options before the subcommand, and without redirects.
 - For each text, the last rule that matches decides, as for all commands. Of these results, the strictest counts: `deny` refuses the command, and `ask` gives the question. A text that no rule matches also gives the question.
@@ -871,7 +884,7 @@ A rule that starts with `*` applies to all text that AFT leaves out.
 
 The comparison can also refuse a command that only contains the text of a denied command, for example in a quoted string.
 
-The setting is off by default. Only your user config can turn it on; AFT ignores it in a project config and reports that. It applies to OpenCode 2 and to commands on this machine. Commands that use `runon` keep the question. The setting has no effect when the shell is PowerShell or CMD. AFT reads a change of the config file without a restart.
+The setting is off by default. Only your user config can turn it on; AFT ignores it in a project config and reports that. It applies to OpenCode 2 and to commands on this machine. For commands that use `runon`, AFT asks as without the setting. The setting has no effect when the shell is PowerShell or CMD. AFT reads a change of the config file without a restart.
 
 A managed policy of your organization can deny some shell commands (rules that start with `shell:`). From OpenCode 2.4.4, OpenCode then still asks about a command that AFT cannot read. OpenCode before 2.4.4 does not do this. On these versions, the setting also applies when a managed policy denies some shell commands. A denied command that the text shows is still refused.
 

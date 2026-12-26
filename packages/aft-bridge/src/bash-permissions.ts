@@ -228,6 +228,8 @@ export async function withBashPermissionLoop(options: {
     try {
       await options.approve(pendingAsks);
     } catch (error) {
+      // The plugin refused the command itself, and its text says why.
+      if (error instanceof BashPermissionLoopError) throw error;
       const parts = pendingAsks.flatMap(permissionAskParts);
       const platform = options.platform ?? process.platform;
       const blocked = blockedRequest(error);
