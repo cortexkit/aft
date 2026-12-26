@@ -555,7 +555,11 @@ async fn sandbox_escape_partly_read_belongs_to_first_filed_card_across_retries_a
 async fn sandbox_escape_partly_read_offer_wins_when_card_has_program_offer() {
     use aft_engine::sandbox_spawn::sandbox_escape as host;
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    for (advertised_always, expect_offer) in [(true, true), (false, false)] {
+    for (advertised_always, force_partly, expect_offer, expect_mark) in [
+        (true, false, true, false),
+        (true, true, true, false),
+        (false, true, false, true),
+    ] {
         let f = fixture(FakeCingulate::up());
         f.fake.state.lock().unwrap().sandbox_escape_partly_read = true;
         f.fake.state.lock().unwrap().sandbox_escape_always = advertised_always;
@@ -564,11 +568,14 @@ async fn sandbox_escape_partly_read_offer_wins_when_card_has_program_offer() {
         let _running = gate.start_for_test();
         gate.drain_for_test();
 
-        // A provable command's real grant carries an offer basis. Give its
-        // permission a partly_read bit to prove an existing offer still wins.
+        // A provable command's real grant carries an offer basis. With
+        // `force_partly`, its permission also asks for the partly-read mark
+        // to prove an existing offer still wins.
         let (mut first, args, token) = always::analyzed_plan(&f, &identity);
         assert!(host::draft_program_offer(f.ctx.as_ref(), &token).is_some());
-        first.data["sandbox_escape"][PARTLY] = json!(true);
+        if force_partly {
+            first.data["sandbox_escape"][PARTLY] = json!(true);
+        }
         let permission = escape::requested_permission(&first).unwrap();
         let db = f.ctx.db().unwrap();
         let Prep::Ask(prep) = escape::prepare(
@@ -585,23 +592,21 @@ async fn sandbox_escape_partly_read_offer_wins_when_card_has_program_offer() {
         .unwrap() else {
             panic!("card should prepare")
         };
-        if expect_offer {
-            assert!(
-                prep.request["sandbox_escape"]["always_programs"].is_object(),
-                "{}",
-                prep.request
-            );
-            assert!(
-                prep.request["sandbox_escape"].get(PARTLY).is_none(),
-                "{}",
-                prep.request
-            );
-        } else {
-            assert!(prep.request["sandbox_escape"]
+        assert_eq!(
+            prep.request["sandbox_escape"]
                 .get("always_programs")
-                .is_none());
-            assert_eq!(prep.request["sandbox_escape"][PARTLY], json!(true));
-        }
+                .is_some(),
+            expect_offer,
+            "{}",
+            prep.request
+        );
+        assert_eq!(
+            prep.request["sandbox_escape"].get(PARTLY) == Some(&json!(true)),
+            expect_mark,
+            "{}",
+            prep.request
+        );
+        assert!(!(expect_offer && expect_mark));
         f.fake.reply("consent.request", &prep.request).unwrap();
     }
 }
@@ -714,41 +719,66 @@ async fn sandbox_escape_partly_read_preflight_marks_only_unread_commands() {
     }
 }
 
+/// Both columns on real cards: whether the card carries `partly_read` and
+/// whether it offers to save its programs (`always_programs`), with both
+/// Approvals capabilities advertised and the program store ready. The offer
+/// column is what the code before this change gave (offers are computed by
+/// untouched pre-change offer code, and never depend on the partly-read
+/// capability — checked on a second run with that capability off).
 #[cfg(unix)]
 #[tokio::test]
-async fn zz_probe_two_column_offer_table() {
+async fn sandbox_escape_partly_read_marked_and_offers_table() {
     use aft_engine::bash_permissions::scan_report;
     use aft_engine::sandbox_spawn::sandbox_escape as host;
+
+    macro_rules! offer_fixture {
+        ($partly_capability:expr) => {{
+            let f = fixture(FakeCingulate::up());
+            f.fake.state.lock().unwrap().sandbox_escape_partly_read = $partly_capability;
+            f.fake.state.lock().unwrap().sandbox_escape_always = true;
+            let gate = f.ctx.app().grant_revoke_gate().clone();
+            let _running_guard = gate.start_for_test();
+            gate.drain_for_test();
+            f.ctx.update_config(|cfg| {
+                cfg.sandbox.profile.head = SandboxMode::Credentials;
+                cfg.bash_permissions = false;
+            });
+            std::fs::write(
+                f.ctx.config().project_root.unwrap().join("build.sh"),
+                "echo hi\n",
+            )
+            .unwrap();
+            (f, _running_guard, gate)
+        }};
+    }
+
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let commands = [
-        "gh pr view \"$N\"",
-        "gh issue list --repo $R",
-        "git push origin $BRANCH",
-        "ls *.rs",
-        "cat \"$FILE\"",
-        "bash ./build.sh",
-        "python3 -c 'print(1)'",
-        "docker build -t app:latest .",
-        "eval \"$CMD\"",
-        "sh -c \"$CMD\"",
-        "echo sample '",
-        "git commit -m 'fix: x'",
+    // (command, marked, offers its programs)
+    let table: &[(&str, bool, bool)] = &[
+        ("gh pr view \"$N\"", false, false),
+        ("gh issue list --repo $R", false, false),
+        ("git push origin $BRANCH", true, false),
+        ("ls *.rs", false, false),
+        ("cat \"$FILE\"", true, false),
+        ("bash ./build.sh", false, false),
+        ("python3 -c 'print(1)'", false, false),
+        ("docker build -t app:latest .", true, false),
+        ("eval \"$CMD\"", true, false),
+        ("sh -c \"$CMD\"", true, false),
+        ("echo sample '", true, false),
+        ("git commit -m 'fix: x'", false, false),
     ];
-    for command in commands {
-        let f = fixture(FakeCingulate::up());
+
+    for &(command, expected_marked, expected_offers) in table {
+        assert!(
+            !(expected_marked && expected_offers),
+            "no row combines the mark and an offer: {command}"
+        );
+        let (f, _guard1, _gate1) = offer_fixture!(true);
         let identity = head_with_host(&f);
-        f.fake.state.lock().unwrap().sandbox_escape_partly_read = true;
-        f.fake.state.lock().unwrap().sandbox_escape_always = true;
-        let gate = f.ctx.app().grant_revoke_gate().clone();
-        let _running = gate.start_for_test();
-        gate.drain_for_test();
-        f.ctx.update_config(|cfg| {
-            cfg.sandbox.profile.head = SandboxMode::Credentials;
-            cfg.bash_permissions = false;
-        });
         std::fs::write(identity.project_root.join("build.sh"), "echo hi\n").unwrap();
         let root = identity.project_root.clone();
-        let pr_of = scan_report::partly_read_of(
+        let scanner_says_partly = scan_report::partly_read_of(
             command,
             &root,
             &root,
@@ -764,28 +794,46 @@ async fn zz_probe_two_column_offer_table() {
         let (card, _record, _settled) =
             file_and_answer(&f, &identity, arguments, first, "decline").await;
         let offers = card["sandbox_escape"].get("always_programs").is_some();
-        let marked = card["sandbox_escape"].get(PARTLY).is_some();
+        let mark_value = card["sandbox_escape"].get(PARTLY).cloned();
 
-        // Without partly-read capability: offer column must be unchanged.
-        let f2 = fixture(FakeCingulate::up());
+        assert_eq!(
+            offers, expected_offers,
+            "offers column for {command}: {card}"
+        );
+        assert_eq!(
+            basis_draft, expected_offers,
+            "offer basis draft for {command}: basis={basis_draft}, offers={offers}"
+        );
+        assert_eq!(
+            offers, basis_draft,
+            "offer on card equals its offer basis for {command}"
+        );
+        assert_eq!(
+            mark_value.is_some(),
+            expected_marked,
+            "marked column for {command}: {card}"
+        );
+        assert_eq!(
+            scanner_says_partly, expected_marked,
+            "scanner signal for {command}"
+        );
+        if expected_marked {
+            assert_eq!(mark_value, Some(json!(true)), "{card}");
+        }
+
+        // Without the partly-read capability the offer column is unchanged.
+        let (f2, _guard2, _gate2) = offer_fixture!(false);
         let identity2 = head_with_host(&f2);
-        f2.fake.state.lock().unwrap().sandbox_escape_partly_read = false;
-        f2.fake.state.lock().unwrap().sandbox_escape_always = true;
-        let gate2 = f2.ctx.app().grant_revoke_gate().clone();
-        let _running2 = gate2.start_for_test();
-        gate2.drain_for_test();
-        f2.ctx.update_config(|cfg| {
-            cfg.sandbox.profile.head = SandboxMode::Credentials;
-            cfg.bash_permissions = false;
-        });
         std::fs::write(identity2.project_root.join("build.sh"), "echo hi\n").unwrap();
         let (arguments2, first2) = unix_preflight_to_card(&f2, &identity2, false, command);
         let (card2, _record2, _settled2) =
             file_and_answer(&f2, &identity2, arguments2, first2, "decline").await;
-        let offers_no_cap = card2["sandbox_escape"].get("always_programs").is_some();
-        println!(
-            "TABLE_ROW {command:?} partly_read_of={pr_of} basis_draft={basis_draft} marked={marked} offers={offers} offers_no_partly_cap={offers_no_cap}"
+        assert_eq!(
+            card2["sandbox_escape"].get("always_programs").is_some(),
+            expected_offers,
+            "offers without partly-read capability for {command}: {card2}"
         );
+        assert!(card2["sandbox_escape"].get(PARTLY).is_none(), "{card2}");
     }
 }
 
@@ -843,12 +891,13 @@ async fn sandbox_escape_partly_read_replaced_card_and_its_resend_keep_their_mark
     for (capability_on_retry, id_arrived) in [(true, false), (false, false), (true, true)] {
         let (f, identity, notes) = super::outside_folder::notes_fixture();
         f.fake.state.lock().unwrap().sandbox_escape_partly_read = true;
-        std::fs::write(identity.project_root.join("a.dat"), "a").unwrap();
+        std::fs::write(notes.join("a"), "note a").unwrap();
         let other = notes.with_file_name("other-partly");
         std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("a"), "note other").unwrap();
         let link = identity.project_root.join("link");
         symlink(&notes, &link).unwrap();
-        let command = "cp *.dat link/copy";
+        let command = "cat \"$FILE\" link/a";
         let arguments = json!({
             "command": command,
             "escape_sandbox": super::outside_folder::REASON,
@@ -878,7 +927,7 @@ async fn sandbox_escape_partly_read_replaced_card_and_its_resend_keep_their_mark
         assert_eq!(
             p1.request["sandbox_escape"][PARTLY],
             json!(true),
-            "glob command is partly read: {}",
+            "a part of the command is unreadable: {}",
             p1.request
         );
         let filed = f
