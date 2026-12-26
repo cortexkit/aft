@@ -25,6 +25,8 @@ import {
   watch,
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
+import { formatConfigParseErrorMessage } from "./config-error.js";
+import { resolveCortexKitConfigPaths } from "./paths.js";
 import { outsideProjectRank, type ProjectFilters } from "./settings-shape.js";
 
 /** How long a burst of file events must be quiet before the files are read. */
@@ -588,6 +590,36 @@ export type LiveConfigLoad<C> =
       texts?: Readonly<Record<string, string>>;
     }
   | { ok: false; message: string };
+
+/** A reload rejects an invalid load rather than replacing live values with defaults. */
+export function projectLiveConfigLoad<C>(load: {
+  config: C;
+  directory: string;
+  parseErrors: readonly { path: string; message: string }[];
+  validationErrors: readonly { path: string; message: string }[];
+  sources: readonly string[];
+  texts: ReadonlyMap<string, string>;
+}): LiveConfigLoad<C> {
+  const [failure] = load.parseErrors;
+  if (failure) {
+    return { ok: false, message: formatConfigParseErrorMessage(failure.path, failure.message) };
+  }
+  const [invalid] = load.validationErrors;
+  if (invalid) {
+    return {
+      ok: false,
+      message: `AFT config at ${invalid.path} has an invalid setting: ${invalid.message}`,
+    };
+  }
+  const { projectConfigPath } = resolveCortexKitConfigPaths(load.directory);
+  return {
+    ok: true,
+    config: load.config,
+    sources: [...load.sources],
+    projectText: load.texts.get(projectConfigPath) ?? null,
+    texts: Object.fromEntries(load.texts),
+  };
+}
 
 /**
  * A security key and which of two values is the stricter one. A project-file

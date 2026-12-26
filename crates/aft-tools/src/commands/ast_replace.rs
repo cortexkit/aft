@@ -747,15 +747,12 @@ mod audit_regressions {
 }
 
 #[cfg(test)]
-#[path = "../../../aft/tests/helpers/fake_lsp.rs"]
-mod fake_lsp;
-
-#[cfg(test)]
 mod lsp_tests {
     use super::*;
     use crate::lsp::client::LspEvent;
     use crate::lsp::position::uri_for_path;
     use crate::lsp::registry::ServerKind;
+    use aft_inspect::lsp::test_support::fake_lsp;
 
     fn changed_contents(ctx: &AppContext, stage: &str) -> serde_json::Value {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);

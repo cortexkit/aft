@@ -262,6 +262,7 @@ export {
   type LiveConfigReloadOptions,
   type LiveSecurityKey,
   liveConfigReloadLogLine,
+  projectLiveConfigLoad,
   type ResolvedBashForLiveReload,
   startLiveConfigReload,
   type WatchAftConfigFilesOptions,
