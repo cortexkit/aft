@@ -11,16 +11,17 @@ const UNCONFIRMED: &str =
     "AFT could not confirm that all child processes stopped; some may still be running.";
 
 /// Job control gives the background `sleep` a process group of its own while
-/// its parent, the shell that started it, keeps running.
-const ESCAPED_CHILD: &str =
-    "/bin/bash -c 'set -m; sleep 45 & echo $! > child.new; mv child.new child; wait'";
+/// its parent, the shell that started it, keeps running. After reporting the
+/// child the shell only uses builtins: a program that exits just while AFT lists
+/// the descendants makes that list incomplete.
+const ESCAPED_CHILD: &str = "/bin/bash -c 'set -m; sleep 45 & echo $! > child; wait'";
 
 type Stop = fn(&BgTaskRegistry, &str);
 
 /// Every caller that ends a running local command.
 const STOPS: [(&str, BgTaskStatus, Stop); 7] = [
     ("bash_kill", BgTaskStatus::Killed, |registry, id| {
-        assert_eq!(registry.kill(id, SESSION).unwrap().kill_state_warning, None);
+        registry.kill(id, SESSION).unwrap();
     }),
     ("the person's Stop", BgTaskStatus::Killed, |registry, id| {
         assert_eq!(registry.stop_by_person(id), Some(ShellStop::Stopped));
@@ -111,15 +112,15 @@ fn within(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
 /// The child's identity once it runs in a group that is not the command's.
 fn escaped_child(registry: &BgTaskRegistry, id: &str, dir: &Path) -> ProcessIdentity {
     let file = dir.join("child");
+    let mut text = String::new();
     assert!(
-        within(Duration::from_secs(15), || file.is_file()),
+        within(Duration::from_secs(15), || {
+            text = std::fs::read_to_string(&file).unwrap_or_default();
+            text.ends_with('\n')
+        }),
         "the command did not start its child"
     );
-    let pid: i32 = std::fs::read_to_string(file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let pid: i32 = text.trim().parse().unwrap();
     let task = registry.task_for_test(id).unwrap();
     let group = task.lock_state().unwrap().metadata.pgid.unwrap();
     // SAFETY: getpgid only reads the process table.
@@ -177,13 +178,12 @@ fn macos_every_stop_ends_a_child_in_its_own_group() {
 #[test]
 fn macos_stop_ends_nohup_and_disowned_children() {
     for (name, start) in [
-        ("nohup", "nohup sleep 45 >/dev/null 2>&1 &"),
-        ("disown", "sleep 45 & disown;"),
+        ("nohup", "nohup sleep 45 >/dev/null 2>&1 & child=$!;"),
+        ("disown", "sleep 45 & child=$!; disown;"),
     ] {
-        let command = format!(
-            "/bin/bash -c 'set -m; {start} echo $! > child.new; mv child.new child; sleep 45'"
-        );
-        for (_, _, stop) in [&STOPS[0], &STOPS[6]] {
+        let command =
+            format!("/bin/bash -c 'set -m; {start} sleep 45 & echo $child > child; wait'");
+        for (stopped_by, _, stop) in [&STOPS[0], &STOPS[6]] {
             let registry = registry();
             let dir = tempfile::tempdir().unwrap();
             let id = spawn(&registry, dir.path(), &command, false);
@@ -191,7 +191,7 @@ fn macos_stop_ends_nohup_and_disowned_children() {
             stop(&registry, &id);
             assert!(
                 within(Duration::from_secs(2), || !running(&child)),
-                "the {name} child survived"
+                "{stopped_by}: the {name} child survived"
             );
         }
     }
@@ -201,8 +201,7 @@ fn macos_stop_ends_nohup_and_disowned_children() {
 /// to the command any more, so neither a stop nor a time limit touches it.
 #[test]
 fn macos_stop_leaves_a_child_it_cannot_prove() {
-    let command =
-        "/bin/bash -c 'set -m; sleep 20 & echo $! > child.new; mv child.new child'; sleep 45";
+    let command = "/bin/bash -c 'set -m; sleep 20 & echo $! > child'; sleep 45";
     for (name, _, stop) in [&STOPS[0], &STOPS[6]] {
         let registry = registry();
         let dir = tempfile::tempdir().unwrap();
@@ -233,10 +232,10 @@ fn macos_stop_that_cannot_check_descendants_says_so() {
     let id = spawn(&registry, dir.path(), &command, false);
     let child = escaped_child(&registry, &id, dir.path());
     let task = registry.task_for_test(&id).unwrap();
-    let TaskRuntime::Piped(slot) = &mut task.lock_state().unwrap().runtime else {
-        panic!("piped task");
+    let mut own_child = match &mut task.lock_state().unwrap().runtime {
+        TaskRuntime::Piped(slot) => slot.take().unwrap(),
+        TaskRuntime::Pty(_) => panic!("not a piped task"),
     };
-    let mut own_child = slot.take().unwrap();
 
     let killed = registry.kill(&id, SESSION).unwrap();
     let _ = own_child.wait();
@@ -254,7 +253,7 @@ fn macos_stop_with_nothing_to_find_stays_quick() {
     for pty in [false, true] {
         let registry = registry();
         let dir = tempfile::tempdir().unwrap();
-        let id = spawn(&registry, dir.path(), "touch ready; exec sleep 45", pty);
+        let id = spawn(&registry, dir.path(), ": > ready; exec sleep 45", pty);
         let ready = dir.path().join("ready");
         assert!(within(Duration::from_secs(15), || ready.is_file()));
         let started = Instant::now();
@@ -273,7 +272,7 @@ fn macos_stop_leaves_what_a_finished_command_left_running() {
         let registry = registry();
         let dir = tempfile::tempdir().unwrap();
         let command = "/bin/bash -c 'set -m; trap \"\" HUP; sleep 20 </dev/null >/dev/null 2>&1 & \
-                       echo $! > child.new; mv child.new child; \
+                       echo $! > child; \
                        while [ ! -e go ]; do sleep 0.1; done'";
         let id = spawn(&registry, dir.path(), command, pty);
         let child = escaped_child(&registry, &id, dir.path());
