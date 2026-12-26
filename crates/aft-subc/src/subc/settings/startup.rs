@@ -405,7 +405,7 @@ pub(super) async fn drive_first_view(
                     if frame.header.channel == 0 && frame.header.epoch == 0 && frame.header.ty == FrameType::Goodbye {
                         return Ok(Err(ModuleLoopExit::Graceful));
                     }
-                    if frame.header.channel == 0 && matches!(frame.header.ty, FrameType::Response | FrameType::Error) {
+                    if frame.header.channel == 0 && matches!(frame.header.ty, FrameType::Response | FrameType::Error | FrameType::StreamData | FrameType::StreamEnd) {
                         replies.resolve(frame);
                     } else if declaration.is_some() && is_changed(&frame) {
                         changed = true;
