@@ -9,7 +9,7 @@ description = "SQLite stores and access policy for Agent Foundational Toolkit"
 autotests = false
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_fake_lsp_helper)'] }
 
 [features]
 test-support = ["aft-base/test-support", "dep:tempfile"]

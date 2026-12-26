@@ -20,8 +20,7 @@ exclude = [
 autotests = false
 
 [lints.rust]
-# The ignored navigation profile is enabled explicitly for manual measurements.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_fake_lsp_helper)'] }
 
 [features]
 wasm-grammars = ["tree-sitter/wasm", "dep:wasmtime", "dep:wasmtime-c-api-impl", "aft-parse/wasm-grammars"]

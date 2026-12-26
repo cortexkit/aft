@@ -14,7 +14,7 @@ exclude = [
 autotests = false
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_fake_lsp_helper)'] }
 
 [features]
 # Release builds for Windows carry the sandbox launcher in themselves. The

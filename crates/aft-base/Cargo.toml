@@ -9,7 +9,7 @@ description = "Shared foundation for Agent Foundational Toolkit"
 autotests = false
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_fake_lsp_helper)'] }
 
 [features]
 test-support = ["dep:filetime", "dep:crc32fast", "dep:subc-transport", "tokio/test-util"]

@@ -14,8 +14,7 @@ name = "lsp_install_acceptance"
 required-features = ["test-support"]
 
 [lints.rust]
-# The ignored navigation profile is enabled explicitly for manual measurements.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_fake_lsp_helper)'] }
 
 [features]
 built-in-windows-launcher = ["aft-shell/built-in-windows-launcher"]
