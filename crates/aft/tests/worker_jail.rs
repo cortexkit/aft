@@ -4435,7 +4435,7 @@ async fn worker_gh_read_t10_retained_descendants_fail_after_end_cancel_timeout_a
             r#"set -eu
 gh api repos/cortexkit/aft >/dev/null
 python3 - {} {} {} <<'PY'
-import os, json, socket, struct, sys, time
+import fcntl, os, json, socket, struct, sys, time
 with open(os.environ['AFT_GH_READ_CAPABILITY_FILE']) as f:
  capability = f.read()
 endpoint = os.environ['AFT_GH_READ_SOCKET']
@@ -4446,6 +4446,7 @@ fd = os.open('/dev/null', os.O_RDWR)
 for n in range(3): os.dup2(fd, n)
 if fd > 2: os.close(fd)
 ready, go, outcome = sys.argv[1:]
+alive = open(ready + '-alive', 'w'); fcntl.flock(alive, fcntl.LOCK_EX)
 with open(ready, 'w') as f: f.write(endpoint + chr(10) + os.environ['TMPDIR'])
 stop = time.monotonic() + 60
 while not os.path.exists(go):
@@ -4521,6 +4522,26 @@ PY
             }
         }
         std::fs::write(&go, "go").unwrap();
+        if matches!(mode, "cancel" | "timeout") {
+            // Stop and the time limit may also end what left the command's
+            // group. Then nobody is left to replay anything.
+            let alive = jail.worktree.join("descendant-ready-alive");
+            let alive = std::fs::File::open(alive).unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(30), async {
+                while alive.try_lock().is_err() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(
+                ended.is_ok(),
+                "{mode}: the descendant neither answered nor ended"
+            );
+            if !outcome.exists() {
+                assert!(!jail.worktree.join("native-gh.log").exists(), "{mode}");
+                continue;
+            }
+        }
         assert_eq!(wait_test_file(&outcome).await, "REPLAY_DENIED", "{mode}");
         std::fs::write(&finish, "finish").unwrap();
         if mode == "restart" {
