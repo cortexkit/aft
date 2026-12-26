@@ -300,7 +300,7 @@ impl BgTaskRegistry {
             return None;
         }
         let wanted = task
-            .elapsed_for_metadata(&state.metadata)
+            .time_used(&state.metadata)
             .saturating_add(window)
             .as_millis() as u64;
         let current = state.metadata.timeout_ms?;
@@ -316,6 +316,7 @@ impl BgTaskRegistry {
         crate::gh_shim_ticket::renew_worker_read_deadline(task_id, Instant::now() + window);
         let persisted = task.persisted_hard_kill_ms.load(Ordering::Relaxed);
         if wanted >= persisted.saturating_add(RENEWAL_PERSIST_STEP_MS) {
+            state.metadata.settle_time_used();
             match self.persist_task_locked(&task, &state.metadata, &mut db) {
                 Ok(()) => task.persisted_hard_kill_ms.store(wanted, Ordering::Relaxed),
                 Err(error) => crate::slog_warn!(
@@ -376,6 +377,7 @@ impl BgTaskRegistry {
         let mut metadata = state.metadata.clone();
         metadata.timeout_ms = Some(wanted);
         metadata.timeout_explicitly_extended = true;
+        metadata.settle_time_used();
         if let Err(error) = self.persist_task_locked(&task, &metadata, &mut db) {
             task.drain_reply
                 .publish_metadata(&state.metadata, task.hard_kill_renewable);
@@ -465,8 +467,8 @@ impl BgTaskRegistry {
         HardKillDeadline::reported(&state.metadata, task.hard_kill_renewable)
     }
 
-    /// Time left until the task's own hard kill, measured from its monotonic
-    /// start time so wait handoffs can avoid racing a timeout terminal.
+    /// Time left until the task's own hard kill, measured the way the kill
+    /// measures it so wait handoffs can avoid racing a timeout terminal.
     pub fn hard_kill_remaining(&self, task_id: &str, session_id: &str) -> Option<Duration> {
         let task = self.task_for_session(task_id, session_id)?;
         let state = task.lock_state().ok()?;
@@ -474,7 +476,7 @@ impl BgTaskRegistry {
             return None;
         }
         let timeout_ms = state.metadata.timeout_ms?;
-        Some(Duration::from_millis(timeout_ms).saturating_sub(task.started.elapsed()))
+        Some(Duration::from_millis(timeout_ms).saturating_sub(task.time_used(&state.metadata)))
     }
 
     /// The task's hard-kill limit and the command start time that its absolute

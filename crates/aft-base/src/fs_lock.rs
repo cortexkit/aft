@@ -2475,7 +2475,7 @@ pub fn speech_process_identity(pid: u32) -> Option<String> {
     #[cfg(target_os = "macos")]
     let boot = crate::volume::boot_id()?;
     #[cfg(windows)]
-    let boot = speech_windows_boot_id()?;
+    let boot = windows_boot_id()?;
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let boot = return None;
     Some(format!(
@@ -2486,7 +2486,7 @@ pub fn speech_process_identity(pid: u32) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn speech_windows_boot_id() -> Option<String> {
+pub(crate) fn windows_boot_id() -> Option<String> {
     #[repr(C)]
     struct BootInfo {
         id: [u8; 16],

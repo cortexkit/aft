@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aft_base::awake_time::AwakeTime;
 use serde::{Deserialize, Serialize};
 
 use crate::backup::hash_session;
@@ -514,6 +515,11 @@ pub struct PersistedTask {
     pub finished_at: Option<u64>,
     pub duration_ms: Option<u64>,
     pub timeout_ms: Option<u64>,
+    /// How much of `timeout_ms` the running command has used. Sleep doesn't
+    /// count, so `started_at` can't tell. Absent on finished tasks and on
+    /// records written before AFT recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_used: Option<AwakeTime>,
     /// Whether `timeout_ms` is AFT's default background limit rather than a
     /// caller's `timeout`. Only the default may be extended while a delegated
     /// worker waits on the task, and that must still hold after a restart
@@ -810,6 +816,7 @@ impl PersistedTask {
             finished_at: None,
             duration_ms: None,
             timeout_ms,
+            time_used: Some(AwakeTime::start()),
             default_hard_kill: false,
             timeout_explicitly_extended: false,
             exit_code: None,
@@ -902,8 +909,20 @@ impl PersistedTask {
         })
     }
 
+    /// The command starts now: nothing before counts towards its time limit.
+    pub(super) fn restart_time_used(&mut self) {
+        self.time_used = Some(AwakeTime::start());
+    }
+
+    pub(super) fn settle_time_used(&mut self) {
+        if let Some(time) = self.time_used.as_mut() {
+            time.settle();
+        }
+    }
+
     pub fn mark_running(&mut self, child_pid: u32, pgid: i32) {
         self.status = BgTaskStatus::Running;
+        self.restart_time_used();
         self.launch_owner = None;
         self.child_pid = Some(child_pid);
         self.pgid = Some(pgid);
@@ -922,6 +941,7 @@ impl PersistedTask {
         self.exit_code = exit_code;
         self.finished_at = Some(finished_at);
         self.duration_ms = Some(finished_at.saturating_sub(self.started_at));
+        self.time_used = None;
         self.child_pid = None;
         self.status_reason = reason;
         // Reconciliation uses the undelivered-task index. Keep awaited results
@@ -1020,6 +1040,7 @@ impl From<BashTaskRow> for PersistedTask {
             finished_at,
             duration_ms: finished_at.map(|finished_at| finished_at.saturating_sub(started_at)),
             timeout_ms: row.timeout_ms.and_then(|value| u64::try_from(value).ok()),
+            time_used: None,
             default_hard_kill: false,
             timeout_explicitly_extended: false,
             exit_code: row.exit_code,

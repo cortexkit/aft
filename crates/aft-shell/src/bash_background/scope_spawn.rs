@@ -457,7 +457,7 @@ fn detached_shell_command_for(
             .unwrap_or("wrapper"),
         wrapper_ext
     ));
-    let mut cmd = Command::new(shell.binary().as_ref());
+    let mut cmd = Command::new(shell.launch_program());
     let mut waiter_environment = None;
     match shell {
         WindowsShell::Pwsh | WindowsShell::Powershell => {

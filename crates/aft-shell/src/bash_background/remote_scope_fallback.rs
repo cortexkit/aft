@@ -96,6 +96,7 @@ impl BgTaskRegistry {
         state.metadata.remote = None;
         state.metadata.local_fallback_started = true;
         state.metadata.started_at = unix_millis();
+        state.metadata.restart_time_used();
         let reason = rendered_refusal_reason(reason, refusal_detail).replace(['\n', '\r'], " ");
         state.metadata.execution_note = Some(format!(
             "ran locally on {}: remote refused: {reason}",

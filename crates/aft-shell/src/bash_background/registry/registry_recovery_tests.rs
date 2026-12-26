@@ -260,6 +260,51 @@ fn lifecycle_replay_killing_terminates_live_group_after_daemon_crash() {
     );
 }
 
+/// Nine hours have passed by the wall clock, and by `Instant` on Windows, but
+/// the computer slept for all of them except five minutes.
+#[test]
+fn sleep_does_not_count_towards_a_recovered_commands_time_limit() {
+    const MINUTE: Duration = Duration::from_secs(60);
+    let dir = tempfile::tempdir().unwrap();
+    let id = "bash-0000000000000009";
+    let layout = create_task_layout(dir.path(), "session", id).unwrap();
+    let mut metadata = PersistedTask::starting(
+        id.into(),
+        "session".into(),
+        "build".into(),
+        dir.path().into(),
+        Some(dir.path().into()),
+        Some((60 * MINUTE).as_millis() as u64),
+        false,
+        false,
+    );
+    metadata.status = BgTaskStatus::Running;
+    metadata.started_at -= (9 * 60 * MINUTE).as_millis() as u64;
+    metadata.time_used = Some(aft_base::awake_time::AwakeTime::with_used(5 * MINUTE));
+    write_task(&layout.paths.json, &metadata).unwrap();
+
+    let registry = BgTaskRegistry::default();
+    let saved = read_task(&layout.paths.json).unwrap();
+    registry
+        .insert_rehydrated_task(saved, layout.paths, true)
+        .unwrap();
+    let task = registry.task_for_session(id, "session").unwrap();
+    assert!(!super::super::watchdog::check_and_schedule_timeout_kill(
+        &registry,
+        &task,
+        BgTask::time_used
+    ));
+    let left = registry.hard_kill_remaining(id, "session").unwrap();
+    assert!(left > 54 * MINUTE && left <= 55 * MINUTE, "{left:?}");
+    #[cfg(unix)]
+    {
+        let armed = super::super::hard_kill_timer::armed_remaining_for_test(&task).unwrap();
+        assert!(armed > 54 * MINUTE && armed <= 55 * MINUTE, "{armed:?}");
+    }
+    // What people see still comes from the wall clock.
+    assert!(task.snapshot(0).elapsed_ms >= Some((9 * 60 * MINUTE).as_millis() as u64));
+}
+
 #[test]
 fn concurrent_watch_recovery_keeps_the_first_registered_task() {
     let registry = BgTaskRegistry::default();

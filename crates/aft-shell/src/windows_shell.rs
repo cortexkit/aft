@@ -16,9 +16,10 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(windows)]
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
 /// POSIX shells that can be invoked as `<shell> -c <command>`. Matches
 /// OpenCode's `POSIX` set in `packages/opencode/src/shell/shell.ts`.
@@ -28,7 +29,9 @@ const POSIX_NAMES: &[&str] = &["bash", "sh", "zsh", "ksh", "dash"];
 /// user command; see [`WindowsShell::wrapper_script`].
 pub(crate) const CMD_WRAPPER_COMMAND_ENV: &str = "AFT_CMD_WRAPPER_COMMAND";
 
+mod chosen;
 mod git_bash;
+pub use chosen::{same_shell_for_call, SameShell};
 #[path = "windows_shell/testable_types.rs"]
 pub(crate) mod testable_types;
 pub(crate) use testable_types::{CandidateFailure, PipedAttemptError, WindowsShell};
@@ -46,6 +49,21 @@ impl WindowsShell {
             WindowsShell::Cmd => std::borrow::Cow::Borrowed("cmd.exe"),
             WindowsShell::Posix(path) => std::borrow::Cow::Owned(path.display().to_string()),
         }
+    }
+
+    /// What to start for this shell. A PowerShell that was installed after AFT
+    /// started may not be on AFT's own `PATH`, so it is named by its place.
+    #[cfg(windows)]
+    pub(crate) fn launch_program(&self) -> OsString {
+        let name = self.binary();
+        if matches!(self, WindowsShell::Pwsh | WindowsShell::Powershell)
+            && which::which(name.as_ref()).is_err()
+        {
+            if let Ok(path) = crate::effective_path::which_installed(&name) {
+                return path.into_os_string();
+            }
+        }
+        name.into_owned().into()
     }
 
     /// Argument vector to pass alongside the user's command string.
@@ -360,19 +378,19 @@ pub(crate) fn bash_tool_candidates_with(
 ///   4. `powershell.exe`.
 ///   5. `cmd.exe`.
 ///
-/// Cached after the first resolution so scanning and launching see the same
-/// preference, even if an executable disappears in between. This also remembers
-/// failed attempts to locate Git Bash so a slow or broken Git is not run again.
+/// Remembered until the search path changes, also when Git Bash was not found,
+/// so a slow or broken Git is not run for each command. Within one call
+/// ([`same_shell_for_call`]) scanning and launching see the same preference.
 pub(crate) fn shell_candidates() -> Vec<WindowsShell> {
-    static CACHED: OnceLock<Vec<WindowsShell>> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            shell_candidates_with(
-                |binary| which::which(binary).ok(),
-                || std::env::var_os("SHELL").map(PathBuf::from),
-            )
-        })
-        .clone()
+    static FOUND: chosen::Remembered<Vec<WindowsShell>> = chosen::Remembered::new();
+    let find = || {
+        Ok::<_, std::convert::Infallible>(shell_candidates_with(
+            |binary| crate::effective_path::which_installed(binary).ok(),
+            || std::env::var_os("SHELL").map(PathBuf::from),
+        ))
+    };
+    let Ok(shells) = chosen::for_call(|call| &mut call.usual, || FOUND.get(find));
+    shells
 }
 
 pub(crate) fn shell_candidates_with<W, S>(which_for: W, shell_env: S) -> Vec<WindowsShell>
