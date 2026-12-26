@@ -1619,6 +1619,7 @@ impl LspManager {
                     &candidate.key.root,
                     config,
                     &installer.folders,
+                    None,
                 )
                 .is_err()
             {
@@ -1662,7 +1663,7 @@ impl LspManager {
             .into_values()
             .filter(|(definition, _, _)| !selected_kinds.contains(&definition.kind))
             .filter(|(definition, marker_dir, _)| {
-                self.resolve_binary(definition, marker_dir, config, &installer.folders)
+                self.resolve_binary(definition, marker_dir, config, &installer.folders, None)
                     .is_ok()
             })
             .map(|(definition, _, marker)| NotApplicableServer {
@@ -2364,7 +2365,7 @@ impl LspManager {
                 }
                 self.failure_to_replay_at(&key, &installer).is_none()
                     && self
-                        .resolve_binary(&definition, &key.root, config, &installer.folders)
+                        .resolve_binary(&definition, &key.root, config, &installer.folders, None)
                         .is_ok()
             })
     }
@@ -10312,7 +10313,13 @@ mod inspect_path_tests {
                 })
                 .unwrap_or_else(|| panic!("no Biome server for {package}"));
             let resolved = manager
-                .resolve_binary(&candidate.definition, &candidate.key.root, &config, &[])
+                .resolve_binary(
+                    &candidate.definition,
+                    &candidate.key.root,
+                    &config,
+                    &[],
+                    None,
+                )
                 .expect("package-local Biome resolves");
             assert_eq!(
                 resolved,
@@ -10639,7 +10646,7 @@ exit 1
             ..Config::default()
         };
         let (options, note) =
-            typescript_runtime_options(None, &file, &project, &config, &folders).unwrap();
+            typescript_runtime_options(None, &file, &project, &config, &folders, None).unwrap();
         assert_eq!(
             options["tsserver"]["path"],
             lib.join("tsserver.js").to_str().unwrap()
@@ -10678,7 +10685,7 @@ exit 1
             ..Config::default()
         };
         let (options, note) =
-            typescript_runtime_options(None, &file, &project, &config, &folders).unwrap();
+            typescript_runtime_options(None, &file, &project, &config, &folders, None).unwrap();
         assert!(options.pointer("/tsserver/path").is_none(), "{options}");
         assert!(
             note.starts_with("TypeScript 7.0.2: native compiler at "),
@@ -10695,7 +10702,7 @@ exit 1
         )
         .unwrap();
         let error =
-            typescript_runtime_options(None, &file, &project, &config, &folders).unwrap_err();
+            typescript_runtime_options(None, &file, &project, &config, &folders, None).unwrap_err();
         let LspError::ServerNotReady(reason) = error else {
             panic!("expected a named gap, got {error}");
         };
@@ -10707,7 +10714,7 @@ exit 1
         // An unreadable version is reported as a named gap, never guessed.
         std::fs::write(package_dir.join("package.json"), r#"{"name":"typescript"}"#).unwrap();
         let error =
-            typescript_runtime_options(None, &file, &project, &config, &folders).unwrap_err();
+            typescript_runtime_options(None, &file, &project, &config, &folders, None).unwrap_err();
         assert!(
             error.to_string().contains("reports version \"unknown\""),
             "{error}"
@@ -10728,7 +10735,7 @@ exit 1
             ..Config::default()
         };
         let (options, note) =
-            typescript_runtime_options(None, &file, &project, &config, &folders).unwrap();
+            typescript_runtime_options(None, &file, &project, &config, &folders, None).unwrap();
         assert_eq!(
             options["tsserver"]["path"],
             local.join("tsserver.js").to_str().unwrap()
@@ -10741,6 +10748,7 @@ exit 1
             &project,
             &config,
             &folders,
+            None,
         )
         .unwrap();
         assert_eq!(options, configured);
@@ -10760,6 +10768,7 @@ exit 1
             temp.path(),
             &config,
             &[],
+            None,
         )
         .unwrap();
         assert_eq!(options, configured);
@@ -10793,6 +10802,7 @@ exit 1
             &root,
             &config,
             &[],
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -10806,8 +10816,9 @@ exit 1
         );
 
         std::fs::remove_file(sdk.join("lib").join("tsserver.js")).unwrap();
-        let error = typescript_runtime_options(None, &root.join("index.ts"), &root, &config, &[])
-            .unwrap_err();
+        let error =
+            typescript_runtime_options(None, &root.join("index.ts"), &root, &config, &[], None)
+                .unwrap_err();
         assert!(
             error.to_string().contains("TypeScript 6.0.2 at "),
             "{error}"
@@ -10831,9 +10842,15 @@ exit 1
             project_root: Some(root.clone()),
             ..Config::default()
         };
-        let error =
-            typescript_runtime_options(None, &root.join("index.ts"), &root, &config, &folders)
-                .unwrap_err();
+        let error = typescript_runtime_options(
+            None,
+            &root.join("index.ts"),
+            &root,
+            &config,
+            &folders,
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(error, LspError::ServerNotReady(_)));
         assert!(
             error.to_string().contains("TypeScript 6.0.2 at "),
@@ -11014,7 +11031,8 @@ mod rust_initialization_options_tests {
         );
         // The first `cargo metadata` on a cold runner can outlast its 2 s limit;
         // this test checks the directory choice, so let a warm call answer.
-        let target_dir = (0..3).find_map(|_| rust_cargo_target_directory(root, &def.env).ok());
+        let target_dir =
+            (0..3).find_map(|_| rust_cargo_target_directory(root, &def.env, None).ok());
         assert_eq!(target_dir, Some(root.join("base")));
         for (target, expected) in [
             (
