@@ -1736,37 +1736,6 @@ impl SearchIndexSnapshot {
     /// checked before each file and at each match occurrence inside it. A scan
     /// that runs out of budget returns what it found with `engine_capped` and
     /// `scan_deadline_reached` set, never an empty success.
-    fn search_grep_profiled_with_filters_and_query_and_limits(
-        &self,
-        pattern: &CompiledPattern,
-        query: &RegexQuery,
-        filters: &PathFilters,
-        search_root: &Path,
-        max_results: usize,
-        path_exclusion: Option<GrepPathExclusion>,
-        max_files: Option<usize>,
-        scan_budget: Duration,
-        order: GrepScanOrder,
-        row_budget: usize,
-        job_cancellation: Option<crate::executor::JobCancellation>,
-    ) -> std::io::Result<(GrepResult, GrepQueryPhaseTimings)> {
-        self.search_grep_profiled_with_filters_and_query_and_limits_with_deadline(
-            pattern,
-            query,
-            filters,
-            search_root,
-            max_results,
-            path_exclusion,
-            max_files,
-            scan_budget,
-            || GrepScanDeadline::after_with_clock(scan_budget, Instant::now),
-            order,
-            row_budget,
-            job_cancellation,
-            None,
-        )
-    }
-
     fn search_grep_profiled_with_filters_and_query_and_limits_with_deadline(
         &self,
         pattern: &CompiledPattern,
