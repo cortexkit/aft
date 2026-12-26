@@ -47,10 +47,22 @@ const ALWAYS_ADMITTED: usize = 1024;
 /// How many sites-only files one file needing full work counts as.
 const FULL_WORK_WEIGHT: usize = 4;
 
+/// The files an update of `parsed` files may always work on.
+fn always_admitted(parsed: usize) -> usize {
+    parsed.div_ceil(10).max(ALWAYS_ADMITTED)
+}
+
 /// The weighted files an update of `parsed` files may work on once it is
 /// past the files always admitted.
 fn work_limit(parsed: usize) -> usize {
     parsed * 2 / 3
+}
+
+/// How many of the parsed files, as a share, read a method name that a broad
+/// change touches: slightly more than the 24 to 37% that the changes measured
+/// in the tests below reached when 80 or more files had changed.
+fn likely_method_readers(parsed: usize) -> usize {
+    parsed * 2 / 5
 }
 
 /// The part of an incremental update that admitted files to its budget.
@@ -183,6 +195,19 @@ impl RefreshBudget {
         }
     }
 
+    /// The most changed files whose update probably stays within the limit in
+    /// a checkout of `parsed` files, when they reach as many method readers
+    /// as broad changes usually do. An update of more may still finish, and
+    /// one of fewer may not: this decides only whether trying is worthwhile.
+    pub(crate) fn likely_changes(parsed: usize) -> usize {
+        let threshold = always_admitted(parsed);
+        let readers = likely_method_readers(parsed);
+        // The two ways `check` admits the method readers.
+        let within_threshold = threshold.saturating_sub(readers);
+        let within_work = work_limit(parsed).saturating_sub(readers) / (2 * FULL_WORK_WEIGHT);
+        within_threshold.max(within_work.min(threshold / 2))
+    }
+
     pub(crate) fn set_parsed(&mut self, parsed: usize) -> Result<(), RefreshLimit> {
         self.parsed = parsed;
         self.check(self.last, None)
@@ -212,7 +237,7 @@ impl RefreshBudget {
     /// Checks the files admitted so far, or `changed` files needing full
     /// work instead when given.
     fn check(&self, stage: Stage, changed: Option<usize>) -> Result<(), RefreshLimit> {
-        let threshold = self.parsed.div_ceil(10).max(ALWAYS_ADMITTED);
+        let threshold = always_admitted(self.parsed);
         let (full, sites_only) = match changed {
             Some(changed) => (changed, 0),
             None => (self.files.len(), self.sites_only()),
@@ -433,6 +458,26 @@ mod tests {
         // AFT, 1,482 MiB.
         let limit = refresh(9_965, 483, 1_087, 3_608).unwrap_err();
         assert_eq!(limit.stage, Stage::MethodReaders, "{limit}");
+    }
+
+    /// The estimate agrees with the check it predicts, and with the measured
+    /// changes above.
+    #[test]
+    fn likely_changes_are_the_most_the_check_would_admit() {
+        for parsed in [0, 10, 1_000, 1_500, 3_200, 6_000, 9_965, 12_489, 100_000] {
+            let most = RefreshBudget::likely_changes(parsed);
+            let admits = |changed| {
+                let mut budget = RefreshBudget::new(parsed, BTreeSet::new(), BTreeSet::new());
+                budget.include(Stage::Changed, &names("full", changed))?;
+                budget.include(
+                    Stage::MethodReaders,
+                    &names("reader", likely_method_readers(parsed)),
+                )
+            };
+            admits(most).unwrap();
+            assert!(admits(most + 1).is_err(), "{parsed} files, {most} changes");
+        }
+        assert!((262..483).contains(&RefreshBudget::likely_changes(9_965)));
     }
 
     /// An update of `changed` files whose method names `sites` files read,

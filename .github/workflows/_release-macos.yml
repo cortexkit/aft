@@ -27,9 +27,6 @@ env:
   AFT_BUILD_GIT_SHA: ${{ github.sha }}
   CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA AFT_BUILD_GIT_SHA_ABSENCE_REASON CARGO_INCREMENTAL
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  SCCACHE_IDLE_TIMEOUT: "0"
-  # Tags restore the main baseline without creating tag-private compiler caches.
-  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
 
 jobs:
   build-darwin-arm64:
@@ -54,9 +51,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       # Default checkout uses the caller's repository and triggering commit.
       - uses: actions/checkout@v5
@@ -101,9 +95,6 @@ jobs:
     outputs:
       hold_granted: ${{ steps.hold.outputs.granted }}
       rust_version: ${{ steps.bundle.outputs.rust_version }}
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v5
         id: checkout

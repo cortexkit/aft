@@ -838,7 +838,12 @@ fn translate_event(flags: fs::FSEventStreamEventFlags, path: &Path) -> Vec<Event
         // A populated directory can arrive without child notifications. One
         // arrival marker discovers its files; redundant data flags must not
         // also send the directory itself through per-file invalidation.
-        let kind = if has_flag(flags, fs::kFSEventStreamEventFlagItemRenamed) {
+        // When one notification says that a folder was removed and created, the
+        // folder there now is not the one seen before. Say so as for a rename,
+        // because no other event reports the removal.
+        let kind = if has_flag(flags, fs::kFSEventStreamEventFlagItemRenamed)
+            || has_flag(flags, fs::kFSEventStreamEventFlagItemRemoved)
+        {
             EventKind::Modify(ModifyKind::Name(RenameMode::Any))
         } else {
             EventKind::Create(CreateKind::Folder)
@@ -1562,6 +1567,26 @@ mod tests {
         );
         shutdown.store(true, Ordering::SeqCst);
         join.join().unwrap();
+    }
+
+    /// The filter skips a new folder that it has just listed through its
+    /// parent, unless the event says that the folder may be another one.
+    #[test]
+    fn a_folder_removed_and_created_in_one_notification_is_not_a_plain_creation() {
+        let created = fs::kFSEventStreamEventFlagItemIsDir | fs::kFSEventStreamEventFlagItemCreated;
+        for (flags, plain) in [
+            (created, true),
+            (created | fs::kFSEventStreamEventFlagItemRemoved, false),
+            (created | fs::kFSEventStreamEventFlagItemRenamed, false),
+        ] {
+            let events = translate_event(flags, Path::new("/project/folder"));
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                events[0].info(),
+                Some(crate::watcher_filter::DIRECTORY_ARRIVAL_INFO)
+            );
+            assert_eq!(matches!(events[0].kind, EventKind::Create(_)), plain);
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::io::{self, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::{AuthenticatedPrincipal, RequestedSandboxTier, SandboxHost, SandboxMode, SpawnPlan};
@@ -12,7 +12,7 @@ mod profile;
 pub(crate) mod provider;
 use crate::windows_shell::mxc as shells;
 
-pub(super) fn host_shell_candidate() -> Option<&'static crate::windows_shell::WindowsShell> {
+pub(super) fn host_shell_candidate() -> Option<crate::windows_shell::WindowsShell> {
     shells::probe_shell().ok()
 }
 mod spawn;
@@ -22,6 +22,7 @@ pub(crate) use spawn::{cancel, spawn};
 
 const PROTOCOL: u32 = 1;
 const NO_WINDOW: u32 = 0x0800_0000;
+pub const SHELL_MISSING: &str = "The command didn't run, because AFT needs PowerShell 7 for commands on Windows. Ask the user to install it with `winget install --id Microsoft.PowerShell --source winget`, then run the command again. AFT doesn't need a restart.";
 pub const START_FAILED: &str = "AFT couldn't start the Windows sandbox, so the command didn't run.";
 pub const STOP_UNCONFIRMED: &str =
     "AFT couldn't confirm that the Windows sandbox stopped the command.";
@@ -30,7 +31,15 @@ pub const SECRETS_UNSUPPORTED: &str = "Vault secrets in commands aren't supporte
 pub const NETWORK: &str = "On Windows, sandboxed commands can reach the internet and localhost, but not other computers on the local network.";
 pub const WRITES: &str = "On Windows, sandboxed commands can write only to the project, approved folders, temp and tool caches.";
 
+/// The sandbox launcher. A release build carries it in itself; any other build
+/// looks for it beside AFT's own program.
 pub fn launcher_path() -> io::Result<PathBuf> {
+    #[cfg(feature = "built-in-windows-launcher")]
+    return crate::built_in_launcher::unpack(
+        &crate::storage_path::storage_dir(None),
+        include_bytes!(env!("AFT_WINDOWS_LAUNCHER")),
+    );
+    #[cfg(not(feature = "built-in-windows-launcher"))]
     Ok(std::env::current_exe()?.with_file_name("aft-mxc-launch.exe"))
 }
 
@@ -66,8 +75,7 @@ impl Support {
             Self::LauncherMissing => Some("The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it."),
             Self::InvalidLauncher => Some("AFT couldn't verify the Windows sandbox launcher. Install a matching AFT release."),
             Self::ProcessContainerUnavailable => Some("The Windows sandbox needs Windows 11 build 26100.9278 or 26200.9278 or later. Sandboxing is off. A sandbox level set in the config refuses commands until Windows is updated."),
-            Self::LegacyPowerShellOnly => Some("Sandboxed commands can't run in Windows PowerShell 5.1. Install PowerShell 7, or Git Bash from Git for Windows 2.98 or later."),
-            Self::ShellMissing => Some("AFT found no shell that can run in the Windows sandbox. Install PowerShell 7 or Git Bash."),
+            Self::LegacyPowerShellOnly | Self::ShellMissing => Some(SHELL_MISSING),
         }
     }
 }
@@ -77,9 +85,26 @@ pub fn support() -> Support {
     if let Some(support) = TEST_SUPPORT.with(std::cell::Cell::get) {
         return support;
     }
-    static SUPPORT: OnceLock<Support> = OnceLock::new();
-    *SUPPORT.get_or_init(probe)
+    /// The answer, when it was found, and how often the search path had
+    /// changed until then.
+    static SUPPORT: Mutex<Option<(Support, Instant, u64)>> = Mutex::new(None);
+    // Starts comparing the search path, so an installed shell is noticed.
+    let _ = crate::effective_path::changed_path();
+    let path = crate::effective_path::generation();
+    let mut known = SUPPORT.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((support, found, seen)) = *known {
+        if support.available() || (seen == path && found.elapsed() < RECHECK) {
+            return support;
+        }
+    }
+    let support = probe();
+    *known = Some((support, Instant::now(), path));
+    support
 }
+
+/// How long a sandbox that can't be used counts as such, so that commands work
+/// without a restart of AFT once the person has installed what is missing.
+const RECHECK: Duration = Duration::from_secs(30);
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {

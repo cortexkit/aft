@@ -41,12 +41,10 @@ pub(super) fn main() -> i32 {
             match launch.run() {
                 Ok(code) => code,
                 Err(error) => {
-                    // This is a private diagnostic for host debugging. The task
-                    // sees only the ordinary sandbox-unavailable marker.
                     let _ = std::fs::write(&launch.failure, b"sandbox_unavailable");
-                    if std::env::var_os("AFT_MXC_LAUNCHER_DEBUG").is_some() {
-                        eprintln!("{error}");
-                    }
+                    // AFT writes this line to its log. No command has run, so
+                    // nothing of one can stand here.
+                    eprintln!("sandbox_unavailable: {error}");
                     let _ = std::fs::write(&launch.exit, b"78");
                     78
                 }

@@ -373,6 +373,15 @@ impl<'a> ApplicabilityTopologyCheck<'a> {
     }
 }
 
+impl LspManager {
+    /// Whether a language server runs or starts here, or has left reports,
+    /// current ones or not, so that which servers apply decides what the status bar counts.
+    #[doc(hidden)]
+    pub fn produces_diagnostics(&self) -> bool {
+        !self.clients.is_empty() || self.has_pending_startups() || !self.diagnostics.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

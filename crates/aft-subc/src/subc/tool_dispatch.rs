@@ -717,7 +717,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         metrics,
         active_tool_calls,
         frame,
-        identity.call_keepalive,
+        identity.call_keepalive && identity.run_owner.is_none(),
     );
     if let Some(error) = occipital_session_refusal(&identity, &envelope) {
         return send_provider_error(tx, metrics, frame, error).await;

@@ -419,6 +419,9 @@ impl CheckpointFeedback {
 #[derive(Debug)]
 struct WalHookState {
     threshold_pages: AtomicI32,
+    /// Length of the log when this connection last asked for a checkpoint, or
+    /// 0 if it hasn't asked since the log started anew.
+    requested_at_frames: AtomicI32,
     last_log_frames: AtomicI32,
     last_checkpointed_frames: AtomicI32,
     restart_possible: AtomicBool,
@@ -480,6 +483,11 @@ impl WalHookState {
         let _frames = self.lock_frames();
         self.observed_commits.fetch_add(1, Ordering::Relaxed);
         let log_frames = log_frames.max(0);
+        // Each commit lengthens the log, so one that leaves it no longer than
+        // at the last request wrote to a log that started anew.
+        if log_frames <= self.requested_at_frames.load(Ordering::Relaxed) {
+            self.requested_at_frames.store(0, Ordering::Relaxed);
+        }
         let previous = self.last_log_frames.swap(log_frames, Ordering::Relaxed);
         let restart_possible = self.restart_possible.swap(false, Ordering::Relaxed);
         if log_frames < previous || (restart_possible && log_frames <= previous) {
@@ -634,6 +642,34 @@ impl WalHookState {
     fn bytes_for_frames(&self, frames: u64) -> u64 {
         frames.saturating_mul(self.page_size)
     }
+
+    /// Whether the log has grown enough to ask for a checkpoint now. Notes the
+    /// request if so.
+    ///
+    /// SQLite starts the log anew only if everything in it is copied when the
+    /// next commit comes. After a commit that falls into a running checkpoint
+    /// the log stays past the threshold although nearly all of it is copied.
+    /// So count the pages added since the last request, not the whole log:
+    /// otherwise every further commit would ask for a checkpoint that flushes
+    /// the drive twice to copy a few pages.
+    fn take_checkpoint_request(&self) -> bool {
+        let log_frames = self.last_log_frames.load(Ordering::Relaxed);
+        let added = log_frames.saturating_sub(self.requested_at_frames.load(Ordering::Relaxed));
+        let due = log_frames >= WAL_LAG_THRESHOLD_PAGES
+            || added >= self.threshold_pages.load(Ordering::Relaxed);
+        if due {
+            self.requested_at_frames
+                .store(log_frames, Ordering::Relaxed);
+        }
+        due
+    }
+
+    /// Whether this connection's last commit left the WAL at or past the
+    /// threshold, with pages that it hasn't seen copied since.
+    fn checkpoint_due_at_close(&self) -> bool {
+        self.last_log_frames.load(Ordering::Relaxed) >= self.threshold_pages.load(Ordering::Relaxed)
+            && self.outstanding_frames() > 0
+    }
 }
 
 unsafe extern "C" fn tracked_wal_hook(
@@ -657,7 +693,9 @@ unsafe extern "C" fn tracked_wal_hook(
         state.note_checkpoint_lag();
     }
     if let Some(owner) = state.owner.get() {
-        owner.schedule();
+        if state.take_checkpoint_request() {
+            owner.schedule();
+        }
     }
     rusqlite::ffi::SQLITE_OK
 }
@@ -924,6 +962,7 @@ impl TrackedConnection {
         )?;
         let wal_hook = Arc::new(WalHookState {
             threshold_pages: AtomicI32::new(DEFAULT_WAL_AUTOCHECKPOINT_PAGES as i32),
+            requested_at_frames: AtomicI32::new(0),
             last_log_frames: AtomicI32::new(0),
             last_checkpointed_frames: AtomicI32::new(0),
             restart_possible: AtomicBool::new(false),
@@ -1069,9 +1108,7 @@ impl TrackedConnection {
             self.close_in_background();
             // Schema initialization may have crossed the threshold before the
             // owner was installed. Do not require another commit to drain it.
-            if self.wal_hook.last_log_frames.load(Ordering::Relaxed)
-                >= self.wal_hook.threshold_pages.load(Ordering::Relaxed)
-            {
+            if self.wal_hook.take_checkpoint_request() {
                 self.wal_hook.owner.get().unwrap().schedule();
             }
         }
@@ -1168,6 +1205,10 @@ pub(crate) fn checkpoint_stats(&self) -> Arc<CheckpointStats> {
         mode: WalCheckpointMode,
         domain: WriteDomain,
     ) -> rusqlite::Result<WalCheckpointResult> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(path) = self.path() {
+            super::deferred_checkpoint::test_hooks::note_checkpoint(Path::new(path));
+        }
         if mode == WalCheckpointMode::Truncate {
             let outstanding = self.checkpoint_outstanding_frames();
             let result = self.query_wal_checkpoint(WalCheckpointMode::Truncate)?;
@@ -1225,7 +1266,13 @@ impl Drop for TrackedConnection {
             super::deferred_checkpoint::close(move || {
                 #[cfg(any(test, feature = "test-support"))]
                 let path = closing.path().map(PathBuf::from);
-                closing.checkpoint_in_background();
+                // Below the threshold, the next checkpoint or the last
+                // connection's close copies these pages together with others.
+                // A checkpoint for each short connection would flush the drive
+                // twice for a few pages.
+                if closing.wal_hook.checkpoint_due_at_close() {
+                    closing.checkpoint_in_background();
+                }
                 drop(closing);
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(path) = path {
@@ -1579,6 +1626,159 @@ mod tests {
             drop(pool);
             assert!(test_hooks::wait_closed(&path, Duration::from_secs(30)));
         }
+    }
+
+    /// Wait until every checkpoint and close queued so far has run.
+    fn drain_checkpoint_worker() {
+        let (done, finished) = std::sync::mpsc::channel();
+        super::super::deferred_checkpoint::close(move || done.send(()).unwrap());
+        finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+    }
+
+    #[test]
+    fn short_connections_checkpoint_only_past_the_threshold() {
+        use super::super::deferred_checkpoint::test_hooks;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let resident = TrackedConnection::open(&path, SqliteStore::AftDb).unwrap();
+        resident
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE payloads(payload BLOB)")
+            .unwrap();
+        let commit = |bytes: i64| {
+            let conn = TrackedConnection::open(&path, SqliteStore::AftDb).unwrap();
+            conn.close_in_background();
+            conn.execute("INSERT INTO payloads VALUES(zeroblob(?1))", [bytes])
+                .unwrap();
+        };
+        for _ in 0..40 {
+            commit(16);
+        }
+        drain_checkpoint_worker();
+        assert_eq!(test_hooks::checkpoints(&path), 0);
+
+        commit(8 * 1024 * 1024);
+        drain_checkpoint_worker();
+        assert_eq!(test_hooks::checkpoints(&path), 1);
+
+        // Whatever is still in the log reaches the database when the last
+        // connection closes, although no threshold was reached.
+        commit(16);
+        drain_checkpoint_worker();
+        assert_eq!(test_hooks::checkpoints(&path), 1);
+        assert!(std::fs::metadata(wal_path(&path)).unwrap().len() > 0);
+        resident.close_in_background();
+        drop(resident);
+        assert!(test_hooks::wait_closed(
+            &path,
+            std::time::Duration::from_secs(30)
+        ));
+        assert_eq!(test_hooks::checkpoints(&path), 1);
+        assert!(std::fs::metadata(wal_path(&path)).map_or(true, |wal| wal.len() == 0));
+        let reopened = TrackedConnection::open(&path, SqliteStore::AftDb).unwrap();
+        let rows: i64 = reopened
+            .query_row("SELECT count(*) FROM payloads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 42);
+    }
+
+    /// A commit that falls into a running checkpoint keeps the log past the
+    /// threshold. The commits after it must not each ask for a checkpoint.
+    #[test]
+    fn a_log_kept_past_the_threshold_is_checkpointed_again_only_after_new_pages() {
+        use super::super::deferred_checkpoint::{self, test_hooks};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let conn = crate::db::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE checkpoint_payloads(payload BLOB)")
+            .unwrap();
+        conn.checkpoint_wal_as(WalCheckpointMode::Truncate, WriteDomain::AftDb)
+            .unwrap();
+        let reader = TrackedConnection::open(&path, SqliteStore::AftDb).unwrap();
+        let pool = Arc::new(crate::db::DbMutex::new(conn));
+        deferred_checkpoint::register_shared(&pool);
+        let before = test_hooks::checkpoints(&path);
+        let commit = |bytes: i64| {
+            let conn = pool.lock().unwrap();
+            conn.execute(
+                "INSERT INTO checkpoint_payloads VALUES(zeroblob(?1))",
+                [bytes],
+            )
+            .unwrap();
+            conn.wal_hook.last_log_frames.load(Ordering::Relaxed)
+        };
+
+        let finished = test_hooks::finished(&path);
+        let gate = test_hooks::close_gate(&path);
+        let requested_at = commit(5 * 1024 * 1024);
+        assert!(requested_at > DEFAULT_WAL_AUTOCHECKPOINT_PAGES as i32);
+        assert!(test_hooks::wait_until_held(Duration::from_secs(30)));
+        // A reader of the current log stops SQLite from starting it anew, as a
+        // commit between the checkpoint's last page and its end would.
+        reader.execute_batch("BEGIN").unwrap();
+        reader
+            .query_row("SELECT count(*) FROM checkpoint_payloads", [], |_| Ok(()))
+            .unwrap();
+        drop(gate);
+        assert!(test_hooks::wait_finished_after(
+            &path,
+            finished,
+            Duration::from_secs(30)
+        ));
+        assert!(commit(16) > requested_at, "the log started anew");
+        reader.execute_batch("COMMIT").unwrap();
+
+        for _ in 0..20 {
+            assert!(commit(16) > requested_at);
+            drain_checkpoint_worker();
+        }
+        assert_eq!(test_hooks::checkpoints(&path) - before, 1);
+
+        // A threshold of new pages asks again. That checkpoint copies the
+        // whole log, so the next commit starts it anew.
+        commit(5 * 1024 * 1024);
+        drain_checkpoint_worker();
+        assert_eq!(test_hooks::checkpoints(&path) - before, 2);
+        assert!(commit(16) < DEFAULT_WAL_AUTOCHECKPOINT_PAGES as i32);
+
+        // The new log is due at the threshold, not at the old length.
+        let mut frames = 0;
+        while frames < DEFAULT_WAL_AUTOCHECKPOINT_PAGES as i32 {
+            drain_checkpoint_worker();
+            assert_eq!(test_hooks::checkpoints(&path) - before, 2);
+            frames = commit(256 * 1024);
+        }
+        assert!(frames < requested_at);
+        drain_checkpoint_worker();
+        assert_eq!(test_hooks::checkpoints(&path) - before, 3);
+
+        drop((pool, reader));
+        assert!(test_hooks::wait_closed(&path, Duration::from_secs(30)));
+    }
+
+    /// From the lag limit on, every commit asks at once.
+    #[test]
+    fn a_log_past_the_lag_limit_asks_at_every_commit() {
+        let conn = TrackedConnection::open_in_memory(SqliteStore::CallgraphGeneration).unwrap();
+        let state = &conn.wal_hook;
+        let asks = |frames| {
+            state.observe_commit(frames);
+            state.take_checkpoint_request()
+        };
+        assert!(!asks(999));
+        assert!(asks(1_000));
+        assert!(!asks(1_999));
+        assert!(asks(2_000));
+        assert!(asks(WAL_LAG_THRESHOLD_PAGES));
+        assert!(asks(WAL_LAG_THRESHOLD_PAGES + 1));
+        assert!(asks(WAL_LAG_THRESHOLD_PAGES + 2));
+        // A log that started anew counts from its start.
+        assert!(!asks(5));
+        assert!(asks(1_000));
     }
 
     #[test]

@@ -1,10 +1,11 @@
-//! Calls of the same model step that a build-server job did not wait out.
+//! Earlier calls that a build-server job did not wait out.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-/// An earlier call of the job's model step that could still change files when
-/// the job stopped waiting for it. The daemon's step gate keeps this up to date
+/// An earlier call of the job's model step, or of the session whose Code Mode
+/// program started the job, that could still change files when the job stopped
+/// waiting for it. The daemon's step gate keeps this up to date
 /// until the call ends; the job reads it when the build server is about to copy
 /// the checkout.
 #[doc(hidden)]

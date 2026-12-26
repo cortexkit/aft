@@ -293,8 +293,20 @@ fn shells_v1_production_task_store_writers_are_generation_tracked() {
                         let code = &source[ancestor.byte_range()];
                         if ancestor.kind() == "call_expression" {
                             if let Some(function) = ancestor.child_by_field_name("function") {
-                                tracked |= source[function.byte_range()].rsplit("::").next()
-                                    == Some("record_store_write");
+                                // The narrow updates share one helper, which counts
+                                // the write itself.
+                                tracked |= match source[function.byte_range()].rsplit("::").next() {
+                                    Some("record_store_write") => true,
+                                    Some("execute_narrow_update") => source
+                                        .split("fn execute_narrow_update(")
+                                        .nth(1)
+                                        .and_then(|helper| helper.split("\n}").next())
+                                        .is_some_and(|helper| {
+                                            helper.contains("record_store_write(conn.execute(")
+                                                && helper.matches(".execute(").count() == 1
+                                        }),
+                                    _ => false,
+                                };
                             }
                         }
                         if ancestor.kind() == "function_item" {

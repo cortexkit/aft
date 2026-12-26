@@ -35,6 +35,7 @@ use aft_store::ids::ContentKey;
 
 use super::checkout::{CheckoutView, DataError};
 use crate::parser::{ContentSymbols, SharedSymbolCache};
+use crate::symbols::Symbol;
 
 /// One file's outline as its stored content record holds it.
 #[doc(hidden)]
@@ -132,20 +133,7 @@ pub fn prewarm(
 /// A file whose record cannot serve is left to the ordinary parse.
 #[doc(hidden)]
 pub fn warm_file(view: &CheckoutView, cache: &SharedSymbolCache, file: &Path) -> bool {
-    let canonical =
-        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let root = canonical(view.root());
-    let path = canonical(&if file.is_relative() {
-        view.root().join(file)
-    } else {
-        file.to_path_buf()
-    });
-    let Some(relative) = path
-        .strip_prefix(&root)
-        .ok()
-        .and_then(Path::to_str)
-        .map(|relative| relative.replace('\\', "/"))
-    else {
+    let Some((relative, path)) = member(view, file) else {
         return false;
     };
     let Ok(generation) = cache.read().map(|cache| cache.generation()) else {
@@ -155,6 +143,38 @@ pub fn warm_file(view: &CheckoutView, cache: &SharedSymbolCache, file: &Path) ->
         load(view, relative.as_bytes(), &path, cache, generation),
         Ok(Outcome::Cached | Outcome::Loaded)
     )
+}
+
+/// The symbols of `file` (absolute, or relative to the root) as its record in
+/// `view` holds them, when the file on disk still has that content. No symbol
+/// cache is read or filled: how full a cache is decides how a search ranks, so
+/// a reader that only shows symbols must not change it. `None` leaves the file
+/// to the ordinary parse.
+#[doc(hidden)]
+pub fn stored_symbols(view: &CheckoutView, file: &Path) -> Option<Arc<Vec<Symbol>>> {
+    let (relative, path) = member(view, file)?;
+    // A parse goes by the name it is given, and a link can have another
+    // extension than its target.
+    if path.file_name() != file.file_name() {
+        return None;
+    }
+    let table = stored_table(view, relative.as_bytes(), &path).ok()??;
+    Some(Arc::clone(&table.symbols))
+}
+
+/// The name of `file` in `view`, relative to the root with `/` separators, and
+/// its resolved location.
+fn member(view: &CheckoutView, file: &Path) -> Option<(String, PathBuf)> {
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let root = canonical(view.root());
+    let path = canonical(&if file.is_relative() {
+        view.root().join(file)
+    } else {
+        file.to_path_buf()
+    });
+    let relative = path.strip_prefix(&root).ok()?.to_str()?.replace('\\', "/");
+    Some((relative, path))
 }
 
 /// The absolute path of `relative`, a `/`-separated path under `root`,
@@ -171,9 +191,6 @@ fn absolute(root: &Path, relative: &[u8]) -> Option<PathBuf> {
 /// Loads the symbols of the file at `relative` (absolute `path`) into
 /// `cache` at `generation`, as a parse would have stored them: under the
 /// modification time seen before reading, with the bytes' size and hash.
-/// The table comes from the process's shared tables when another checkout
-/// (or an earlier cache of this one) took it from the same record, and from
-/// the record otherwise.
 fn load(
     view: &CheckoutView,
     relative: &[u8],
@@ -195,11 +212,26 @@ fn load(
         }
         _ => return Ok(Outcome::Superseded),
     }
+    Ok(match stored_table(view, relative, path)? {
+        Some(table) => insert(cache, generation, path, modified, table),
+        None => Outcome::Left,
+    })
+}
+
+/// The symbol table of the file at `relative` (absolute `path`) in `view`,
+/// while the file on disk still has the content of its record. It comes from
+/// the process's shared tables when some checkout took it from the same record
+/// before, and from the record otherwise. `None` when neither can serve.
+fn stored_table(
+    view: &CheckoutView,
+    relative: &[u8],
+    path: &Path,
+) -> Result<Option<Arc<ContentSymbols>>, DataError> {
     let Some(record) = view.unchanged_record(relative) else {
-        return Ok(Outcome::Left);
+        return Ok(None);
     };
     if !parsed_as(path, &record.language) {
-        return Ok(Outcome::Left);
+        return Ok(None);
     }
     let key = crate::data_layer::content::record_key(record.content, &record.language);
     // The checkout's stat evidence proves the file still holds the bytes
@@ -211,13 +243,13 @@ fn load(
             .is_some_and(|now| record.stat.proves_unchanged(&now))
     {
         if let Some(table) = tables::shared().get(key) {
-            return Ok(insert(cache, generation, path, modified, table));
+            return Ok(Some(table));
         }
     }
     // A parse reads the file as UTF-8 text and fails otherwise, so a file
     // that is not text is left to fail the same way.
     let Ok(source) = crate::parser::read_source(path) else {
-        return Ok(Outcome::Left);
+        return Ok(None);
     };
     // The cache's content hash is the bytes' BLAKE3 hash up to its size cap,
     // and a content key is the first half of the same hash.
@@ -228,13 +260,13 @@ fn load(
         ContentKey::from_digest(aft_store::ids::Digest128::from_hash(&content_hash))
     };
     if content != record.content {
-        return Ok(Outcome::Left);
+        return Ok(None);
     }
     if let Some(table) = tables::shared().get(key) {
-        return Ok(insert(cache, generation, path, modified, table));
+        return Ok(Some(table));
     }
     let Some(stored) = view.outline_symbols(relative)? else {
-        return Ok(Outcome::Left);
+        return Ok(None);
     };
     let Some(symbols) = stored
         .symbols
@@ -242,10 +274,14 @@ fn load(
         .map(super::content::symbol_from_outline)
         .collect::<Option<Vec<_>>>()
     else {
-        return Ok(Outcome::Left);
+        return Ok(None);
     };
-    let table = tables::shared().share(key, symbols, source.len() as u64, content_hash);
-    Ok(insert(cache, generation, path, modified, table))
+    Ok(Some(tables::shared().share(
+        key,
+        symbols,
+        source.len() as u64,
+        content_hash,
+    )))
 }
 
 /// Inserts a file's table into `cache` while it is at `generation`.

@@ -2,8 +2,9 @@
 //! that stop AFT from guessing.
 
 use secret_rules::{
-    apply_target_edits, evaluate_request_with_connect, is_json_content_type, location_kind_token,
-    ConnectAuthority, HeaderField, LabelOutcome, LabelRule, Location, RequestRefusal, RequestView,
+    apply_target_edits, bearer_scheme, evaluate_request_with_connect, is_json_content_type,
+    is_json_string_value, location_kind_token, ConnectAuthority, HeaderField, LabelOutcome,
+    LabelRule, Location, RequestRefusal, RequestView,
 };
 
 const KEY: &[u8] = b"sk-live-0123456789abcdef";
@@ -68,6 +69,92 @@ fn bearer_rewrites_the_whole_value_and_keeps_the_scheme() {
         outcome.labels[0],
         LabelOutcome::Substituted { .. }
     ));
+}
+
+#[test]
+fn token_counts_like_bearer_in_every_form_a_caller_can_pass() {
+    let rules = [rule(Location::Bearer)];
+    let key = std::str::from_utf8(KEY).unwrap();
+    let block = format!("Host: x\r\nAuthorization: token {}\r\n", placeholder());
+    let scheme = block.find("token ").unwrap();
+    let (credential, end) = (scheme + "token ".len(), block.len() - 2);
+    let whole = &block.as_bytes()[scheme..end];
+    for (field, range, expected) in [
+        (
+            HeaderField::value("Authorization", whole),
+            (0, 0),
+            format!("token {key}"),
+        ),
+        (
+            HeaderField::ranged("Authorization", scheme, end),
+            (scheme, end),
+            format!("token {key}"),
+        ),
+        // The caller split the value and keeps the word it found.
+        (
+            HeaderField::bearer_credential(&whole["token ".len()..]),
+            (0, 0),
+            key.to_string(),
+        ),
+        (
+            HeaderField::ranged_bearer_credential(credential, end),
+            (credential, end),
+            key.to_string(),
+        ),
+    ] {
+        let request =
+            RequestView::from_header_block("/v1/things", vec![field.clone()], block.as_bytes());
+        let outcome = evaluate_request_with_connect(&request, &connect(), &rules, &keys(KEY));
+        assert_eq!(outcome.refusal, None, "{field:?}");
+        let edit = outcome.header_edits.first().expect("a header edit");
+        assert_eq!((edit.start, edit.end), range, "{field:?}");
+        assert_eq!(edit.replacement.as_slice(), expected.as_bytes());
+    }
+}
+
+#[test]
+fn a_scheme_is_one_known_word_and_one_space() {
+    for (value, scheme) in [
+        ("Bearer x", Some("Bearer ")),
+        ("tOKEN x", Some("tOKEN ")),
+        ("token ", Some("token ")),
+        ("token  x", Some("token ")),
+        ("token", None),
+        ("token\tx", None),
+        (" token x", None),
+        ("tokens x", None),
+        ("Basic x", None),
+        ("", None),
+    ] {
+        let found = bearer_scheme(value.as_bytes());
+        assert_eq!(found, scheme.map(str::as_bytes), "{value:?}");
+    }
+}
+
+#[test]
+fn a_whole_json_string_is_found_even_in_a_body_that_was_cut_off() {
+    let name = placeholder();
+    for (body, expected) in [
+        (format!(r#"{{"a":"{name}","b":"cut of"#), true),
+        (
+            format!(r#"{{"smile":"\ud83d\ude00 \"","a":["{name}"#),
+            false,
+        ),
+        (
+            format!(r#"{{"smile":"\ud83d\ude00 \"","a":["{name}""#),
+            true,
+        ),
+        (format!(r#"{{"a":"see {name}"}}"#), false),
+        (format!(r#"{{"a":"say \"{name}\""}}"#), false),
+        (format!(r#"{{"{name}" : 1}}"#), false),
+        (r#"{"a":"\"#.to_string(), false),
+    ] {
+        assert_eq!(
+            is_json_string_value(body.as_bytes(), "repo_key"),
+            expected,
+            "{body}"
+        );
+    }
 }
 
 #[test]

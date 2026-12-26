@@ -709,6 +709,8 @@ pub struct BgTaskSnapshot {
     pub sudo_refusal: Option<crate::local_secret::refusal::SudoRefusal>,
     #[serde(skip_serializing_if = "is_false")]
     pub app_launch_blocked: bool,
+    #[serde(skip)]
+    pub missed_login: Option<super::closed_login::MissedLogin>,
     #[serde(
         rename = "_bash_changed_files",
         skip_serializing_if = "Option::is_none"
@@ -1278,6 +1280,8 @@ pub(crate) struct RegistryInner {
     local_secret_masks: Arc<crate::local_secret::scrub::Sessions>,
     local_secret_scrubbing: AtomicBool,
     secret_proxies: Mutex<HashMap<String, super::secrets::SharedRuntime>>,
+    /// Proxies that left `secret_proxies` and whose last lines aren't saved yet.
+    stopping_secret_proxies: Mutex<HashMap<String, super::secrets::SharedRuntime>>,
     revoked_secret_authorizations: Mutex<HashSet<(String, String, u64)>>,
     memory_monitors: Mutex<HashMap<String, super::memory_limit::Monitor>>,
     task_scopes: super::task_scope::TaskScopes,
@@ -2270,6 +2274,7 @@ impl BgTaskRegistry {
                 memory_monitors: Mutex::new(HashMap::new()),
                 task_scopes: super::task_scope::TaskScopes::default(),
                 secret_proxies: Mutex::new(HashMap::new()),
+                stopping_secret_proxies: Mutex::new(HashMap::new()),
                 revoked_secret_authorizations: Mutex::new(HashSet::new()),
                 #[cfg(unix)]
                 db_hint_jobs: Mutex::new(HashMap::new()),
@@ -2493,6 +2498,9 @@ mod adopted_kill_race_tests;
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod app_launch_notice_tests;
+
+#[cfg(test)]
+mod closed_login_notice_tests;
 
 #[cfg(test)]
 mod tests {

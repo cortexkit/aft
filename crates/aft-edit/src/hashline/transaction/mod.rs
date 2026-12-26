@@ -933,7 +933,7 @@ fn execute_mv(
     } else {
         Ok(None)
     };
-    let Ok(dest_backup_id) = dest_backup else {
+    let Ok(mut dest_backup_id) = dest_backup else {
         return StepExec::Stopped {
             outcomes: mv_failed_pair(
                 &mv,
@@ -966,6 +966,17 @@ fn execute_mv(
             };
         }
     };
+
+    if source_backup_id.is_none() {
+        // The moved file is about to be the only copy. Undo must not remove it,
+        // nor put back a file that an earlier step removed there over it.
+        if dest_backup_id.take().is_some() {
+            discard_mv_undo_entry(ctx, op_id, &mv.dest_canonical);
+        } else if mv.dest_kind == MvDestinationKind::RemovedEarlier {
+            ctx.backups
+                .preserve_before_undo(ctx.session, op_id, &mv.dest_canonical);
+        }
+    }
 
     // Recheck the source and destination while holding the file locks.
     let case_only = mv.dest_kind == MvDestinationKind::CaseOnlyAlias;
@@ -1959,6 +1970,15 @@ mod tests {
 
     #[test]
     fn mv_to_new_destination_is_undoable() {
+        move_and_undo(true);
+    }
+
+    #[test]
+    fn undo_keeps_the_only_copy_after_an_mv_without_a_source_backup() {
+        move_and_undo(false);
+    }
+
+    fn move_and_undo(source_backed: bool) {
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("src.txt");
         let new_dest = temp.path().join("new_dest.txt");
@@ -1992,6 +2012,12 @@ mod tests {
         let registers = RegisterStore::new();
         let plan = plan_transaction(&sections, &registers, true).unwrap();
         let mut backups = backup_store(&temp.path().join("backups"));
+        if !source_backed {
+            backups.set_policy(crate::backup::BackupPolicy {
+                max_file_size: Some(bytes.len() as u64 - 1),
+                ..Default::default()
+            });
+        }
         let mut snapshots = SnapshotStore::new();
         // Seed a source snapshot so invalidation is observable.
         snapshots.publish(&src, snap.clone());
@@ -1999,7 +2025,6 @@ mod tests {
         let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, true, None);
         let envelope = execute_transaction(plan, &mut exec);
         assert!(envelope.success && envelope.complete);
-        assert!(envelope.op_id.is_some());
         assert_eq!(envelope.files[0].role, FileRole::MvDestination);
         assert_eq!(envelope.files[1].role, FileRole::MvSource);
         assert!(envelope.files[0].final_tag.is_some());
@@ -2009,6 +2034,12 @@ mod tests {
         // Source snapshots cleared without eviction history.
         assert!(snapshots.lookup(&src, &snap.tag).is_err());
 
+        if !source_backed {
+            backups.record_post_mutation_states();
+            assert!(backups.restore_last_operation(SESSION).is_err());
+            assert_eq!(fs::read(&new_dest).unwrap(), b"move-me\n");
+            return;
+        }
         let op_id = envelope.op_id.unwrap();
         backups.record_post_mutation_states();
         let restored = backups.restore_last_operation(SESSION).unwrap();

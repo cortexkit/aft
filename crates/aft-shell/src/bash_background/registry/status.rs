@@ -128,6 +128,7 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         execution_mode: metadata.execution_mode.clone(),
         sudo_refusal: metadata.sudo_refusal.clone(),
         app_launch_blocked: metadata.app_launch_blocked,
+        missed_login: metadata.missed_login,
         changed_files: None,
         info: BgTaskInfo {
             task_id: metadata.task_id,
@@ -615,7 +616,11 @@ impl BgTaskRegistry {
                 let marker = read_exit_marker(&resolved.paths).ok()??;
                 metadata = terminal_metadata_from_marker(metadata, marker, None);
                 let buffer = BgBuffer::registered(&resolved.paths, metadata.mode.clone());
-                crate::bash_background::app_launch_block::record(&mut metadata, &buffer, None);
+                crate::bash_background::sandbox_refusal::record(
+                    &mut metadata,
+                    &buffer,
+                    &Default::default(),
+                );
             }
         }
         let row = metadata.to_bash_task_row("", &resolved.paths).ok()?;

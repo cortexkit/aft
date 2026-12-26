@@ -111,7 +111,16 @@ fn ast_tools_leave_out_files_that_the_temp_guards_close() {
             json!({"pattern":pattern,"rewrite":"OTHER = $X","lang":"python","paths":paths,"dry_run":true}),
         ),
     ] {
-        let reply = call(&ctx, &head, tool, params);
+        let mut reply = call(&ctx, &head, tool, params.clone());
+        // Everybody writes to `/tmp`: a file of another test that goes away
+        // between the listing and the read refuses the whole replacement.
+        for _ in 0..50 {
+            if reply.data["code"] != "io_error" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            reply = call(&ctx, &head, tool, params.clone());
+        }
         assert!(reply.success, "{tool} {reply:?}");
         let shown = reply.data.to_string();
         assert!(shown.contains("PLAINFILE"), "{tool} {reply:?}");

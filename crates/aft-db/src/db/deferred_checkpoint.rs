@@ -347,6 +347,7 @@ pub mod test_hooks {
     #[derive(Default)]
     struct State {
         finished: HashMap<PathBuf, u64>,
+        checkpoints: HashMap<PathBuf, u64>,
         gate_closed: bool,
         gate_path: PathBuf,
         // Whether the closed gate holds the worker after SQLite returned its
@@ -383,6 +384,18 @@ pub mod test_hooks {
         let mut state = lock.lock().unwrap();
         *state.finished.entry(key(path)).or_default() += 1;
         changed.notify_all();
+    }
+
+    pub(crate) fn note_checkpoint(path: &Path) {
+        let mut state = state().0.lock().unwrap();
+        *state.checkpoints.entry(key(path)).or_default() += 1;
+    }
+
+    /// Checkpoints AFT ran on `path` so far, on any connection. SQLite's own
+    /// checkpoint at the last close isn't among them.
+    pub fn checkpoints(path: &Path) -> u64 {
+        let state = state().0.lock().unwrap();
+        state.checkpoints.get(&key(path)).copied().unwrap_or(0)
     }
 
     pub(super) fn wait_at_gate(path: &Path) {

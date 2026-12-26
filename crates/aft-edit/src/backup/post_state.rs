@@ -275,6 +275,38 @@ impl BackupStore {
         self.pending_post_states.push(pending);
     }
 
+    /// Make undo of the step `op_id` saved for `path` preserve what is at the
+    /// path first, or refuse. For a step whose path has since received content
+    /// that no backup holds, such as a moved file that is too large for one.
+    pub fn preserve_before_undo(&mut self, session: &str, op_id: &str, path: &Path) {
+        let Ok(session) = super::namespace::request_session(session) else {
+            return;
+        };
+        let session = &*session;
+        self.select_resident_namespace();
+        let namespace = self.effective_storage_harness();
+        let key = super::canonicalize_key(path);
+        let Some(index) = self.pending_post_states.iter().position(|pending| {
+            pending.namespace == namespace
+                && pending.session == session
+                && pending.key == key
+                && pending.op_id.as_deref() == Some(op_id)
+        }) else {
+            return;
+        };
+        // No longer pending, so the end of the request doesn't record the new
+        // content as AFT's own. Undo then finds content it doesn't know.
+        let pending = self.pending_post_states.remove(index);
+        if let Err(error) = self.record_post_mutation_state(&pending, Some(PathFingerprint::Absent))
+        {
+            crate::slog_warn!(
+                "backup step not marked for {} (session {session}, backup {}): {error}",
+                key.display(),
+                pending.backup_id
+            );
+        }
+    }
+
     /// Record what `pending` leaves at its path: `announced` before a write, or
     /// what is really there once the mutation has finished.
     fn record_post_mutation_state(

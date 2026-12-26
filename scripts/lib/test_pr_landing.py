@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from unittest import mock
@@ -501,6 +502,15 @@ class PRFixture(unittest.TestCase):
         watch = self.repo / "scripts/watch-ci.sh"
         watch.write_text('#!/usr/bin/env bash\nset -euo pipefail\n[[ "$WATCH_CI_EVENT" == push ]]\nprintf "%s\\n" "$1" > "$(dirname "$PR_TEST_STATE")/watched-oid"\nif [[ "${PR_TEST_WATCH_BLOCK:-}" == 1 ]]; then sleep 30; fi\n')
         watch.chmod(0o755)
+        tested = self.repo / "scripts/release-tested-run.py"
+        tested.write_text(textwrap.dedent("""\
+            import json, os, pathlib, sys
+            state = pathlib.Path(os.environ["PR_TEST_STATE"])
+            (state.parent / "tested-run-args").write_text(json.dumps(sys.argv[1:]))
+            print("run_id=1")
+            if json.loads(state.read_text()).get("no_tested_run"):
+                sys.exit("release-tested-run: REFUSED: no manual run was made on this source")
+            """))
         (self.repo / "scripts/release-gate-v049.mjs").write_text("// Fixture publication gate driven by the fake node executable.\n")
         self.git("init", "-qb", "main")
         self.git("config", "user.name", "ualtinok")
@@ -2335,6 +2345,26 @@ class ReleaseQueueTests(PRFixture):
         self.assertEqual(self.git("branch", "--show-current"), "main")
         self.assertEqual(self.git("status", "--porcelain"), "")
 
+    def test_release_refuses_to_tag_a_source_without_a_tested_build_and_resumes_with_one(self) -> None:
+        self.prepare()
+        self.write_state(no_tested_run=True)
+        result = self.run_script("release.sh", "1.0.1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REFUSED: no manual run was made on this source", result.stderr)
+        self.assertIn("v1.0.1 is not tagged: no single tested build of", result.stderr)
+        self.assertEqual(self.git("tag", "--list", "v1.0.1"), "")
+        self.assertEqual(self.git("ls-remote", "--tags", "origin", "refs/tags/v1.0.1"), "")
+        merge = self.git("rev-parse", "origin/main")
+        asked = json.loads((self.state_path.parent / "tested-run-args").read_text())
+        self.assertEqual(asked[0], "--repo")
+        self.assertEqual(asked[2:], ["--commit", merge, "--tag", "v1.0.1"])
+        # Keep what the fake GitHub recorded: the release PR is merged by now.
+        self.state = json.loads(self.state_path.read_text())
+        self.write_state(no_tested_run=False)
+        again = self.run_script("release.sh", "1.0.1")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(self.git("rev-list", "-n", "1", "v1.0.1"), merge)
+
     def test_matching_queue_run_tags_without_watching_main_push(self) -> None:
         self.prepare()
         self.write_state(queue_run=True, push_status="in_progress", push_conclusion="")
@@ -2520,7 +2550,8 @@ class ReleaseRetryTests(PRFixture):
         workflows = self.repo / ".github/workflows"
         workflows.mkdir()
         (workflows / "tests.yml").write_text('on:\n  push:\n    branches:\n      - main\n      - "release/**"\n')
-        (workflows / "release.yml").write_text("# Fixture fetch: +refs/heads/release/*:refs/remotes/origin/release/*\n")
+        (workflows / "release.yml").write_text("# Fixture fetch: +refs/heads/release/*:refs/remotes/origin/release/*\n"
+                                                 "# Fixture tested build: scripts/release-tested-run.py\n")
         self.git("add", ".")
         self.git("commit", "-qm", "approved release inputs")
         self.git("tag", "-a", "v1.0.0", "-m", "failed release")
@@ -2637,6 +2668,38 @@ class ReleaseRetryTests(PRFixture):
         self.assertIn("Landing policy", result.stderr)
         self.assert_caller_unchanged(head)
         self.assertEqual(self.git("tag", "--list", "v1.0.1"), "")
+
+    def test_retry_needs_a_tested_build_of_its_own_source(self) -> None:
+        fixes = self.prepare_retry()
+        self.write_state(no_tested_run=True)
+        head = self.git("rev-parse", "HEAD")
+        result = self.retry(fixes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("v1.0.1 is not tagged: no single tested build of", result.stderr)
+        self.assertEqual(self.git("tag", "--list", "v1.0.1"), "")
+        self.assert_caller_unchanged(head)
+        # The release branch is on GitHub by now, so a build can start from it.
+        released = self.git("rev-parse", "origin/release/1.0")
+        asked = json.loads((self.state_path.parent / "tested-run-args").read_text())
+        self.assertEqual(asked[2:], ["--commit", released, "--tag", "v1.0.1"])
+        self.write_state(no_tested_run=False)
+        again = self.retry(fixes)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(self.git("rev-list", "-n", "1", "v1.0.1"), released)
+
+    def test_retry_refuses_a_release_line_whose_tag_still_builds(self) -> None:
+        fixes = self.prepare_retry()
+        workflow = self.repo / ".github/workflows/release.yml"
+        workflow.write_text("# Fixture fetch: +refs/heads/release/*:refs/remotes/origin/release/*\n")
+        self.git("add", str(workflow))
+        self.git("commit", "-qm", "a workflow that builds on the tag")
+        fixes.append(self.git("rev-parse", "HEAD"))
+        self.git("push", "-q", "origin", "main")
+        head = self.git("rev-parse", "HEAD")
+        result = self.retry(fixes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("release.yml of this release line still builds on a tag", result.stderr)
+        self.assert_caller_unchanged(head)
 
     def test_retry_refuses_protection_without_changing_settings(self) -> None:
         fixes = self.prepare_retry()
