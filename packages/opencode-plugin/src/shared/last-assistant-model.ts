@@ -158,25 +158,3 @@ export async function resolvePromptContext(
   if (!result.agent && !result.model && !result.variant) return null;
   return result;
 }
-
-// --- Compatibility shim for any older caller still using this name ---
-
-export interface LastAssistantModel {
-  providerID: string;
-  modelID: string;
-  variant?: string;
-}
-
-/** @deprecated Use {@link resolvePromptContext} which also returns agent. */
-export async function getLastAssistantModel(
-  client: unknown,
-  sessionId: string,
-): Promise<LastAssistantModel | null> {
-  const ctx = await resolvePromptContext(client, sessionId);
-  if (!ctx?.model) return null;
-  return {
-    providerID: ctx.model.providerID,
-    modelID: ctx.model.modelID,
-    ...(ctx.variant ? { variant: ctx.variant } : {}),
-  };
-}
