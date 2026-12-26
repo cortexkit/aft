@@ -128,6 +128,60 @@ fn undo_by_name_walks_back_over_edits_and_changes_of_case() {
     assert_eq!(fixture.undo("Name.txt"), None);
 }
 
+/// The steps of a file whose name changed case twice lie under each older name,
+/// and the newest name reaches all of them.
+#[test]
+fn a_purge_by_the_newest_name_takes_the_steps_under_the_older_ones() {
+    for on_disk in [true, false] {
+        let fixture = Fixture::new();
+        let mut store = if on_disk {
+            fixture.start()
+        } else {
+            BackupStore::new()
+        };
+        fs::write(fixture.path("Name.txt"), "secret").unwrap();
+        fs::write(fixture.path("other.txt"), "1").unwrap();
+        fixture.edit(&mut store, "Name.txt", "edit", "2");
+        fixture.rename(&mut store, "Name.txt", "name.txt", "rename 1");
+        fixture.rename(&mut store, "name.txt", "NAME.txt", "rename 2");
+        fixture.edit(&mut store, "other.txt", "edit other", "2");
+        let store = parking_lot::Mutex::new(store);
+        let target = purge::PurgeTarget::new(&fixture.path("NAME.txt"));
+
+        // The person is asked for the same paths that the purge then removes.
+        let asked = purge::session_path_keys(&store, SESSION, &target, |_| None);
+        let names: Vec<_> = asked.iter().map(|key| key.file_name().unwrap()).collect();
+        assert_eq!(names, ["Name.txt", "name.txt"], "on disk: {on_disk}");
+        let report = purge::purge_session_path(&store, SESSION, &target, |_| None).unwrap();
+        let removed: Vec<_> = report.removed_paths.iter().map(PathBuf::from).collect();
+        assert_eq!(removed, asked, "on disk: {on_disk}");
+        assert!(report.is_complete(), "{report:?}");
+
+        let store = store.into_inner();
+        for name in ["Name.txt", "name.txt", "NAME.txt"] {
+            let left = store.history(SESSION, &fixture.path(name));
+            assert!(left.is_empty(), "{name}, on disk: {on_disk}");
+        }
+        assert_eq!(store.history(SESSION, &fixture.path("other.txt")).len(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_finds_the_change_of_case_of_its_file() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("Name.txt"), "content").unwrap();
+    let mut store = fixture.start();
+    fixture.rename(&mut store, "Name.txt", "name.txt", "rename");
+    std::os::unix::fs::symlink("name.txt", fixture.path("link")).unwrap();
+
+    let named = store.newest_step_path(SESSION, &fixture.path("link"));
+
+    assert_eq!(named.file_name().unwrap(), "name.txt");
+    let steps = store.history(SESSION, &named);
+    assert_eq!(steps.last().unwrap().op_id.as_deref(), Some("rename"));
+}
+
 /// Names that differ only by case can be two files, which AFT edited both.
 #[test]
 fn undo_by_name_leaves_a_file_that_was_never_renamed_alone() {

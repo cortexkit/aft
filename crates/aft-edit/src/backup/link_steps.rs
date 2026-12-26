@@ -54,8 +54,10 @@ impl BackupStore {
 
     fn newest_step_order(&self, session: &str, path: &Path) -> Option<u128> {
         let key = canonicalize_key(path);
+        // If the last change was one of only the case of the name, the step is
+        // still kept under the old name.
         let saved = self
-            .latest_head_for_key(session, &key)
+            .latest_head_for_key(session, &self.undo_key(session, path))
             .map(|head| head.order);
         let skipped = self
             .skips(session)
