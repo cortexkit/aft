@@ -7,7 +7,7 @@ use crate::parser::LangId;
 pub struct ParameterList {
     /// The name of the object a method is called on, which its call syntax
     /// usually leaves out of the arguments: `self` in Rust and Python, the
-    /// declared receiver in Go.
+    /// declared receiver in Go, a declared `this` in TypeScript.
     pub receiver: Option<String>,
     /// Every other parameter, in order.
     pub names: Vec<String>,
@@ -16,7 +16,7 @@ pub struct ParameterList {
 /// Extract parameter names from a function signature string.
 ///
 /// Leaves out receivers (`self` in Rust and Python, the receiver of a Go
-/// method), type annotations and default values. Empty when the signature
+/// method, TypeScript's `this`), type annotations and default values. Empty when the signature
 /// holds no complete parameter list.
 pub fn extract_parameters(signature: &str, lang: LangId) -> Vec<String> {
     parameter_list(signature, lang)
@@ -35,8 +35,8 @@ pub fn parameter_list(declaration: &str, lang: LangId) -> Option<ParameterList> 
         if part.is_empty() || (lang == LangId::Python && part == "/") {
             continue;
         }
-        if is_self_parameter(part, lang) {
-            receiver = Some("self".to_string());
+        if let Some(name) = receiver_parameter(part, lang) {
+            receiver = Some(name.to_string());
             continue;
         }
         let name = extract_param_name(part, lang);
@@ -47,6 +47,28 @@ pub fn parameter_list(declaration: &str, lang: LangId) -> Option<ParameterList> 
     Some(ParameterList { receiver, names })
 }
 
+/// Whether the parameter list of a function whose declaration starts with
+/// `first_lines` ends below them: they stop inside the list or inside the
+/// generic parameters before it, or, in C and C++, at the return type. False
+/// for a function without a list, such as `const run = x => {`, where the next
+/// parenthesis belongs to something else.
+pub fn parameters_continue_below(first_lines: &str, lang: LangId) -> bool {
+    if let Some((_, start)) = parameters_start(first_lines, lang) {
+        return split_params(first_lines, start, lang).is_none();
+    }
+    matches!(lang, LangId::C | LangId::Cpp)
+        || Code::new(first_lines, 0, lang)
+            .filter(|(_, ch)| *ch == generics_bracket(lang))
+            .any(|(at, _)| balanced_end(first_lines, at + 1, lang).is_none())
+}
+
+fn generics_bracket(lang: LangId) -> char {
+    match lang {
+        LangId::Go | LangId::Python => '[',
+        _ => '<',
+    }
+}
+
 /// The receiver declared before a Go method's name, and the position just
 /// after the `(` that opens the parameter list.
 ///
@@ -54,10 +76,7 @@ pub fn parameter_list(declaration: &str, lang: LangId) -> Option<ParameterList> 
 /// (`pub(crate)`), a Go receiver, a generic bound (`F: Fn(u32)`) or a
 /// decorator's arguments.
 fn parameters_start(text: &str, lang: LangId) -> Option<(Option<String>, usize)> {
-    let generics = match lang {
-        LangId::Go | LangId::Python => '[',
-        _ => '<',
-    };
+    let generics = generics_bracket(lang);
     let mut receiver = None;
     let mut from = match lang {
         LangId::Rust => after_keyword(text, "fn", lang)?,
@@ -260,12 +279,16 @@ fn without_leading_comments(mut part: &str, lang: LangId) -> &str {
     }
 }
 
-/// Whether `part` is the `self` parameter of a method: `self`, `&mut self`,
-/// `&'a self`, `self: Box<Self>` and the like.
-fn is_self_parameter(part: &str, lang: LangId) -> bool {
+/// The name of the receiver `part` declares, when it is one: `self`,
+/// `&mut self`, `&'a self`, `self: Box<Self>` and the like, or the `this: Type`
+/// a TypeScript function can declare first. TypeScript only checks that
+/// parameter's type and then erases it, so no argument lands on it.
+fn receiver_parameter(part: &str, lang: LangId) -> Option<&'static str> {
     let mut name = part;
+    let mut receiver = "self";
     match lang {
         LangId::Python => {}
+        LangId::TypeScript | LangId::Tsx | LangId::Vue => receiver = "this",
         LangId::Rust => {
             if let Some(borrowed) = name.strip_prefix('&') {
                 name = borrowed.trim_start();
@@ -277,10 +300,11 @@ fn is_self_parameter(part: &str, lang: LangId) -> bool {
             }
             name = name.strip_prefix("mut ").unwrap_or(name).trim_start();
         }
-        _ => return false,
+        _ => return None,
     }
-    name.strip_prefix("self")
+    name.strip_prefix(receiver)
         .is_some_and(|rest| rest.is_empty() || rest.trim_start().starts_with(':'))
+        .then_some(receiver)
 }
 
 /// Extract the parameter name from a single parameter declaration.
@@ -406,6 +430,16 @@ mod tests {
             ("func (s *Store) Put(key int)", LangId::Go, Some("s")),
             ("func (Store) Put(key int)", LangId::Go, Some("_")),
             ("func Put(key int)", LangId::Go, None),
+            (
+                "function put(this: Store, key: number)",
+                LangId::TypeScript,
+                Some("this"),
+            ),
+            (
+                "function put(thisOne: Store, key: number)",
+                LangId::Tsx,
+                None,
+            ),
         ] {
             let list = parameter_list(signature, lang).unwrap();
             assert_eq!(list.receiver.as_deref(), receiver, "{signature}");
@@ -423,6 +457,27 @@ mod tests {
             ("const limit = 42", LangId::TypeScript),
         ] {
             assert_eq!(parameter_list(signature, lang), None, "{signature}");
+        }
+    }
+
+    #[test]
+    fn a_list_continues_below_only_when_the_text_stops_before_its_end() {
+        for (signature, lang, continues) in [
+            ("function middle(", LangId::TypeScript, true),
+            ("function middle(first: number,", LangId::TypeScript, true),
+            ("function middle<", LangId::TypeScript, true),
+            ("pub(crate) fn put(", LangId::Rust, true),
+            ("func Map[", LangId::Go, true),
+            ("static int", LangId::C, true),
+            ("function middle(first: number)", LangId::TypeScript, false),
+            ("const run = value =>", LangId::TypeScript, false),
+            ("def run", LangId::Ruby, false),
+        ] {
+            assert_eq!(
+                parameters_continue_below(signature, lang),
+                continues,
+                "{signature}"
+            );
         }
     }
 }

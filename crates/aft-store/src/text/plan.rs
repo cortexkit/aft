@@ -44,6 +44,7 @@ pub enum Query {
         trigram: u32,
         next: u8,
     },
+    /// The planner returns the parts of `And` and `Or` sorted, each once.
     And(Vec<Query>),
     Or(Vec<Query>),
 }
@@ -63,41 +64,85 @@ impl Query {
         }
     }
 
+    /// Both queries. The parts of the result stay as they were added, so a
+    /// long pattern adds each once instead of sorting all parts so far every
+    /// time; [`Self::settled`] puts them in order once they are complete.
     fn and(self, other: Self) -> Self {
         match (self, other) {
             (Self::None, _) | (_, Self::None) => Self::None,
             (Self::All, query) | (query, Self::All) => query,
-            (Self::And(mut left), Self::And(right)) => {
-                left.extend(right);
-                Self::And(sorted(left))
-            }
+            (Self::And(left), Self::And(right)) => Self::And(joined(left, right)),
             (Self::And(mut parts), query) | (query, Self::And(mut parts)) => {
-                parts.push(query);
-                Self::And(sorted(parts))
+                parts.push(query.settled());
+                Self::And(parts)
             }
-            (left, right) => Self::And(sorted(vec![left, right])),
+            (left, right) => Self::And(vec![left.settled(), right.settled()]),
         }
+        .after_step()
     }
 
+    /// Either query, with the parts left as they were added, as in
+    /// [`Self::and`].
     fn or(self, other: Self) -> Self {
         match (self, other) {
             (Self::All, _) | (_, Self::All) => Self::All,
             (Self::None, query) | (query, Self::None) => query,
-            (Self::Or(mut left), Self::Or(right)) => {
-                left.extend(right);
-                Self::Or(sorted(left))
-            }
+            (Self::Or(left), Self::Or(right)) => Self::Or(joined(left, right)),
             (Self::Or(mut parts), query) | (query, Self::Or(mut parts)) => {
-                parts.push(query);
-                Self::Or(sorted(parts))
+                parts.push(query.settled());
+                Self::Or(parts)
             }
-            (left, right) if left == right => left,
-            (left, right) => Self::Or(sorted(vec![left, right])),
+            (left, right) => {
+                let (left, right) = (left.settled(), right.settled());
+                if left == right {
+                    left
+                } else {
+                    Self::Or(vec![left, right])
+                }
+            }
+        }
+        .after_step()
+    }
+
+    /// This query with its parts sorted and each kept once. The parts
+    /// themselves already are: a query is settled before it becomes a part.
+    fn settled(self) -> Self {
+        match self {
+            Self::And(parts) => Self::And(sorted(parts)),
+            Self::Or(parts) => Self::Or(sorted(parts)),
+            query => query,
+        }
+    }
+
+    #[cfg(not(test))]
+    fn after_step(self) -> Self {
+        self
+    }
+
+    /// Tests can settle after every step, which is the plain way to combine
+    /// queries, to compare its plan.
+    #[cfg(test)]
+    fn after_step(self) -> Self {
+        if tests::SETTLE_EVERY_STEP.with(std::cell::Cell::get) {
+            self.settled()
+        } else {
+            self
         }
     }
 }
 
+/// The parts of both lists, moving the shorter one.
+fn joined(mut left: Vec<Query>, mut right: Vec<Query>) -> Vec<Query> {
+    if left.len() < right.len() {
+        std::mem::swap(&mut left, &mut right);
+    }
+    left.append(&mut right);
+    left
+}
+
 fn sorted(mut parts: Vec<Query>) -> Vec<Query> {
+    #[cfg(test)]
+    tests::TERMS_SORTED.with(|terms| terms.set(terms.get() + parts.len()));
     parts.sort();
     parts.dedup();
     parts
@@ -110,7 +155,7 @@ pub fn plan(hir: &Hir) -> Query {
     let mut info = analyze(hir);
     info.simplify(true);
     info.add_exact();
-    info.matches
+    info.matches.settled()
 }
 
 /// Parses `pattern` as the regular expression engine does by default, then
@@ -333,13 +378,15 @@ fn class_info(class: &Class) -> Info {
     info
 }
 
-fn concat(x: Info, y: Info) -> Info {
+fn concat(mut x: Info, mut y: Info) -> Info {
+    let x_matches = std::mem::replace(&mut x.matches, Query::All);
+    let y_matches = std::mem::replace(&mut y.matches, Query::All);
     let mut xy = Info {
         can_empty: x.can_empty && y.can_empty,
         exact: None,
         prefix: Strings::new(),
         suffix: Strings::new(),
-        matches: x.matches.clone().and(y.matches.clone()),
+        matches: x_matches.and(y_matches),
     };
     if let (Some(x_exact), Some(y_exact)) = (&x.exact, &y.exact) {
         xy.exact = Some(cross(x_exact, y_exact));
@@ -464,6 +511,63 @@ mod tests {
     use super::*;
     use crate::test_rng::TestRng;
 
+    thread_local! {
+        /// Parts handed to a sort.
+        pub(super) static TERMS_SORTED: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+        pub(super) static SETTLE_EVERY_STEP: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    /// The plan, and how many parts were sorted for it.
+    fn counted(pattern: &str, case_insensitive: bool, every_step: bool) -> (Query, usize) {
+        SETTLE_EVERY_STEP.with(|flag| flag.set(every_step));
+        TERMS_SORTED.with(|terms| terms.set(0));
+        let query = plan_pattern(pattern, case_insensitive).unwrap();
+        SETTLE_EVERY_STEP.with(|flag| flag.set(false));
+        (query, TERMS_SORTED.with(std::cell::Cell::get))
+    }
+
+    #[test]
+    fn a_long_pattern_sorts_each_trigram_a_few_times_not_once_per_byte() {
+        let mut rng = TestRng::new(11);
+        for length in [1024, 4096, 8192] {
+            let varied = (0..length)
+                .map(|_| char::from(b'a' + u8::try_from(rng.below(26)).unwrap()))
+                .collect::<String>();
+            let repeated = "abcd".repeat(length / 4);
+            // Many short alternatives, and many literals with gaps between.
+            let words = varied
+                .as_bytes()
+                .chunks(8)
+                .map(|word| std::str::from_utf8(word).unwrap())
+                .collect::<Vec<_>>();
+            for (pattern, case_insensitive) in [
+                (varied.clone(), false),
+                (varied.clone(), true),
+                (repeated.clone(), false),
+                (repeated, true),
+                (words.join("|"), false),
+                (words.join(".*"), false),
+            ] {
+                let (query, terms) = counted(&pattern, case_insensitive, false);
+                assert!(
+                    terms <= 8 * length,
+                    "{terms} parts sorted for {length} bytes"
+                );
+                // Settling after every step is quadratic: once is enough.
+                if length == 1024 {
+                    let (plain, _) = counted(&pattern, case_insensitive, true);
+                    assert_eq!(query, plain);
+                }
+                if case_insensitive || !pattern.contains(['|', '*']) {
+                    assert!(query.matches(&ContentTrigrams::of(pattern.as_bytes())));
+                    assert!(!query.matches(&ContentTrigrams::of(b"something else")));
+                }
+            }
+        }
+    }
+
     fn trigram(text: &str, next: Option<u8>) -> Query {
         let bytes = text.as_bytes();
         Query::Trigram {
@@ -572,7 +676,8 @@ mod tests {
             let Ok(regex) = regex::bytes::Regex::new(&pattern) else {
                 continue;
             };
-            let query = plan_pattern(&pattern, false).unwrap();
+            let (query, _) = counted(&pattern, false, false);
+            assert_eq!(query, counted(&pattern, false, true).0, "{pattern:?}");
             if query != Query::All {
                 planned += 1;
             }
