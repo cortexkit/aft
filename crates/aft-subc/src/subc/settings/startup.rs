@@ -315,11 +315,17 @@ pub(super) async fn drive_first_view(
                 declared.store(true, std::sync::atomic::Ordering::Release);
             }
             let mut rewrite = true;
+            let mut ask_until = None;
             let (mut view, recovery, file_notice) = loop {
                 match request_reply(control, &ConfigGetRequest::new()).await {
                     Err(error) if own_file::is_file_refusal(&error) => {
                         log::warn!("the service refused the settings file: {error}");
-                        match own_file::recover(control, &input.user_file, schema, rewrite).await {
+                        // Both rounds of this loop share the time for the answer.
+                        let until = *ask_until.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + approval::START_TIMEOUT
+                        });
+                        let approval = approval::is_on_at_start(control, until).await;
+                        match own_file::recover(approval, &input.user_file, schema, rewrite).await {
                             own_file::Recovery::Rewritten => rewrite = false,
                             own_file::Recovery::Own(own) => {
                                 log::warn!("{}", own.notice.detail);
@@ -399,7 +405,7 @@ pub(super) async fn drive_first_view(
                     if frame.header.channel == 0 && frame.header.epoch == 0 && frame.header.ty == FrameType::Goodbye {
                         return Ok(Err(ModuleLoopExit::Graceful));
                     }
-                    if frame.header.channel == 0 && matches!(frame.header.ty, FrameType::Response | FrameType::Error) {
+                    if frame.header.channel == 0 && matches!(frame.header.ty, FrameType::Response | FrameType::Error | FrameType::StreamData | FrameType::StreamEnd) {
                         replies.resolve(frame);
                     } else if declaration.is_some() && is_changed(&frame) {
                         changed = true;

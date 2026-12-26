@@ -65,15 +65,15 @@ impl FileNotice {
     }
 }
 
-/// Find settings to start with after the service refused `file`.
+/// Find settings to use after the service refused `file`. `approval` is whether
+/// settings approval is on, as far as the service said it.
 /// `rewrite` is false once the old names have been tried.
 pub(super) async fn recover(
-    control: &readiness::DaemonControl,
+    approval: Option<bool>,
     file: &str,
     schema: &Arc<Schema>,
     rewrite: bool,
 ) -> Recovery {
-    let approval = approval::is_on(control).await;
     let path = PathBuf::from(file);
     let schema = schema.clone();
     let recovered = tokio::task::spawn_blocking(move || {

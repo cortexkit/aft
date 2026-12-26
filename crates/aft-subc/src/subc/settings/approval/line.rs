@@ -70,7 +70,12 @@ impl ApprovalLine {
         let opened = aft_base::registration::connect_local_consumer(
             "settings_approval",
             path,
-            ConsumerOptions::default(),
+            ConsumerOptions {
+                // Whoever asks limits the time. A busy service that needs more
+                // than the library's two seconds must not count as none.
+                handshake_timeout: START_TIMEOUT,
+                ..ConsumerOptions::default()
+            },
         )
         .await;
         let client = match opened {

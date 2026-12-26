@@ -1,5 +1,5 @@
 use super::super::approval::stand_in::{owner_required, ClientSide, Core};
-use super::super::tests::{frame, incoming, next};
+use super::super::tests::{frame, incoming};
 use super::*;
 
 /// What a person who used the plugins for months can have in the file.
@@ -125,13 +125,25 @@ async fn start(
     approval: Option<bool>,
     views: Vec<Option<Value>>,
 ) -> (Arc<Session>, Arc<AppContext>, Vec<String>) {
-    start_with(Core::Older, path, approval, views).await
+    start_with(Core::Older, path, Says::AtOnce(approval), views).await
+}
+
+/// How the service says whether settings approval is on.
+#[derive(Clone, Copy)]
+enum Says {
+    /// `None` is an answer that doesn't say it.
+    AtOnce(Option<bool>),
+    /// To the question, this long after it.
+    Late(Duration, bool),
+    /// By the watch alone. The question stays without an answer.
+    ByWatch(bool),
+    Never,
 }
 
 async fn start_with(
     core: Core,
     path: &Path,
-    approval: Option<bool>,
+    says: Says,
     views: Vec<Option<Value>>,
 ) -> (Arc<Session>, Arc<AppContext>, Vec<String>) {
     let (writer, mut written) = mpsc::channel(16);
@@ -150,8 +162,13 @@ async fn start_with(
     let (questions, mut client_questions) = mpsc::unbounded_channel();
     let client = ClientSide::start(questions);
     control.approval_line.allow_client(&client.connection_file);
-    let modules =
-        || approval.map(|on| json!({"op": "config.modules", "modules": [], "stamped": on}));
+    let modules = |approval: Option<bool>| {
+        let mut reply = json!({"op": "config.modules", "modules": []});
+        if let Some(on) = approval {
+            reply["stamped"] = json!(on);
+        }
+        reply
+    };
     let ctx = crate::subc::test_support::test_ctx();
     let declaration = ConfigDeclareRequest::new(
         crate::config_live::schema::settings_declaration(),
@@ -178,13 +195,22 @@ async fn start_with(
     let service = async {
         loop {
             let (corr, request) = tokio::select! {
-                own = next(&mut written) => own,
+                own = written.recv() => {
+                    let own = own.unwrap();
+                    // The end of a watch is a frame without a body.
+                    if own.header.ty != FrameType::Request {
+                        continue;
+                    }
+                    let body: Value = serde_json::from_slice(&own.body).unwrap();
+                    (own.header.corr, body)
+                }
                 Some(question) = client_questions.recv() => {
                     assert_eq!(question.body["op"], "config.modules");
                     asked.push("config.modules as a client".into());
-                    if let Some(reply) = modules() {
-                        assert!(question.answer(FrameType::Response, reply));
-                    }
+                    let Says::AtOnce(approval) = says else {
+                        panic!("only the own connection answers late here");
+                    };
+                    assert!(question.answer(FrameType::Response, modules(approval)));
                     continue;
                 }
             };
@@ -219,14 +245,37 @@ async fn start_with(
                     ))
                     .unwrap(),
                 ),
-                "config.modules" => match (core, modules()) {
+                "config.modules" => match (core, says) {
                     (Core::Older, _) => frame(FrameType::Error, corr, owner_required()),
-                    (_, Some(reply)) => frame(FrameType::Response, corr, reply),
-                    (_, None) => {
+                    (_, Says::AtOnce(approval)) => {
+                        frame(FrameType::Response, corr, modules(approval))
+                    }
+                    (_, Says::Late(after, on)) => {
+                        let (incoming_tx, reply) = (incoming_tx.clone(), modules(Some(on)));
+                        tokio::spawn(async move {
+                            tokio::time::sleep(after).await;
+                            let reply = frame(FrameType::Response, corr, reply);
+                            incoming(&incoming_tx, reply).await;
+                        });
+                        asked.push(op);
+                        continue;
+                    }
+                    (_, Says::ByWatch(_) | Says::Never) => {
                         asked.push(op);
                         continue;
                     }
                 },
+                "config.watch" => {
+                    asked.push(op);
+                    if let Says::ByWatch(on) = says {
+                        let state = json!({
+                            "op": "config.watch", "event": "resync", "modules": [], "stamped": on
+                        });
+                        let state = frame(FrameType::StreamData, corr, state);
+                        incoming(&incoming_tx, state).await;
+                    }
+                    continue;
+                }
                 op => frame(FrameType::Response, corr, json!({"op": op})),
             };
             asked.push(op);
@@ -283,7 +332,13 @@ async fn old_names_are_rewritten_and_the_service_is_asked_again() {
 #[tokio::test]
 async fn a_service_that_answers_on_the_own_connection_gets_no_client_connection() {
     let (_dir, path) = file(r#"{"my_note": 1, "format_on_edit": true}"#);
-    let (session, ctx, asked) = start_with(Core::Since25_47, &path, Some(false), vec![None]).await;
+    let (session, ctx, asked) = start_with(
+        Core::Since25_47,
+        &path,
+        Says::AtOnce(Some(false)),
+        vec![None],
+    )
+    .await;
     assert!(ctx.config_unpinned().format_on_edit);
     assert!(health(&session).unwrap().contains("my_note"));
     assert!(asked.iter().any(|op| op == "config.modules"));
@@ -367,6 +422,48 @@ async fn an_unapproved_file_is_not_read_while_approval_is_on_or_unknown() {
         assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
+}
+
+/// On a busy computer the answer takes longer than usual. AFT then starts later
+/// but with every setting, also one that it applies only at its start.
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_at_the_start_still_counts() {
+    let (_dir, path) =
+        file(r#"{"my_note": 1, "format_on_edit": true, "disabled_tools": ["aft_move"]}"#);
+    for (says, seconds) in [
+        (Says::Late(Duration::from_secs(3), false), 3),
+        (Says::ByWatch(false), 2),
+    ] {
+        let started = tokio::time::Instant::now();
+        let (session, ctx, asked) = start_with(Core::Since25_47, &path, says, vec![None]).await;
+        assert_eq!(started.elapsed().as_secs(), seconds);
+        let config = ctx.config_unpinned();
+        assert!(config.format_on_edit);
+        assert_eq!(config.disabled_tools.len(), 1);
+        assert_eq!(config.sandbox.profile, Config::default().sandbox.profile);
+        assert!(health(&session).unwrap().contains("my_note"));
+        let questions = asked.iter().filter(|op| *op == "config.modules");
+        assert_eq!(questions.count(), 1, "{asked:?}");
+    }
+    let says = Says::Late(Duration::from_secs(3), true);
+    let (session, ctx, _) = start_with(Core::Since25_47, &path, says, vec![None]).await;
+    assert!(!ctx.config_unpinned().format_on_edit);
+    assert!(health(&session).unwrap().contains("standard settings"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_start_waits_ten_seconds_at_most_for_the_answer() {
+    let (_dir, path) = file(r#"{"my_note": 1, "format_on_edit": true}"#);
+    let started = tokio::time::Instant::now();
+    let (session, ctx, _) = start_with(Core::Since25_47, &path, Says::Never, vec![None]).await;
+    assert_eq!(started.elapsed().as_secs(), 10);
+    let config = ctx.config_unpinned();
+    assert!(!config.format_on_edit);
+    assert_eq!(
+        config.sandbox.profile.head,
+        crate::config::SandboxMode::Strict
+    );
+    assert!(health(&session).unwrap().contains("standard settings"));
 }
 
 #[test]
