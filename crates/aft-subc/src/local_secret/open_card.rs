@@ -30,6 +30,11 @@ impl OpenCard {
         Ok(Self { card, key })
     }
 
+    /// A card that AFT must not withdraw at its next start. It has no typed key.
+    pub(crate) fn unrecorded(card: PendingCard) -> Self {
+        Self { card, key: None }
+    }
+
     pub(crate) fn pending(&self) -> &PendingCard {
         &self.card
     }

@@ -5,7 +5,9 @@ use super::custody::{ApprovalFuture, Credential};
 use super::sealed_text::SealedText;
 use super::statement::{ProxyTarget, SshTarget, Undoable};
 use super::{GitOperation, PendingCard, Withdrawal};
+use crate::secret::consent::CardHold;
 use crate::secret::vault::Material;
+use crate::secret::SecretConsentRequest;
 use serde_json::Value;
 use std::{future::Future, path::PathBuf, pin::Pin};
 use subc_protocol::scope::ScopeStamp;
@@ -30,6 +32,13 @@ pub trait Consent: Send + Sync {
         &'a self,
         card: &'a PendingCard,
     ) -> Pin<Box<dyn Future<Output = Withdrawal> + Send + 'a>>;
+    /// Take part in a card that shows the vault's statement. Dropping the result
+    /// leaves the card open: the person's late yes counts for the next call, and
+    /// the approval service tells the chat about it. Without a result the card
+    /// stays open too, but nobody tells the chat.
+    fn hold_vault_card(&self, _request: SecretConsentRequest) -> Option<CardHold> {
+        None
+    }
 }
 
 /// The caller supplies verified key provenance and validated userauth data.

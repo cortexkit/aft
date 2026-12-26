@@ -428,6 +428,22 @@ async fn prepare_and_send(
         }
         let answer = match answer {
             Ok(answer) => answer,
+            Err(crate::secret::requests::UseError::StillOpen { .. }) => {
+                unsettled.labels.push(label.clone());
+                unsettled.refused = Some(label.clone());
+                let metadata = unsettled
+                    .approvals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                return Ok(not_approved(
+                    label,
+                    &authority.host,
+                    state,
+                    Reason::ApprovalPendingAtDeadline,
+                    "pending_at_deadline",
+                    metadata.get(label),
+                ));
+            }
             Err(
                 reason @ (crate::secret::requests::UseError::Declined
                 | crate::secret::requests::UseError::Expired

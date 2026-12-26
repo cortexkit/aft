@@ -25,7 +25,7 @@
 //! why [`CallScopes`] holds plain data rather than borrowing a route.
 
 use super::{carrier_read_only, flow_read, tool_provider, RouteIdentity};
-use crate::secret::consent::{CancellationReason, CardKey, Detached};
+use crate::secret::consent::{card_end_ms, CancellationReason, CardKey, Detached};
 use crate::secret::eligibility::{alfonso_of_kind, COMMAND_SCOPE_KINDS};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::secret::file_consent;
@@ -44,6 +44,11 @@ use subc_protocol::scope::ScopeStamp;
 const SECRET_CONSENT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SECRET_AWAIT_CAP: Duration = Duration::from_secs(120);
 pub const SECRET_PENDING_BACKOFF: Duration = Duration::from_millis(50);
+/// The pauses while the approval service can't be reached: each is twice as long
+/// as the one before. A restart of that service, or of the service that knows
+/// the chats, must not end an open card.
+const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(2);
+const UNREACHABLE_BACKOFF_CAP: Duration = Duration::from_secs(60);
 
 pub(super) use crate::secret::call_context::FetchReplyDeadline;
 
@@ -686,7 +691,7 @@ pub struct SubcSecretConsent {
 }
 
 /// A card and, once it is filed, its id. The wait for an answer locks the card
-/// for minutes, so the id can be read without that lock.
+/// for up to two minutes at a time, so the id can be read without that lock.
 pub struct CardSlot {
     card: tokio::sync::Mutex<Card>,
     filed: tokio::sync::watch::Sender<Option<String>>,
@@ -900,44 +905,103 @@ impl SubcSecretConsent {
         self.file_cancellable(request, hold, None).await
     }
 
-    async fn recover_lost_filing(
+    /// File the card and return its id. A second filing after a lost reply is
+    /// safe: Cingulate knows the vault's request and returns the card it has.
+    async fn file_card(
         &self,
         request: &SecretConsentRequest,
-        params: serde_json::Value,
-        card: &mut Card,
         cancel: Option<&crate::secret::consent::Cancellation>,
-    ) -> ConsentOutcome {
-        if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
-            // An unknown card id cannot be withdrawn. Never create or replay
-            // an ask after cancellation; its request-bounded expiry is the
-            // backstop for a card whose filing reply was lost.
-            card.answered = Some(ConsentOutcome::Cancelled);
-            return ConsentOutcome::Cancelled;
+    ) -> Result<String, ConsentOutcome> {
+        for retry in [false, true] {
+            if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+                // Never file, or file again, after a cancellation: a card whose
+                // id is unknown can't be withdrawn.
+                return Err(ConsentOutcome::Cancelled);
+            }
+            let filed = self
+                .call(
+                    request,
+                    "consent.request",
+                    crate::secret::request_params(request),
+                    SECRET_CONSENT_TIMEOUT,
+                )
+                .await;
+            match filed {
+                Ok(filed) => {
+                    if let Some(id) = decode_secret_elicitation(&filed) {
+                        return Ok(id.to_owned());
+                    }
+                }
+                Err(super::consent::ConsentError::Unavailable(_)) => {}
+                Err(error) if !retry => {
+                    // Cingulate stores nothing for a refused filing, so this
+                    // line is the only record of why no card reached the phone.
+                    // Log the code alone: a refusal message can quote request
+                    // fields, and the label, host and scope identify the call.
+                    let code = error_code(&error);
+                    crate::slog_warn!(
+                        "secret consent filing refused: code={code} request_id={} scope={:?}",
+                        request.request_id,
+                        request.scope
+                    );
+                    return Err(consent_unavailable(
+                        "Cingulate could not file the secret-use card",
+                    ));
+                }
+                Err(_) => {}
+            }
         }
-        // Cingulate deduplicates an identical secret_use body under the same
-        // stamped scope, including its epoch. Recover its id once, then withdraw
-        // rather than leaving an unobserved card able to approve a lost caller.
-        let recovered = self
-            .call(request, "consent.request", params, SECRET_CONSENT_TIMEOUT)
-            .await;
-        let id = recovered
-            .as_ref()
-            .ok()
-            .and_then(decode_secret_elicitation)
-            .map(str::to_owned);
-        let Some(id) = id else {
-            crate::slog_warn!("secret consent filing recovery failed");
-            return consent_unavailable("Cingulate could not file the secret-use card");
-        };
-        card.elicitation = Some(id.clone());
-        log_secret_card(request, &id, None);
-        card.answered = Some(ConsentOutcome::Cancelled);
-        self.withdraw_card(request, &id, CancellationReason::Cancelled)
-            .await;
-        ConsentOutcome::Cancelled
+        crate::slog_warn!("secret consent filing recovery failed");
+        Err(consent_unavailable(
+            "Cingulate could not file the secret-use card",
+        ))
+    }
+
+    /// Wait for the answer, for `hold` at most. With `patient`, a service that
+    /// can't be reached is asked again: it may be restarting, and it keeps the
+    /// card over a restart. The same goes for a chat that the daemon doesn't
+    /// know at the moment: only its confirmed end withdraws the card.
+    async fn await_card(
+        &self,
+        request: &SecretConsentRequest,
+        id: &str,
+        hold: Duration,
+        patient: bool,
+    ) -> Result<serde_json::Value, super::consent::ConsentError> {
+        let mut pause = UNREACHABLE_BACKOFF;
+        loop {
+            let reply = self
+                .call(
+                    request,
+                    "consent.await",
+                    serde_json::json!({"elicitation_id": id, "timeout_ms": hold.as_millis() as u64}),
+                    hold + SECRET_CONSENT_TIMEOUT,
+                )
+                .await;
+            let Err(
+                error @ (super::consent::ConsentError::Unavailable(_)
+                | super::consent::ConsentError::ScopeGone(_)),
+            ) = &reply
+            else {
+                return reply;
+            };
+            if !patient {
+                return reply;
+            }
+            if pause == UNREACHABLE_BACKOFF {
+                crate::slog_warn!(
+                    "secret consent wait interrupted, the card stays open: code={} request_id={:?} card_id={id:?}",
+                    error_code(error),
+                    request.request_id
+                );
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(UNREACHABLE_BACKOFF_CAP);
+        }
     }
 
     async fn slot(&self, key: &CardKey, request: &SecretConsentRequest) -> Arc<CardSlot> {
+        let now = crate::secret::vault::now_ms();
         let mut cards = self.cards.lock().await;
         cards.retain(|_, card| {
             Arc::strong_count(card) > 1
@@ -951,14 +1015,9 @@ impl SubcSecretConsent {
                 Arc::new(CardSlot {
                     card: tokio::sync::Mutex::new(Card {
                         expiry: tokio::time::Instant::now()
-                            + Duration::from_millis(request.expires_at_ms.map_or(
-                                600_000,
-                                |deadline| {
-                                    deadline
-                                        .saturating_sub(crate::secret::vault::now_ms())
-                                        .min(600_000)
-                                },
-                            )),
+                            + Duration::from_millis(
+                                card_end_ms(request.expires_at_ms, now).saturating_sub(now),
+                            ),
                         statement: request.statement_b64url.clone(),
                         elicitation: None,
                         answered: None,
@@ -1083,48 +1142,16 @@ impl SubcSecretConsent {
         }
         let existing = card.elicitation.is_some();
         if card.elicitation.is_none() {
-            if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
-                card.answered = Some(ConsentOutcome::Cancelled);
-                return ConsentOutcome::Cancelled;
-            }
-            // Reserve the failure before filing so a failed bounded recovery is
-            // terminal in this cache and cannot start another recovery loop.
-            card.answered = Some(consent_unavailable(
-                "Cingulate could not file the secret-use card",
-            ));
-            let params = crate::secret::request_params(request);
-            let filed = match self
-                .call(
-                    request,
-                    "consent.request",
-                    params.clone(),
-                    SECRET_CONSENT_TIMEOUT,
-                )
-                .await
-            {
-                Ok(filed) => filed,
-                Err(super::consent::ConsentError::Unavailable(_)) => {
-                    return self
-                        .recover_lost_filing(request, params, &mut card, cancel)
-                        .await
+            let id = match self.file_card(request, cancel).await {
+                Ok(id) => id,
+                Err(ConsentOutcome::Cancelled) => {
+                    card.answered = Some(ConsentOutcome::Cancelled);
+                    return ConsentOutcome::Cancelled;
                 }
-                Err(error) => {
-                    // Cingulate stores nothing for a refused filing, so this
-                    // line is the only record of why no card reached the phone.
-                    // Log the code alone: a refusal message can quote request
-                    // fields, and the label, host and scope identify the call.
-                    let code = error_code(&error);
-                    crate::slog_warn!(
-                        "secret consent filing refused: code={code} request_id={} scope={:?}",
-                        request.request_id,
-                        request.scope
-                    );
-                    // A named refusal leaves no card behind, so nothing can be
-                    // waited on or withdrawn. Drop the reserved failure: callers
-                    // already waiting on this entry still share it, but the next
-                    // request files again instead of reading this failure for
-                    // the rest of the cache's ten minutes. (A lost reply keeps
-                    // its entry, because a card may exist that recovery owns.)
+                Err(failure) => {
+                    // Callers already waiting on this entry still share the
+                    // failure, but the next request files again.
+                    card.answered = Some(failure.clone());
                     let mut cards = self.cards.lock().await;
                     if cards
                         .get(&key)
@@ -1132,19 +1159,13 @@ impl SubcSecretConsent {
                     {
                         cards.remove(&key);
                     }
-                    return consent_unavailable("Cingulate could not file the secret-use card");
+                    return failure;
                 }
             };
-            let Some(id) = decode_secret_elicitation(&filed) else {
-                return self
-                    .recover_lost_filing(request, params, &mut card, cancel)
-                    .await;
-            };
-            card.elicitation = Some(id.to_owned());
-            entry.filed.send_replace(Some(id.to_owned()));
-            log_secret_card(request, id, None);
-            card.bus_watch = Some(crate::late_result_bus::readers::watch_card(id));
-            card.answered = None;
+            card.elicitation = Some(id.clone());
+            entry.filed.send_replace(Some(id.clone()));
+            log_secret_card(request, &id, None);
+            card.bus_watch = Some(crate::late_result_bus::readers::watch_card(&id));
         }
         let await_card = async {
             if existing {
@@ -1161,13 +1182,8 @@ impl SubcSecretConsent {
             } else {
                 hold.min(SECRET_AWAIT_CAP)
             };
-            self
-            .call(
-                request,
-                "consent.await",
-                serde_json::json!({"elicitation_id": card.elicitation, "timeout_ms": hold.min(SECRET_AWAIT_CAP).as_millis() as u64}),
-                hold.min(SECRET_AWAIT_CAP) + SECRET_CONSENT_TIMEOUT,
-            ).await
+            let id = card.elicitation.as_deref().unwrap_or_default();
+            self.await_card(request, id, hold, cancel.is_some()).await
         };
         let cancelled = async {
             match cancel {
@@ -1248,8 +1264,8 @@ impl SubcSecretConsent {
             }
         }
         if cancel.is_some() && matches!(outcome, ConsentOutcome::Unavailable { .. }) {
-            // An unsuccessful await still leaves a live phone card. Withdraw it
-            // before returning an error, using the same authorization scope as consent.request.
+            // The service refused the wait or its answer can't be read, so no
+            // later answer to this card could reach a command either.
             self.withdraw_card(
                 request,
                 card.elicitation.as_deref().unwrap(),
@@ -1296,10 +1312,7 @@ impl crate::secret::SecretConsentTransport for SubcSecretConsent {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ConsentOutcome> + Send>> {
         Box::pin(async move {
             let mut request = request;
-            let expires = request
-                .expires_at_ms
-                .unwrap_or(u64::MAX)
-                .min(crate::secret::vault::now_ms().saturating_add(600_000));
+            let expires = card_end_ms(request.expires_at_ms, crate::secret::vault::now_ms());
             request.expires_at_ms = Some(expires);
             loop {
                 let now = crate::secret::vault::now_ms();
@@ -1338,7 +1351,7 @@ impl crate::secret::SecretConsentTransport for SubcSecretConsent {
         request: &SecretConsentRequest,
         cancel: &crate::secret::consent::Cancellation,
     ) -> ConsentOutcome {
-        let future = self.file_cancellable(request, Duration::from_secs(600), Some(cancel));
+        let future = self.file_cancellable(request, SECRET_AWAIT_CAP, Some(cancel));
         match tokio::runtime::Handle::try_current() {
             Ok(current)
                 if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
@@ -1379,7 +1392,7 @@ impl crate::secret::SecretConsentTransport for SubcSecretConsent {
         Box::pin(async move { self.refile_card(&request).await })
     }
 
-    fn forget_expired(
+    fn forget(
         &self,
         request: &SecretConsentRequest,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {

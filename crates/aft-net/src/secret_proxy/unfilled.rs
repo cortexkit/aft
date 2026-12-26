@@ -29,7 +29,7 @@ const NAMED: usize = 5;
 const HOST_BYTES: usize = 255;
 /// How long the result of an ended command waits to learn whether a notice will
 /// come. Without that knowledge the line promises none.
-const NOTICE_LIMIT: Duration = Duration::from_secs(2);
+pub(crate) const NOTICE_LIMIT: Duration = Duration::from_secs(2);
 
 /// Why a key wasn't filled in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
