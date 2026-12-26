@@ -2356,6 +2356,30 @@ fn a_finished_run_counts_as_undelivered_only_for_an_error_without_a_receipt() {
     }
 }
 
+/// Model Runner's recorded answers about a message whose account was refused,
+/// in the form up to 0.4.288 and in the later one.
+#[test]
+fn both_recorded_forms_of_a_refused_account_count_as_routing_refused() {
+    let samples = Path::new(crate::test_support::manifest_dir())
+        .join("../aft/tests/fixtures/llm-runner/broca-refused-start-v1-pretag");
+    for form in ["old", "new"] {
+        for case in ["busy", "cooldown", "empty", "held"] {
+            let path = samples
+                .join(form)
+                .join(format!("{case}.session.send_status.json"));
+            let reply = std::fs::read(&path).unwrap();
+            assert!(
+                matches!(
+                    decode_send_reply(&reply, true),
+                    Outcome::NotDelivered(reason) if reason == ROUTING_REFUSED
+                ),
+                "{}",
+                path.display()
+            );
+        }
+    }
+}
+
 #[test]
 fn runner_notices_not_delivered_reminder_drops_once_without_resend() {
     let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
