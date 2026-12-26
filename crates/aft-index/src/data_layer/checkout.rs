@@ -74,6 +74,9 @@ mod grammar;
 mod kept_graph;
 mod memory_profile;
 mod other_readers;
+mod other_version;
+use other_version::Turn;
+mod published;
 mod recording;
 use recording::{changed_members, differing_members, same_member, with_changes};
 mod refresh;
@@ -486,6 +489,7 @@ pub struct Checkout {
     only_workers: std::sync::atomic::AtomicBool,
     /// Whether a reader has asked for the exact call graph.
     graph_read: std::sync::atomic::AtomicBool,
+    other_version: Mutex<other_version::OtherVersion>,
 }
 
 /// A checkout's call graph kept up to date between publications.
@@ -1050,6 +1054,7 @@ impl Checkout {
             used: storage_upkeep::UseMark::default(),
             only_workers: Default::default(),
             graph_read: Default::default(),
+            other_version: Default::default(),
         };
         // Renewed before its publication is read: comparing the files with it
         // can take seconds, in which an upkeep pass could retire a checkout
@@ -1686,7 +1691,7 @@ impl Checkout {
         wait_while_publication_held_for_test(&self.root);
         let bound = self.bound_states();
         let mut session = self.writer()?;
-        if session.base().checkout(self.checkout) != started_from.as_ref() {
+        if self.superseded_by(session.base().checkout(self.checkout), &started_from)? {
             // Another process published this checkout after the scan began.
             // Its state may be newer than this scan, so this build stands
             // down: it serves that publication and records what differs from
@@ -1951,6 +1956,7 @@ impl Checkout {
     /// Returns the publication it serves.
     fn serve_new(&self, snapshot: Snapshot, covered: u64) -> Result<Arc<Published>, DataError> {
         self.touch_memory();
+        self.forget_other_version();
         let published = Arc::new(
             self.open_published(snapshot)?
                 .ok_or_else(|| DataError::Store("the published state is missing".to_string()))?,
@@ -2095,12 +2101,19 @@ impl Checkout {
         let started = Instant::now();
         #[cfg(test)]
         let mut phase = publication_tests::phase("prepare");
+        // Another version's publication that this one replaces.
+        let over = match self.take_turn_beside_other_version()? {
+            Turn::Wait => return Ok(None),
+            Turn::Over(theirs) => Some(theirs),
+            Turn::Free => None,
+        };
         let (published, changes, covered, text) = {
             let live = self.live.read().expect("no panics while holding it");
             let Some(published) = live.published.clone() else {
                 return Ok(None);
             };
-            if (live.building && !by_build) || live.changes.is_empty() || !published.graph_built {
+            let nothing_new = live.changes.is_empty() && over.is_none();
+            if (live.building && !by_build) || nothing_new || !published.graph_built {
                 return Ok(None);
             }
             (
@@ -2112,9 +2125,12 @@ impl Checkout {
         };
         // What the engine resolved, for exactly these changes.
         let (inputs, resolved) = {
-            let Ok(slot) = self.engine.lock() else {
+            let Ok(mut slot) = self.engine.lock() else {
                 return Ok(None);
             };
+            if changes.is_empty() {
+                self.ensure_engine(&mut slot, &published)?;
+            }
             let Some(engine) = slot
                 .as_ref()
                 .filter(|engine| Arc::ptr_eq(&engine.published, &published))
@@ -2227,11 +2243,10 @@ impl Checkout {
         publication_tests::next_phase(&mut phase, "writer");
         let bound = self.bound_states();
         let mut session = self.writer()?;
-        let started_from = published
-            .snapshot()
-            .manifest()
-            .checkout(self.checkout)
-            .cloned();
+        let started_from = over.or_else(|| {
+            let snapshot = published.snapshot();
+            snapshot.manifest().checkout(self.checkout).copied()
+        });
         if session.base().checkout(self.checkout) != started_from.as_ref() {
             // Another process published this checkout since; serve its
             // publication, as a build that stands down does.
@@ -2246,6 +2261,11 @@ impl Checkout {
             snapshot = self.family.snapshot().map_err(DataError::store)?;
             others = self.other_readers(&snapshot)?;
         }
+        // The other process may have retired what only our graph read.
+        let mut segments = match over {
+            Some(_) => self.store_missing(&mut session, &snapshot, &published)?,
+            None => Vec::new(),
+        };
         let mut shared = others.units().map_or_else(SharedUnits::default, |read| {
             read.leave_out(Some(&mut text_units), None, |_| true)
         });
@@ -2264,6 +2284,7 @@ impl Checkout {
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "state");
         let segment = session.finish_segment(pending).map_err(DataError::store)?;
+        segments.push(segment);
         let state = super::content::stamp_fragments(inputs.state.clone(), |record| {
             let path = std::str::from_utf8(&record.path).ok();
             if let Some(key) = path.and_then(|path| fragments.get(path)) {
@@ -2297,7 +2318,7 @@ impl Checkout {
         let published_as = attempt.commit_delta(
             session,
             &Publication {
-                add_segments: vec![segment],
+                add_segments: segments,
                 remove_segments: unneeded.segments,
                 states: vec![written],
                 retire_checkouts: unneeded.checkouts,
@@ -2726,7 +2747,7 @@ impl Checkout {
         let published = Published::open(
             self.root.clone(),
             identity,
-            dependencies.validate(&state),
+            dependencies.graph_of(&state),
             state,
             segments,
             snapshot,
@@ -2799,6 +2820,8 @@ struct Published {
     /// Whether the call graph was built: a checkout's first publication
     /// can hold its text index alone.
     graph_built: bool,
+    /// See [`super::content::StateGraph::only_graph_differs`].
+    only_graph_differs: bool,
     /// Paths in a parsed language with no stored resolution: their
     /// extraction failed.
     unparsed: BTreeSet<Vec<u8>>,
@@ -2839,6 +2862,14 @@ pub struct CheckoutStatus {
     /// refreshed lazily, so a published graph with changes pending is its
     /// normal state between edits, not a graph still being built.
     pub callgraph_published: bool,
+    /// The published content records can be read: TODO markers and outlines
+    /// answer, also while a call graph of another version is built again.
+    #[serde(skip)]
+    pub records_published: bool,
+    /// The call graph is built again once somebody reads it (see
+    /// [`Checkout::graph_waits_for_reader`]).
+    #[serde(skip)]
+    pub callgraph_waits: bool,
     /// Recorded changes the call graph has not resolved yet.
     pub callgraph_pending: usize,
     /// A build is running. Answers still come from the current view, which
@@ -2885,110 +2916,6 @@ pub struct CheckoutView {
     /// The checkout's state when the view was taken, when it differs from
     /// the publication's: the changes recorded since applied.
     current: Option<Arc<CheckoutState>>,
-}
-
-impl Published {
-    fn open(
-        root: PathBuf,
-        identity: String,
-        graph_version: Option<String>,
-        state: CheckoutState,
-        segments: Vec<Arc<Segment>>,
-        snapshot: Snapshot,
-        memory_epoch: Arc<std::sync::atomic::AtomicU64>,
-    ) -> Result<Self, DataError> {
-        // Vectors come and go with every fill of the repository. Held open
-        // here, a merged-away vector segment would keep its disk space.
-        let segments = segments
-            .into_iter()
-            .filter(|segment| !super::vectors::vector_only(segment))
-            .collect::<Vec<_>>();
-        let mut sections = Vec::new();
-        let mut texts = Vec::new();
-        for (index, segment) in segments.iter().enumerate() {
-            if let Some(text) = TextSegment::open(segment).map_err(DataError::store)? {
-                sections.push((index, text.sections()));
-                texts.push(text);
-            }
-        }
-        let text = TextLocator::build(&texts).map_err(DataError::store)?;
-        let membership = TextMembership::build(&state, &text);
-        drop(texts);
-        // Another checkout can supply current records while this publication
-        // names old fragments. Only pair them if the producer was validated.
-        let graph_built = graph_version.is_some();
-        let mut files = Vec::new();
-        let mut unparsed = BTreeSet::new();
-        for (index, record) in state.paths().iter().enumerate() {
-            if !graph_built {
-                break;
-            }
-            let Some(fragment) = state.fragment(index) else {
-                if is_unparsed(record)
-                    && !state.skipped_parses().contains_key(record.path.as_slice())
-                {
-                    unparsed.insert(record.path.to_vec());
-                }
-                continue;
-            };
-            // A path that is not UTF-8 is never parsed.
-            files.extend(StoredFile::new(
-                record.path.clone(),
-                crate::data_layer::content::record_key(record.content, &record.language),
-                FragmentKey::from_digest(fragment),
-            ));
-        }
-        // A state from another extractor, or without a stamp, serves text
-        // alone. Missing records or fragments also make the graph unbuilt;
-        // the checkout's own bind builds it again (see `needs_build`), while a read-only bind
-        // answers text alone instead of failing.
-        let (graph, graph_built) = match StoredSlices::open_files_if_held(segments.clone(), files)
-            .map_err(DataError::Store)?
-        {
-            Held::All(graph) => (graph, graph_built),
-            Held::Missing(what) => {
-                crate::slog_info!(
-                    "index store call graph of {} needs a rebuild: {what}",
-                    root.display()
-                );
-                let graph = match StoredSlices::open_files_if_held(segments.clone(), Vec::new())
-                    .map_err(DataError::Store)?
-                {
-                    Held::All(graph) => graph,
-                    Held::Missing(what) => return Err(DataError::Store(what)),
-                };
-                unparsed.clear();
-                (graph, false)
-            }
-        };
-        let path_texts = PathTextMemo::new(state.paths().len());
-        graph.track_memory(Arc::clone(&memory_epoch));
-        Ok(Self {
-            owner: Self::track_owner(&root, &identity, &segments, &sections),
-            root,
-            identity,
-            state,
-            segments,
-            texts: sections,
-            membership,
-            graph: Arc::new(graph),
-            graph_version,
-            graph_built,
-            unparsed,
-            dead_code: DeadCodeMemo::new(memory_epoch),
-            path_texts,
-            lease: RwLock::new(Arc::new(snapshot)),
-        })
-    }
-
-    /// The text segments, in the order the membership indexes them.
-    fn texts(&self) -> Result<Vec<TextSegment<'_>>, DataError> {
-        Ok(self
-            .texts
-            .iter()
-            .map(|(index, sections)| TextSegment::with_sections(&self.segments[*index], *sections))
-            .collect())
-    }
 }
 
 impl CheckoutView {
@@ -3041,7 +2968,7 @@ impl CheckoutView {
     }
 
     pub(crate) fn awaits_parse_publication(&self, path: &[u8]) -> bool {
-        if !self.published.graph_built || self.callgraph_pending.contains(path) {
+        if !self.published.records_held() || self.callgraph_pending.contains(path) {
             return true;
         }
         match (
@@ -3099,6 +3026,8 @@ impl CheckoutView {
             text: on(text, self.planes.text),
             callgraph: on(callgraph, self.planes.callgraph),
             callgraph_published: self.published.graph_built && self.planes.callgraph,
+            records_published: self.published.records_held() && self.planes.callgraph,
+            callgraph_waits: false,
             callgraph_pending: self.callgraph_pending.len(),
             building: false,
             unparsed: self.unparsed.len(),

@@ -582,9 +582,9 @@ fn stored_todos_read(
         let Some(view) = checkout.view() else {
             return Ok((StoredTodos::Pending, true));
         };
-        // Records come with the call graph's build, and a rescan can find
+        // Records come with the first call graph's build, and a rescan can find
         // changes the view does not have yet.
-        if !view.status().callgraph_published || view.rescanning() {
+        if !view.status().records_published || view.rescanning() {
             return Ok((StoredTodos::Pending, true));
         }
         let mut positions = Vec::new();

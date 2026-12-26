@@ -47,10 +47,6 @@
     "lines": 6071,
     "reason": "Split backup storage and recovery pending; AFT crate split lane."
   },
-  "crates/aft-index/src/data_layer/checkout.rs": {
-    "lines": 5008,
-    "reason": "Split checkout lifecycle and storage pending; AFT crate split lane."
-  },
   "crates/aft-parse/src/callgraph_store/mod.rs": {
     "lines": 5094,
     "reason": "Split callgraph storage operations pending; AFT crate split lane."

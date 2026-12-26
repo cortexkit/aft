@@ -1043,6 +1043,9 @@ fn report_from(
     // waiting answers, so it is ready, with the edits counted.
     let callgraph = if !status.planes.callgraph {
         PlaneReport::of(OFF)
+    } else if status.callgraph_waits {
+        // As above: nothing is being built, and whoever asks for it gets it.
+        ready()
     } else if !status.callgraph_published {
         unpublished()
     } else if let Some(failure) = compare_failure {
@@ -2201,6 +2204,8 @@ pub(crate) mod tests {
                 }
             },
             callgraph_published,
+            records_published: callgraph_published,
+            callgraph_waits: false,
             callgraph_pending,
             building,
             unparsed: 1,

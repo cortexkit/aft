@@ -179,6 +179,7 @@ impl Checkout {
             return CheckoutStatus {
                 building,
                 failed,
+                callgraph_waits: !building && !failed && self.graph_waits_for_reader(view),
                 ..view.status()
             };
         }
@@ -196,6 +197,8 @@ impl Checkout {
             text: plane(self.planes.text),
             callgraph: plane(self.planes.callgraph),
             callgraph_published: false,
+            records_published: false,
+            callgraph_waits: false,
             planes: self.planes,
             callgraph_pending: 0,
             building,
