@@ -2653,6 +2653,7 @@ pub fn validate_written_files(
 pub struct WriteConfig<'a> {
     session: &'a Config,
     target_formatting: bool,
+    language_link: Option<&'a Path>,
 }
 
 impl<'a> WriteConfig<'a> {
@@ -2660,7 +2661,16 @@ impl<'a> WriteConfig<'a> {
         Self {
             session,
             target_formatting: true,
+            language_link: None,
         }
+    }
+
+    /// Take the language from the name of `link`, which leads to the written
+    /// file. For a file whose own name tells none, such as `store/3f2a` behind
+    /// `app.ts`.
+    pub fn with_language_of(mut self, link: Option<&'a Path>) -> Self {
+        self.language_link = link;
+        self
     }
 }
 
@@ -2669,6 +2679,7 @@ impl<'a> From<&'a Config> for WriteConfig<'a> {
         Self {
             session,
             target_formatting: false,
+            language_link: None,
         }
     }
 }
@@ -2852,6 +2863,7 @@ fn write_format_validate_impl(
     after_syntax: Option<&dyn Fn()>,
     moved_from: Option<&Path>,
 ) -> Result<WriteResult, AftError> {
+    let language_path = config.language_link.unwrap_or(path);
     // A file this call creates has no prior content: it cannot be rolled back
     // to anything, so an invalid result is kept and reported through
     // `syntax_error_line` instead. With `syntax_checked_by_caller`, the file
@@ -2874,7 +2886,7 @@ fn write_format_validate_impl(
     // and invalid syntax is reported without rollback.
     let mut was_syntax_valid = pre_write_content
         .as_deref()
-        .and_then(|source| check_edited_source_syntax(path, source).valid);
+        .and_then(|source| check_edited_source_syntax(language_path, source).valid);
     #[cfg(all(test, unix))]
     swift::rollback_diagnostics::record(
         path,
@@ -2904,6 +2916,7 @@ fn write_format_validate_impl(
     let written = format::WrittenFile {
         bytes: content.as_bytes(),
         lock_held: after_syntax.is_some(),
+        language_link: config.language_link,
     };
     let format::FormatOutcome {
         formatted,
@@ -2940,17 +2953,17 @@ fn write_format_validate_impl(
         .filter(|_| !syntax_checked_by_caller)
         .and_then(|source| {
             if !existed {
-                let check = check_created_file_syntax(tool_policy, path, source);
+                let check = check_created_file_syntax(tool_policy, language_path, source);
                 syntax_error_line = check.first_error_line;
                 syntax_skipped_reason = check.skipped_reason;
                 return check.valid;
             }
-            let check = check_edited_source_syntax(path, source);
+            let check = check_edited_source_syntax(language_path, source);
             syntax_skipped_reason = check.skipped_reason;
             let syntax_valid = check.valid;
             #[cfg(all(test, unix))]
             swift::rollback_diagnostics::record(path, "edited tree-sitter validity", syntax_valid);
-            if bash::applies(path) {
+            if bash::applies(language_path) {
                 bash::confirm_if_needed(
                     tool_policy,
                     source,
@@ -2961,7 +2974,7 @@ fn write_format_validate_impl(
             } else {
                 swift::confirm_if_needed(
                     tool_policy,
-                    path,
+                    language_path,
                     source,
                     pre_write_content.as_deref(),
                     &mut was_syntax_valid,
@@ -3031,7 +3044,7 @@ fn write_format_validate_impl(
     let (validation_errors, validate_skipped_reason) = if validate_requested {
         notify_full_validation_start();
         let _phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Validate);
-        format::validate_full(tool_policy, path, config)
+        format::validate_full(tool_policy, language_path, config)
     } else {
         (Vec::new(), None)
     };
@@ -3061,7 +3074,7 @@ fn write_format_validate_impl(
     Ok(WriteResult {
         markdown_table_advisory: final_text
             .as_ref()
-            .and_then(|observed| markdown_table_advisory(path, &observed.text)),
+            .and_then(|observed| markdown_table_advisory(language_path, &observed.text)),
         syntax_valid,
         syntax_skipped_reason,
         syntax_error_line,

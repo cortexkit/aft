@@ -18,6 +18,9 @@ pub struct WrittenFile<'a> {
     /// The caller still holds the file's write lock, so taking it again to
     /// install the result would deadlock.
     pub lock_held: bool,
+    /// A link to the file, if only the link's name tells the language, for
+    /// example `app.ts` that leads to `store/3f2a`.
+    pub language_link: Option<&'a Path>,
 }
 
 /// What formatting a saved file did.

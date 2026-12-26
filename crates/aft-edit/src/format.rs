@@ -1854,7 +1854,16 @@ fn auto_format_with(
         return FormatOutcome::skipped("no_formatter_configured");
     }
 
-    let lang = match detect_language(path) {
+    // Formatters tell the language by the file's name, but look for settings
+    // and ignore rules from its folder. So only the name comes from the link:
+    // settings beside the link are not meant for the file.
+    let named_like_link = written
+        .language_link
+        .and_then(Path::file_name)
+        .map(|name| path.with_file_name(name));
+    let named = named_like_link.as_deref().unwrap_or(path);
+
+    let lang = match detect_language(named) {
         Some(l) => l,
         None => {
             log::debug!("format: {} (skipped: unsupported_language)", path.display());
@@ -1866,7 +1875,7 @@ fn auto_format_with(
         return FormatOutcome::skipped("unsupported_language");
     }
 
-    let candidates = formatter_candidates(lang, inputs.overrides, inputs.search, path);
+    let candidates = formatter_candidates(lang, inputs.overrides, inputs.search, named);
     let (formatter_tool, cmd, args) =
         match resolve_tool_candidates(candidates, inputs.local_bin_root) {
             ToolDetection::Found {
@@ -1926,7 +1935,7 @@ fn auto_format_with(
         tool: &formatter_tool,
         command: &cmd,
         args: &args,
-        path,
+        path: named,
         working_dir: inputs.working_dir,
         timeout_secs: inputs.timeout_secs,
     };
@@ -3620,6 +3629,7 @@ mod tests {
         let written = WrittenFile {
             bytes: &bytes,
             lock_held: false,
+            language_link: None,
         };
         auto_format(
             &crate::edit::test_launcher::Unconfined,
