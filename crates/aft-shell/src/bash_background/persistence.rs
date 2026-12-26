@@ -401,6 +401,8 @@ pub struct PersistedCompletionPreview {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct RemoteCaptureNotes {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) staged_changes: bool,
     #[serde(rename = "copy_warning", default, skip_serializing_if = "is_false")]
     pub(super) active: bool,
     #[serde(

@@ -1,6 +1,116 @@
 use super::*;
 use crate::bash_background::{BashShell, HardKill, TaskSlot};
 
+const STAGED_NOTE: &str = "Note: the build server got your working files, not Git's staging area. Run checks of staged changes on this computer.";
+
+#[tokio::test]
+async fn staged_capture_reaches_a_submitted_job() {
+    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        Script::GatedAcceptanceThenExit,
+        &["exec-remote/v1", PROGRESS_CAPABILITY],
+        1,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().real_path().unwrap();
+    git_fixture(&root);
+    fs::write(root.join("tracked.txt"), "staged").unwrap();
+    hermetic_git(&root, &["add", "tracked.txt"]);
+    let registry = registry();
+    let job = start_runon_retry(&registry, &root, daemon.connection.clone());
+    daemon.wait_for_requests("exec.run", 1).await;
+    let task = registry.task(&job).unwrap();
+    let answer = wait_for("staged probe must finish", || {
+        task.staged_probe.lock().unwrap().as_ref()?.try_recv().ok()
+    })
+    .await;
+    assert!(answer);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender.send(answer).unwrap();
+    *task.staged_probe.lock().unwrap() = Some(receiver);
+    daemon.acceptance_gate.notify_one();
+    let done = terminal(&registry, &job).await;
+    assert_eq!(done.exit_code, Some(0));
+    let note =
+        completion_preview::rendered_execution_note(&task.state.lock().unwrap().metadata).unwrap();
+    assert_eq!(
+        note.lines().filter(|line| *line == STAGED_NOTE).count(),
+        1,
+        "{note}"
+    );
+}
+
+#[test]
+fn staged_capture_git_reports_only_the_copied_checkout_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let probe = |path: &Path| {
+        snapshot_paths::staged_changes(
+            path,
+            Path::new("git"),
+            Instant::now() + Duration::from_secs(2),
+        )
+    };
+    assert!(!probe(root));
+    git_fixture(root);
+    fs::write(root.join("tracked.txt"), "unstaged").unwrap();
+    fs::write(root.join("new.txt"), "untracked").unwrap();
+    assert!(!probe(root));
+    hermetic_git(root, &["add", "tracked.txt"]);
+    assert!(probe(root));
+    assert!(!snapshot_paths::staged_changes(
+        root,
+        &root.join("missing-git"),
+        Instant::now() + Duration::from_secs(2)
+    ));
+    assert!(!snapshot_paths::staged_changes(
+        root,
+        Path::new("git"),
+        Instant::now()
+    ));
+}
+
+#[test]
+fn staged_capture_note_survives_disk_replay_and_does_not_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task_id, paths) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+    let task = registry.task(&task_id).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender.send(true).unwrap();
+    *task.staged_probe.lock().unwrap() = Some(receiver);
+    let mut sink = TaskSink::new(&registry, task).unwrap();
+    sink.accepted(&Accepted::new(id(), 1)).unwrap();
+    let metadata = read_task(&paths.json).unwrap();
+    let note = completion_preview::rendered_execution_note(&metadata).unwrap();
+    assert_eq!(
+        note.lines().filter(|line| *line == STAGED_NOTE).count(),
+        1,
+        "{note}"
+    );
+    let mut local = metadata;
+    local.local_fallback_started = true;
+    assert!(!completion_preview::rendered_execution_note(&local)
+        .unwrap_or_default()
+        .contains(STAGED_NOTE));
+}
+
+#[test]
+fn staged_capture_unfinished_probe_does_not_delay_acceptance() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task_id, paths) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+    let task = registry.task(&task_id).unwrap();
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    *task.staged_probe.lock().unwrap() = Some(receiver);
+    let mut sink = TaskSink::new(&registry, task).unwrap();
+    sink.accepted(&Accepted::new(id(), 1)).unwrap();
+    let metadata = read_task(&paths.json).unwrap();
+    assert!(!completion_preview::rendered_execution_note(&metadata)
+        .unwrap_or_default()
+        .contains(STAGED_NOTE));
+}
+
 #[tokio::test]
 async fn runon_capture_hides_copy_warning_when_queue_expires_before_acceptance() {
     assert_no_copy_warning_for_refusal(

@@ -31,6 +31,10 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn worktree(&self) -> &Path {
+        &self.worktree
+    }
+
     pub(super) fn resolve(session_root: &Path, cwd: &Path) -> Result<Self, Error> {
         let session_root = DirectoryKind::ProjectFolder.canonicalize(session_root)?;
         let session_worktree =

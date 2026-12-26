@@ -10,6 +10,35 @@ fn git_folder(checkout: &Path) -> std::borrow::Cow<'_, Path> {
     std::borrow::Cow::Borrowed(checkout)
 }
 
+pub(super) fn staged_changes(checkout: &Path, git: &Path, deadline: Instant) -> bool {
+    if Instant::now() >= deadline || !checkout.join(".git").exists() {
+        return false;
+    }
+    let mut builder = crate::effective_path::new_command(git);
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            builder.env_remove(name);
+        }
+    }
+    let mut command = builder.env("GIT_OPTIONAL_LOCKS", "0").build();
+    command
+        .current_dir(git_folder(checkout))
+        .args(["diff", "--cached", "--quiet"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    crate::format::isolate_in_process_group(&mut command);
+    let Ok(child) = command.spawn_locked() else {
+        return false;
+    };
+    crate::format::wait_with_deadline(child, "git", deadline, || false)
+        .is_ok_and(|output| output.status.code() == Some(1) && output.stderr.is_empty())
+}
+
 /// Match the runner's tracked/non-ignored snapshot, including new output paths.
 /// Git's normal check-ignore behavior preserves tracked files even if ignored.
 pub(super) fn runon_snapshot_write_target(checkout: &Path, path: &Path, deadline: Instant) -> bool {
