@@ -163,6 +163,7 @@ fn supervise(
     let payload = spawn::payload(
         &profile,
         command_line,
+        false,
         true,
         None,
         cwd,

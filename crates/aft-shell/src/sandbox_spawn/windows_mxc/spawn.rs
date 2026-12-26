@@ -74,6 +74,7 @@ fn launch(
     let executable = crate::windows_path::normalize_windows_path(
         &crate::effective_path::which_installed(shell.binary().as_ref())?,
     );
+    let first_program = is_store_program(&executable);
     let mut profile = profile.clone();
     prepare_temp(&mut profile, paths)?;
     let script_path =
@@ -124,7 +125,14 @@ fn launch(
         WindowsShell::Cmd => {
             format!("@echo off\r\nsetlocal DisableDelayedExpansion\r\n{command}\r\n")
         }
-        WindowsShell::Pwsh => crate::windows_shell::powershell_payload(command, None),
+        WindowsShell::Pwsh => {
+            let script = crate::windows_shell::powershell_payload(command, None);
+            if first_program {
+                format!("{RESTORE_TEMP}{script}")
+            } else {
+                script
+            }
+        }
         _ => command.to_owned(),
     };
     std::fs::OpenOptions::new()
@@ -164,6 +172,7 @@ fn launch(
     let payload = payload(
         &profile,
         command_line,
+        first_program,
         capture_pipes,
         bash_start_marker.as_deref(),
         workdir,
@@ -185,6 +194,20 @@ fn launch(
         Some((job, _)) => start_suspended_in_job(aft, payload, job, priority, output)?,
         None => start(aft, &payload, priority, output)?,
     })
+}
+
+/// Windows gives the sandbox's first program its own `TEMP` and `TMP`. The task
+/// child restores them for every shell that it starts; a shell that is the first
+/// program does it itself.
+const RESTORE_TEMP: &str = "$env:TEMP = $env:TMP = $env:TMPDIR; ";
+
+/// Whether Windows installed `program` as a Store-style package. From inside a
+/// sandbox no program can start one ("Access is denied"), so it has to be the
+/// sandbox's first program instead of a child of AFT's launcher there.
+fn is_store_program(program: &Path) -> bool {
+    program
+        .components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps"))
 }
 
 fn bash_start_marker() -> io::Result<String> {
@@ -271,6 +294,7 @@ pub(super) fn environment(
 pub(super) fn payload(
     profile: &SandboxProfile,
     command_line: String,
+    first_program: bool,
     capture_pipes: bool,
     bash_start_marker: Option<&str>,
     workdir: &Path,
@@ -296,6 +320,7 @@ pub(super) fn payload(
     let mut payload = json!({
         "profile": serde_json::to_value(profile)?,
         "command_line": command_line,
+        "first_program": first_program,
         "capture_pipes": capture_pipes,
         "cwd": crate::windows_path::normalize_windows_path(&workdir.canonicalize()?),
         "environment": environment,
@@ -503,4 +528,21 @@ fn windows_mxc_git_bash_marks_before_sourcing_the_script() {
         run(Some("/c/Windows/System32/OpenSSH")),
         format!("/c/Windows/System32/OpenSSH:{ordinary}")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_program_is_recognised_by_its_folder() {
+        let store = r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.1.0_arm64__8wekyb3d8bbwe\pwsh.exe";
+        assert!(is_store_program(Path::new(store)));
+        for ordinary in [
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\WindowsApps.old\pwsh.exe",
+        ] {
+            assert!(!is_store_program(Path::new(ordinary)), "{ordinary}");
+        }
+    }
 }
