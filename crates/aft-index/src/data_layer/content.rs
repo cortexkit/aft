@@ -76,8 +76,10 @@ pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v15-callback-ownership+reco
 /// another version is built again from the records, which stay as they are:
 /// text and meaning are not touched. 2 stores the rows of the methods a file
 /// declares, and in place of the methods an unknown receiver keeps alive
-/// their name.
-const RESOLUTION_VERSION: u32 = 2;
+/// their name. 3 binds a JavaScript or TypeScript import to the file the
+/// module resolver prefers when several files share its stem, such as
+/// `user.service.ts` over `user.service.js`.
+const RESOLUTION_VERSION: u32 = 3;
 
 /// The language of a resolver configuration file the call graph reads raw,
 /// or the start of it. A configuration record also holds the TODO markers

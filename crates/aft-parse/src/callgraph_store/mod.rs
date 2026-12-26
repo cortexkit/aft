@@ -4141,7 +4141,12 @@ pub fn note_module_parents(parents: &mut ModuleParents, file: &str, index: &DbFi
 }
 
 impl DbFileIndex {
-    fn from_extract(project_root: &Path, extract: &FileExtract, facts: &FactPaths<'_>) -> Self {
+    fn from_extract(
+        project_root: &Path,
+        extract: &FileExtract,
+        module_bindings: &HashMap<String, ModuleBinding>,
+        facts: &FactPaths<'_>,
+    ) -> Self {
         let module_memo = callgraph::ModuleResolutionMemo::default();
         let mut node_by_scoped = HashMap::new();
         let mut node_by_bare = HashMap::new();
@@ -4215,6 +4220,10 @@ impl DbFileIndex {
                             |file| facts.is_file(&project_root.join(file)),
                         )
                     })
+            } else if module_binding::resolver_selects_target(extract.lang) {
+                module_bindings
+                    .get(module_path)
+                    .and_then(|binding| binding.target.clone())
             } else {
                 module_target_from_dependencies(project_root, &raw_ref.dependencies, facts)
             };
@@ -4399,21 +4408,6 @@ fn parse_reexport_names(statement: &str) -> HashMap<String, String> {
     }
     names
 }
-}
-
-fn module_dependencies(
-    project_root: &Path,
-    abs_path: &Path,
-    module_path: &str,
-    facts: &FactPaths<'_>,
-) -> BTreeSet<String> {
-    module_dependencies_with_memo(
-        project_root,
-        abs_path,
-        module_path,
-        &callgraph::ModuleResolutionMemo::default(),
-        facts,
-    )
 }
 
 fn module_dependencies_with_memo(
@@ -4660,6 +4654,8 @@ fn import_kind_label(kind: ImportKind) -> &'static str {
 
 mod language;
 pub use language::lang_from_label;
+mod module_binding;
+use module_binding::ModuleBinding;
 
 pub fn normalize_file_path(project_root: &Path, path: &Path) -> Result<PathBuf> {
     let full_path = if path.is_relative() {

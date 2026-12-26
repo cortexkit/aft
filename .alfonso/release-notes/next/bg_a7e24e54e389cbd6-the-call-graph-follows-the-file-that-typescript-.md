@@ -1,0 +1,1 @@
+- Callers, `impact` and traces now follow an import to `user.service.ts` when a `user.service.js` lies beside it, as TypeScript does. Before, they went to the `.js` file.
