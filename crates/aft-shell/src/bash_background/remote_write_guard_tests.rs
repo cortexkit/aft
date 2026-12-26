@@ -520,7 +520,8 @@ fn runon_write_takes_no_file_for_new_without_an_answer_from_git() {
 }
 
 /// The reply names the new file once, although the build server also lists it
-/// among the files that changed there.
+/// among the files that changed there. Without that list nothing says that the
+/// command wrote the file, for example when a copy failed.
 #[test]
 fn runon_report_names_a_new_file_that_stayed_on_the_server() {
     let dir = tempfile::tempdir().unwrap();
@@ -533,8 +534,17 @@ fn runon_report_names_a_new_file_that_stayed_on_the_server() {
         path: "../test.log".into(),
         checkout_path: "test.log".into(),
     }];
-    let mut terminal = TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 1, 0, 0);
+    let mut terminal = TerminalRecord::new(id(), Outcome::Exit { code: 1 }, 1, 0, 0);
     terminal.ran = Some(Ran::Remote);
+    for changes in [None, Some(vec![]), Some(vec!["other.log".to_string()])] {
+        let mut terminal = terminal.clone();
+        terminal.workspace_changes = changes;
+        let mut metadata = metadata.clone();
+        metadata.remote.as_mut().unwrap().terminal = Some(terminal);
+        let report = remote_report(&metadata).unwrap_or_default();
+        assert!(!report.contains("test.log"), "{report}");
+    }
+    let remote = metadata.remote.as_mut().unwrap();
     remote.terminal = Some(terminal.with_workspace_changes(vec!["test.log".into()]));
     let report = remote_report(&metadata).unwrap();
     let line = "../test.log was written on the build server only. Name it in return_paths if you need it here.";

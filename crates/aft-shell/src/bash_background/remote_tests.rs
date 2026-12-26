@@ -7249,16 +7249,16 @@ fn copied_back_files_leave_the_changed_list_on_linux_and_windows_runners() {
     terminal.workspace_changes = Some(vec!["dist/hello.txt".into(), "other.txt".into()]);
     let mut remote: RemoteTask = serde_json::from_value(serde_json::json!({
         "harness": "broca", "session": "session", "stdout_len": 0,
-        "stderr_len": 0, "cancel_requested": false,
+        "stderr_len": 0, "cancel_requested": false, "accepted": true,
     }))
     .unwrap();
-    remote.accepted = true;
     remote.terminal = Some(terminal);
     remote.return_paths = vec!["dist/hello.txt".into()];
     remote.returned_files = Some(vec![ReturnedPath {
         path: "dist/hello.txt".into(),
         checkout_path: Some("dist/hello.txt".into()),
         outcome: ReturnOutcome::returned(5),
+        beside: None,
     }]);
     let mut metadata = PersistedTask::starting(
         "task".into(),

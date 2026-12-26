@@ -113,10 +113,18 @@ pub(crate) fn remote_report(metadata: &PersistedTask) -> Option<String> {
         // checkout. Do not list a copied-back file as left on the server.
         let mut copied_back: Vec<&str> = returned
             .iter()
-            .filter(|entry| matches!(entry.outcome, ReturnOutcome::Returned { .. }))
+            .filter(|entry| {
+                matches!(entry.outcome, ReturnOutcome::Returned { .. }) || entry.beside.is_some()
+            })
             .filter_map(|entry| entry.checkout_path.as_deref())
             .collect();
+        let changes = terminal.workspace_changes.as_deref().unwrap_or_default();
         for file in &remote.capture_notes.new_files {
+            // The names come from the command before it ran. Only the server's
+            // list of changes says that the file was really written.
+            if !changes.contains(&file.checkout_path) {
+                continue;
+            }
             // This line already says that the file stayed on the server.
             copied_back.push(&file.checkout_path);
             reports.push(format!(

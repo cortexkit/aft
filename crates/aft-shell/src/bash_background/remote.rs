@@ -1069,7 +1069,7 @@ impl TaskSink {
     }
 
     pub(crate) fn new(registry: &BgTaskRegistry, task: Arc<BgTask>) -> io::Result<Self> {
-        let (remote, workdir, project_root) = {
+        let (remote, workdir, project_root, started_at_ms) = {
             let state = task
                 .state
                 .lock()
@@ -1082,6 +1082,7 @@ impl TaskSink {
                     .ok_or_else(|| io::Error::other("remote record absent"))?,
                 state.metadata.workdir.clone(),
                 state.metadata.project_root.clone(),
+                state.metadata.started_at,
             )
         };
         // Staged bytes do not survive a restart: remove the files an earlier
@@ -1103,8 +1104,10 @@ impl TaskSink {
                     .clone(),
                 &task.task_id,
             )?;
-            let submitted = remote.capture_notes.return_files_submitted.clone();
-            Some(receiver.keep_local_edits(registry.local_edits(&task, submitted)))
+            Some(receiver.keep_local_edits(super::local_edits::LocalEdits {
+                submitted: remote.capture_notes.return_files_submitted.clone(),
+                started_at_ms,
+            }))
         } else {
             None
         };
@@ -1797,8 +1800,9 @@ impl OutputSink for TaskSink {
 
 impl TaskSink {
     /// Place the job's returned files, now that its end is known, and report
-    /// each requested path. A command that was stopped or ran out of time can
-    /// leave half a file, so that one never replaces a file that exists here.
+    /// each requested path. A command that was stopped, crashed or ran out of
+    /// time can leave half a file, so that one never replaces a file that
+    /// exists here.
     fn settle_returns(
         &mut self,
         record: &TerminalRecord,
@@ -1809,8 +1813,9 @@ impl TaskSink {
             // A job that ran but sent no manifest returned nothing.
             return Some(returns.without_manifest());
         };
-        let ended_by_itself =
-            matches!(verdict, Verdict::Exited { .. }) && record.oom_kill().is_none();
+        let ended_by_itself = matches!(verdict, Verdict::Exited { .. })
+            && record.oom_kill().is_none()
+            && !windows_crash(&record.outcome);
         if !ended_by_itself {
             returns.keep_existing_files();
         }
@@ -1878,6 +1883,15 @@ impl TaskSink {
         }
         result
     }
+}
+
+/// Whether Windows ended the process because of an error, such as an access
+/// violation (`0xc0000005`). Windows reports that as an exit code, namely an
+/// `NTSTATUS` value of the severity "error", whose first hexadecimal digit is
+/// `c`. A program's own codes, also negative ones like `-1` (`0xffffffff`),
+/// don't start with it.
+fn windows_crash(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::WindowsExit { code } if code >> 28 == 0xc)
 }
 
 fn save_retry_request(task: &BgTask, request: &RunRequest) -> Result<String, String> {

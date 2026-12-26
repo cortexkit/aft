@@ -8737,10 +8737,10 @@ mod grant_path_tests {
         );
     }
 
-    /// A returned file replaces the edit made to it while the job ran. The
-    /// completion says so, and undo in the same session brings the edit back.
+    /// An edit made while the job ran stays. The returned file goes beside it,
+    /// and the completion names it.
     #[tokio::test]
-    async fn background_runon_return_over_a_local_edit_is_undoable_in_the_session() {
+    async fn background_runon_return_keeps_a_local_edit_and_goes_beside_it() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
         let (daemon, dir, root, executor, ctx) = capture_fixture_with_claims(
             Script::GatedReturnVector("failed-missing"),
@@ -8779,19 +8779,18 @@ mod grant_path_tests {
             .expect("the task's completion must reach the caller");
         assert!(
             completion.output_preview.contains(
-                "dist/hello.txt: returned (5 bytes), replacing a newer local version; undo restores that version\n"
+                "dist/hello.txt: returned (5 bytes) as dist/hello.txt.returned-00000001; the local file changed after the job's copy was taken, so it was kept\n"
             ),
             "{}",
             completion.output_preview
         );
-        assert_eq!(std::fs::read(&hello).unwrap(), b"hello");
-        ctx.backup()
-            .lock()
-            .restore_last_operation("deadline-session")
-            .unwrap();
         assert_eq!(
             std::fs::read_to_string(&hello).unwrap(),
             "edited while the job ran"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("dist/hello.txt.returned-00000001")).unwrap(),
+            b"hello"
         );
     }
 
