@@ -1442,6 +1442,7 @@ fn runner_notices_account_retries_get_unique_ids_after_the_saved_generation_satu
 
 #[test]
 fn runner_notices_renews_a_wire_expired_send_but_never_a_superseded_send() {
+    let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
     for (index, state) in ["expired", "superseded"].into_iter().enumerate() {
         for (mode, following) in [false, true].into_iter().enumerate() {
             let task = Completion::new(&format!("bash-00000000003{index:03x}{mode:02x}"), 0);
