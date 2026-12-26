@@ -1,2 +1,3 @@
 - Patches now refuse to write through links whose targets are missing, instead of creating a file that undo cannot remove.
 - Adding two blocks at the end of a file in one edit no longer inserts an extra blank line when the file has no final newline.
+- Purging by a file link now removes saved copies of both the link and its target, even if the target file has been deleted. Purging by the target itself leaves other links' saved copies alone.

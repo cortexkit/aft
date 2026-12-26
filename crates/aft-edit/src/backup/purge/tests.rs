@@ -90,9 +90,9 @@ fn final_directory_symlink_purge_selects_only_the_link_entry() {
     live.lock().snapshot(S1, &target_file, "edit").unwrap();
     live.lock().snapshot(S1, &link, "delete").unwrap();
 
-    let selected = session_path_keys(&live, S1, &link, |_| Some(Arc::clone(&fx.db)));
-    assert_eq!(selected, vec![backup_key_for_path(&link)]);
     let target = PurgeTarget::new(&link);
+    let selected = session_path_keys(&live, S1, &target, |_| Some(Arc::clone(&fx.db)));
+    assert_eq!(selected, vec![backup_key_for_path(&link)]);
     assert_eq!(
         target.classify(&link.join("secret.txt"), false),
         SavedPathMatch::Unrelated
@@ -455,7 +455,7 @@ fn session_path_purge_removes_only_the_calling_sessions_stacks() {
     edit(&mut live.lock(), S1, &nearby, "o1");
     edit(&mut live.lock(), S2, &secret, "token=3");
 
-    let report = purge_session_path(&live, S1, &secret, |_| None).unwrap();
+    let report = purge_session_path(&live, S1, &PurgeTarget::new(&secret), |_| None).unwrap();
 
     assert!(report.is_complete(), "{:?}", report.failures);
     assert_eq!(report.removed.stacks, 1);
@@ -496,7 +496,8 @@ fn session_path_purge_of_a_store_without_storage_forgets_memory_stacks() {
     edit(&mut live.lock(), S1, &outside, "y1");
     edit(&mut live.lock(), S2, &inside, "x2");
 
-    let report = purge_session_path(&live, S1, &fx.project.path().join("a"), |_| None).unwrap();
+    let target = PurgeTarget::new(&fx.project.path().join("a"));
+    let report = purge_session_path(&live, S1, &target, |_| None).unwrap();
 
     assert_eq!(report.removed.stacks, 1);
     assert_eq!(report.removed.entries, 1);

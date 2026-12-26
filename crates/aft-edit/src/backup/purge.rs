@@ -133,17 +133,17 @@ pub enum SavedPathMatch {
 ///
 /// A location resolves every parent directory through symlinks but keeps the
 /// final component as written: a symlink is its own entry, distinct from the
-/// file it points at, so purging the link never purges its target's copies.
+/// file it points at. `aft_safety` can also select the file the link leads to.
 #[derive(Debug, Clone)]
 pub struct PurgeTarget {
     /// The path as the caller gave it.
     given: PathBuf,
     /// The path's location: parents resolved, final component kept.
     location: PathBuf,
-    /// A final symlink is only the link entry, just as it is for undo and
-    /// checkpoint restore. Saved copies of its target or of paths beneath
-    /// the link require a separate purge naming their own location.
+    /// A final symlink selects entries, not a subtree.
     entry_only: bool,
+    /// The separately authorized file reached through a final symlink, if any.
+    linked_file: Option<PathBuf>,
     /// For an existing non-directory, its file name. A saved path with any
     /// other final name can be neither the purged file nor under it.
     existing_file_name: Option<std::ffi::OsString>,
@@ -165,8 +165,16 @@ impl PurgeTarget {
             given: path.to_path_buf(),
             location,
             entry_only,
+            linked_file: None,
             existing_file_name,
         }
+    }
+
+    /// Include the saved copies of a file reached through this link. Its exact
+    /// location is matched, even if the file no longer exists.
+    pub fn with_linked_file(mut self, file: &Path) -> Self {
+        self.linked_file = Some(canonicalize_key(file));
+        self
     }
 
     /// How `saved` relates to this target. `recorded_resolved` is true for
@@ -183,11 +191,18 @@ impl PurgeTarget {
     /// because that parent may have been a symlink to anywhere.
     pub fn classify(&self, saved: &Path, recorded_resolved: bool) -> SavedPathMatch {
         if self.entry_only {
-            return if saved == self.given
-                || saved == self.location
-                || (!recorded_resolved && canonicalize_key(saved) == self.location)
-            {
+            let file = self.linked_file.as_deref();
+            let matches =
+                |path: &Path| path == self.given || path == self.location || Some(path) == file;
+            return if matches(saved) || (!recorded_resolved && matches(&canonicalize_key(saved))) {
                 SavedPathMatch::Selected
+            } else if !recorded_resolved
+                && file.is_some_and(|file| file.file_name() == saved.file_name())
+                && !saved
+                    .parent()
+                    .is_some_and(|parent| std::fs::canonicalize(parent).is_ok())
+            {
+                SavedPathMatch::Unknown
             } else {
                 SavedPathMatch::Unrelated
             };
@@ -344,18 +359,19 @@ pub fn purge_backups(
     db: Option<Arc<DbMutex>>,
     live_stores: &[LiveStore<'_>],
 ) -> PurgeReport {
-    purge_backups_inner(request, db, live_stores, true, true)
+    let path_filter = request.path.as_deref().map(PurgeTarget::new);
+    purge_backups_inner(request, db, live_stores, path_filter.as_ref(), true, true)
 }
 
 fn purge_backups_inner(
     request: &PurgeRequest,
     db: Option<Arc<DbMutex>>,
     live_stores: &[LiveStore<'_>],
+    path_filter: Option<&PurgeTarget>,
     include_agent: bool,
     operator: bool,
 ) -> PurgeReport {
     let storage_dir = request.storage_dir.as_path();
-    let path_filter = request.path.as_deref().map(PurgeTarget::new);
     let mut report = PurgeReport {
         dry_run: request.dry_run,
         storage_dir: storage_dir.display().to_string(),
@@ -442,13 +458,7 @@ fn purge_backups_inner(
 
         let gated_agent = session.filter(|_| operator && is_agent && !request.dry_run);
         let collect = |examined: &mut PurgeExamined| {
-            collect_candidates(
-                &working,
-                &namespace_stores,
-                session,
-                path_filter.as_ref(),
-                examined,
-            )
+            collect_candidates(&working, &namespace_stores, session, path_filter, examined)
         };
         let skipped = report.examined.skipped;
         let discover_first = gated_agent.is_some() && path_filter.is_some();
@@ -780,7 +790,7 @@ pub fn purge_as_owner(
     Ok(purge_backups(&request, db, live_stores))
 }
 
-/// Remove one session's undo stacks at or under `path`, for the agent-facing
+/// Remove one session's undo stacks selected by `target`, for the agent-facing
 /// `aft_safety` purge op.
 ///
 /// Only `session` is matched, in every harness namespace of the store's
@@ -792,7 +802,7 @@ pub fn purge_as_owner(
 pub fn purge_session_path(
     store: &parking_lot::Mutex<BackupStore>,
     session: &str,
-    path: &Path,
+    target: &PurgeTarget,
     resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Result<PurgeReport, String> {
     let resolved =
@@ -806,10 +816,10 @@ pub fn purge_session_path(
         )
     };
     let Some(storage_dir) = storage_dir else {
-        return Ok(purge_session_path_in_memory(store, session, path));
+        return Ok(purge_session_path_in_memory(store, session, target));
     };
     let request = PurgeRequest {
-        path: Some(path.to_path_buf()),
+        path: Some(target.given.clone()),
         session: Some(session.to_string()),
         harness: resolved.as_ref().map(|ns| ns.segment.clone()),
         dry_run: false,
@@ -821,6 +831,7 @@ pub fn purge_session_path(
         &request,
         db,
         &[store],
+        Some(target),
         resolved
             .as_ref()
             .is_some_and(|ns| ns.segment == super::namespace::AGENT_SEGMENT),
@@ -833,14 +844,13 @@ pub fn purge_session_path(
 fn purge_session_path_in_memory(
     store: &parking_lot::Mutex<BackupStore>,
     session: &str,
-    path: &Path,
+    target: &PurgeTarget,
 ) -> PurgeReport {
-    let target = PurgeTarget::new(path);
     let mut guard = store.lock();
     let keys = guard
         .in_memory_stack_keys()
         .into_iter()
-        .filter(|(owner, key)| owner == session && key_matches(key, Some(&target)))
+        .filter(|(owner, key)| owner == session && key_matches(key, Some(target)))
         .collect::<Vec<_>>();
     let mut removed = TotalsBuilder::default();
     let mut removed_paths = Vec::new();
@@ -872,14 +882,14 @@ fn purge_session_path_in_memory(
     }
 }
 
-/// The keys of one session's undo stacks at or under `path`: what
+/// The keys of one session's undo stacks selected by `target`: what
 /// [`purge_session_path`] would remove, found the same way and with the same
 /// database rules, without changing anything. Plugins ask permission for
 /// each of these before they run the purge.
 pub fn session_path_keys(
     store: &parking_lot::Mutex<BackupStore>,
     session: &str,
-    path: &Path,
+    target: &PurgeTarget,
     resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Vec<PathBuf> {
     let Ok(resolved) = super::namespace::selected_request_namespace(session) else {
@@ -893,13 +903,12 @@ pub fn session_path_keys(
             guard.db_pool.read().ok().and_then(|slot| slot.clone()),
         )
     };
-    let target = PurgeTarget::new(path);
     let Some(storage_dir) = storage_dir else {
         return store
             .lock()
             .in_memory_stack_keys()
             .into_iter()
-            .filter(|(owner, key)| owner == session && key_matches(key, Some(&target)))
+            .filter(|(owner, key)| owner == session && key_matches(key, Some(target)))
             .map(|(_, key)| key)
             .collect();
     };
@@ -927,7 +936,7 @@ pub fn session_path_keys(
             &working,
             &live_stores,
             Some(session),
-            Some(&target),
+            Some(target),
             &mut examined,
         );
         keys.extend(candidates.into_iter().map(|(_, key)| key));
