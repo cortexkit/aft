@@ -4,13 +4,13 @@
 A tag builds nothing. It publishes the files of a manual run of release.yml that
 built, signed and tested the same source. The run was usually made on a branch
 before its merge, so its commit differs from the tag's, but both hold the same
-files. Only the files in PUBLISHING_ONLY may differ. This script finds that run or
+files, apart from a few that no program or package contains. This script finds that run or
 says what is missing:
 
   - a manual run (workflow_dispatch) of release.yml in this repository, not in a
     fork, that finished with success;
   - its commit is the release's commit or an ancestor, with an equal Git tree
-    except for the files in PUBLISHING_ONLY;
+    except for the files in PUBLISHING_ONLY and the notes for the search gate;
   - it still has every file that publishing needs;
   - no second run meets all of this: nobody could say which one was tested;
   - its program reports the release's version.
@@ -41,6 +41,9 @@ PUBLISHING_ONLY = {
     "scripts/release-tested-run.py",
     "scripts/validate-packages.mjs",
 }
+# Every pull request has to add its note for the search gate here. Only that gate
+# reads them.
+SEARCH_GATE_NOTES = "benchmarks/aft-search/slice-descriptors/"
 
 
 class Refused(Exception):
@@ -87,8 +90,10 @@ def foreign(run: dict, repo: str) -> str | None:
 def same_source(tested: str, commit: str) -> bool:
     # Git refuses if this checkout lacks one of the commits.
     changed = git("diff", "--name-only", "--no-renames", "-z", f"{tested}^{{tree}}", f"{commit}^{{tree}}")
-    return (changed is not None and {name for name in changed.split("\0") if name} <= PUBLISHING_ONLY
-            and git("merge-base", "--is-ancestor", tested, commit) is not None)
+    if changed is None or git("merge-base", "--is-ancestor", tested, commit) is None:
+        return False
+    return all(name in PUBLISHING_ONLY or name.startswith(SEARCH_GATE_NOTES)
+               for name in changed.split("\0") if name)
 
 
 def unusable(run: dict, repo: str) -> str | None:

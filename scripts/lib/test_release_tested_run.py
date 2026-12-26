@@ -149,10 +149,11 @@ class TestedRunTests(unittest.TestCase):
     def test_a_fix_in_a_file_that_only_checks_publishing_needs_no_new_build(self) -> None:
         self.add_run(1)
         self.commit("scripts/validate-packages.mjs")
+        self.commit("benchmarks/aft-search/slice-descriptors/fix.json")
         fixed = self.commit("docs/governed-publication.md")
         self.assert_found(self.ask(fixed), 1, self.tested)
         # One other file beside them, or a renamed one, and the build is another.
-        for name in ("scripts/publish-crates.sh", "scripts/validate-packages.mjs.bak"):
+        for name in ("scripts/publish-crates.sh", "scripts/validate-packages.mjs.bak", "benchmarks/aft-search/slice-descriptors.json"):
             with self.subTest(name=name):
                 self.git("checkout", "-q", "--detach", fixed)
                 self.assert_refused(self.ask(self.commit(name)), "no manual run of release.yml was made")
