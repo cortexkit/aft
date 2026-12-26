@@ -1,6 +1,7 @@
 /**
  * Live reload of the plugin's own copy of the AFT config (`ctx.config`) when
- * `~/.config/cortexkit/aft.jsonc` or `<project>/.cortexkit/aft.jsonc` changes.
+ * `~/.config/cortexkit/aft.jsonc` or `<project>/.cortexkit/aft.jsonc` changes,
+ * or the legacy project file that is read while the shared one does not exist.
  * Shared by the OpenCode 1 plugin and the OpenCode 2 server entry. The engine
  * applies its own keys from the same files separately.
  */
@@ -11,6 +12,8 @@ import {
   formatConfigParseErrorMessage,
   type LiveConfigLoad,
   type LiveConfigReload,
+  projectConfigReadPaths,
+  projectConfigText,
   resolveCortexKitConfigPaths,
   startLiveConfigReload,
 } from "@cortexkit/aft-bridge";
@@ -38,11 +41,6 @@ export const OPENCODE_LIVE_CONFIG_KEYS = aftLiveConfigKeys<AftConfig>(
  * the reload then keeps the last valid config. (Loading at host startup keeps
  * the valid part of such a file instead.)
  */
-function projectTextOf(directory: string): string | null {
-  const { projectConfigPath } = resolveCortexKitConfigPaths(directory);
-  return getConfigLoadTexts().get(projectConfigPath) ?? null;
-}
-
 export function loadOpenCodeConfigForLiveReload(directory: string): LiveConfigLoad<AftConfig> {
   try {
     const config = loadAftConfig(directory);
@@ -57,12 +55,13 @@ export function loadOpenCodeConfigForLiveReload(directory: string): LiveConfigLo
         message: `AFT config at ${invalid.path} has an invalid setting: ${invalid.message}`,
       };
     }
+    const texts = Object.fromEntries(getConfigLoadTexts());
     return {
       ok: true,
       config,
       sources: [...getConfigLoadSources()],
-      projectText: projectTextOf(directory),
-      texts: Object.fromEntries(getConfigLoadTexts()),
+      projectText: projectConfigText(directory, texts),
+      texts,
     };
   } catch (err) {
     return { ok: false, message: err instanceof Error ? err.message : String(err) };
@@ -92,9 +91,10 @@ export function startOpenCodeLiveConfigReload(
   return startLiveConfigReload<AftConfig>({
     paths: [userConfigPath, projectConfigPath],
     projectPath: projectConfigPath,
+    projectReadPaths: projectConfigReadPaths(options.directory),
     load: () => loadOpenCodeConfigForLiveReload(options.directory),
     initialSources: options.initialSources,
-    initialProjectText: options.initialSourceTexts?.[projectConfigPath] ?? null,
+    initialProjectText: projectConfigText(options.directory, options.initialSourceTexts ?? {}),
     initialTexts: options.initialSourceTexts,
     securityKeys: aftLiveSecurityKeys(OPENCODE_LIVE_CONFIG_KEYS),
     keys: OPENCODE_LIVE_CONFIG_KEYS,
