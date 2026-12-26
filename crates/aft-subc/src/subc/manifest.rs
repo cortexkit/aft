@@ -170,6 +170,7 @@ fn strip_consumer_only_properties(schema: &mut Value) {
     let Some(object) = schema.as_object_mut() else {
         return;
     };
+    object.remove(super::tool_provider::description_parts::FIELD);
     let mut removed = Vec::new();
     if let Some(Value::Object(properties)) = object.get_mut("properties") {
         properties.retain(|name, property| {
@@ -218,9 +219,8 @@ fn tool_schema(name: &str) -> Value {
     schema
 }
 
-/// The generated description of `name`, with its references to other AFT
-/// tools as the OpenCode plugin spells them (`aft_zoom`). The tool catalog
-/// renders these for the exact tool set it serves.
+/// The flat generated description of `name`, for building a catalog entry
+/// before its final tool set is known.
 pub(super) fn tool_description(name: &str) -> Option<String> {
     SUBC_TOOL_SCHEMAS
         .get(name)
@@ -232,81 +232,47 @@ pub(super) fn tool_description(name: &str) -> Option<String> {
 /// The description the HELLO manifest serves for `name`. A consumer may take
 /// any subset of the manifest's tools by name, so the text cannot count on a
 /// sibling tool being offered beside it: references to other AFT tools are
-/// dropped, and a reference to the tool itself takes its manifest name. The
-/// tool catalog renders from the full text instead, because it knows exactly
-/// which tools it serves.
+/// dropped, and a reference to the tool itself takes its manifest name.
 fn manifest_tool_description(name: &str) -> Option<String> {
-    let served = [name.to_string()];
-    tool_description(name).map(|text| {
-        if name == "bash" {
-            render_bash_description(&text, &served)
-        } else {
-            super::tool_provider::resolve_tool_references(&text, &served)
-        }
-    })
+    use super::tool_provider::description_parts;
+    let parts = SUBC_TOOL_SCHEMAS.get(name)?.get(description_parts::FIELD)?;
+    Some(description_parts::render(parts, &[name]))
 }
 
-/// Bash's generated description lists every possible companion. Remove only
-/// the missing tool's clause or list entry, rather than the whole sentence.
-pub(super) fn render_bash_description(text: &str, served: &[String]) -> String {
-    let tool = |name: &str| {
-        let bare = name.strip_prefix("aft_").unwrap_or(name);
-        served.iter().find(|candidate| {
-            candidate.as_str() == bare || candidate.strip_prefix("aft_") == Some(bare)
+/// The sources use the same precedence as the offered input schemas.
+pub(super) fn catalog_description_parts(
+    name: &str,
+    preset: &str,
+    runon: bool,
+    revision_reads: bool,
+    local_secrets: bool,
+) -> Option<&'static Value> {
+    let local_or_remote = if runon { "remote" } else { "local" };
+    let schema = local_secrets
+        .then(|| {
+            SUBC_LOCAL_SECRET_TOOL_SCHEMAS
+                .get(local_or_remote)?
+                .get(preset)?
+                .get(name)
         })
-    };
-    let mut text = text.to_owned();
-    if tool("bash_watch").is_none() {
-        text = text
-            .replace(" bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you.", "")
-            .replace(", then wait on it with bash_watch before you report; never poll bash_status in a loop", "");
-    } else if tool("bash_status").is_none() {
-        text = text.replace("; never poll bash_status in a loop", "");
-    }
-    let pty = match (tool("bash_status").is_some(), tool("bash_write").is_some()) {
-        (true, true) => "; drive them with bash_status and bash_write",
-        (true, false) => "; inspect them with bash_status",
-        (false, true) => "; drive them with bash_write",
-        (false, false) => "",
-    };
-    text = text.replace("; drive them with bash_status and bash_write", pty);
-
-    const SEARCH_RULE: &str = "Don't use bash to search or read code";
-    static SEARCH_TOOLS: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"([a-z_]+)( \([^)]*\))?").expect("bash search list pattern")
-    });
-    if let Some((before, after)) = text.split_once(SEARCH_RULE) {
-        if let Some((list, rest)) = after.strip_prefix(": use ").and_then(|s| s.split_once('.')) {
-            let mut rendered = format!("{before}{SEARCH_RULE}");
-            let mut names = SEARCH_TOOLS
-                .captures_iter(list)
-                .filter_map(|entry| {
-                    let name = tool(&entry[1])?;
-                    let gloss = entry.get(2).map_or("", |m| m.as_str());
-                    Some((name, gloss))
-                })
-                .peekable();
-            let mut separator = ": use ";
-            while let Some((name, gloss)) = names.next() {
-                rendered.push_str(separator);
-                rendered.push_str(name);
-                rendered.push_str(gloss);
-                separator = if tool("aft_outline") == Some(name)
-                    && names
-                        .peek()
-                        .is_some_and(|(next, _)| Some(*next) == tool("aft_zoom"))
-                {
-                    " or "
-                } else {
-                    ", "
-                };
-            }
-            rendered.push('.');
-            rendered.push_str(rest);
-            return rendered;
-        }
-    }
-    text
+        .flatten()
+        .or_else(|| {
+            runon
+                .then(|| SUBC_REMOTE_TOOL_SCHEMAS.get(preset)?.get(name))
+                .flatten()
+        })
+        .or_else(|| {
+            revision_reads
+                .then(|| SUBC_REVISION_TOOL_SCHEMAS.get(name))
+                .flatten()
+        })
+        .or_else(|| {
+            SUBC_TOOL_PRESETS
+                .get(preset)
+                .and_then(|tools| tools.get(name))
+        })
+        .or_else(|| SUBC_TOOL_SCHEMAS.get(name))?;
+    schema.get(super::tool_provider::description_parts::FIELD)
 }
 
 /// Generated by the same generator as `subc_tool_schemas.json`
@@ -914,6 +880,10 @@ mod tests {
                 tool.schema.get("description").is_none(),
                 "{name} carries its description once, as Tool::description, not again at the schema root"
             );
+            assert!(
+                tool.schema.get("description_parts").is_none(),
+                "{name} leaked stock parts"
+            );
             // A consumer may take any subset of these tools by name, so no
             // description names another tool, and none uses the OpenCode
             // plugin's `aft_` spelling.
@@ -996,6 +966,18 @@ mod tests {
         assert!(
             patch.starts_with("Use the `patch` tool to edit files."),
             "{patch}"
+        );
+        let bash_write = manifest_tool_description("bash_write").unwrap();
+        assert!(bash_write.contains("PTY-only. Input"), "{bash_write}");
+        let bash_kill = manifest_tool_description("bash_kill").unwrap();
+        assert!(
+            bash_kill.contains("bash task; a remote job ID"),
+            "{bash_kill}"
+        );
+        let delete = manifest_tool_description("delete").unwrap();
+        assert!(
+            delete.contains("delete such a tree in smaller pieces."),
+            "{delete}"
         );
     }
 

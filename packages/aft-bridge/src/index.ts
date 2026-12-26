@@ -35,8 +35,13 @@ export {
 export {
   abortableSleep,
   BASH_BACKGROUND_TIMEOUT_DESCRIPTION,
+  BASH_STATUS_WAIT_PART,
   BASH_WAIT_DESCRIPTION,
+  BASH_WRITE_DESCRIPTION_PARTS,
+  bashDescriptionName,
+  bashDescriptionParts,
   bashToolDescription,
+  bashWatchDescriptionParts,
   carryFolderWaitNote,
   commandInvokesCodeSearch,
   DEFAULT_PRIMARY_WATCH_TIMEOUT_MS,
@@ -270,6 +275,21 @@ export {
   type WatchAftConfigFilesOptions,
   watchAftConfigFiles,
 } from "./config-watch.js";
+export {
+  AST_SAFETY_PART,
+  callgraphSteerParts,
+  type DescriptionNames,
+  type DescriptionPart,
+  type DescriptionParts,
+  deleteBackupParts,
+  INSPECT_DESCRIPTION_PARTS,
+  joinParts,
+  needsTools,
+  outlineDescriptionParts,
+  renderDescription,
+  toolName,
+  writeBackupParts,
+} from "./description-parts.js";
 export {
   downloadBinary,
   ensureBinary,

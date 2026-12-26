@@ -4,6 +4,14 @@ import * as path from "node:path";
 
 import { isTerminalStatus } from "./bash-format.js";
 import { BASH_RUNON_GUIDANCE } from "./bash-host-fallback.js";
+import {
+  type DescriptionPart,
+  type DescriptionParts,
+  joinParts,
+  needsTools,
+  renderDescription,
+  toolName,
+} from "./description-parts.js";
 import { reachesNetworkShare } from "./network-share.js";
 import { relativePathEscapesRoot } from "./path-display.js";
 
@@ -39,68 +47,131 @@ interface BashDescriptionOptions {
   write?: boolean;
 }
 
-function bashCodeSearchSteer(options: BashDescriptionOptions): string {
-  const list = [
-    options.search && "aft_search (a question, or a pattern ranked by relevance)",
-    options.grep && "grep (every matching line)",
-    options.read && "read",
-    options.outline && (options.zoom ? "aft_outline or aft_zoom" : "aft_outline"),
-    !options.outline && options.zoom && "aft_zoom",
-  ]
-    .filter(Boolean)
-    .join(", ");
-  return `Don't use bash to search or read code${list ? `: use ${list}` : ""}.`;
-}
-
-export function bashToolDescription(options: BashDescriptionOptions): string {
+export function bashDescriptionParts(
+  options: BashDescriptionOptions,
+  localSecretDescription?: string,
+): DescriptionParts {
   const opening = options.powershell
     ? "Execute PowerShell commands through AFT."
     : "Execute shell commands.";
   const compression = options.compress
     ? " Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself."
     : "";
-  const foreground = ["Commands run in the foreground and return inline."];
+  const foreground: DescriptionPart[] = ["Commands run in the foreground and return inline."];
   if (options.background) {
     const worker = options.role === "worker";
     foreground.push(
       worker
-        ? "One that runs long moves to the background as a task that never wakes you."
-        : "One that runs long moves to the background, and a completion reminder arrives when it exits.",
-      "Use wait: true when you need the result before doing anything else.",
+        ? " One that runs long moves to the background as a task that never wakes you."
+        : " One that runs long moves to the background, and a completion reminder arrives when it exits.",
+      " Use wait: true when you need the result before doing anything else.",
+      " Use background: true only when you have other work to do meanwhile",
     );
-    const background = "Use background: true only when you have other work to do meanwhile";
-    foreground.push(
-      worker && options.watch
-        ? `${background}, then wait on it with bash_watch before you report${options.status ? "; never poll bash_status in a loop" : ""}.`
-        : `${background}.`,
-    );
-    if (!worker && options.watch) {
+    if (worker) {
       foreground.push(
-        "bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you.",
+        needsTools("bash_watch", [
+          ", then wait on it with ",
+          toolName("bash_watch"),
+          " before you report",
+          needsTools("bash_status", ["; never poll ", toolName("bash_status"), " in a loop"]),
+        ]),
       );
     }
-    const pty = "pty: true runs interactive programs";
-    const ptyControls = options.write
-      ? `; drive them with ${options.status ? "bash_status and " : ""}bash_write`
-      : options.status
-        ? "; inspect them with bash_status"
-        : "";
+    foreground.push(".");
+    if (!worker) {
+      foreground.push(
+        needsTools("bash_watch", [
+          " ",
+          toolName("bash_watch"),
+          " is for a short remaining wait; for anything longer, keep working and let the reminder wake you.",
+        ]),
+      );
+    }
     foreground.push(
-      "Don't change or delete files a background command uses until it finishes.",
-      "A `nohup … &` launch still holds the call unless you redirect its output.",
-      `${pty}${ptyControls}.`,
+      " Don't change or delete files a background command uses until it finishes.",
+      " A `nohup … &` launch still holds the call unless you redirect its output.",
+      " pty: true runs interactive programs",
+      needsTools(
+        "bash_write",
+        [
+          "; drive them with ",
+          needsTools("bash_status", [toolName("bash_status"), " and "]),
+          toolName("bash_write"),
+        ],
+        [needsTools("bash_status", ["; inspect them with ", toolName("bash_status")])],
+      ),
+      ".",
     );
   }
   if (!options.powershell) {
-    foreground.push("A timeout stops the command and the processes it can track (exit 124).");
+    foreground.push(" A timeout stops the command and the processes it can track (exit 124).");
   }
-  const first = `${opening}${compression}\n\n${foreground.join(" ")}`;
+  const first = [`${opening}${compression}\n\n`, ...foreground];
   if (options.powershell) {
-    return `${first}\n\nPowerShell syntax is not analyzed as POSIX shell. Each command requires explicit approval so syntax AFT cannot safely interpret is never auto-allowed.`;
+    return [
+      ...first,
+      "\n\nPowerShell syntax is not analyzed as POSIX shell. Each command requires explicit approval so syntax AFT cannot safely interpret is never auto-allowed.",
+    ];
   }
-  const remote = options.remoteRuns ? `\n\n${BASH_RUNON_GUIDANCE}` : "";
-  return `${first}${remote}\n\n${bashCodeSearchSteer(options)} When a list is cut, the reply ends with \`shown N of M <unit> (<reason>) · narrow: <knobs>\`; if that line is absent, the list is complete.`;
+  return [
+    ...first,
+    ...(options.remoteRuns ? [`\n\n${BASH_RUNON_GUIDANCE}`] : []),
+    ...(localSecretDescription ? [`\n\n${localSecretDescription}`] : []),
+    "\n\nDon't use bash to search or read code",
+    joinParts(
+      ", ",
+      [
+        [
+          needsTools("search", [
+            toolName("search"),
+            " (a question, or a pattern ranked by relevance)",
+          ]),
+        ],
+        [needsTools("grep", [toolName("grep"), " (every matching line)"])],
+        [toolName("read")],
+        [joinParts(" or ", [[toolName("outline")], [toolName("zoom")]])],
+      ],
+      ": use ",
+    ),
+    ". When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+  ];
 }
+
+/** Host spellings used by both plugins and by the generated flat description. */
+export function bashDescriptionName(tool: string): string {
+  return ["search", "outline", "zoom"].includes(tool) ? `aft_${tool}` : tool;
+}
+
+export function bashToolDescription(options: BashDescriptionOptions): string {
+  const offered: Record<string, boolean | undefined> = {
+    search: options.search,
+    grep: options.grep,
+    read: options.read,
+    outline: options.outline,
+    zoom: options.zoom,
+    bash_watch: options.watch,
+    bash_status: options.status,
+    bash_write: options.write,
+  };
+  return renderDescription(bashDescriptionParts(options), (tool) =>
+    offered[tool] ? bashDescriptionName(tool) : undefined,
+  );
+}
+
+export const BASH_STATUS_WAIT_PART = needsTools("bash_watch", [
+  " To wait, use ",
+  toolName("bash_watch"),
+  ".",
+]);
+
+export const BASH_WRITE_DESCRIPTION_PARTS: DescriptionParts = [
+  "Write input bytes to a running PTY bash task. PTY-only",
+  needsTools("bash_status", ["; check ", toolName("bash_status"), ' reports mode: "pty" first']),
+  '. Input is either a string (verbatim bytes) or an array mixing strings and { key: "esc" | "enter" | "up" | "ctrl-c" | ... } objects ',
+  'for atomic text+key sequences such as [ "iHello", { key: "esc" }, ":wq", { key: "enter" } ]. ',
+  "Named keys cover enter/return/tab/space/backspace/esc/escape, arrows, home/end/page-up/page-down/delete/insert, f1..f12, and ctrl-a..ctrl-z. ",
+  "Maximum 1 MiB per call (post-expansion).",
+];
 
 /** Sync bash_watch deadline used by a primary session that passes no timeout. */
 export const DEFAULT_PRIMARY_WATCH_TIMEOUT_MS = 30_000;
@@ -135,6 +206,36 @@ export const LONGEST_TIMER_DELAY_MS = 2_147_483_647;
  */
 export const WATCH_SYNC_DEFAULTS_DESCRIPTION =
   "In a main session, use a synchronous watch for a short remaining wait. In a delegated session, omit the duration unless you need a shorter wait; if the task is still running when the watch returns, call it again";
+
+/** Runner watches are synchronous; plugin watches also support notifications. */
+export function bashWatchDescriptionParts(
+  role: WatchCallerRole,
+  asyncWatches = true,
+): DescriptionParts {
+  if (role === "worker") {
+    return [
+      "Wait for a background bash task to exit or print a pattern; a remote job ID works too. Leave out timeoutMs: the watch waits as long as it can, then says the task is still running. When a background task ends, its result reaches you even if you have ended your turn, so you can also end your turn and let it wake you. Don't report a result before the task finishes",
+      needsTools("bash_status", [", and never loop ", toolName("bash_status"), " to wait"]),
+      ".",
+    ];
+  }
+  const timing = asyncWatches
+    ? `Watch a background bash task; a remote job ID works too. ${WATCH_SYNC_DEFAULTS_DESCRIPTION}.`
+    : "Watch a background bash task; a remote job ID works too. Use a synchronous watch for a short remaining wait. If it returns while the task is still running, do other work or let the completion notice bring the result; don't poll status.";
+  const asyncSentences = asyncWatches
+    ? " The user can interrupt anytime; the wait auto-converts to an async notification. Async (background:true, requires pattern) registers a non-blocking notification and returns immediately — use when you have parallel work or want to end your turn."
+    : "";
+  return [
+    `${timing} In a main session sync waits are for a short remaining wait on a task; for anything longer, first do the work that doesn't need the result, end the turn only when everything left needs it, and let the completion reminder wake you`,
+    needsTools("bash", [
+      ", or use `",
+      toolName("bash"),
+      "({wait:true})` when the result is needed before anything else",
+    ]),
+    `.${asyncSentences}`,
+    needsTools("bash_status", [" Never loop ", toolName("bash_status"), " to wait."]),
+  ];
+}
 
 /**
  * Description of the bash_watch timeout parameter. Every caller sees the same
