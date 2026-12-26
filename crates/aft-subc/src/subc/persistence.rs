@@ -43,7 +43,11 @@ pub(super) fn register_bound_scope(
                     }
                     Response::success("scope-bind", json!({}))
                 }
-                Err(error) => Response::error("scope-bind", "grants_unavailable", error.message),
+                Err(error) => {
+                    // Nobody reads this job's answer.
+                    crate::slog_warn!("scope registration failed: {}", error.message);
+                    Response::error("scope-bind", "grants_unavailable", error.message)
+                }
             }
         }),
     );

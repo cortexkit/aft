@@ -796,7 +796,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         aft::commands::configure::register_runtime_hooks();
         aft::commands::register_shell_handlers();
         aft::subc::register_tool_callbacks();
-        let app = App::default_shared();
+        let app = App::for_daemon();
         let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), Config::default()));
         startup_phase("context_done");
         let executor = Arc::new(aft::context::Executor::new());

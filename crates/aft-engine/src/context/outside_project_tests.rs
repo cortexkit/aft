@@ -1008,3 +1008,67 @@ fn outside_project_read_grant_does_not_cover_working_directory_writes() {
         );
     }
 }
+
+/// In the daemon, every call names who can answer a question. One that lost
+/// this on the way is refused outside the project. In the standalone process
+/// the host asks itself, so the same call goes on.
+#[test]
+fn a_call_without_a_route_is_refused_outside_the_project_only_in_the_daemon() {
+    use crate::context::{confinement::judged_call, App};
+
+    let mut f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let inside = f.target.with_file_name("project").join("inside.txt");
+    std::fs::write(&inside, "in the project").unwrap();
+    let settings = [
+        OutsideProject::Allow,
+        OutsideProject::Ask,
+        OutsideProject::Refuse,
+    ];
+    let code = |checked: Result<PathBuf, crate::protocol::Response>| {
+        checked
+            .err()
+            .map(|refused| refused.data["code"].as_str().unwrap().to_owned())
+    };
+    let admits_opened = |f: &Fixture| {
+        let _judged = f.ctx.judged_call_guard(false);
+        let target = crate::policy_path::policy_path(&f.target);
+        judged_call().unwrap().admits_read(&inside, &target)
+    };
+    for setting in settings {
+        f.set(setting);
+        let refused = (setting == OutsideProject::Refuse).then(|| "path_outside_root".to_owned());
+        assert_eq!(code(f.read()), refused, "{setting:?}");
+        assert_eq!(code(f.write()), refused, "{setting:?}");
+        assert_eq!(admits_opened(&f), setting == OutsideProject::Allow);
+    }
+
+    let config = f.ctx.config().as_ref().clone();
+    f.ctx = AppContext::from_app(App::for_daemon(), config);
+    for setting in settings {
+        f.set(setting);
+        let refused = if setting == OutsideProject::Refuse {
+            "path_outside_root"
+        } else {
+            "access_route_missing"
+        };
+        assert_eq!(code(f.read()).as_deref(), Some(refused), "{setting:?}");
+        assert_eq!(code(f.write()).as_deref(), Some(refused), "{setting:?}");
+        assert!(!admits_opened(&f), "{setting:?}");
+        assert!(!f.ctx.found_file_check("found", "session").unwrap()(
+            &f.target
+        ));
+        let read = f.ctx.validate_read_path("inside", "session", &inside);
+        assert!(read.is_ok(), "{setting:?}: {read:?}");
+        let write = f.ctx.validate_write_location("inside", &inside);
+        assert!(write.is_ok(), "{setting:?}: {write:?}");
+        // With its route, the call gets the usual answer.
+        let _route = access_policy::ask_route_guard(Some(consent()));
+        let expected = match setting {
+            OutsideProject::Allow => None,
+            OutsideProject::Ask => Some(access_policy::ACCESS_ASK_REQUIRED),
+            OutsideProject::Refuse => Some("path_outside_root"),
+        };
+        assert_eq!(code(f.read()).as_deref(), expected, "{setting:?}");
+    }
+}

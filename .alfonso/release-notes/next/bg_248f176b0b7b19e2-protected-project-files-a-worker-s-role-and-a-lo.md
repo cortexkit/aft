@@ -1,0 +1,1 @@
+- Connected apps and agents on other computers can no longer change project files that Git, editors or shells run later. Ordinary project files stay writable.

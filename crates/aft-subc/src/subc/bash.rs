@@ -3678,6 +3678,7 @@ fn log_runon_refusal(route: RouteChannel, session: &str, response: &Response) {
         "refused"
     };
     let ask_route = match crate::access_policy::current_ask_route() {
+        crate::access_policy::AskRoute::Missing => "missing",
         crate::access_policy::AskRoute::Lowered => "lowered",
         crate::access_policy::AskRoute::Plugin { .. } => "plugin",
         crate::access_policy::AskRoute::Elicitation { .. } => "elicitation",

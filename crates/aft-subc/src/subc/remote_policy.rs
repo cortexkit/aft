@@ -404,8 +404,7 @@ fn catalog_inner(
         } else {
             &[]
         };
-        let _scope =
-            crate::access_policy::scope_guard(Some(access_grants::policy_scope_key(identity)));
+        let _scope = crate::access_policy::scope_guard(Some(access_grants::call_scope(identity)));
         // A worker's own fetch counts its scope's saved grants as the worker's
         // file tools will, even when core carries it over its own connection.
         let _grants = crate::access_policy::scope_grants_guard(

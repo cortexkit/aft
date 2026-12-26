@@ -1742,6 +1742,7 @@ pub struct App {
     installer: InstallCoordinator,
     stdout_writer: SharedStdoutWriter,
     provider_factory: LanguageProviderFactory,
+    call_host: crate::access_policy::CallHost,
     /// Weak actor references let status attribute process RSS across roots
     /// without making the process-global App own per-root caches.
     memory_contexts: parking_lot::Mutex<BTreeMap<PathBuf, Weak<AppContext>>>,
@@ -1756,8 +1757,14 @@ impl App {
         Arc::new(Self::new(provider_factory))
     }
 
+    /// The services of the standalone process, a CLI command or a library
+    /// caller. The daemon's module uses [`Self::for_daemon`].
     pub fn default_shared() -> Arc<Self> {
         Self::shared(default_language_provider_factory)
+    }
+
+    pub fn call_host(&self) -> crate::access_policy::CallHost {
+        self.call_host
     }
 
     pub fn create_provider(&self) -> Box<dyn LanguageProvider> {
@@ -8148,29 +8155,6 @@ impl AppContext {
         Ok(())
     }
 
-    pub fn mark_standalone_plugin_host(&self) {
-        self.standalone_plugin_host.store(true, Ordering::Release);
-    }
-
-    #[doc(hidden)]
-    pub fn missing_plugin_route(&self) -> bool {
-        matches!(
-            crate::access_policy::current_ask_route(),
-            crate::access_policy::AskRoute::Lowered
-        ) && (self.standalone_plugin_host.load(Ordering::Acquire)
-            || matches!(
-                self.config().harness,
-                Some(crate::harness::Harness::Opencode | crate::harness::Harness::Pi)
-            ))
-    }
-
-    pub(crate) fn standalone_approval_scope(
-        &self,
-        session: &str,
-    ) -> crate::access_policy::plugin::Scope {
-        crate::access_policy::plugin::Scope::new(&self.standalone_approval_route, session)
-    }
-
     /// Authorize `resolved` (the location for `original`) and return the
     /// identity the policy judged: the canonical path, or for a write
     /// location its canonical parent plus the final component as spelled.
@@ -8302,12 +8286,13 @@ impl AppContext {
             Arc::make_mut(&mut policy).delete_checks_open_files = true;
         }
         path_access::check_read_link_floor(self, req_id, original, &links, &policy)?;
-        // A lost thread-local route must not turn a known plugin host into the
-        // legacy CLI allow path, even if that root's config has no harness yet.
+        // A lost thread-local route must not turn a call of the daemon or of a
+        // known plugin host into the legacy CLI allow path, even if that root's
+        // config has no harness yet.
         // It is reported after the policy decision so a path the policy denies
         // anyway (outside a restricted root, under a floor) keeps that answer.
-        let route_missing = self.missing_plugin_route()
-            && !policy.roots.iter().any(|root| identity.starts_with(root));
+        let route_missing =
+            self.missing_ask_route() && !policy.roots.iter().any(|root| identity.starts_with(root));
         let mut decision = decide(&policy);
         if self.acts_on_own_scratch(
             req_id,
@@ -8321,7 +8306,7 @@ impl AppContext {
             decision = decide(&policy);
         }
         if route_missing && !matches!(decision, AccessDecision::Deny(_)) {
-            return Err(path_access::route_missing_response(req_id));
+            return Err(path_access::route_missing_response(self, req_id));
         }
         if let AccessDecision::Deny(denial) = &decision {
             if let crate::access_policy::AskRoute::Plugin { scope, .. } =

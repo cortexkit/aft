@@ -2437,7 +2437,7 @@ async fn offered_scope(call: &HeldCall, grant: &AccessGrant, worker: bool) -> Ac
         return scope_before_db(grant, worker).await;
     }
     let ctx = call.executor.actor_context(&call.identity.root);
-    let scope = access_grants::policy_scope_key(&call.identity);
+    let scope = access_grants::call_scope(&call.identity);
     let denial = access_grants::scope_grants_denial(&call.identity);
     let route = access_grants::ask_route(&call.identity);
     let request_id = call.request_id.clone();

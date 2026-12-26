@@ -54,7 +54,9 @@ fn head_source(
     // still has an exact grant time, even when its head's authority is older.
     Ok(Some(GrantSource::Unknown))
 }
-use crate::access_policy::{AccessGrant, AccessOperation, AccessPolicy, GrantKind, HeadPolicy};
+use crate::access_policy::{
+    AccessDecision, AccessGrant, AccessOperation, AccessPolicy, GrantKind, HeadPolicy,
+};
 use crate::db::access_grants::{self as store, ScopeKey};
 use crate::policy_path::policy_path;
 use aft_base::path_resolution::differs_per_process;
@@ -113,6 +115,12 @@ pub fn policy_scope_key(identity: &RouteIdentity) -> ScopeKey {
         }
     }
     scope_key(identity)
+}
+
+/// What the path checks of this route's calls know about their caller: whose
+/// saved permissions count, and whether its stamp is a worker's.
+pub fn call_scope(identity: &RouteIdentity) -> crate::access_policy::CallScope {
+    crate::access_policy::CallScope::attested(policy_scope_key(identity), alfonso_worker(identity))
 }
 
 fn principal_label_for_identity(identity: &RouteIdentity) -> Option<&str> {
@@ -725,6 +733,11 @@ impl PolicySnapshot {
         let mut grants = self.grants;
         grants.extend(self.handed_over.resolve());
         policy.install_scope_grants(grants, self.role);
+        // A parent link names a session, not what kind it is. Without a row
+        // that says it is a main agent, `allow` doesn't count for it.
+        if self.role != store::ScopeRole::Head && policy.outside == AccessDecision::Allow {
+            policy.outside = AccessDecision::Ask;
+        }
         policy
     }
 }

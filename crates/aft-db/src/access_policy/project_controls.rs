@@ -1,4 +1,6 @@
-//! Names consumed outside the worker sandbox by Git, editors, agents or shells.
+//! Names consumed outside the sandbox by Git, editors, agents or shells. File
+//! tools close them to workers and to every request that is confined to the
+//! project, such as one of a connected app or of an agent on another computer.
 
 use std::{
     collections::HashSet,

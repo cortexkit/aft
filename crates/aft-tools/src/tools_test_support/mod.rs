@@ -33,7 +33,7 @@ pub use crate::commands::url_resolution::with_secret_fetch_test_hooks;
 pub use crate::commands::{
     glob::glob_root_files_for_test, outline::discover_outline_paths_for_test,
 };
-pub use crate::upper_test_context::{test_app, test_context};
+pub use crate::upper_test_context::{daemon_test_app, daemon_test_context, test_app, test_context};
 
 pub fn data_callgraph_is_building_for_test(ctx: &crate::context::AppContext) -> bool {
     use crate::commands::data_callgraph::{access, Access};

@@ -78,7 +78,7 @@ fn context(root: &Path, storage: &Path) -> AppContext {
     let mut config = aft_base::config::Config::default();
     config.project_root = Some(root.into());
     config.storage_dir = Some(storage.into());
-    let ctx = aft_tools::tools_test_support::test_context(
+    let ctx = aft_tools::tools_test_support::daemon_test_context(
         Box::new(aft_engine::parser::TreeSitterProvider::new()),
         config,
     );

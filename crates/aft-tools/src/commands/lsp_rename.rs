@@ -943,6 +943,33 @@ mod rollback_tests {
     }
 
     #[test]
+    fn a_confined_rename_leaves_a_project_control_file_alone() {
+        let (_dir, [first, _], ctx, mut edit) = two_files();
+        let control = first.with_file_name(".vscode").join("tasks.ts");
+        std::fs::create_dir(control.parent().unwrap()).unwrap();
+        std::fs::write(&control, "old();\n").unwrap();
+        let changes = edit.changes.as_mut().unwrap();
+        let edits = changes.values().next().unwrap().clone();
+        changes.insert(crate::lsp::position::uri_for_path(&control).unwrap(), edits);
+        let sent = SentTexts::from_disk_now();
+
+        let confined = ctx.force_restrict_guard("rename");
+        let refused = apply_rename_response(&edit, &sent, &ctx, "rename-session", "rename");
+        drop(confined);
+
+        assert_eq!(
+            refused.data["code"], "access_project_control",
+            "{refused:?}"
+        );
+        for file in [&first, &control] {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "old();\n");
+        }
+        let renamed = apply_rename_response(&edit, &sent, &ctx, "rename-session", "rename");
+        assert!(renamed.success, "{renamed:?}");
+        assert_eq!(std::fs::read_to_string(&control).unwrap(), "new();\n");
+    }
+
+    #[test]
     fn a_rename_refuses_a_file_saved_while_the_server_worked() {
         let (_dir, [first, second], ctx, edit) = two_files();
         let sent = SentTexts::from_disk_now();

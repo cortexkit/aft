@@ -207,7 +207,9 @@ pub(crate) use aft_tools::{
 #[cfg(test)]
 pub(crate) use aft_inspect::lsp::test_support::fake_lsp as fake_lsp_test_helper;
 #[cfg(test)]
-pub(crate) use aft_tools::tools_test_support::{self, test_app, test_context};
+pub(crate) use aft_tools::tools_test_support::{
+    self, daemon_test_app as test_app, daemon_test_context as test_context,
+};
 
 #[cfg(test)]
 mod allocator_tests {

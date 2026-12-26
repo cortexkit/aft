@@ -90,6 +90,99 @@ fn worker_file_tools_ask_outside_their_checkout_under_allow() {
     }
 }
 
+/// A worker's limits come from its authenticated stamp. When the registration
+/// that writes its database rows failed, in whole or in part, it still asks
+/// outside its checkout and can't change files that run later.
+#[test]
+fn a_worker_whose_registration_failed_keeps_its_limits() {
+    let (dir, ctx, head, worker) = allow_fixture();
+    ctx.update_config(|config| {
+        config.project_root = Some(worker.project_root.clone());
+        config.sandbox.profile.worker = aft_base::config::SandboxMode::Strict;
+    });
+    let outside = policy_path(dir.path()).join("outside.txt");
+    std::fs::write(&outside, "fixture").unwrap();
+    let inside = worker.project_root.join("file.txt");
+    let control = worker.project_root.join(".envrc");
+    for table in [None, Some("access_scope_agents"), Some("access_scopes")] {
+        if let Some(table) = table {
+            let db = ctx.db().unwrap();
+            let sql = format!("DELETE FROM {table} WHERE scope_ref='worker'");
+            assert_eq!(db.lock().unwrap().execute(&sql, []).unwrap(), 1);
+        }
+        for operation in BOTH {
+            assert_eq!(
+                file_check(&ctx, &worker, &outside, operation).as_deref(),
+                Some(ACCESS_ASK_REQUIRED),
+                "{table:?}"
+            );
+            assert_eq!(file_check(&ctx, &head, &outside, operation), None);
+        }
+        let write = AccessOperation::Write;
+        assert_eq!(
+            file_check(&ctx, &worker, &control, write).as_deref(),
+            Some("access_project_control"),
+            "{table:?}"
+        );
+        assert_eq!(file_check(&ctx, &worker, &inside, write), None);
+        assert_eq!(file_check(&ctx, &head, &control, write), None);
+    }
+}
+
+/// A parent link names a session, not its kind. A parent without a row that
+/// says it is a main agent gets nothing that the setting gives main agents.
+#[test]
+fn a_parent_without_its_role_row_gets_nothing_from_allow() {
+    let (dir, ctx, head, _) = allow_fixture();
+    let grant = subtree(
+        &policy_path(dir.path()).join("elsewhere"),
+        AccessOperation::Read,
+    );
+    let decide = || {
+        let policy = policy_for_scope(&ctx.db().unwrap().lock().unwrap(), &scope_key(&head), &ctx);
+        policy.unwrap().unwrap().head_policy(&grant)
+    };
+    assert_eq!(decide(), HeadPolicy::Allow);
+    ctx.db()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM access_scope_agents WHERE scope_ref='head'", [])
+        .unwrap();
+    let policy = policy_for_scope(&ctx.db().unwrap().lock().unwrap(), &scope_key(&head), &ctx);
+    assert_eq!(policy.unwrap().unwrap().outside, AccessDecision::Ask);
+    assert_eq!(decide(), HeadPolicy::NotHeld);
+}
+
+/// Files that a call opens later are judged by the call's record. `allow`
+/// counts there for main agents only, as for the paths the call names.
+#[test]
+fn the_record_of_a_workers_call_does_not_open_what_only_heads_may() {
+    let (dir, ctx, head, worker) = allow_fixture();
+    let outside = policy_path(dir.path()).join("outside.txt");
+    std::fs::write(&outside, "fixture").unwrap();
+    for (route, opens) in [(&head, true), (&worker, false)] {
+        ctx.update_config(|config| config.project_root = Some(route.project_root.clone()));
+        let named = route.project_root.join("link.txt");
+        let admits = call_policy::with_tool_call_policy(
+            &ctx,
+            route,
+            "record",
+            ask_route(route),
+            route.trust,
+            "read",
+            json!({}),
+            |_| {
+                let call = aft_engine::context::confinement::judged_call().unwrap();
+                assert!(call.admits_read(&named, &named));
+                call.admits_read(&named, &outside)
+            },
+            |admits| admits.unwrap(),
+        );
+        assert_eq!(admits, opens, "{}", route.session);
+    }
+}
+
 const BOTH: [AccessOperation; 2] = [AccessOperation::Read, AccessOperation::Write];
 
 fn subtree(path: &Path, operation: AccessOperation) -> AccessGrant {

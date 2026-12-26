@@ -1580,7 +1580,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         };
 
         let _grant_scope =
-            crate::access_policy::scope_guard(Some(access_grants::policy_scope_key(&identity)));
+            crate::access_policy::scope_guard(Some(access_grants::call_scope(&identity)));
         let _grants =
             crate::access_policy::scope_grants_guard(access_grants::scope_grants_denial(&identity));
         let _secret_identity = secret_consent::SecretIdentityGuard::install(identity.clone());
@@ -1740,9 +1740,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let _deferred_wake_scope = completion_wake.install();
             let _secret_scope = secret_consent::SecretScopeGuard::install(secret_scopes.clone());
             let _identity = installed_routes::ToolIdentity::enter(&identity_for_run);
-            let _grant_scope = crate::access_policy::scope_guard(Some(
-                access_grants::policy_scope_key(&identity_for_run),
-            ));
+            let _grant_scope = crate::access_policy::scope_guard(Some(access_grants::call_scope(
+                &identity_for_run,
+            )));
             let _grants = crate::access_policy::scope_grants_guard(
                 access_grants::scope_grants_denial(&identity_for_run),
             );

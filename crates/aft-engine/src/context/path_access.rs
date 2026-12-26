@@ -405,14 +405,16 @@ impl super::AppContext {
         }
         if rule == OutsideRoots::Allow
             && matches!(
-                access_policy::current_ask_route(),
-                AskRoute::Plugin { .. }
+                self.ask_route(),
+                AskRoute::Missing
+                    | AskRoute::Plugin { .. }
                     | AskRoute::Unavailable
                     | AskRoute::Fork { .. }
                     | AskRoute::Deny
             )
         {
-            // Plugin hosts must still see the external paths to apply their own rules.
+            // Plugin hosts must still see the external paths to apply their own
+            // rules, and nobody answers for a call that lost its route.
             return Ok(());
         }
         let policy = self.access_policy(req_id)?;
@@ -578,8 +580,8 @@ impl super::AppContext {
                     ));
                 }
             }
-            // Only workers whose sandbox protects project controls have
-            // this extra restriction. Keep ordinary working-directory
+            // Only policies that protect project controls have this extra
+            // restriction. Keep ordinary working-directory
             // checks out of the recursive write check.
             if captured && operation == AccessOperation::Write && kind == GrantKind::Subtree {
                 match policy.decide_command_tree_write(path, &identity) {
@@ -695,8 +697,13 @@ impl super::AppContext {
         // refusals that the admitted route applies.
         let guarded = standalone || self.missing_plugin_route();
         let temp_override = crate::access_policy::temp::roots_override();
-        let worker_control_mode =
-            worker_control_mode(self, role == crate::db::access_grants::ScopeRole::Worker);
+        let attested_worker = access_policy::called_by_attested_worker();
+        let project_control_mode = project_control_mode(
+            self,
+            force_restrict,
+            attested_worker || role == crate::db::access_grants::ScopeRole::Worker,
+        );
+        let route_missing = self.ask_route() == access_policy::AskRoute::Missing;
         let scope_grants_denial = crate::access_policy::scope_grants_denial();
         let head_session = access_policy::linked_worktree::head_session();
         let in_head_scope = head_session.is_some();
@@ -733,8 +740,21 @@ impl super::AppContext {
             }
             grants.extend(handed_over.resolve());
             policy.install_scope_grants(grants, role);
-            policy.set_worker_project_control_mode(worker_control_mode);
+            if attested_worker {
+                policy.limit_to_worker();
+            }
+            policy.set_project_control_mode(project_control_mode);
             policy.mode = mode;
+            if route_missing {
+                // Nobody knows who is calling, so what the person allowed
+                // main agents doesn't count.
+                if policy.mode == access_policy::ApprovalMode::FullAccess {
+                    policy.mode = access_policy::ApprovalMode::Ask;
+                }
+                if policy.outside == AccessDecision::Allow {
+                    policy.outside = AccessDecision::Ask;
+                }
+            }
             if standalone && outside_exemptions {
                 policy.standalone_temp_roots =
                     crate::access_policy::temp::allowed_roots(temp_override.as_deref());
@@ -879,12 +899,17 @@ pub(super) fn refusal_reason(denial: &AccessDenial) -> &'static str {
     }
 }
 
-pub(super) fn route_missing_response(req_id: &str) -> Response {
-    Response::error(
-        req_id,
-        "access_route_missing",
-        "plugin filesystem access requires its admitted permission route",
-    )
+/// The refusal of a call that should name a permission route but has none.
+pub(super) fn route_missing_response(ctx: &super::AppContext, req_id: &str) -> Response {
+    let message = match ctx.app().call_host() {
+        access_policy::CallHost::Standalone => {
+            "plugin filesystem access requires its admitted permission route"
+        }
+        access_policy::CallHost::Daemon => {
+            "AFT can't tell who may allow this call to leave the project, so it was refused."
+        }
+    };
+    Response::error(req_id, "access_route_missing", message)
 }
 
 /// The refusal of a file tool's path that the access policy denies.
@@ -936,10 +961,16 @@ pub(super) fn denial_response(
     }
 }
 
+/// Whether the call is a worker's. Its authenticated stamp says so. The
+/// database row can be missing after a failed registration, so it never makes
+/// a worker anything else.
 pub(super) fn current_call_is_worker(ctx: &super::AppContext) -> bool {
     let Some(scope) = access_policy::current_scope() else {
         return false;
     };
+    if scope.is_attested_worker() {
+        return true;
+    }
     let Some(db) = ctx.db() else {
         return false;
     };
@@ -949,7 +980,20 @@ pub(super) fn current_call_is_worker(ctx: &super::AppContext) -> bool {
     crate::db::access_grants::is_worker(&conn, &scope).unwrap_or(false)
 }
 
-pub(super) fn worker_control_mode(ctx: &super::AppContext, worker: bool) -> Option<SandboxMode> {
+/// The sandbox mode whose protection of project controls (see
+/// [`access_policy::project_controls`]) counts for the file tools of this
+/// request. `None` for a main agent, which may change these files.
+fn project_control_mode(
+    ctx: &super::AppContext,
+    force_restrict: bool,
+    worker: bool,
+) -> Option<SandboxMode> {
+    // The caller of a confined request isn't the person's own agent: a
+    // connected app or an agent on another computer. The person's level for
+    // workers doesn't apply to it.
+    if force_restrict {
+        return Some(SandboxMode::Strict);
+    }
     worker.then(|| {
         let principal = crate::sandbox_spawn::current_authenticated_principal();
         if crate::sandbox_spawn::principal_requires_strict(&principal) {
@@ -1005,10 +1049,15 @@ pub(super) fn project_control_refusal(
     let path = relative.to_string_lossy();
     #[cfg(windows)]
     let path = path.replace('\\', "/");
+    let who = if ctx.request_force_restrict(req_id) && !current_call_is_worker(ctx) {
+        "Connected apps and agents on other computers can't change it; ask the person to change it."
+    } else {
+        "Worker sessions can't change it; ask the agent that started you."
+    };
     Response::error(
         req_id,
         PROJECT_CONTROL_CODE,
-        format!("{path} is a project control file (editor, agent, shell or Git settings). Worker sessions can't change it; ask the agent that started you."),
+        format!("{path} is a project control file (editor, agent, shell or Git settings). {who}"),
     )
 }
 
