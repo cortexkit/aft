@@ -484,11 +484,16 @@ impl super::AppContext {
     /// the questions too, and refuses the call when there are none. The ones
     /// outside the project join the returned targets, so that a link added
     /// while the card waits is new.
+    ///
+    /// `written` holds the paths found anywhere in the text. When AFT can't
+    /// read the command, it can't tell what the command does with a login file
+    /// written there, so such a file refuses the call.
     pub fn take_outside_asks_for_escape_card(
         &self,
         req_id: &str,
         asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
         other: &crate::bash_permissions::scan::EscapeTargets,
+        written: &[access_policy::AccessGrant],
     ) -> Result<EscapeCardCover, Response> {
         use crate::access_policy::AskRoute;
         use crate::bash_permissions::PermissionAsk;
@@ -536,6 +541,13 @@ impl super::AppContext {
                 return Ok(nothing());
             }
         };
+        if let Some(login) = written
+            .iter()
+            .filter(|_| any_unread)
+            .find(|target| logins.holds(&shell_policy_path(&target.path)))
+        {
+            return Err(denied_path(req_id, &login.path));
+        }
         let login = elsewhere
             .iter()
             .find(|target| logins.touches(&shell_policy_path(&target.path)));

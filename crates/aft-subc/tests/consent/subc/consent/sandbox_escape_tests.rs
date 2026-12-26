@@ -1050,7 +1050,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     let floor = escape_reply(invoke(&format!("cat '{}'", denied.display()), true)).await;
     assert_eq!(floor.response_for_test().data["code"], "path_access_denied");
 
-    // The person decides on the card about a command that AFT can't read.
+    // The card decides about a command that AFT can't read.
     decline_escape(&f, 2, invoke("echo '", true)).await;
 
     f.ctx.update_config(|cfg| cfg.bash_permissions = true);
@@ -1072,7 +1072,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
             row.get(0)
         })
         .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 3);
 }
 
 /// Submit one head's bash call with the ask route that tool dispatch installs
@@ -1790,11 +1790,7 @@ async fn sandbox_escape_checks_literal_powershell_arguments_before_the_card() {
     let absolute = format!("Get-Content '{}/private/key'", root.display());
     let mut mismatches = Vec::new();
     for no_responder in [false, true] {
-        let allowed = if no_responder {
-            "permission_required"
-        } else {
-            "sandbox_escape_required"
-        };
+        let allowed = "sandbox_escape_required";
         for (command, expected) in [
             (absolute.as_str(), "path_access_denied"),
             ("'private/key' | Get-Content", "path_access_denied"),
@@ -1855,14 +1851,7 @@ async fn sandbox_escape_checks_literal_powershell_arguments_before_the_card() {
             ("curl --url=https://example.com/artifact", allowed),
             (r#"curl "https://example.com/$artifact""#, allowed),
             ("Get-Content $env:FILE", allowed),
-            (
-                "Get-Content README.md",
-                if no_responder {
-                    "permission_required"
-                } else {
-                    "sandbox_escape_required"
-                },
-            ),
+            ("Get-Content README.md", allowed),
         ] {
             let reply = escape_preflight_reply(
                 &f,
@@ -1973,9 +1962,8 @@ async fn sandbox_escape_broca_checks_links_even_with_a_proven_copy_landing() {
 /// quoted recursive flag, and links that a recursive copy or reader follows
 /// into a read-denied folder, are refused before any card. A literal protected
 /// operand is refused even when the flag is unreadable. Without such an
-/// operand, an unreadable recursive read still cannot escape. zip's option grammar
-/// decides whether it reads names from elsewhere: `-@` and `-x @list` keep an
-/// ask, an `@` in an option value or a file after `--` doesn't.
+/// operand, the card decides about an unreadable recursive read, as about a
+/// list of names that AFT can't read (`-T list`, `-@`, `-x @list`).
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the_card() {
@@ -2052,11 +2040,10 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
             format!("zip -r '{public}/out.zip' '{public}' -x @list"),
         ),
     ] {
-        let asked = head_bash_reply(&f, &identity, id, arguments(command)).await;
-        let response = asked.response_for_test();
+        let response = escape_preflight_reply(&f, true, arguments(command));
         assert_eq!(
             response.data["code"],
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
+            aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE,
             "{id}: {response:?}"
         );
     }
@@ -2105,10 +2092,11 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
 /// --exclude` takes from the next word is never read as `--no-recursion`,
 /// and a `grep -d` value the scanner can't read may be `recurse`. A literal
 /// protected operand is refused regardless of how the option is parsed.
-/// Unknown options with ordinary operands keep an ask before any card.
+/// Unknown options with ordinary operands reach the card.
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_broca_reads_option_values_before_the_card() {
+    use aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE;
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let identity = broca_head(&f);
@@ -2171,13 +2159,8 @@ async fn sandbox_escape_broca_reads_option_values_before_the_card() {
         );
     }
     for (id, command) in unclear_options(ordinary.to_str().unwrap()) {
-        let asked = head_bash_reply(&f, &identity, id, arguments(command)).await;
-        let response = asked.response_for_test();
-        assert_eq!(
-            response.data["code"],
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
-            "{id}: {response:?}"
-        );
+        let response = escape_preflight_reply(&f, true, arguments(command));
+        assert_eq!(response.data["code"], REQUIRED_CODE, "{id}: {response:?}");
     }
     assert!(f.fake.calls("consent.request").is_empty());
     assert!(Path::new(&public).read_dir().unwrap().next().is_none());

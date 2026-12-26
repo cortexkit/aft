@@ -794,6 +794,7 @@ fn handle_with_preflight(
             }
             // The folder of such an argument may be outside the project.
             let unplaced = check_arguments && arguments.unplaced_relative;
+            let mut written = Vec::new();
             if check_arguments {
                 #[cfg(unix)]
                 {
@@ -803,7 +804,7 @@ fn handle_with_preflight(
                         arguments.unplaced_relative,
                     );
                 }
-                if let Err(response) = run_once_check::check_written(
+                written = match run_once_check::check_written(
                     ctx,
                     &req.id,
                     &params.command,
@@ -811,8 +812,9 @@ fn handle_with_preflight(
                     &[analysis_workdir, cwd.as_path()],
                     arguments,
                 ) {
-                    return response;
-                }
+                    Ok(written) => written,
+                    Err(response) => return response,
+                };
             }
             if let Err(response) =
                 ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
@@ -826,6 +828,7 @@ fn handle_with_preflight(
                     host_grant_id.map(String::as_str),
                     &mut asks,
                     &scanned.borrow(),
+                    &written,
                 ) {
                     Ok(cover) => cover,
                     Err(response) => return response,
@@ -1065,6 +1068,7 @@ fn handle_with_preflight(
             Some(&escalation.grant_id),
             &mut permission_asks,
             &escape_targets,
+            &[],
         ) {
             return response;
         }
@@ -1589,7 +1593,7 @@ fn scanner_permission_asks(
 /// approval of a rerun: its card stands only for the targets found when it
 /// was filed, so a new one keeps its question. Only a new plain name that a
 /// wildcard matches in the same folder is no surprise. `other` holds what the
-/// scan found beside its asks.
+/// scan found beside its asks, `written` the paths found in the text.
 #[cfg(any(unix, windows))]
 fn retain_escape_safety_asks(
     ctx: &AppContext,
@@ -1597,12 +1601,14 @@ fn retain_escape_safety_asks(
     grant_id: Option<&str>,
     asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
     other: &crate::bash_permissions::scan::EscapeTargets,
+    written: &[crate::access_policy::AccessGrant],
 ) -> Result<EscapeCardCover, Response> {
     use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
     use aft_engine::sandbox_spawn::sandbox_escape::outside_targets_covered;
 
     let mut remaining = asks.clone();
-    let mut cover = ctx.take_outside_asks_for_escape_card(req_id, &mut remaining, other)?;
+    let mut cover =
+        ctx.take_outside_asks_for_escape_card(req_id, &mut remaining, other, written)?;
     let outside = &mut cover.outside;
     // The folders of matched names, each as itself and not with its contents.
     let matched: std::collections::HashSet<_> = other.matched.iter().collect();

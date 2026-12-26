@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::access_policy::AccessGrant;
 use crate::bash_permissions::scan::EscapeArgumentReport;
 use crate::context::AppContext;
 use crate::protocol::Response;
@@ -46,6 +47,8 @@ pub(super) fn capture<T>(
 ///
 /// A setting in `env` that can choose what runs is refused by its name, because
 /// the card doesn't show `env`. Written in the command, the person sees it.
+///
+/// Returns every path found in the text.
 pub(super) fn check_written(
     ctx: &AppContext,
     req_id: &str,
@@ -53,7 +56,7 @@ pub(super) fn check_written(
     request_env: &HashMap<String, String>,
     cwds: &[&Path],
     mut arguments: EscapeArgumentReport,
-) -> Result<(), Response> {
+) -> Result<Vec<AccessGrant>, Response> {
     let mut folders: Vec<&Path> = Vec::new();
     for cwd in cwds {
         if !folders.contains(cwd) {
@@ -71,6 +74,7 @@ pub(super) fn check_written(
         }
     }
     ctx.check_shell_escape_argument_targets(req_id, &arguments.written)?;
+    let written = std::mem::take(&mut arguments.written);
     check_unplaced(ctx, req_id, command, request_env, arguments)?;
     let mut names: Vec<&String> = request_env.keys().collect();
     names.sort();
@@ -79,7 +83,7 @@ pub(super) fn check_written(
         .find(|name| crate::bash_env::can_choose_programs(name))
     {
         Some(name) => Err(hidden_setting_refusal(req_id, name)),
-        None => Ok(()),
+        None => Ok(written),
     }
 }
 
@@ -153,7 +157,7 @@ pub(super) fn recheck_at_launch(
     hooks::before_launch_recheck();
     let ((), arguments) = capture(powershell, scan);
     ctx.check_shell_escape_argument_targets(req_id, &arguments.targets)?;
-    check_written(ctx, req_id, command, request_env, cwds, arguments)
+    check_written(ctx, req_id, command, request_env, cwds, arguments).map(drop)
 }
 
 /// Lets a test change the filesystem between the card's check and the
