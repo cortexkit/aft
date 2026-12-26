@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -92,9 +93,16 @@ function restoreAutoUpdateSnapshot(snapshot: AutoUpdateSnapshot): void {
 /**
  * Write a manifest or lockfile through a temporary file in the same directory
  * and a rename (as config-file-migration.ts does), so a full disk or a crash
- * mid-write never truncates OpenCode's package.json or package-lock.json.
+ * mid-write never truncates OpenCode's package.json or package-lock.json. A
+ * link stays a link: the file it leads to is replaced.
  */
-function writeFileAtomically(targetPath: string, content: string): void {
+function writeFileAtomically(path: string, content: string): void {
+  let targetPath = path;
+  try {
+    targetPath = realpathSync(path);
+  } catch {
+    // A file that doesn't exist yet is created under its own name.
+  }
   const tmpPath = join(
     dirname(targetPath),
     `.${basename(targetPath)}.${process.pid}.${randomUUID()}.tmp`,

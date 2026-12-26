@@ -728,6 +728,21 @@ describe("auto-update-checker atomic manifest writes", () => {
     }
   });
 
+  test.skipIf(process.platform === "win32")("a linked package.json stays a link", async () => {
+    const f = makeInstallRoot();
+    try {
+      const { preparePackageUpdate } = await freshCacheImport();
+      const kept = join(f.root, "dotfiles-package.json");
+      fs.renameSync(f.packageJsonPath, kept);
+      fs.symlinkSync(kept, f.packageJsonPath);
+      expect(preparePackageUpdate("0.17.2", pkgName, f.runtimePath)).toBe(f.root);
+      expect(fs.lstatSync(f.packageJsonPath).isSymbolicLink()).toBe(true);
+      expect(JSON.parse(fs.readFileSync(kept, "utf-8")).dependencies[pkgName]).toBe("0.17.2");
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
   test("restoring a snapshot also replaces both files by rename", async () => {
     const f = makeInstallRoot();
     try {
