@@ -74,6 +74,27 @@ mod sandboxed {
     use aft::worker_jail_canary::with_test_preparation_home;
     use std::os::unix::fs::PermissionsExt;
 
+    /// Run `test` in a process without Cargo's target variables, unless this
+    /// is one. `strict` lets a worker write to the folder they name, and
+    /// refuses to when that folder holds the protected storage of these tests.
+    fn ran_without_cargo_target(test: &str) -> bool {
+        const NAMES: [&str; 2] = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"];
+        if NAMES.iter().all(|name| std::env::var_os(name).is_none()) {
+            return false;
+        }
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([&format!("{module}::{test}"), "--exact", "--nocapture"]);
+        for name in NAMES {
+            child.env_remove(name);
+        }
+        let output = child.output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        eprintln!("{text}{}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success() && text.contains("1 passed"));
+        true
+    }
+
     /// Keeps the marker file of a `strict` worker out of the real account. The
     /// redirection belongs to a thread, and `inspect` starts servers on others.
     struct WithAccount {
@@ -218,6 +239,11 @@ mod sandboxed {
 
     #[test]
     fn a_workers_own_server_program_serves_but_cannot_leave_the_sandbox() {
+        if ran_without_cargo_target(
+            "a_workers_own_server_program_serves_but_cannot_leave_the_sandbox",
+        ) {
+            return;
+        }
         for level in [SandboxMode::Standard, SandboxMode::Strict] {
             let worker = Worker::new(level);
             install_curious_server(&worker);
@@ -311,6 +337,10 @@ mod sandboxed {
         if !crate::helpers::real_rust_analyzer_available("worker_rust_analyzer") {
             return;
         }
+        if ran_without_cargo_target("real_rust_analyzer_reports_to_a_worker_at_standard_and_strict")
+        {
+            return;
+        }
         for level in [SandboxMode::Standard, SandboxMode::Strict] {
             let worker = Worker::new(level);
             write_file(
@@ -342,6 +372,9 @@ mod sandboxed {
             eprintln!("SKIP worker_typescript: AFT_TEST_LSP_BIN_DIR not set (requires typescript-language-server and typescript)");
             return;
         };
+        if ran_without_cargo_target("real_typescript_reports_to_a_worker_at_standard_and_strict") {
+            return;
+        }
         for level in [SandboxMode::Standard, SandboxMode::Strict] {
             let worker = Worker::new(level);
             // A copy: AFT confirms no diagnostics for a project whose packages
