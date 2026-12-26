@@ -119,6 +119,19 @@ fn a_password_that_sudo_could_not_read_is_logged() {
 }
 
 #[test]
+fn a_password_that_sudo_does_not_take_is_logged() {
+    let script = "exec 0<&-\nprintf '%s' \"$SUDO_PROMPT\" >&2\nsleep 0.3\n";
+    let (lines, writes) = run(call(PASSWORD), script);
+    assert_eq!(writes, 0);
+    assert_line(
+        &lines,
+        "handoff_failed",
+        "secret_handoff_failed",
+        "bash-sudo",
+    );
+}
+
+#[test]
 fn sudo_that_needs_a_terminal_is_logged() {
     let script = "echo 'sudo: a terminal is required to read the password' >&2\nsleep 0.3\n";
     let (lines, writes) = run(call(PASSWORD), script);

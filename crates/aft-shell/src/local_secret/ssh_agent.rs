@@ -249,12 +249,7 @@ impl Agent {
                         put_string(&mut response, signature);
                         let mut framed = Vec::new();
                         put_string(&mut framed, &response);
-                        connection.send_sync(&framed).map_err(|error| match error {
-                            Refusal::SecretNotDelivered => {
-                                Refusal::nothing(Program::Ssh, NothingGiven::HandoffFailed)
-                            }
-                            error => error,
-                        })
+                        connection.send_sync(&framed)
                     };
                     match state
                         .sign(self.backend.as_ref(), login, key, data, flags, &mut deliver)
@@ -605,6 +600,13 @@ impl State {
                 return Err(refusal);
             }
             if let Err(refusal) = deliver(signature) {
+                // The connection doesn't know that it carried an approved signature.
+                let refusal = match refusal {
+                    Refusal::SecretNotDelivered => {
+                        Refusal::nothing(Program::Ssh, NothingGiven::HandoffFailed)
+                    }
+                    refusal => refusal,
+                };
                 failure = Some(SignError::Refusal(refusal));
                 return Err(refusal);
             }
@@ -1337,6 +1339,27 @@ mod tests {
             "The signature for this login was not valid, so nothing was sent."
         );
         assert_eq!(signer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_signature_that_does_not_reach_ssh_is_no_unreadable_typed_secret() {
+        let (_, key) = test_key(1);
+        let signer = Signer {
+            seed: 1,
+            calls: AtomicUsize::new(0),
+        };
+        let result = bound(&key)
+            .sign(&signer, &login(), &key, &auth(&key), 0, &mut |_| {
+                Err(Refusal::SecretNotDelivered)
+            })
+            .await;
+        let Err(SignError::Refusal(refusal)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(
+            refusal.render(),
+            "AFT could not hand the secret to ssh, so nothing was sent; run the command again."
+        );
     }
 
     #[tokio::test]

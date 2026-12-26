@@ -120,7 +120,8 @@ impl SecretRequestInvalidReason {
 #[serde(rename_all = "snake_case")]
 pub enum NothingGiven {
     CardWithdrawn,
-    /// The authorization scope of the Fonso, worker or program run has ended.
+    /// The authorization that the command ran under was revoked, because the agent,
+    /// worker or program run that asked is over.
     AskerEnded,
     /// The approval service answered a read of the card with an error.
     CardUnreadable,
