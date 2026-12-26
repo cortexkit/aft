@@ -1399,9 +1399,9 @@ fn escape_preflight_reply(f: &Fixture, no_responder: bool, arguments: Value) -> 
 /// A command the reader cannot follow reaches the card as written, also on a
 /// route without a shell-permission responder. That route once kept the
 /// unreadable ask, which nobody there can answer, so the command was refused.
-/// The person decided on 19 December 2026 that protected paths are refused and
-/// the card decides about everything else. Only configured shell permissions
-/// still ask first.
+/// The rule for every route is that protected paths are refused and the card
+/// decides about everything else. Only configured shell permissions still ask
+/// first.
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_unreadable_bash_reaches_the_card_unless_shell_permissions_ask() {
