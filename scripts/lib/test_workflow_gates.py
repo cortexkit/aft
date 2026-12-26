@@ -2188,6 +2188,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
                 {
                   printf '%s [aft-startup] pid=42 phase=nonce_capture_start elapsed_ms=0\n' "$stamp"
                   printf '%s [aft] INFO subc attach: authenticated to daemon via cookie-unseen\n' "$stamp"
+                  printf '%s INFO  aft: subc attach authenticated to the daemon path=cookie-unseen\n' "$stamp"
                   printf '%s INFO  aft: readiness: flipped ready after 10 ms (cookie-unseen)\n' "$stamp"
                   for ((i=0; i<3000; i++)); do printf '%s oversized module message cookie-unseen\n' "$stamp"; done
                   printf '%s WARN  aft: cookie-unseen\n' "$stamp"
@@ -2223,6 +2224,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
                           logs["test.stderr.log"])
             self.assertIn("module_warming", logs["test.stderr.log"])
             self.assertIn("aft_stderr WARN (details omitted)", logs["modules.log"])
+            self.assertEqual(logs["timeline.log"].count("aft_authenticated"), 2)
             for phase in ("test_start", "image_deploy_start", "daemon_connection_published", "aft_authenticated",
                           "aft_ready", "daemon_route_accepted_aft", "test_exit 7"):
                 self.assertIn(phase, logs["timeline.log"])
