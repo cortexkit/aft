@@ -108,6 +108,7 @@ fn bun_subcommand(command: &str) -> Option<String> {
 fn compress_package(output: &str) -> String {
     let mut result = Vec::new();
     let mut last_content_line = None;
+    let mut in_binaries = false;
     for line in output.lines() {
         if is_bun_progress(line) {
             continue;
@@ -123,9 +124,13 @@ fn compress_package(output: &str) -> String {
             || trimmed.starts_with("warn:")
             || trimmed.starts_with("bun install error:")
             || trimmed.starts_with("Saved lockfile")
+            || trimmed.starts_with("installed ")
+            || in_binaries && trimmed.starts_with("- ")
         {
             result.push(line.to_string());
         }
+        // `installed semver@7.8.6 with binaries:`, then one ` - name` a line.
+        in_binaries = trimmed.starts_with("installed ") || in_binaries && trimmed.starts_with("- ");
     }
     // Never reduce a non-empty install to nothing: whatever bun printed last
     // is its verdict, and an empty reply hides whether the install ran at all.
@@ -569,6 +574,16 @@ mod tests {
         assert_eq!(
             compressed.text,
             "Checked 437 installs across 463 packages (no changes) [18.00ms]"
+        );
+    }
+
+    #[test]
+    fn bun_add_keeps_the_installed_version_and_its_binaries() {
+        // `bun add semver` of Bun 1.4.4.
+        let output = "bun add v1.4.4 (38afee6c8)\nResolving dependencies\nResolved, downloaded and extracted [4]\nSaved lockfile\n\ninstalled semver@7.8.6 with binaries:\n - semver\n\n1 package installed [333.00ms]\n";
+        assert_eq!(
+            BunCompressor.compress("bun add semver", output),
+            "Saved lockfile\ninstalled semver@7.8.6 with binaries:\n - semver\n1 package installed [333.00ms]"
         );
     }
 
