@@ -31,13 +31,16 @@ const CASES: [Case; 2] = [
     },
 ];
 
-/// The service hashes the program of a module and takes none over 512 MiB. The
-/// debug build is larger, so this one leaves out its debug information.
+/// The largest program of a module that the service takes.
+const PROGRAM_LIMIT: u64 = 512 * 1024 * 1024;
+
+/// The debug build is over [`PROGRAM_LIMIT`], so this one leaves out its debug
+/// information and its symbols.
 fn small_binary() -> PathBuf {
     let scratch = tempfile::tempdir().unwrap();
     let stripped = scratch.path().join("aft");
     let output = Command::new("objcopy")
-        .arg("--strip-debug")
+        .arg("--strip-all")
         .arg(aft_binary::source_binary())
         .arg(&stripped)
         .output()
@@ -48,6 +51,12 @@ fn small_binary() -> PathBuf {
         String::from_utf8_lossy(&output.stderr)
     );
     let bytes = std::fs::read(stripped).unwrap();
+    let mib = bytes.len() / (1024 * 1024);
+    println!("AFT without debug information and symbols: {mib} MiB");
+    assert!(
+        bytes.len() as u64 <= PROGRAM_LIMIT,
+        "the service refuses a program of {mib} MiB"
+    );
     crate::test_helpers::executable_cache::cached_executable_named(&bytes, "aft").unwrap()
 }
 
