@@ -289,7 +289,7 @@ mod replaced {
         refused(HeldEntry::with_folders(&path, &mut Vec::new()));
     }
 
-    /// A lookup error other than a missing mount still refuses the read.
+    /// A lookup error other than an unavailable `/proc` mount still refuses the read.
     #[test]
     fn a_system_that_names_no_open_file_gets_its_own_refusal() {
         use crate::opened_floor::LOCATION_UNKNOWN;
