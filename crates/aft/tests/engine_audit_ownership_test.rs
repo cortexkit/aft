@@ -123,6 +123,7 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-tools/src/commands/semantic_search/first_text_wait.rs",
                 "crates/aft-index/src/search_state/generation_token.rs",
                 "crates/aft-tools/src/commands/semantic_search/kind_priors.rs",
+                "crates/aft-tools/src/commands/semantic_search/embed_refusal.rs",
                 "crates/aft-tools/src/commands/semantic_search/lane_gap.rs",
                 "crates/aft-tools/src/commands/semantic_search/matching_source_cache.rs",
                 "crates/aft-tools/src/commands/semantic_search/meaning_off.rs",

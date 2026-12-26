@@ -602,6 +602,8 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     let mut response = Response::success(&req.id, body);
+    response.notices.read_from_disk =
+        result.files_read_directly > 0 && result.files_read_directly == result.files_searched;
     if matches!(result.index_status, crate::search_index::IndexStatus::Ready) {
         let roots = scope
             .roots
@@ -2428,6 +2430,15 @@ mod tests {
             "{:?}",
             response.data
         );
+
+        // Changes that an index hasn't taken in can't be missing here.
+        let mut response = response;
+        let answer = response.data.clone();
+        crate::response_finalize::attach_watcher_query_gap(&mut response, true);
+        assert_eq!(response.data, answer);
+        response.notices.read_from_disk = false;
+        crate::response_finalize::attach_watcher_query_gap(&mut response, true);
+        assert_eq!(response.data["complete"], false);
     }
 
     #[test]

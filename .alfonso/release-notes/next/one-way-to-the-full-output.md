@@ -1,0 +1,1 @@
+- The notice about a finished background command names one way to its full output instead of two.

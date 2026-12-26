@@ -69,6 +69,17 @@ struct Seen {
 }
 
 impl Seen {
+    /// How many connections carried a request about a card. AFT asks on others
+    /// what the vault can do.
+    fn card_connections(&self) -> usize {
+        let numbers: std::collections::BTreeSet<_> = self
+            .calls
+            .iter()
+            .map(|(connection, _)| connection)
+            .collect();
+        numbers.len()
+    }
+
     fn count(&self, method: &str) -> usize {
         self.calls.iter().filter(|(_, name)| name == method).count()
     }
@@ -598,7 +609,7 @@ fn six_ssh_commands_in_a_row_each_get_their_own_answer() {
         .load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(signs, 5);
     // A login that waited for a dead connection would have opened another one.
-    assert_eq!(installed.daemon.seen.lock().unwrap().served, 1);
+    assert_eq!(installed.daemon.seen.lock().unwrap().card_connections(), 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -649,7 +660,7 @@ fn six_git_commands_in_a_row_each_get_their_own_answer() {
         let allowed = number - usize::from(number >= 3);
         assert_eq!(logins.0.load(Ordering::SeqCst), allowed, "{number}");
     }
-    assert_eq!(installed.daemon.seen.lock().unwrap().served, 1);
+    assert_eq!(installed.daemon.seen.lock().unwrap().card_connections(), 1);
 }
 
 /// Every everyday card and every sandbox escape asks what Cingulate can do.

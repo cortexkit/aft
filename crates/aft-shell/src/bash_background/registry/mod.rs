@@ -191,7 +191,8 @@ mod display_bodies;
 mod display_finish;
 #[path = "../recovery_hints.rs"]
 mod recovery_hints;
-use recovery_hints::{is_recovery_marker, recovery_marker, structured_output_pointer};
+pub(super) use recovery_hints::is_recovery_marker;
+use recovery_hints::{recovery_marker, structured_output_pointer};
 #[path = "../lifecycle_scope.rs"]
 mod lifecycle_scope;
 #[path = "../scope_runtime.rs"]

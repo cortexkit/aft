@@ -1973,7 +1973,7 @@ fn cortexkit_data_denial_message(rule: FloorRule, path: &Path) -> Option<String>
     Some(match rule {
         FloorRule::CortexkitModuleData => format!("AFT's file tools never open files in the CortexKit data folder (~/.local/share/cortexkit/), because modules keep live databases there. Ask the owner of the CortexKit daemon about '{path}'."),
         FloorRule::CortexkitBusDataWrite => format!("path '{path}' is in a CortexKit message-bus data folder. AFT's file tools never write there, because the module rewrites these files while it runs."),
-        FloorRule::CortexkitDatabase => format!("path '{path}' is a CortexKit database file. AFT's file tools never open it, because modules manage their own databases. Use the owning module's own commands."),
+        FloorRule::CortexkitDatabase => format!("path '{path}' belongs to a CortexKit database. AFT's file tools never open it, because modules manage their own databases. Use the owning module's own commands."),
         FloorRule::SavedOutputs => format!("path '{path}' is in the folder for saved tool outputs. Only `read`, `grep` and shell commands open a file there, and only for the session it was saved for. Nothing can change it."),
         FloorRule::CortexkitCredential => format!("path '{path}' is a CortexKit credential file. AFT's file tools never open it, because it may contain passwords, tokens or keys."),
         _ => return None,
@@ -2548,7 +2548,7 @@ mod tests {
         let policy = AccessPolicy::from_config(&config, &storage, vec![], &home);
         let data_denial = "AFT's file tools never open files in the CortexKit data folder (~/.local/share/cortexkit/), because modules keep live databases there. Ask the owner of the CortexKit daemon about '<path>'.";
         for (relative, expected) in [
-            (".local/share/cortexkit/synapse/memory.db", "path '<path>' is a CortexKit database file. AFT's file tools never open it, because modules manage their own databases. Use the owning module's own commands."),
+            (".local/share/cortexkit/synapse/memory.db", "path '<path>' belongs to a CortexKit database. AFT's file tools never open it, because modules manage their own databases. Use the owning module's own commands."),
             (".local/share/cortexkit/synapse/api-ToKeN", "path '<path>' is a CortexKit credential file. AFT's file tools never open it, because it may contain passwords, tokens or keys."),
             (".local/share/cortexkit/run/probe.json", data_denial),
             (".local/share/cortexkit/signing/probe.json", data_denial),

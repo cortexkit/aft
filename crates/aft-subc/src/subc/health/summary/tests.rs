@@ -121,7 +121,7 @@ fn health_summary_prefers_outages_to_notices_and_leaves_the_report_verdict_alone
         ),
         (
             both(&ok, None, Some(Reason::SettingsEntriesSkipped)),
-            "settings it could recover",
+            "leaves out some settings",
         ),
         (
             both(&ok, None, Some(Reason::SettingsApprovalPending)),

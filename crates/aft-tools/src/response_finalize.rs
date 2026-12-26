@@ -1498,7 +1498,11 @@ fn callgraph_pending_notice(response: &Response) -> Option<String> {
 }
 
 pub fn attach_watcher_query_gap(response: &mut Response, pending: bool) {
-    if !pending || !response.success || response.notices.side_copy_callgraph {
+    if !pending
+        || !response.success
+        || response.notices.side_copy_callgraph
+        || response.notices.read_from_disk
+    {
         return;
     }
     if let Some(data) = response.data.as_object_mut() {

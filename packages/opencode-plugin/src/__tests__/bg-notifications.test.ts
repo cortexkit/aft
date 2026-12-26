@@ -324,6 +324,24 @@ describe("OpenCode background notifications", () => {
     expect(reminder).toContain('For truncated tasks, use bash_status({ taskId: "..." })');
   });
 
+  test("names one way to the full output", () => {
+    const reminder = (output_preview: string) =>
+      formatSystemReminder([
+        {
+          task_id: "abc",
+          status: "completed",
+          exit_code: 0,
+          command: "make",
+          output_preview,
+          output_truncated: true,
+        },
+      ]);
+    expect(reminder("last line")).toContain("For truncated tasks");
+    expect(
+      reminder('[truncated output; full output: read "/tmp/io/stdout"]\nlast line'),
+    ).not.toContain("For truncated tasks");
+  });
+
   test("strips ANSI escape sequences from output preview", () => {
     const reminder = formatSystemReminder([
       {
