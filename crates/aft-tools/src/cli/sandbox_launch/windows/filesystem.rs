@@ -44,8 +44,19 @@ fn close_absent_names(filesystem: &mut Value) -> io::Result<()> {
     let list = |field: &str| -> io::Result<Vec<PathBuf>> {
         serde_json::from_value(filesystem[field].clone()).map_err(io::Error::other)
     };
-    let mut grants = list("readwritePaths")?;
-    grants.extend(list("readonlyPaths")?);
+    // Denied paths are resolved already. A grant can still be spelled with a
+    // short name or lead through a link, and would then seem to lie elsewhere.
+    let mut grants = Vec::new();
+    for grant in list("readwritePaths")?
+        .into_iter()
+        .chain(list("readonlyPaths")?)
+    {
+        match grant.canonicalize() {
+            Ok(grant) => grants.push(grant),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
     let mut kept = Vec::new();
     for path in list("deniedPaths")? {
         match std::fs::symlink_metadata(&path) {
@@ -158,6 +169,30 @@ mod tests {
             filesystem["deniedPaths"],
             serde_json::json!([spelled(private.join("here")), spelled(project.join(".git"))])
         );
+    }
+
+    #[test]
+    fn a_grant_that_leads_through_a_link_still_closes_an_absent_name() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let (project, link) = (root.join("project"), root.join("link"));
+        std::fs::create_dir(&project).unwrap();
+        // A junction needs no rights that a test may lack.
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args(
+                [&link, &project].map(|path| aft_base::windows_path::normalize_windows_path(path)),
+            )
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let mut filesystem = serde_json::json!({
+            "readwritePaths": [link],
+            "readonlyPaths": [],
+            "deniedPaths": [project.join(".git")],
+        });
+        super::prepare(&mut filesystem).unwrap();
+        assert_eq!(filesystem["deniedPaths"].as_array().unwrap().len(), 1);
     }
 
     #[test]

@@ -195,6 +195,9 @@ mod tests {
         let below = folder.join("below");
         std::fs::create_dir_all(&below).unwrap();
         let user = std::env::var("USERNAME").unwrap();
+        // Where the parent folder passes nothing on, Windows gives a new folder
+        // entries of its own, which `/inheritance:r` would leave in place.
+        icacls(&folder, &["/reset"]);
         icacls(
             &folder,
             &["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")],

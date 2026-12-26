@@ -103,6 +103,8 @@ Move-Item -LiteralPath $launcher -Destination $env:AFT_WINDOWS_LAUNCHER
 foreach ($data in $env:LOCALAPPDATA, $env:APPDATA) {
     $private = Join-Path $data 'cortexkit'
     $null = New-Item -ItemType Directory -Force $private
+    # Without the reset, entries that the folder didn't inherit would stay.
+    icacls $private /reset /Q
     icacls $private /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" /Q
 }
 
