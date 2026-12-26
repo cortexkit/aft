@@ -442,6 +442,39 @@ fn an_older_checkpoint_of_only_the_link_still_restores() {
 }
 
 #[test]
+fn a_checkpoint_of_both_entries_restores_only_the_named_link() {
+    for legacy in [true, false] {
+        let f = fixture();
+        let saved = if legacy {
+            let session = request("checkpoint", json!({})).session().to_owned();
+            f.ctx
+                .checkpoint()
+                .lock()
+                .create_for_files(&session, "before", vec![f.link.clone(), f.target.clone()])
+                .unwrap()
+                .file_count
+        } else {
+            let saved = save(&f.ctx, json!([f.link, f.target]));
+            assert!(saved.success, "{saved:?}");
+            saved.data["file_count"].as_u64().unwrap() as usize
+        };
+        assert_eq!(saved, 2);
+        drop(f.ctx);
+        let ctx = start(&f.root);
+        std::fs::write(&f.target, "newer text\n").unwrap();
+        std::fs::remove_file(&f.link).unwrap();
+        symlink("other.ts", &f.link).unwrap();
+
+        let restored = restore(&ctx, json!({"file": f.link}));
+
+        assert!(restored.success, "{restored:?}");
+        assert_eq!(restored.data["paths"], json!([f.link]));
+        assert_eq!(std::fs::read_link(&f.link).unwrap(), Path::new("agents.ts"));
+        assert_eq!(text(&f.target), "newer text\n");
+    }
+}
+
+#[test]
 fn a_checkpoint_of_a_link_is_refused_where_an_edit_through_it_is() {
     let f = fixture();
     let outside = tempfile::NamedTempFile::new().unwrap();

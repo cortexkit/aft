@@ -712,6 +712,12 @@ pub fn is_sqlite_or_metadata(path: &Path) -> bool {
     is_excluded_file(path) || crate::live_db_files::is_live_sqlite_file(path)
 }
 
+/// Prefilter a recorded non-link entry without another filesystem lookup.
+#[cfg(target_os = "linux")]
+pub fn has_sqlite_or_metadata_name(path: &Path, is_dir: bool) -> bool {
+    crate::os_metadata::is_os_metadata_path(path) || !is_dir && has_sqlite_suffix(path)
+}
+
 /// Only explicit, ownership-checked registered task artifacts may bypass the
 /// storage root exclusion. SQLite names and aliases remain forbidden.
 pub fn reader_bounded(

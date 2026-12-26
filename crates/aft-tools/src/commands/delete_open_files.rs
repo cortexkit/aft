@@ -2,7 +2,7 @@
 //! directory: no process uses the requested files.
 //!
 //! On Linux, `authorize_delete_location` admits such a file, and
-//! [`OpenFileCheck::check`] must pass before the first unlink. On the other
+//! the open-file check must pass before the first unlink. On the other
 //! platforms the access policy refuses the file, thus there is no check here.
 
 use std::path::Path;
@@ -11,8 +11,26 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
+use super::delete_tree::TreeManifest;
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
+
+#[cfg(target_os = "linux")]
+type Identity = (u64, u64);
+
+#[cfg(target_os = "linux")]
+struct Target {
+    requested: String,
+    location: PathBuf,
+    entries: Option<Vec<super::delete_tree::TreeEntry>>,
+}
+
+#[cfg(target_os = "linux")]
+enum ScanResult {
+    Free(std::collections::HashSet<Identity>),
+    Changed,
+    InUse(String, String),
+}
 
 /// The scan has its own threads. A stat of a file on a dead mount can hang, and
 /// must not take the threads that all file tools share. When all threads here
@@ -26,24 +44,54 @@ thread_local! {
     pub(crate) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Make the scans of this thread fail as a scan that is too slow.
     pub(crate) static FAIL_SCANS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Simulate a slow directory walk inside the open-file scan only.
+    pub(crate) static FAIL_TREE_WALKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The targets of one call that no scan examined yet.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 pub(crate) struct OpenFileCheck {
-    /// The spelling of the caller and the authorized location.
-    pending: Vec<(String, PathBuf)>,
+    pending: Vec<Target>,
 }
 
 #[cfg(target_os = "linux")]
 impl OpenFileCheck {
     /// Add a target of a batch, so that the first scan examines it too.
     pub(crate) fn add(&mut self, requested: &str, location: &Path) {
-        if !self.pending.iter().any(|(_, known)| known == location) {
-            self.pending
-                .push((requested.to_owned(), location.to_owned()));
+        if !self
+            .pending
+            .iter()
+            .any(|target| target.location == location)
+        {
+            self.pending.push(Target {
+                requested: requested.to_owned(),
+                location: location.to_owned(),
+                entries: None,
+            });
         }
+    }
+
+    pub(crate) fn check_entry(
+        &mut self,
+        req: &RawRequest,
+        ctx: &AppContext,
+        requested: &Path,
+        location: &Path,
+        identity: impl FnOnce() -> Option<Identity>,
+    ) -> Result<(), Response> {
+        self.check(req, ctx, requested, location, None, identity)
+    }
+
+    pub(crate) fn check_tree(
+        &mut self,
+        req: &RawRequest,
+        ctx: &AppContext,
+        requested: &Path,
+        location: &Path,
+        manifest: &TreeManifest,
+    ) -> Result<(), Response> {
+        self.check(req, ctx, requested, location, Some(manifest), || None)
     }
 
     /// Refuse when a process uses a target that contains a SQLite file under
@@ -54,33 +102,45 @@ impl OpenFileCheck {
     /// the batch before a deletion. Each later call examines its own target
     /// again, because programs can open or move files in the meantime.
     ///
-    /// `objects` gives the device and inode of all that this unlink or tree
-    /// removal deletes. A scan uses paths, so another program can put a
-    /// different file there. Only objects that the scan examined are deleted.
+    /// A scan uses paths, so another program can put a different file there.
+    /// The unlink checks its entry's identity against the scan; a tree uses
+    /// the manifest's identities both here and during removal.
     ///
     /// This race stays: a process can open a file between the scan and its
     /// unlink, because Linux cannot unlink a file on the condition that no
     /// process has it open.
-    pub(crate) fn check(
+    fn check(
         &mut self,
         req: &RawRequest,
         ctx: &AppContext,
         requested: &Path,
         location: &Path,
-        objects: &dyn Fn() -> Vec<Option<(u64, u64)>>,
+        manifest: Option<&TreeManifest>,
+        identity: impl FnOnce() -> Option<Identity>,
     ) -> Result<(), Response> {
         self.add(&requested.to_string_lossy(), location);
         let guarded = ctx.access_policy(&req.id)?.standalone_temp_guard_roots;
         let is_guarded = |location: &Path| guarded.iter().any(|root| location.starts_with(root));
-        let targets: Vec<_> = std::mem::take(&mut self.pending)
+        let current_guarded = is_guarded(location);
+        let targets = std::mem::take(&mut self.pending)
             .into_iter()
-            .filter(|(_, location)| is_guarded(location))
+            .filter(|target| is_guarded(&target.location))
+            .map(|mut target| {
+                if target.location == location {
+                    target.entries = manifest.map(|manifest| manifest.entries.clone());
+                }
+                target
+            })
             .collect();
-        let examined = scan(req, targets)?;
-        let known =
-            |object: &Option<(u64, u64)>| object.is_some_and(|object| examined.contains(&object));
-        if !is_guarded(location) || objects().iter().all(known) {
-            return Ok(());
+        match scan(req, targets)? {
+            ScanResult::Free(examined)
+                if !current_guarded
+                    || manifest.is_some()
+                    || identity().is_some_and(|id| examined.contains(&id)) =>
+            {
+                return Ok(())
+            }
+            _ => {}
         }
         Err(Response::error(
             &req.id,
@@ -95,26 +155,27 @@ impl OpenFileCheck {
 
 /// The objects at `targets`, by device and inode, when no process uses them.
 #[cfg(target_os = "linux")]
-fn scan(
-    req: &RawRequest,
-    targets: Vec<(String, PathBuf)>,
-) -> Result<std::collections::HashSet<(u64, u64)>, Response> {
-    let Some((_, first)) = targets.first() else {
-        return Ok(Default::default());
+fn scan(req: &RawRequest, targets: Vec<Target>) -> Result<ScanResult, Response> {
+    let Some(first) = targets.first() else {
+        return Ok(ScanResult::Free(Default::default()));
     };
     #[cfg(test)]
     SCANS.with(|scans| scans.set(scans.get() + 1));
-    let first = first.clone();
+    let first = first.location.clone();
     // The scan thread does not know the tool names of this request.
     let delete_tool = aft_base::host_tool_names::reply_tool_name("aft_delete");
     // A scan that fails or is too slow does not show that the files are free.
     #[cfg(test)]
     let fail = FAIL_SCANS.with(std::cell::Cell::get);
-    let (examined, refusal) = SCAN_POOL.run(&first, None, move |_| {
+    #[cfg(test)]
+    let fail_walk = FAIL_TREE_WALKS.with(std::cell::Cell::get);
+    let scanned = SCAN_POOL.run(&first, None, move |_| {
         #[cfg(test)]
         if fail {
             return Err(std::io::ErrorKind::TimedOut.into());
         }
+        #[cfg(test)]
+        FAIL_TREE_WALKS.set(fail_walk);
         // Stop before the caller stops waiting for this thread.
         linux::refusal(
             &targets,
@@ -131,14 +192,14 @@ fn scan(
             serde_json::json!({ "refused_file": null }),
         )
     })?;
-    match refusal {
-        None => Ok(examined),
-        Some((requested, message)) => Err(Response::error_with_data(
+    match scanned {
+        ScanResult::InUse(requested, message) => Err(Response::error_with_data(
             &req.id,
             "unsafe_temp_path",
             message,
             serde_json::json!({ "refused_file": requested }),
         )),
+        other => Ok(other),
     }
 }
 
@@ -151,13 +212,24 @@ pub(crate) struct OpenFileCheck;
 impl OpenFileCheck {
     pub(crate) fn add(&mut self, _requested: &str, _location: &Path) {}
 
-    pub(crate) fn check(
+    pub(crate) fn check_entry(
         &mut self,
         _req: &RawRequest,
         _ctx: &AppContext,
         _requested: &Path,
         _location: &Path,
-        _objects: &dyn Fn() -> Vec<Option<(u64, u64)>>,
+        _identity: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> Result<(), Response> {
+        Ok(())
+    }
+
+    pub(crate) fn check_tree(
+        &mut self,
+        _req: &RawRequest,
+        _ctx: &AppContext,
+        _requested: &Path,
+        _location: &Path,
+        _manifest: &TreeManifest,
     ) -> Result<(), Response> {
         Ok(())
     }
@@ -173,8 +245,12 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
-    use crate::access_policy::temp::{is_sqlite_file, TempDenial, TempReason};
+    use super::{Identity, ScanResult, Target};
+    use crate::access_policy::temp::{
+        has_sqlite_file_name, is_sqlite_file, TempDenial, TempReason,
+    };
     use crate::access_policy::AccessOperation;
+    use crate::commands::delete_tree::{NodeKind, TreeEntry};
 
     const COMPANIONS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
@@ -199,10 +275,12 @@ mod linux {
         }
 
         fn add(&mut self, path: PathBuf, metadata: &std::fs::Metadata, target: usize) {
-            self.inodes.insert(metadata.ino());
-            self.by_identity
-                .entry((metadata.dev(), metadata.ino()))
-                .or_insert((path, target));
+            self.record(path, (metadata.dev(), metadata.ino()), target);
+        }
+
+        fn record(&mut self, path: PathBuf, identity: Identity, target: usize) {
+            self.inodes.insert(identity.1);
+            self.by_identity.entry(identity).or_insert((path, target));
         }
     }
 
@@ -218,56 +296,69 @@ mod linux {
         Locked,
     }
 
-    /// The examined objects by device and inode. Then the refused target and
-    /// the message, or `None` when no process uses the targets.
     pub(super) fn refusal(
-        targets: &[(String, PathBuf)],
+        targets: &[Target],
         delete_tool: &str,
         deadline: Instant,
-    ) -> io::Result<(HashSet<(u64, u64)>, Option<(String, String)>)> {
+    ) -> io::Result<ScanResult> {
         let mut entries = Entries {
-            locations: targets.iter().map(|(_, path)| path.clone()).collect(),
-            stat_all: targets
+            locations: targets
                 .iter()
-                .any(|(_, path)| on_overlayfs(path) || path.parent().is_some_and(on_overlayfs)),
+                .map(|target| target.location.clone())
+                .collect(),
+            stat_all: targets.iter().any(|target| {
+                on_overlayfs(&target.location) || target.location.parent().is_some_and(on_overlayfs)
+            }),
             ..Default::default()
         };
         let mut sqlite = false;
         // SAFETY: geteuid has no preconditions.
         let user = unsafe { libc::geteuid() };
-        for (index, (requested, location)) in targets.iter().enumerate() {
-            let mut pending = vec![location.clone()];
-            if !location.is_dir() && is_sqlite_file(location) {
-                pending.extend(companions(location));
+        for (index, target) in targets.iter().enumerate() {
+            let mut pending = Vec::new();
+            let mut inspected = HashSet::new();
+            if let Some(recorded) = &target.entries {
+                let mut check = RecordedTarget {
+                    entries: &mut entries,
+                    sqlite: &mut sqlite,
+                    pending: &mut pending,
+                    inspected: &mut inspected,
+                    index,
+                    deadline,
+                    user,
+                };
+                if let Some(result) = check.collect(target, recorded)? {
+                    return Ok(result);
+                }
+            } else {
+                pending.push(target.location.clone());
+                if !target.location.is_dir() && is_sqlite_file(&target.location) {
+                    pending.extend(companions(&target.location));
+                }
             }
             while let Some(path) = pending.pop() {
                 in_time(deadline)?;
-                let metadata = match std::fs::symlink_metadata(&path) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
+                if !inspected.insert(path.clone()) {
+                    continue;
+                }
+                let Some(metadata) = metadata(&path)? else {
+                    continue;
                 };
-                if metadata.is_dir() {
+                // Later batch members don't yet have a delete manifest. Walk
+                // them here so a held file there can still stop the first unlink.
+                if metadata.is_dir() && target.entries.is_none() {
+                    #[cfg(test)]
+                    if super::FAIL_TREE_WALKS.get() {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
                     for entry in std::fs::read_dir(&path)? {
                         pending.push(entry?.path());
                     }
                 }
-                // SQLite follows a link at the name of a companion file, so a
-                // process can have the target open.
-                if metadata.is_symlink() && is_companion(&path) {
-                    pending.extend(path.canonicalize().ok().filter(|target| target.is_file()));
-                }
+                add_linked_companion(&mut pending, &path, &metadata);
                 if is_sqlite_file(&path) {
-                    // The scan cannot read the processes of a different user,
-                    // who is the most probable user of this file.
                     if metadata.uid() != user {
-                        let denial = TempDenial {
-                            entry: path,
-                            reason: TempReason::SqliteFile,
-                        };
-                        let message =
-                            denial.message(Path::new(requested), location, AccessOperation::Write);
-                        return Ok((HashSet::new(), Some((requested.clone(), message))));
+                        return Ok(refuse_other_owner(target, path));
                     }
                     sqlite = true;
                 }
@@ -276,12 +367,16 @@ mod linux {
         }
         let examined = entries.by_identity.keys().copied().collect();
         if !sqlite {
-            return Ok((examined, None));
+            return Ok(ScanResult::Free(examined));
         }
         let Some((pid, entry, target, usage)) = find_user(&entries, deadline)? else {
-            return Ok((examined, None));
+            return Ok(ScanResult::Free(examined));
         };
-        let (requested, location) = &targets[target];
+        let Target {
+            requested,
+            location,
+            ..
+        } = &targets[target];
         let entry = match entry.strip_prefix(location) {
             Ok(relative) if relative.as_os_str().is_empty() => PathBuf::from(requested),
             Ok(relative) => Path::new(requested).join(relative),
@@ -300,10 +395,102 @@ mod linux {
             Use::WorkingFolder => format!("has its working folder in '{}'", entry.display()),
             Use::Locked => format!("has a lock on '{}'", entry.display()),
         };
-        Ok((examined, Some((
+        Ok(ScanResult::InUse(
             requested.clone(),
             format!("temporary path '{requested}' contains a SQLite file, and {process} {usage}; AFT did not delete it. Stop this program, then call {delete_tool} again"),
-        ))))
+        ))
+    }
+
+    struct RecordedTarget<'a> {
+        entries: &'a mut Entries,
+        sqlite: &'a mut bool,
+        pending: &'a mut Vec<PathBuf>,
+        inspected: &'a mut HashSet<PathBuf>,
+        index: usize,
+        deadline: Instant,
+        user: u32,
+    }
+
+    impl RecordedTarget<'_> {
+        fn collect(
+            &mut self,
+            target: &Target,
+            recorded: &[TreeEntry],
+        ) -> io::Result<Option<ScanResult>> {
+            let Some(root) = recorded.first() else {
+                return Ok(Some(ScanResult::Changed));
+            };
+            let registered = aft_base::live_db_files::RegisteredFiles::snapshot();
+            for entry in recorded {
+                in_time(self.deadline)?;
+                let (Ok(relative), Some(identity)) =
+                    (entry.path.strip_prefix(&root.path), entry.identity)
+                else {
+                    return Ok(Some(ScanResult::Changed));
+                };
+                let path = if relative.as_os_str().is_empty() {
+                    target.location.clone()
+                } else {
+                    target.location.join(relative)
+                };
+                let directory = entry.kind == NodeKind::Directory;
+                if entry.possible_db_alias
+                    || has_sqlite_file_name(&path, directory)
+                    || registered.contains(&path, identity)
+                {
+                    let Some(metadata) = metadata(&path)? else {
+                        return Ok(Some(ScanResult::Changed));
+                    };
+                    if (metadata.dev(), metadata.ino()) != identity {
+                        return Ok(Some(ScanResult::Changed));
+                    }
+                    self.inspected.insert(path.clone());
+                    add_linked_companion(self.pending, &path, &metadata);
+                    if is_sqlite_file(&path) {
+                        if metadata.uid() != self.user {
+                            return Ok(Some(refuse_other_owner(target, path)));
+                        }
+                        *self.sqlite = true;
+                        if !directory {
+                            // A database can acquire companions after the delete made its list.
+                            self.pending.extend(companions(&path));
+                        }
+                    }
+                }
+                self.entries.record(path, identity, self.index);
+            }
+            Ok(None)
+        }
+    }
+
+    fn metadata(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn add_linked_companion(pending: &mut Vec<PathBuf>, path: &Path, metadata: &std::fs::Metadata) {
+        // SQLite follows a link at the name of a companion file, so a process
+        // can have the target open.
+        if metadata.is_symlink() && is_companion(path) {
+            pending.extend(path.canonicalize().ok().filter(|target| target.is_file()));
+        }
+    }
+
+    fn refuse_other_owner(target: &Target, entry: PathBuf) -> ScanResult {
+        // The scan cannot see the files of a different user's processes.
+        let denial = TempDenial {
+            entry,
+            reason: TempReason::SqliteFile,
+        };
+        let message = denial.message(
+            Path::new(&target.requested),
+            &target.location,
+            AccessOperation::Write,
+        );
+        ScanResult::InUse(target.requested.clone(), message)
     }
 
     /// Also `true` when the file system is not known, because stat of all files

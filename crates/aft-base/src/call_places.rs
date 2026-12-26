@@ -259,7 +259,20 @@ fn real_location(named: &Path, file: &File) -> io::Result<PathBuf> {
         if cfg!(target_os = "macos") && metadata.nlink() > 1 {
             return name_through_folder(named, &metadata);
         }
-        let location = crate::task_temp_reads::opened_location(file)?;
+        let location = crate::task_temp_reads::opened_location(file);
+        #[cfg(target_os = "linux")]
+        if let Err(error) = &location {
+            if crate::opened_location::proc_unavailable(error)
+                && metadata.is_file()
+                && crate::no_follow_file::metadata_no_follow(named).is_some_and(|found| {
+                    found.is_file()
+                        && (found.dev(), found.ino()) == (metadata.dev(), metadata.ino())
+                })
+            {
+                return Ok(named.to_path_buf());
+            }
+        }
+        let location = location?;
         // Linux adds this to the name of a file that was removed or replaced
         // after it was opened. A file can also really be called that.
         #[cfg(target_os = "linux")]

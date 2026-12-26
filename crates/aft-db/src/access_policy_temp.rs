@@ -223,12 +223,21 @@ pub(crate) fn new(entry: &Path, reason: TempReason) -> Self {
 
 /// Whether the temp guards handle `path` as a file of a SQLite database.
 pub fn is_sqlite_file(path: &Path) -> bool {
-    let sqlite_name = path.file_name().is_some_and(|name| {
+    has_sqlite_name(path) || crate::project_content::is_sqlite_or_metadata(path)
+}
+
+/// Prefilter a recorded name without checking the current filesystem.
+#[cfg(target_os = "linux")]
+pub fn has_sqlite_file_name(path: &Path, is_dir: bool) -> bool {
+    has_sqlite_name(path) || aft_base::project_content::has_sqlite_or_metadata_name(path, is_dir)
+}
+
+fn has_sqlite_name(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
         name.to_string_lossy()
             .to_ascii_lowercase()
             .contains(".sqlite")
-    });
-    sqlite_name || crate::project_content::is_sqlite_or_metadata(path)
+    })
 }
 
 /// Checks run before a temp allowance, never after opening data for modification.

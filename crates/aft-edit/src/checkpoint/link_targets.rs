@@ -1,17 +1,28 @@
-//! A checkpoint can hold a link together with the file that the link leads to.
-//! Both are ordinary entries, so nothing in the saved format connects them.
+//! Selective restore follows only the links whose targets the checkpoint added.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::{Checkpoint, CheckpointFileKind, CheckpointStore};
+use super::{Checkpoint, CheckpointFileKind, CheckpointRequest, CheckpointStore};
 use crate::error::AftError;
-use crate::path_identity::normalize_path;
-use aft_base::policy_path::policy_path;
 
 impl CheckpointStore {
-    /// The files whose text a caller means who names some of `paths`: for each
-    /// link that the checkpoint holds, the file it leads to, if that was saved
-    /// too. Up to AFT 0.75 only the link was, and then it adds nothing.
+    /// Save a named selection and remember which targets it added for links.
+    pub fn create_for_files_with_link_targets(
+        &mut self,
+        session: &str,
+        name: &str,
+        files: Vec<PathBuf>,
+        link_targets: HashMap<PathBuf, PathBuf>,
+    ) -> Result<super::CheckpointInfo, AftError> {
+        let request = CheckpointRequest::Named {
+            explicit_files: !files.is_empty(),
+        };
+        self.create_impl(session, name, files, None, None, request, link_targets)
+    }
+
+    /// Return the targets that were added for these links. Older checkpoints
+    /// have no associations, even if they contain both a link and its target.
     pub fn saved_link_targets(
         &mut self,
         session: &str,
@@ -30,28 +41,36 @@ impl CheckpointStore {
 }
 
 impl Checkpoint {
+    pub(super) fn durable_link_targets(&self) -> HashMap<PathBuf, PathBuf> {
+        // The disk format stores paths as UTF-8. Never turn a lossy spelling
+        // into a relation to a different file that actually has that name.
+        self.link_targets
+            .iter()
+            .filter(|(link, target)| link.to_str().is_some() && target.to_str().is_some())
+            .map(|(link, target)| (link.clone(), target.clone()))
+            .collect()
+    }
+
     fn saved_link_target(&self, link: &Path) -> Option<PathBuf> {
-        let CheckpointFileKind::Symlink {
-            target,
-            target_is_dir: false,
-        } = &self.file_contents.get(link)?.kind
-        else {
-            return None;
-        };
-        let saved_text_at = |place: &Path| {
-            self.file_contents
-                .iter()
-                .find(|(path, file)| {
-                    matches!(file.kind, CheckpointFileKind::Regular { .. })
-                        && normalize_path(path) == place
-                })
-                .map(|(path, _)| path.clone())
-        };
-        // Go by the saved address of the link. By now the link can lead
-        // elsewhere, and another link can stand where the file was.
-        let address = link.parent()?.join(target);
-        let entry = policy_path(address.parent()?).join(address.file_name()?);
-        // The address can also be that of a second link.
-        saved_text_at(&entry).or_else(|| saved_text_at(&policy_path(&entry)))
+        let target = self.link_targets.get(link)?;
+        Self::holds_link_and_target(&self.file_contents, link, target).then(|| target.clone())
+    }
+
+    pub(super) fn holds_link_and_target(
+        files: &HashMap<PathBuf, super::CheckpointFile>,
+        link: &Path,
+        target: &Path,
+    ) -> bool {
+        files.get(link).is_some_and(|file| {
+            matches!(
+                file.kind,
+                CheckpointFileKind::Symlink {
+                    target_is_dir: false,
+                    ..
+                }
+            )
+        }) && files
+            .get(target)
+            .is_some_and(|file| matches!(file.kind, CheckpointFileKind::Regular { .. }))
     }
 }
