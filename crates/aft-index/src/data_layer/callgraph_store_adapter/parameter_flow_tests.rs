@@ -127,6 +127,11 @@ fn impact_names_the_parameters_of_restricted_functions_and_go_methods() {
             "function sink(\n  v: number,\n) {}\nfunction middle(\n  first: number, second: number\n) { sink(first); }\n",
             ["first", "second"],
         ),
+        (
+            "lib.ts",
+            "function sink(v: unknown) {}\nfunction middle<T extends (arg: number) => void,\n                U>(cb: T, value: U) { sink(value); }\n",
+            ["cb", "value"],
+        ),
     ] {
         let answers = Answers::of(&[(file, source)]);
         let impact = impact_result(

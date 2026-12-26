@@ -69,8 +69,25 @@ fn generics_bracket(lang: LangId) -> char {
     }
 }
 
+/// Whether the bracket at `at` belongs to the name of an operator and opens no
+/// generic list: `operator<(const T& other)` in C++, `func < (a: T, b: T)` in
+/// Swift, `def <=>(other)` in Ruby.
+fn names_operator(text: &str, at: usize) -> bool {
+    let sign = |ch: char| matches!(ch, '<' | '=' | '>');
+    let named = text[..at]
+        .trim_end_matches(|ch: char| sign(ch) || ch.is_whitespace())
+        .ends_with("operator");
+    named
+        || text[at..]
+            .trim_start_matches(sign)
+            .trim_start()
+            .starts_with('(')
+}
+
 /// The receiver declared before a Go method's name, and the position just
-/// after the `(` that opens the parameter list.
+/// after the `(` that opens the parameter list. `None` when the text ends
+/// before it, also when that is inside the generic parameters: a `(` in those
+/// belongs to a type.
 ///
 /// The first `(` of a declaration can belong to something else: a visibility
 /// (`pub(crate)`), a Go receiver, a generic bound (`F: Fn(u32)`) or a
@@ -98,8 +115,11 @@ fn parameters_start(text: &str, lang: LangId) -> Option<(Option<String>, usize)>
         if ch == '(' {
             return Some((receiver, at + 1));
         }
-        // An unclosed one is not a generic list: `operator<(const T& other)`.
-        from = balanced_end(text, at + 1, lang).unwrap_or(at + 1);
+        from = match balanced_end(text, at + 1, lang) {
+            Some(end) => end,
+            None if names_operator(text, at) => at + 1,
+            None => return None,
+        };
     }
 }
 
@@ -404,6 +424,9 @@ mod tests {
                 "task,count",
             ),
             ("bool operator<(Key)", LangId::Cpp, "Key"),
+            ("bool operator< <Item>(Key)", LangId::Cpp, "Key"),
+            ("Out& operator<<(Key)", LangId::Cpp, "Key"),
+            ("def <=>(other)", LangId::Ruby, "other"),
             ("var put = func(key int) (int, error)", LangId::Go, "key"),
             (
                 "fn put(\n    key: u32, // the key, not the value\n    /* seconds */ ttl: u32,\n)",
@@ -455,6 +478,11 @@ mod tests {
             ("class Store(Base):", LangId::Python),
             ("@cache(size=3)", LangId::Python),
             ("const limit = 42", LangId::TypeScript),
+            (
+                "function run<T extends (x: number) => void,",
+                LangId::TypeScript,
+            ),
+            ("pub fn run<F: Fn(u32) -> u32,", LangId::Rust),
         ] {
             assert_eq!(parameter_list(signature, lang), None, "{signature}");
         }
@@ -466,6 +494,11 @@ mod tests {
             ("function middle(", LangId::TypeScript, true),
             ("function middle(first: number,", LangId::TypeScript, true),
             ("function middle<", LangId::TypeScript, true),
+            (
+                "function middle<T extends (arg: number) => void,",
+                LangId::TypeScript,
+                true,
+            ),
             ("pub(crate) fn put(", LangId::Rust, true),
             ("func Map[", LangId::Go, true),
             ("static int", LangId::C, true),
