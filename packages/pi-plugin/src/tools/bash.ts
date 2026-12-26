@@ -5,7 +5,9 @@ import {
   BASH_HOST_FALLBACK_REFUSAL,
   BASH_RETURN_PATHS_DESCRIPTION,
   BASH_RUNON_DESCRIPTION,
+  BASH_STATUS_WAIT_PART,
   BASH_WAIT_DESCRIPTION,
+  BASH_WRITE_DESCRIPTION_PARTS,
   BashPermissionLoopError,
   type BashStatusWaited,
   type BashWaitPattern,
@@ -13,6 +15,7 @@ import {
   type BridgeRequestOptions,
   bashHostFallbackAskPattern,
   bashToolDescription,
+  bashWatchDescriptionParts,
   carryFolderWaitNote,
   classifyBashHostFallbackError,
   coerceBoolean,
@@ -32,8 +35,10 @@ import {
   maxWatchTimeoutMs,
   maybeAppendConflictsHint,
   maybeAppendGrepSearchHint,
+  needsTools,
   parseBashWaitPattern,
   refuseAftModuleOptionWithoutFallback,
+  renderDescription,
   resolveBashTaskId,
   resolveWatchTimeoutMs,
   runBashHostFallback,
@@ -42,8 +47,8 @@ import {
   TERMINAL_SCAN_INCOMPLETE_TEXT,
   taskKillDeadlineText,
   taskKillDeadlineWithinHandoffMargin,
+  toolName,
   WATCH_EACH_LINE_NEEDS_BACKGROUND,
-  WATCH_SYNC_DEFAULTS_DESCRIPTION,
   WATCH_TIMEOUT_PARAM_DESCRIPTION,
   WATCH_UNAVAILABLE_GIVE_UP_MS,
   type WatchCallerRole,
@@ -1311,8 +1316,13 @@ export function createBashStatusTool(ctx: PluginContext) {
   return {
     name: "bash_status",
     label: "bash_status",
-    // Point at bash_watch for waiting only when the model can call it.
-    description: `Snapshot of a background bash task; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.${bashCompanionRegistered(ctx.config, "bash_watch") ? " To wait, use bash_watch." : ""}`,
+    description: renderDescription(
+      [
+        "Snapshot of a background bash task; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.",
+        BASH_STATUS_WAIT_PART,
+      ],
+      (name) => (bashCompanionRegistered(ctx.config, "bash_watch") ? name : undefined),
+    ),
     promptSnippet: "Inspect a background bash task by task_id",
     parameters: BashStatusParams,
     async execute(
@@ -1376,8 +1386,11 @@ export function createBashWatchTool(ctx: PluginContext) {
   return {
     name: "bash_watch",
     label: "bash_watch",
-    // The polling warning names bash_status only when the model can call it.
-    description: `Watch a background bash task; a remote job ID works too. ${WATCH_SYNC_DEFAULTS_DESCRIPTION}. In a main session sync waits are for a short remaining wait on a task; for anything longer, first do the work that doesn't need the result, end the turn only when everything left needs it, and let the completion reminder wake you, or use \`bash({wait:true})\` when the result is needed before anything else. The user can interrupt anytime; the wait auto-converts to an async notification. Async (background:true, requires pattern) registers a non-blocking notification and returns immediately — use when you have parallel work or want to end your turn.${bashCompanionRegistered(ctx.config, "bash_status") ? " Never loop bash_status to wait." : ""}`,
+    description: renderDescription(bashWatchDescriptionParts("primary"), (name) =>
+      name === "bash_status" && !bashCompanionRegistered(ctx.config, "bash_status")
+        ? undefined
+        : name,
+    ),
     promptSnippet: "Wait for or watch a background bash task",
     parameters: BashWatchParams,
     async execute(
@@ -1574,13 +1587,9 @@ export function createBashWriteTool(ctx: PluginContext) {
   return {
     name: "bash_write",
     label: "bash_write",
-    description:
-      // Suggest checking the task mode first only when bash_status is callable.
-      `Write input bytes to a running PTY bash task. PTY-only${bashCompanionRegistered(ctx.config, "bash_status") ? '; check bash_status reports mode: "pty" first.' : "."} ` +
-      'Input is either a string (verbatim bytes) or an array mixing strings and { key: "esc" | "enter" | "up" | "ctrl-c" | ... } objects ' +
-      'for atomic text+key sequences such as [ "iHello", { key: "esc" }, ":wq", { key: "enter" } ]. ' +
-      "Named keys cover enter/return/tab/space/backspace/esc/escape, arrows, home/end/page-up/page-down/delete/insert, f1..f12, and ctrl-a..ctrl-z. " +
-      "Maximum 1 MiB per call (post-expansion).",
+    description: renderDescription(BASH_WRITE_DESCRIPTION_PARTS, (name) =>
+      bashCompanionRegistered(ctx.config, "bash_status") ? name : undefined,
+    ),
     promptSnippet: "Write keystrokes/input to a PTY bash task",
     parameters: BashWriteParams,
     async execute(
@@ -1609,8 +1618,14 @@ export function createBashKillTool(ctx: PluginContext) {
   return {
     name: "bash_kill",
     label: "bash_kill",
-    description:
-      "Terminate a running background bash task spawned with bash({ background: true }); a remote job ID works too.",
+    description: renderDescription(
+      [
+        "Terminate a running background bash task",
+        needsTools("bash", [" spawned with ", toolName("bash"), "({ background: true })"]),
+        "; a remote job ID works too.",
+      ],
+      (name) => (toolEnabled(ctx.config, name) ? name : undefined),
+    ),
     promptSnippet: "Kill a background bash task by task_id",
     parameters: BashTaskParams,
     async execute(

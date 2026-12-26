@@ -6,6 +6,7 @@ import {
   BASH_RETURN_PATHS_DESCRIPTION,
   BASH_RUNON_DESCRIPTION,
   BASH_RUNON_GUIDANCE,
+  BASH_STATUS_WAIT_PART,
   BASH_WAIT_DESCRIPTION,
   type BashPermissionAsk,
   type BridgeRequestOptions,
@@ -14,6 +15,7 @@ import {
   bashToolDescription,
   classifyBashHostFallbackError,
   coerceBoolean,
+  type DescriptionParts,
   ESCAPE_SANDBOX_DESCRIPTION,
   ESCAPE_SANDBOX_NO_CARD,
   ESCAPE_SANDBOX_UNAVAILABLE,
@@ -25,9 +27,12 @@ import {
   LONGEST_TIMER_DELAY_MS,
   listenForForegroundAbort,
   maybeAppendGrepSearchHint,
+  needsTools,
   refuseAftModuleOptionWithoutFallback,
+  renderDescription,
   runBashHostFallback,
   runningTaskStatusHint,
+  toolName,
   type WatchCallerRole,
   withBashPermissionLoop,
   withWokenWorkerNote,
@@ -706,13 +711,16 @@ export function createBashTool(
   };
 }
 
+export const BASH_STATUS_DESCRIPTION_PARTS: DescriptionParts = [
+  "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.",
+  BASH_STATUS_WAIT_PART,
+];
+
 export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
-  // Point at bash_watch for waiting only when the model can call it.
-  const waitSteer = bashCompanionRegistered(ctx.config, "bash_watch")
-    ? " To wait, use bash_watch."
-    : "";
   return {
-    description: `Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.${waitSteer}`,
+    description: renderDescription(BASH_STATUS_DESCRIPTION_PARTS, (name) =>
+      bashCompanionRegistered(ctx.config, "bash_watch") ? name : undefined,
+    ),
     args: {
       taskId: z
         .string()
@@ -811,10 +819,17 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
   };
 }
 
+export const BASH_KILL_DESCRIPTION_PARTS: DescriptionParts = [
+  "Terminate a running background bash task",
+  needsTools("bash", [" spawned with ", toolName("bash"), "({ background: true })"]),
+  "; a remote job ID works too. Returns confirmation of kill or an error if the task already finished.",
+];
+
 export function createBashKillTool(ctx: PluginContext): ToolDefinition {
   return {
-    description:
-      "Terminate a running background bash task spawned with bash({ background: true }); a remote job ID works too. Returns confirmation of kill or an error if the task already finished.",
+    description: renderDescription(BASH_KILL_DESCRIPTION_PARTS, (name) =>
+      toolEnabled(ctx.config, name) ? name : undefined,
+    ),
     args: {
       taskId: z
         .string()

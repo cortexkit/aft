@@ -3,6 +3,7 @@ import {
   type BashWaitPattern,
   BashWatchScan,
   type BridgeRequestOptions,
+  bashWatchDescriptionParts,
   carryFolderWaitNote,
   coerceBoolean,
   folderWaitSuffix,
@@ -12,6 +13,7 @@ import {
   isTerminalStatus,
   maxWatchTimeoutMs,
   parseBashWaitPattern,
+  renderDescription,
   resolveBashTaskId,
   resolveWatchTimeoutMs,
   scanIncompleteText,
@@ -19,7 +21,6 @@ import {
   taskKillDeadlineText,
   taskKillDeadlineWithinHandoffMargin,
   WATCH_EACH_LINE_NEEDS_BACKGROUND,
-  WATCH_SYNC_DEFAULTS_DESCRIPTION,
   WATCH_TIMEOUT_PARAM_DESCRIPTION,
   WATCH_UNAVAILABLE_GIVE_UP_MS,
   type WatchCallerRole,
@@ -83,47 +84,16 @@ function coerceConfiguredWatchTimeout(
   }
 }
 
-/**
- * The two sentences of the `primary` bash_watch wording that describe async
- * watches, which the plugins implement themselves. The module serves
- * `bash_watch` itself and always waits synchronously, so a runner head's
- * catalog entry leaves them out.
- */
-const PRIMARY_ASYNC_WATCH_SENTENCES =
-  " The user can interrupt anytime; the wait auto-converts to an async notification. Async (background:true, requires pattern) registers a non-blocking notification and returns immediately — use when you have parallel work or want to end your turn.";
-
-/**
- * Plugins share the same description across roles. Runner presets have
- * separate wording because their watches wait synchronously even though a
- * background command completion can still wake the caller. The polling
- * warning names bash_status only when it is offered.
- */
-export function bashWatchDescription(
-  role: WatchCallerRole,
-  statusRegistered: boolean,
-  asyncWatches = true,
-): string {
-  const noPolling = statusRegistered ? " Never loop bash_status to wait." : "";
-  if (role === "worker") {
-    const workerPolling = statusRegistered ? ", and never loop bash_status to wait" : "";
-    return `Wait for a background bash task to exit or print a pattern; a remote job ID works too. Leave out timeoutMs: the watch waits as long as it can, then says the task is still running. When a background task ends, its result reaches you even if you have ended your turn, so you can also end your turn and let it wake you. Don't report a result before the task finishes${workerPolling}.`;
-  }
-  const timing = asyncWatches
-    ? `Watch a background bash task; a remote job ID works too. ${WATCH_SYNC_DEFAULTS_DESCRIPTION}.`
-    : "Watch a background bash task; a remote job ID works too. Use a synchronous watch for a short remaining wait. If it returns while the task is still running, do other work or let the completion notice bring the result; don't poll status.";
-  const asyncSentences = asyncWatches ? PRIMARY_ASYNC_WATCH_SENTENCES : "";
-  return `${timing} In a main session sync waits are for a short remaining wait on a task; for anything longer, first do the work that doesn't need the result, end the turn only when everything left needs it, and let the completion reminder wake you, or use \`bash({wait:true})\` when the result is needed before anything else.${asyncSentences}${noPolling}`;
-}
-
 /** The `pattern` argument's sentence about the sync and async watch modes. */
 export const WATCH_PATTERN_MODES_SENTENCE =
   " Optional in sync mode; required with background:true.";
 
 export function createBashWatchTool(ctx: PluginContext): ToolDefinition {
   return {
-    description: bashWatchDescription(
-      "primary",
-      bashCompanionRegistered(ctx.config, "bash_status"),
+    description: renderDescription(bashWatchDescriptionParts("primary"), (name) =>
+      name === "bash_status" && !bashCompanionRegistered(ctx.config, "bash_status")
+        ? undefined
+        : name,
     ),
     args: {
       taskId: z

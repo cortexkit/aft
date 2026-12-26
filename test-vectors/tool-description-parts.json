@@ -1,0 +1,55 @@
+[
+  {
+    "served": ["ast_grep_search", "aft_inspect", "safety"],
+    "parts": [
+      "Start with ",
+      { "tool": "ast_search", "article": true },
+      ".",
+      {
+        "needs": ["inspect", "safety"],
+        "parts": [" Follow with ", { "tool": "inspect" }, " and ", { "tool": "safety", "article": true }, " checkpoint."],
+        "else": [" Stop here."]
+      }
+    ],
+    "expected": "Start with an ast_grep_search. Follow with aft_inspect and a safety checkpoint."
+  },
+  {
+    "served": ["ast_grep_search", "inspect"],
+    "parts": [
+      { "tool": "ast_search" },
+      { "needs": ["inspect", "safety"], "parts": [" both"], "else": [" one"] },
+      { "needs": ["safety"], "parts": [" (optional)"] }
+    ],
+    "expected": "ast_grep_search one"
+  },
+  {
+    "served": ["search", "grep", "aft_zoom"],
+    "parts": [
+      "Don't search in a shell",
+      {
+        "join": ", ",
+        "before": ": use ",
+        "items": [
+          [{ "needs": ["search"], "parts": [{ "tool": "search" }, " (ranked)"] }],
+          [{ "tool": "grep" }],
+          [{ "tool": "read" }],
+          [{ "join": " or ", "items": [[{ "tool": "outline" }], [{ "tool": "zoom" }]] }]
+        ]
+      },
+      "."
+    ],
+    "expected": "Don't search in a shell: use search (ranked), grep, aft_zoom."
+  },
+  {
+    "served": ["outline", "zoom"],
+    "parts": [
+      { "join": " or ", "items": [[{ "tool": "outline" }], [{ "tool": "zoom" }]] }
+    ],
+    "expected": "outline or zoom"
+  },
+  {
+    "served": [],
+    "parts": ["No tools", { "join": ", ", "before": ": ", "items": [[{ "tool": "grep" }]] }, "."],
+    "expected": "No tools."
+  }
+]

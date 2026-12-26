@@ -27,15 +27,19 @@ import {
   formatReadFooter as formatSharedReadFooter,
   hashlineTagSourceSentence,
   isFindReplaceOnlyEdit,
+  needsTools,
   REVISION_REF_DESCRIPTION,
   REVISION_REF_TOOL_NOTE,
   reachesNetworkShare,
   relativePathEscapesRoot,
+  renderDescription,
   revisionReadsOffered,
   revisionRefArg,
   shortenHomePath as shortenPath,
   splitSearchPaths,
   toolErrorFromResponse,
+  toolName,
+  writeBackupParts,
 } from "@cortexkit/aft-bridge";
 import type {
   AgentToolResult,
@@ -785,10 +789,6 @@ export function registerHoistedTools(
   }
 
   if (surface.hoistWrite) {
-    const writeBackupText =
-      ctx.config.backup?.enabled === false
-        ? "Backup capture is disabled by user config."
-        : "Existing files are backed up before overwriting (undo via aft_safety).";
     const githubWriteDescription = resolveGithubConfig(ctx.config).write
       ? ' When enabled, `write("issue://N", content)` or `write("pr://N", content)` publishes a new comment.'
       : "";
@@ -796,7 +796,19 @@ export function registerHoistedTools(
       withPathAliasPreparation({
         name: writeName,
         label: writeName,
-        description: `Write content to a file, creating it and parent directories automatically. ${writeBackupText} Auto-formats when the project has a formatter configured. Uses \`path\`. For partial edits, use the \`${editName}\` tool. Write very large new files in parts: a single call can exceed the model's output limit and is then aborted with empty arguments.${githubWriteDescription}`,
+        description: renderDescription(
+          [
+            "Write content to a file, creating it and parent directories automatically. ",
+            ...writeBackupParts(ctx.config.backup?.enabled !== false),
+            " Auto-formats when the project has a formatter configured. Uses `path`.",
+            needsTools("edit", [" For partial edits, use the `", toolName("edit"), "` tool."]),
+            ` Write very large new files in parts: a single call can exceed the model's output limit and is then aborted with empty arguments.${githubWriteDescription}`,
+          ],
+          (name) => {
+            if (name === "edit") return editName;
+            return toolEnabled(ctx.config, "aft_safety") ? "aft_safety" : undefined;
+          },
+        ),
         promptSnippet: "Create or overwrite files (uses path; auto-formats)",
         promptGuidelines: [`Use ${writeName} only for new files or complete rewrites.`],
         parameters: WriteParams,

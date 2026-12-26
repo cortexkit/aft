@@ -37,7 +37,35 @@
       "required": [
         "taskId"
       ],
-      "description": "Watch a background bash task; a remote job ID works too. Use a synchronous watch for a short remaining wait. If it returns while the task is still running, do other work or let the completion notice bring the result; don't poll status. In a main session sync waits are for a short remaining wait on a task; for anything longer, first do the work that doesn't need the result, end the turn only when everything left needs it, and let the completion reminder wake you, or use `bash({wait:true})` when the result is needed before anything else. Never loop bash_status to wait."
+      "description": "Watch a background bash task; a remote job ID works too. Use a synchronous watch for a short remaining wait. If it returns while the task is still running, do other work or let the completion notice bring the result; don't poll status. In a main session sync waits are for a short remaining wait on a task; for anything longer, first do the work that doesn't need the result, end the turn only when everything left needs it, and let the completion reminder wake you, or use `bash({wait:true})` when the result is needed before anything else. Never loop bash_status to wait.",
+      "description_parts": [
+        "Watch a background bash task; a remote job ID works too. Use a synchronous watch for a short remaining wait. If it returns while the task is still running, do other work or let the completion notice bring the result; don't poll status. In a main session sync waits are for a short remaining wait on a task; for anything longer, first do the work that doesn't need the result, end the turn only when everything left needs it, and let the completion reminder wake you",
+        {
+          "needs": [
+            "bash"
+          ],
+          "parts": [
+            ", or use `",
+            {
+              "tool": "bash"
+            },
+            "({wait:true})` when the result is needed before anything else"
+          ]
+        },
+        ".",
+        {
+          "needs": [
+            "bash_status"
+          ],
+          "parts": [
+            " Never loop ",
+            {
+              "tool": "bash_status"
+            },
+            " to wait."
+          ]
+        }
+      ]
     }
   },
   "worker": {
@@ -118,7 +146,135 @@
         "command",
         "description"
       ],
-      "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use aft_search (a question, or a pattern ranked by relevance), grep (every matching line), read, aft_outline or aft_zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete."
+      "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use aft_search (a question, or a pattern ranked by relevance), grep (every matching line), read, aft_outline or aft_zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+      "description_parts": [
+        "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\n",
+        "Commands run in the foreground and return inline.",
+        " One that runs long moves to the background as a task that never wakes you.",
+        " Use wait: true when you need the result before doing anything else.",
+        " Use background: true only when you have other work to do meanwhile",
+        {
+          "needs": [
+            "bash_watch"
+          ],
+          "parts": [
+            ", then wait on it with ",
+            {
+              "tool": "bash_watch"
+            },
+            " before you report",
+            {
+              "needs": [
+                "bash_status"
+              ],
+              "parts": [
+                "; never poll ",
+                {
+                  "tool": "bash_status"
+                },
+                " in a loop"
+              ]
+            }
+          ]
+        },
+        ".",
+        " Don't change or delete files a background command uses until it finishes.",
+        " A `nohup … &` launch still holds the call unless you redirect its output.",
+        " pty: true runs interactive programs",
+        {
+          "needs": [
+            "bash_write"
+          ],
+          "parts": [
+            "; drive them with ",
+            {
+              "needs": [
+                "bash_status"
+              ],
+              "parts": [
+                {
+                  "tool": "bash_status"
+                },
+                " and "
+              ]
+            },
+            {
+              "tool": "bash_write"
+            }
+          ],
+          "else": [
+            {
+              "needs": [
+                "bash_status"
+              ],
+              "parts": [
+                "; inspect them with ",
+                {
+                  "tool": "bash_status"
+                }
+              ]
+            }
+          ]
+        },
+        ".",
+        " A timeout stops the command and the processes it can track (exit 124).",
+        "\n\nDon't use bash to search or read code",
+        {
+          "join": ", ",
+          "before": ": use ",
+          "items": [
+            [
+              {
+                "needs": [
+                  "search"
+                ],
+                "parts": [
+                  {
+                    "tool": "search"
+                  },
+                  " (a question, or a pattern ranked by relevance)"
+                ]
+              }
+            ],
+            [
+              {
+                "needs": [
+                  "grep"
+                ],
+                "parts": [
+                  {
+                    "tool": "grep"
+                  },
+                  " (every matching line)"
+                ]
+              }
+            ],
+            [
+              {
+                "tool": "read"
+              }
+            ],
+            [
+              {
+                "join": " or ",
+                "items": [
+                  [
+                    {
+                      "tool": "outline"
+                    }
+                  ],
+                  [
+                    {
+                      "tool": "zoom"
+                    }
+                  ]
+                ]
+              }
+            ]
+          ]
+        },
+        ". When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete."
+      ]
     },
     "bash_status": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -159,7 +315,22 @@
       "required": [
         "taskId"
       ],
-      "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion. To wait, use bash_watch."
+      "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion. To wait, use bash_watch.",
+      "description_parts": [
+        "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.",
+        {
+          "needs": [
+            "bash_watch"
+          ],
+          "parts": [
+            " To wait, use ",
+            {
+              "tool": "bash_watch"
+            },
+            "."
+          ]
+        }
+      ]
     },
     "bash_watch": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -211,7 +382,23 @@
       "required": [
         "taskId"
       ],
-      "description": "Wait for a background bash task to exit or print a pattern; a remote job ID works too. Leave out timeoutMs: the watch waits as long as it can, then says the task is still running. When a background task ends, its result reaches you even if you have ended your turn, so you can also end your turn and let it wake you. Don't report a result before the task finishes, and never loop bash_status to wait."
+      "description": "Wait for a background bash task to exit or print a pattern; a remote job ID works too. Leave out timeoutMs: the watch waits as long as it can, then says the task is still running. When a background task ends, its result reaches you even if you have ended your turn, so you can also end your turn and let it wake you. Don't report a result before the task finishes, and never loop bash_status to wait.",
+      "description_parts": [
+        "Wait for a background bash task to exit or print a pattern; a remote job ID works too. Leave out timeoutMs: the watch waits as long as it can, then says the task is still running. When a background task ends, its result reaches you even if you have ended your turn, so you can also end your turn and let it wake you. Don't report a result before the task finishes",
+        {
+          "needs": [
+            "bash_status"
+          ],
+          "parts": [
+            ", and never loop ",
+            {
+              "tool": "bash_status"
+            },
+            " to wait"
+          ]
+        },
+        "."
+      ]
     },
     "powershell": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -285,7 +472,10 @@
       "required": [
         "command"
       ],
-      "description": "Execute PowerShell commands through AFT's bash task family with UTF-8 output and conservative per-command approval."
+      "description": "Execute PowerShell commands through AFT's bash task family with UTF-8 output and conservative per-command approval.",
+      "description_parts": [
+        "Execute PowerShell commands through AFT's bash task family with UTF-8 output and conservative per-command approval."
+      ]
     }
   }
 }

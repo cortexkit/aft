@@ -50,6 +50,10 @@ objects override the catalog. `system_text` accepts `code`, `commands`, and
 paths use dots for properties and `[]` for array items (e.g. `edits[].oldString`).
 In `tools.<tool>.parameters`, a string replaces the description and `null` hides
 an optional parameter from the catalog; hiding a required parameter is refused.
+Replacement text is not shortened or renamed to match the offered tools. AFT
+logs a warning if it finds an explicit reference to a tool that is not offered.
+Confined sessions still filter web advice from capability guides and system
+text, including replacements.
 The reply's `schema_digest` still hashes the original admission schema, not the
 narrowed catalog schema. Call pins stay unchanged and hidden arguments still work.
 Files reload when changed; `aft.status` shows loaded and invalid overrides.

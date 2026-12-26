@@ -14,14 +14,20 @@ import * as path from "node:path";
 import {
   coerceBoolean,
   coerceStringArray,
+  type DescriptionParts,
+  deleteBackupParts,
   hashlineTagSourceSentence,
   isFindReplaceOnlyEdit,
+  needsTools,
   REVISION_REF_DESCRIPTION,
   REVISION_REF_TOOL_NOTE,
   reachesNetworkShare,
+  renderDescription,
   revisionReadsOffered,
   revisionRefArg,
   toolErrorFromResponse,
+  toolName,
+  writeBackupParts,
 } from "@cortexkit/aft-bridge";
 import type { ToolContext, ToolDefinition, ToolResult } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
@@ -741,20 +747,26 @@ function githubWriteDisabledError(): Error {
   );
 }
 
-function getWriteDescription(ctx: PluginContext, editToolName: string): string {
-  const backupText =
-    ctx.config.backup?.enabled === false
-      ? "Backup capture is disabled by user config."
-      : "Existing files are backed up before overwriting (undo via aft_safety).";
+export function writeDescriptionParts(ctx: PluginContext): DescriptionParts {
   const githubText = resolveGithubConfig(ctx.config).write
     ? ' When enabled, `write("issue://N", content)` or `write("pr://N", content)` publishes a new comment.'
     : "";
-  return `Write content to a file, creating it and parent directories automatically. Use \`path\` for the file location. ${backupText} Auto-formats when the project has a formatter configured. Use it to create files or replace whole contents; for partial edits, use the \`${editToolName}\` tool. Write very large new files in parts: a single call can exceed the model's output limit and is then aborted with empty arguments.${githubText}`;
+  return [
+    "Write content to a file, creating it and parent directories automatically. Use `path` for the file location. ",
+    ...writeBackupParts(ctx.config.backup?.enabled !== false),
+    " Auto-formats when the project has a formatter configured. Use it to create files or replace whole contents",
+    needsTools("edit", ["; for partial edits, use the `", toolName("edit"), "` tool"]),
+    `. Write very large new files in parts: a single call can exceed the model's output limit and is then aborted with empty arguments.${githubText}`,
+  ];
 }
 
 function createWriteTool(ctx: PluginContext, editToolName = "edit"): ToolDefinition {
   return {
-    description: v1FileParameterDescription(getWriteDescription(ctx, editToolName)),
+    description: v1FileParameterDescription(
+      renderDescription(writeDescriptionParts(ctx), (name) =>
+        offeredDescriptionName(ctx, name === "edit" ? editToolName : "aft_safety"),
+      ),
+    ),
     args: {
       // filePath, not path: host UI header contract — see createReadTool.
       filePath: z
@@ -886,15 +898,27 @@ function createWriteTool(ctx: PluginContext, editToolName = "edit"): ToolDefinit
 // EDIT tool
 // ---------------------------------------------------------------------------
 
-function getEditDescription(ctx: PluginContext, writeToolName: string): string {
+export function editDescriptionParts(ctx: PluginContext): DescriptionParts {
   const backupBehavior =
     ctx.config.backup?.enabled === false
-      ? "- Backup capture is disabled by user config"
-      : "- Backs up files before editing (recoverable via aft_safety undo)";
+      ? ["- Backup capture is disabled by user config"]
+      : [
+          "- Backs up files before editing",
+          needsTools("safety", [" (recoverable via ", toolName("safety"), " undo)"]),
+        ];
   const githubText = resolveGithubConfig(ctx.config).write
     ? ' GitHub conversation comments can be edited with `edit("issue://N/comments/K", edits=[{oldString, newString}])` or the equivalent `pr://` path.'
     : "";
-  return `Edit a file by finding and replacing text, or by targeting named symbols. To write or overwrite a whole file, use the \`${writeToolName}\` tool — \`edit\` requires an explicit edit mode and will not silently overwrite a file from \`content\` alone.${githubText}
+  return [
+    "Edit a file by finding and replacing text, or by targeting named symbols. ",
+    needsTools("write", [
+      "To write or overwrite a whole file, use the `",
+      toolName("write"),
+      "` tool — ",
+    ]),
+    "`",
+    toolName("edit"),
+    `\` requires an explicit edit mode and will not silently overwrite a file from \`content\` alone.${githubText}
 
 **Modes** (determined by which parameters you provide):
 
@@ -927,11 +951,18 @@ Provide exactly one mode per call: appendContent, edits[], or symbol plus conten
    When multiple matches exist, select the Nth one (1 = first, 2 = second, etc.).
 
 **Behavior:**
-${backupBehavior}
+`,
+    ...backupBehavior,
+    `
 - Auto-formats using project formatter if configured
 - Tree-sitter syntax validation on all edits
 - Symbol replace includes decorators, attributes, and doc comments in range
-- Response is a compact server-rendered summary; before/after diff details are attached as UI metadata when available.`;
+- Response is a compact server-rendered summary; before/after diff details are attached as UI metadata when available.`,
+  ];
+}
+
+function offeredDescriptionName(ctx: PluginContext, name: string): string | undefined {
+  return toolEnabled(ctx.config, name) ? name : undefined;
 }
 
 const HASHLINE_EDIT_GRAMMAR = [
@@ -1040,7 +1071,14 @@ function createHashlineEditTool(ctx: PluginContext): ToolDefinition {
 function createEditTool(ctx: PluginContext, writeToolName = "write"): ToolDefinition {
   if (ctx.hashlineEffective === true) return createHashlineEditTool(ctx);
   return {
-    description: v1FileParameterDescription(getEditDescription(ctx, writeToolName)),
+    description: v1FileParameterDescription(
+      renderDescription(editDescriptionParts(ctx), (name) =>
+        offeredDescriptionName(
+          ctx,
+          name === "write" ? writeToolName : name === "safety" ? "aft_safety" : name,
+        ),
+      ),
+    ),
     args: {
       // filePath, not path: host UI header contract — see createReadTool.
       filePath: z
@@ -1220,12 +1258,25 @@ function createEditTool(ctx: PluginContext, writeToolName = "write"): ToolDefini
 
 // The text about the patch format is from OpenAI Codex (Apache-2.0); see
 // THIRD-PARTY-NOTICES.txt and crates/aft-subc/licenses.
-function applyPatchDescription(ctx: PluginContext): string {
+export function patchDescriptionParts(ctx: PluginContext): DescriptionParts {
   const backupBehavior =
     ctx.config.backup?.enabled === false
-      ? "- Backup capture is disabled by user config; applied file changes are not recorded in the undo stack."
-      : "- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `aft_safety` undo if you need to revert the applied changes.\n- Files are backed up before modification";
-  return `Use the \`apply_patch\` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:
+      ? [
+          "- Backup capture is disabled by user config; applied file changes are not recorded in the undo stack.",
+        ]
+      : [
+          "- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept.",
+          needsTools("safety", [
+            " Use `",
+            toolName("safety"),
+            "` undo if you need to revert the applied changes.",
+          ]),
+          "\n- Files are backed up before modification",
+        ];
+  return [
+    "Use the `",
+    toolName("patch"),
+    `\` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:
 
 *** Begin Patch
 [ one or more file sections ]
@@ -1257,16 +1308,22 @@ Example patch:
 \`\`\`
 
 **Behavior:**
-${backupBehavior}
+`,
+    ...backupBehavior,
+    `
 - Parent directories are created automatically for new files
 - Fuzzy matching for context anchors (handles whitespace and Unicode differences)
 
 **It is important to remember:**
 
 - You must include a header with your intended action (Add/Delete/Update)
-- You must prefix new lines with \`+\` even when creating a new file
-
-Call \`aft_inspect\` after a batch of edits to check diagnostics; don't assume an edit result includes them.`;
+- You must prefix new lines with \`+\` even when creating a new file`,
+    needsTools("inspect", [
+      "\n\nCall `",
+      toolName("inspect"),
+      "` after a batch of edits to check diagnostics; don't assume an edit result includes them.",
+    ]),
+  ];
 }
 
 function applyPatchErrorMessage(response: Record<string, unknown>, fallback: string): string {
@@ -1306,7 +1363,9 @@ function applyPatchFileDiffs(files: unknown): unknown[] {
 
 function createApplyPatchTool(ctx: PluginContext): ToolDefinition {
   return {
-    description: applyPatchDescription(ctx),
+    description: renderDescription(patchDescriptionParts(ctx), (name) =>
+      offeredDescriptionName(ctx, name === "patch" ? "apply_patch" : `aft_${name}`),
+    ),
     args: {
       patchText: z.string().describe("The full patch text including Begin/End markers"),
     },
@@ -1382,22 +1441,20 @@ function createApplyPatchTool(ctx: PluginContext): ToolDefinition {
 // Delete
 // ---------------------------------------------------------------------------
 
-function deleteDescription(ctx: PluginContext): string {
-  const backupText =
-    ctx.config.backup?.enabled === false
-      ? "Backup capture is disabled by user config, so this tool does not create undo snapshots. A directory tree containing a mount point of another filesystem is still refused. "
-      : "Each file is backed up before deletion — use aft_safety undo to recover any of them. A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces, or use bash `rm -rf` when no undo is needed. ";
-  return (
-    "Delete one or more files (or directories).\n\n" +
-    backupText +
-    "Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\n" +
-    "Partial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`."
-  );
+export function deleteDescriptionParts(ctx: PluginContext): DescriptionParts {
+  return [
+    "Delete one or more files (or directories).\n\n",
+    ...deleteBackupParts(ctx.config.backup?.enabled !== false, false),
+    "Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\n",
+    "Partial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
+  ];
 }
 
 function createDeleteTool(ctx: PluginContext): ToolDefinition {
   return {
-    description: deleteDescription(ctx),
+    description: renderDescription(deleteDescriptionParts(ctx), (name) =>
+      offeredDescriptionName(ctx, name === "safety" ? "aft_safety" : name),
+    ),
     args: {
       files: z
         .array(z.string())

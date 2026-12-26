@@ -6,7 +6,7 @@
     "digest": "9d4f9c6571645fa04ab4371e287ebc57eedf7ee5d3a4c328c51190cb95e0fbf9"
   },
   "bash_disabled_worker_false_no_pwsh": {
-    "digest": "b64376c7b4da991215ddbcb388df49b86c9d8d1d1a3cc296310bdb47fd8076ed"
+    "digest": "9cbe68d89c3e5dc5e16441a81aec09a63c77a0867968ca0603a9f23ed43cfae1"
   },
   "p1_runner_no_pwsh": {
     "digest": "b5e84495e3ab5c5d514ab4b3cb7aeff7750231c5178501a1f6f8146604e4e121"
@@ -33,7 +33,7 @@
     "digest": "87cf902687a0bb44f34bcc4ff16a416630478a4fbf1b77cb34d23b1b1223d1e3"
   },
   "bash_disabled_worker_false_pwsh": {
-    "digest": "9764159fa1a311cd6d31163b9ca6f6f374a5264124d22211a56f63ba98c78ae0"
+    "digest": "e8a058b7806b7c695d22cd3e8de510a039e541a37e850c4e5dfa132333deb323"
   },
   "p1_runner_pwsh": {
     "digest": "fa24ea45a58e66aa779ebbbf40029c3475c71b9e7b723c50991cf52a60aea4e5"
