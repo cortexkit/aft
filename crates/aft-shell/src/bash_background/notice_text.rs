@@ -141,7 +141,10 @@ fn wrap(label: &str, body: &str) -> String {
 pub fn warning(value: &Value) -> String {
     let hint = string(value, "hint");
     let kind = string(value, "kind");
-    if matches!(kind, "config_key_dropped" | "config_migrated") {
+    if matches!(
+        kind,
+        "config_key_dropped" | "config_migrated" | "legacy_project_config_ignored"
+    ) {
         return format!("🔧 AFT: ⚠️ {hint}");
     }
     let title = match kind {

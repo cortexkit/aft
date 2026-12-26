@@ -32,6 +32,7 @@ pub(crate) use aft_base::test_support::memory_walk::memory_walk_now_for_test;
 pub(crate) use aft_base::test_support::memory_walk::with_memory_walk_clock_for_test;
 
 mod database_retry;
+use database_retry::DatabaseRuntimeFailure;
 mod status_bar_todos;
 mod watcher_changes;
 mod watcher_drain_phase;
@@ -1714,29 +1715,6 @@ struct PolicyConfinementMemo {
     /// handle, so a test can release a contended slot at that exact boundary.
     #[cfg(feature = "test-support")]
     after_memory_miss_for_test: Option<Box<dyn FnOnce() + Send>>,
-}
-
-#[derive(Default)]
-struct DatabaseRuntimeFailure {
-    error: Option<String>,
-    retry_at: Option<Instant>,
-    backoff: Duration,
-}
-
-impl DatabaseRuntimeFailure {
-    fn record(&mut self, error: String, busy: bool) {
-        self.error = Some(error);
-        if !busy {
-            self.backoff = if self.backoff.is_zero() {
-                Duration::from_secs(2)
-            } else {
-                (self.backoff * 2).min(Duration::from_secs(60))
-            };
-            // Measure from completion: even a slow failed open gets a full
-            // pause before another call can attempt it.
-            self.retry_at = Some(Instant::now() + self.backoff);
-        }
-    }
 }
 
 /// Process-global services shared by all project actors in this AFT process.
@@ -4644,15 +4622,6 @@ impl AppContext {
         }
     }
 
-    pub fn finish_database_runtime_error(&self, error: String, busy: bool) {
-        let mut failure = self.database_runtime_failure.lock();
-        failure.record(error, busy);
-        self.database_runtime_state
-            .store(if busy { 4 } else { 3 }, Ordering::Release);
-        drop(failure);
-        self.database_runtime_changed.notify_waiters();
-    }
-
     pub fn database_runtime_pending(&self, command: &str) -> bool {
         // Status can read finished task bundles if the store fails, but must
         // wait for an opening store to recover running tasks after a restart.
@@ -4871,60 +4840,6 @@ impl AppContext {
             ),
             _ => None,
         }
-    }
-
-    /// Persistence-dependent commands must not silently use a JSON fallback.
-    /// Read-only commands and unconfigured library contexts remain available.
-    pub fn database_runtime_refusal(
-        &self,
-        request_id: &str,
-        command: &str,
-    ) -> Option<crate::protocol::Response> {
-        if !crate::persistence_gate::requires_database(command) {
-            return None;
-        }
-        // Some library callers enter this gate without transport admission.
-        // They get the same bounded reopen as standalone and daemon calls,
-        // never the bind's longer deferred initialization retry loop.
-        self.retry_database_runtime_inline(command);
-        let failure;
-        let (code, message, retryable) = match self.database_runtime_state.load(Ordering::Acquire) {
-            1 => return Some(Self::database_initializing_refusal(request_id)),
-            4 | 5 => {
-                // Report exhaustion once before permitting another bounded attempt.
-                // Otherwise the waiter that exhausted the budget would reopen again.
-                let _ = self.database_runtime_state.compare_exchange(
-                    4,
-                    5,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                failure = format!(
-                    "Project persistence is busy after bounded initialization retries: {}. Retry the tool shortly; no rebind is needed. No tool operation was performed.",
-                    self.database_runtime_failure.lock().error.as_deref().unwrap_or("database busy")
-                );
-                ("database_unavailable", failure.as_str(), true)
-            }
-            3 => {
-                let state = self.database_runtime_failure.lock();
-                let remaining = state.retry_at.map_or(Duration::ZERO, |at| {
-                    at.saturating_duration_since(Instant::now())
-                });
-                failure = format!(
-                    "Project persistence could not be opened: {}. Read-only tools still work. AFT retries on the next persistence-requiring call after {} seconds; no rebind is needed. No tool operation was performed.",
-                    state.error.as_deref().unwrap_or("unknown database error"),
-                    remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0),
-                );
-                ("database_unavailable", failure.as_str(), true)
-            }
-            _ => return None,
-        };
-        Some(crate::protocol::Response::error_with_data(
-            request_id,
-            code,
-            message,
-            serde_json::json!({ "retryable": retryable }),
-        ))
     }
 
     pub fn database_initializing_refusal(request_id: &str) -> crate::protocol::Response {

@@ -151,7 +151,15 @@ pub(super) fn warning(
     };
     for warning in &warning.warnings {
         let root_key = blake3::hash(root.as_path().to_string_lossy().as_bytes());
-        let warning_key = blake3::hash(&serde_json::to_vec(warning).unwrap());
+        let mut warning_bytes = serde_json::to_vec(warning).unwrap();
+        if warning["kind"] == "legacy_project_config_ignored" {
+            // The runner remembers send IDs across AFT starts. This warning
+            // is eligible again after AFT restarts, if the file is still there.
+            static START: OnceLock<u64> = OnceLock::new();
+            let start = START.get_or_init(|| getrandom::u64().unwrap_or_default());
+            warning_bytes.extend_from_slice(&start.to_le_bytes());
+        }
+        let warning_key = blake3::hash(&warning_bytes);
         let id = format!("aft:warning:{root_key}:{warning_key}");
         let request = request(
             id,

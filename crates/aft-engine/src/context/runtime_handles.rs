@@ -18,9 +18,18 @@ pub(super) struct SubcConnection {
     file: parking_lot::RwLock<Option<PathBuf>>,
     settings_approval: parking_lot::RwLock<Option<Arc<dyn SettingsApproval>>>,
     settings_notes: parking_lot::RwLock<Option<Arc<dyn Outlet>>>,
+    ignored_project_settings: parking_lot::Mutex<HashSet<PathBuf>>,
 }
 
 impl App {
+    /// Keep the notice claimed even when a project actor is released and rebound.
+    pub fn claim_ignored_project_settings_notice(&self, root: &Path) -> bool {
+        self.subc_connection
+            .ignored_project_settings
+            .lock()
+            .insert(root.to_path_buf())
+    }
+
     /// Set by the module connection for as long as it lasts.
     #[doc(hidden)]
     pub fn set_settings_approval(&self, approval: Option<Arc<dyn SettingsApproval>>) {
