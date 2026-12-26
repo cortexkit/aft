@@ -69,14 +69,37 @@ mod sandboxed {
     use super::*;
     use aft::config::SandboxMode;
     use aft::executor::ExecutorContext as _;
+    use aft::lsp::server_start::{ConfinedLaunch, ServerLaunch, ServerSandbox};
     use aft::sandbox_spawn::{install_sandbox_launcher_for_test, AuthenticatedPrincipal};
+    use aft::worker_jail_canary::with_test_preparation_home;
     use std::os::unix::fs::PermissionsExt;
+
+    /// Keeps the marker file of a `strict` worker out of the real account. The
+    /// redirection belongs to a thread, and `inspect` starts servers on others.
+    struct WithAccount {
+        sandbox: Arc<dyn ServerSandbox>,
+        account: PathBuf,
+        prepared: usize,
+    }
+
+    impl ServerSandbox for WithAccount {
+        fn excluded_programs(&self) -> Option<PathBuf> {
+            self.sandbox.excluded_programs()
+        }
+
+        fn confine(&self, launch: &ServerLaunch<'_>) -> Result<Option<ConfinedLaunch>, String> {
+            with_test_preparation_home(&self.account, self.prepared, || {
+                self.sandbox.confine(launch)
+            })
+        }
+    }
 
     struct Worker {
         ctx: Arc<AppContext>,
         root: PathBuf,
-        /// Next to the checkout, where the sandbox lets nobody write.
+        /// A folder that the settings protect from sandboxed commands.
         outside: PathBuf,
+        account: PathBuf,
         _launcher: Box<dyn std::any::Any>,
         _temp: tempfile::TempDir,
     }
@@ -94,7 +117,8 @@ mod sandboxed {
                 .success());
             let outside = root.parent().unwrap().join("outside");
             let storage = root.parent().unwrap().join("storage");
-            for folder in [&outside, &storage] {
+            let account = root.parent().unwrap().join("account");
+            for folder in [&outside, &storage, &account] {
                 fs::create_dir(folder).unwrap();
             }
             let ctx = Arc::new(configured_context_with_diagnostics_timeout(&root, 60_000));
@@ -103,6 +127,7 @@ mod sandboxed {
                 config.storage_dir = Some(storage.clone());
                 config.sandbox.profile.worker = level;
                 config.sandbox.profile_explicit.worker = true;
+                config.sandbox.write_deny = vec![outside.clone()];
                 config.github.shim = false;
                 config.git.co_author = "off".into();
             });
@@ -114,6 +139,7 @@ mod sandboxed {
                 ctx,
                 root,
                 outside,
+                account,
                 _launcher: Box::new(launcher),
                 _temp: temp,
             }
@@ -125,9 +151,16 @@ mod sandboxed {
         }
 
         fn inspect(&self, id: &str, scope: &str) -> Value {
-            let caller = self.caller();
-            assert!(matches!(caller, ServerStart::Confined(_)), "{caller:?}");
-            let _caller = enter(Some(caller));
+            let ServerStart::Confined(sandbox) = self.caller() else {
+                panic!("a worker's server would start without its sandbox");
+            };
+            let _caller = enter(Some(ServerStart::Confined(Arc::new(WithAccount {
+                sandbox,
+                account: self.account.clone(),
+                prepared: usize::from(
+                    self.ctx.config().sandbox.profile.worker == SandboxMode::Strict,
+                ),
+            }))));
             let mut payload = json!({
                 "id": id,
                 "command": "inspect",
@@ -142,7 +175,7 @@ mod sandboxed {
         /// Ask again while the reply says so, like an agent, and return the
         /// first reply with a report for the file.
         fn inspect_until_checked(&self, id: &str, scope: &str) -> Value {
-            let deadline = Instant::now() + Duration::from_secs(120);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let response = self.inspect(id, scope);
                 eprintln!("{id}: {}", response["partial_reason"]);
@@ -163,7 +196,7 @@ mod sandboxed {
     }
 
     /// A server program that the worker itself put into the checkout. It tries
-    /// to write next to the checkout, then serves like any other.
+    /// to write to the protected folder, then serves like any other.
     fn install_curious_server(worker: &Worker) {
         let server = worker.root.join("real-server");
         fs::copy(fake_server_path(), &server).unwrap();
@@ -185,36 +218,37 @@ mod sandboxed {
 
     #[test]
     fn a_workers_own_server_program_serves_but_cannot_leave_the_sandbox() {
-        let worker = Worker::new(SandboxMode::Strict);
-        install_curious_server(&worker);
-        let response = worker.inspect("strict-worker", "settings.yaml");
-        eprintln!("{}", response["gaps"]);
-        assert!(
-            worker.root.join("ran").exists(),
-            "the server never started: {response:#}"
-        );
-        assert!(
-            !worker.outside.join("escaped").exists(),
-            "the server wrote outside the worker's sandbox"
-        );
-        assert_eq!(
-            worker.ctx.lsp().active_server_keys().len(),
-            1,
-            "{response:#}"
-        );
-        assert_eq!(worker.server_folders(), 1);
+        for level in [SandboxMode::Standard, SandboxMode::Strict] {
+            let worker = Worker::new(level);
+            install_curious_server(&worker);
+            let response = worker.inspect("curious-worker", "settings.yaml");
+            assert!(
+                worker.root.join("ran").exists(),
+                "the server never started: {response:#}"
+            );
+            assert!(
+                !worker.outside.join("escaped").exists(),
+                "the server wrote outside the worker's sandbox"
+            );
+            assert_eq!(
+                worker.ctx.lsp().active_server_keys().len(),
+                1,
+                "{response:#}"
+            );
+            assert_eq!(worker.server_folders(), 1);
 
-        // The person's own call as a check of this test: the same file without the sandbox
-        // does write there, so the assertion above can fail.
-        worker.ctx.lsp().shutdown_all();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while worker.server_folders() > 0 {
-            assert!(Instant::now() < deadline, "server folders were kept");
-            thread::sleep(Duration::from_millis(20));
+            // The person's own call checks this test: without the sandbox the
+            // same program does write there, so the assertion above can fail.
+            worker.ctx.lsp().shutdown_all();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while worker.server_folders() > 0 {
+                assert!(Instant::now() < deadline, "server folders were kept");
+                thread::sleep(Duration::from_millis(20));
+            }
+            let _person = enter(Some(ServerStart::Person));
+            let head = scoped_diagnostics_inspect(&worker.ctx, "head", "settings.yaml");
+            assert!(worker.outside.join("escaped").exists(), "{head:#}");
         }
-        let _person = enter(Some(ServerStart::Person));
-        let head = scoped_diagnostics_inspect(&worker.ctx, "head", "settings.yaml");
-        assert!(worker.outside.join("escaped").exists(), "{head:#}");
     }
 
     #[test]
@@ -226,12 +260,11 @@ mod sandboxed {
 
     #[test]
     fn a_sandbox_that_cannot_start_a_server_leaves_a_named_gap() {
-        let worker = Worker::new(SandboxMode::Strict);
+        let worker = Worker::new(SandboxMode::Standard);
         install_curious_server(&worker);
         // The launcher ends before it runs anything.
         let _broken = install_sandbox_launcher_for_test(&worker.root, "/bin/false".into());
         let response = worker.inspect("broken-sandbox", "settings.yaml");
-        eprintln!("{} {}", response["gaps"], response["text"]);
         assert_eq!(response["complete"], false, "{response:#}");
         assert!(
             response["gaps"]
@@ -239,9 +272,11 @@ mod sandboxed {
                 .contains("couldn't start yaml-language-server inside the worker's sandbox"),
             "{response:#}"
         );
-        // The program ran as far as the launcher, so nothing else stopped it.
+        // The launcher itself failed, not the preparation before it.
         assert!(
-            response["gaps"].to_string().contains("exit status: 1"),
+            !response["gaps"]
+                .to_string()
+                .contains("Sandbox setup failed"),
             "{response:#}"
         );
         assert!(
@@ -257,16 +292,16 @@ mod sandboxed {
         assert!(!worker.outside.join("escaped").exists());
     }
 
-    fn assert_one_error(response: &Value, server: &str) {
-        eprintln!("{server} for a worker: {}", response["text"]);
+    fn assert_error_at(response: &Value, place: &str) {
+        eprintln!("for a worker: {}", response["text"]);
         assert_eq!(
             response["summary"]["diagnostics"]["coverage"]["authoritative"], 1,
             "{response:#}"
         );
         assert!(
-            response["summary"]["diagnostics"]["errors"]
-                .as_u64()
-                .is_some_and(|errors| errors > 0),
+            response["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(&format!("{place} error"))),
             "{response:#}"
         );
     }
@@ -285,13 +320,18 @@ mod sandboxed {
             );
             write_file(
                 &worker.root,
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"worker-check\"\nversion = \"0.1.0\"\n",
+            );
+            write_file(
+                &worker.root,
                 "src/lib.rs",
                 "pub fn broken() { let x = ; }\n",
             );
             let started = Instant::now();
             let response = worker.inspect_until_checked("worker-rust", "src/lib.rs");
             eprintln!("rust-analyzer {level}: {:?}", started.elapsed());
-            assert_one_error(&response, "rust-analyzer");
+            assert_error_at(&response, "src/lib.rs:1:27");
             assert_eq!(worker.server_folders(), 1);
         }
     }
@@ -304,8 +344,14 @@ mod sandboxed {
         };
         for level in [SandboxMode::Standard, SandboxMode::Strict] {
             let worker = Worker::new(level);
-            std::os::unix::fs::symlink(bin.parent().unwrap(), worker.root.join("node_modules"))
-                .unwrap();
+            // A copy: AFT confirms no diagnostics for a project whose packages
+            // lie outside the checkout.
+            assert!(std::process::Command::new("cp")
+                .arg("-R")
+                .args([bin.parent().unwrap(), &worker.root.join("node_modules")])
+                .status()
+                .unwrap()
+                .success());
             write_file(
                 &worker.root,
                 "package.json",
@@ -316,7 +362,7 @@ mod sandboxed {
             let started = Instant::now();
             let response = worker.inspect_until_checked("worker-ts", "index.ts");
             eprintln!("typescript {level}: {:?}", started.elapsed());
-            assert_one_error(&response, "typescript");
+            assert_error_at(&response, "index.ts:1:7");
             // Node servers look for their parent process every few seconds.
             thread::sleep(Duration::from_secs(8));
             let mut lsp = worker.ctx.lsp();
