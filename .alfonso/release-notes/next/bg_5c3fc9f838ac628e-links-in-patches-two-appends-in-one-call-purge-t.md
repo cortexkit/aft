@@ -1,1 +1,2 @@
 - Patches now refuse to write through links whose targets are missing, instead of creating a file that undo cannot remove.
+- Adding two blocks at the end of a file in one edit no longer inserts an extra blank line when the file has no final newline.
