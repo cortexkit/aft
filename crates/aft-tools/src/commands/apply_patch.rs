@@ -109,13 +109,13 @@ struct AppliedHunkResult {
     format_skipped_reason: Option<String>,
 }
 
-struct DiffEntry {
+struct DiffEntry<'a> {
     file_path: PathBuf,
     display_path: PathBuf,
     move_path: Option<PathBuf>,
     last_kind: &'static str,
-    before: String,
-    after: String,
+    before: &'a str,
+    after: &'a str,
     delete_lines: Option<usize>,
     hunk_count: usize,
     syntax_error_line: Option<usize>,
@@ -1340,15 +1340,11 @@ fn report_key(applied: &AppliedHunkResult) -> String {
     }
 }
 
-/// Carry each created file's final syntax verdict into its metadata entry.
-fn metadata_files(
-    applied: &[AppliedHunkResult],
-    root: Option<&Path>,
-    created_checks: &HashMap<PathBuf, edit::CreatedFileSyntax>,
-) -> (String, Vec<Value>, edit::DiffBudget) {
-    let mut entries: Vec<(String, DiffEntry)> = Vec::new();
-    let mut budget = edit::DiffBudget::new(2);
-
+/// One entry for each reported path, in the order of their first hunks. An
+/// entry goes from the text before the path's first hunk to the text after its
+/// last one. It borrows both, as every hunk holds two whole files.
+fn diff_entries(applied: &[AppliedHunkResult]) -> Vec<(String, DiffEntry<'_>)> {
+    let mut entries: Vec<(String, DiffEntry<'_>)> = Vec::new();
     for applied_hunk in applied {
         let key = report_key(applied_hunk);
         if let Some((_, entry)) = entries.iter_mut().find(|(existing, _)| existing == &key) {
@@ -1357,7 +1353,7 @@ fn metadata_files(
                 entry.move_path = applied_hunk.move_path.clone();
             }
             entry.last_kind = applied_hunk.kind;
-            entry.after = applied_hunk.after.clone();
+            entry.after = &applied_hunk.after;
             entry.rollback_skipped_reason = applied_hunk.rollback_skipped_reason;
             entry.hunk_count += 1;
         } else {
@@ -1368,8 +1364,8 @@ fn metadata_files(
                     display_path: applied_hunk.display_path.clone(),
                     move_path: applied_hunk.move_path.clone(),
                     last_kind: applied_hunk.kind,
-                    before: applied_hunk.before.clone(),
-                    after: applied_hunk.after.clone(),
+                    before: &applied_hunk.before,
+                    after: &applied_hunk.after,
                     delete_lines: applied_hunk.delete_lines,
                     hunk_count: 1,
                     syntax_error_line: None,
@@ -1379,6 +1375,17 @@ fn metadata_files(
             ));
         }
     }
+    entries
+}
+
+/// Carry each created file's final syntax verdict into its metadata entry.
+fn metadata_files(
+    applied: &[AppliedHunkResult],
+    root: Option<&Path>,
+    created_checks: &HashMap<PathBuf, edit::CreatedFileSyntax>,
+) -> (String, Vec<Value>, edit::DiffBudget) {
+    let mut entries = diff_entries(applied);
+    let mut budget = edit::DiffBudget::new(2);
 
     // Carry each created file's syntax result on the last entry that
     // ends at that path, so a file reported by several entries (for example
@@ -1399,8 +1406,8 @@ fn metadata_files(
             let (patch, counts) = edit::response_diff(
                 &Value::Null,
                 &display_slash(&entry.display_path),
-                &entry.before,
-                &entry.after,
+                entry.before,
+                entry.after,
                 &mut budget,
             );
             let mut additions = counts["additions"].as_u64().unwrap() as usize;
@@ -2086,6 +2093,11 @@ mod tests {
                 format_skipped_reason: None,
             })
             .collect();
+        // The report uses the hunks' own texts instead of copying whole files.
+        let entries = diff_entries(&applied);
+        assert_eq!(entries.len(), 1);
+        assert!(std::ptr::eq(entries[0].1.before, &*applied[0].before));
+        assert!(std::ptr::eq(entries[0].1.after, &*applied[2].after));
         aft_engine::test_bridge::search_misc::edit::A03_DIFF_CONSTRUCTIONS
             .with(|count| count.set(0));
         let (diff, files, _) = metadata_files(&applied, None, &HashMap::new());
