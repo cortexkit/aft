@@ -818,6 +818,53 @@ async fn sandbox_escape_always_answered_at_the_withdrawal_is_saved_but_run_once_
     }
 }
 
+/// Cingulate has lost the card, as after a restored database.
+#[cfg(unix)]
+struct CardLost(SharedFake);
+
+#[cfg(unix)]
+impl ConsentTransport for CardLost {
+    fn call(&self, call: ConsentCall) -> ConsentFuture {
+        if call.method == "consent.await" {
+            return Box::pin(async {
+                Err(ConsentError::Refused {
+                    code: "elicitation_not_owner".into(),
+                    message: "no such card".into(),
+                })
+            });
+        }
+        self.0.call(call)
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_with_a_lost_card_ends_at_once_and_asks_only_once() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    install_test_transport(Some(Arc::new(CardLost(SharedFake(f.fake.clone())))));
+    let identity = head(&f);
+    let (first, args, _) = analyzed_plan(&f, &identity);
+    let (result, _) = tokio::time::timeout(
+        Duration::from_secs(15),
+        run_with_consent(
+            held_call(&f, &identity, args),
+            (first, String::new()),
+            |_, _| -> std::future::Ready<Option<(Response, String)>> {
+                panic!("a lost card approves nothing")
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        result.data["code"],
+        aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE_CODE
+    );
+    assert_eq!(f.fake.calls("consent.request").len(), 1);
+}
+
 #[cfg(unix)]
 async fn wait_for_method(fake: &FakeCingulate, method: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {

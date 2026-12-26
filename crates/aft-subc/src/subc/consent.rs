@@ -1505,6 +1505,13 @@ pub enum Hold {
     Shared((Response, Option<String>)),
     /// The card can't be used or sent as it was saved; ask again with a fresh key.
     Refile(Permission),
+    /// Cingulate refused to read the card with `code`, because it doesn't know
+    /// the card any more. The ask is still saved, so asking again files it anew.
+    Lost {
+        grant: Permission,
+        code: String,
+        message: String,
+    },
     /// Nobody waits for this call any more (cancelled, route closed, transport
     /// gone); the caller sends nothing.
     Abandoned,
@@ -1901,6 +1908,7 @@ where
             .unwrap_or_else(Instant::now),
     );
     let mut holder: Option<Arc<ClaimedAsk>> = None;
+    let mut asked_again = false;
     loop {
         let budget = run_permission_budget(call);
         let waiting = budget.map(|budget| budget.wait(call.route, call.corr));
@@ -1911,6 +1919,13 @@ where
         let deadline = budget.map_or(deadline, |budget| Instant::now() + budget.remaining());
         let held = hold(call, grant, deadline, &route_hold, own, flight).await;
         drop(waiting);
+        let held = match held {
+            Hold::Lost { grant, .. } if !asked_again => {
+                asked_again = true;
+                Hold::Refile(grant)
+            }
+            held => held,
+        };
         match held {
             Hold::Run {
                 once,
@@ -1998,6 +2013,15 @@ where
                 }
                 flight.group.settled.store(false, Ordering::SeqCst);
                 grant = next;
+            }
+            Hold::Lost {
+                grant,
+                code,
+                message,
+            } => {
+                let key = flight.key.clone();
+                let _ = with_db(call, move |conn, _| asks::discard(conn, &key)).await;
+                return Some((refused_answer(call, &grant, &code, Some(&message)), None));
             }
             Hold::Answer(response) => return Some((response, None)),
             Hold::Shared(result) => return Some(result),
@@ -3300,15 +3324,32 @@ pub async fn hold(
                 )
                 .await
             }
+            Some(Err(ConsentError::Refused { code, message }))
+                if card_unknown(&code) && !sandbox_escape::is_escape(&prep.grant) =>
+            {
+                log::info!("Cingulate doesn't know consent card {elicitation} any more: {code}");
+                return Hold::Lost {
+                    grant: prep.grant.clone(),
+                    code,
+                    message,
+                };
+            }
             Some(Err(error)) => return failed(call, &prep, error).await,
         }
     }
 }
 
+/// Whether Cingulate's refusal means that it has no such card of AFT's. That
+/// happens when it starts with an empty database, or with one that was restored
+/// from before the card was filed.
+fn card_unknown(code: &str) -> bool {
+    matches!(code, "elicitation_not_found" | "elicitation_not_owner")
+}
+
 /// A transport failure, and Cingulate's own `access_unavailable`, keep the
 /// persisted ask so the retried call re-sends its call key. Any other refusal
 /// code Cingulate sends (for example `access_no_head`, `access_not_alfonso`,
-/// `elicitation_not_found`, `elicitation_invalid_request`) discards the ask, and
+/// `elicitation_invalid_request`) discards the ask, and
 /// the held call ends with that same code.
 async fn failed(call: &HeldCall, prep: &Prepared, error: ConsentError) -> Hold {
     match error {

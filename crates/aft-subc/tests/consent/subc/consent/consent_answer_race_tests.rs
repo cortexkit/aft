@@ -134,15 +134,16 @@ async fn consent_answer_race_sweep_saves_a_lasting_allow() {
 #[tokio::test]
 async fn consent_answer_race_sweep_forgets_a_card_that_was_withdrawn_first() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    for gone in [false, true] {
+    for unknown in [
+        None,
+        Some("elicitation_not_found"),
+        Some("elicitation_not_owner"),
+    ] {
         let f = fixture(FakeCingulate::up());
         park_call(&f).await;
-        swept(&f, move |now| {
-            if gone {
-                Err(fake_refusal("elicitation_not_found", "ask not found"))
-            } else {
-                Ok(recorded(WITHDRAWN, now))
-            }
+        swept(&f, move |now| match unknown {
+            Some(code) => Err(fake_refusal(code, "no such card")),
+            None => Ok(recorded(WITHDRAWN, now)),
         })
         .await;
         assert!(f.asks().is_empty());
@@ -387,4 +388,95 @@ async fn consent_answer_race_cancelled_shell_command_keeps_its_approval_for_a_da
             assert_eq!(f.fake.calls("consent.withdraw").len(), 1);
         }
     }
+}
+
+/// Cingulate starts with an empty database, `times` in a row, while a call waits.
+struct EmptiedDatabase {
+    fake: Arc<FakeCingulate>,
+    code: &'static str,
+    times: AtomicU64,
+}
+
+impl ConsentTransport for EmptiedDatabase {
+    fn call(&self, call: ConsentCall) -> ConsentFuture {
+        let empties = call.method == "consent.await"
+            && self
+                .times
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+        if empties {
+            self.fake.state.lock().unwrap().asks.clear();
+            let refusal = fake_refusal(self.code, "no such card");
+            return Box::pin(async move { Err(refusal) });
+        }
+        SharedFake(Arc::clone(&self.fake)).call(call)
+    }
+}
+
+fn emptied_database(f: &Fixture, code: &'static str, times: u64) {
+    install_test_transport(Some(Arc::new(EmptiedDatabase {
+        fake: Arc::clone(&f.fake),
+        code,
+        times: AtomicU64::new(times),
+    })));
+}
+
+#[tokio::test]
+async fn consent_unknown_card_is_filed_once_more_for_a_waiting_call() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    for code in ["elicitation_not_found", "elicitation_not_owner"] {
+        let f = fixture(FakeCingulate::up());
+        set_hold_budget_for_test(Some(Duration::from_secs(60)));
+        emptied_database(&f, code, 1);
+        let replies = f
+            .send_read(&f.worker, &f.head_root.join("shared.txt"), 7)
+            .await;
+        wait_for(|| f.fake.calls("consent.request").len() == 2).await;
+        let call_key = f.fake.calls("consent.request")[1]["call_key"].clone();
+        f.fake.answer(
+            call_key.as_str().unwrap(),
+            json!({"state":"settled", "outcome":"allow_once", "answered_by":"user"}),
+        );
+        let reply = receive_tool_reply(replies).await;
+        assert!(text(&reply).contains("head-owned contents"), "{reply}");
+        assert_eq!(f.fake.calls("consent.request").len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn consent_unknown_card_is_not_filed_a_third_time() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    set_hold_budget_for_test(Some(Duration::from_secs(60)));
+    emptied_database(&f, "elicitation_not_found", 9);
+    let reply = f.read(&f.worker, &f.head_root.join("shared.txt"), 7).await;
+    assert_eq!(
+        super::super::code(&reply),
+        "elicitation_not_found",
+        "{reply}"
+    );
+    assert_eq!(f.fake.calls("consent.request").len(), 2);
+    assert!(f.asks().is_empty());
+}
+
+#[tokio::test]
+async fn consent_unknown_card_of_a_shell_command_is_asked_again() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    emptied_database(&f, "elicitation_not_found", 1);
+    let held = hold_shell(&f).await;
+    assert!(matches!(
+        held,
+        Hold::Lost {
+            grant: Permission::Shell { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        f.asks().len(),
+        1,
+        "the ask is still there to be filed again"
+    );
 }

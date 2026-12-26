@@ -31,7 +31,7 @@ impl Withdrawn {
     pub(super) fn read(reply: Result<Value, ConsentError>) -> Self {
         let record = match reply {
             Ok(record) => record,
-            Err(ConsentError::Refused { code, .. }) if code == "elicitation_not_found" => {
+            Err(ConsentError::Refused { code, .. }) if card_unknown(&code) => {
                 return Self::Closed;
             }
             Err(error) => return Self::Unknown(format!("{error:?}")),
