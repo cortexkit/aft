@@ -5,7 +5,8 @@ use super::*;
 
 type Reply = Result<Value, ConsentError>;
 
-/// Settles a card when its withdrawal arrives, just before it would count.
+/// Settles a card with `reply` in the moment in which its withdrawal arrives, so
+/// the withdrawal comes second.
 struct AtWithdrawal {
     fake: Arc<FakeCingulate>,
     reply: Box<dyn Fn() -> Reply + Send + Sync>,
@@ -54,7 +55,7 @@ const LASTING_ALLOW: &str = "await-settled-reply.json";
 const ALLOW_ONCE: &str = "settled-withdraw-reply.json";
 const WITHDRAWN: &str = "scope-owner-withdraw-reply.json";
 
-/// A record as Approvals sent it, answered at `at`.
+/// A reply that was recorded from Cingulate, with `at` as the time of the answer.
 fn recorded(name: &str, at: i64) -> Value {
     let mut record = decode_result(&vector(name)).unwrap();
     record["answered_at_ms"] = json!(at);
@@ -205,8 +206,10 @@ async fn consent_answer_race_lasting_allow_waits_until_the_session_binds_again()
     for bound_before_the_sweep in [true, false] {
         let f = fixture(FakeCingulate::up());
         park_call(&f).await;
-        // A new AFT process knows the row, but not yet who asked.
+        // A new AFT process knows the row, but not yet who asked: the sweep
+        // forgets the askers of a database that is closed.
         reopen_consent_database(&f);
+        sweep_at(&f, &SharedFake(Arc::clone(&f.fake)), last_use(&f)).await;
         if bound_before_the_sweep {
             answers::remember_open(&f.executor, &f.ctx, &f.worker);
         }
