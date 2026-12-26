@@ -54,10 +54,27 @@ fn gc_quarantine(registry: &BgTaskRegistry, storage_dir: &Path, now: SystemTime)
         let result =
             registry.with_session_directory_use_fence(&session_dir, &related_task_sessions, || {
                 for name in batch.names {
-                    // A legacy or damaged name gives no reliable set-aside time.
-                    let old_enough = super::super::persistence::set_aside_time(&name)
-                        .and_then(|at| now.duration_since(at).ok())
-                        .is_some_and(|age| age >= QUARANTINE_GC_GRACE);
+                    let Some(set_aside) = super::super::persistence::set_aside_time(&name) else {
+                        // The name of an earlier AFT says nothing about the
+                        // time, so its time starts to run now.
+                        let renamed = name.to_str().map(|name| {
+                            super::super::persistence::set_aside_name(name, now).and_then(|dated| {
+                                fs::rename(session_dir.join(name), session_dir.join(dated))
+                            })
+                        });
+                        if let Some(Err(error)) = renamed {
+                            first_error.get_or_insert_with(|| {
+                                format!(
+                                    "failed to date background task quarantine entry {}: {error}",
+                                    session_dir.join(&name).display()
+                                )
+                            });
+                        }
+                        continue;
+                    };
+                    let old_enough = now
+                        .duration_since(set_aside)
+                        .is_ok_and(|age| age >= QUARANTINE_GC_GRACE);
                     if !old_enough {
                         continue;
                     }

@@ -1735,20 +1735,24 @@ pub(super) fn quarantine_names_at(
     let quarantine_path = storage_dir.join("bash-tasks-quarantine").join(session_hash);
     crate::private_storage::create_dir_all(&quarantine_path)?;
     let quarantine = PinnedDir::open(&quarantine_path)?;
-    let set_aside_at = now.duration_since(UNIX_EPOCH).ok().map(|age| age.as_secs());
     for name in names {
-        let mut random = [0_u8; 8];
-        getrandom::fill(&mut random).map_err(io::Error::other)?;
-        let target = OsString::from(format!(
-            "{}.{}.aft-quarantined-{}-{}",
-            name.to_string_lossy(),
-            reason,
-            set_aside_at.map_or_else(|| "unknown".to_owned(), |at| at.to_string()),
-            hex_lower(&random)
-        ));
+        let target = set_aside_name(&format!("{}.{}", name.to_string_lossy(), reason), now)?;
         session.rename_to(&name, &quarantine, &target)?;
     }
     Ok(())
+}
+
+/// `name` with the time it was set aside, which [`set_aside_time`] reads back.
+pub(super) fn set_aside_name(name: &str, now: SystemTime) -> io::Result<OsString> {
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    let at = now
+        .duration_since(UNIX_EPOCH)
+        .map_or_else(|_| "unknown".to_owned(), |age| age.as_secs().to_string());
+    Ok(OsString::from(format!(
+        "{name}.aft-quarantined-{at}-{}",
+        hex_lower(&random)
+    )))
 }
 
 pub(super) fn set_aside_time(name: &OsStr) -> Option<SystemTime> {

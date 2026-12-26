@@ -1657,7 +1657,7 @@ fn bash_status_legacy_persisted_task_is_quarantined_on_replay() {
         .collect::<Vec<_>>();
     assert!(quarantined
         .iter()
-        .any(|name| name.starts_with("bash-legacy1.json.invalid-")));
+        .any(|name| name.starts_with("bash-legacy1.json.invalid.aft-quarantined-")));
 }
 
 #[test]
@@ -1827,7 +1827,7 @@ fn gc_persisted_quarantines_corrupt_json() {
     assert_eq!(quarantined.len(), 4);
     assert!(quarantined
         .iter()
-        .any(|name| { name.starts_with("bash-0000000000000112.json.invalid-") }));
+        .any(|name| { name.starts_with("bash-0000000000000112.json.invalid.aft-quarantined-") }));
 }
 
 #[test]
@@ -1838,17 +1838,35 @@ fn maybe_gc_persisted_cleans_quarantine_older_than_30_days() {
         .join("bash-tasks-quarantine")
         .join(aft::backup::hash_session(SESSION));
     fs::create_dir_all(&quarantine_session).unwrap();
-    let old = quarantine_session.join("bash-old.json.corrupt-1");
-    let recent = quarantine_session.join("bash-recent.json.corrupt-2");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let set_aside = |task: &str, days: u64| {
+        quarantine_session.join(format!(
+            "bash-{task}.json.corrupt.aft-quarantined-{}-0123456789abcdef",
+            now - days * 24 * 60 * 60
+        ))
+    };
+    let old = set_aside("old", 31);
+    let recent = set_aside("recent", 1);
+    let undated = quarantine_session.join("bash-undated.json.corrupt-1");
     fs::write(&old, "old").unwrap();
     fs::write(&recent, "recent").unwrap();
-    set_mtime(&old, Duration::from_secs(31 * 24 * 60 * 60));
-    set_mtime(&recent, Duration::from_secs(24 * 60 * 60));
+    fs::write(&undated, "undated").unwrap();
 
     assert_eq!(registry().maybe_gc_persisted(storage.path()).unwrap(), 0);
 
     assert!(!old.exists());
     assert!(recent.exists());
+    // An earlier AFT's name says nothing about the time: it gets one now.
+    assert!(!undated.exists());
+    let dated = fs::read_dir(&quarantine_session)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("bash-undated.json.corrupt-1.aft-quarantined-"))
+        .count();
+    assert_eq!(dated, 1);
 }
 
 #[test]
@@ -1914,9 +1932,9 @@ fn quarantine_corrupt_json_moves_siblings_too() {
         .collect::<Vec<_>>();
     for extension in ["json", "stdout", "stderr", "exit", "ps1", "bat", "sh"] {
         assert!(
-            quarantined.iter().any(
-                |name| name.starts_with(&format!("bash-0000000000000115.{extension}.invalid-"))
-            ),
+            quarantined.iter().any(|name| name.starts_with(&format!(
+                "bash-0000000000000115.{extension}.invalid.aft-quarantined-"
+            ))),
             "missing quarantined {extension} sibling in {quarantined:?}"
         );
     }
