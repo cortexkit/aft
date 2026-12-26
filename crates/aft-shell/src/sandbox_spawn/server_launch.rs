@@ -118,8 +118,8 @@ fn build(
     Ok((command, folders))
 }
 
-/// The folders a program is read from: its own, and the installed packages
-/// around the file that its links lead to.
+/// The folders a program is read from: its own, the installed packages around
+/// the file that its links lead to, and its toolchains.
 fn program_folders(program: &Path) -> Vec<PathBuf> {
     if !program.is_absolute() {
         return Vec::new();
@@ -134,6 +134,21 @@ fn program_folders(program: &Path) -> Vec<PathBuf> {
         .into_iter()
         .chain(packages.or_else(|| real.parent()))
         .map(Path::to_path_buf)
+        .chain(toolchain_reads(program))
+        .collect()
+}
+
+/// What rust-analyzer needs of rustup's home: which toolchain is the default,
+/// and the toolchains. Installed with rustup, the program itself is a small
+/// starter that looks both up, as are the `cargo` and `rustc` that it calls.
+fn toolchain_reads(program: &Path) -> Vec<PathBuf> {
+    if program.file_stem() != Some(OsStr::new("rust-analyzer")) {
+        return Vec::new();
+    }
+    let home = absolute_env_path("RUSTUP_HOME")
+        .or_else(|| Some(absolute_env_path("HOME")?.join(".rustup")));
+    home.into_iter()
+        .flat_map(|home| ["settings.toml", "toolchains"].map(|name| home.join(name)))
         .collect()
 }
 
