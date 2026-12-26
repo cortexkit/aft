@@ -1297,6 +1297,10 @@ impl ModuleProcess {
             .env_remove("AFT_DATA_HOME")
             .env_remove("SUBC_MODULE_ID")
             .env_remove("SUBC_LAUNCH_NONCE")
+            // A command with a secret in its environment shows no output preview
+            // after a restart, and some build servers set these for every job.
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr);
