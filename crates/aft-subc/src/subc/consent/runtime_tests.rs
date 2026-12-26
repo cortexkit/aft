@@ -555,7 +555,7 @@ fn route_of(root: &Path) -> aft_engine::local_secret::approval::ConsentRoute {
 
 #[cfg(unix)]
 fn declined(program: crate::local_secret::refusal::Program) -> String {
-    crate::local_secret::refusal::Refusal::SecretNotApproved { program }.render()
+    crate::local_secret::refusal::Refusal::SecretDeclined { program }.render()
 }
 
 /// Six bash calls in one AFT, one after another. Each one's client is a process of

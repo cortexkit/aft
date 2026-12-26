@@ -113,24 +113,110 @@ impl SecretRequestInvalidReason {
     }
 }
 
+/// Why the command got nothing although nobody declined: one entry for each way
+/// in which an approval can end without a "no", and for each answer of the vault
+/// that isn't a secret.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NothingGiven {
+    CardWithdrawn,
+    /// The authorization scope of the Fonso, worker or program run has ended.
+    AskerEnded,
+    /// The approval service answered a read of the card with an error.
+    CardUnreadable,
+    /// The answer isn't one of the choices that this card offered.
+    AnswerInvalid,
+    /// The approval service didn't confirm that it deleted the answer's typed text.
+    AnswerNotDeleted,
+    /// AFT's own database couldn't record the card or its answer.
+    ApprovalNotSaved,
+    /// The person said yes, but the yes ran out before it was used.
+    ApprovalRanOut,
+    /// AFT is stopping or lost the approval service after the person's yes.
+    RouteLost,
+    /// The vault couldn't be reached for the approved request.
+    VaultSilent,
+    /// The vault answered the approved request without giving the secret.
+    VaultRefused,
+    /// The vault refused although AFT knows of no yes.
+    VaultRefusedUnasked,
+    VaultUnreadable,
+    /// The vault needs a yes, but couldn't save the card that asks for it.
+    VaultSavedNoCard,
+    VaultHasNone,
+    VaultHasSeveral,
+    KeyFileLocked,
+    /// The key file was read or unlocked, but gave no signature.
+    KeyFileUnsigned,
+    AgentGaveNothing,
+    /// The signature doesn't match the key and the login that ssh asked for.
+    SignatureInvalid,
+    HelperHasNoLogin,
+    /// Git's server couldn't be reached again after the approval.
+    ServerUnreachable,
+    HandoffFailed,
+    SudoNotStarted,
+    /// The process that asked for the password isn't provably sudo alone.
+    SudoUnverified,
+    SudoPasswordUnusable,
+    /// The command to start isn't the one that the person approved.
+    SudoCommandChanged,
+    /// AFT couldn't read sudo's messages any more after it sent the password.
+    SudoOutputLost,
+}
+
+impl NothingGiven {
+    const fn entry(self) -> (&'static str, &'static str) {
+        match self {
+            Self::CardWithdrawn => ("secret_card_withdrawn", "The approval card was withdrawn, so nothing was sent."),
+            Self::AskerEnded => ("secret_asker_ended", "The Fonso or worker that asked has ended, so nothing was sent."),
+            Self::CardUnreadable => ("secret_card_unreadable", "The approval service could not show AFT the card's answer, so nothing was sent; run the command again."),
+            Self::AnswerInvalid => ("secret_answer_invalid", "AFT could not understand the card's answer, so nothing was sent; run the command again."),
+            Self::AnswerNotDeleted => ("secret_answer_not_deleted", "The approval service did not confirm that it deleted the answer, so nothing was sent; run the command again."),
+            Self::ApprovalNotSaved => ("secret_approval_not_saved", "AFT could not save the approval, so nothing was sent; run the command again."),
+            Self::ApprovalRanOut => ("secret_approval_ran_out", "The approval ran out before it was used, so nothing was sent; run the command again."),
+            Self::RouteLost => ("secret_route_lost", "AFT stopped or lost its connection after the approval, so nothing was sent; run the command again."),
+            Self::VaultSilent => ("secret_vault_silent", "The vault did not answer after the approval, so nothing was sent; try again later."),
+            Self::VaultRefused => ("secret_vault_refused", "The vault did not give the approved secret, so nothing was sent."),
+            Self::VaultRefusedUnasked => ("secret_vault_refused", "The vault refused this request, so nothing was sent."),
+            Self::VaultUnreadable => ("secret_vault_unreadable", "AFT could not understand the vault's answer, so nothing was sent; try again later."),
+            Self::VaultSavedNoCard => ("secret_vault_saved_no_card", "The vault could not save an approval card, so nobody was asked and nothing was sent; try again later."),
+            Self::VaultHasNone => ("secret_vault_has_none", "The vault has no saved secret for this request, so nothing was sent."),
+            Self::VaultHasSeveral => ("secret_vault_has_several", "The vault has several saved secrets for this request, so nothing was sent."),
+            Self::KeyFileLocked => ("ssh_key_file_locked", "The key file could not be unlocked, so nothing was sent; the passphrase may be wrong."),
+            Self::KeyFileUnsigned => ("ssh_key_file_unsigned", "AFT could not sign with the key file, so nothing was sent."),
+            Self::AgentGaveNothing => ("ssh_agent_gave_nothing", "The user's ssh agent gave no signature, so nothing was sent."),
+            Self::SignatureInvalid => ("ssh_signature_invalid", "The signature for this login was not valid, so nothing was sent."),
+            Self::HelperHasNoLogin => ("git_helper_has_no_login", "Git's credential helper has no login for this site, so nothing was sent."),
+            Self::ServerUnreachable => ("git_server_unreachable", "The server could not be reached after the approval, so nothing was sent; run the command again."),
+            Self::HandoffFailed => ("secret_handoff_failed", "AFT could not hand the secret to {program}, so nothing was sent; run the command again."),
+            Self::SudoNotStarted => ("sudo_not_started", "sudo did not start, so nothing was sent; run the command again."),
+            Self::SudoUnverified => ("sudo_unverified", "sudo did not pass AFT's process check, so it got no password; the command did not run."),
+            Self::SudoPasswordUnusable => ("sudo_password_unusable", "The saved sudo password is too long or holds a line break, so nothing was sent."),
+            Self::SudoCommandChanged => ("sudo_command_changed", "The command or its folder changed after the approval, so nothing was sent; run the command again."),
+            Self::SudoOutputLost => ("sudo_output_lost", "AFT could no longer read sudo's output after it sent the password, so it stopped the command; part of it may have run."),
+        }
+    }
+}
+
 /// Only non-secret metadata belongs in a refusal, never a password, key or token.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal<'a> {
-    SecretNotApproved {
+    /// A person said no. Everything else that ends without a secret has its own
+    /// refusal, so that the command never blames a person who didn't decline.
+    SecretDeclined {
         program: Program,
     },
-    SudoDeclined,
+    /// `minutes` is how long the card was open for an answer.
     SecretApprovalExpired {
         program: Program,
         minutes: u64,
     },
-    SudoAnswerTimedOut {
-        minutes: u64,
+    NothingGiven {
+        program: Program,
+        reason: NothingGiven,
     },
     SecretApprovalUnavailable,
-    SecretApprovalUnreachable {
-        program: Program,
-    },
     SecretComputerRemoved,
     SecretVaultFeatureOff {
         program: Program,
@@ -230,18 +316,19 @@ pub enum SudoRefusal {
         no_answer: bool,
     },
     #[serde(rename = "secret_approval_unavailable")]
-    ApprovalUnavailable {
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        unreachable: bool,
-    },
+    ApprovalUnavailable,
     #[serde(rename = "not_found")]
     ComputerRemoved,
     #[serde(rename = "secret_card_lost")]
     CardLost,
     #[serde(rename = "secret_not_maskable")]
     NotMaskable,
+    /// An AFT that doesn't know `reason` ignores it and can still read the task.
     #[serde(rename = "secret_not_delivered")]
-    NotDelivered,
+    NotDelivered {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<NothingGiven>,
+    },
     #[serde(rename = "secret_vault_feature_off")]
     VaultFeatureOff,
     #[serde(rename = "secret_command_too_long")]
@@ -254,54 +341,57 @@ pub enum SudoRefusal {
 
 impl SudoRefusal {
     pub fn append_notice(&self, output: &mut String, trailer: Option<&str>) {
-        append_ending_line(output, &self.refusal().render(), trailer);
+        append_ending_line(output, &self.render(), trailer);
+    }
+    pub fn render(&self) -> String {
+        self.refusal().render_for(Program::Sudo)
     }
     pub fn from_refusal(refusal: Refusal<'_>) -> Self {
         match refusal {
             Refusal::SudoPasswordRejected => Self::PasswordRejected,
             Refusal::SudoRequiresTerminal => Self::RequiresTerminal,
             Refusal::SudoNonPasswordPrompt => Self::NonPasswordPrompt,
-            Refusal::SecretNotApproved { .. } => Self::NotApproved { declined: false },
-            Refusal::SudoDeclined => Self::NotApproved { declined: true },
-            Refusal::SecretApprovalExpired { .. } => Self::ApprovalExpired { no_answer: false },
-            Refusal::SudoAnswerTimedOut { .. } => Self::ApprovalExpired { no_answer: true },
-            Refusal::SecretApprovalUnavailable => Self::ApprovalUnavailable { unreachable: false },
-            Refusal::SecretApprovalUnreachable { .. } => {
-                Self::ApprovalUnavailable { unreachable: true }
-            }
+            Refusal::SecretDeclined { .. } => Self::NotApproved { declined: true },
+            Refusal::SecretApprovalExpired { .. } => Self::ApprovalExpired { no_answer: true },
+            Refusal::NothingGiven { reason, .. } => Self::NotDelivered {
+                reason: Some(reason),
+            },
+            Refusal::SecretApprovalUnavailable => Self::ApprovalUnavailable,
             Refusal::SecretComputerRemoved => Self::ComputerRemoved,
             Refusal::SecretCardLost => Self::CardLost,
             Refusal::SecretNotMaskable => Self::NotMaskable,
             Refusal::SecretVaultFeatureOff { .. } => Self::VaultFeatureOff,
             Refusal::SecretCommandTooLong => Self::CommandTooLong,
             Refusal::SecretRequestInvalid { reason } => Self::RequestInvalid { reason },
-            _ => Self::NotDelivered,
+            _ => Self::NotDelivered { reason: None },
         }
     }
     pub fn refusal(&self) -> Refusal<'_> {
+        let nothing = |reason| Refusal::nothing(Program::Sudo, reason);
         match self {
             Self::PasswordRejected => Refusal::SudoPasswordRejected,
             Self::RequiresTerminal => Refusal::SudoRequiresTerminal,
             Self::NonPasswordPrompt => Refusal::SudoNonPasswordPrompt,
-            Self::NotApproved { declined: false } => Refusal::SecretNotApproved {
+            Self::NotApproved { declined: true } => Refusal::SecretDeclined {
                 program: Program::Sudo,
             },
-            Self::NotApproved { declined: true } => Refusal::SudoDeclined,
-            Self::ApprovalExpired { no_answer: false } => Refusal::SecretApprovalExpired {
+            // Older versions also stored this when nobody had declined: the
+            // vault gave nothing for an approved command.
+            Self::NotApproved { declined: false } => nothing(NothingGiven::VaultRefused),
+            Self::ApprovalExpired { no_answer: true } => Refusal::SecretApprovalExpired {
                 program: Program::Sudo,
                 minutes: 10,
             },
-            Self::ApprovalExpired { no_answer: true } => {
-                Refusal::SudoAnswerTimedOut { minutes: 10 }
-            }
-            Self::ApprovalUnavailable { unreachable: false } => Refusal::SecretApprovalUnavailable,
-            Self::ApprovalUnavailable { unreachable: true } => Refusal::SecretApprovalUnreachable {
-                program: Program::Sudo,
-            },
+            // Older versions stored this when a yes ran out before its use.
+            Self::ApprovalExpired { no_answer: false } => nothing(NothingGiven::ApprovalRanOut),
+            Self::ApprovalUnavailable => Refusal::SecretApprovalUnavailable,
             Self::ComputerRemoved => Refusal::SecretComputerRemoved,
             Self::CardLost => Refusal::SecretCardLost,
             Self::NotMaskable => Refusal::SecretNotMaskable,
-            Self::NotDelivered => Refusal::SecretNotDelivered,
+            Self::NotDelivered { reason: None } => Refusal::SecretNotDelivered,
+            Self::NotDelivered {
+                reason: Some(reason),
+            } => nothing(*reason),
             Self::VaultFeatureOff => Refusal::SecretVaultFeatureOff {
                 program: Program::Sudo,
             },
@@ -313,15 +403,18 @@ impl SudoRefusal {
 }
 
 impl Refusal<'_> {
-    /// The single code-to-text table for every local-secret refusal.
+    pub const fn nothing(program: Program, reason: NothingGiven) -> Self {
+        Self::NothingGiven { program, reason }
+    }
+
+    /// The single code-to-text table for every local-secret refusal. The texts
+    /// say "nothing was sent"; `render` changes that for sudo.
     fn entry(&self) -> (&'static str, &'static str) {
         match self {
-            Self::SecretNotApproved { .. } => ("secret_not_approved", "The user declined the {program} request; nothing was sent."),
-            Self::SudoDeclined => ("secret_not_approved", "The user declined the sudo request; the command did not run."),
-            Self::SudoAnswerTimedOut { .. } => ("secret_approval_expired", "No answer to the sudo request within {minutes} minutes; the command did not run."),
+            Self::SecretDeclined { .. } => ("secret_not_approved", "The user declined the {program} request; nothing was sent."),
             Self::SecretApprovalExpired { .. } => ("secret_approval_expired", "No answer to the {program} request within {minutes} minutes; nothing was sent."),
-            Self::SecretApprovalUnreachable { program: Program::Sudo } => ("secret_approval_unavailable", "The approval service is not reachable, so the command did not run; try again later."),
-            Self::SecretApprovalUnavailable | Self::SecretApprovalUnreachable { .. } => ("secret_approval_unavailable", "The approval service is not reachable, so nothing was sent; try again later."),
+            Self::NothingGiven { reason, .. } => reason.entry(),
+            Self::SecretApprovalUnavailable => ("secret_approval_unavailable", "The approval service is not reachable, so nothing was sent; try again later."),
             Self::SecretComputerRemoved => ("not_found", COMPUTER_REMOVED),
             Self::SecretVaultFeatureOff { .. } => ("secret_vault_feature_off", "The credential vault has local secrets for {program} turned off, so nothing was sent; the user can turn it on with `ck auth secret local-programs`."),
             Self::SecretNotDelivered => ("secret_not_delivered", "The typed secret could not be read, so nothing was sent; run the command again."),
@@ -356,20 +449,46 @@ impl Refusal<'_> {
     }
 
     /// Render one notice without a trailing newline or additional wrapper text.
+    /// The refusals without a program use ssh's and Git's wording; a sudo
+    /// command needs [`Self::render_for`].
     pub fn render(&self) -> String {
+        match self {
+            Self::SecretDeclined { program }
+            | Self::SecretApprovalExpired { program, .. }
+            | Self::NothingGiven { program, .. }
+            | Self::SecretVaultFeatureOff { program } => self.render_for(*program),
+            _ => self.text(),
+        }
+    }
+
+    /// The notice for a command of `program`. A sudo command isn't sent
+    /// anywhere, it runs, so its notices end with that.
+    pub fn render_for(&self, program: Program) -> String {
+        let text = self.text();
+        match program {
+            Program::Sudo => text.replace("nothing was sent", "the command did not run"),
+            Program::Ssh | Program::Git => text,
+        }
+    }
+
+    fn text(&self) -> String {
         let template = self.entry().1;
         match self {
-            Self::SecretNotApproved { program }
+            Self::SecretDeclined { program }
+            | Self::NothingGiven { program, .. }
             | Self::SecretCallerUnverified { program }
             | Self::SecretProgramNotServed { program }
             | Self::SecretVaultFeatureOff { program } => {
                 template.replace("{program}", program.as_str())
             }
-            Self::SecretApprovalExpired { program, minutes } => template
-                .replace("{program}", program.as_str())
-                .replace("{minutes}", &minutes.to_string()),
-            Self::SudoAnswerTimedOut { minutes } => {
-                template.replace("{minutes}", &minutes.to_string())
+            Self::SecretApprovalExpired { program, minutes } => {
+                template.replace("{program}", program.as_str()).replace(
+                    "{minutes} minutes",
+                    &match minutes {
+                        1 => "1 minute".to_owned(),
+                        _ => format!("{minutes} minutes"),
+                    },
+                )
             }
             Self::SecretRequestInvalid { reason } => template.replace("{reason}", reason.as_str()),
             Self::SshHostUnknown { host: Some(host) } => template.replace("{host}", host),
@@ -394,9 +513,7 @@ impl Refusal<'_> {
                 template.replace("{pids}", &pids)
             }
             Self::SecretEnvReserved { name } => template.replace("{NAME}", &escape_env_name(name)),
-            Self::SudoDeclined
-            | Self::SecretApprovalUnavailable
-            | Self::SecretApprovalUnreachable { .. }
+            Self::SecretApprovalUnavailable
             | Self::SecretComputerRemoved
             | Self::SecretNotDelivered
             | Self::SecretNotMaskable
@@ -516,32 +633,38 @@ mod tests {
     }
 
     golden!(
-        secret_not_approved,
-        Refusal::SecretNotApproved {
-            program: Program::Sudo
+        ssh_declined,
+        Refusal::SecretDeclined {
+            program: Program::Ssh
         },
         "secret_not_approved",
-        "The user declined the sudo request; nothing was sent."
+        "The user declined the ssh request; nothing was sent."
     );
     golden!(
         sudo_declined,
-        Refusal::SudoDeclined,
+        Refusal::SecretDeclined {
+            program: Program::Sudo
+        },
         "secret_not_approved",
         "The user declined the sudo request; the command did not run."
     );
     golden!(
         sudo_expired,
-        Refusal::SudoAnswerTimedOut { minutes: 9 },
+        Refusal::SecretApprovalExpired {
+            program: Program::Sudo,
+            minutes: 9
+        },
         "secret_approval_expired",
         "No answer to the sudo request within 9 minutes; the command did not run."
     );
     golden!(
-        sudo_service_unreachable,
-        Refusal::SecretApprovalUnreachable {
-            program: Program::Sudo
+        a_card_that_was_open_for_one_minute,
+        Refusal::SecretApprovalExpired {
+            program: Program::Git,
+            minutes: 1
         },
-        "secret_approval_unavailable",
-        "The approval service is not reachable, so the command did not run; try again later."
+        "secret_approval_expired",
+        "No answer to the git request within 1 minute; nothing was sent."
     );
     golden!(
         secret_approval_expired,
@@ -786,7 +909,7 @@ mod tests {
 
     golden!(
         git_declined,
-        Refusal::SecretNotApproved {
+        Refusal::SecretDeclined {
             program: Program::Git
         },
         "secret_not_approved",
@@ -826,6 +949,84 @@ mod tests {
         "secret_env_reserved",
         "$'GIT_CONFIG_KEY_\\u2028' is set by AFT for approved secrets and cannot be passed in `env`; the command did not run."
     );
+
+    fn lines(reason: NothingGiven, programs: &[Program]) -> Vec<String> {
+        programs
+            .iter()
+            .map(|program| Refusal::nothing(*program, reason).render())
+            .collect()
+    }
+
+    #[test]
+    fn each_end_of_an_approval_has_the_approved_sentence() {
+        use NothingGiven::*;
+        for (reason, sentence) in [
+            (CardWithdrawn, "The approval card was withdrawn, so nothing was sent."),
+            (AskerEnded, "The Fonso or worker that asked has ended, so nothing was sent."),
+            (CardUnreadable, "The approval service could not show AFT the card's answer, so nothing was sent; run the command again."),
+            (AnswerInvalid, "AFT could not understand the card's answer, so nothing was sent; run the command again."),
+            (AnswerNotDeleted, "The approval service did not confirm that it deleted the answer, so nothing was sent; run the command again."),
+            (VaultSilent, "The vault did not answer after the approval, so nothing was sent; try again later."),
+            (VaultRefused, "The vault did not give the approved secret, so nothing was sent."),
+            (ApprovalNotSaved, "AFT could not save the approval, so nothing was sent; run the command again."),
+        ] {
+            assert_eq!(
+                lines(reason, &[Program::Ssh, Program::Git, Program::Sudo]),
+                [
+                    sentence.to_owned(),
+                    sentence.to_owned(),
+                    sentence.replace("so nothing was sent", "so the command did not run"),
+                ]
+            );
+        }
+        for (reason, program, sentence) in [
+            (KeyFileLocked, Program::Ssh, "The key file could not be unlocked, so nothing was sent; the passphrase may be wrong."),
+            (AgentGaveNothing, Program::Ssh, "The user's ssh agent gave no signature, so nothing was sent."),
+            (HelperHasNoLogin, Program::Git, "Git's credential helper has no login for this site, so nothing was sent."),
+            (ServerUnreachable, Program::Git, "The server could not be reached after the approval, so nothing was sent; run the command again."),
+            (HandoffFailed, Program::Ssh, "AFT could not hand the secret to ssh, so nothing was sent; run the command again."),
+            (HandoffFailed, Program::Git, "AFT could not hand the secret to git, so nothing was sent; run the command again."),
+            (HandoffFailed, Program::Sudo, "AFT could not hand the secret to sudo, so the command did not run; run the command again."),
+            (SudoNotStarted, Program::Sudo, "sudo did not start, so the command did not run; run the command again."),
+            (SudoUnverified, Program::Sudo, "sudo did not pass AFT's process check, so it got no password; the command did not run."),
+        ] {
+            assert_eq!(lines(reason, &[program]), [sentence]);
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_names_no_program_says_for_sudo_that_the_command_did_not_run() {
+        for (refusal, line) in [
+            (Refusal::SecretApprovalUnavailable, "The approval service is not reachable, so the command did not run; try again later."),
+            (Refusal::SecretNotDelivered, "The typed secret could not be read, so the command did not run; run the command again."),
+            (Refusal::SecretNotMaskable, "AFT could not hide this secret in the command's output, so the command did not run."),
+        ] {
+            assert_eq!(refusal.render_for(Program::Sudo), line);
+            assert_eq!(SudoRefusal::from_refusal(refusal).render(), line);
+            assert!(refusal.render().contains("nothing was sent"));
+        }
+    }
+
+    #[test]
+    fn a_stored_sudo_reason_survives_and_older_records_blame_nobody() {
+        let refusal = Refusal::nothing(Program::Sudo, NothingGiven::VaultSilent);
+        let stored = serde_json::to_value(SudoRefusal::from_refusal(refusal)).unwrap();
+        // The code stays one that older versions know.
+        assert_eq!(
+            stored,
+            serde_json::json!({"code":"secret_not_delivered", "reason":"vault_silent"})
+        );
+        let read = |value| serde_json::from_value::<SudoRefusal>(value).unwrap();
+        assert_eq!(read(stored).refusal(), refusal);
+        for (stored, line) in [
+            (serde_json::json!({"code":"secret_not_approved"}), "The vault did not give the approved secret, so the command did not run."),
+            (serde_json::json!({"code":"secret_not_approved", "declined":true}), "The user declined the sudo request; the command did not run."),
+            (serde_json::json!({"code":"secret_approval_unavailable", "unreachable":true}), "The approval service is not reachable, so the command did not run; try again later."),
+            (serde_json::json!({"code":"secret_not_delivered"}), "The typed secret could not be read, so the command did not run; run the command again."),
+        ] {
+            assert_eq!(read(stored).render(), line);
+        }
+    }
 
     #[test]
     fn program_names_are_closed() {
@@ -903,7 +1104,7 @@ mod tests {
         notices.push(Refusal::SshHostUnknown {
             host: Some("first.example"),
         });
-        notices.push(Refusal::SecretNotApproved {
+        notices.push(Refusal::SecretDeclined {
             program: Program::Ssh,
         });
         notices.push(Refusal::SshHostUnknown {
@@ -912,7 +1113,7 @@ mod tests {
         notices.push(Refusal::SshHostUnknown {
             host: Some("second.example"),
         });
-        notices.push(Refusal::SecretNotApproved {
+        notices.push(Refusal::SecretDeclined {
             program: Program::Ssh,
         });
         let expected = [

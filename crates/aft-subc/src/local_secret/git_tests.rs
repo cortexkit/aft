@@ -48,12 +48,7 @@ impl approval::Consent for Cards {
             Ok(format!("git-card-{}", requests.len()))
         })
     }
-    fn read<'a>(
-        &'a self,
-        id: &'a str,
-        _: bool,
-        _: &'a crate::local_secret::card_log::CardLog,
-    ) -> approval::ApprovalFuture<'a, Value> {
+    fn read<'a>(&'a self, id: &'a str, _: bool) -> approval::ApprovalFuture<'a, Value> {
         Box::pin(async move {
             let index = id
                 .strip_prefix("git-card-")
@@ -423,7 +418,7 @@ async fn git_source_c_preserves_request_path_and_hour_covers_fetch_and_push() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn git_empty_helper_falls_through_and_not_found_is_silent_but_ambiguous_refuses() {
+async fn git_empty_helper_falls_through_and_only_an_unasked_not_found_is_silent() {
     for (configured, records) in [(false, 0), (true, 0), (false, 2)] {
         let mut f = Fixture::new("git", configured, true, true, records, "once").await;
         f.client.connect(true);
@@ -436,17 +431,16 @@ async fn git_empty_helper_falls_through_and_not_found_is_silent_but_ambiguous_re
             usize::from(configured)
         );
         assert_eq!(f.vault.calls.lock().unwrap().len(), 1);
-        if records == 2 {
-            assert_eq!(
-                f.proxy.approval_status(),
-                vec![crate::local_secret::refusal::Refusal::SecretNotApproved {
-                    program: crate::local_secret::refusal::Program::Git
-                }
-                .render()]
-            );
-        } else {
-            assert!(f.proxy.approval_status().is_empty());
-        }
+        let expected: &[&str] = match (configured, records) {
+            (_, 2) => {
+                &["The vault has several saved secrets for this request, so nothing was sent."]
+            }
+            (true, _) => {
+                &["Git's credential helper has no login for this site, so nothing was sent."]
+            }
+            _ => &[],
+        };
+        assert_eq!(f.proxy.approval_status(), expected);
     }
 }
 
@@ -571,8 +565,12 @@ fn git_card_log_names_a_server_that_went_away_after_the_approval() {
             moved.send(()).unwrap();
             push.join().unwrap();
         });
+        assert_eq!(
+            proxy.approval_status(),
+            ["The server could not be reached after the approval, so nothing was sent; run the command again."]
+        );
     });
-    assert_push_log(&lines, "upstream_unreachable", "none");
+    assert_push_log(&lines, "upstream_unreachable", "git_server_unreachable");
 }
 
 #[cfg(target_os = "linux")]

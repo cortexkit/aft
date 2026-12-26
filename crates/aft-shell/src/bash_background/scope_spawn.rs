@@ -84,14 +84,15 @@ pub(super) fn spawn_detached_child(
             (stdout, stderr)
         };
         if crate::local_secret::sudo::pending() {
+            use crate::local_secret::refusal::Program;
             crate::local_secret::sudo::name_task(&paths.task_id);
             let give_way = crate::give_way::requested(env);
             return crate::local_secret::sudo::spawn(command, workdir, stdout, stderr, give_way)
                 .map_err(|refusal| {
                     crate::local_secret::sudo::record_spawn_refusal(refusal);
-                    format!("{}: {}", refusal.code(), refusal.render())
+                    format!("{}: {}", refusal.code(), refusal.render_for(Program::Sudo))
                 })?
-                .ok_or_else(|| "secret_not_approved: sudo handoff disappeared".to_owned());
+                .ok_or_else(|| "sudo_not_started: sudo handoff disappeared".to_owned());
         }
         let prepared = spawn_plan
             .prepared_task()

@@ -3,19 +3,21 @@
 //! Every value in the line is a fixed word or an id. No method takes a secret,
 //! a host, a command or a path, so none of them can reach the log from here.
 
-use super::refusal::{Program, Refusal};
+use super::refusal::{NothingGiven, Program, Refusal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// Why a card gave nothing. This says more than the refusal code: one code can
-/// stand for several of these, for example a "no" and a scope that has ended.
+/// Why a card gave nothing, also when the command reads no refusal about it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CardEnd {
     /// Filing the card failed. It may still be visible until it expires.
     NotFiled,
     Declined,
     Withdrawn,
+    /// Nobody answered in time.
     Expired,
+    /// The person said yes, but the yes ran out before it was used.
+    ApprovalRanOut,
     /// The approval service answered a read of the card with an error.
     CardUnreadable,
     /// The answer isn't one of the choices that this card offered.
@@ -57,6 +59,7 @@ impl CardEnd {
             Self::Declined => "declined",
             Self::Withdrawn => "withdrawn",
             Self::Expired => "expired",
+            Self::ApprovalRanOut => "approval_ran_out",
             Self::CardUnreadable => "card_unreadable",
             Self::AnswerInvalid => "answer_invalid",
             Self::AnswerNotReleased => "answer_not_released",
@@ -79,33 +82,51 @@ impl CardEnd {
         }
     }
 
-    /// The cause of a refusal by the scope, route or expiry checks, or by the
-    /// handoff itself. Not for a person's answer, which shares a refusal with
-    /// an ended scope.
-    pub fn of_handoff(refusal: &Refusal<'_>) -> Self {
+    /// The end that a refusal stands for.
+    pub fn of(refusal: &Refusal<'_>) -> Self {
         match refusal {
-            Refusal::SecretNotApproved { .. } => Self::ScopeEnded,
+            Refusal::SecretDeclined { .. } => Self::Declined,
+            Refusal::SecretApprovalExpired { .. } => Self::Expired,
             Refusal::SecretCardLost => Self::RouteClosed,
-            Refusal::SecretApprovalExpired { .. } | Refusal::SudoAnswerTimedOut { .. } => {
-                Self::Expired
-            }
             Refusal::SecretCallerUnverified { .. } | Refusal::SecretProgramNotServed { .. } => {
                 Self::ProcessUnverified
             }
             Refusal::SecretNotMaskable => Self::NotMaskable,
+            Refusal::SecretVaultFeatureOff { .. } | Refusal::SecretComputerRemoved => {
+                Self::VaultRefused
+            }
             Refusal::SudoRequiresTerminal => Self::TerminalRequired,
             Refusal::SudoNonPasswordPrompt => Self::OtherPrompt,
+            Refusal::NothingGiven { reason, .. } => match reason {
+                NothingGiven::CardWithdrawn => Self::Withdrawn,
+                NothingGiven::AskerEnded => Self::ScopeEnded,
+                NothingGiven::CardUnreadable => Self::CardUnreadable,
+                NothingGiven::AnswerInvalid => Self::AnswerInvalid,
+                NothingGiven::AnswerNotDeleted => Self::AnswerNotReleased,
+                NothingGiven::ApprovalNotSaved => Self::StorageFailed,
+                NothingGiven::ApprovalRanOut => Self::ApprovalRanOut,
+                NothingGiven::RouteLost => Self::RouteClosed,
+                NothingGiven::VaultSilent => Self::VaultUnreachable,
+                NothingGiven::VaultRefused
+                | NothingGiven::VaultRefusedUnasked
+                | NothingGiven::VaultUnreadable
+                | NothingGiven::VaultSavedNoCard
+                | NothingGiven::VaultHasNone
+                | NothingGiven::VaultHasSeveral => Self::VaultRefused,
+                NothingGiven::KeyFileLocked
+                | NothingGiven::KeyFileUnsigned
+                | NothingGiven::AgentGaveNothing
+                | NothingGiven::SignatureInvalid
+                | NothingGiven::HelperHasNoLogin => Self::SourceFailed,
+                NothingGiven::ServerUnreachable => Self::UpstreamUnreachable,
+                NothingGiven::HandoffFailed | NothingGiven::SudoOutputLost => Self::HandoffFailed,
+                NothingGiven::SudoNotStarted | NothingGiven::SudoCommandChanged => {
+                    Self::StartFailed
+                }
+                NothingGiven::SudoUnverified => Self::ProcessUnverified,
+                NothingGiven::SudoPasswordUnusable => Self::TypedTextUnusable,
+            },
             _ => Self::HandoffFailed,
-        }
-    }
-
-    /// The cause of a refusal by the vault after the person approved.
-    pub fn of_vault(refusal: &Refusal<'_>) -> Self {
-        match refusal {
-            Refusal::SecretApprovalUnavailable | Refusal::SecretApprovalUnreachable { .. } => {
-                Self::VaultUnreachable
-            }
-            _ => Self::VaultRefused,
         }
     }
 }
@@ -122,7 +143,6 @@ struct Entry {
     program: Program,
     request_id: OnceLock<String>,
     task_id: OnceLock<String>,
-    cause: OnceLock<CardEnd>,
     ended: AtomicBool,
 }
 
@@ -133,7 +153,6 @@ impl CardLog {
             program,
             request_id: OnceLock::new(),
             task_id: OnceLock::new(),
-            cause: OnceLock::new(),
             ended: AtomicBool::new(false),
         };
         if let Some(task_id) = task_id {
@@ -154,14 +173,6 @@ impl CardLog {
         }
     }
 
-    /// Name the cause of a failure before the caller turns it into the command's
-    /// refusal. It replaces the caller's less exact reason.
-    pub fn cause(&self, end: CardEnd) {
-        if let Some(entry) = &self.0 {
-            let _ = entry.cause.set(end);
-        }
-    }
-
     /// The command received what the card was for, so there is nothing to report.
     pub fn delivered(&self) {
         if let Some(entry) = &self.0 {
@@ -176,7 +187,12 @@ impl CardLog {
         }
     }
 
-    /// Record an end and return its refusal, for use in `map_err`.
+    /// Record the end that a refusal stands for and return the refusal.
+    pub fn refuse<'a>(&self, refusal: Refusal<'a>) -> Refusal<'a> {
+        self.refused(CardEnd::of(&refusal), refusal)
+    }
+
+    /// Like [`Self::refuse`], for a refusal that several ends share.
     pub fn refused<'a>(&self, end: CardEnd, refusal: Refusal<'a>) -> Refusal<'a> {
         if let Some(entry) = &self.0 {
             entry.end(end, Some(refusal.code()));
@@ -192,7 +208,7 @@ impl Entry {
         }
         aft_base::slog_info!(
             "approval card gave nothing: reason={} code={} kind={} request_id={} task_id={}",
-            self.cause.get().unwrap_or(&end).as_str(),
+            end.as_str(),
             code.unwrap_or("none"),
             self.program.as_str(),
             id(&self.request_id),
@@ -282,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_handoff_names_its_cause() {
+    fn a_refusal_names_the_end_it_stands_for() {
         for (refusal, reason, code) in [
             (
                 Refusal::SecretCallerUnverified {
@@ -312,10 +328,19 @@ mod tests {
                 "handoff_failed",
                 "secret_not_delivered",
             ),
+            (
+                Refusal::nothing(Program::Sudo, NothingGiven::VaultSilent),
+                "vault_unreachable",
+                "secret_vault_silent",
+            ),
+            (
+                Refusal::nothing(Program::Sudo, NothingGiven::AskerEnded),
+                "scope_ended",
+                "secret_asker_ended",
+            ),
         ] {
-            let (_, lines) = capture_log_lines(|| {
-                CardLog::new(Program::Sudo, None).refused(CardEnd::of_handoff(&refusal), refusal)
-            });
+            let (_, lines) =
+                capture_log_lines(|| CardLog::new(Program::Sudo, None).refuse(refusal));
             assert_eq!(
                 lines,
                 [format!("INFO approval card gave nothing: reason={reason} code={code} kind=sudo request_id=none task_id=none")]

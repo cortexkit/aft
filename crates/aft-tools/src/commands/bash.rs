@@ -210,7 +210,10 @@ fn handle_with_preflight(
             },
         );
         match route {
-            Err(refusal) => return Response::error(&req.id, refusal.code(), refusal.render()),
+            Err(refusal) => {
+                let text = refusal.render_for(crate::local_secret::refusal::Program::Sudo);
+                return Response::error(&req.id, refusal.code(), text);
+            }
             #[cfg(unix)]
             Ok(SudoRoute::Managed(command)) => {
                 return handle_sudo(
@@ -1285,8 +1288,11 @@ fn handle_sudo(
     command: crate::local_secret::sudo_shape::SudoCommand,
     eligible: &crate::local_secret::eligibility::EligibleCall,
 ) -> Response {
-    use crate::local_secret::{refusal::Refusal, statement, sudo, sudo_approval};
-    let fail = |refusal: Refusal<'_>| Response::error(&req.id, refusal.code(), refusal.render());
+    use crate::local_secret::refusal::{NothingGiven, Program, Refusal};
+    use crate::local_secret::{statement, sudo, sudo_approval};
+    let fail = |refusal: Refusal<'_>| {
+        Response::error(&req.id, refusal.code(), refusal.render_for(Program::Sudo))
+    };
     if let Err(error) = crate::local_secret::env_names::check_request(&params.env) {
         return fail(error);
     }
@@ -1342,9 +1348,7 @@ fn handle_sudo(
         return fail(Refusal::SecretApprovalUnavailable);
     }
     if crate::local_secret::authorization::for_call(&plan.authorization, &plan.lifetime).is_none() {
-        return fail(Refusal::SecretNotApproved {
-            program: crate::local_secret::refusal::Program::Sudo,
-        });
+        return fail(Refusal::nothing(Program::Sudo, NothingGiven::AskerEnded));
     }
     let Some(grant) = params
         .permissions_granted

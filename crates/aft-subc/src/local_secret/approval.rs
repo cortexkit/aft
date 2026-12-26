@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use super::cards::{self, AuthorizationStamp, CardDb, PendingCard, Withdrawal};
 use super::open_card::OpenCard;
-use super::refusal::{Program, Refusal};
+use super::refusal::{NothingGiven, Program, Refusal};
 use super::rules::{self, GitOperation, RuleDuration, RuleKey};
 use super::sealed_text::SealedText;
 use super::statement::{
@@ -32,6 +32,10 @@ use aft_net::local_secret::operations::{
     Consent, Context, CredentialHelper, GitRequest, SshKey, SshPassphraseRequest, SshSignRequest,
     SshSigner, SudoRequest,
 };
+
+/// How long AFT's own cards stay open, and how long AFT waits for a card that
+/// the vault filed itself.
+const CARD_OPEN_MS: i64 = 600_000;
 
 /// The vault's answer to one ask, or the refusal it stands for and why.
 enum VaultReply {
@@ -153,12 +157,21 @@ impl Broker {
 
     fn check(&self, program: Program) -> Result<()> {
         if !self.authorization.is_current(&self.context.stamp) {
-            return Err(not_approved(program));
+            return Err(nothing(program, NothingGiven::AskerEnded));
         }
         if *self.lost.borrow() {
             return Err(Refusal::SecretCardLost);
         }
         Ok(())
+    }
+
+    /// [`Self::check`] once the person has said yes: no card can close any more
+    /// before its answer.
+    fn check_approved(&self, program: Program) -> Result<()> {
+        self.check(program).map_err(|error| match error {
+            Refusal::SecretCardLost => nothing(program, NothingGiven::RouteLost),
+            error => error,
+        })
     }
 
     async fn approved<T>(
@@ -168,15 +181,15 @@ impl Broker {
         card: Option<PendingCard>,
         log: CardLog,
     ) -> Result<Approved<T>> {
-        if let Err(error) = self.check(program) {
+        if let Err(error) = self.check_approved(program) {
             drop(value);
-            let error = log.refused(CardEnd::of_handoff(&error), error);
+            let error = log.refuse(error);
             let _ = self.check_card(program, card.as_ref(), &log).await;
             return Err(error);
         }
         let expiry = (program == Program::Sudo).then(|| {
             card.as_ref()
-                .map_or(now_ms() + 600_000, |card| card.expires_at_ms)
+                .map_or(now_ms() + CARD_OPEN_MS, |card| card.expires_at_ms)
         });
         let mut approved = Approved::new(
             value,
@@ -198,17 +211,18 @@ impl Broker {
         Ok(approved)
     }
 
+    /// Check an approved operation, and withdraw its card if it has to end.
     async fn check_card(
         &self,
         program: Program,
         card: Option<&PendingCard>,
         log: &CardLog,
     ) -> Result<()> {
-        if let Err(error) = self.check(program) {
-            let error = log.refused(CardEnd::of_handoff(&error), error);
+        if let Err(error) = self.check_approved(program) {
+            let error = log.refuse(error);
             if let Some(card) = card {
                 if self.consent.withdraw(card).await == Withdrawal::Replied {
-                    self.settle(card)?;
+                    let _ = self.settle(program, card);
                 }
             }
             return Err(error);
@@ -225,7 +239,8 @@ impl Broker {
 
     pub async fn sudo(&self, request: SudoRequest) -> Result<Approved<Material>> {
         validate_card_text(&self.context, Card::Sudo(&request))?;
-        aft_net::secret_proxy::protect_secret_process().map_err(|_| Refusal::SecretNotDelivered)?;
+        aft_net::secret_proxy::protect_secret_process()
+            .map_err(|_| nothing(Program::Sudo, NothingGiven::SudoNotStarted))?;
         let wire = Request::sudo_password(
             &self.context.stamp,
             self.command(),
@@ -239,7 +254,7 @@ impl Broker {
             },
         )?;
         self.check(Program::Sudo)?;
-        let answer = self.ask_vault(&wire, Program::Sudo).await?;
+        let answer = self.ask_vault(&wire, Program::Sudo, false).await?;
         let (value, card, log) = match answer {
             Answer::Granted(Grant::SudoPassword(value)) => {
                 // A one-time grant left unconsumed by an earlier command can
@@ -248,10 +263,12 @@ impl Broker {
                 // itself, because only the release reports that answer. Keep it
                 // only in wiping custody until the prompt; approvals of a card
                 // AFT filed defer the material-returning call below.
+                validate_sudo_password(&value)
+                    .map_err(|_| nothing(Program::Sudo, NothingGiven::SudoPasswordUnusable))?;
                 (value, None, CardLog::default())
             }
             Answer::ApprovalRequired(approval) => {
-                let expires = i64::try_from(approval.expires_at_ms).map_err(|_| unavailable())?;
+                let expires = card_expiry(&approval, Program::Sudo)?;
                 let (_, card, log) = self
                     .card(
                         vault_card(&self.context, &approval),
@@ -268,25 +285,21 @@ impl Broker {
                 approved.defer(move || {
                     Box::pin(async move {
                         tokio::task::spawn_blocking(move || {
-                            let reply = vault.secret_local_use(&wire).map_err(|detail| {
-                                vault_unavailable(
-                                    &VaultFault::from_transport(&detail),
-                                    Program::Sudo,
-                                )
-                            })?;
-                            match crate::secret::vault::local_secret_outcome(
-                                &wire,
-                                statement::decode_answer(&wire, &reply)?,
-                            )? {
-                                Answer::Granted(Grant::SudoPassword(value)) => {
-                                    validate_sudo_password(&value)?;
+                            match vault_reply(&*vault, &wire, true) {
+                                VaultReply::Answer(Answer::Granted(Grant::SudoPassword(value))) => {
+                                    validate_sudo_password(&value).map_err(|_| {
+                                        nothing(Program::Sudo, NothingGiven::SudoPasswordUnusable)
+                                    })?;
                                     Ok(value)
                                 }
-                                _ => Err(not_approved(Program::Sudo)),
+                                VaultReply::Failed(refusal, _) => Err(refusal),
+                                VaultReply::Answer(_) => {
+                                    Err(nothing(Program::Sudo, NothingGiven::VaultRefused))
+                                }
                             }
                         })
                         .await
-                        .map_err(|_| unavailable())?
+                        .map_err(|_| nothing(Program::Sudo, NothingGiven::VaultSilent))?
                     })
                 });
                 return Ok(approved);
@@ -301,12 +314,16 @@ impl Broker {
                 let (value, card, log) = self
                     .card(params, Some(key), Program::Sudo, None, None)
                     .await?;
-                (value.ok_or(Refusal::SecretNotDelivered)?, Some(card), log)
+                let value = value.ok_or(Refusal::SecretNotDelivered)?;
+                validate_sudo_password(&value)
+                    .map_err(|error| log.refused(CardEnd::TypedTextUnusable, error))?;
+                (value, Some(card), log)
             }
-            _ => return Err(Refusal::SecretNotDelivered),
+            Answer::Ambiguous => {
+                return Err(nothing(Program::Sudo, NothingGiven::VaultHasSeveral));
+            }
+            _ => return Err(nothing(Program::Sudo, NothingGiven::VaultUnreadable)),
         };
-        validate_sudo_password(&value)
-            .map_err(|error| log.refused(CardEnd::TypedTextUnusable, error))?;
         self.approved(value, Program::Sudo, card, log).await
     }
 
@@ -339,7 +356,9 @@ impl Broker {
                     .signer
                     .agent_sign(&request.public_key, &request.data)
                     .await
-                    .map_err(|error| log.refused(CardEnd::SourceFailed, error))?;
+                    .map_err(|_| {
+                        log.refuse(nothing(Program::Ssh, NothingGiven::AgentGaveNothing))
+                    })?;
                 cleanup.card.take();
                 (signature, card, log, rule)
             }
@@ -351,9 +370,9 @@ impl Broker {
                     credential_id,
                     &request.data,
                 )?;
-                match self.vault_operation(wire, Program::Ssh).await? {
+                match self.vault_operation(wire, Program::Ssh, None).await? {
                     Some((Grant::Ssh { signature, .. }, card, log)) => (signature, card, log, None),
-                    _ => return Err(not_approved(Program::Ssh)),
+                    _ => return Err(nothing(Program::Ssh, NothingGiven::VaultHasNone)),
                 }
             }
             SshKey::EncryptedFile { path } => {
@@ -372,7 +391,7 @@ impl Broker {
                     .signer
                     .file_sign(path, &request.public_key, &request.data, passphrase)
                     .await
-                    .map_err(|error| log.refused(CardEnd::SourceFailed, error))?;
+                    .map_err(|error| log.refuse(error))?;
                 (signature, None, log, None)
             }
         };
@@ -401,7 +420,8 @@ impl Broker {
         .await
     }
 
-    /// None means the original 401 must reach git with no AFT refusal line.
+    /// None means that nothing was asked for: the original 401 must reach git
+    /// with no AFT refusal line.
     pub async fn git(&self, request: GitRequest) -> Result<Option<Approved<Credential>>> {
         validate_card_text(&self.context, Card::Git(&request))?;
         let wire = Request::proxy(
@@ -411,6 +431,7 @@ impl Broker {
                 path: request.request_path.clone(),
             },
         )?;
+        let mut without_vault = None;
         if self.helper.configured() {
             let rule = RuleKey::Git {
                 host: request.target.host.clone(),
@@ -443,15 +464,19 @@ impl Broker {
             // The vault can still have the credential, but it asks with its own card.
             log.ended(CardEnd::SourceFailed);
             if let Some(card) = card {
-                self.settle(&card)?;
+                self.settle(Program::Git, &card)?;
             }
             cleanup.card.take();
+            without_vault = Some(nothing(Program::Git, NothingGiven::HelperHasNoLogin));
         }
-        match self.vault_operation(wire, Program::Git).await? {
+        match self
+            .vault_operation(wire, Program::Git, without_vault)
+            .await?
+        {
             Some((Grant::Proxy(value), card, log)) => {
                 let (location, password) = value.into_parts();
                 let user = statement::authorization_basic_user(&location)
-                    .map_err(|error| log.refused(CardEnd::VaultRefused, error))?;
+                    .map_err(|_| log.refuse(nothing(Program::Git, NothingGiven::VaultRefused)))?;
                 self.approved(
                     Credential {
                         username: Zeroizing::new(user.as_bytes().to_vec()),
@@ -465,7 +490,7 @@ impl Broker {
                 .map(Some)
             }
             None => Ok(None),
-            _ => Err(not_approved(Program::Git)),
+            _ => Err(nothing(Program::Git, NothingGiven::VaultUnreadable)),
         }
     }
 
@@ -492,14 +517,18 @@ impl Broker {
         let (_, card, log) = self
             .card(params, None, program, Some(rule.clone()), None)
             .await?;
-        let rule = lookup().map_err(|error| log.refused(CardEnd::StorageFailed, error))?;
+        let rule =
+            lookup().map_err(|_| log.refuse(nothing(program, NothingGiven::ApprovalNotSaved)))?;
         Ok((Some(card), log, rule))
     }
 
+    /// `without_vault` is why the person's own source gave nothing. It's what
+    /// the command reads when the vault has nothing either or can't be reached.
     async fn vault_operation(
         &self,
         wire: Request,
         program: Program,
+        without_vault: Option<Refusal<'static>>,
     ) -> Result<Option<(Grant, Option<PendingCard>, CardLog)>> {
         let mut approved = None;
         let mut log = CardLog::default();
@@ -509,27 +538,36 @@ impl Broker {
             db: self.db.clone(),
         };
         for _ in 0..2 {
-            self.check_card(program, approved.as_ref(), &log).await?;
-            let answer = match self.ask_vault(&wire, program).await {
+            if approved.is_some() {
+                self.check_card(program, approved.as_ref(), &log).await?;
+            } else {
+                self.check(program)?;
+            }
+            let answer = match self.ask_vault(&wire, program, approved.is_some()).await {
                 Ok(answer) => answer,
-                Err(error) => {
+                Err(error) if approved.is_some() => {
                     // An ended command is the reason, whatever the vault said.
                     self.check_card(program, approved.as_ref(), &log).await?;
-                    return Err(log.refused(CardEnd::of_vault(&error), error));
+                    return Err(log.refuse(error));
                 }
+                Err(Refusal::SecretApprovalUnavailable) => {
+                    return Err(without_vault.unwrap_or(unavailable()));
+                }
+                Err(error) => return Err(error),
             };
             match answer {
                 Answer::Granted(grant) => {
                     cleanup.card.take();
                     return Ok(Some((grant, approved, log)));
                 }
-                Answer::NotFound => {
-                    log.ended(CardEnd::VaultRefused);
-                    return Ok(None);
+                Answer::NotFound if approved.is_none() => {
+                    return without_vault.map_or(Ok(None), Err);
+                }
+                Answer::Ambiguous if approved.is_none() => {
+                    return Err(nothing(program, NothingGiven::VaultHasSeveral));
                 }
                 Answer::ApprovalRequired(approval) if approved.is_none() => {
-                    let expires =
-                        i64::try_from(approval.expires_at_ms).map_err(|_| unavailable())?;
+                    let expires = card_expiry(&approval, program)?;
                     let params = vault_card(&self.context, &approval);
                     let vault = Some((approval.request_id, expires));
                     let (_, card, asked) = self.card(params, None, program, None, vault).await?;
@@ -537,45 +575,27 @@ impl Broker {
                     log = asked;
                     cleanup.card = approved.clone();
                 }
-                _ => return Err(log.refused(CardEnd::VaultRefused, not_approved(program))),
+                _ => return Err(log.refuse(nothing(program, NothingGiven::VaultRefused))),
             }
         }
-        Err(not_approved(program))
+        Err(log.refuse(nothing(program, NothingGiven::VaultRefused)))
     }
 
-    async fn ask_vault_once(&self, wire: &Request, program: Program) -> Result<VaultReply> {
+    async fn ask_vault_once(
+        &self,
+        wire: &Request,
+        program: Program,
+        approved: bool,
+    ) -> Result<VaultReply> {
         let vault = self.vault.clone();
         let request = wire.clone();
         let authorization = self.authorization.clone();
         let stamp = self.context.stamp.clone();
         let reply = tokio::task::spawn_blocking(move || {
             if !authorization.is_current(&stamp) {
-                return Err(not_approved(program));
+                return Err(nothing(program, NothingGiven::AskerEnded));
             }
-            let reply = if program == Program::Git {
-                vault.secret_use(request.to_params())
-            } else {
-                vault.secret_local_use(&request)
-            };
-            let reply = match reply {
-                Ok(reply) => reply,
-                Err(detail) => {
-                    let fault = VaultFault::from_transport(&detail);
-                    return Ok(VaultReply::Failed(
-                        vault_unavailable(&fault, program),
-                        fault,
-                    ));
-                }
-            };
-            let answer = statement::decode_answer(&request, &reply)
-                .and_then(|answer| crate::secret::vault::local_secret_outcome(&request, answer));
-            Ok(match answer {
-                Ok(Answer::CardFiled(card)) if !card.is_open() => {
-                    VaultReply::Failed(unavailable(), VaultFault::NoCardSaved)
-                }
-                Ok(answer) => VaultReply::Answer(answer),
-                Err(refusal) => VaultReply::Failed(refusal, statement::fault(&reply)),
-            })
+            Ok(vault_reply(&*vault, &request, approved))
         })
         .await
         .map_err(|_| unavailable())??;
@@ -587,14 +607,18 @@ impl Broker {
     /// Ask the vault, and repeat the same request while a card that the vault
     /// filed itself is open. AFT holds no card for such a wait, so there is
     /// nothing to withdraw when it ends early.
-    async fn ask_vault(&self, wire: &Request, program: Program) -> Result<Answer> {
+    /// `approved` says that the person already said yes to a card of AFT.
+    async fn ask_vault(&self, wire: &Request, program: Program, approved: bool) -> Result<Answer> {
+        let mut open_ms = CARD_OPEN_MS;
         let mut wait = VaultCardWait::default();
         let mut deadline = None;
         let mut card_id = None;
         loop {
-            let reply = self.ask_vault_once(wire, program).await?;
+            let reply = self.ask_vault_once(wire, program, approved).await?;
             let step = match &reply {
                 VaultReply::Answer(Answer::CardFiled(card)) => {
+                    let now = now_ms();
+                    let step = wait.card(card, now.max(0) as u64);
                     if deadline.is_none()
                         || (card.request_id.is_some() && card.request_id != card_id)
                     {
@@ -605,9 +629,16 @@ impl Broker {
                         crate::slog_info!(
                             "local secret card filed by the vault: program={program:?}{named}"
                         );
+                        // A card that replaces an expired one says nothing about it.
+                        if step == Step::AskAgain {
+                            open_ms = card
+                                .expires_at_ms
+                                .and_then(|expires| i64::try_from(expires).ok())
+                                .map_or(CARD_OPEN_MS, |expires| (expires - now).min(CARD_OPEN_MS));
+                        }
                     }
-                    deadline.get_or_insert_with(|| now_ms() + 600_000);
-                    wait.card(card, now_ms().max(0) as u64)
+                    deadline.get_or_insert(now + CARD_OPEN_MS);
+                    step
                 }
                 VaultReply::Answer(_) => Step::GiveUp,
                 VaultReply::Failed(_, fault) => wait.fault(fault),
@@ -615,25 +646,7 @@ impl Broker {
             match step {
                 Step::AskAgain => {}
                 Step::Declined => return Err(declined(program)),
-                Step::Expired => {
-                    // A replacement card alone does not tell us how the last one ended.
-                    return Err(
-                        if matches!(
-                            reply,
-                            VaultReply::Failed(
-                                _,
-                                VaultFault::Refused {
-                                    reason: Some(crate::secret::RefusalReason::Expired),
-                                    ..
-                                }
-                            )
-                        ) {
-                            expired(program)
-                        } else {
-                            approval_expired(program)
-                        },
-                    );
-                }
+                Step::Expired => return Err(expired(program, open_ms)),
                 Step::GiveUp => {
                     return match reply {
                         VaultReply::Answer(answer) => Ok(answer),
@@ -652,18 +665,18 @@ impl Broker {
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 self.check(program)?;
                 if deadline.is_some_and(|deadline| now_ms() >= deadline) {
-                    return Err(expired(program));
+                    return Err(expired(program, CARD_OPEN_MS));
                 }
             }
         }
     }
 
-    fn settle(&self, card: &PendingCard) -> Result<()> {
-        cards::settle(
-            &**self.db.lock().map_err(|_| unavailable())?,
-            &card.elicitation_id,
-        )
-        .map_err(|_| unavailable())
+    fn settle(&self, program: Program, card: &PendingCard) -> Result<()> {
+        self.db
+            .lock()
+            .map_err(|_| ())
+            .and_then(|conn| cards::settle(&conn, &card.elicitation_id).map_err(|_| ()))
+            .map_err(|()| nothing(program, NothingGiven::ApprovalNotSaved))
     }
 
     async fn card(
@@ -685,9 +698,10 @@ impl Broker {
                     .collect()
             })
             .unwrap_or_default();
+        let asked_at_ms = now_ms();
         let expires_at_ms = vault
             .as_ref()
-            .map_or(now_ms() + 600_000, |(_, expires)| *expires);
+            .map_or(asked_at_ms + CARD_OPEN_MS, |(_, expires)| *expires);
         let consent = self.consent.clone();
         let db = self.db.clone();
         let scope = AuthorizationStamp::from(&self.context.stamp);
@@ -706,12 +720,12 @@ impl Broker {
                     .request(params, key.as_ref())
                     .await
                     .map_err(|error| {
-                        let end = match error {
-                            Refusal::SecretNotApproved { .. } => CardEnd::ScopeEnded,
-                            Refusal::SecretCardLost => CardEnd::RouteClosed,
+                        let error = for_program(error, program);
+                        let end = match CardEnd::of(&error) {
+                            end @ (CardEnd::ScopeEnded | CardEnd::RouteClosed) => end,
                             _ => CardEnd::NotFiled,
                         };
-                        log.refused(end, for_program(error, program))
+                        log.refused(end, error)
                     })?;
                 log.set_request(&id);
                 let pending = PendingCard {
@@ -725,13 +739,12 @@ impl Broker {
                     db: db.clone(),
                 };
                 let open = tokio::task::spawn_blocking(move || {
-                    OpenCard::record(&**db.lock().map_err(|_| unavailable())?, pending, key)
-                        .map_err(|_| unavailable())
+                    OpenCard::record(&**db.lock().map_err(|_| ())?, pending, key).map_err(|_| ())
                 })
                 .await
-                .map_err(|_| unavailable())
+                .map_err(|_| ())
                 .and_then(|open| open)
-                .map_err(|error| log.refused(CardEnd::StorageFailed, error))?;
+                .map_err(|()| log.refuse(nothing(program, NothingGiven::ApprovalNotSaved)))?;
                 Ok(FiledCard { open, log, cleanup })
             }
             .await;
@@ -747,6 +760,7 @@ impl Broker {
         let result = self
             .wait(
                 &pending,
+                expires_at_ms - asked_at_ms,
                 program,
                 vault.as_ref().map(|(id, _)| id.as_str()),
                 &log,
@@ -756,7 +770,17 @@ impl Broker {
             Ok(choice) => choice,
             Err(error) => {
                 cancellation.card.take();
-                if error == Refusal::SecretCardLost {
+                if error == Refusal::SecretCardLost
+                    || matches!(
+                        error,
+                        Refusal::NothingGiven {
+                            reason: NothingGiven::CardWithdrawn
+                                | NothingGiven::CardUnreadable
+                                | NothingGiven::AnswerNotDeleted,
+                            ..
+                        }
+                    )
+                {
                     let consent = self.consent.clone();
                     let _ = open
                         .lost(&self.db, now_ms(), move |card| {
@@ -768,15 +792,15 @@ impl Broker {
                     drop(open);
                     let outcome = self.consent.withdraw(&pending).await;
                     if outcome == Withdrawal::Replied || now_ms() >= pending.expires_at_ms {
-                        self.settle(&pending)?;
+                        let _ = self.settle(program, &pending);
                     }
                 }
                 return Err(error);
             }
         };
-        if let Err(error) = self.check(program) {
+        if let Err(error) = self.check_approved(program) {
             drop(open);
-            let error = log.refused(CardEnd::of_handoff(&error), error);
+            let error = log.refuse(error);
             let _ = self.check_card(program, Some(&pending), &log).await;
             return Err(error);
         }
@@ -785,16 +809,16 @@ impl Broker {
                 .iter()
                 .any(|allowed| choice.1["answered_choice_id"].as_str() == Some(allowed.as_str()))
         {
-            let error = log.refused(CardEnd::AnswerInvalid, unavailable());
-            self.settle(&pending)?;
+            let error = log.refuse(nothing(program, NothingGiven::AnswerInvalid));
+            let _ = self.settle(program, &pending);
             return Err(error);
         }
         if typed && choice.0 != RuleDuration::Once {
-            let error = log.refused(CardEnd::AnswerInvalid, unavailable());
-            self.settle(&pending)?;
+            let error = log.refuse(nothing(program, NothingGiven::AnswerInvalid));
+            let _ = self.settle(program, &pending);
             return Err(error);
         }
-        let stored = |_| log.refused(CardEnd::StorageFailed, unavailable());
+        let stored = |()| log.refuse(nothing(program, NothingGiven::ApprovalNotSaved));
         let key = self
             .db
             .lock()
@@ -832,23 +856,21 @@ impl Broker {
     async fn wait(
         &self,
         card: &PendingCard,
+        open_ms: i64,
         program: Program,
         request_id: Option<&str>,
         log: &CardLog,
     ) -> Result<(RuleDuration, Value)> {
-        let check = || {
-            self.check(program)
-                .map_err(|error| log.refused(CardEnd::of_handoff(&error), error))
-        };
-        let expired = || log.refused(CardEnd::Expired, expired(program));
-        let invalid = || log.refused(CardEnd::AnswerInvalid, unavailable());
+        let check = || self.check(program).map_err(|error| log.refuse(error));
+        let expired = || log.refuse(expired(program, open_ms));
+        let invalid = || log.refuse(nothing(program, NothingGiven::AnswerInvalid));
         let mut first = true;
         loop {
             check()?;
             if now_ms() >= card.expires_at_ms {
                 return Err(expired());
             }
-            let read = self.consent.read(&card.elicitation_id, first, log);
+            let read = self.consent.read(&card.elicitation_id, first);
             tokio::pin!(read);
             let record = loop {
                 tokio::select! {
@@ -856,7 +878,7 @@ impl Broker {
                     () = tokio::time::sleep(Duration::from_millis(25)) => { check()?; if now_ms() >= card.expires_at_ms { return Err(expired()); } }
                     result = &mut read => break result.map_err(|error| {
                         let error = if error == Refusal::SecretApprovalUnavailable { Refusal::SecretCardLost } else { for_program(error, program) };
-                        log.refused(CardEnd::of_handoff(&error), error)
+                        log.refuse(error)
                     })?,
                 }
             };
@@ -883,7 +905,7 @@ impl Broker {
                 Some("pending") => tokio::time::sleep(Duration::from_millis(25)).await,
                 Some("expired") => return Err(expired()),
                 Some("withdrawn") => {
-                    return Err(log.refused(CardEnd::Withdrawn, Refusal::SecretCardLost));
+                    return Err(log.refuse(nothing(program, NothingGiven::CardWithdrawn)));
                 }
                 Some("answered") => {
                     let choice = if let Some(request_id) = request_id {
@@ -904,9 +926,9 @@ impl Broker {
                         if decision != Some("allow") {
                             // Only a real "decline" is the person's answer.
                             return Err(if decision == Some("decline") {
-                                log.refused(CardEnd::Declined, declined(program))
+                                log.refuse(declined(program))
                             } else {
-                                log.refused(CardEnd::AnswerInvalid, not_approved(program))
+                                invalid()
                             });
                         }
                         "once"
@@ -918,7 +940,7 @@ impl Broker {
                         "hour" => RuleDuration::Hour,
                         "session" => RuleDuration::Session,
                         "decline" => {
-                            return Err(log.refused(CardEnd::Declined, declined(program)));
+                            return Err(log.refuse(declined(program)));
                         }
                         _ => return Err(invalid()),
                     };
@@ -930,52 +952,86 @@ impl Broker {
     }
 }
 
-fn not_approved(program: Program) -> Refusal<'static> {
-    Refusal::SecretNotApproved { program }
-}
-
+/// Only for a person's own "no".
 fn declined(program: Program) -> Refusal<'static> {
-    match program {
-        Program::Sudo => Refusal::SudoDeclined,
-        _ => not_approved(program),
-    }
+    Refusal::SecretDeclined { program }
 }
 
+fn nothing(program: Program, reason: NothingGiven) -> Refusal<'static> {
+    Refusal::nothing(program, reason)
+}
+
+/// The approval service's client doesn't know which program asked.
 fn for_program(error: Refusal<'static>, program: Program) -> Refusal<'static> {
     match error {
-        Refusal::SecretNotApproved { .. } => not_approved(program),
-        Refusal::SecretApprovalUnreachable { .. } => unreachable_service(program),
+        Refusal::NothingGiven { reason, .. } => nothing(program, reason),
         _ => error,
     }
 }
 fn unavailable() -> Refusal<'static> {
     Refusal::SecretApprovalUnavailable
 }
-fn unreachable_service(program: Program) -> Refusal<'static> {
-    if program == Program::Sudo {
-        Refusal::SecretApprovalUnreachable { program }
+
+fn card_expiry(approval: &ApprovalRequest, program: Program) -> Result<i64> {
+    i64::try_from(approval.expires_at_ms)
+        .map_err(|_| nothing(program, NothingGiven::VaultUnreadable))
+}
+
+/// Ask the vault once. `approved` says that the person already said yes.
+fn vault_reply(vault: &dyn SecretUseTransport, request: &Request, approved: bool) -> VaultReply {
+    let program = request.program();
+    let reply = if program == Program::Git {
+        vault.secret_use(request.to_params())
     } else {
-        unavailable()
+        vault.secret_local_use(request)
+    };
+    let failed = |refusal, fault: VaultFault| {
+        VaultReply::Failed(vault_failure(refusal, &fault, program, approved), fault)
+    };
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(detail) => return failed(unavailable(), VaultFault::from_transport(&detail)),
+    };
+    let answer = statement::decode_answer(request, &reply)
+        .and_then(|answer| crate::secret::vault::local_secret_outcome(request, answer));
+    match answer {
+        Ok(Answer::CardFiled(card)) if !card.is_open() => {
+            failed(unavailable(), VaultFault::NoCardSaved)
+        }
+        Ok(answer) => VaultReply::Answer(answer),
+        Err(refusal) => failed(refusal, statement::fault(&reply)),
     }
 }
-fn vault_unavailable(fault: &VaultFault, program: Program) -> Refusal<'static> {
-    if *fault == VaultFault::NoRoute {
-        unreachable_service(program)
-    } else {
-        unavailable()
-    }
+
+/// What the command reads about a vault that gave neither a secret nor a card.
+fn vault_failure(
+    refusal: Refusal<'static>,
+    fault: &VaultFault,
+    program: Program,
+    approved: bool,
+) -> Refusal<'static> {
+    let reason = match (fault, &refusal) {
+        // These say what the person can change, before and after a yes.
+        (_, Refusal::SecretVaultFeatureOff { .. } | Refusal::SecretComputerRemoved) => {
+            return refusal;
+        }
+        (VaultFault::NoRoute | VaultFault::Transport, _) if approved => NothingGiven::VaultSilent,
+        (VaultFault::NoRoute | VaultFault::Transport, _) => return refusal,
+        _ if approved => NothingGiven::VaultRefused,
+        (VaultFault::NoCardSaved, _) => NothingGiven::VaultSavedNoCard,
+        (VaultFault::UnreadableReply, _) => NothingGiven::VaultUnreadable,
+        (_, Refusal::SecretCommandTooLong) => return refusal,
+        (VaultFault::Refused { code, .. }, _) if code == "invalid_params" => return refusal,
+        (VaultFault::Refused { .. }, _) => NothingGiven::VaultRefusedUnasked,
+    };
+    nothing(program, reason)
 }
-fn expired(program: Program) -> Refusal<'static> {
-    if program == Program::Sudo {
-        Refusal::SudoAnswerTimedOut { minutes: 10 }
-    } else {
-        approval_expired(program)
-    }
-}
-fn approval_expired(program: Program) -> Refusal<'static> {
+
+/// `open_ms` is how long the card could be answered.
+fn expired(program: Program, open_ms: i64) -> Refusal<'static> {
     Refusal::SecretApprovalExpired {
         program,
-        minutes: 10,
+        minutes: (open_ms.saturating_add(30_000) / 60_000).max(1) as u64,
     }
 }
 fn now_ms() -> i64 {
@@ -1348,6 +1404,10 @@ mod tests {
 
     type Scope = Authorization;
 
+    fn ended(program: Program) -> Refusal<'static> {
+        nothing(program, NothingGiven::AskerEnded)
+    }
+
     struct Sources {
         agent: AtomicUsize,
         helper: AtomicUsize,
@@ -1448,7 +1508,7 @@ mod tests {
                 Ok(format!("el_{}", self.requests.lock().unwrap().len()))
             })
         }
-        fn read<'a>(&'a self, id: &'a str, _: bool, _: &'a CardLog) -> ApprovalFuture<'a, Value> {
+        fn read<'a>(&'a self, id: &'a str, _: bool) -> ApprovalFuture<'a, Value> {
             Box::pin(async move {
                 self.reading.notify_one();
                 let mode = self.mode.lock().unwrap().clone();
@@ -1645,7 +1705,7 @@ mod tests {
         *f.cards.mode.lock().unwrap() = "desktop-decline".into();
         assert_eq!(
             f.broker.sudo(sudo()).await.err(),
-            Some(Refusal::SudoDeclined)
+            Some(declined(Program::Sudo))
         );
     }
 
@@ -1918,7 +1978,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn git_helper_before_vault_empty_helper_falls_back_and_not_found_is_silent() {
+    async fn git_helper_before_vault_empty_helper_falls_back_and_not_found_names_the_helper() {
         let f = fixture();
         f.broker
             .git(git())
@@ -1930,7 +1990,10 @@ mod tests {
             .unwrap();
         assert_eq!(f.cards.requests.lock().unwrap().len(), 1);
         f.sources.empty.store(true, Ordering::SeqCst);
-        assert!(f.broker.git(git()).await.unwrap().is_none());
+        assert_eq!(
+            f.broker.git(git()).await.err().map(|error| error.render()),
+            Some("Git's credential helper has no login for this site, so nothing was sent.".into())
+        );
         assert_eq!(f.sources.helper.load(Ordering::SeqCst), 2);
         assert_eq!(f.cards.requests.lock().unwrap().len(), 2);
     }
@@ -1988,7 +2051,7 @@ mod tests {
             }
         };
         let (result, ()) = tokio::join!(operation, revoke);
-        assert_eq!(result.err(), Some(not_approved(program)));
+        assert_eq!(result.err(), Some(ended(program)));
         assert_eq!(f.cards.withdrawals.lock().unwrap().len(), 1);
         assert_eq!(f.sources.agent.load(Ordering::SeqCst), 0);
         assert_eq!(f.sources.helper.load(Ordering::SeqCst), 0);
@@ -2029,7 +2092,7 @@ mod tests {
                         .deliver(|_| delivered.store(true, Ordering::SeqCst))
                         .await
                         .err(),
-                    Some(not_approved(program))
+                    Some(ended(program))
                 );
                 assert!(!delivered.load(Ordering::SeqCst));
                 assert_eq!(f.cards.withdrawals.lock().unwrap().len(), 1);
@@ -2062,7 +2125,7 @@ mod tests {
                     })
                     .await
                     .err(),
-                Some(not_approved(program))
+                Some(ended(program))
             );
             assert!(!marker.exists());
             assert!(!delivered.load(Ordering::SeqCst));
@@ -2075,7 +2138,7 @@ mod tests {
                 .deliver(|_| delivered.store(true, Ordering::SeqCst))
                 .await
                 .err(),
-            Some(not_approved(program))
+            Some(ended(program))
         );
         assert!(!delivered.load(Ordering::SeqCst));
         assert_eq!(f.cards.withdrawals.lock().unwrap().len(), 1);
@@ -2103,8 +2166,8 @@ mod tests {
     #[tokio::test]
     async fn decline_expiry_unavailable_and_disconnect_are_distinct() {
         for (mode, expected) in [
-            ("decline", not_approved(Program::Ssh)),
-            ("expired", expired(Program::Ssh)),
+            ("decline", declined(Program::Ssh)),
+            ("expired", expired(Program::Ssh, CARD_OPEN_MS)),
             ("unavailable", unavailable()),
             ("disconnect", Refusal::SecretCardLost),
         ] {
@@ -2119,10 +2182,16 @@ mod tests {
     async fn only_an_offered_choice_can_authorize_a_card() {
         let f = fixture();
         *f.cards.mode.lock().unwrap() = "bad-choice".into();
-        assert_eq!(f.broker.ssh_sign(ssh()).await.err(), Some(unavailable()));
+        assert_eq!(
+            f.broker.ssh_sign(ssh()).await.err(),
+            Some(nothing(Program::Ssh, NothingGiven::AnswerInvalid))
+        );
         assert_eq!(f.sources.agent.load(Ordering::SeqCst), 0);
         *f.cards.mode.lock().unwrap() = "hour".into();
-        assert_eq!(f.broker.sudo(sudo()).await.err(), Some(unavailable()));
+        assert_eq!(
+            f.broker.sudo(sudo()).await.err(),
+            Some(nothing(Program::Sudo, NothingGiven::AnswerInvalid))
+        );
     }
 
     #[tokio::test]
@@ -2142,7 +2211,7 @@ mod tests {
                 .deliver(|_| panic!("revoked password must not reach askpass"))
                 .await
                 .err(),
-            Some(not_approved(Program::Sudo))
+            Some(ended(Program::Sudo))
         );
     }
 
@@ -2157,7 +2226,7 @@ mod tests {
                 .spawn_sudo(|| panic!("one approval cannot spawn a second sudo"))
                 .await
                 .err(),
-            Some(not_approved(Program::Sudo))
+            Some(nothing(Program::Sudo, NothingGiven::SudoNotStarted))
         );
         let approved = f.broker.ssh_sign(ssh()).await.unwrap();
         f.lost.send_replace(true);
@@ -2166,7 +2235,7 @@ mod tests {
                 .deliver(|_| panic!("stopped operation cannot deliver"))
                 .await
                 .err(),
-            Some(Refusal::SecretCardLost)
+            Some(nothing(Program::Ssh, NothingGiven::RouteLost))
         );
     }
 
@@ -2436,7 +2505,7 @@ mod tests {
                         approved
                             .deliver(|_| panic!("expired material delivered"))
                             .await,
-                        Err(expired(Program::Ssh))
+                        Err(nothing(Program::Ssh, NothingGiven::ApprovalRanOut))
                     );
                     assert!(f.cards.requests.lock().unwrap().is_empty());
                 })
@@ -2480,7 +2549,7 @@ mod tests {
             revoker.join().unwrap();
             assert_eq!(
                 next.deliver(|_| panic!("delivery after revocation")).await,
-                Err(not_approved(program))
+                Err(ended(program))
             );
         }
     }
@@ -2532,7 +2601,7 @@ mod tests {
             f.cards.withdrawal_release.notify_one();
         };
         let (result, ()) = tokio::join!(operation, observe);
-        assert_eq!(result.err(), Some(Refusal::SudoDeclined));
+        assert_eq!(result.err(), Some(declined(Program::Sudo)));
     }
 
     #[tokio::test]
@@ -2555,7 +2624,10 @@ mod tests {
             f.cards.release.notify_one();
         };
         let (result, ()) = tokio::join!(operation, fail_recording);
-        assert_eq!(result.err(), Some(unavailable()));
+        assert_eq!(
+            result.err(),
+            Some(nothing(Program::Sudo, NothingGiven::ApprovalNotSaved))
+        );
         tokio::time::timeout(Duration::from_secs(2), f.cards.withdrawn.notified())
             .await
             .unwrap();
@@ -2579,14 +2651,14 @@ mod tests {
             .scope(Arc::new(AtomicI64::new(10)), async {
                 assert_eq!(
                     approved.spawn_sudo(|| panic!("expired spawn")).await,
-                    Err(approval_expired(Program::Sudo))
+                    Err(nothing(Program::Sudo, NothingGiven::ApprovalRanOut))
                 );
                 assert!(approved.test_state().0.is_none());
                 assert_eq!(
                     approved
                         .spawn_sudo(|| panic!("reused expired approval"))
                         .await,
-                    Err(not_approved(Program::Sudo))
+                    Err(nothing(Program::Sudo, NothingGiven::SudoNotStarted))
                 );
             })
             .await;
@@ -2607,11 +2679,7 @@ mod tests {
         // Answering the orphan is observable at Cingulate, but no broker is
         // waiting for this id and no new operation adopts that answer.
         *f.cards.mode.lock().unwrap() = "hour".into();
-        let answer = f
-            .cards
-            .read("el_1", true, &CardLog::default())
-            .await
-            .unwrap();
+        let answer = f.cards.read("el_1", true).await.unwrap();
         assert_eq!(answer["answered_choice_id"], "hour");
         assert_eq!(f.sources.agent.load(Ordering::SeqCst), 0);
         let count: i64 = f
@@ -2670,7 +2738,7 @@ mod tests {
                 f.cards.withdrawal_release.notify_one();
             };
             let (result, ()) = tokio::join!(reject, observe);
-            assert_eq!(result, Err(not_approved(Program::Sudo)));
+            assert_eq!(result, Err(ended(Program::Sudo)));
         }
     }
 
@@ -2800,11 +2868,10 @@ mod tests {
             ready: tokio::sync::watch::channel(true).1,
             lost,
         };
-        let log = CardLog::default();
-        assert_eq!(adapter.read("el_1", true, &log).await, Err(unavailable()));
+        assert_eq!(adapter.read("el_1", true).await, Err(unavailable()));
         assert!(!*receiver.borrow());
         assert_eq!(
-            adapter.read("el_1", true, &log).await.unwrap()["state"],
+            adapter.read("el_1", true).await.unwrap()["state"],
             "pending"
         );
         assert!(!*receiver.borrow());
@@ -3176,13 +3243,30 @@ mod tests {
     }
 }
 
+/// Why the card wasn't filed. The caller puts the real program in.
 fn typed_error(error: crate::subc::SealedTextConsentError) -> Refusal<'static> {
     match error {
-        crate::subc::SealedTextConsentError::ScopeGone => not_approved(Program::Ssh),
+        crate::subc::SealedTextConsentError::ScopeGone => {
+            nothing(Program::Ssh, NothingGiven::AskerEnded)
+        }
         crate::subc::SealedTextConsentError::Codec(error) => codec_error(error),
-        crate::subc::SealedTextConsentError::NotReleased(error) => typed_error(*error),
         _ => unavailable(),
     }
+}
+
+/// Why AFT didn't get the answer of a filed card. The caller puts the real
+/// program in.
+fn read_error(error: crate::subc::SealedTextConsentError) -> Refusal<'static> {
+    use crate::subc::SealedTextConsentError as ReadError;
+    let reason = match error {
+        ReadError::Unavailable => return unavailable(),
+        ReadError::ScopeGone => NothingGiven::AskerEnded,
+        ReadError::NotReleased(_) => NothingGiven::AnswerNotDeleted,
+        ReadError::Refused { .. } | ReadError::Codec(_) | ReadError::InvalidReply => {
+            NothingGiven::CardUnreadable
+        }
+    };
+    nothing(Program::Ssh, reason)
 }
 
 impl Consent for ProductionConsent {
@@ -3199,19 +3283,12 @@ impl Consent for ProductionConsent {
             let mut ready = self.ready.clone();
             tokio::time::timeout(Duration::from_secs(10), async {
                 while !*ready.borrow() {
-                    ready
-                        .changed()
-                        .await
-                        .map_err(|_| Refusal::SecretApprovalUnreachable {
-                            program: Program::Ssh,
-                        })?;
+                    ready.changed().await.map_err(|_| unavailable())?;
                 }
                 Ok(())
             })
             .await
-            .map_err(|_| Refusal::SecretApprovalUnreachable {
-                program: Program::Ssh,
-            })??;
+            .map_err(|_| unavailable())??;
             if *self.lost.borrow() {
                 return Err(Refusal::SecretCardLost);
             }
@@ -3232,7 +3309,12 @@ impl Consent for ProductionConsent {
                 params,
             )
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|error| match error {
+                crate::subc::ConsentError::ScopeGone(_) => {
+                    nothing(Program::Ssh, NothingGiven::AskerEnded)
+                }
+                _ => unavailable(),
+            })?;
             let id = reply
                 .as_object()
                 .filter(|object| object.len() == 1)
@@ -3244,28 +3326,14 @@ impl Consent for ProductionConsent {
         })
     }
 
-    fn read<'a>(&'a self, id: &'a str, first: bool, log: &'a CardLog) -> ApprovalFuture<'a, Value> {
-        use crate::subc::SealedTextConsentError as ReadError;
+    fn read<'a>(&'a self, id: &'a str, first: bool) -> ApprovalFuture<'a, Value> {
         Box::pin(async move {
-            let result = if first {
+            if first {
                 self.typed.get(id).await
             } else {
                 self.typed.await_answer(id, Duration::from_secs(1)).await
-            };
-            match result {
-                Ok(record) => Ok(record),
-                Err(error) => {
-                    log.cause(match &error {
-                        ReadError::Unavailable => CardEnd::RouteClosed,
-                        ReadError::ScopeGone => CardEnd::ScopeEnded,
-                        ReadError::NotReleased(_) => CardEnd::AnswerNotReleased,
-                        ReadError::Refused { .. }
-                        | ReadError::Codec(_)
-                        | ReadError::InvalidReply => CardEnd::CardUnreadable,
-                    });
-                    Err(typed_error(error))
-                }
             }
+            .map_err(read_error)
         })
     }
 

@@ -94,12 +94,7 @@ fn a_failed_process_check_is_logged() {
     call.observation.children = true;
     let (lines, writes) = run(call, ASKS);
     assert_eq!(writes, 0);
-    assert_line(
-        &lines,
-        "process_unverified",
-        "secret_not_delivered",
-        "bash-sudo",
-    );
+    assert_line(&lines, "process_unverified", "sudo_unverified", "bash-sudo");
 }
 
 #[test]
@@ -149,7 +144,7 @@ fn a_scope_that_ends_before_sudo_starts_is_logged() {
     call.authorization.revoke();
     let (lines, writes) = run(call, ASKS);
     assert_eq!(writes, 0);
-    assert_line(&lines, "scope_ended", "secret_not_approved", "bash-sudo");
+    assert_line(&lines, "scope_ended", "secret_asker_ended", "bash-sudo");
 }
 
 #[test]
@@ -157,5 +152,5 @@ fn sudo_that_never_starts_is_logged() {
     let call = call(PASSWORD);
     let (result, lines) = capture_log_lines(|| with_handoff(call.launch, || ()));
     assert!(result.is_err());
-    assert_line(&lines, "start_failed", "secret_not_approved", "none");
+    assert_line(&lines, "start_failed", "sudo_not_started", "none");
 }
