@@ -314,7 +314,7 @@ fn outline_resolved_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Re
             Ok(source) => source,
             Err(error) => return Response::error(&req.id, "url_fetch_failed", error.to_string()),
         };
-        let mut response = super::url_output::json_preview(req, &source, None);
+        let mut response = super::url_output::JsonKeys::scan(&source).preview(req, &source, None);
         super::url_output::disclose_download(&path, &mut response);
         let mut text = response.data["content"]
             .as_str()
