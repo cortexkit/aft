@@ -22,7 +22,7 @@ use crate::lsp::diagnostics::StoredDiagnostic;
 use crate::lsp::manager::checker_crash_restart::{
     start_replacement_unlocked, RESTARTED_WHILE_PULLING_REASON,
 };
-use crate::lsp::manager::{PullFileOutcome, START_IN_PROGRESS_REASON};
+use crate::lsp::manager::{LspManager, PullFileOutcome, START_IN_PROGRESS_REASON};
 use crate::lsp::registry::{servers_for_file, ServerDef, ServerKind};
 use crate::lsp::roots::{RootPathMode, ServerKey};
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
@@ -43,6 +43,11 @@ pub(crate) const SCOPED_SWEEP_FILE_CAP: usize = 1000;
 const PULL_WINDOW: usize = 16;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Every how many polls the sweep looks again where the names of the files it
+/// waits for lead (once a second). A link moved to another file meanwhile is
+/// then waited for as that file.
+const NAME_CHECK_POLLS: usize = 20;
 
 /// Why a file the sweep opened still has no report when the budget ran out.
 use super::diagnostics_category::current_content_unverified_reason as no_publish_reason;
@@ -212,6 +217,8 @@ pub(crate) mod test_observer {
         LazyLock::new(Default::default);
     static PULL_WINDOWS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Vec<usize>>>> =
         LazyLock::new(Default::default);
+    static WAIT_POLLS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Vec<usize>>>> =
+        LazyLock::new(Default::default);
 
     pub(super) fn note_rust_wait(root: &Path) {
         *RUST_WAITS.lock().entry(root.to_path_buf()).or_default() += 1;
@@ -234,6 +241,76 @@ pub(crate) mod test_observer {
     /// waited for a reply.
     pub(crate) fn pull_windows(root: &Path) -> Vec<usize> {
         PULL_WINDOWS.lock().get(root).cloned().unwrap_or_default()
+    }
+
+    pub(super) fn note_wait_poll(project_root: &Path, lookups: usize) {
+        WAIT_POLLS
+            .lock()
+            .entry(project_root.to_path_buf())
+            .or_default()
+            .push(lookups);
+    }
+
+    /// How often each poll for the reports of the project at `project_root`
+    /// asked the filesystem where a waited-for file's name leads.
+    pub(crate) fn wait_polls(project_root: &Path) -> Vec<usize> {
+        WAIT_POLLS
+            .lock()
+            .get(project_root)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// An open document whose server is to push a report.
+struct AwaitedReport {
+    file: PathBuf,
+    key: ServerKey,
+    /// The path the report is kept under, as `file` led when it was opened.
+    report_path: PathBuf,
+    /// The epoch of the report stored before the file was opened. Only a
+    /// later one describes the opened text.
+    epoch_before: Option<u64>,
+}
+
+impl AwaitedReport {
+    fn new(lsp: &LspManager, file: PathBuf, key: ServerKey, epoch_before: Option<u64>) -> Self {
+        Self {
+            report_path: lsp.report_path(&file),
+            file,
+            key,
+            epoch_before,
+        }
+    }
+
+    /// Whether the report has yet to arrive, to settle (by `through`) or to be
+    /// certified. Resolving a name asks the filesystem while the manager is
+    /// locked, so while nothing new is kept under the known path, that happens
+    /// only with `check_name`. A report is always taken by the file's name, for
+    /// the document and the content that the name leads to now.
+    fn is_pending(&self, lsp: &LspManager, through: Instant, check_name: bool) -> bool {
+        let Self {
+            file,
+            key,
+            report_path,
+            epoch_before,
+        } = self;
+        let is_new = |epoch: Option<u64>| {
+            epoch.is_some_and(|epoch| epoch_before.is_none_or(|before| epoch > before))
+        };
+        if !lsp.has_client(key) {
+            return false;
+        }
+        if !check_name && !is_new(lsp.diagnostic_epoch_at(key, report_path)) {
+            return true;
+        }
+        lsp.push_settles_at(key, file)
+            .is_some_and(|at| at > through)
+            || !is_new(lsp.diagnostic_epoch(key, file))
+            || (!lsp.analysis_progress_certifies_file(key, file)
+                && lsp
+                    .failed_diagnostic_producer(file, |producer| producer == key)
+                    .is_none())
     }
 }
 
@@ -587,7 +664,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
     // files spend the whole budget on round trips. The manager lock is taken
     // per step and never held while a server works on a pull, so other
     // requests (a concurrent `read`, another tool call) are not held off.
-    let mut waiting: Vec<(PathBuf, ServerKey, Option<u64>)> = Vec::new();
+    let mut waiting: Vec<AwaitedReport> = Vec::new();
     let mut pulled: Vec<(PathBuf, ServerKey, PulledReport)> = Vec::new();
     // First pulls that have to wait for a compiler check, each with what it
     // waits for.
@@ -716,7 +793,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
                 {
                     late_registrations.insert((file.clone(), key.clone()));
                 }
-                waiting.push((file.clone(), key, epoch_before));
+                waiting.push(AwaitedReport::new(&lsp, file.clone(), key, epoch_before));
                 continue;
             }
             // The compiler errors rust-analyzer last pushed for this file
@@ -857,12 +934,12 @@ pub(crate) fn sweep_scoped_files_in_pass(
                 // The server declined the pull for this file; it pushes
                 // instead, which the wait below collects.
                 (PullFileOutcome::PullNotSupported | PullFileOutcome::PartialNotSupported, _) => {
-                    waiting.push((file, key, epoch_before));
+                    waiting.push(AwaitedReport::new(&manager.lock(), file, key, epoch_before));
                 }
                 (PullFileOutcome::RequestFailed { reason }, _)
                     if reason.starts_with("pull_rejected_push_fallback") =>
                 {
-                    waiting.push((file, key, epoch_before));
+                    waiting.push(AwaitedReport::new(&manager.lock(), file, key, epoch_before));
                 }
                 // Usually a timeout while the server is busy (for example
                 // compiling for `cargo check`). A server that answers pulls
@@ -878,32 +955,36 @@ pub(crate) fn sweep_scoped_files_in_pass(
         }
     }
 
+    let mut polls = 0usize;
     loop {
+        // The last poll checks every name again before a file is reported as
+        // having no report.
+        let out_of_time = Instant::now() >= deadline || cancellation_requested();
+        polls += 1;
+        let check_names = out_of_time || polls.is_multiple_of(NAME_CHECK_POLLS);
         let (checking, unreported, analysis_pending, newly_registered) = {
             let mut lsp = manager.lock();
             lsp.drain_events();
             let through = Instant::now().min(deadline);
             let mut newly_registered = Vec::new();
-            waiting.retain(|(file, key, before)| {
+            #[cfg(all(test, unix))]
+            let lookups_before = crate::lsp::manager::lookup_path::lookups_for_test();
+            waiting.retain(|awaited| {
+                let (file, key) = (&awaited.file, &awaited.key);
                 if late_registrations.contains(&(file.clone(), key.clone()))
                     && lsp.server_supports_pull_for_file(key, file)
                 {
                     late_registrations.remove(&(file.clone(), key.clone()));
-                    newly_registered.push((file.clone(), key.clone(), *before));
+                    newly_registered.push((file.clone(), key.clone(), awaited.epoch_before));
                     return false;
                 }
-                lsp.has_client(key)
-                    && (!lsp
-                        .diagnostic_epoch(key, file)
-                        .is_some_and(|epoch| before.is_none_or(|before| epoch > before))
-                        || (!lsp.analysis_progress_certifies_file(key, file)
-                            && lsp
-                                .failed_diagnostic_producer(file, |producer| producer == key)
-                                .is_none())
-                        || lsp
-                            .push_settles_at(key, file)
-                            .is_some_and(|at| at > through))
+                awaited.is_pending(&lsp, through, check_names)
             });
+            #[cfg(all(test, unix))]
+            test_observer::note_wait_poll(
+                project_root,
+                crate::lsp::manager::lookup_path::lookups_for_test() - lookups_before,
+            );
             let mut checking = Vec::new();
             let mut unreported = Vec::new();
             for key in &rust_needing_compiler {
@@ -977,9 +1058,8 @@ pub(crate) fn sweep_scoped_files_in_pass(
             sweep.still_checking = unreported.into_iter().collect();
             break;
         }
-        let now = Instant::now();
-        if now >= deadline || cancellation_requested() {
-            for (file, key, _) in waiting {
+        if out_of_time {
+            for AwaitedReport { file, key, .. } in waiting {
                 let lsp = manager.lock();
                 if lsp
                     .push_settles_at(&key, &file)
@@ -1010,7 +1090,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
             }
             break;
         }
-        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
     }
 
     // The compiler checks these first pulls waited for have settled, or the
