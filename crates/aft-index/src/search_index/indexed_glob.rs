@@ -17,8 +17,11 @@ pub struct IndexedGlobMatcher {
 }
 
 impl IndexedGlobMatcher {
-    pub fn new(pattern: &str, search_root: &Path) -> Option<Self> {
-        let (_, filters) = crate::grep_executor::glob_path_filters(pattern).ok()?;
+    pub fn new(pattern: &str, search_root: &Path, secondary_root: Option<&Path>) -> Option<Self> {
+        let (_, mut filters) = crate::grep_executor::glob_path_filters(pattern).ok()?;
+        if let Some(root) = secondary_root {
+            filters = filters.with_secondary_filter_root(root);
+        }
         Some(Self {
             filters,
             raw_root: search_root.to_path_buf(),
@@ -32,8 +35,8 @@ impl IndexedGlobMatcher {
             return false;
         }
         // A stored Windows path can use the raw or canonical spelling, such
-        // as a short filename alias. Match relative to the root spelling that
-        // contains it, not relative to the project root.
+        // as a short filename alias. Use the spelling that contains the path
+        // as the searched-folder base.
         let root = if is_within_search_root(&self.raw_root, path) {
             self.raw_root.as_path()
         } else if is_within_search_root(&self.canonical_root, path) {

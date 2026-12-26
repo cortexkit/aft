@@ -561,7 +561,10 @@ fn handle_glob_inner(
             search_roots.iter().zip(&ignored_targets).try_fold(
                 ScopeFileCounts::default(),
                 |mut counts, (root, ignored)| {
-                    counts.add(diagnose_scope_counts(root, root, &filters, *ignored)?);
+                    let scoped = filters
+                        .clone()
+                        .with_project_relative_patterns(&project_root, root);
+                    counts.add(diagnose_scope_counts(root, root, &scoped, *ignored)?);
                     Some(counts)
                 },
             )
@@ -784,6 +787,7 @@ fn discover_glob_root(
 ) -> Result<GlobDiscovery, String> {
     if let Some(named_root) = named_ignored_root {
         let (_, filters) = glob_path_filters(pattern).unwrap_or_default();
+        let filters = filters.with_project_relative_patterns(project_root, search_root);
         let started = Instant::now();
         let outcome = crate::grep_executor::bounded_glob_walk_in_named_ignored_folder(
             search_root,
@@ -855,6 +859,7 @@ fn glob_root(
             .explicit_task_artifacts(session, search_root)
     }) {
         let (_, filters) = glob_path_filters(pattern).unwrap_or_default();
+        let filters = filters.with_project_relative_patterns(project_root, search_root);
         let filter_root = if search_root.is_file() {
             search_root.parent().unwrap_or(search_root)
         } else {
@@ -957,7 +962,7 @@ fn glob_from_view(
     }
     let snapshot = scope.listing();
     let (files, scope_has_files, entries_visited) =
-        snapshot.glob_profiled(pattern, search_root, false);
+        snapshot.glob_profiled(pattern, search_root, Some(project_root), false);
     let indexed_mtimes = files
         .iter()
         .filter_map(|path| {
@@ -993,7 +998,7 @@ fn bounded_indexed_glob(
     pattern: &str,
     window: usize,
 ) -> GlobDiscovery {
-    let matcher = IndexedGlobMatcher::new(pattern, search_root);
+    let matcher = IndexedGlobMatcher::new(pattern, search_root, Some(project_root));
     let stable_root = crate::path_identity::canonicalize_normalized(project_root);
     let mut newest = BinaryHeap::new();
     let mut entries_visited = 0;
@@ -1092,18 +1097,13 @@ fn merge_glob_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn fallback_glob(
-    _project_root: &std::path::Path,
+    project_root: &std::path::Path,
     search_root: &std::path::Path,
     pattern: &str,
     ignored_target: bool,
 ) -> GlobDiscovery {
     let (_, filters) = glob_path_filters(pattern).unwrap_or_default();
-    // Match the glob pattern relative to the search root so that a bare
-    // filename like `a.rs` matches a file directly under `path` (e.g.
-    // `src/a.rs` when `path` is `src`). Using `project_root` as the filter
-    // root would make the relative path `src/a.rs`, which `a.rs` does not
-    // match. The `ripgrep_glob` path already passes `search_root` as both
-    // arguments, so this keeps the two fallback routes in agreement.
+    let filters = filters.with_project_relative_patterns(project_root, search_root);
     let walk_started = Instant::now();
     let outcome = bounded_fallback_walk_files_for_target(
         search_root,

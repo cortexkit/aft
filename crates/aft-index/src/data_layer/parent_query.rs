@@ -674,6 +674,13 @@ pub fn grep_fan_out(
         } else {
             params.max_results
         };
+        let scoped_filters;
+        let filters = if search_root != session.root() {
+            scoped_filters = filters.clone().with_secondary_filter_root(search_root);
+            &scoped_filters
+        } else {
+            filters
+        };
         let mut sources = Vec::new();
         for (child, text) in child_texts(ctx, session, search_root) {
             let text = match text {
@@ -952,6 +959,7 @@ pub fn glob_fan_out(
                     continue;
                 }
             };
+            let secondary_root = (search_root != session.root()).then_some(child.root.as_path());
             if matches!(text, ChildText::Loading) {
                 let child_root = if search_root.starts_with(&child.root) {
                     &search_root
@@ -959,6 +967,10 @@ pub fn glob_fan_out(
                     &child.root
                 };
                 let walk_started = Instant::now();
+                let filters = secondary_root.map_or_else(
+                    || filters.clone(),
+                    |root| filters.clone().with_secondary_filter_root(root),
+                );
                 let outcome = crate::grep_executor::bounded_fallback_walk_files_for_target(
                     &search_root,
                     child_root,
@@ -988,7 +1000,7 @@ pub fn glob_fan_out(
             }
             let snapshot = text.listing();
             let (files, scope_has_files, visited) =
-                snapshot.glob_profiled(pattern, &search_root, false);
+                snapshot.glob_profiled(pattern, &search_root, secondary_root, false);
             answer.indexed = true;
             answer
                 .indexed_mtimes

@@ -2198,7 +2198,8 @@ impl SearchIndexSnapshot {
     }
 
     pub fn glob(&self, pattern: &str, search_root: &Path) -> Vec<PathBuf> {
-        self.glob_profiled(pattern, search_root, true).0
+        self.glob_profiled(pattern, search_root, Some(&self.project_root), true)
+            .0
     }
 
     #[doc(hidden)]
@@ -2206,9 +2207,10 @@ impl SearchIndexSnapshot {
         &self,
         pattern: &str,
         search_root: &Path,
+        secondary_root: Option<&Path>,
         sort_by_mtime: bool,
     ) -> (Vec<PathBuf>, bool, usize) {
-        let Some(matcher) = IndexedGlobMatcher::new(pattern, search_root) else {
+        let Some(matcher) = IndexedGlobMatcher::new(pattern, search_root, secondary_root) else {
             return (Vec::new(), false, 0);
         };
         let entries_visited = self.files.len();
@@ -5110,7 +5112,7 @@ mod tests {
         let _token = crate::executor::install_job_cancellation(token);
         let snapshot = super::SearchIndexSnapshot::from_verified_rows(root.path(), 1024, rows);
         assert_eq!(sent.load(Ordering::SeqCst), 3);
-        let (files, has_files, visited) = snapshot.glob_profiled("*.rs", root.path(), false);
+        let (files, has_files, visited) = snapshot.glob_profiled("*.rs", root.path(), None, false);
         assert!(has_files);
         assert_eq!((files.len(), visited), (3, 3));
         assert_eq!(sent.load(Ordering::SeqCst), 6);

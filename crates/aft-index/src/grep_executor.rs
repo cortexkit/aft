@@ -656,6 +656,7 @@ pub struct ResolvedRoot {
     pub use_index: bool,
     pub is_external: bool,
     pub ignored_target: bool,
+    pattern_project_root: Option<PathBuf>,
     authorized_task_artifact: bool,
     held_source: Option<HeldTextSource>,
     external_read_request: Option<(String, String, Option<PathBuf>)>,
@@ -667,6 +668,24 @@ struct HeldTextSource(crate::data_layer::host::TextSource);
 impl ResolvedRoot {
     pub(crate) fn uses_held_checkout(&self) -> bool {
         self.held_source.is_some()
+    }
+
+    fn path_filters(&self, filters: &PathFilters, is_file: bool) -> PathFilters {
+        let Some(project) = &self.pattern_project_root else {
+            return filters.clone();
+        };
+        let secondary = if self.filter_root != *project {
+            project
+        } else if is_file {
+            self.search_root.parent().unwrap_or(&self.search_root)
+        } else {
+            &self.search_root
+        };
+        if *secondary == self.filter_root {
+            filters.clone()
+        } else {
+            filters.clone().with_secondary_filter_root(secondary)
+        }
     }
 }
 
@@ -862,9 +881,7 @@ fn resolve_grep_scope_for_root(
             let filter_root = if let Some(filter_root) = task_filter_root {
                 filter_root
             } else if ignored_target {
-                // An ignored target is outside the index's project-relative
-                // catalog. Like glob's fallback, interpret its include/exclude
-                // patterns relative to the directory the caller explicitly named.
+                // Keep the named folder as the primary base for the ignored walk.
                 scope.root.clone()
             } else {
                 compute_filter_root(&project_root, &scope.root, scope.use_index, is_external)
@@ -882,6 +899,7 @@ fn resolve_grep_scope_for_root(
                 use_index: scope.use_index,
                 is_external,
                 ignored_target,
+                pattern_project_root: scope.use_index.then(|| project_root.clone()),
                 authorized_task_artifact,
                 held_source: held.map(|(_, source)| HeldTextSource(source)),
                 external_read_request,
@@ -924,6 +942,7 @@ pub fn grep_root_for_test(ctx: &impl IndexHost, search_root: &Path, pattern: &st
             use_index: false,
             is_external: true,
             ignored_target: false,
+            pattern_project_root: None,
             authorized_task_artifact: false,
             held_source: None,
             external_read_request: None,
@@ -964,7 +983,11 @@ pub fn scope_has_files(scope: &GrepScope, filters: &PathFilters) -> Option<bool>
         }
         // Naming a file overrides ignore files, not request path filters.
         if crate::bounded_io::metadata(&root.search_root).is_ok_and(|m| m.is_file()) {
-            if explicit_file_matches(&root.filter_root, &root.search_root, filters) {
+            if explicit_file_matches(
+                &root.filter_root,
+                &root.search_root,
+                &root.path_filters(filters, true),
+            ) {
                 return Some(true);
             }
             continue;
@@ -972,7 +995,7 @@ pub fn scope_has_files(scope: &GrepScope, filters: &PathFilters) -> Option<bool>
         match bounded_scope_has_files(
             &root.filter_root,
             &root.search_root,
-            filters,
+            &root.path_filters(filters, false),
             root.ignored_target,
         ) {
             Some(true) => return Some(true),
@@ -992,10 +1015,11 @@ pub fn scope_has_files(scope: &GrepScope, filters: &PathFilters) -> Option<bool>
 pub fn scope_file_counts(scope: &GrepScope, filters: &PathFilters) -> Option<ScopeFileCounts> {
     let mut counts = ScopeFileCounts::default();
     for root in &scope.roots {
+        let is_file = crate::bounded_io::metadata(&root.search_root).is_ok_and(|m| m.is_file());
         counts.add(diagnose_scope_counts(
             &root.filter_root,
             &root.search_root,
-            filters,
+            &root.path_filters(filters, is_file),
             root.ignored_target,
         )?);
     }
@@ -1325,7 +1349,8 @@ fn execute_root_profiled(
     // .aftignored, or not yet indexed. Binary detection still applies.
     if crate::bounded_io::metadata(&root.search_root).is_ok_and(|m| m.is_file()) {
         let index_status = IndexStatus::Fallback;
-        let result = if !explicit_file_matches(&root.filter_root, &root.search_root, filters)
+        let filters = root.path_filters(filters, true);
+        let result = if !explicit_file_matches(&root.filter_root, &root.search_root, &filters)
             || params
                 .path_exclusion
                 .is_some_and(|exclude| exclude(&root.search_root, project_root))
@@ -1343,6 +1368,7 @@ fn execute_root_profiled(
         };
         return (result, GrepExecutionPhaseTimings::default());
     }
+    let filters = &root.path_filters(filters, false);
 
     if crate::data_layer::read_fence::active() {
         let mut counts = ScopeFileCounts::default();
@@ -1835,7 +1861,7 @@ fn target_walk_builder(
     );
     let ignore_root = ignore_ancestors.then(|| search_root.to_path_buf());
     let floor_disclosure = filter_root
-        .map(|root| crate::data_layer::read_fence::capture().for_floor_filter_root(root))
+        .map(|root| crate::data_layer::read_fence::capture().for_floor_filter_root(root, filters))
         .unwrap_or_default();
     let read_deny = crate::data_layer::read_fence::read_deny::current()
         .filter(|deny| confined.is_none() && !deny.below(search_root).is_empty());
@@ -4557,6 +4583,7 @@ mod tests {
             roots: vec![ResolvedRoot {
                 search_root: PathBuf::from("/project"),
                 filter_root: PathBuf::from("/project"),
+                pattern_project_root: None,
                 use_index: true,
                 is_external: false,
                 ignored_target: false,
@@ -4584,6 +4611,7 @@ mod tests {
                 use_index: false,
                 is_external: false,
                 ignored_target: false,
+                pattern_project_root: None,
                 authorized_task_artifact: false,
                 held_source: None,
                 external_read_request: None,
@@ -5071,6 +5099,7 @@ mod tests {
                 use_index: false,
                 is_external: true,
                 ignored_target: false,
+                pattern_project_root: None,
                 authorized_task_artifact: false,
                 held_source: None,
                 external_read_request: None,
