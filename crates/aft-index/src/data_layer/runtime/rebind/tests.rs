@@ -266,6 +266,7 @@ fn a_cookie_folder_is_never_held_as_a_file_of_the_project() {
         !bound.holds(&format!("{name}/trap.rs")),
         "a scan never enters a marker folder"
     );
+    std::fs::remove_file(cookie.join("trap.rs")).unwrap();
     crate::watcher_markers::remove_marker(&cookie).unwrap();
 }
 
@@ -561,7 +562,8 @@ fn cookie_folder_is_invisible_to_git_while_held_and_met_on_backend() {
                     | Ok(WatcherDispatchEvent::ContentOnlyPaths(paths)) => Some(paths),
                     Ok(WatcherDispatchEvent::PathsWithRemovals { paths, .. }) => Some(paths),
                     Ok(_) => None,
-                    Err(_) => break,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                 };
                 if let Some(paths) = paths {
                     reported.lock().unwrap().extend(paths);
