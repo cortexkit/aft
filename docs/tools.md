@@ -405,7 +405,7 @@ Default schemas and unavailable sessions contain neither the parameter nor remot
 instructions. Standalone NDJSON sessions and Windows never advertise it, whatever the user
 setting says.
 
-On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build.
+On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`.
 AFT rejects requests that specify memory before sending them if the build server does not support
 explicit memory requests. macOS jobs have fixed memory and do not accept a size.
 

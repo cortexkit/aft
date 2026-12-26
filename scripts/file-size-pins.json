@@ -1,6 +1,6 @@
 {
   "crates/aft-shell/src/bash_background/remote_tests.rs": {
-    "lines": 7946,
+    "lines": 7839,
     "reason": "Split remote execution tests by scenario pending; AFT crate split lane."
   },
   "crates/aft/tests/integration/subc_bridge_test.rs": {
@@ -32,7 +32,7 @@
     "reason": "Split parser support by language pending; AFT crate split lane."
   },
   "crates/aft-github/src/gh_shim.rs": {
-    "lines": 6112,
+    "lines": 6100,
     "reason": "Split GitHub shim policy and commands pending; AFT crate split lane."
   },
   "crates/aft/tests/integration/inspect_command_test.rs": {

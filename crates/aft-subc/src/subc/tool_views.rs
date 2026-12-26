@@ -169,9 +169,19 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
         // Clients may have cached the argument-help revision without the warning.
         current::append_bash_shortened_notice(entry);
         current::append_edit_unavailable_diff(entry);
+        if current_bash_pins.contains_key(pin) && offers_runon(&entry.tool.input_schema) {
+            // The help of `runon` changed again, but not the pin or template.
+            let mut manifest = entry.history.last().unwrap().clone();
+            manifest.template_revision += 1;
+            entry.history.push(manifest);
+        }
     }
     shipped
 });
+
+fn offers_runon(schema: &Value) -> bool {
+    schema["properties"].get("runon").is_some()
+}
 
 fn current_bash_view_pins() -> BTreeMap<String, &'static CatalogTool> {
     let mut pins = BTreeMap::new();
@@ -576,6 +586,14 @@ mod tests {
         let current_bash_pins = current_bash_view_pins();
         for (pin, entry) in SHIPPED.iter() {
             let mut history = entry.history.as_slice();
+            if current_bash_pins.contains_key(pin) && offers_runon(&entry.tool.input_schema) {
+                let (help, previous) = history.split_last().unwrap();
+                let shortened = previous.last().unwrap();
+                assert_eq!(help.template_revision, shortened.template_revision + 1);
+                assert_eq!(help.record_schema, shortened.record_schema);
+                assert_eq!(help.template, shortened.template);
+                history = previous;
+            }
             if entry.tool.name == "bash" {
                 let (shortened, previous) = history.split_last().unwrap();
                 assert_page_revision(shortened, previous.last().unwrap());

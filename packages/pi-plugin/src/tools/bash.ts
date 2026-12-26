@@ -1534,6 +1534,9 @@ export function createBashKillTool(ctx: PluginContext) {
         .filter((value) => typeof value === "string")
         .map((value) => `\n${value}`)
         .join("");
+      if (typeof data.cancel_pending === "string") {
+        return bashKillResult(`${data.cancel_pending}${warning}`, details);
+      }
       if (details.kill_signaled === true) {
         return bashKillResult(
           `Task ${params.task_id}: kill_signaled · reached ${details.kill_reached ?? 0} live descendants${warning}`,

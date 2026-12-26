@@ -2187,6 +2187,8 @@ async fn runon_cd_sequences_use_existing_copied_directories() {
 async fn runon_write_python_heredoc_refusal_never_submits_or_spawns() {
     let daemon = daemon(Script::Plain, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
+    // A file that the project doesn't have may be created on the server.
+    std::fs::write(dir.path().join("source.rs"), "mine\n").unwrap();
     let ctx = remote_test_context(dir.path());
     let command = "python3 - <<'PY' && cargo nextest run\np = 'source.rs'\nt = 'source'\nopen(p, 'w').write(t)\nPY";
     let response = handle_with_policy(
@@ -2221,8 +2223,9 @@ async fn runon_write_python_heredoc_refusal_never_submits_or_spawns() {
         exec_runs(&daemon).is_empty(),
         "a refused edit must never submit"
     );
-    assert!(
-        !dir.path().join("source.rs").exists(),
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("source.rs")).unwrap(),
+        "mine\n",
         "a refused edit must never run locally"
     );
 }

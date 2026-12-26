@@ -391,11 +391,13 @@ impl RunWithFixture {
 }
 
 fn exact_policy_refusal(reason: &str) -> String {
-    let mut text = format!("gh-shim: gh_shim_seam_refusal: task_gh_policy_denied: this GitHub write is not allowed for bots, or wasn't when the shell started ({reason}). Nothing was sent. Start the command again in a new shell.");
-    if reason == "not_governed" {
-        text.push_str(" This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use.");
-    }
-    text
+    // The way out stands first: a reader may see only the start of the line.
+    let way_out = if reason == "not_governed" {
+        "This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use. "
+    } else {
+        ""
+    };
+    format!("gh-shim: {way_out}gh_shim_seam_refusal: task_gh_policy_denied: this GitHub write is not allowed for bots, or wasn't when the shell started ({reason}). Nothing was sent. Start the command again in a new shell.")
 }
 
 #[test]

@@ -2993,6 +2993,14 @@ describe("bash_status tool", () => {
     );
   });
 
+  test("bash_kill shows a stop that the build server hasn't confirmed as a reply", async () => {
+    const cancel_pending =
+      "remote cancellation pending for job 1; the job may still run until the build server confirms it stopped; inspect bash_status (never rerun)";
+    const { killTool } = makeCtx(() => ({ success: true, status: "running", cancel_pending }));
+    const result = await killTool.execute({ taskId: "bash-1" }, createMockSdkContext());
+    expect(result).toBe(cancel_pending);
+  });
+
   test("bash_kill reports the runner answer without claiming a known task outcome", async () => {
     for (const remote_cancel of [
       "runner confirmed cancellation",

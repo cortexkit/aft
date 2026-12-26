@@ -17,7 +17,7 @@ export const BASH_DESCRIPTION =
 
 // Agent-visible text, approved by Ufuk; change it only with his approval.
 const BASH_RUNON_MEMORY_DESCRIPTION =
-  "On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build.";
+  "On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`.";
 
 /** The bash `runon` description shared by OpenCode, Pi and the module catalog. */
 export const BASH_RUNON_DESCRIPTION =

@@ -301,8 +301,8 @@ bounded_probe() (
     (
       # Explicit exec makes $! the timer itself even on shells that otherwise
       # retain an intermediate shell for background commands. Close the PID pipe
-      # in the timer too; it must not keep the reader waiting for ten seconds.
-      ( exec sleep 10 ) 3>&- &
+      # in the timer too; it must not keep the reader waiting until the deadline.
+      ( exec sleep 30 ) 3>&- &
       timer_pid=$!
       printf '%s\n' "$timer_pid" >&3
       exec 3>&-
@@ -315,7 +315,7 @@ bounded_probe() (
     ) 3>&1 </dev/null >/dev/null 2>&1 &
   )
   # SIGKILL cannot run shell cleanup. If the hook itself is killed externally,
-  # the detached watchdog still finishes within the ten-second deadline.
+  # the detached watchdog still finishes within the 30-second deadline.
   wait "$probe_pid" 2>/dev/null
   probe_status=$?
   kill -KILL "$timer_pid" 2>/dev/null || :
@@ -334,7 +334,7 @@ probe_value() {
   # An absent config key is normal; a stalled resolver is not. Do not turn a
   # timeout into an empty path that silently skips repository policy.
   if [ "$probe_status" -eq 124 ]; then
-    printf '%s\n' "AFT: $hook_name resolver exceeded its deadline" >&2
+    printf '%s\n' "AFT stopped this Git command: Git didn't answer within 30 seconds when AFT looked for the repository's $hook_name hook. Run it again." >&2
     return 124
   fi
   if [ "$probe_status" -eq 125 ]; then
@@ -4729,7 +4729,7 @@ mod tests {
         let git = temp.path().join("git");
         let hook = temp.path().join("post-index-change");
         let output = temp.path().join("output");
-        let generated = managed_git_hook_contents("post-index-change");
+        let generated = with_ten_second_watchdog("post-index-change");
         let bounded = generated.split("\nprobe_value()").next().unwrap();
         write_executable(
             &hook,
@@ -4820,7 +4820,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let hook = temp.path().join("post-index-change");
-        write_executable(&hook, &managed_git_hook_contents("post-index-change"));
+        write_executable(&hook, &with_ten_second_watchdog("post-index-change"));
         let git = temp.path().join("git");
         for body in [
             "#!/bin/sh\nread value\nprintf 'probe read stdin\\n' >&2\n",
@@ -5032,7 +5032,7 @@ mod tests {
         );
         let hook = managed_git_hook_contents("post-index-change");
         // A loaded runner can delay a healthy hook for more than two seconds.
-        // Allow scheduling slack, but stay below the ten-second watchdog so a
+        // Allow scheduling slack, but stay below the 30-second watchdog so a
         // stuck fast probe cannot pass merely by waiting for its timer to expire.
         let fast_probe_allowance = Duration::from_secs(6);
         let mut longest_dispatch = Duration::ZERO;
@@ -5053,14 +5053,14 @@ mod tests {
         // timer child. The loop above checks 200 unmodified fast dispatches; this
         // invocation additionally checks cancellation during PID publication.
         let delayed = hook.replace(
-            "( exec sleep 10 ) 3>&- &",
-            "( exec sleep 10 ) 3>&- &\n    /bin/sleep 0.05",
+            "( exec sleep 30 ) 3>&- &",
+            "( exec sleep 30 ) 3>&- &\n    /bin/sleep 0.05",
         );
         assert_ne!(hook, delayed, "test delay must reach the real watchdog");
         let mut child = fixture.spawn(&delayed);
         assert!(DispatcherProcessFixture::wait(&mut child, fast_probe_allowance).success());
         // Give exiting children scheduling slack, not enough time for an orphan
-        // sleep 10 from the final publication-window probe to expire naturally.
+        // sleep 30 from the final publication-window probe to expire naturally.
         fixture.assert_drained(Duration::from_secs(2));
     }
 
@@ -5104,7 +5104,7 @@ mod tests {
         // the fork of the real timer in a dispatcher that omits exec.
         let delayed = hook
             .replace("    ( ", "    ( /bin/sleep 0.05; ")
-            .replace("sleep 10 ) 3>&- &", "sleep 10; : ) 3>&- &");
+            .replace("sleep 30 ) 3>&- &", "sleep 30; : ) 3>&- &");
         assert_ne!(hook, delayed, "test delay must reach the real timer child");
         let bounded = delayed.split("\nprobe_value()").next().unwrap();
         let mut child = fixture.spawn(&format!("{bounded}\nbounded_probe git\nexit \"$?\"\n"));
@@ -5127,8 +5127,8 @@ mod tests {
         // Let the probe finish while the watchdog has forked the timer but has
         // not published timer_pid. Cancellation must wait for the correct PID.
         let delayed = hook.replace(
-            "( exec sleep 10 ) 3>&- &",
-            "( exec sleep 10 ) 3>&- &\n    /bin/sleep 0.1",
+            "( exec sleep 30 ) 3>&- &",
+            "( exec sleep 30 ) 3>&- &\n    /bin/sleep 0.1",
         );
         assert_ne!(
             hook, delayed,
@@ -5156,8 +5156,8 @@ mod tests {
         // signal. Cancellation must still kill it rather than leave a live
         // timer until the deadline.
         let suppressed = hook.replace(
-            "( exec sleep 10 ) 3>&- &",
-            "trap '' TERM\n    ( exec sleep 10 ) 3>&- &",
+            "( exec sleep 30 ) 3>&- &",
+            "trap '' TERM\n    ( exec sleep 30 ) 3>&- &",
         );
         assert_ne!(hook, suppressed, "test must suppress TERM in the watchdog");
         let bounded = suppressed.split("\nprobe_value()").next().unwrap();
@@ -5166,13 +5166,49 @@ mod tests {
         fixture.assert_drained(Duration::from_secs(2));
     }
 
+    /// The dispatcher with a shorter watchdog, so that a test of its expiry
+    /// need not wait for the real 30 seconds.
+    #[cfg(unix)]
+    fn with_ten_second_watchdog(hook_name: &str) -> String {
+        let hook = managed_git_hook_contents(hook_name);
+        let shortened = hook.replace("( exec sleep 30 )", "( exec sleep 10 )");
+        assert_ne!(hook, shortened, "the real watchdog waits 30 seconds");
+        shortened
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatcher_names_the_wait_and_the_next_step_when_git_does_not_answer() {
+        let mut fixture = DispatcherProcessFixture::new("#!/bin/sh\nexec sleep 600\n");
+        let hook = managed_git_hook_contents("prepare-commit-msg");
+        // The wait is stated in the text, so the timer itself is pinned here
+        // and only then shortened.
+        let shortened = hook.replace("( exec sleep 30 )", "( exec sleep 1 )");
+        assert_ne!(hook, shortened, "the real watchdog waits 30 seconds");
+        let stderr = fixture.temp.path().join("stderr");
+        let shortened = shortened.replacen(
+            "#!/bin/sh",
+            &format!("#!/bin/sh\nexec 2>'{}'", stderr.display()),
+            1,
+        );
+        let mut child = fixture.spawn(&shortened);
+        assert_eq!(
+            DispatcherProcessFixture::wait(&mut child, Duration::from_secs(16)).code(),
+            Some(1)
+        );
+        assert_eq!(
+            fs::read_to_string(stderr).unwrap(),
+            "AFT stopped this Git command: Git didn't answer within 30 seconds when AFT looked for the repository's prepare-commit-msg hook. Run it again.\n"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn dispatcher_deadline_probe_returns_124_without_orphan_processes() {
         let mut fixture = DispatcherProcessFixture::new("#!/bin/sh\nexec sleep 600\n");
         // Exercise the exact generated function independently of probe_value,
         // whose caller deliberately converts a timeout into hook failure (1).
-        let hook = managed_git_hook_contents("post-index-change");
+        let hook = with_ten_second_watchdog("post-index-change");
         let bounded = hook.split("\nprobe_value()").next().unwrap();
         let mut child = fixture.spawn(&format!("{bounded}\nbounded_probe git\nexit \"$?\"\n"));
         assert_eq!(
@@ -5186,7 +5222,7 @@ mod tests {
     #[test]
     fn dispatcher_sigkilled_hook_descendants_exit_within_deadline() {
         let mut fixture = DispatcherProcessFixture::new("#!/bin/sh\nexec sleep 600\n");
-        let mut child = fixture.spawn(&managed_git_hook_contents("post-index-change"));
+        let mut child = fixture.spawn(&with_ten_second_watchdog("post-index-change"));
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
             if fixture

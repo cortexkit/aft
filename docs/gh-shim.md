@@ -456,6 +456,7 @@ list built into AFT has every row, except those refused as destructive.
 | `api` PUT `/repos/*/*/environments/*` | ADMINISTRATION | v30 |
 | `api` POST `/repos/*/*/environments/*/deployment-branch-policies` | ADMINISTRATION | v30 |
 | `secret set NAME --env ENV` (repository scope, value from stdin) | ADMINISTRATION | v30 |
+| `api` GET `/repos/*/*/security-advisories`, GET and PATCH `/repos/*/*/security-advisories/*` | ADMINISTRATION | v34 |
 | `variable set NAME` (repository or repository environment scope) | ADMINISTRATION | v30 |
 | `variable list` (repository or repository environment scope) | MECHANICAL | v30 |
 | `repo rename`, `repo create` | ADMINISTRATION-AS-OPERATOR | v19 |
@@ -698,6 +699,23 @@ thread-state wire shape with `verb: "pr ready"`, `repository`, `number`, and
 `undo: false` by default or `undo: true` for `--undo`, alongside the usual
 schema, manifest-version, rung and metadata fields. The relay preserves the
 request and the caller's scoped identity.
+
+A repository's private security reports are read and changed only as
+administration under `GH_SHIM_BYPASS=operator`, and the shim records each use
+before the command runs:
+`gh api repos/OWNER/REPO/security-advisories` (GET) and
+`gh api repos/OWNER/REPO/security-advisories/GHSA-xxxx-xxxx-xxxx` (GET or PATCH).
+Reading counts too, because a report can describe a hole that isn't fixed yet.
+Nothing else on these endpoints runs, also not with the bypass: no other method
+(a field without `--method` makes a POST), no request for a CVE number, no other
+spelling of the path, no full address, no `--hostname`, and no header except
+`Accept` and `X-GitHub-Api-Version`. The shim sends the request to `github.com`.
+
+Without the bypass the refusal says the way out first:
+
+```text
+gh-shim: This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use. gh_shim_admin_tier: `api:GET:/repos/*/*/security-advisories` runs under the operator's identity, not the bot's.
+```
 
 `repo rename`, `repo create`, and the PUT/DELETE private vulnerability reporting
 setting run only as administration under `GH_SHIM_BYPASS=operator`, with the audit

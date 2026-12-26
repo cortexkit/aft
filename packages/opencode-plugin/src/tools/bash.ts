@@ -911,6 +911,7 @@ export function createBashKillTool(ctx: PluginContext): ToolDefinition {
         .filter((value) => typeof value === "string")
         .map((value) => `\n${value}`)
         .join("");
+      if (typeof data.cancel_pending === "string") return `${data.cancel_pending}${warning}`;
       if (data.kill_signaled === true) {
         return `Task ${args.taskId}: kill_signaled · reached ${String(data.kill_reached ?? 0)} live descendants${warning}`;
       }

@@ -54,10 +54,10 @@
     "digest": "ac27f53576ec76975696194adc4f46c6987d93f97b81477fe5970f93a648167a"
   },
   "worker_preset_no_pwsh": {
-    "digest": "5780799a3cd7505e9e7e5c6ac2cb2fbfdc49f76c8abe7cf876a4775eef14488f"
+    "digest": "6068f873372c39821afdf9650f82d726ac13bb239964e4f0b4fc90e453293e62"
   },
   "worker_preset_pwsh": {
-    "digest": "77ac735c42ff6e3fc3980415d8bee1e0f6d30139fe839780a1b6f5e40b00d1b8"
+    "digest": "29650eff5e2d9e17c05206a17a7b52f2c430d7e2d96dac89f3fea475d4e0aa4f"
   },
   "reader_preset_no_pwsh": {
     "digest": "99a566d355bc5c0c2914c092595e1a6098ed7a592b836e480944b3ec96dfac27"
@@ -66,10 +66,10 @@
     "digest": "99a566d355bc5c0c2914c092595e1a6098ed7a592b836e480944b3ec96dfac27"
   },
   "worker_preset_remote_runs_no_pwsh": {
-    "digest": "406f03bb7959af0bdf77be3d179092770aab5c11fe6fbf86de089473c46dc8f0"
+    "digest": "5cc9cadb84d0408c6e5309797f4954319d037f59d5a594ccc4dec2e9e2278d85"
   },
   "worker_preset_remote_runs_pwsh": {
-    "digest": "c605ea21edbcc59af16cd481019154147baabaf101d3a8af3ad6f55648cce9d8"
+    "digest": "0c1f6b777f190cf5efbb8e6013b71c2dd7be912b6267d971dd6364e1aa8dfe07"
   },
   "head_preset_without_model_no_pwsh": {
     "digest": "d42d462217f9573339cad81dd2b01442427ae00b408669d115a7d39571f6d5f2"
@@ -78,13 +78,13 @@
     "digest": "1712e2d2b7e04e600fd1710cb5fb5ffb06700590afe0a1a69499a262c7c676c2"
   },
   "head_preset_gpt_model_no_pwsh": {
-    "digest": "c1218f609617be23ed455b28568afd91bf0119cc88e2969a7a27a7df289a5115"
+    "digest": "1f2645300fa331685dfc85ee0f19994a3a53be45d672ed85a2054e0a1ea150a3"
   },
   "head_preset_other_model_no_pwsh": {
-    "digest": "71ed4fdb8f832dfa1e814747a84f91f91acd3d89a4ef439a35f06e0e1a420e4c"
+    "digest": "fc6bdb7fdad22ea43d3c419a347c836a3236c213a0bac867cd5401a864c597ba"
   },
   "head_preset_hashline_model_no_pwsh": {
-    "digest": "1f1810cb9dfdf43e047bdd932d111bf9f3430fc54b53d2d1c4733caf59e30acb"
+    "digest": "390ab46d4bfd2464a0814914649446b84723834db51c4a1b96c2af33936ba52e"
   },
   "legacy_bash_false": {
     "digest": "cd012e53f0ae160ad7147393a982a2aa62dbd027bef5669aed1cfd135c370f31"

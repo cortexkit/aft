@@ -9337,8 +9337,14 @@ mod grant_path_tests {
         .await
         .expect("kill must return pending inside the caller budget")
         .unwrap();
-        assert!(!killed.success, "{killed:?}");
-        let pending = killed.data["message"].as_str().unwrap();
+        // The stop request was accepted, so the reply is no error, and its
+        // text stays the one that says what may still happen.
+        assert!(killed.success, "{killed:?}");
+        let pending = killed.data["cancel_pending"].as_str().unwrap();
+        assert_eq!(
+            crate::subc_format::format_response("bash_kill", &killed, false),
+            pending
+        );
         assert!(
             pending.contains("remote cancellation pending"),
             "{killed:?}"

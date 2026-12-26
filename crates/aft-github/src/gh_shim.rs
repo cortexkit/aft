@@ -69,6 +69,7 @@ use state_paths::{open_plain, write_plain, StatePaths};
 pub mod live_owners;
 mod local_text;
 mod native_guard;
+mod operator_refusal;
 mod origin_remote;
 mod prefrontal_route;
 #[doc(hidden)]
@@ -78,6 +79,7 @@ mod rename_guard;
 mod repo_scope;
 mod rung_cache;
 mod secret_list;
+mod security_advisories;
 mod speech_policy;
 mod thread_target;
 mod ticket_repository;
@@ -104,6 +106,9 @@ use captured_dispatch::run_captured_protected;
 use captured_dispatch::{captured_plan, captured_rung_refusal};
 use command_list::list_in_force;
 use governed_api::{governed_api_canonicalization, is_reviewed_governed_api_rule};
+#[cfg(test)]
+use operator_refusal::admin_refusal_text;
+use operator_refusal::{admin_tier_refusal_text, refuse_operator_command};
 use prefrontal_route::select_route_holder;
 use real_gh::{executing_image, executing_image_path_positions, resolve_real_gh};
 use repo_scope::{
@@ -872,6 +877,9 @@ fn run_with_native(
     if let Some(status) = environment_admin::dispatch(args, &paths, &cwd, now, &mut delegate) {
         return status;
     }
+    if let Some(status) = security_advisories::dispatch(args, &paths, now, &mut delegate) {
+        return status;
+    }
     // Explicit operator administration keeps its audited path; worker writes
     // have already been refused above, regardless of the bypass request.
     if !operator_bypass_requested() && crate::gh_shim_speech::start_view::protected(args) {
@@ -1359,29 +1367,6 @@ where
         );
     }
     delegate_to_upstream(args)
-}
-
-/// Refusal text for an administration-tier verb reached without the operator
-/// bypass: the `gh stack` writes explain why the extension cannot speak as the
-/// bot and name the route that can; every other verb gets the generic text.
-fn admin_tier_refusal_text(tuple: &str) -> String {
-    if V22_STACK_WRITE_TUPLES.contains(&tuple) {
-        return STACK_WRITE_REFUSAL_TEXT.replace("{command}", tuple);
-    }
-    admin_refusal_text(tuple)
-}
-
-/// Refusal text for an administration-tier verb reached without the operator
-/// bypass.
-///
-/// It names the verb and describes the tier rather than the mechanism. The
-/// bypass is the sanctioned, audited way to run these verbs, so the text must
-/// not read as a prohibition or as a bare instruction to set an environment
-/// variable: what actually changes is whose identity the call runs under.
-fn admin_refusal_text(tuple: &str) -> String {
-    format!(
-        "`{tuple}` is administration-tier — it runs under the operator's identity, not the bot's. Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line."
-    )
 }
 
 /// A write whose target is not a repository with a bot.
@@ -3414,6 +3399,9 @@ fn classify_api(args: &[OsString], manifest: &Manifest, platform: &str) -> Class
     }
     if let Some(classification) = environment_admin::classify_api(args, &shape, manifest, platform)
     {
+        return classification;
+    }
+    if let Some(classification) = security_advisories::classify_api(args, manifest, platform) {
         return classification;
     }
     // The method upstream `gh` sends: a field or `--input` payload without a

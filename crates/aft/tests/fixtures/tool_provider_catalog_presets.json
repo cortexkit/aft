@@ -10,8 +10,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "7c60c9343b075ae80612965fadf85856aaf4619cfd9120b6c5d7e1c507406c82",
-      "catalog_digest": "7c60c9343b075ae80612965fadf85856aaf4619cfd9120b6c5d7e1c507406c82",
+      "generation": "c13f85b8ec7f6b05fd8dbece87599ce0de0a81b26f65ff15b912b7a379c1a0e7",
+      "catalog_digest": "c13f85b8ec7f6b05fd8dbece87599ce0de0a81b26f65ff15b912b7a379c1a0e7",
       "tools": [
         {
           "remote": true,
@@ -1026,6 +1026,10 @@
           "name": "bash_watch",
           "schema_digest": "f311ed43521271004ef01a1c1a87c8bb7b0bb38985b3bf02410061681f7dc935",
           "semantics": 2,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
@@ -1222,8 +1226,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "463d3c0076a05d9fd99ada8387e2efaaed2a400b6081a3c658fb5a54c1f50c9e",
-      "catalog_digest": "463d3c0076a05d9fd99ada8387e2efaaed2a400b6081a3c658fb5a54c1f50c9e",
+      "generation": "004f396e3d0cc976b194660073a3c7c4a038bdb964bbb2e8eec76c63ca22b05f",
+      "catalog_digest": "004f396e3d0cc976b194660073a3c7c4a038bdb964bbb2e8eec76c63ca22b05f",
       "tools": [
         {
           "remote": true,
@@ -2308,6 +2312,10 @@
           "name": "bash_watch",
           "schema_digest": "f311ed43521271004ef01a1c1a87c8bb7b0bb38985b3bf02410061681f7dc935",
           "semantics": 2,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
@@ -3456,8 +3464,8 @@
     "powershell_available": false,
     "remote_runs": true,
     "reply": {
-      "generation": "4bffa4a1fdf4c089bad78691dd2eaced954c75eb072ff8588dfd886f56805fe4",
-      "catalog_digest": "4bffa4a1fdf4c089bad78691dd2eaced954c75eb072ff8588dfd886f56805fe4",
+      "generation": "0ee5686f2ecd287bef46310283ac64955363941bd40811ef9597355ab854b4ed",
+      "catalog_digest": "0ee5686f2ecd287bef46310283ac64955363941bd40811ef9597355ab854b4ed",
       "tools": [
         {
           "remote": true,
@@ -3539,7 +3547,7 @@
               },
               "runon": {
                 "type": "string",
-                "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build."
+                "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`."
               }
             },
             "required": [
@@ -4484,6 +4492,10 @@
           "name": "bash_watch",
           "schema_digest": "f311ed43521271004ef01a1c1a87c8bb7b0bb38985b3bf02410061681f7dc935",
           "semantics": 2,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
@@ -4681,8 +4693,8 @@
     "powershell_available": true,
     "remote_runs": true,
     "reply": {
-      "generation": "a07813b823707a9420bbc6b55ae0d66cbdfd552b1496d44fa2d052d890a05407",
-      "catalog_digest": "a07813b823707a9420bbc6b55ae0d66cbdfd552b1496d44fa2d052d890a05407",
+      "generation": "26af0c8897ea18aab026795919c0b06ddb6464d24401bf107bfdc9fb0da5e814",
+      "catalog_digest": "26af0c8897ea18aab026795919c0b06ddb6464d24401bf107bfdc9fb0da5e814",
       "tools": [
         {
           "remote": true,
@@ -4764,7 +4776,7 @@
               },
               "runon": {
                 "type": "string",
-                "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build."
+                "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`."
               }
             },
             "required": [
@@ -5779,6 +5791,10 @@
           "name": "bash_watch",
           "schema_digest": "f311ed43521271004ef01a1c1a87c8bb7b0bb38985b3bf02410061681f7dc935",
           "semantics": 2,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
@@ -8343,8 +8359,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "cb104310fbdce1f487616bd86f43f3f665c31f8782d096afbb92a536c571975c",
-      "catalog_digest": "cb104310fbdce1f487616bd86f43f3f665c31f8782d096afbb92a536c571975c",
+      "generation": "0713123f729fc05290f82fe895267d1aa9fe65d5771ca184ad8b66ecb128751d",
+      "catalog_digest": "0713123f729fc05290f82fe895267d1aa9fe65d5771ca184ad8b66ecb128751d",
       "tools": [
         {
           "remote": true,
@@ -9240,6 +9256,10 @@
           "name": "bash_watch",
           "schema_digest": "202941276288174b9bf25cc1d7d47bd05db9a15471e0a26d09a1cc676afb179b",
           "semantics": 1,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
@@ -9427,8 +9447,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "1ee79c0ebbeb396d5d71d8a3172a138dee4efb6bef0cde2d9c46a4b0aa49d94e",
-      "catalog_digest": "1ee79c0ebbeb396d5d71d8a3172a138dee4efb6bef0cde2d9c46a4b0aa49d94e",
+      "generation": "08d333061f2794fda4ed0e18a1cfbcbad8cf33090968e9ed79b876f725093941",
+      "catalog_digest": "08d333061f2794fda4ed0e18a1cfbcbad8cf33090968e9ed79b876f725093941",
       "tools": [
         {
           "remote": true,
@@ -10414,6 +10434,10 @@
           "name": "bash_watch",
           "schema_digest": "202941276288174b9bf25cc1d7d47bd05db9a15471e0a26d09a1cc676afb179b",
           "semantics": 1,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
@@ -10605,8 +10629,8 @@
       "hashline": true
     },
     "reply": {
-      "generation": "c5d8c949ff5c25d83a98c4fef23e8aa2364859519ebe4c2f4d43b29ba1b76711",
-      "catalog_digest": "c5d8c949ff5c25d83a98c4fef23e8aa2364859519ebe4c2f4d43b29ba1b76711",
+      "generation": "316573ae2d1aff7f82961b408e918c9b5b28a1bcbe0b111b90b554da7e3ca14a",
+      "catalog_digest": "316573ae2d1aff7f82961b408e918c9b5b28a1bcbe0b111b90b554da7e3ca14a",
       "tools": [
         {
           "remote": true,
@@ -11537,6 +11561,10 @@
           "name": "bash_watch",
           "schema_digest": "202941276288174b9bf25cc1d7d47bd05db9a15471e0a26d09a1cc676afb179b",
           "semantics": 1,
+          "modes": [
+            "classic",
+            "codemode"
+          ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [

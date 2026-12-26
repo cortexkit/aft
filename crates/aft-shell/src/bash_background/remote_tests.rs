@@ -6050,116 +6050,6 @@ fn runon_cd_snapshot_fixture() -> (tempfile::TempDir, RunRequest) {
     (dir, request)
 }
 
-#[test]
-fn runon_write_shapes_respect_snapshot_membership() {
-    let (_dir, request) = runon_cd_snapshot_fixture();
-    let root = Path::new(&request.workspace_key);
-    fs::write(root.join(".gitignore"), "ignored/\ntracked.rs\n").unwrap();
-    fs::write(root.join("tracked.rs"), "source\n").unwrap();
-    hermetic_git(root, &["add", "-f", "tracked.rs"]);
-    fs::create_dir_all(root.join("sub")).unwrap();
-    fs::write(root.join("sub/file.rs"), "source\n").unwrap();
-    let shapes = [
-        "echo text > PATH",
-        "echo text >> PATH",
-        "echo text &> PATH",
-        "echo text >| PATH",
-        "cat > PATH <<'EOF'\nsource\nEOF",
-        "tee PATH",
-        "tee -a PATH",
-        "sed -i 's/a/b/' PATH",
-        "sed -i '' 's/a/b/' PATH",
-        "perl -i -pe 's/a/b/' PATH",
-        "ruby -i -pe 'gsub(/a/, \"b\")' PATH",
-        "cp input PATH",
-        "mv input PATH",
-        "install input PATH",
-        "ln input PATH",
-        "rm PATH",
-        "rm -rf PATH",
-        "unlink PATH",
-        "truncate -s 0 PATH",
-        "touch PATH",
-        "patch -p0 <<'EOF'\n--- PATH\n+++ PATH\n@@ -1 +1 @@\n-a\n+b\nEOF",
-        "git apply -p0 --unsafe-paths <<'EOF'\n--- PATH\n+++ PATH\n@@ -1 +1 @@\n-a\n+b\nEOF",
-        "git checkout -- PATH",
-        "git restore PATH",
-        "rustfmt PATH",
-        "prettier --write PATH",
-        "biome format --write PATH",
-        "biome check --write PATH",
-        "gofmt -w PATH",
-        "black PATH",
-        "ruff format PATH",
-        "python -c 'open(\"PATH\", \"w\").write(\"source\")'",
-        "python3 -c 'open(\"PATH\", \"a\").write(\"source\")'",
-        "python3 - <<'PY'\nfrom pathlib import Path\nPath(\"PATH\").write_text(\"source\")\nPY",
-        "node -e 'require(\"fs\").writeFileSync(\"PATH\", \"source\")'",
-    ];
-    for shape in shapes {
-        for path in [
-            "tracked.rs",
-            "new.rs",
-            "target/out.rs",
-            "ignored/out.rs",
-            "/tmp/aft-runon-write-proof.rs",
-            "/dev/null",
-            "$FILE",
-        ] {
-            // touch only changes timestamps on an existing file; no source edit
-            // can be lost unless it creates a new snapshot member.
-            let expected = matches!(path, "tracked.rs" | "new.rs")
-                && !(shape == "touch PATH" && path == "tracked.rs");
-            let command = shape.replace("PATH", path);
-            assert_eq!(
-                runon_write_refusal(&command, &request).is_some(),
-                expected,
-                "{command}"
-            );
-        }
-    }
-    assert!(
-        runon_write_refusal("cd sub && sed -i 's/a/b/' file.rs", &request)
-            .unwrap()
-            .contains(&native(Path::new("sub/file.rs")))
-    );
-    assert!(runon_write_refusal("cargo fmt", &request).is_some());
-    assert!(runon_write_refusal("cp $SOURCE tracked.rs", &request).is_some());
-    assert!(runon_write_refusal("cp input $DESTINATION", &request).is_none());
-    assert!(runon_write_refusal("black $UNKNOWN tracked.rs", &request).is_some());
-    assert!(runon_write_refusal(
-        "git apply <<'EOF'\n--- a/tracked.rs\n+++ b/tracked.rs\n@@ -1 +1 @@\n-a\n+b\nEOF",
-        &request
-    )
-    .is_some());
-    for command in [
-        "cargo fmt --check",
-        "cargo fmt -- --check",
-        "ruff format --check tracked.rs",
-        "black --check tracked.rs",
-        "rustfmt --check tracked.rs",
-        "cargo fmt --help",
-        "rustfmt --emit stdout tracked.rs",
-        "black --diff tracked.rs",
-        "black --code 'print(1)'",
-        "ruff format --diff tracked.rs",
-        "cat tracked.rs",
-        "python3 -c 'open(\"tracked.rs\", \"r\").read()'",
-        "python3 -c 'print(\"open(\\\"tracked.rs\\\", \\\"w\\\")\")'",
-        "python3 -c 'open(path, \"w\").write(\"source\")'",
-    ] {
-        assert!(
-            runon_write_refusal(command, &request).is_none(),
-            "{command}"
-        );
-    }
-    let expected = format!("runon refused: this command writes {} (and 1 more), and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely. For files the job needs only while it runs, use a temporary folder ($TMPDIR) instead.", root.join("tracked.rs").display());
-    assert_eq!(
-        runon_write_refusal("tee tracked.rs new.rs", &request).unwrap(),
-        expected
-    );
-}
-
 include!("remote_write_guard_tests.rs");
 
 #[test]
@@ -7941,6 +7831,9 @@ mod scope_tests;
 
 #[path = "remote_tests/copy_warning.rs"]
 mod copy_warning;
+
+#[path = "remote_tests/stopped_returns.rs"]
+mod stopped_returns;
 
 #[path = "remote_tests/output_pace.rs"]
 mod output_pace;

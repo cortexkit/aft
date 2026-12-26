@@ -181,3 +181,27 @@ fn bash_watch_cancel_stops_waiting_but_leaves_silent_child_running() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// AFT restarts while the watch waits: the command goes on, so the reply is
+/// the one of a wait that ended, not an error.
+#[test]
+fn bash_watch_interrupted_by_a_restart_says_still_running() {
+    let mut h = QuietWatch::start(Duration::from_secs(20));
+    h.tick(30_000);
+    h.token.request_cancel();
+    let mut shutdown = h
+        .pending
+        .on_shutdown
+        .take()
+        .expect("a watch answers a restart");
+    let response = shutdown(&h.ctx);
+    assert!(response.success, "{response:?}");
+    assert_eq!(response.data["status"], "running", "{response:?}");
+    assert_eq!(response.data["waited"]["reason"], "timeout", "{response:?}");
+    let text = response.data["output"].as_str().unwrap();
+    assert!(text.contains("Still running after"), "{text}");
+    assert!(
+        text.contains("Call bash_watch again to keep waiting"),
+        "{text}"
+    );
+}

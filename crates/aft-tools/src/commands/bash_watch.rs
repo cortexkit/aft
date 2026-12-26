@@ -635,6 +635,27 @@ pub fn handle_deferred_yieldable(
             .with_observation_only(observation_only)
     });
     let capture = crate::capture::current();
+    let mut interrupted = RestartedWatch {
+        capture: capture.clone(),
+        pattern: params.pattern.clone(),
+        job: WatchJob {
+            registry: registry.clone(),
+            task_id: task_id.clone(),
+            session: session.clone(),
+            pattern: None,
+            limit_ms,
+            worker,
+            hints,
+            worker_limit_ms,
+            primary_cap_ms,
+            budget,
+            observation_only,
+            storage_dir: storage_dir.clone(),
+            project_root: project_root.clone(),
+            yield_signal: None,
+        },
+    };
+    let interrupted_id = id.clone();
     if let Err(error) = crate::bash_background::worker_thread::spawn(
         crate::bash_background::worker_thread::Worker::Watch,
         move || {
@@ -837,7 +858,46 @@ pub fn handle_deferred_yieldable(
                 Err(mpsc::TryRecvError::Empty) => None,
             }
         },
-    ).with_cancellation(cancellation))
+    )
+    .with_cancellation(cancellation)
+    .with_shutdown(Box::new(move |_| interrupted.reply(&interrupted_id))))
+}
+
+/// Answers a watch that AFT must end because it restarts. The command itself
+/// goes on, so the reply is the one of a wait that reached its limit.
+struct RestartedWatch {
+    capture: Option<crate::capture::Slot>,
+    /// Compiled only when the watch is really interrupted.
+    pattern: Option<Value>,
+    job: WatchJob,
+}
+
+impl RestartedWatch {
+    fn reply(&mut self, id: &str) -> Response {
+        self.job.pattern = parse_pattern(self.pattern.as_ref()).ok().flatten();
+        let Some(mut snapshot) = self.job.observed_status(PREVIEW_BYTES) else {
+            // The saved record is not loaded yet, so nothing is known about the
+            // command. The restarted AFT can answer the same call.
+            return Response::error_with_data(
+                id,
+                "module_reloading",
+                "bash_watch was not completed because AFT is restarting; retry the call",
+                json!({ "retryable": true }),
+            );
+        };
+        // A finished command whose output was still being searched keeps the
+        // reply that says the search is incomplete.
+        let reason = if snapshot.info.status.is_terminal() && self.job.pattern.is_none() {
+            WaitReason::Exited
+        } else {
+            WaitReason::Timeout
+        };
+        let mut waited = self.job.waited_so_far(reason);
+        if let Some(slot) = &self.capture {
+            capture::store(slot, &mut snapshot, &mut waited);
+        }
+        self.job.reply(id, snapshot, &waited)
+    }
 }
 
 struct WatchJob {
@@ -876,6 +936,23 @@ impl WatchJob {
         }
     }
 
+    /// A wait that ends now for `reason`, without a match.
+    fn waited_so_far(&self, reason: WaitReason) -> Waited {
+        let started = self.budget.received_at;
+        let deadline = self
+            .budget
+            .cap(started + Duration::from_millis(self.limit_ms));
+        Waited {
+            reason,
+            elapsed_ms: self.budget.elapsed().as_millis() as u64,
+            limit_ms: deadline.saturating_duration_since(started).as_millis() as u64,
+            matched: None,
+            masked_match: None,
+            scan_incomplete: false,
+            output_skipped: false,
+        }
+    }
+
     #[cfg(test)]
     fn wait(&self, cancellation: &crate::executor::JobCancellation) -> Option<Waited> {
         self.wait_with_timing(cancellation, &mut WatchReplyTiming::default(), false)
@@ -905,13 +982,8 @@ impl WatchJob {
         // to their end.
         let mut scanned: Option<WaitCaptureStamp> = None;
         let waited = |reason, matched| Waited {
-            reason,
-            elapsed_ms: self.budget.elapsed().as_millis() as u64,
-            limit_ms: deadline.saturating_duration_since(started).as_millis() as u64,
             matched,
-            masked_match: None,
-            scan_incomplete: false,
-            output_skipped: false,
+            ..self.waited_so_far(reason)
         };
         loop {
             if self

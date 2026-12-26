@@ -364,6 +364,9 @@ pub(crate) struct HeadSettings {
     /// catalog, so that no runner saves a file for a caller whose `read`,
     /// `grep` and `bash` would refuse to open it.
     pub(crate) saved_outputs: bool,
+    /// Whether the catalog is for a code program. A head's program is offered
+    /// `bash_watch` like a runner head, although its request names no model.
+    pub(crate) program: bool,
 }
 
 impl HeadSettings {
@@ -375,6 +378,7 @@ impl HeadSettings {
             local_secrets: crate::local_secret::setting::enabled(config),
             escape_sandbox: false,
             saved_outputs: true,
+            program: false,
         }
     }
 }
@@ -660,10 +664,10 @@ fn catalog_entry(
     let digest = schema_digest(&schema).expect("embedded schema has a structural digest");
     let mut entry =
         CatalogTool::new(name, digest, semantics, schema).with_version(versions::version(name));
-    let mut modes = vec![cortexkit_role_tool_provider::CallMode::Classic];
-    if name != "bash_watch" {
-        modes.push(cortexkit_role_tool_provider::CallMode::Codemode);
-    }
+    let mut modes = vec![
+        cortexkit_role_tool_provider::CallMode::Classic,
+        cortexkit_role_tool_provider::CallMode::Codemode,
+    ];
     if matches!(
         name,
         "read" | "grep" | "glob" | "search" | "outline" | "zoom" | "callgraph"
@@ -803,6 +807,7 @@ impl HeadSettings {
         local_secrets: false,
         escape_sandbox: false,
         saved_outputs: true,
+        program: false,
     };
 }
 
@@ -1471,7 +1476,7 @@ fn render_catalog_answer(
     }
     // Only model-aware heads follow OpenCode's shell and edit settings.
     let runner_head = model.filter(|_| preset == CatalogPreset::Head);
-    if runner_head.is_some() {
+    if runner_head.is_some() || (options.head.program && preset == CatalogPreset::Head) {
         // As in the worker preset, `bash_watch` waits on the task ids `bash`
         // hands back, so it sits beside `bash_status` and is served only where
         // its own disable key and `bash` both leave it reachable.
@@ -4942,7 +4947,11 @@ mod tests {
                 check_modes(&tool).unwrap();
                 assert!(serves_call_mode(&tool, &CallMode::Classic));
                 if tool.name == "bash_watch" {
-                    assert_eq!(tool.modes, Some(vec![CallMode::Classic]));
+                    // The head list above has no `bash_watch` to compare with.
+                    assert_eq!(
+                        tool.modes,
+                        Some(vec![CallMode::Classic, CallMode::Codemode])
+                    );
                 } else {
                     assert_eq!(
                         tool.modes,
@@ -6086,6 +6095,7 @@ mod tests {
             local_secrets: flag("local_secrets", defaults.local_secrets),
             escape_sandbox: flag("escape_sandbox", defaults.escape_sandbox),
             saved_outputs: flag("saved_outputs", defaults.saved_outputs),
+            program: flag("program", defaults.program),
         }
     }
 
