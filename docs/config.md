@@ -1357,8 +1357,21 @@ nested workspace's `.venv` or `venv`, then its `node_modules/.bin`, the configur
 which binaries happen to be installed.
 For Pyright, AFT also returns the selected virtualenv interpreter through Pyright's
 `workspace/configuration` request so imports resolve against that environment.
-Project-local language-server binaries and the interpreter selected for Pyright can execute with
-the user's privileges; enable LSPs only for projects and virtual environments you trust.
+
+**Whose rights a server has:** a server runs code from the project, so it gets the rights of the
+session that caused its start.
+
+- For your own agent sessions, project-local server binaries and the interpreter selected for
+  Pyright run with your rights. Enable language servers only for projects and virtual environments
+  you trust.
+- For a worker, a server on macOS and Linux runs inside the worker's
+  [command sandbox](#native-command-sandbox), at the level of the worker's shell. If it can't start
+  there, `inspect` names it as a gap. At the level `off` it runs with your rights.
+- On Windows, a worker's server runs outside the sandbox. AFT then doesn't start a program that lies
+  inside the worker's checkout. A server can still load plugins from the project by itself on
+  Windows, and these run with your rights.
+- Connected apps and other computers never start a server. `inspect` gives them the results that are
+  already there, and names the rest as a gap.
 
 **Registering a custom server:** add it under `lsp.servers` in your config. The example
 configuration above shows registering `tinymist` for Typst files. Required fields per server:

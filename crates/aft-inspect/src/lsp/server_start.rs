@@ -175,14 +175,47 @@ pub fn lies_in(path: &Path, folder: &Path) -> bool {
 /// Why a program inside the worker's checkout was not used.
 pub(crate) fn program_in_checkout_reason(name: &str, path: &Path) -> String {
     format!(
-        "AFT didn't start {name} for this worker, because the only one it found is inside the checkout: {}",
+        "AFT didn't start {name} for this worker, {CHECKOUT_REASON}{}",
         path.display()
     )
 }
 
+const SANDBOX_REASON: &str = "inside the worker's sandbox: ";
+const CHECKOUT_REASON: &str = "because the only one it found is inside the checkout: ";
+
 /// Why a server could not start under the worker's sandbox.
 pub(crate) fn sandbox_reason(name: &str, cause: &str) -> String {
-    format!("AFT couldn't start {name} inside the worker's sandbox: {cause}")
+    format!("AFT couldn't start {name} {SANDBOX_REASON}{cause}")
+}
+
+/// A gap that comes from the caller's rights, in the words of `inspect`'s text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RightsGap {
+    pub text: &'static str,
+    /// Whether the same call can succeed later.
+    pub retryable: bool,
+}
+
+/// Recognize the reason of a start that the caller's rights prevented.
+pub fn rights_gap(reason: &str) -> Option<RightsGap> {
+    let (text, retryable) = if reason.contains(NOT_FOR_THIS_CALLER_REASON) {
+        (NOT_FOR_THIS_CALLER_REASON, false)
+    } else if reason.contains(UNKNOWN_CALLER_REASON) {
+        (UNKNOWN_CALLER_REASON, false)
+    } else if reason.contains(CHECKOUT_REASON) {
+        (
+            "the only checker found is inside the checkout, and AFT doesn't run it from there for a worker",
+            false,
+        )
+    } else if reason.contains(SANDBOX_REASON) {
+        (
+            "the checker couldn't start inside the worker's sandbox",
+            true,
+        )
+    } else {
+        return None;
+    };
+    Some(RightsGap { text, retryable })
 }
 
 #[cfg(test)]

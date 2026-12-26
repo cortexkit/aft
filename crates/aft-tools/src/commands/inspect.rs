@@ -2548,7 +2548,8 @@ fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncomple
                         | crate::inspect::diagnostics_category::EXCLUDED_BY_TSCONFIG_REASON_CODE
                         | OUTSIDE_PROJECT_REASON_CODE
                 )
-            );
+            ) && crate::lsp::server_start::rights_gap(reason)
+                .is_none_or(|gap| gap.retryable);
             let files = if uncovered {
                 1
             } else {

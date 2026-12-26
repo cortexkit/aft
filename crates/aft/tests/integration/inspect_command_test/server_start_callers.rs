@@ -23,6 +23,8 @@ fn inspect_for_a_connected_app_names_the_gap_and_leaves_servers_alone() {
     };
     let names_the_gap = |response: &Value| {
         assert_eq!(response["complete"], false, "{response:#}");
+        let reason = response["partial_reason"].as_str().unwrap();
+        assert!(!reason.contains("retry"), "a retry can't help: {reason}");
         assert!(
             response["text"]
                 .as_str()
@@ -216,7 +218,18 @@ mod sandboxed {
         assert!(
             response["gaps"]
                 .to_string()
-                .contains("yaml-language-server"),
+                .contains("couldn't start yaml-language-server inside the worker's sandbox"),
+            "{response:#}"
+        );
+        // The program ran as far as the launcher, so nothing else stopped it.
+        assert!(
+            response["gaps"].to_string().contains("exit status: 1"),
+            "{response:#}"
+        );
+        assert!(
+            response["text"].as_str().is_some_and(
+                |text| text.contains("the checker couldn't start inside the worker's sandbox")
+            ),
             "{response:#}"
         );
         assert!(

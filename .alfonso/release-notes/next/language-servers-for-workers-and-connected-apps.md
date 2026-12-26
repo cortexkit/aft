@@ -1,0 +1,1 @@
+- On macOS and Linux, a language server that a worker starts now runs inside the worker's sandbox. Apps connected with MCP Gateway no longer start language servers; `inspect` tells them which results are missing.

@@ -7329,7 +7329,11 @@ impl PreparedSpawn {
                         })
                 })
             } else {
-                LspError::ServerNotReady(reason)
+                confined_start::Confined::not_ready(
+                    self.confined.as_ref(),
+                    &self.binary_name,
+                    reason,
+                )
             };
             let durability = if status.is_none() && matches!(err, LspError::Timeout(_)) {
                 if client.stop_after_initialize_timeout() {

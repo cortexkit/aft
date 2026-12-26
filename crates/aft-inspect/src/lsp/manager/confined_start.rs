@@ -109,6 +109,15 @@ impl Confined {
         }
     }
 
+    /// The error of a server that ended or gave no answer during its start.
+    /// Under a sandbox, the sandbox may be the cause, so the reason names it.
+    pub(super) fn not_ready(confined: Option<&Self>, name: &str, reason: String) -> LspError {
+        LspError::ServerNotReady(match confined {
+            Some(confined) if confined.excluded.is_none() => sandbox_reason(name, &reason),
+            _ => reason,
+        })
+    }
+
     /// Put the server into the sandbox. An error stops the start; there is no
     /// way back to an ordinary process.
     pub(super) fn confinement(

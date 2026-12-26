@@ -15,7 +15,9 @@ use aft_base::process_identity::ProcessLiveness;
 
 const DOMAIN: &str = "language-servers";
 const PREFIX: &str = "server-";
-const OWNER: &str = ".aft-owner.json";
+/// Not `.aft-owner.json`: `private_storage` takes that name for the mark of a
+/// cache namespace, and refuses to create folders below one it doesn't know.
+const OWNER: &str = ".aft-server-owner.json";
 
 /// One program that AFT runs for a worker's language server.
 pub struct ServerProgram<'a> {
