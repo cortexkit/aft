@@ -96,6 +96,7 @@ impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAdvertised(op) => write!(f, "daemon does not advertise {op}"),
+            Self::Refused { code, message, .. } if message.is_empty() => f.write_str(code),
             Self::Refused { code, message, .. } => write!(f, "{code}: {message}"),
             Self::Timeout => f.write_str("timed out"),
             Self::ConnectionClosed => f.write_str("daemon connection closed"),
@@ -298,6 +299,7 @@ pub struct DaemonControl {
     pub(super) writer: WriterSender,
     pub metrics: Arc<DispatchPathMetrics>,
     pub(super) speech: std::sync::OnceLock<super::speech_startup::Readiness>,
+    pub(super) approval_line: super::settings::ApprovalLine,
     negotiated_ver: u8,
     advertised_ops: Vec<String>,
     /// The provider roles from the HELLO manifest. `catalog.update` replaces
@@ -407,6 +409,7 @@ impl DaemonControl {
             writer,
             metrics,
             speech: std::sync::OnceLock::new(),
+            approval_line: Default::default(),
             negotiated_ver,
             advertised_ops,
             provides: parking_lot::RwLock::new(provides),
@@ -440,8 +443,8 @@ impl DaemonControl {
             let error: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body)
                 .map_err(|_| ControlError::Decode("settings refusal".into()))?;
             return Err(ControlError::Refused {
+                message: super::settings::refused_setting(&error).unwrap_or_default(),
                 code: error.code,
-                message: String::new(),
                 detail: error.detail,
             });
         }

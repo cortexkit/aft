@@ -18,7 +18,7 @@ mod review;
 mod startup;
 #[cfg(test)]
 mod tests;
-pub(super) use approval::ApprovalWatch;
+pub(super) use approval::{ApprovalLine, ApprovalWatch};
 pub(super) use edit_notes::{record as record_settings_edits, EditNotes};
 pub(super) use projects::{BindWaits, Project, ProjectBind};
 pub(super) type BindSettings<'a> = (&'a Session, Option<ProjectBind>);
@@ -99,6 +99,18 @@ fn request_failure(error: readiness::ControlError) -> &'static str {
         }
         _ => "settings_request_failed",
     }
+}
+
+/// The setting that a refusal is about, as a pointer into the file. The service
+/// names it in the detail, or as its whole message after AFT's name. AFT drops
+/// any other message, because it could quote a value and end up in the log.
+pub(super) fn refused_setting(refusal: &ErrorBody) -> Option<String> {
+    let detail = refusal.detail.as_ref();
+    detail
+        .and_then(|detail| detail.get("pointer")?.as_str())
+        .or_else(|| refusal.message.strip_prefix("aft: "))
+        .filter(|pointer| pointer.starts_with('/') && !pointer.contains(char::is_whitespace))
+        .map(str::to_owned)
 }
 
 async fn request_reply<T: serde::Serialize, R: serde::de::DeserializeOwned>(

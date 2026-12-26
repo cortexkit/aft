@@ -1,0 +1,2 @@
+- **One wrong entry in `aft.jsonc` no longer makes Code Tools ignore the whole file.** With settings protection off, it renames old setting names and leaves out only what's wrong.
+- **Code Tools notices when settings protection is turned on or off.** While it's on, a change to a settings file that waits for your approval needs no extra permission.
