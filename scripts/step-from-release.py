@@ -39,7 +39,7 @@ class Checks:
 
     def equal(self, name, expected, actual):
         if expected != actual:
-            raise Failed(f"{self.phase}: {name}: expected {expected!r}; got {actual!r}")
+            raise Failed(f"{name}: expected {expected!r}; got {actual!r}")
         self.passed += 1
         print(f"PASS {self.phase}: {name}", flush=True)
 
@@ -53,6 +53,10 @@ def isolated_environment(root: Path) -> dict[str, str]:
     if os.name != "nt":
         import pwd
         real.add(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
+        # AFT omits undo backups for projects under the platform's system temp roots.
+        for temporary in ("/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders"):
+            if root.is_relative_to(Path(temporary).resolve()):
+                raise ValueError(f"work folder is under system temp ({temporary}); AFT would not keep undo backups")
     # Also protect the conventional locations when no override is set in the parent.
     real.update(real_home / sub for sub in (".config", ".local/share", ".local/state", ".cache", "AppData"))
     if any(path == root or path.is_relative_to(root) for path in real):
@@ -177,14 +181,16 @@ def prepare(root: Path, env: dict):
         "indexes": {"semantic": False, "trigram": True, "callgraph": True},
         "file_access": {"outside_project": "ask"},
         "format_on_edit": False,
-        "validate_on_edit": "syntax",
+        "validate_on_edit": "full",
     })
     git_root, linked, plain = (root / name for name in ("git", "linked", "plain"))
     git_root.mkdir()
     plain.mkdir()
 
     def git(*args):
-        subprocess.run(["git", *args], cwd=git_root, env=env, check=True, capture_output=True, timeout=20)
+        result = subprocess.run(["git", *args], cwd=git_root, env=env, capture_output=True, text=True, timeout=20)
+        if result.returncode:
+            raise Failed(f"git {args}: expected exit 0; got {result.returncode}: {result.stderr}")
 
     git("init", "-q")
     (git_root / "sample.py").write_bytes(SOURCE.encode())
@@ -193,7 +199,7 @@ def prepare(root: Path, env: dict):
     git("worktree", "add", "-qb", "linked-fixture", str(linked))
     (plain / "sample.py").write_bytes(SOURCE.encode())
     for path in (git_root, linked, plain):
-        jsonc(path / ".cortexkit/aft.jsonc", "Project-level editing preferences.", {"validate_on_edit": "off"})
+        jsonc(path / ".cortexkit/aft.jsonc", "Project-level editing preferences.", {"validate_on_edit": "syntax"})
     (git_root / "denied").mkdir()
     (git_root / "denied/private.txt").write_bytes(b"not visible to AFT\n")
     return user, (git_root, linked, plain)
@@ -212,7 +218,7 @@ def configure(aft: Program, project: Path, user: Path, session: str):
     # features, not just the keys we set; runtime counters, versions, index-build
     # progress and the number of detected LSP servers are not settings.
     features = status["features"]
-    for key, expected in {"format_on_edit": False, "validate_on_edit": "off", "semantic_search": False,
+    for key, expected in {"format_on_edit": False, "validate_on_edit": "syntax", "semantic_search": False,
                           "search_index": True, "callgraph_store": True, "backup": True}.items():
         aft.checks.equal(f"{session} effective {key}", expected, features.get(key))
     return features
@@ -375,7 +381,10 @@ def check_tasks(aft, project, session, tasks):
     actual = status.get("status")
     if actual == "running":
         # A stale PID or a record stuck on Running cannot acknowledge this file.
-        write(aft, session, project / "finish-running", "finish\n")
+        # Use another session so the marker does not become the next undo step.
+        control = "step-task-control"
+        aft.ok(control, "configure", control, harness="opencode", project_root=str(project))
+        write(aft, control, project / "finish-running", "finish\n")
         wait_reply(aft, "bash_status", session, "reattached process acknowledges and finishes",
                    lambda r: r.get("status") == "completed" and r.get("exit_code") == 0
                    and "finished-on-request" in task_output(r), params={"task_id": running})
@@ -469,16 +478,18 @@ def rehearse(old: Path, new: Path, root: Path, checks: Checks):
     with Program(new, root, env, checks) as aft:
         version = aft.ok("new program", "version")["version"]
         print(f"INFO B-new: AFT {version}", flush=True)
+        checks.equal(f"{main_session} effective settings reported in status", old_features[main_session],
+                     configure(aft, projects[0], user, main_session))
+        # Inspect the interrupted process as soon as its project is bound.
+        check_tasks(aft, projects[0], main_session, tasks)
         for project in projects:
             for cohort in ("forward", "rollback"):
                 session = f"step-{project.name}-{cohort}"
-                checks.equal(f"{session} effective settings reported in status", old_features[session],
-                             configure(aft, project, user, session))
+                if session != main_session:
+                    checks.equal(f"{session} effective settings reported in status", old_features[session],
+                                 configure(aft, project, user, session))
                 checks.equal(f"{session} retains every undo entry and checkpoint", old_entries[session],
                              inventory(aft, project / cohort, session, case))
-        # Inspect the interrupted process as early as possible, before running
-        # the queries or consuming any of the user's undo entries.
-        check_tasks(aft, projects[0], main_session, tasks)
         check_read_deny(aft, projects[0], main_session)
         greeting = "Write-Output $env:FIXTURE_GREETING" if os.name == "nt" else 'printf "%s\\n" "$FIXTURE_GREETING"'
         task = launch(aft, main_session, "new command with old settings", greeting, 15000)

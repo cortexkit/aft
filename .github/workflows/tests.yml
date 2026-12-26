@@ -470,6 +470,14 @@ jobs:
         run: cargo build --features wasm-grammars --profile ci-storm --locked -p agent-file-tools --bin aft
       - name: Verify search-quality executable can self-report
         run: target/ci-storm/aft --version
+      - uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: search-quality-aft-${{ github.sha }}
+          path: target/ci-storm/aft
+          if-no-files-found: error
+          retention-days: 1
+      # Upload first so a compatibility failure does not make the search gate
+      # rebuild an executable that this job already built.
       - name: Check standalone upgrade from the previous public release
         if: github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         id: step-from-release
@@ -481,12 +489,6 @@ jobs:
         env:
           OLD_PROGRAM: ${{ steps.step-from-release.outputs.program }}
         run: python3 scripts/step-from-release.py "$OLD_PROGRAM" target/ci-storm/aft target/step-from-public-release
-      - uses: ./.github/actions/upload-artifact-retry
-        with:
-          name: search-quality-aft-${{ github.sha }}
-          path: target/ci-storm/aft
-          if-no-files-found: error
-          retention-days: 1
 
   search-quality-gate:
     name: search-quality-gate
