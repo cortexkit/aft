@@ -1504,7 +1504,7 @@ mod network_share;
 mod own_scratch;
 mod path_access;
 use path_access::resolve_with_existing_ancestors;
-pub use path_access::OpenSavedOutput;
+pub use path_access::{EscapeCardCover, OpenSavedOutput};
 #[doc(hidden)]
 pub mod path_approval;
 use path_approval::ReadAsk;

@@ -5,6 +5,7 @@ pub mod directory_scope;
 pub use directory_scope::directory_scope;
 pub mod environment;
 pub mod project_controls;
+mod relative_tail;
 
 use aft_base::cortexkit_data::{self, AgentWorkspace, Floor as DataFloor};
 

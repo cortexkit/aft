@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::bash_permissions::scan::ScanShell;
-use crate::context::AppContext;
+use crate::context::{AppContext, EscapeCardCover};
 #[cfg(all(unix, test))]
 use crate::protocol::ERROR_PERMISSION_REQUIRED;
 use crate::protocol::{RawRequest, Response};
@@ -726,7 +726,9 @@ fn handle_with_preflight(
         };
         let no_responder = crate::bash_permissions::no_shell_permission_responder();
         // Targets outside the project whose question the escape card answers.
-        let mut card_outside = Vec::new();
+        let mut card_cover = EscapeCardCover::default();
+        #[cfg(unix)]
+        let mut needs_card = false;
         if params.escape_sandbox.is_some() && (no_responder || host_grant_id.is_none()) {
             let check_arguments = host_grant_id.is_none() && !req.worker_session();
             let scanner_required = no_responder
@@ -793,22 +795,29 @@ fn handle_with_preflight(
             {
                 return response;
             }
+            // The folder of such an argument may be outside the project.
+            let unplaced = check_arguments && arguments.unplaced_relative;
+            let mut written = Vec::new();
             if check_arguments {
-                if let Err(response) = run_once_check::check_written(
+                #[cfg(unix)]
+                {
+                    needs_card = run_once_check::needs_card(
+                        &params.command,
+                        &request_env,
+                        arguments.unplaced_relative,
+                    );
+                }
+                written = match run_once_check::check_written(
                     ctx,
                     &req.id,
                     &params.command,
                     &request_env,
                     &[analysis_workdir, cwd.as_path()],
-                    arguments.written,
+                    arguments,
                 ) {
-                    return response;
-                }
-                if let Err(response) =
-                    run_once_check::refuse_unplaced(&req.id, arguments.unplaced_relative)
-                {
-                    return response;
-                }
+                    Ok(written) => written,
+                    Err(response) => return response,
+                };
             }
             if let Err(response) =
                 ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
@@ -816,17 +825,19 @@ fn handle_with_preflight(
                 return response;
             }
             if no_responder {
-                card_outside = match retain_escape_safety_asks(
+                card_cover = match retain_escape_safety_asks(
                     ctx,
                     &req.id,
                     host_grant_id.map(String::as_str),
                     &mut asks,
                     &scanned.borrow(),
+                    &written,
                 ) {
-                    Ok(targets) => targets,
+                    Ok(cover) => cover,
                     Err(response) => return response,
                 };
             }
+            card_cover.unread |= unplaced;
             if (no_responder && !asks.is_empty())
                 || !permissions_granted_cover(&asks, &params.permissions_granted)
             {
@@ -911,8 +922,9 @@ fn handle_with_preflight(
                 session: req.session(),
             };
             // Allowing a program for the project never approved other folders,
-            // so a command that names one always gets the card.
-            let matched = if card_outside.is_empty() {
+            // so a command that names one always gets the card. So does one
+            // with a part that only the person can judge.
+            let matched = if card_cover.outside.is_empty() && !card_cover.unread && !needs_card {
                 escape.mint_match(&prepared, &req.id, &params)
             } else {
                 Ok(None)
@@ -934,7 +946,7 @@ fn handle_with_preflight(
                     list_scanner_checked = true;
                 }
                 Ok(None) => {
-                    return escape.file_card(&req.id, &params, prepared, card_outside);
+                    return escape.file_card(&req.id, &params, prepared, card_cover);
                 }
                 Err(response) => return response,
             }
@@ -986,7 +998,7 @@ fn handle_with_preflight(
                     .clone()
                     .expect("Windows escape reason"),
             };
-            return escape_card_required(ctx, &req.id, plan, card_outside);
+            return escape_card_required(ctx, &req.id, plan, card_cover);
         }
     }
     if host_requested && host_escalation.is_none() {
@@ -1064,6 +1076,7 @@ fn handle_with_preflight(
             Some(&escalation.grant_id),
             &mut permission_asks,
             &escape_targets,
+            &[],
         ) {
             return response;
         }
@@ -1586,16 +1599,16 @@ fn scanner_permission_asks(
 /// questions. The server scans every escape requested by a top-level agent to
 /// apply host allow/ask/deny rules. The scanner emits a plain Bash pattern ask
 /// for any command, but the person's escape card approves the exact command,
-/// so drop those plain patterns unless `bash_permissions` is configured. Keep
-/// every other kind of ask, and Bash asks that carry a reason, cannot be read,
-/// have no reusable pattern, or name a target path.
+/// so drop those plain patterns unless `bash_permissions` is configured.
 ///
-/// Questions about folders outside the project are dropped too when the card
-/// can stand for them, and their targets returned. `grant_id` names the
+/// Questions about folders outside the project and about a command that AFT
+/// can't read are dropped too when the card can stand for them (see
+/// `take_outside_asks_for_escape_card`), and what the card then covers is
+/// returned. `grant_id` names the
 /// approval of a rerun: its card stands only for the targets found when it
 /// was filed, so a new one keeps its question. Only a new plain name that a
 /// wildcard matches in the same folder is no surprise. `other` holds what the
-/// scan found beside its asks.
+/// scan found beside its asks, `written` the paths found in the text.
 #[cfg(any(unix, windows))]
 fn retain_escape_safety_asks(
     ctx: &AppContext,
@@ -1603,12 +1616,15 @@ fn retain_escape_safety_asks(
     grant_id: Option<&str>,
     asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
     other: &crate::bash_permissions::scan::EscapeTargets,
-) -> Result<Vec<crate::access_policy::AccessGrant>, Response> {
+    written: &[crate::access_policy::AccessGrant],
+) -> Result<EscapeCardCover, Response> {
     use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
     use aft_engine::sandbox_spawn::sandbox_escape::outside_targets_covered;
 
     let mut remaining = asks.clone();
-    let mut outside = ctx.take_outside_asks_for_escape_card(req_id, &mut remaining, other)?;
+    let mut cover =
+        ctx.take_outside_asks_for_escape_card(req_id, &mut remaining, other, written)?;
+    let outside = &mut cover.outside;
     // The folders of matched names, each as itself and not with its contents.
     let matched: std::collections::HashSet<_> = other.matched.iter().collect();
     let mut folders: Vec<AccessGrant> = Vec::new();
@@ -1629,13 +1645,13 @@ fn retain_escape_safety_asks(
         folder.is_none() || grant_id.is_none()
     });
     outside.append(&mut folders);
-    if grant_id.is_none_or(|id| outside_targets_covered(ctx, id, &outside)) {
+    if grant_id.is_none_or(|id| outside_targets_covered(ctx, id, &cover.outside, cover.unread)) {
         *asks = remaining;
     } else {
-        outside.clear();
+        cover = EscapeCardCover::default();
     }
     if ctx.config().bash_permissions {
-        return Ok(outside);
+        return Ok(cover);
     }
     asks.retain(|ask| {
         ask.kind != crate::bash_permissions::PermissionKind::Bash
@@ -1644,23 +1660,23 @@ fn retain_escape_safety_asks(
             || ask.always.is_empty()
             || !ask.targets.is_empty()
     });
-    Ok(outside)
+    Ok(cover)
 }
 
-/// The reply that asks for the escape card. `outside` holds the targets
-/// outside the project that the card stands for.
+/// The reply that asks for the escape card. `cover` tells what the card stands
+/// for beside the command.
 #[cfg(any(unix, windows))]
 fn escape_card_required(
     ctx: &AppContext,
     req_id: &str,
     plan: aft_engine::sandbox_spawn::sandbox_escape::EscapePlan,
-    outside: Vec<crate::access_policy::AccessGrant>,
+    cover: EscapeCardCover,
 ) -> Response {
     use aft_engine::sandbox_spawn::sandbox_escape;
 
-    let covers_outside = !outside.is_empty();
+    let covers_outside = cover.unread || !cover.outside.is_empty();
     if covers_outside {
-        sandbox_escape::cover_outside_targets(ctx, &plan.grant_id, outside);
+        sandbox_escape::cover_outside_targets(ctx, &plan.grant_id, cover.outside, cover.unread);
     }
     let mut response = Response::error_with_data(
         req_id,
