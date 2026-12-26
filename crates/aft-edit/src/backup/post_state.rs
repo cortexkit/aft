@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::ThreadId;
 
-use super::{latency, BackupEntry, BackupEntryKind, BackupStore, DbMirrorPlan, PathFingerprint};
+use super::{
+    latency, BackupEntry, BackupEntryKind, BackupStore, DbMirrorPlan, ExternalChangeSaver,
+    PathFingerprint, RestoredLatest,
+};
 use crate::durability::{atomic_write, AtomicWriteDurability};
 use crate::error::AftError;
 
@@ -18,6 +21,37 @@ pub fn external_change_warning(checkpoint: &str) -> String {
          ({} restore name={checkpoint}) before undoing.",
         aft_base::host_tool_names::reply_tool_name("aft_safety")
     )
+}
+
+/// A step that left a file behind should not quietly recreate its old name.
+/// AFT's own deletions and moves record absence instead.
+pub(super) fn missing_undo_path_warning(
+    path: &Path,
+    entry: &BackupEntry,
+) -> Result<Option<String>, AftError> {
+    let is_missing = |path: &Path| {
+        path.symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if matches!(
+        entry.kind,
+        BackupEntryKind::Directory | BackupEntryKind::Tombstone
+    ) || !matches!(
+        entry.post_state,
+        Some(PathFingerprint::Content(_) | PathFingerprint::Symlink(_))
+    ) || !is_missing(path)
+    {
+        return Ok(None);
+    }
+    if path.parent().is_some_and(is_missing) {
+        return Err(AftError::UndoMissingFolder {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(Some(format!(
+        "{} didn't exist any more; undo created it again. If it was renamed, the renamed file still has the newer content.",
+        path.display()
+    )))
 }
 
 #[cfg(test)]
@@ -153,6 +187,62 @@ impl Left {
 }
 
 impl BackupStore {
+    /// Undo the newest backup of `path`. Content the file gained outside AFT
+    /// since AFT last wrote it is first handed to `save_external` (a
+    /// checkpoint), so the restore never destroys it, and it does not become
+    /// an undo step: repeated undo keeps walking back through AFT's history.
+    pub(super) fn restore_top_preserving_external_change(
+        &mut self,
+        session: &str,
+        key: &Path,
+        path: &Path,
+        save_external: &mut ExternalChangeSaver<'_>,
+    ) -> Result<RestoredLatest, AftError> {
+        let top = self
+            .entries
+            .get(session)
+            .and_then(|files| files.get(key))
+            .and_then(|stack| stack.last())
+            .cloned()
+            .ok_or_else(|| AftError::NoUndoHistory {
+                path: path.display().to_string(),
+            })?;
+
+        if let Some(guard) = &top.imported_guard {
+            guard.check(path, self.portable_registry.as_deref())?;
+        }
+        let warning = missing_undo_path_warning(path, &top)?;
+        let checkpoint = if self.needs_capture_before_undo(session, &top, path, &[]) {
+            self.ensure_preservable(path)?;
+            Some(save_external(&[key.to_path_buf()])?)
+        } else {
+            None
+        };
+
+        let (entry, _) = self
+            .do_restore_locked(session, key, path)
+            .map_err(|error| match (&checkpoint, error) {
+                (Some(name), AftError::IoError { path, message }) => AftError::IoError {
+                    path,
+                    message: format!(
+                        "{message}; the content found at the path was saved as checkpoint '{name}'"
+                    ),
+                },
+                (_, error) => error,
+            })?;
+        if let Some(name) = &checkpoint {
+            self.mark_external_change_checkpoint_locked(session, key, name)?;
+        }
+        Ok(RestoredLatest {
+            warning: checkpoint
+                .as_deref()
+                .map(external_change_warning)
+                .or(warning),
+            entry,
+            external_change_checkpoint: checkpoint,
+        })
+    }
+
     /// True when undoing `top` would overwrite or delete content that is
     /// neither what AFT left at the path nor what the undo puts back, or the
     /// only copy of a file that AFT moved there. An entry

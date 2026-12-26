@@ -736,7 +736,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/format_on_edit`
 
-**Format after edits.** Format each file with its language's formatter after an agent edits it. AFT waits until a file has had no more edits for about 90 seconds. It finds the formatter from your project's own files, such as `biome.json`, `.prettierrc`, `Cargo.toml` or `go.mod`.
+**Format after edits.** Format each file with its language's formatter after an agent edits it. It finds the formatter from your project's own files, such as `biome.json`, `.prettierrc`, `Cargo.toml` or `go.mod`.
 
 - **Values:** `true` or `false`
 - **Default:** `false`

@@ -85,6 +85,81 @@ mod audit_regressions {
         assert_eq!(std::fs::read_to_string(second).unwrap(), "after");
     }
 
+    #[test]
+    fn undo_reports_an_external_rename_and_refuses_to_recreate_its_folder() {
+        use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+        use serde_json::json;
+
+        for by_file in [false, true] {
+            for rename_folder in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let folder = root.join("old");
+                let file = folder.join("file.txt");
+                std::fs::create_dir(&folder).unwrap();
+                std::fs::write(&file, "before").unwrap();
+                let ctx = crate::test_context(
+                    Box::new(crate::parser::TreeSitterProvider::new()),
+                    crate::config::Config {
+                        project_root: Some(root.clone()),
+                        ..Default::default()
+                    },
+                );
+                let mut params = json!({"id": "undo-missing", "command": "undo"});
+                if by_file {
+                    params["file"] = json!(file);
+                }
+                let request: RawRequest = serde_json::from_value(params).unwrap();
+                {
+                    let mut backup = ctx.backup().lock();
+                    backup.permit_temp_path_snapshots_for_test();
+                    backup
+                        .snapshot_with_op(request.session(), &file, "before", Some("edit"))
+                        .unwrap();
+                    std::fs::write(&file, "after").unwrap();
+                    backup.record_post_mutation_states();
+                }
+
+                let renamed = if rename_folder {
+                    let renamed_folder = root.join("new");
+                    std::fs::rename(&folder, &renamed_folder).unwrap();
+                    renamed_folder.join("file.txt")
+                } else {
+                    let renamed_file = folder.join("renamed.txt");
+                    std::fs::rename(&file, &renamed_file).unwrap();
+                    renamed_file
+                };
+
+                let undo = handle_undo(&request, &ctx);
+                assert_eq!(std::fs::read_to_string(&renamed).unwrap(), "after");
+                if rename_folder {
+                    assert!(!undo.success, "{undo:?}");
+                    assert!(!folder.exists());
+                    assert_eq!(undo.data["message"], format!(
+                        "Undo stopped: {} and its folder are gone, so the file was probably moved or renamed. Nothing was changed.",
+                        file.display()
+                    ));
+                    assert_eq!(
+                        ctx.backup().lock().history(request.session(), &file).len(),
+                        1
+                    );
+                } else {
+                    assert!(undo.success, "{undo:?}");
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+                    let warning = format!(
+                        "{} didn't exist any more; undo created it again. If it was renamed, the renamed file still has the newer content.",
+                        file.display()
+                    );
+                    if by_file {
+                        assert_eq!(undo.data["warning"], warning);
+                    } else {
+                        assert_eq!(undo.data["warnings"], json!([warning]));
+                    }
+                }
+            }
+        }
+    }
+
     fn with_switched_undo_namespace(run: impl FnOnce(&AppContext, &Path, &Path)) {
         use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
 

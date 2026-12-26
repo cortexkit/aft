@@ -1,0 +1,3 @@
+- When GitHub accepts a comment, AFT reports it as posted even if it can't find the comment's number or address. It includes the address when GitHub gives it one, so an agent doesn't have to post it twice.
+- If a file disappeared outside AFT, undo tells you when it brings back the old name. If the folder disappeared too, undo stops without changing anything.
+- The formatting settings page no longer says AFT waits about 90 seconds to format an edited file.
