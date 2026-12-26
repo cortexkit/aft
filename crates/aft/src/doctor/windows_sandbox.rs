@@ -97,7 +97,7 @@ fn fallback_finding(blocker: Blocker) -> Finding {
     };
     super::finding(
         "sandbox.worker_default_off",
-        Severity::Info,
+        Severity::Warning,
         format!("Workers' commands run without a sandbox on this computer, because {reason}"),
         Vec::new(),
     )
@@ -187,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_default_worker_sandbox_reports_the_reason_without_a_warning() {
+    fn unavailable_default_worker_sandbox_reports_a_visible_warning_with_the_reason() {
         for (blocker, summary) in [
             (Blocker::Shell, "Workers' commands run without a sandbox on this computer, because PowerShell 7 and Git Bash are missing. Install one of them to turn the sandbox on."),
             (Blocker::Windows, "Workers' commands run without a sandbox on this computer, because the Windows sandbox needs Windows 11 build 26100.9278 or 26200.9278 or later."),
@@ -196,8 +196,9 @@ mod tests {
         ] {
             let found = report(selected_level(Some("{}")), Some(blocker));
             assert_eq!(found.len(), 1, "{blocker:?}");
-            assert_eq!(found[0].severity(), Severity::Info);
+            assert_eq!(found[0].severity(), Severity::Warning);
             assert_eq!(found[0].summary(), summary);
+            assert!(found[0].setup_step().is_none());
             assert!(report(Level::Off, Some(blocker)).is_empty());
             assert_eq!(report(Level::Active, Some(blocker))[0].severity(), Severity::Warning);
         }
