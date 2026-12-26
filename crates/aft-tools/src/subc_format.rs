@@ -1512,12 +1512,11 @@ fn format_edit_response(data: &Value) -> String {
     result
 }
 
-/// A posted or edited GitHub comment carries its own rendered text (comment
-/// URL, ordinal, and the no-undo notice). The file summaries ("Created new
-/// file.", "File updated.") would tell the agent the opposite of what
-/// happened, so that text is shown as-is.
+/// A posted or edited GitHub comment carries its own text: the URL and ordinal
+/// when known, and the no-undo notice. The file summaries ("Created new file.",
+/// "File updated.") would tell the agent the opposite of what happened.
 fn github_comment_text(data: &Value) -> Option<String> {
-    data.get("comment_url").and_then(Value::as_str)?;
+    data.get("comment_url")?;
     data.get("text").and_then(Value::as_str).map(str::to_string)
 }
 

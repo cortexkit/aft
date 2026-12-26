@@ -52,7 +52,7 @@ pub use capture_reads::{capture_read_count, reset_capture_read_count};
 use depth::trim_stack_to_depth;
 use keys::canonicalize_key;
 pub use post_state::{external_change_warning, installed, with_expected_content};
-use post_state::{PendingPostState, PostStateDurability};
+use post_state::{missing_undo_path_warning, PendingPostState, PostStateDurability};
 use restore_files::*;
 #[cfg(test)]
 use tests::{rollback_cleanup_now, AFTER_BACKUP_NAMESPACE_ADMISSION, BEFORE_BACKUP_STACK_LEASE};
@@ -1864,6 +1864,7 @@ impl BackupStore {
         let mut symlink_targets = Vec::new();
         let mut tombstone_targets = Vec::new();
         let mut capture_targets = Vec::new();
+        let mut recreated_warnings = Vec::new();
         for key in keys {
             let entry = self
                 .entries
@@ -1877,6 +1878,7 @@ impl BackupStore {
             if let Some(guard) = &entry.imported_guard {
                 guard.check(key, self.portable_registry.as_deref())?;
             }
+            recreated_warnings.extend(missing_undo_path_warning(key, &entry)?);
             if self.needs_capture_before_undo(session, &entry, key, keys) {
                 capture_targets.push(key.clone());
             }
@@ -2038,6 +2040,7 @@ impl BackupStore {
                     skip.reason.as_str()
                 )
             })
+            .chain(recreated_warnings)
             .collect::<Vec<_>>();
         if let Some(checkpoint) = &external_change_checkpoint {
             warnings.push(format!(
@@ -2203,58 +2206,6 @@ impl BackupStore {
 
         Err(AftError::NoUndoHistory {
             path: path.display().to_string(),
-        })
-    }
-
-    /// Undo the newest backup of `path`. Content the file gained outside AFT
-    /// since AFT last wrote it is first handed to `save_external` (a
-    /// checkpoint), so the restore never destroys it, and it does not become
-    /// an undo step: repeated undo keeps walking back through AFT's history.
-    fn restore_top_preserving_external_change(
-        &mut self,
-        session: &str,
-        key: &Path,
-        path: &Path,
-        save_external: &mut ExternalChangeSaver<'_>,
-    ) -> Result<RestoredLatest, AftError> {
-        let top = self
-            .entries
-            .get(session)
-            .and_then(|files| files.get(key))
-            .and_then(|stack| stack.last())
-            .cloned()
-            .ok_or_else(|| AftError::NoUndoHistory {
-                path: path.display().to_string(),
-            })?;
-
-        if let Some(guard) = &top.imported_guard {
-            guard.check(path, self.portable_registry.as_deref())?;
-        }
-        let checkpoint = if self.needs_capture_before_undo(session, &top, path, &[]) {
-            self.ensure_preservable(path)?;
-            Some(save_external(&[key.to_path_buf()])?)
-        } else {
-            None
-        };
-
-        let (entry, _) = self
-            .do_restore_locked(session, key, path)
-            .map_err(|error| match (&checkpoint, error) {
-                (Some(name), AftError::IoError { path, message }) => AftError::IoError {
-                    path,
-                    message: format!(
-                        "{message}; the content found at the path was saved as checkpoint '{name}'"
-                    ),
-                },
-                (_, error) => error,
-            })?;
-        if let Some(name) = &checkpoint {
-            self.mark_external_change_checkpoint_locked(session, key, name)?;
-        }
-        Ok(RestoredLatest {
-            warning: checkpoint.as_deref().map(external_change_warning),
-            entry,
-            external_change_checkpoint: checkpoint,
         })
     }
 

@@ -75,47 +75,33 @@ pub(crate) fn handle_comment_write(
     if !output.status.success() {
         return gh_failure_response(req, output, "GitHub comment creation failed");
     }
-    let comment_url = match command_url(&output.stdout) {
-        Some(url) => url,
-        None => {
-            return Response::error(
-                &req.id,
-                "github_write_failed",
-                "GitHub comment creation succeeded but returned no comment URL",
-            );
-        }
+    let comment_url = command_url(&output.stdout);
+    let ordinal = comment_url.as_deref().and_then(|url| {
+        let completion =
+            reread_resource(req, ctx, &resource.base_spelling(), working_directory).ok()?;
+        discussion_ordinal_for_comment_url(completion.document.as_ref()?, url)
+    });
+    let ordinal_line = match ordinal {
+        Some(ordinal) => format!("Comment ordinal: {ordinal}"),
+        None => "The comment is posted. AFT couldn't read the discussion again, so its number is missing here.".to_string(),
     };
-
-    let completion = match reread_resource(req, ctx, &resource.base_spelling(), working_directory) {
-        Ok(completion) => completion,
-        Err(response) => return response,
-    };
-    let ordinal = completion
-        .document
-        .as_ref()
-        .and_then(|document| discussion_ordinal_for_comment_url(document, &comment_url));
-    let Some(ordinal) = ordinal else {
-        return Response::error(
-            &req.id,
-            "github_write_failed",
-            "The comment was created, but its read ordinal could not be determined from the live GitHub response",
-        );
-    };
-    let text = format!(
-        "{comment_url}\nComment ordinal: {ordinal}\n{}",
-        safety_notice()
-    );
-    Response::success(
-        &req.id,
-        serde_json::json!({
-            "resource": resource.base_spelling(),
-            "comment_url": comment_url,
-            "ordinal": ordinal,
-            "text": text,
-            // GitHub caps a comment body at 65,536 characters, so its diff cannot grow large.
-            "metadata": { "diff": crate::edit::build_unbounded_unified_diff(resource_spelling, "", body) },
-        }),
-    )
+    let mut text = String::new();
+    if let Some(url) = &comment_url {
+        text.push_str(url);
+        text.push('\n');
+    }
+    text.push_str(&format!("{ordinal_line}\n{}", safety_notice()));
+    let mut result = serde_json::json!({
+        "resource": resource.base_spelling(),
+        "comment_url": comment_url,
+        "text": text,
+        // GitHub caps a comment body at 65,536 characters, so its diff cannot grow large.
+        "metadata": { "diff": crate::edit::build_unbounded_unified_diff(resource_spelling, "", body) },
+    });
+    if let Some(ordinal) = ordinal {
+        result["ordinal"] = serde_json::json!(ordinal);
+    }
+    Response::success(&req.id, result)
 }
 
 pub(crate) fn handle_comment_edit(
@@ -676,6 +662,68 @@ mod tests {
     use crate::context::default_language_provider_factory;
     use crate::harness::Harness;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn posted_comment_is_successful_without_an_ordinal_or_url() {
+        let Some(root) = crate::upper_test_context::isolated_test_fixture(
+            concat!(
+                module_path!(),
+                "::posted_comment_is_successful_without_an_ordinal_or_url"
+            ),
+            |root, command| {
+                let mut search_path = vec![root.to_path_buf()];
+                if let Some(path) = std::env::var_os("PATH") {
+                    search_path.extend(std::env::split_paths(&path));
+                }
+                command.env("PATH", std::env::join_paths(search_path).unwrap());
+            },
+        ) else {
+            return;
+        };
+        const URL: &str = "https://github.com/cortexkit/aft/issues/7#issuecomment-1";
+        crate::executable_cache::write_executable(
+            &root.join("gh"),
+            format!("#!/bin/sh\nwhile IFS= read -r line; do :; done\ncase \"$1 $2 $3\" in\n'issue comment 7') printf '%s\\n' '{URL}' ;;\n'pr comment 8') exit 0 ;;\n*) exit 1 ;;\nesac\n").as_bytes(),
+        )
+        .unwrap();
+        let ctx = crate::test_context(
+            default_language_provider_factory(),
+            Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(root.join("storage")),
+                github: GithubConfig {
+                    write: true,
+                    read: false,
+                    ..GithubConfig::default()
+                },
+                ..Config::default()
+            },
+        );
+        let req: RawRequest = serde_json::from_value(json!({
+            "id": "posted-comment", "command": "write", "params": {}
+        }))
+        .unwrap();
+
+        for (resource, expected_url) in [
+            ("issue://cortexkit/aft/7", Some(URL)),
+            ("pr://cortexkit/aft/8", None),
+        ] {
+            let response = handle_comment_write(&req, &ctx, resource, "hello\n");
+            assert!(response.success, "{:?}", response.data);
+            assert_eq!(response.data["comment_url"].as_str(), expected_url);
+            assert!(response.data.get("ordinal").is_none());
+            let text = crate::subc_format::format_response("write", &response, false);
+            let mut lines = text.lines();
+            if let Some(url) = expected_url {
+                assert_eq!(lines.next(), Some(url));
+            }
+            assert_eq!(
+                lines.next(),
+                Some("The comment is posted. AFT couldn't read the discussion again, so its number is missing here.")
+            );
+        }
+    }
 
     #[test]
     fn comment_match_miss_bounds_a_large_needle() {
