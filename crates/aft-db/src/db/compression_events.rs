@@ -1783,7 +1783,10 @@ pub(crate) fn run_write_chores(db: &crate::db::DbMutex, now_ms: i64) -> LedgerBa
     let budget = crate::db::maintenance_busy_budget(RETENTION_MUTATION_BUSY_WAIT);
     use aft_base::clock_pass::Pass;
     let wall = std::time::UNIX_EPOCH
-        + std::time::Duration::from_millis(u64::try_from(now_ms).unwrap_or_default());
+        .checked_add(std::time::Duration::from_millis(
+            u64::try_from(now_ms).unwrap_or_default(),
+        ))
+        .unwrap_or(std::time::UNIX_EPOCH);
     let report = |pass: Pass, outcome: Result<bool, crate::db::MaintenanceWriteError>| {
         use crate::db::MaintenanceWriteError::*;
         match outcome {

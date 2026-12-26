@@ -57,10 +57,18 @@ impl BackupStore {
                 &dir,
                 &self.discovery_limits(BackupIoBudget::request()),
                 |meta, count| {
-                    let entries = meta.get("entries").and_then(serde_json::Value::as_array);
-                    for index in 0..count {
-                        let entry = entries.and_then(|entries| entries.get(index));
-                        highest = highest.max(backup_head_from_meta(entry, index).order);
+                    let entries = meta
+                        .get("entries")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(&[] as &[serde_json::Value], Vec::as_slice);
+                    let usable = entries.len().min(count);
+                    for (index, entry) in entries[..usable].iter().enumerate() {
+                        highest = highest.max(backup_head_from_meta(Some(entry), index).order);
+                    }
+                    if usable < count {
+                        // The old layout can give a count with no metadata for
+                        // individual entries. Their fallback order is the index.
+                        highest = highest.max(backup_head_from_meta(None, count - 1).order);
                     }
                 },
             )?;
@@ -77,20 +85,20 @@ impl BackupStore {
         proposed: u128,
         shared: Option<&mut Option<u128>>,
     ) -> Result<u128, AftError> {
-        let resident = self
-            .entries
-            .get(session)
-            .into_iter()
-            .flat_map(|files| files.values())
-            .flatten()
-            .map(|entry| entry.order)
-            .max()
-            .unwrap_or(0);
         let highest = match shared.as_deref() {
             Some(Some(highest)) => *highest,
-            _ => self.highest_saved_order(session)?,
-        }
-        .max(resident);
+            _ if self.storage_dir.is_some() => self.highest_saved_order(session)?,
+            _ => self
+                .entries
+                .get(session)
+                .into_iter()
+                .flat_map(|files| files.values())
+                .flatten()
+                .map(|entry| entry.order)
+                .chain(self.skips(session).into_iter().map(|entry| entry.order))
+                .max()
+                .unwrap_or(0),
+        };
         let order = proposed.max(highest.checked_add(1).ok_or_else(|| AftError::IoError {
             path: session.to_owned(),
             message: "undo history order is exhausted".to_owned(),

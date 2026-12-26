@@ -113,11 +113,18 @@ pub struct AgePass {
 }
 
 pub fn begin_age_pass(storage: &Path, pass: Pass, now: SystemTime) -> AgePass {
-    check_age_pass(storage, pass, now).unwrap_or_else(|error| AgePass {
+    let mut result = check_age_pass(storage, pass, now).unwrap_or_else(|error| AgePass {
         may_delete: false,
         may_retire_unused_indexes: false,
         error: Some(error),
-    })
+    });
+    if let (false, Some(error)) = (result.may_delete, result.error.as_mut()) {
+        *error = io::Error::new(
+            error.kind(),
+            format!("{error}; age-based deletions were skipped"),
+        );
+    }
+    result
 }
 
 fn check_age_pass(storage: &Path, pass: Pass, now: SystemTime) -> io::Result<AgePass> {
@@ -131,18 +138,36 @@ fn check_age_pass(storage: &Path, pass: Pass, now: SystemTime) -> io::Result<Age
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             match directory.open_new_file(lock) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    directory.open_file(lock, true)?
+                    directory.open_file(lock, true)
                 }
-                result => result?,
+                result => result,
             }
         }
-        result => result?,
-    };
-    lease.try_lock().map_err(io::Error::from)?;
+        result => result,
+    }
+    .and_then(|lease| {
+        lease.try_lock().map_err(io::Error::from)?;
+        Ok(lease)
+    });
+    if let Err(error) = &lease {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            // Do not race another pass's decision to accept or reject a jump.
+            return Err(io::Error::new(
+                error.kind(),
+                "another pass is updating the sweep clock",
+            ));
+        }
+    }
     let previous = read_marker(&directory, &marker)?;
+    directory.ensure_current_identity()?;
     let elapsed = previous.map(|(last, _)| now.checked_sub(last));
-    let jumped =
-        matches!(elapsed, Some(None)) || elapsed.flatten().is_some_and(|gap| gap > JUMP_MS);
+    let jump = if matches!(elapsed, Some(None)) {
+        Some("the clock moved backwards")
+    } else if elapsed.flatten().is_some_and(|gap| gap > JUMP_MS) {
+        Some("the previous pass was more than 30 days ago")
+    } else {
+        None
+    };
     let pause_until = if pass != Pass::IndexStorage {
         0
     } else if elapsed.flatten().is_none_or(|gap| gap > DAY_MS) {
@@ -150,22 +175,24 @@ fn check_age_pass(storage: &Path, pass: Pass, now: SystemTime) -> io::Result<Age
     } else {
         previous.map_or(0, |(_, pause)| pause)
     };
-    directory.ensure_current_identity()?;
-    let error = atomic_write(
-        &storage.join(&marker),
-        format!("{now} {pause_until}\n").as_bytes(),
-        AtomicWriteDurability::FileAndDirectory,
-    )
-    .err();
-    if jumped && error.is_none() {
+    let error = lease
+        .and_then(|_lease| {
+            atomic_write(
+                &storage.join(&marker),
+                format!("{now} {pause_until}\n").as_bytes(),
+                AtomicWriteDurability::FileAndDirectory,
+            )
+        })
+        .err();
+    if let (Some(reason), None) = (jump, &error) {
         crate::slog_warn!(
-            "{} maintenance skipped age-based deletions because the clock changed",
+            "{} maintenance skipped age-based deletions because {reason}",
             pass.name()
         );
     }
-    // A readable, ordinary clock remains evidence even when a full disk keeps
-    // us from advancing it. With no prior evidence, require a saved baseline.
-    let may_delete = !jumped && (previous.is_some() || error.is_none());
+    // Missing or malformed content gives no evidence of a jump. A full disk
+    // that prevents saving the next time does not stop ordinary cleanup.
+    let may_delete = jump.is_none();
     Ok(AgePass {
         may_delete,
         may_retire_unused_indexes: may_delete && now >= pause_until,
@@ -209,7 +236,6 @@ mod tests {
         let check = |pass, day| begin_age_pass(storage.path(), pass, at(day));
         for pass in [
             Pass::UndoHistory,
-            Pass::UndoRows,
             Pass::Checkpoints,
             Pass::Commands,
             Pass::CommandRows,
@@ -219,7 +245,6 @@ mod tests {
         }
         for pass in [
             Pass::UndoHistory,
-            Pass::UndoRows,
             Pass::Checkpoints,
             Pass::Commands,
             Pass::CommandRows,
@@ -273,6 +298,10 @@ mod tests {
             "the failed save did not consume the skip"
         );
         assert!(check(240).may_delete);
+        std::fs::remove_file(storage.path().join(".aft-commands-clock")).unwrap();
+        fail_save();
+        let missing = check(241);
+        assert!(missing.may_delete && missing.error.is_some());
     }
 
     #[test]

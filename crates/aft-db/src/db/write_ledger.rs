@@ -66,7 +66,10 @@ pub fn maybe_spawn_fold(db: Option<Arc<DbMutex>>) {
             match crate::db::maintenance_write(&db, budget, |conn| {
                 crate::write_ledger::fold_minute(conn, now_ms)
             }) {
-                Ok(()) => pass.succeeded(now),
+                Ok(()) => {
+                    pass.succeeded(now);
+                    crate::slog_debug!("write ledger minute fold committed");
+                }
                 Err(crate::db::MaintenanceWriteError::Busy(error)) => {
                     FOLDS_DEFERRED.fetch_add(1, Ordering::Relaxed);
                     crate::slog_debug!(
