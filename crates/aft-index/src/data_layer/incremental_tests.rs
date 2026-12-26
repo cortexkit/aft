@@ -164,6 +164,32 @@ fn a_reexport_keeps_the_typescript_file_over_its_javascript_sibling() {
     }
 }
 
+/// The files recorded as able to change an import's target include Rust
+/// modules its path could spell. A TypeScript import never means one of them:
+/// not a same-named file, nor the crate root for a package AFT cannot find.
+#[test]
+fn a_typescript_import_never_binds_to_a_rust_file() {
+    let caller = (
+        "src/run.ts",
+        "import { work } from './sample';\nimport { other } from 'package';\nexport function run() { work(); other(); }\n",
+    );
+    let ts = ("src/sample.ts", "export function work() {}\n");
+    let sample = ("src/sample.rs", "pub fn work() {}\n");
+    let root = ("src/lib.rs", "pub mod sample;\npub fn other() {}\n");
+    let rows = update_matches_cold(
+        checkout(&[caller, ts], &[]),
+        checkout(&[caller, ts, sample, root], &[]),
+        &[sample.0, root.0],
+        caller.0,
+    );
+    let resolved = rows
+        .iter()
+        .filter(|(status, _, _)| *status == ResolutionStatus::Resolved)
+        .map(|(_, path, symbol)| (path.as_deref().unwrap(), symbol.as_deref().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(resolved, [(ts.0, "work")]);
+}
+
 /// Checks which file the call of `work` in `run.ts` reaches while
 /// `user.service.ts` and `user.service.js` come and go beside `importers`.
 fn assert_typescript_target_is_kept(importers: &[(&str, &str)]) {
