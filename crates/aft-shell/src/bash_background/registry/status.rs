@@ -227,18 +227,60 @@ impl BgTaskRegistry {
         // Stored task files can be newer than the database or not loaded yet.
         // Read only this session; resolving an alias must not start recovery.
         let dir = session_tasks_dir(storage_dir, session);
-        if let Ok((task_ids, _)) = discover_task_ids(&dir) {
-            for task_id in task_ids {
-                if let Ok(metadata) =
-                    resolve_task_layout(&dir, &task_id).and_then(|task| read_task_at(&task))
-                {
-                    if metadata.task_id == task_id && matches(&metadata) {
-                        return task_id;
-                    }
+        let Ok((task_ids, _)) = discover_task_ids(&dir) else {
+            return reference.to_owned();
+        };
+        // The database only says which file to read first. The file decides,
+        // and without a hint that holds, all files are read.
+        let hinted = self.tasks_with_job_in_row(&task_ids, session, job_id);
+        let (first, others): (Vec<_>, Vec<_>) = task_ids
+            .into_iter()
+            .partition(|task_id| hinted.contains(task_id));
+        first
+            .into_iter()
+            .chain(others)
+            .find(|task_id| {
+                resolve_task_layout(&dir, task_id)
+                    .and_then(|task| read_task_at(&task))
+                    .is_ok_and(|metadata| metadata.task_id == *task_id && matches(&metadata))
+            })
+            .unwrap_or_else(|| reference.to_owned())
+    }
+
+    /// Which of `task_ids` have a database row that holds the runner job
+    /// `job_id`. Empty when the database can't say.
+    fn tasks_with_job_in_row(
+        &self,
+        task_ids: &[String],
+        session: &str,
+        job_id: crate::exec_remote::types::Uuid,
+    ) -> Vec<String> {
+        /// Rows read in one hold of the connection, which every session shares.
+        const ROWS_PER_HOLD: usize = 128;
+        let pool = self.inner.db_pool.read().ok().and_then(|pool| pool.clone());
+        let Some(pool) = pool else {
+            return Vec::new();
+        };
+        // As `RemoteTask` is saved. A command that only mentions the job has
+        // its quotes escaped in the row, so it doesn't match.
+        let saved = format!("\"job_id\":\"{job_id}\"");
+        for names in task_ids.chunks(ROWS_PER_HOLD) {
+            let Ok(conn) = pool.lock() else {
+                return Vec::new();
+            };
+            let found =
+                crate::db::bash_tasks::task_ids_with_metadata_text(&conn, session, names, &saved);
+            drop(conn);
+            match found {
+                Ok(found) if found.is_empty() => {}
+                Ok(found) => return found,
+                Err(error) => {
+                    crate::slog_warn!("runner job lookup in the task database failed: {error}");
+                    return Vec::new();
                 }
             }
         }
-        reference.to_owned()
+        Vec::new()
     }
 
     /// `None` means this was not an explicit runon request. Local commands and
