@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::checkpoint::checkpoint_durability;
@@ -302,7 +303,10 @@ fn handle_checkpoint_impl(req: &RawRequest, ctx: &AppContext) -> Result<Response
         files
     };
 
-    let validated_files = validate_checkpoint_files(&req.id, ctx, file_list, explicit_request)?;
+    let ValidatedSelection {
+        files: validated_files,
+        link_targets,
+    } = validate_checkpoint_files(&req.id, ctx, file_list, explicit_request)?;
     // Two spellings of one file count once, and the file behind a named link
     // counts too, so `requested_count` compares like with like against the
     // snapshot count.
@@ -315,7 +319,12 @@ fn handle_checkpoint_impl(req: &RawRequest, ctx: &AppContext) -> Result<Response
         hook();
     }
     let checkpoint = if explicit_request {
-        checkpoint_store.create_for_files(req.session(), name, validated_files)
+        checkpoint_store.create_for_files_with_link_targets(
+            req.session(),
+            name,
+            validated_files,
+            link_targets,
+        )
     } else {
         checkpoint_store.create_for_tracked_files(req.session(), name, validated_files)
     };
@@ -366,13 +375,20 @@ fn handle_checkpoint_impl(req: &RawRequest, ctx: &AppContext) -> Result<Response
     }
 }
 
+struct ValidatedSelection {
+    files: Vec<PathBuf>,
+    link_targets: HashMap<PathBuf, PathBuf>,
+}
+
 fn validate_checkpoint_files(
     req_id: &str,
     ctx: &AppContext,
     files: Vec<PathBuf>,
     named_by_caller: bool,
-) -> Result<Vec<PathBuf>, Response> {
+) -> Result<ValidatedSelection, Response> {
     let mut validated = Vec::with_capacity(files.len());
+    let mut named = HashSet::new();
+    let mut link_targets = HashMap::new();
     for path in files {
         // Resolve relative paths against the bound project root so the
         // checkpoint key matches the path the mutating tool recorded. A relative
@@ -387,17 +403,25 @@ fn validate_checkpoint_files(
         // to come back to a link they name needs that text as well. A path
         // from the undo history is exactly the entry that was changed.
         let behind_link = if named_by_caller {
+            named.insert(validated_path.clone());
             text_behind_link(ctx, req_id, &validated_path)?
         } else {
             None
         };
+        if let Some(target) = &behind_link {
+            link_targets.insert(validated_path.clone(), target.clone());
+        }
         for path in std::iter::once(validated_path).chain(behind_link) {
             if !validated.contains(&path) {
                 validated.push(path);
             }
         }
     }
-    Ok(validated)
+    link_targets.retain(|_, target| !named.contains(target));
+    Ok(ValidatedSelection {
+        files: validated,
+        link_targets,
+    })
 }
 
 /// Handle the `checkpoint_paths` command: return paths a checkpoint restore would write.

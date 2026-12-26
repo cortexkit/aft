@@ -215,6 +215,7 @@ pub struct CheckpointPurge {
 #[derive(Debug, Clone)]
 struct Checkpoint {
     imported_guards: HashMap<PathBuf, crate::agent_data::ImportedGuard>,
+    link_targets: HashMap<PathBuf, PathBuf>,
     name: String,
     file_contents: HashMap<PathBuf, CheckpointFile>,
     pending_purge: Vec<DiskCheckpointFileMeta>,
@@ -248,6 +249,8 @@ struct CheckpointFile {
 struct DiskCheckpointMeta {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     imported_guards: HashMap<PathBuf, crate::agent_data::ImportedGuard>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    link_targets: HashMap<PathBuf, PathBuf>,
     schema_version: u32,
     session_id: String,
     name: String,
@@ -897,7 +900,15 @@ impl CheckpointStore {
         let request = CheckpointRequest::Named {
             explicit_files: !files.is_empty(),
         };
-        self.create_impl(session, name, files, Some(backup_store), None, request)
+        self.create_impl(
+            session,
+            name,
+            files,
+            Some(backup_store),
+            None,
+            request,
+            HashMap::new(),
+        )
     }
 
     /// Checkpoint exactly `files`, with no fallback to the backup store's
@@ -908,10 +919,7 @@ impl CheckpointStore {
         name: &str,
         files: Vec<PathBuf>,
     ) -> Result<CheckpointInfo, AftError> {
-        let request = CheckpointRequest::Named {
-            explicit_files: !files.is_empty(),
-        };
-        self.create_impl(session, name, files, None, None, request)
+        self.create_for_files_with_link_targets(session, name, files, HashMap::new())
     }
 
     /// Save exactly `files` before an undo overwrites them, while the backup
@@ -925,7 +933,7 @@ impl CheckpointStore {
         files: Vec<PathBuf>,
     ) -> Result<CheckpointInfo, AftError> {
         let request = CheckpointRequest::BeforeUndo;
-        self.create_impl(session, name, files, None, None, request)
+        self.create_impl(session, name, files, None, None, request, HashMap::new())
     }
 
     /// Snapshot a previously authorized tracked set without reacquiring the
@@ -940,7 +948,7 @@ impl CheckpointStore {
         let request = CheckpointRequest::Named {
             explicit_files: false,
         };
-        self.create_impl(session, name, files, None, None, request)
+        self.create_impl(session, name, files, None, None, request, HashMap::new())
     }
 
     /// Save files that AFT already read, for the rollback of an operation.
@@ -960,9 +968,11 @@ impl CheckpointStore {
             Some(backup_store),
             Some(captures),
             CheckpointRequest::Automatic,
+            HashMap::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_impl(
         &mut self,
         session: &str,
@@ -971,6 +981,7 @@ impl CheckpointStore {
         backup_store: Option<&BackupStore>,
         mut captures: Option<&mut HashMap<PathBuf, CapturedRegularFile>>,
         request: CheckpointRequest,
+        mut link_targets: HashMap<PathBuf, PathBuf>,
     ) -> Result<CheckpointInfo, AftError> {
         let explicit_request = match request {
             CheckpointRequest::Named { explicit_files } => explicit_files,
@@ -1055,9 +1066,12 @@ impl CheckpointStore {
         let file_count = file_contents.len();
         let mut captured_paths = file_contents.keys().cloned().collect::<Vec<_>>();
         captured_paths.sort();
+        link_targets
+            .retain(|link, target| Checkpoint::holds_link_and_target(&file_contents, link, target));
         let checkpoint = Checkpoint {
             pending_purge: Vec::new(),
             imported_guards: HashMap::new(),
+            link_targets,
             name: name.to_string(),
             file_contents,
             created_at,
@@ -2011,6 +2025,7 @@ impl CheckpointStore {
                 IMPORTED_CHECKPOINT_SCHEMA_VERSION
             },
             imported_guards: checkpoint.imported_guards.clone(),
+            link_targets: checkpoint.durable_link_targets(),
             session_id: session.to_string(),
             name: checkpoint.name.clone(),
             created_at: checkpoint.created_at,
@@ -2523,6 +2538,7 @@ fn read_checkpoint_from_disk(
         automatic_storage,
         name: meta.name,
         imported_guards: meta.imported_guards,
+        link_targets: meta.link_targets,
         file_contents,
         pending_purge: meta.pending_purge,
         created_at: meta.created_at,
@@ -3718,6 +3734,7 @@ mod tests {
         let checkpoint = Checkpoint {
             pending_purge: Vec::new(),
             imported_guards: HashMap::new(),
+            link_targets: HashMap::new(),
             name: "checkpoint-20".to_string(),
             file_contents: HashMap::from([(path, checkpoint_file("newest"))]),
             created_at: current_timestamp(),
@@ -4362,6 +4379,7 @@ mod tests {
                 Checkpoint {
                     pending_purge: Vec::new(),
                     imported_guards: HashMap::new(),
+                    link_targets: HashMap::new(),
                     name: "old".to_string(),
                     file_contents: HashMap::new(),
                     created_at: 1000, // far in the past
@@ -4713,6 +4731,7 @@ mod tests {
         let checkpoint = Checkpoint {
             pending_purge: Vec::new(),
             imported_guards: HashMap::new(),
+            link_targets: HashMap::new(),
             name: "saved-meanwhile".to_string(),
             file_contents: paths
                 .iter()
@@ -4939,6 +4958,7 @@ mod tests {
         let checkpoint = Checkpoint {
             pending_purge: Vec::new(),
             imported_guards: HashMap::new(),
+            link_targets: HashMap::new(),
             name: "dir-cleanup".to_string(),
             file_contents: HashMap::from([
                 (path_a.clone(), checkpoint_file("checkpoint-a")),
