@@ -94,7 +94,7 @@ const MACOS_MEMORY_REFUSAL: &str =
     "only Linux and Windows jobs take a memory size; macOS jobs have fixed memory";
 // Agent-visible text, approved by Ufuk; change it only with his approval.
 const INVALID_SIZE_REFUSAL: &str = "options are net, a vCPU count like 4c and a whole number of GiB like 16gb, for example \"linux,2c,16gb\"";
-// Pending Ufuk's approval.
+// Agent-visible text, approved by Ufuk; change it only with his approval.
 const WINDOWS_INVALID_OPTION_REFUSAL: &str = "Windows jobs take no options; use plain windows (every build gets the same machine, without network)";
 
 /// Resolve the demand a `runon` call asks for. An empty value takes the
