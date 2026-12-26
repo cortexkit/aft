@@ -874,7 +874,7 @@ fn clock_pass_command_gc_keeps_sweeping_after_one_record_write_fails() {
 }
 
 #[test]
-fn clock_pass_quarantine_uses_the_set_aside_time_and_keeps_unknown_or_future_entries() {
+fn clock_pass_quarantine_uses_the_set_aside_time_and_dates_an_entry_without_one() {
     use super::super::persistence::quarantine_names_at;
     let storage = tempfile::tempdir().unwrap();
     let task_session = session_tasks_dir(storage.path(), "quarantine");
@@ -910,11 +910,14 @@ fn clock_pass_quarantine_uses_the_set_aside_time_and_keeps_unknown_or_future_ent
     let count = || fs::read_dir(&quarantine).unwrap().count();
     pass(set_aside);
     assert_eq!(count(), 3);
+    assert!(
+        !quarantine.join("unknown-age").exists(),
+        "it has a date now"
+    );
     pass(set_aside + 31 * day);
     assert_eq!(count(), 3, "a large forward jump skips this deletion pass");
     pass(set_aside + 31 * day);
-    assert_eq!(count(), 2);
-    assert!(quarantine.join("unknown-age").exists());
+    assert_eq!(count(), 1);
     assert!(fs::read_dir(&quarantine).unwrap().any(|entry| entry
         .unwrap()
         .file_name()
