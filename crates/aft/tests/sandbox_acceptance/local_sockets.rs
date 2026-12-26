@@ -410,7 +410,7 @@ fn stock_landlock_fallback_a_leftover_cannot_pose_as_the_launcher() {
     );
 }
 
-/// In a container AFT and its launcher have a filter of the container's.
+/// In a container, AFT and its launcher have the system call filter of the container.
 #[test]
 #[ignore = "run only where the stock bubblewrap namespace probe fails"]
 fn stock_landlock_fallback_a_leftover_cannot_pose_as_the_launcher_in_a_container() {

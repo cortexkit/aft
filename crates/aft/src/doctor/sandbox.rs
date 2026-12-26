@@ -269,7 +269,7 @@ fn parse_support(json: &str) -> Option<Probe> {
         _ => None,
     };
     let landlock_unavailable = support["landlock_abi"].as_str() == Some("unsupported");
-    // A launcher that doesn't answer this has no list.
+    // A launcher whose answer has no such entry has no list either.
     let socket_list = support.get("local_sockets_refused_call") == Some(&serde_json::Value::Null);
     Some(Probe {
         landlock_unavailable,
