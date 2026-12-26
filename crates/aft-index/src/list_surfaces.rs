@@ -1185,7 +1185,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "output_store.rs",
-        enclosing_item: "read, cleanup_expired, SCAN_ENTRIES",
+        enclosing_item: "read, sweep_expired_at, SCAN_ENTRIES",
         location_or_primitive: "saved tool result storage bounds",
         reason: "Saved-file byte limits and bounded artifact cleanup do not truncate response lists.",
     },

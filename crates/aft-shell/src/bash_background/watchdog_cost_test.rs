@@ -875,9 +875,9 @@ fn clock_pass_command_gc_keeps_sweeping_after_one_record_write_fails() {
 
 #[test]
 fn clock_pass_quarantine_uses_the_set_aside_time_and_keeps_unknown_or_future_entries() {
-    use super::persistence::quarantine_names_at;
+    use super::super::persistence::quarantine_names_at;
     let storage = tempfile::tempdir().unwrap();
-    let task_session = super::persistence::session_tasks_dir(storage.path(), "quarantine");
+    let task_session = session_tasks_dir(storage.path(), "quarantine");
     fs::create_dir_all(&task_session).unwrap();
     let set_aside = SystemTime::UNIX_EPOCH + Duration::from_secs(100 * 86_400);
     let day = Duration::from_secs(86_400);
