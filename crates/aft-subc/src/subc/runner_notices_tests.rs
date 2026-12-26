@@ -2361,7 +2361,7 @@ fn a_finished_run_counts_as_undelivered_only_for_an_error_without_a_receipt() {
 #[test]
 fn both_recorded_forms_of_a_refused_account_count_as_routing_refused() {
     let samples = Path::new(crate::test_support::manifest_dir())
-        .join("../aft/tests/fixtures/llm-runner/broca-refused-start-v1-pretag");
+        .join("../aft/tests/fixtures/llm-runner/broca-refused-start-v1");
     for form in ["old", "new"] {
         for case in ["busy", "cooldown", "empty", "held"] {
             let path = samples
