@@ -74,9 +74,10 @@ mod sandboxed {
     use aft::worker_jail_canary::with_test_preparation_home;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Run `test` in a process without Cargo's target variables, unless this
-    /// is one. `strict` lets a worker write to the folder they name, and
-    /// refuses to when that folder holds the protected storage of these tests.
+    /// Run `test` in a child process with Cargo's target variables removed, if
+    /// one of them is set. `strict` lets a worker write to the folder that they
+    /// name, but refuses to start when the folder holds protected storage, as
+    /// the build's own target folder does in these tests.
     fn ran_without_cargo_target(test: &str) -> bool {
         const NAMES: [&str; 2] = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"];
         if NAMES.iter().all(|name| std::env::var_os(name).is_none()) {
