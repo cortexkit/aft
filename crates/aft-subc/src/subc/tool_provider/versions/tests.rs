@@ -403,7 +403,7 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
         }
     }
     assert_eq!(names, VERSIONS.iter().map(|(name, _)| *name).collect());
-    for pin in crate::subc::tool_views::SHIPPED.keys() {
+    for pin in crate::subc::tool_views::legacy_pins() {
         assert!(legacy_admission_major(pin).is_some(), "{pin}");
     }
     for digest in [BASH_V2_LOCAL, BASH_V2_REMOTE] {

@@ -1,110 +1,59 @@
-//! Views for the read-side tools: read, grep, search, glob, outline, zoom and
-//! the bash task tools. Serve the pins the current catalog offers, and keep
-//! the exact definition for any older pin whose view has already shipped.
-//! These views start at template revision 1.
-use std::collections::BTreeMap;
-use std::sync::LazyLock;
-
-use cortexkit_role_tool_provider::{
-    catalog::{CatalogTool, ToolVersion},
-    views::{Summary, SummaryCase, SummaryForm, SummaryWhat, SummaryWhen, ViewManifest, ViewTool},
+//! Sources for the current read-side templates and summaries.
+use cortexkit_role_tool_display::RecordSchema;
+use cortexkit_role_tool_provider::views::{
+    Summary, SummaryCase, SummaryForm, SummaryWhat, SummaryWhen,
 };
 use serde_json::{json, Value};
 
-use super::{current::CATALOG_DIGEST, versions};
+use super::{latest::document, served::Template};
 use crate::subc::rich_ui::records::registry;
 
 pub(super) mod words;
-
-const TEMPLATE_REVISION: u64 = 1;
-const OUTCOME_SUMMARY_REVISION: u64 = 2;
-const PICTURE_PAGE_REVISION: u64 = 3;
-const BASH_STATUS_V1_PIN: &str =
-    "tp2:bash_status:d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c:1";
-
-/// The tools that get these views, with the sign each row shows.
-const TOOLS: [(&str, &str); 9] = [
-    ("read", "file"),
-    ("grep", "search"),
-    ("search", "search"),
-    ("glob", "search"),
-    ("outline", "file"),
-    ("zoom", "file"),
-    ("bash_status", "terminal"),
-    ("bash_watch", "terminal"),
-    ("bash_kill", "terminal"),
+const FAMILIES: [(&str, &str, &str); 9] = [
+    ("read", "read-side/read", "file"),
+    ("grep", "read-side/grep", "search"),
+    ("search", "read-side/search", "search"),
+    ("glob", "read-side/glob", "search"),
+    ("outline", "read-side/outline", "file"),
+    ("zoom", "read-side/zoom", "file"),
+    ("bash_status", "read-side/bash_status", "terminal"),
+    ("bash_watch", "read-side/bash_watch", "terminal"),
+    ("bash_kill", "read-side/bash_kill", "terminal"),
 ];
 
-static VIEWS: LazyLock<BTreeMap<String, Vec<ViewManifest>>> = LazyLock::new(|| {
-    let mut views = BTreeMap::new();
-    for tool in versions::current_pin_tools() {
-        let Some((_, icon)) = TOOLS.iter().find(|(name, _)| *name == tool.name) else {
-            continue;
-        };
-        let pin = tool.schema_pin().encode().expect("current read-side pin");
-        views
-            .entry(pin)
-            .or_insert_with(|| vec![manifest(tool, icon)]);
-    }
-    let current = views
-        .values()
-        .filter_map(|history| history.last())
-        .find(|view| {
-            view.tool
-                .as_ref()
-                .is_some_and(|tool| tool.name == "bash_status")
-        })
-        .expect("current bash_status view");
-    let schema = serde_json::from_str(include_str!("read_side/bash-status-v1-schema.json"))
-        .expect("shipped bash_status 1.0 schema");
-    let previous = current.clone().with_tool(ViewTool::new_versioned(
-        "bash_status",
-        schema,
-        ToolVersion::new(1, 0, 0),
-    ));
-    assert!(previous
-        .check_pin(BASH_STATUS_V1_PIN)
-        .expect("shipped bash_status pin"));
-    assert!(views
-        .insert(BASH_STATUS_V1_PIN.into(), vec![previous])
-        .is_none());
+pub(super) fn family(tool: &str) -> Option<&'static str> {
+    FAMILIES
+        .iter()
+        .find(|(name, ..)| *name == tool)
+        .map(|&(_, family, _)| family)
+}
 
-    // Keep the exact old read pages for callers that already pinned the templates.
-    let kept: BTreeMap<String, ViewManifest> =
-        serde_json::from_str(include_str!("read_side/kept_read_v2.json"))
-            .expect("shipped read views");
-    for (pin, previous) in kept {
-        assert!(previous.check_pin(&pin).expect("shipped read pin"));
-        views.entry(pin).or_default().insert(0, previous);
-    }
-    views
-});
+pub(super) fn families() -> impl Iterator<Item = (&'static str, Template, RecordSchema)> {
+    FAMILIES.iter().map(|&(tool, family, icon)| {
+        let mut template = Template::new(template(tool, icon));
+        template.summary = Some(summary(tool));
+        let schema = registry::schema(tool).expect("read-side record producer");
+        (family, template, schema)
+    })
+}
 
-fn manifest(tool: &CatalogTool, icon: &str) -> ViewManifest {
-    let schema = registry::schema(&tool.name).expect("read-side record producer");
-    let declarations = declarations(&tool.name);
+fn template(tool: &str, icon: &str) -> Value {
+    let declarations = declarations(tool);
     let document = |profile: &str, body: &str| {
-        json!({
-            "schema": "occipital.template/1",
-            "profile": profile,
-            "executionDialect": "1.0",
-            "catalog": {"version": "1.1", "digest": CATALOG_DIGEST},
-            "reads": [],
-            "source": words::fill(&format!("{declarations}\n{body}")),
-        })
+        document(profile, &words::fill(&format!("{declarations}\n{body}")))
     };
     // Bash task rows have no second part.
-    let subtitle = if tool.name.starts_with("bash_") {
+    let subtitle = if tool.starts_with("bash_") {
         ""
     } else {
         " subtitle={second}"
     };
-    let page = if tool.name == "read" {
+    let page = if tool == "read" {
         include_str!("read_side/picture.page.ui")
     } else {
         include_str!("read_side/page.ui")
     };
-    let template = json!({
+    json!({
         "row": document(
             "tool_row",
             &include_str!("read_side/row.ui")
@@ -112,26 +61,7 @@ fn manifest(tool: &CatalogTool, icon: &str) -> ViewManifest {
                 .replace("$SUBTITLE", subtitle),
         ),
         "page": document("tool_page", &page.replace("$SUBTITLE", subtitle)),
-    });
-    // A view names the tool's major version only; minor and patch are
-    // catalog metadata.
-    let view_tool = match &tool.version {
-        Some(version) => ViewTool::new_versioned(
-            &tool.name,
-            tool.input_schema.clone(),
-            ToolVersion::new(version.major, 0, 0),
-        ),
-        None => ViewTool::new(&tool.name, tool.input_schema.clone(), tool.semantics),
-    };
-    let revision = match tool.name.as_str() {
-        "read" => PICTURE_PAGE_REVISION,
-        "outline" | "zoom" | "bash_kill" => OUTCOME_SUMMARY_REVISION,
-        _ => TEMPLATE_REVISION,
-    };
-    ViewManifest::new(schema, Vec::new(), template)
-        .with_template_revision(revision)
-        .with_tool(view_tool)
-        .with_summary(summary(&tool.name))
+    })
 }
 
 /// The shared failure words, then the tool's own `title`, `ended` and `warn`
@@ -243,24 +173,6 @@ fn read_summary(tool: &str) -> Summary {
     cases.push(when(named("read", "file", "files"), field, is));
     cases.push(named("tried_to_read", "file", "files"));
     Summary::new(cases)
-}
-
-pub(super) fn view(pin: &str) -> Option<&'static ViewManifest> {
-    VIEWS.get(pin)?.last()
-}
-
-pub(super) fn pins() -> impl Iterator<Item = &'static String> {
-    VIEWS.keys()
-}
-
-#[cfg(test)]
-pub(super) fn pin_for(tool: &str) -> Option<&'static String> {
-    VIEWS.keys().find(|pin| {
-        pin.as_str() != BASH_STATUS_V1_PIN
-            && view(pin)
-                .and_then(|view| view.tool.as_ref())
-                .is_some_and(|served| served.name == tool)
-    })
 }
 
 #[cfg(test)]

@@ -99,7 +99,7 @@ async fn bus_views_bytes_match_every_served_pin_and_full_pin_key() {
     };
     let (before_keys, before_bytes, _) = costs(true);
     let (keys, bytes, largest) = costs(false);
-    assert_eq!(before_keys, tool_views::SHIPPED.len() + 3);
+    assert_eq!(before_keys, tool_views::legacy_pins().len() + 3);
     assert!(keys > before_keys);
     let bounds = declaration();
     assert!(largest <= bounds.max_value_bytes as usize);
@@ -120,7 +120,7 @@ async fn bus_views_bytes_match_every_served_pin_and_full_pin_key() {
         let request = ViewsRequest::new(vec![pin.clone()]);
         let reply = ViewsReply::new(std::collections::BTreeMap::from([(
             pin.clone(),
-            ViewEntry::Manifest(tool_views::view(pin).unwrap().into_owned()),
+            ViewEntry::Manifest(tool_views::view(pin).unwrap().clone()),
         )]));
         reply.validate_for(&request).unwrap();
         let route_bytes = serde_json::to_vec(&serde_json::to_value(reply).unwrap()).unwrap();
@@ -138,7 +138,7 @@ async fn bus_views_bytes_match_every_served_pin_and_full_pin_key() {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
     }
     let pin = "tp1:apply_patch:fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548:1";
-    assert!(tool_views::SHIPPED.contains_key(pin));
+    assert!(tool_views::legacy_pins().any(|legacy| legacy == pin));
     let versioned = pin.replacen("tp1:", "tp2:", 1);
     assert!(writer
         .writes()

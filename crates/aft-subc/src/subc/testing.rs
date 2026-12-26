@@ -246,8 +246,7 @@ pub use super::rich_ui::display::{test_record_pin, with_test_resolver, RoutedTes
 
 #[cfg(unix)]
 pub fn current_edit_view_schema_pin() -> String {
-    super::tool_views::SHIPPED
-        .keys()
+    super::tool_views::legacy_pins()
         .find(|pin| pin.starts_with("tp1:edit:"))
         .unwrap()
         .clone()

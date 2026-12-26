@@ -5413,8 +5413,7 @@ mod grant_path_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn deferred_bash_dispatch_records_the_call_schema_pin() {
-        let pin = super::super::tool_views::SHIPPED
-            .keys()
+        let pin = super::super::tool_views::legacy_pins()
             .find(|pin| pin.starts_with("tp1:bash:"))
             .unwrap()
             .clone();

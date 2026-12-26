@@ -107,8 +107,7 @@ fn pipeline_review_durable_background_displays_do_not_block_new_foreground_captu
     {
         *principal_id = Some("reserved:broca".into());
     }
-    let bash_pin = crate::subc::tool_views::SHIPPED
-        .keys()
+    let bash_pin = crate::subc::tool_views::legacy_pins()
         .find(|pin| crate::subc::tool_views::has_bash_tail(pin))
         .unwrap();
     for index in 0..64 {
@@ -152,8 +151,7 @@ fn pipeline_review_durable_background_displays_do_not_block_new_foreground_captu
     );
     let mut call = subc_protocol::tool_call::ToolCallRequest::new("edit", json!({}));
     call.call_key = Some("foreground".into());
-    call.schema_pin = crate::subc::tool_views::SHIPPED
-        .keys()
+    call.schema_pin = crate::subc::tool_views::legacy_pins()
         .find(|pin| pin.starts_with("tp1:edit:"))
         .cloned();
     let ledger = crate::subc::tool_provider::LedgerEdge::key(&route, "foreground");
@@ -199,8 +197,7 @@ fn fixture_with_call(tool: &str, name: &str, pin: Option<String>, arguments: Val
     let mut call = subc_protocol::tool_call::ToolCallRequest::new(tool, arguments);
     call.call_key = Some(name.into());
     call.schema_pin = Some(pin.unwrap_or_else(|| {
-        crate::subc::tool_views::SHIPPED
-            .keys()
+        crate::subc::tool_views::legacy_pins()
             .find(|pin| {
                 if tool == "bash" {
                     crate::subc::tool_views::has_bash_tail(pin)
@@ -915,8 +912,7 @@ fn full_display_wake_queue_coalesces_without_blocking_admission() {
             module_id: "broca".into(),
         },
         call_key: "nonblocking".into(),
-        schema_pin: crate::subc::tool_views::SHIPPED
-            .keys()
+        schema_pin: crate::subc::tool_views::legacy_pins()
             .next()
             .unwrap()
             .clone(),
@@ -1471,8 +1467,7 @@ fn relays_write_only_the_origin_identity_not_the_forwarders_key_or_pin() {
     let mut call = subc_protocol::tool_call::ToolCallRequest::new("edit", json!({}));
     call.call_key = Some("forwarder-key".into());
     call.schema_pin = Some(
-        crate::subc::tool_views::SHIPPED
-            .keys()
+        crate::subc::tool_views::legacy_pins()
             .find(|pin| pin.starts_with("tp1:bash:"))
             .unwrap()
             .clone(),

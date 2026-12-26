@@ -667,7 +667,7 @@ fn row_words(tree: &Tree) -> (Option<String>, Option<String>, Option<String>) {
 fn read_side_templates_pass_the_catalog_checker() {
     // Collect every pin's problems so one run shows them all.
     let mut problems = Vec::new();
-    for pin in super::super::read_side::pins() {
+    for pin in super::super::served::VIEWS.read_side.keys() {
         let manifest = view(pin).unwrap();
         let tool = manifest.tool.as_ref().unwrap();
         if tool.name == "read" {
@@ -693,7 +693,7 @@ fn read_side_templates_pass_the_catalog_checker() {
 #[test]
 fn read_side_rows_say_the_approved_words() {
     let mut checked = 0;
-    for pin in super::super::read_side::pins() {
+    for pin in super::super::served::VIEWS.read_side.keys() {
         let manifest = view(pin).unwrap();
         let tool = manifest.tool.as_ref().unwrap();
         for sample in samples(&tool.name) {

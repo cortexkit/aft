@@ -310,8 +310,7 @@ mod tests {
                 module_id: "broca".into(),
             },
             call_key: key.into(),
-            schema_pin: crate::subc::tool_views::SHIPPED
-                .keys()
+            schema_pin: crate::subc::tool_views::legacy_pins()
                 .next()
                 .unwrap()
                 .clone(),
@@ -448,8 +447,7 @@ mod tests {
 
     fn edit_identity() -> Identity {
         Identity {
-            schema_pin: crate::subc::tool_views::SHIPPED
-                .keys()
+            schema_pin: crate::subc::tool_views::legacy_pins()
                 .find(|pin| pin.starts_with("tp1:edit:"))
                 .unwrap()
                 .clone(),
