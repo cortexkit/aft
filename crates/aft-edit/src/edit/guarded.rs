@@ -189,6 +189,21 @@ impl<'a> ReplacedFiles<'a> {
         written
     }
 
+    /// The version that `path` must still be, if it was read as `seen`. That is
+    /// the current one if this operation itself has written the same file
+    /// through a hard link or a symlink since.
+    pub fn expected_version(&self, path: &Path, seen: &mutation::Version) -> mutation::Version {
+        if seen.check(path).is_ok() {
+            return seen.clone();
+        }
+        let current = mutation::Version::read(path);
+        if self.wrote_through_another_name(path) {
+            current
+        } else {
+            seen.clone()
+        }
+    }
+
     /// Note a file that the caller wrote by other means: it held `original`, or
     /// didn't exist, and now holds `installed`.
     pub fn note(&mut self, path: &Path, original: Option<Cow<'a, [u8]>>, installed: &[u8]) {

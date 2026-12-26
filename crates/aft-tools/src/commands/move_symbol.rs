@@ -5,17 +5,21 @@
 //! → extract symbol text → remove from source → add to destination → rewrite
 //! imports in every consumer → format/validate all files → return results.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use aft_base::call_places;
-use aft_base::held_entry::HeldEntry;
 
 use super::content_target::validate_content_path;
 use super::edit_symbol::{defined_in_another_file, display_from_root};
+use super::multi_file::discard_undo_steps_except;
+use super::rollback_outcome::RollbackOutcome;
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
 use crate::edit;
+use crate::edit::guarded::{ReplacedFiles, NOT_OURS};
+use crate::error::AftError;
 use crate::imports;
 use crate::lsp_hints;
 use crate::parser::{detect_language, parse_source_with_cached_parser, LangId};
@@ -501,7 +505,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
     let locks = edit::mutation::lock_files(&refs);
     let admissions =
-        std::cell::RefCell::new(paths.into_iter().zip(locks).collect::<HashMap<_, _>>());
+        std::cell::RefCell::new(paths.iter().cloned().zip(locks).collect::<HashMap<_, _>>());
     for (path, version) in &versions {
         if let Err(error) = version.check(path) {
             return Response::error(&req.id, error.code(), error.to_string());
@@ -604,16 +608,42 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             .chain(consumer_rewrites.iter().map(|(path, _, _)| path.as_path())),
     );
     // --- Apply mutations ---
-    // Track files for rollback
     let mut written_files: Vec<PathBuf> = Vec::new();
     let mut new_files: Vec<PathBuf> = Vec::new();
     let mut results: Vec<serde_json::Value> = Vec::new();
+    // Each file is formatted before the next one is written, so the last one
+    // can be written long after it was read. Every file is compared once more
+    // right before it is replaced, and again before a rollback puts it back.
+    let mut replaced = ReplacedFiles::default();
+    let fail = |replaced: ReplacedFiles<'_>,
+                failed_file: &str,
+                written_files: &[PathBuf],
+                new_files: &[PathBuf],
+                code: &str,
+                message: &str| {
+        // Hard links can share a lock, so give back the remaining locks before
+        // all of them are taken again.
+        admissions.borrow_mut().clear();
+        let _locks = edit::mutation::lock_files(&refs);
+        let outcome = rollback_move(ctx, req.session(), &op_id, &refs, replaced, new_files);
+        move_error(
+            &req.id,
+            failed_file,
+            written_files,
+            new_files,
+            code,
+            message,
+            &checkpoint_name,
+            &outcome,
+        )
+    };
 
     // 1. Write source file (symbol removed)
     let tool_policy = &crate::sandbox_spawn::ToolLaunchPolicy::for_request(ctx);
+    let original = Some(Cow::Borrowed(source_content.as_bytes()));
     match edit::write_format_validate_admitted(
         tool_policy,
-        &source_path,
+        source_path,
         &new_source,
         &versions[source_path],
         &ctx.config(),
@@ -628,17 +658,17 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         // the destination too, leaving it defined in BOTH files. Treat it like a
         // write failure: restore and bail.
         Ok(wr) if wr.rolled_back => {
-            let outcome = rollback_move(ctx, req.session(), &checkpoint_name, &op_id, &new_files);
-            return move_error(
-                &req.id,
+            return fail(
+                replaced,
                 file,
                 &written_files,
                 &new_files,
+                MOVE_FAILED,
                 "removing the symbol from the source produced invalid syntax; the move was rolled back and nothing changed",
-                &checkpoint_name, &outcome,
             );
         }
         Ok(wr) => {
+            replaced.note(source_path, original, wr.text_left(&new_source).as_bytes());
             if let Ok(final_content) = call_places::read_to_string(source_path) {
                 ctx.lsp_notify_file_changed(source_path, &final_content);
             }
@@ -651,25 +681,29 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             }));
         }
         Err(e) => {
-            let outcome = rollback_move(ctx, req.session(), &checkpoint_name, &op_id, &new_files);
-            return move_error(
-                &req.id,
+            if !was_changed(&e) {
+                // A write that failed can have left the new text there.
+                replaced.note(source_path, original, new_source.as_bytes());
+            }
+            return fail(
+                replaced,
                 file,
                 &written_files,
                 &new_files,
+                failure_code(&e),
                 &format!("failed to write source: {}", e),
-                &checkpoint_name,
-                &outcome,
             );
         }
     }
 
     // 2. Write destination file (symbol added)
+    let original = dest_existed.then(|| Cow::Borrowed(dest_content.as_bytes()));
+    let seen = replaced.expected_version(dest_path, &versions[dest_path]);
     match edit::write_format_validate_admitted(
         tool_policy,
-        &dest_path,
+        dest_path,
         &new_dest,
-        &versions[dest_path],
+        &seen,
         &ctx.config(),
         &req.params,
         false,
@@ -683,27 +717,17 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         // silent data loss with success:true. Restore everything and fail, same
         // as the Err branch below.
         Ok(wr) if wr.rolled_back => {
-            let mut files_to_delete = new_files.clone();
-            if !dest_existed {
-                files_to_delete.push(dest_path.to_path_buf());
-            }
-            let outcome = rollback_move(
-                ctx,
-                req.session(),
-                &checkpoint_name,
-                &op_id,
-                &files_to_delete,
-            );
-            return move_error(
-                &req.id,
+            return fail(
+                replaced,
                 destination,
                 &written_files,
-                &files_to_delete,
+                &new_files,
+                MOVE_FAILED,
                 "adding the symbol to the destination produced invalid syntax; the move was rolled back and nothing changed",
-                &checkpoint_name, &outcome,
             );
         }
         Ok(wr) => {
+            replaced.note(dest_path, original, wr.text_left(&new_dest).as_bytes());
             if let Ok(final_content) = call_places::read_to_string(dest_path) {
                 ctx.lsp_notify_file_changed(dest_path, &final_content);
             }
@@ -720,37 +744,34 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             }));
         }
         Err(e) => {
-            let mut files_to_delete = new_files.clone();
-            if !dest_existed {
-                files_to_delete.push(dest_path.to_path_buf());
+            // If someone else changed or created the destination, it is theirs.
+            if !was_changed(&e) {
+                replaced.note(dest_path, original, new_dest.as_bytes());
+                if !dest_existed {
+                    new_files.push(dest_path.to_path_buf());
+                }
             }
-            let outcome = rollback_move(
-                ctx,
-                req.session(),
-                &checkpoint_name,
-                &op_id,
-                &files_to_delete,
-            );
-            return move_error(
-                &req.id,
+            return fail(
+                replaced,
                 destination,
                 &written_files,
-                &files_to_delete,
+                &new_files,
+                failure_code(&e),
                 &format!("failed to write destination: {}", e),
-                &checkpoint_name,
-                &outcome,
             );
         }
     }
 
     // 3. Write consumer files (imports rewritten)
     let mut consumers_updated = usize::from(source_rewritten_as_consumer);
-    for (path, _original, new_content) in &consumer_rewrites {
+    for (path, original, new_content) in &consumer_rewrites {
+        let original = Some(Cow::Borrowed(original.as_bytes()));
+        let seen = replaced.expected_version(path, &versions[path]);
         match edit::write_format_validate_admitted(
             tool_policy,
-            &path,
+            path,
             new_content,
-            &versions[path],
+            &seen,
             &ctx.config(),
             &req.params,
             false,
@@ -762,19 +783,18 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             // consumer still imports from the old location while others were
             // updated). Restore everything and fail, same as the Err branch.
             Ok(wr) if wr.rolled_back => {
-                let outcome =
-                    rollback_move(ctx, req.session(), &checkpoint_name, &op_id, &new_files);
-                return move_error(
-                    &req.id,
+                return fail(
+                    replaced,
                     &path.display().to_string(),
                     &written_files,
                     &new_files,
+                    MOVE_FAILED,
                     "rewriting a consumer's import produced invalid syntax; the move was rolled back and nothing changed",
-                    &checkpoint_name, &outcome,
                 );
             }
             Ok(wr) => {
-                if let Ok(final_content) = call_places::read_to_string(&path) {
+                replaced.note(path, original, wr.text_left(new_content).as_bytes());
+                if let Ok(final_content) = call_places::read_to_string(path) {
                     ctx.lsp_notify_file_changed(path, &final_content);
                 }
 
@@ -787,16 +807,16 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
                 }));
             }
             Err(e) => {
-                let outcome =
-                    rollback_move(ctx, req.session(), &checkpoint_name, &op_id, &new_files);
-                return move_error(
-                    &req.id,
+                if !was_changed(&e) {
+                    replaced.note(path, original, new_content.as_bytes());
+                }
+                return fail(
+                    replaced,
                     &path.display().to_string(),
                     &written_files,
                     &new_files,
+                    failure_code(&e),
                     &format!("failed to write consumer: {}", e),
-                    &checkpoint_name,
-                    &outcome,
                 );
             }
         }
@@ -2915,67 +2935,61 @@ fn extract_alias(raw_text: &str, symbol_name: &str) -> Option<String> {
     None
 }
 
-/// Restore a checkpoint by name, scoped to the caller's session.
-fn restore_checkpoint(ctx: &AppContext, session: &str, name: &str) -> Result<(), String> {
-    ctx.checkpoint()
-        .lock()
-        .restore(session, name)
-        .map(|_| ())
-        .map_err(|error| {
-            log::debug!(
-                "move_symbol rollback: failed to restore checkpoint '{}': {}",
-                name,
-                error
-            );
-            error.to_string()
-        })
+const MOVE_FAILED: &str = "move_symbol_failed";
+
+/// Whether a file was not written because someone else had changed it.
+fn was_changed(error: &AftError) -> bool {
+    matches!(error, AftError::FileChangedSinceRead { .. })
 }
 
+fn failure_code(error: &AftError) -> &'static str {
+    if was_changed(error) {
+        error.code()
+    } else {
+        MOVE_FAILED
+    }
+}
+
+/// Put back the files that still hold what the move wrote, and delete the ones
+/// it created, `new_files`. A file that is left keeps its undo step. `files` are
+/// all files of the move; the caller holds their locks.
 fn rollback_move(
     ctx: &AppContext,
     session: &str,
-    checkpoint: &str,
     op_id: &str,
+    files: &[&Path],
+    replaced: ReplacedFiles<'_>,
     new_files: &[PathBuf],
-) -> super::rollback_outcome::RollbackOutcome {
-    let mut outcome = super::rollback_outcome::RollbackOutcome::from_restore(restore_checkpoint(
-        ctx, session, checkpoint,
-    ));
-    cleanup_new_files(new_files, &mut outcome);
-    // Failed restoration or deletion can leave changed files behind. Keep both
-    // the checkpoint and operation backups available for a recovery retry.
-    if outcome.complete() {
-        ctx.backup()
-            .lock()
-            .discard_operation_entries(session, op_id);
+) -> RollbackOutcome {
+    let left = replaced.restore(|_, _| {});
+    discard_undo_steps_except(ctx, session, op_id, files.iter().copied(), &left);
+    let (created, written): (Vec<_>, Vec<_>) = left
+        .into_iter()
+        .partition(|(path, _)| new_files.contains(path));
+    let mut outcome = RollbackOutcome::from_left(&written);
+    for path in new_files {
+        match created.iter().find(|(left, _)| left == path) {
+            None => outcome.record_deletion(path, Ok(())),
+            Some((_, reason)) if reason == NOT_OURS => outcome.record_kept(path, reason),
+            Some((_, reason)) => {
+                outcome.record_deletion(path, Err(std::io::Error::other(reason.clone())));
+            }
+        }
     }
     outcome
 }
 
-/// Delete new files and record only deletions that actually completed.
-fn cleanup_new_files(
-    new_files: &[PathBuf],
-    outcome: &mut super::rollback_outcome::RollbackOutcome,
-) {
-    for path in new_files {
-        let result = match HeldEntry::of(path).and_then(|entry| entry.remove_file()) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        };
-        outcome.record_deletion(path, result);
-    }
-}
-
-/// Report confirmed recovery actions; a failed checkpoint restore leaves
+/// Report confirmed recovery actions; an incomplete rollback leaves
 /// written file states uncertain.
 fn move_error(
     req_id: &str,
     failed_file: &str,
     written_files: &[PathBuf],
     new_files: &[PathBuf],
+    code: &str,
     message: &str,
     checkpoint: &str,
-    outcome: &super::rollback_outcome::RollbackOutcome,
+    outcome: &RollbackOutcome,
 ) -> Response {
     let mut rolled_back: Vec<serde_json::Value> = written_files
         .iter()
@@ -3008,7 +3022,7 @@ fn move_error(
     };
     Response::error_with_data(
         req_id,
-        "move_symbol_failed",
+        code,
         outcome.failure_message(&message, checkpoint),
         data,
     )
@@ -3622,6 +3636,17 @@ mod tests {
 mod rollback_tests {
     use super::*;
 
+    /// The move replaced "before" with "after" in `file`, and wrote "after" to
+    /// the new file `created`.
+    fn written(file: &Path, created: Option<&Path>) -> ReplacedFiles<'static> {
+        let mut replaced = ReplacedFiles::default();
+        replaced.note(file, Some(Cow::Borrowed(b"before")), b"after");
+        if let Some(created) = created {
+            replaced.note(created, None, b"after");
+        }
+        replaced
+    }
+
     fn fixture() -> (tempfile::TempDir, PathBuf, AppContext) {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("source.ts");
@@ -3643,17 +3668,89 @@ mod rollback_tests {
         (dir, file, ctx)
     }
 
+    const SOURCE: &str = "export function moved() { return 1; }\n";
+    const CONSUMER: &str = "import { moved } from './source';\nmoved();\n";
+    const SAVED: &str = "// saved in the editor\n";
+
+    /// Moves a symbol to a new file, while the person saves the files `saved`
+    /// right before the file that imports the symbol would be replaced.
+    fn move_while_saving(saved: &[&str]) -> (tempfile::TempDir, Response) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("source.ts"), SOURCE).unwrap();
+        let consumer = root.join("consumer.ts");
+        std::fs::write(&consumer, CONSUMER).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                format_on_edit: false,
+                ..Default::default()
+            },
+        );
+        let saves: Vec<_> = saved.iter().map(|name| root.join(name)).collect();
+        edit::mutation::set_before_last_look(
+            &consumer,
+            Some(std::sync::Arc::new(move || {
+                for path in &saves {
+                    std::fs::write(path, SAVED).unwrap();
+                }
+            })),
+        );
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "move-while-saving", "command": "move_symbol", "file": root.join("source.ts"),
+            "destination": root.join("destination.ts"), "symbol": "moved",
+        }))
+        .unwrap();
+        let response = handle_move_symbol(&request, &ctx);
+        edit::mutation::set_before_last_look(&consumer, None);
+        (dir, response)
+    }
+
+    #[test]
+    fn a_consumer_saved_during_the_move_is_kept_and_the_rest_goes_back() {
+        let (dir, response) = move_while_saving(&["consumer.ts"]);
+        let text = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(text("consumer.ts"), SAVED);
+        assert_eq!(text("source.ts"), SOURCE);
+        assert!(!dir.path().join("destination.ts").exists());
+        assert_eq!(
+            response.data["code"], "file_changed_since_read",
+            "{response:?}"
+        );
+        assert_eq!(response.data["rollback_complete"], true);
+    }
+
+    #[test]
+    fn a_move_rollback_keeps_files_that_were_saved_meanwhile() {
+        let names = ["consumer.ts", "source.ts", "destination.ts"];
+        let (dir, response) = move_while_saving(&names);
+        for name in names {
+            let text = std::fs::read_to_string(dir.path().join(name)).unwrap();
+            assert_eq!(text, SAVED, "{name}: {response:?}");
+        }
+        assert_eq!(response.data["rollback_complete"], false);
+        assert!(response.data["recovery_checkpoint"].is_string());
+        assert!(response.data.get("recovery_remove_files").is_none());
+        let error = response.data["rollback_error"].as_str().unwrap();
+        for name in ["source.ts", "destination.ts"] {
+            assert!(error.contains(&format!("{name}: {NOT_OURS}")), "{error}");
+        }
+    }
+
     #[test]
     fn move_restore_failure_reports_uncertain_files_and_retains_recovery() {
         let (_dir, file, ctx) = fixture();
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
-        let outcome = rollback_move(&ctx, "recovery", "checkpoint", "operation", &[]);
+        let replaced = written(&file, None);
+        let outcome = rollback_move(&ctx, "recovery", "operation", &[&file], replaced, &[]);
         let response = move_error(
             "move",
             file.to_str().unwrap(),
             std::slice::from_ref(&file),
             &[],
+            MOVE_FAILED,
             "write failed; the move was rolled back and nothing changed",
             "checkpoint",
             &outcome,
@@ -3696,8 +3793,9 @@ mod rollback_tests {
         let outcome = rollback_move(
             &ctx,
             "recovery",
-            "checkpoint",
             "operation",
+            &[&file, &created],
+            written(&file, Some(&created)),
             std::slice::from_ref(&created),
         );
         let response = move_error(
@@ -3705,6 +3803,7 @@ mod rollback_tests {
             "source.ts",
             std::slice::from_ref(&file),
             std::slice::from_ref(&created),
+            MOVE_FAILED,
             "write failed",
             "checkpoint",
             &outcome,
@@ -3719,12 +3818,15 @@ mod rollback_tests {
             .lock()
             .preview_last_operation_paths("recovery")
             .unwrap();
-        for expected in [&file, &created] {
-            assert!(retained
-                .iter()
-                .any(|path| std::fs::canonicalize(path).unwrap()
-                    == std::fs::canonicalize(expected).unwrap()));
-        }
+        // A step for the restored file would take back something that did not
+        // change.
+        let retained: Vec<_> = retained
+            .iter()
+            .map(|path| std::fs::canonicalize(path).unwrap())
+            .collect();
+        assert_eq!(retained, [std::fs::canonicalize(&created).unwrap()]);
+        // What is there now isn't AFT's, so nobody is told to remove it.
+        assert!(response.data.get("recovery_remove_files").is_none());
         ctx.checkpoint()
             .lock()
             .restore("recovery", "checkpoint")
@@ -3740,21 +3842,16 @@ mod rollback_tests {
             .snapshot_op_tombstone("recovery", "operation", &created, "created file")
             .unwrap();
         std::fs::write(&file, "after").unwrap();
-        // A directory at the created destination makes remove_file fail on
-        // every platform, without relying on the test user's permissions.
         std::fs::create_dir(&created).unwrap();
-        let outcome = rollback_move(
-            &ctx,
-            "recovery",
-            "checkpoint",
-            "operation",
-            std::slice::from_ref(&created),
-        );
+        let replaced = written(&file, None);
+        let mut outcome = rollback_move(&ctx, "recovery", "operation", &[&file], replaced, &[]);
+        outcome.record_deletion(&created, Err(std::io::Error::other("busy")));
         let response = move_error(
             "move",
             "source.ts",
             std::slice::from_ref(&file),
             std::slice::from_ref(&created),
+            MOVE_FAILED,
             "write failed",
             "checkpoint",
             &outcome,
@@ -3781,12 +3878,14 @@ mod rollback_tests {
     fn complete_move_rollback_reports_completion_and_discards_backups() {
         let (_dir, file, ctx) = fixture();
         std::fs::write(&file, "after").unwrap();
-        let outcome = rollback_move(&ctx, "recovery", "checkpoint", "operation", &[]);
+        let replaced = written(&file, None);
+        let outcome = rollback_move(&ctx, "recovery", "operation", &[&file], replaced, &[]);
         let response = move_error(
             "move",
             file.to_str().unwrap(),
             std::slice::from_ref(&file),
             &[],
+            MOVE_FAILED,
             "write failed",
             "checkpoint",
             &outcome,
