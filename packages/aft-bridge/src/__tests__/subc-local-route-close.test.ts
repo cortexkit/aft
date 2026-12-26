@@ -596,7 +596,12 @@ describe("a route the plugin closes under an in-flight call (real SubcClient, fa
     const abort = new AbortController();
     const cancelled = pool
       .getBridge(TEST_PROJECT_ROOT)
-      .send("read", { session_id: "pin" }, { abortSignal: abort.signal, transportTimeoutMs: 150 })
+      .send(
+        "read",
+        { session_id: "pin" },
+        // Long enough for the request to reach the daemon on a busy computer.
+        { abortSignal: abort.signal, transportTimeoutMs: 1_000 },
+      )
       .catch((error: unknown) => error);
     await waitFor(() => daemon.requests.length === 1, "pin request");
     const channel = daemon.requests[0]!.channel;

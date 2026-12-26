@@ -1384,13 +1384,14 @@ pub fn root_commit_identity_or_folder(project_root: &Path) -> Result<Option<Stri
     match bind_git::foreground(|| repo_root_commit_with_retry(project_root)) {
         RootCommitResolution::Commit(identity) => Ok(Some(identity)),
         RootCommitResolution::NotARepo => Ok(None),
-        RootCommitResolution::Failed(detail) => Err(detail),
-        RootCommitResolution::TimedOut
+        // Also on a computer without Git: a plain folder needs none.
+        RootCommitResolution::Failed(_) | RootCommitResolution::TimedOut
             if crate::git_probe::repository_absence_confirmed(project_root) =>
         {
             remember_plain_folder(project_root);
             Ok(None)
         }
+        RootCommitResolution::Failed(detail) => Err(detail),
         RootCommitResolution::TimedOut => Err("Git identity probe timed out".into()),
         RootCommitResolution::Cancelled => Err("the identity probe was cancelled".to_string()),
     }
@@ -4415,6 +4416,22 @@ pub(crate) mod tests {
             assert!(bind_git::prepared_roots(&root).is_err());
         });
         bind_git::expired_for_test(|| assert!(root_commit_identity_or_folder(&root).is_err()));
+    }
+
+    #[test]
+    fn a_plain_folder_needs_no_git() {
+        let _git_env = crate::test_env::hermetic_git_env_guard();
+        let _probe_lock = git_root_commit_probe_override_lock_for_test();
+        let directory = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let _probe = force_git_root_commit_probe_transient_for_paths_for_test(
+            vec![root.clone()],
+            "program not found",
+        );
+        assert_eq!(root_commit_identity_or_folder(&root), Ok(None));
+        // Only Git can tell which repository this is.
+        root_commit_test_git(&root, &["init", "--quiet"]);
+        assert!(root_commit_identity_or_folder(&root).is_err());
     }
 
     #[test]

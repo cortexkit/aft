@@ -47,11 +47,10 @@ fn file_check_with_temp(
         .map(|error| error.data["code"].as_str().unwrap().to_owned())
 }
 
-/// A worker's policy takes the outside rule from the same setting as its
-/// head's, so `allow` opens named paths to the worker's file tools too: another
-/// worker's checkout and the project's main checkout.
+/// `allow` counts for the head only. Its worker's file tools still ask before
+/// they leave the worker's checkout, also for the project's main checkout.
 #[test]
-fn worker_file_tools_under_allow_reach_other_checkouts_unasked() {
+fn worker_file_tools_ask_outside_their_checkout_under_allow() {
     let dir = tempfile::tempdir().unwrap();
     let base = policy_path(dir.path());
     let (main, own, other) = (
@@ -70,19 +69,22 @@ fn worker_file_tools_under_allow_reach_other_checkouts_unasked() {
     for route in [&head, &worker] {
         register(route, &ctx).unwrap();
     }
-    for operation in [AccessOperation::Read, AccessOperation::Write] {
-        for folder in [&main, &other] {
-            let path = folder.join("file.txt");
-            assert_eq!(file_check(&ctx, &worker, &path, operation), None);
-        }
-    }
-    set_outside(&ctx, OutsideProject::Ask);
-    for operation in [AccessOperation::Read, AccessOperation::Write] {
-        for folder in [&main, &other] {
-            let path = folder.join("file.txt");
+    for setting in [OutsideProject::Allow, OutsideProject::Ask] {
+        set_outside(&ctx, setting);
+        for operation in [AccessOperation::Read, AccessOperation::Write] {
+            for folder in [&main, &other] {
+                let path = folder.join("file.txt");
+                assert_eq!(
+                    file_check(&ctx, &worker, &path, operation).as_deref(),
+                    Some(ACCESS_ASK_REQUIRED),
+                    "{setting:?}"
+                );
+            }
+            let expected = (setting == OutsideProject::Ask).then_some(ACCESS_ASK_REQUIRED);
+            let path = other.join("file.txt");
             assert_eq!(
-                file_check(&ctx, &worker, &path, operation).as_deref(),
-                Some(aft_engine::access_policy::ACCESS_ASK_REQUIRED)
+                file_check(&ctx, &head, &path, operation).as_deref(),
+                expected
             );
         }
     }

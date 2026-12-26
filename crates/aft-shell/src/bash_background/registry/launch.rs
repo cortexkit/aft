@@ -533,6 +533,7 @@ impl BgTaskRegistry {
             Some(completion_secrets.has_non_ticket_secrets);
         metadata.completion_ticket_digest = completion_secrets.ticket_digest.clone();
         attach_sandbox_metadata(&mut metadata, &spawn_plan);
+        self.note_closed_logins(&mut metadata, &spawn_plan, &env);
         let mut scope = self
             .inner
             .task_scopes
@@ -1101,6 +1102,7 @@ impl BgTaskRegistry {
             Some(completion_secrets.has_non_ticket_secrets);
         metadata.completion_ticket_digest = completion_secrets.ticket_digest.clone();
         attach_sandbox_metadata(&mut metadata, &spawn_plan);
+        self.note_closed_logins(&mut metadata, &spawn_plan, &env);
         metadata.mode = BgMode::Pty;
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
         let defer_bootstrap = crate::gh_shim_ticket::pty_seal_required();

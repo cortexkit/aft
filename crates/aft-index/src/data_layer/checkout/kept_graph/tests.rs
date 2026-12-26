@@ -125,6 +125,19 @@ fn kept_graph_exact_restore_swaps_roles_without_resolution_after_restart() {
     assert_eq!(fixture.graph(&checkout), branch_b);
 }
 
+/// A program started while a slot is in use holds a copy of its lock file for
+/// a moment, and the slot is free all the same once its user is done.
+#[test]
+fn a_slot_is_free_after_use_while_a_started_program_holds_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let slot = Slot::lock(dir.path(), "one").unwrap().unwrap();
+    let copy = slot.lock.try_clone().unwrap();
+    assert!(Slot::lock(dir.path(), "one").unwrap().is_none());
+    drop(slot);
+    assert!(Slot::lock(dir.path(), "one").unwrap().is_some());
+    drop(copy);
+}
+
 /// A publication leaves no copy behind on a checkout only workers use, not
 /// even one kept while another session used it. A worker still goes back to
 /// such a copy when it can.

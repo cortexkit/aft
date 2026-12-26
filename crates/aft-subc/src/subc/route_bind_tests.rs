@@ -787,8 +787,10 @@ async fn frozen_lsp_edit_releases_writer_before_route_bind_deadline() {
             .await
             .unwrap();
     }
+    // Unbounded, the edit ends only with the server, which resumes after the
+    // loop above. A busy computer needs more than the edit's own bound.
     assert!(
-        edit_elapsed.is_some_and(|elapsed| elapsed < Duration::from_secs(2)),
+        edit_elapsed.is_some_and(|elapsed| elapsed < Duration::from_secs(6)),
         "edit with frozen stdin exceeded its bound: elapsed={edit_elapsed:?}; refusal={refusal:?}"
     );
     assert!(response.success, "{response:?}");

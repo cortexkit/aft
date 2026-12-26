@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Find the one release.yml run whose files a release may publish.
+
+A tag builds nothing. It publishes the files of a manual run of release.yml that
+built, signed and tested the same source. The run was usually made on a branch
+before its merge, so its commit differs from the tag's, but both hold the same
+files. This script finds that run or says what is missing:
+
+  - a manual run (workflow_dispatch) of release.yml in this repository, not in a
+    fork, that finished with success;
+  - its commit is the release's commit or an ancestor, with an equal Git tree;
+  - it still has every file that publishing needs;
+  - no second run meets all of this: nobody could say which one was tested;
+  - its program reports the release's version.
+
+The caller needs Git, both commits in the checkout, and an authenticated gh.
+It prints run_id and commit, and writes them to GITHUB_OUTPUT in a workflow.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+WORKFLOW = "release.yml"
+INSTALLER_ASSETS = Path(__file__).with_name("release-installer-assets.py")
+
+
+class Refused(Exception):
+    """No single run can be published. The message says why and what to do."""
+
+
+def needed_artifacts(commit: str) -> list[str]:
+    return [
+        "installer-assets",
+        f"tested-darwin-arm64-{commit}", f"signed-darwin-x64-{commit}",
+        f"tested-win32-x64-{commit}", f"tested-linux-x64-{commit}",
+        "linux-arm64", "win32-arm64",
+        "linux-arm64-debug", "linux-x64-debug", "windows-arm64-pdb", "windows-x64-pdb",
+    ]
+
+
+def git(*args: str) -> str | None:
+    """Git's answer, or None if it refuses: for example a commit this checkout lacks."""
+    result = subprocess.run(["git", *args], capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def github_list(path: str, key: str) -> list[dict]:
+    pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp", path], text=True))
+    return [item for page in pages for item in page[key]]
+
+
+def foreign(run: dict, repo: str) -> str | None:
+    """Why this isn't a manual run of our release workflow, if it isn't one."""
+    # GitHub can add "@<ref>" to the workflow's path.
+    path = run["path"].split("@")[0]
+    if path != f".github/workflows/{WORKFLOW}":
+        return f"it ran {path}, not {WORKFLOW}"
+    if run["event"] != "workflow_dispatch":
+        return f"it was started by {run['event']}, not by hand"
+    for source in (run.get("repository"), run.get("head_repository")):
+        # A fork that is gone has no repository any more.
+        name = (source or {}).get("full_name")
+        if name != repo:
+            return f"it belongs to {name or 'a deleted repository'}, not to {repo}"
+    return None
+
+
+def same_source(tested: str, commit: str) -> bool:
+    tree = git("rev-parse", "--verify", f"{commit}^{{tree}}")
+    return (tree is not None and git("rev-parse", "--verify", f"{tested}^{{tree}}") == tree
+            and git("merge-base", "--is-ancestor", tested, commit) is not None)
+
+
+def unusable(run: dict, repo: str) -> str | None:
+    """Why the files of a run on the right source can't be published, if they can't."""
+    if run["status"] != "completed":
+        return f"it hasn't finished yet ({run['status']})"
+    if run["conclusion"] != "success":
+        return f"it ended with {run['conclusion']}"
+    kept = {}
+    # A rerun can upload a name again; the download takes the newest, so this does, too.
+    for artifact in sorted(github_list(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100", "artifacts"),
+                           key=lambda artifact: artifact["id"]):
+        kept[artifact["name"]] = artifact
+    needed = needed_artifacts(run["head_sha"])
+    missing = [name for name in needed if name not in kept]
+    if missing:
+        return f"it has no {', '.join(missing)}"
+    expired = [name for name in needed if kept[name]["expired"]]
+    if expired:
+        return f"GitHub has deleted its expired files: {', '.join(expired)}"
+    return None
+
+
+def describe(run: dict) -> str:
+    return f"run {run['id']} ({run['html_url']}, commit {run['head_sha'][:12]})"
+
+
+def find(repo: str, commit: str) -> dict:
+    start = (f"Start a build of exactly this source on a branch that holds it "
+             f"(gh workflow run {WORKFLOW} --ref <branch>), wait until it succeeds, test its files, then try again.")
+    runs = github_list(f"repos/{repo}/actions/workflows/{WORKFLOW}/runs?event=workflow_dispatch&per_page=100",
+                       "workflow_runs")
+    # The run that asks is itself a run on this source when it rehearses publishing.
+    runs = sorted((run for run in runs if str(run["id"]) != os.environ.get("GITHUB_RUN_ID")),
+                  key=lambda run: run["id"], reverse=True)
+    usable, refused = [], []
+    other = None
+    for run in runs:
+        if not same_source(run["head_sha"], commit):
+            other = other or run
+            continue
+        reason = foreign(run, repo) or unusable(run, repo)
+        if reason:
+            refused.append(f"{describe(run)}: {reason}")
+        else:
+            usable.append(run)
+    if len(usable) > 1:
+        raise Refused(f"{len(usable)} runs built the source of {commit}: {'; '.join(map(describe, usable))}. "
+                      "Nobody can tell which of them was tested. Delete the runs that weren't, then try again.")
+    if usable:
+        return usable[0]
+    if refused:
+        raise Refused(f"no run on the source of {commit} can be published. {'; '.join(refused)}. {start}")
+    newest = f" The newest, {describe(other)}, has other files or isn't in this commit's history." if other else ""
+    raise Refused(f"no manual run of {WORKFLOW} was made on the source of {commit}.{newest} {start}")
+
+
+def check_version(repo: str, run: dict, tag: str) -> None:
+    """Compare the version that the run's own manifest names with the release's."""
+    with tempfile.TemporaryDirectory(prefix="aft-tested-run-") as folder:
+        subprocess.run(["gh", "run", "download", str(run["id"]), "--repo", repo,
+                        "--name", "installer-assets", "--dir", folder], stdout=sys.stderr, check=True)
+        result = subprocess.run([sys.executable, str(INSTALLER_ASSETS), "check-version",
+                                 str(Path(folder) / "release-manifest.json"), "--tag", tag],
+                                capture_output=True, text=True)
+    if result.returncode:
+        raise Refused(f"{describe(run)} isn't a build of {tag}: {result.stderr.strip()}. "
+                      "Set the version in the source first, build that, and use its version for the tag.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--commit", required=True, help="the commit that is released")
+    parser.add_argument("--tag", required=True, help="the release tag, vX.Y.Z")
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"), help="owner/name (default: GITHUB_REPOSITORY)")
+    args = parser.parse_args()
+    if not args.repo:
+        parser.error("--repo or GITHUB_REPOSITORY is required")
+    try:
+        commit = git("rev-parse", "--verify", f"{args.commit}^{{commit}}")
+        if commit is None:
+            raise Refused(f"this checkout has no commit {args.commit}. Fetch it, then try again.")
+        run = find(args.repo, commit)
+        check_version(args.repo, run, args.tag)
+    except Refused as error:
+        message = str(error)
+    except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        message = f"could not read the runs or download a file from GitHub: {error!r}. Nothing was published; try again."
+    else:
+        outputs = f"run_id={run['id']}\ncommit={run['head_sha']}\n"
+        if os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                output.write(outputs)
+        print(outputs, end="")
+        print(f"release-tested-run: {args.tag} publishes the files of {describe(run)}", file=sys.stderr)
+        return 0
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::error title=No tested build to publish::{message}")
+    print(f"release-tested-run: REFUSED: {message}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

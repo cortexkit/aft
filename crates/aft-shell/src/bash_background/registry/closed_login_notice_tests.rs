@@ -1,0 +1,147 @@
+//! The line that a command gets when its program found no login because the
+//! sandbox closes them, from the exit marker to the completion.
+
+use super::test_support::lifecycle_running_fixture;
+use super::*;
+use crate::bash_background::closed_login::{ClosedLogins, MissedLogin, TEST_HOME, WAY_OUT};
+use crate::bash_background::persistence::{read_task, write_task};
+use crate::bash_background::sandbox_refusal::{Enforced, Found};
+use aft_db::login_files::LoginProgram;
+
+const MESSAGE: &str = "npm error code ENEEDAUTH\n";
+const LINE: &str = "AFT's sandbox keeps the person's saved logins closed to this shell, so `npm` finds none, even if they are logged in.";
+
+/// A home folder on this thread, with or without npm's login file.
+fn home(login: bool) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    if login {
+        std::fs::write(home.path().join(".npmrc"), "").unwrap();
+    }
+    TEST_HOME.with(|slot| slot.replace(Some(home.path().to_path_buf())));
+    home
+}
+
+#[test]
+fn a_closed_login_adds_its_line_once_to_the_completion() {
+    let closed = |can_ask| {
+        Some(ClosedLogins {
+            can_ask,
+            ..ClosedLogins::default()
+        })
+    };
+    for (closed, code, login, expected) in [
+        (closed(true), 1, true, Some(true)),
+        (closed(false), 1, true, Some(false)),
+        (closed(true), 0, true, None),
+        (closed(true), 1, false, None),
+        (None, 1, true, None),
+    ] {
+        let label = format!("closed={closed:?} exit={code} login={login}");
+        let _home = home(login);
+        let registry = BgTaskRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let task = lifecycle_running_fixture(&registry, &dir);
+        std::fs::write(&task.paths.stderr, MESSAGE).unwrap();
+        {
+            let mut state = task.lock_state().unwrap();
+            state.metadata.closed_logins = closed;
+            state.metadata.notify_on_completion = true;
+            write_task(&task.paths.json, &state.metadata).unwrap();
+        }
+        registry
+            .finalize_from_marker(&task, ExitMarker::Code(code), None)
+            .unwrap();
+        let first = registry.completion_snapshot_for_task(&task).unwrap();
+        let second = registry.completion_snapshot_for_task(&task).unwrap();
+        for text in [first, second].map(|completion| completion.output_preview) {
+            assert_eq!(
+                text.matches(LINE).count(),
+                usize::from(expected.is_some()),
+                "{label}: {text}"
+            );
+            assert_eq!(
+                text.contains(&format!("{LINE} {WAY_OUT}")),
+                expected == Some(true),
+                "{label}: {text}"
+            );
+        }
+        let expected = expected.map(|can_ask| MissedLogin {
+            program: LoginProgram::Npm,
+            can_ask,
+        });
+        let saved = read_task(&task.paths.json).unwrap();
+        assert_eq!(saved.missed_login, expected, "{label}");
+        assert_eq!(
+            task.snapshot(0).missed_login,
+            expected,
+            "{label}: bash_status would disagree with the completion"
+        );
+    }
+}
+
+/// Each line needs its own cause. A command can meet both.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_result_gets_both_lines_only_when_both_causes_are_shown() {
+    use crate::bash_background::app_launch_block;
+    let _home = home(true);
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let task = lifecycle_running_fixture(&registry, &dir);
+    let mut metadata = task.lock_state().unwrap().metadata.clone();
+    metadata.app_launch_denied = true;
+    metadata.closed_logins = Some(ClosedLogins::default());
+    let open = app_launch_block::SAMPLE;
+    for (output, app_launch, login) in [
+        (MESSAGE.to_owned(), false, true),
+        (open.to_owned(), true, false),
+        (format!("{open}{MESSAGE}"), true, true),
+        ("error: something else\n".to_owned(), false, false),
+    ] {
+        std::fs::write(&task.paths.stderr, &output).unwrap();
+        let ended = scope_runtime::replay_terminal_metadata(
+            metadata.clone(),
+            &task.paths,
+            ExitMarker::Code(1),
+            None,
+            None,
+        );
+        assert_eq!(
+            (ended.app_launch_blocked, ended.missed_login.is_some()),
+            (app_launch, login),
+            "{output}"
+        );
+        let mut text = String::from("output");
+        completion_preview::append_ending_notices(&ended, &mut text, None);
+        assert_eq!(text.contains(app_launch_block::NOTICE), app_launch);
+        assert_eq!(text.contains(LINE), login);
+    }
+}
+
+/// Without bubblewrap a login file can stay open to the command. Then the
+/// program's message has another cause.
+#[test]
+fn a_login_file_that_stayed_open_does_not_count() {
+    let home = home(true);
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let task = lifecycle_running_fixture(&registry, &dir);
+    std::fs::write(&task.paths.stderr, MESSAGE).unwrap();
+    let buffer = BgBuffer::registered(&task.paths, BgMode::Pipes);
+    let mut metadata = task.lock_state().unwrap().metadata.clone();
+    metadata.closed_logins = Some(ClosedLogins::default());
+    let at = |name: &str| home.path().join(name).to_string_lossy().into_owned();
+    for (open, expected) in [
+        (vec![], true),
+        (vec![at(".npmrc")], false),
+        (vec![at("")], false),
+        (vec![at(".np"), at(".cargo")], true),
+    ] {
+        let enforced = Enforced {
+            mounts: Some(false),
+            open_reads: open,
+        };
+        let found = Found::search(&metadata, Some(1), &buffer, &enforced);
+        assert_eq!(found.login.is_some(), expected, "{enforced:?}");
+    }
+}

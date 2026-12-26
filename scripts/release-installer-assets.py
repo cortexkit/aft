@@ -35,8 +35,9 @@ PAGE_MARKER = "[//]: # (settings:"
 # Daemons before 0.25.12 refuse the safety marks in AFT's settings declaration
 # (issue #2031). Before 0.25.19, a daemon on a new computer doesn't recognise
 # AFT as CortexKit's own, so AFT gets none of the vault permissions in its
-# manifest: no bots and no saved keys.
-REQUIRES_CORE = "0.25.19"
+# manifest: no bots and no saved keys. Before 0.25.37, a daemon installs the
+# macOS app but doesn't recognise the program in it as CortexKit's own.
+REQUIRES_CORE = "0.25.37"
 # What `ck upgrade --undo` needs to know about AFT's data. Stores are databases
 # that it copies before an upgrade and puts back; the key is the file's path in
 # AFT's data folder. Formats are files that it leaves as they are, so it must
@@ -200,17 +201,37 @@ def write_notices(directory: Path, output: Path) -> None:
             )
 
 
+def check_reported_version(reports: str, tag: str) -> None:
+    if reports != (expected := f"aft {tag.removeprefix('v')}"):
+        raise ValueError(f"release binary reports {reports!r}, expected {expected!r}")
+
+
+def read_version(binary: Path) -> str:
+    return subprocess.check_output([binary, "--version"], text=True, timeout=15).rstrip("\n")
+
+
+def check_version(path: Path, tag: str, program: Path | None) -> None:
+    """Check that already assembled assets, and the program beside them, are the tag's version."""
+    check_manifest(path)
+    entry = json.loads(path.read_text(encoding="utf-8")).get("binaries", {}).get(BINARIES[0])
+    if entry is None:
+        raise ValueError(f"{path} names no version of {BINARIES[0]}")
+    check_reported_version(entry["reports"], tag)
+    if program is not None:
+        check_reported_version(read_version(program), tag)
+
+
 def assemble(directory: Path, output: Path, tag: str | None, macos_app: bool = False) -> None:
     assets = check_archives(directory, macos_app)
     page = read_page(PAGE)
     # Renaming the packaged executable to ck-aft does not change its version output.
-    reports = subprocess.check_output([output / "aft-linux-x64", "--version"], text=True, timeout=15).rstrip("\n")
+    reports = read_version(output / "aft-linux-x64")
     if tag is None:
         # A rehearsal has no tag, so the program itself names the version.
         if not re.fullmatch(r"aft [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", reports):
             raise ValueError(f"release binary reports {reports!r}, expected 'aft' and a version")
-    elif reports != (expected := f"aft {tag.removeprefix('v')}"):
-        raise ValueError(f"release binary reports {reports!r}, expected {expected!r}")
+    else:
+        check_reported_version(reports, tag)
 
     versions = read_formats(output / "aft-linux-x64")
 
@@ -243,10 +264,17 @@ def main() -> None:
                           help=f"whether the {APP_TARGET} ZIP holds an app instead of the bare program")
     check = commands.add_parser("check-manifest")
     check.add_argument("manifest", type=Path)
+    tagged = commands.add_parser("check-version")
+    tagged.add_argument("manifest", type=Path)
+    tagged.add_argument("--tag", required=True, help="the release tag the version must match")
+    tagged.add_argument("--program", type=Path, help="also ask this program for its version")
     args = parser.parse_args()
     try:
         if args.command == "assemble":
             assemble(args.directory, args.output, args.tag, args.macos_app == "true")
+        elif args.command == "check-version":
+            check_version(args.manifest, args.tag, args.program)
+            print(f"{args.manifest} is version {args.tag}")
         else:
             check_manifest(args.manifest)
             print(f"Validated {args.manifest}")

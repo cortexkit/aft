@@ -103,6 +103,12 @@ impl PreparedSlice {
     }
 }
 
+impl AsRef<[u8]> for EncodedSlice {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 impl EncodedSlice {
     fn slice(&self, path: &str) -> Option<Arc<FileSlice>> {
         let cache = super::slice_cache::shared();
@@ -290,6 +296,14 @@ impl<B: SliceSource> OverlaySlices<B> {
             path.to_string(),
             ReplacedSlice::Encoded(Arc::new(prepared.slice)),
         );
+    }
+
+    /// `path`'s replaced slice, when it is held encoded.
+    pub(crate) fn encoded(&self, path: &str) -> Option<Arc<EncodedSlice>> {
+        match self.replaced.slices.get(path)? {
+            ReplacedSlice::Encoded(slice) => Some(Arc::clone(slice)),
+            ReplacedSlice::Built(_) => None,
+        }
     }
 
     /// Removes a file from the checkout.

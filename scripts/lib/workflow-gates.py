@@ -342,18 +342,21 @@ def is_cache_save(step: dict[str, Any]) -> bool:
     return isinstance(uses, str) and uses.strip().startswith("actions/cache/save@")
 
 
-def is_cache_prune(job_id: str, job: dict[str, Any]) -> bool:
-    """The cache-retention job is maintenance, not a train check."""
-    steps = job.get("steps")
-    return (
-        job_id == "rust-cache-prune"
-        and job.get("if") == "${{ !cancelled() && github.ref == 'refs/heads/main' && toJSON(inputs.cache_write) != 'false' }}"
-        and isinstance(steps, list)
-        and len(steps) == 2
-        and all(isinstance(step, dict) for step in steps)
-        and steps[0].get("uses") == "actions/checkout@v5"
-        and steps[1].get("run") == "python3 scripts/prune-rust-cache.py"
-    )
+def only_fills_cache(workflow: dict[str, Any], steps: Any) -> bool:
+    """A job that saves a cache in a workflow no landing starts.
+
+    Its own push trigger already leaves trains out, and pull requests and the
+    merge queue can't start it either, so its condition only keeps a run started
+    by hand on another branch from writing. Nothing else in such a workflow is
+    a check that a landing waits for.
+    """
+    on = workflow.get("on")
+    if not isinstance(on, dict) or not set(on) <= {"push", "schedule", "workflow_dispatch"}:
+        return False
+    push = on.get("push")
+    if "push" in on and not (isinstance(push, dict) and push.get("branches") == ["main"]):
+        return False
+    return isinstance(steps, list) and any(isinstance(s, dict) and is_cache_save(s) for s in steps)
 
 
 def classify(condition: str) -> str | None:
@@ -393,8 +396,8 @@ def scan(path: str) -> tuple[list[str], list[str], str]:
         for job_id, job in jobs.items():
             if not isinstance(job, dict):
                 continue
-            entries = [] if is_cache_prune(job_id, job) else [("", job.get("if"))]
             steps = job.get("steps")
+            entries = [] if only_fills_cache(workflow, steps) else [("", job.get("if"))]
             if isinstance(steps, list):
                 entries += [
                     (step_label(s), s.get("if"))

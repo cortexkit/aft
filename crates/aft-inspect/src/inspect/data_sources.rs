@@ -18,7 +18,9 @@ use std::time::Instant;
 #[cfg(test)]
 pub(crate) use crate::data_layer::bound_checkouts::note_root;
 pub(crate) use crate::data_layer::bound_checkouts::RootKind;
-use crate::data_layer::bound_checkouts::{bound_checkout_roots, newest_bound_checkouts, root_kind};
+use crate::data_layer::bound_checkouts::{
+    bind_changes, bound_checkout_roots, newest_bound_checkouts, root_kind, wait_for_bind_change,
+};
 use crate::data_layer::runtime::DataCheckout;
 use crate::inspect::job::{canonicalize_normalized, normalize_path, CallgraphSnapshot};
 /// How long a dead-code run waits for recorded edits to reach the call
@@ -255,25 +257,30 @@ pub(crate) const TODOS_OUTSIDE_REPOSITORIES: &str = "not inside any repository i
 pub(crate) const TODOS_REPOSITORIES_NOT_INDEXED: &str =
     "repositories in this folder not indexed yet";
 
-fn bound_view(
+fn bound_checkout(
     project_root: &Path,
-) -> Result<crate::data_layer::checkout::CheckoutView, crate::inspect::inventory::StoreListMiss> {
+) -> Result<Arc<DataCheckout>, crate::inspect::inventory::StoreListMiss> {
     use crate::inspect::inventory::StoreListMiss;
     let root = canonicalize_normalized(project_root);
     // Upgraded under the lock, compared after it: comparing resolves each
     // checkout's root on disk.
     let bound = newest_bound_checkouts();
-    let Some(checkout) = bound
+    bound
         .into_iter()
         .find(|checkout| canonicalize_normalized(checkout.root()) == root)
-    else {
-        return Err(match root_kind(&root) {
+        .ok_or_else(|| match root_kind(&root) {
             RootKind::Repositories => StoreListMiss::FolderOfRepositories,
             RootKind::Withheld => StoreListMiss::Withheld,
             RootKind::Own => StoreListMiss::NotBound,
-        });
-    };
-    checkout.view().ok_or(StoreListMiss::NotPublished)
+        })
+}
+
+fn bound_view(
+    project_root: &Path,
+) -> Result<crate::data_layer::checkout::CheckoutView, crate::inspect::inventory::StoreListMiss> {
+    bound_checkout(project_root)?
+        .view()
+        .ok_or(crate::inspect::inventory::StoreListMiss::NotPublished)
 }
 
 /// The applied generation of the checkout view [`bound_inventory`] reads.
@@ -300,6 +307,81 @@ pub fn bound_inventory(
     use crate::inspect::inventory::InspectInventory;
     let view = bound_view(project_root)?;
     InspectInventory::from_view(project_root, &view)
+}
+
+/// [`bound_inventory`], for a thread that runs while the root is still being
+/// opened: it waits until the root's checkout is bound and has published its
+/// text index, whether or not its call graph is built. `wait` limits the time
+/// in which the text index is not even being built. The wait ends early when
+/// no list will come, because the indexes are off or have failed, and when
+/// `wanted` says that nobody needs it any more.
+#[doc(hidden)]
+pub fn bound_inventory_within(
+    project_root: &Path,
+    wait: std::time::Duration,
+    wanted: impl Fn() -> bool,
+) -> Result<crate::inspect::inventory::InspectInventory, crate::inspect::inventory::StoreListMiss> {
+    use crate::inspect::inventory::StoreListMiss;
+    use std::time::Duration;
+    // Publishing the text index is signalled. Nothing signals that a build was
+    // queued or that the index has finished comparing its files with the disk,
+    // so those are looked up this often.
+    const SLICE: Duration = Duration::from_millis(100);
+    const BUILDING_SLICE: Duration = Duration::from_secs(1);
+    let mut deadline = Instant::now() + wait;
+    // Nothing was published when this looked first, so whatever is published
+    // later comes from a scan of the files made since.
+    let mut unpublished = false;
+    loop {
+        let binds = bind_changes();
+        let miss = match bound_inventory(project_root) {
+            Ok(inventory) => return Ok(inventory),
+            Err(miss) => miss,
+        };
+        let checkout = match miss {
+            StoreListMiss::NotBound => None,
+            StoreListMiss::NotPublished | StoreListMiss::Rescanning => {
+                bound_checkout(project_root).ok()
+            }
+            _ => return Err(miss),
+        };
+        let Some(checkout) = checkout else {
+            if !wanted()
+                || Instant::now() >= deadline
+                || crate::data_layer::runtime::bind_failed(&canonicalize_normalized(project_root))
+            {
+                return Err(miss);
+            }
+            wait_for_bind_change(binds, deadline, &wanted);
+            continue;
+        };
+        loop {
+            let mut generation = checkout.checkout().readiness_generation();
+            match checkout.view() {
+                Some(view) if unpublished => {
+                    return crate::inspect::inventory::InspectInventory::from_new_view(
+                        project_root,
+                        &view,
+                    );
+                }
+                Some(view) if !view.rescanning() => break,
+                Some(_) => {}
+                None => unpublished = true,
+            }
+            let building = checkout.first_text_building();
+            if building {
+                deadline = Instant::now() + wait;
+            }
+            if checkout.last_failure().is_some() || !wanted() || Instant::now() >= deadline {
+                return Err(miss);
+            }
+            let slice = if building { BUILDING_SLICE } else { SLICE };
+            checkout.checkout().wait_for_readiness_change(
+                &mut generation,
+                slice.min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
 }
 
 /// How long the TODO count waits for a bound checkout that is building or

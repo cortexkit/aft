@@ -33,10 +33,6 @@ on:
         default: true
 
 env:
-  # Preserve the compiler cache daemon and its statistics between build steps.
-  SCCACHE_IDLE_TIMEOUT: "0"
-  # Other refs and the soak can still read main's shared compiler cache.
-  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && inputs.cache_write && 'READ_WRITE' || 'READ_ONLY' }}
   AFT_CI_CACHE_READ_ONLY: ${{ !inputs.cache_write }}
   AFT_CI_ARTIFACT_PREFIX: ${{ inputs.soak_lane && format('{0}-', inputs.soak_lane) || '' }}
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -59,9 +55,11 @@ jobs:
     # Without stored build results a slow runner needs more than 25 minutes.
     timeout-minutes: 45
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_INCREMENTAL: "0"
+      # Same optimization as stage, and the profile whose third-party crates
+      # are stored for all optimized Linux builds. Only stage keeps symbols.
+      CARGO_PROFILE: ${{ inputs.cargo_profile == 'stage' && 'ci-storm' || 'release' }}
+      CARGO_PROFILE_DIR: ${{ inputs.cargo_profile == 'stage' && 'ci-storm' || 'release' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -73,17 +71,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          shared-key: e2e-linux-${{ inputs.cargo_profile }}
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: linux-ci-storm
 
       - name: Build shared AFT binary (Linux x64)
         run: cargo build --profile "$CARGO_PROFILE" -p agent-file-tools --features wasm-grammars
@@ -111,9 +102,11 @@ jobs:
     # Without stored build results a slow runner needs more than 25 minutes.
     timeout-minutes: 45
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_INCREMENTAL: "0"
+      # Same optimization as stage, and the profile whose third-party crates
+      # are stored for all optimized Linux builds. Only stage keeps symbols.
+      CARGO_PROFILE: ${{ inputs.cargo_profile == 'stage' && 'ci-storm' || 'release' }}
+      CARGO_PROFILE_DIR: ${{ inputs.cargo_profile == 'stage' && 'ci-storm' || 'release' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -125,19 +118,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          prefix-key: aft-rust-v1
-          shared-key: linux-opencode2-${{ inputs.cargo_profile }}-wasm-hooks
-          env-vars: ImageOS
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: linux-ci-storm
 
       # The OpenCode 2 harness verifies the executable against producer-owned
       # metadata and requires the checkout SHA in `aft --version`, so this
@@ -163,7 +147,7 @@ jobs:
           chmod +x "$artifact_dir/aft" "$artifact_dir/aft.real"
           sha256=$(sha256sum "$artifact_dir/aft" | cut -d ' ' -f 1)
           manifest_profile="$CARGO_PROFILE"
-          if [ "$manifest_profile" = "stage" ]; then
+          if [ "$manifest_profile" = "ci-storm" ]; then
             manifest_profile="ci-release"
           fi
           printf '{"git_sha":"%s","build_profile":"%s","sha256":"%s","source":"same-sha-artifact"}\n' \
@@ -506,8 +490,6 @@ jobs:
     # on its own. Leave time for runner setup and the native e2e suite as well.
     timeout-minutes: 60
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
     steps:
@@ -540,20 +522,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: runner.environment == 'github-hosted'
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        if: runner.environment == 'github-hosted'
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          shared-key: e2e-windows-${{ inputs.cargo_profile }}
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: windows-x64-stage
 
       - name: Build AFT binary (Windows x64)
         run: python scripts/ci-stage-aft.py cargo rustc --profile $env:CARGO_PROFILE --bin aft --target x86_64-pc-windows-msvc -p agent-file-tools --timings --features wasm-grammars
@@ -620,8 +592,6 @@ jobs:
     # Publication still tests the shipped release binary in release.yml.
     timeout-minutes: 95
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE: ${{ inputs.cargo_profile == 'stage' && 'dev' || 'release' }}
@@ -652,25 +622,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: runner.environment == 'github-hosted'
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        if: runner.environment == 'github-hosted'
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      # cache-bin: false makes rust-cache safe on macOS: the old failure was
-      # the cached ~/.cargo/bin shim overwriting the fresh cargo shim (which
-      # then misread argv as rustup-init). Excluding bin keeps the dependency
-      # artifacts without touching shims.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          shared-key: e2e-macos-${{ env.CARGO_PROFILE }}
-          cache-bin: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: macos-dev
 
       - name: Build AFT binary (macOS native)
         run: python3 scripts/ci-stage-aft.py cargo rustc --profile "$CARGO_PROFILE" --bin aft -p agent-file-tools --timings --features wasm-grammars

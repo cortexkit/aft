@@ -22,6 +22,7 @@ NATIVE_CI_IMPORTS = {
         "__isoc23_sscanf@GLIBC_2.38",
         "__isoc23_strtol@GLIBC_2.38",
         "__libc_start_main@GLIBC_2.34",
+        "exp@GLIBC_2.29",
         "expf@GLIBC_2.27",
         "fcntl64@GLIBC_2.28",
         "fstat@GLIBC_2.33",

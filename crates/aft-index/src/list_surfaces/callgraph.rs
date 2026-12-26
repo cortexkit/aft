@@ -50,7 +50,7 @@ pub static CALLGRAPH_SURFACES: &[SurfaceEntry] = &[
                 reason: Reason::Cap,
                 kind: ReasonKind::Selecting,
                 predicate_name:
-                    "HUB_SUMMARY_LIMIT, callers_result, test_hidden_summary, included_summary",
+                    "HUB_SUMMARY_LIMIT, known_callers_of, test_hidden_summary, included_summary",
             },
             ReasonEntry {
                 reason: Reason::Depth,

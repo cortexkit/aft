@@ -1,7 +1,7 @@
 //! Child reaping, exit-marker finalization, and I/O handle release.
 
 use super::*;
-use crate::bash_background::app_launch_block;
+use crate::bash_background::sandbox_refusal::Found;
 use crate::local_secret::scrub::PipeDrain;
 
 /// Closes a finished task's pre-opened I/O handles: the pinned session, task,
@@ -388,20 +388,21 @@ impl BgTaskRegistry {
         // Windows can wait for conhost, and that must not hold the state lock.
         let mut retired_pty_runtime = None;
         // Read the output before taking the lock for the transition.
-        let app_launch_blocked = matches!(marker, ExitMarker::Code(code) if code != 0)
-            && task
+        let found = match marker {
+            ExitMarker::Code(code) if code != 0 => task
                 .lock_state()
                 .ok()
                 .map(|state| {
-                    let mounts = state
-                        .io_handles
-                        .as_ref()
-                        .and_then(TaskIoHandles::mounts_applied);
-                    (state.metadata.clone(), state.buffer.clone(), mounts)
+                    let enforced = state.io_handles.as_ref().map(TaskIoHandles::enforced);
+                    (state.metadata.clone(), state.buffer.clone(), enforced)
                 })
-                .is_some_and(|(metadata, buffer, mounts)| {
-                    app_launch_block::blocked(&metadata, &buffer, mounts)
-                });
+                .map(|(metadata, buffer, enforced)| {
+                    let enforced = enforced.unwrap_or_default();
+                    Found::search(&metadata, Some(code.into()), &buffer, &enforced)
+                })
+                .unwrap_or_default(),
+            _ => Found::default(),
+        };
         {
             // The aft.db mirror of the terminal row is written when this
             // scope ends, after the state lock is released: the aft.db mutex
@@ -482,7 +483,7 @@ impl BgTaskRegistry {
                         marker.clone(),
                         reason.clone(),
                     );
-                    metadata.app_launch_blocked = app_launch_blocked;
+                    found.save(&mut metadata);
                     metadata
                 };
                 // Capture uncertainty must not turn a successful command

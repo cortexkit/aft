@@ -1108,6 +1108,14 @@ pub(crate) fn start(connection_file: &Path, app: &Arc<crate::context::App>, stor
     count(Started);
 }
 
+/// Write what the display store still collects. Called once the module's
+/// connection has ended, before the process exits.
+pub(in crate::subc) fn stop() {
+    if let Some(writer) = SENDER.get() {
+        writer.store.stop();
+    }
+}
+
 async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Receiver<()>) {
     use subc_client_rs::ConsumerOptions;
     let writer = SENDER.get().expect("display writer started");

@@ -20,11 +20,15 @@ mod build_job;
 #[cfg(test)]
 mod build_job_tests;
 mod census;
+mod program_job;
+#[cfg(test)]
+mod program_job_tests;
 #[cfg(test)]
 mod tests;
 mod wait_log;
 use build_job::{Limits, Overtaken, Runon};
 pub(super) use census::retained_memory;
+use program_job::Writer;
 pub(super) use wait_log::BashPhase;
 use wait_log::{Reason, Tool, WaitLog};
 
@@ -301,6 +305,8 @@ struct Registry {
     calls: HashMap<Request, Call>,
     unrecorded: HashMap<Request, Unrecorded>,
     waiters: HashMap<Request, Waiter>,
+    /// Running calls that may change files, for the jobs of Code Mode programs.
+    writers: HashMap<Request, Writer>,
     checks: HashMap<Request, KeyCheck>,
     replays: VecDeque<Withdrawal>,
     withdrawing: HashMap<(super::ProjectRootId, LedgerKey), Vec<WaitCharge>>,
@@ -463,6 +469,7 @@ impl Registry {
         // from before the request arrived: its arrival withdrew that one.
         self.recent
             .retain(|_, entry| now - entry.touched < RECENT_IDLE);
+        self.expire_writers(now);
         let forgotten: Vec<_> = if self.waiters.is_empty() {
             Vec::new()
         } else {
@@ -595,19 +602,22 @@ impl Registry {
 
     /// The handoff state of a call, whether or not it took a position.
     fn handoff_state(&mut self, request: Request) -> Option<&mut Handoff> {
-        match self.calls.get_mut(&request) {
-            Some(call) => Some(&mut call.handoff),
-            None => self
-                .unrecorded
-                .get_mut(&request)
-                .map(|entry| &mut entry.handoff),
+        if let Some(call) = self.calls.get_mut(&request) {
+            return Some(&mut call.handoff);
         }
+        if let Some(entry) = self.unrecorded.get_mut(&request) {
+            return Some(&mut entry.handoff);
+        }
+        self.writers
+            .get_mut(&request)
+            .map(|writer| &mut writer.handoff)
     }
 
     /// Settle the position of a call whose work is over, whether or not it
-    /// took a position.
+    /// took a position or carries a step at all.
     fn settle(&mut self, request: Request, now: Instant, why: Reason) -> bool {
-        self.finish(request, now, why) || self.finish_unrecorded(request, now, why)
+        let writer_ended = self.end_writer(request, now, why);
+        self.finish(request, now, why) || self.finish_unrecorded(request, now, why) || writer_ended
     }
 
     fn release_waiter(&mut self, request: Request, now: Instant, why: Reason) -> Option<Waiter> {
@@ -715,6 +725,11 @@ impl StepOrder {
         {
             return Admission::Ready(frame);
         }
+        let args = body.get("arguments").unwrap_or(&Value::Null);
+        let writes = changes_files(name, args).unwrap_or(false);
+        if writes {
+            self.registry.lock().unwrap().note_writer(&frame, owner);
+        }
         let step = match call::step(body) {
             Ok(Some(step)) => step,
             Ok(None) => return Admission::Ready(frame),
@@ -733,8 +748,6 @@ impl StepOrder {
                 return Admission::Invalid(frame, error);
             }
         };
-        let args = body.get("arguments").unwrap_or(&Value::Null);
-        let writes = changes_files(name, args).unwrap_or(false);
         let background_shell =
             matches!(name, "bash" | "powershell") && shell_starts_in_background(args);
         // Keyed calls are ordered only after normal admission validation and
@@ -895,9 +908,10 @@ impl StepOrder {
 
     fn register_check(registry: &mut Registry, check: KeyCheck, gate: bool) -> Admission {
         let body = check.frame.body().expect("validated tool call");
+        // Only a program's job is checked without a step of its own.
         let step = call::step(body)
             .expect("validated step")
-            .expect("keyed step");
+            .unwrap_or_else(|| registry.program_step(&check.frame, &check.owner));
         let name = body["name"].as_str().unwrap_or_default();
         let args = body.get("arguments").unwrap_or(&Value::Null);
         let writes = changes_files(name, args).unwrap_or(false);
@@ -1122,7 +1136,9 @@ impl StepOrder {
         };
         state.handed_off = true;
         let stopped = state.stopped;
-        if stopped && registry.settle(request, Instant::now(), Reason::Handoff) {
+        let now = Instant::now();
+        registry.writer_left(request, now);
+        if stopped && registry.settle(request, now, Reason::Handoff) {
             self.changed.notify_one();
         }
         true
@@ -1180,13 +1196,17 @@ impl StepOrder {
         let request = (route, corr);
         registry.local_shell_started(request, task_id);
         registry.shell_phase(request, BashPhase::Running, Some(task_id));
-        if background
-            && registry
-                .calls
-                .get(&request)
-                .is_some_and(|call| call.background_shell)
-            && registry.finish(request, Instant::now(), Reason::ShellStart)
-        {
+        if !background {
+            return;
+        }
+        let now = Instant::now();
+        let writer_ended = registry.end_writer(request, now, Reason::ShellStart);
+        let finished = registry
+            .calls
+            .get(&request)
+            .is_some_and(|call| call.background_shell)
+            && registry.finish(request, now, Reason::ShellStart);
+        if writer_ended || finished {
             self.changed.notify_one();
         }
     }
@@ -1407,6 +1427,7 @@ impl StepOrder {
             }
         }
         let now = Instant::now();
+        registry.close_writers(route, now);
         for (step, index) in forgotten {
             registry.observe_position(&step, index, now, Reason::Forgotten);
         }

@@ -88,6 +88,73 @@ impl Drop for Waiting<'_> {
     }
 }
 
+/// The threads of a whole build. It starts with the priority its checkout
+/// has then, and a call that begins to wait for the build later lifts it: from
+/// the next batch on, the batches run on a pool of a waited-for build.
+pub(crate) struct BuildPool {
+    first: rayon::ThreadPool,
+    /// `None` for a pool that never needs a lift.
+    lift: Option<Lift>,
+}
+
+struct Lift {
+    requested: usize,
+    waiters: Arc<Waiters>,
+    pool: std::sync::OnceLock<Option<rayon::ThreadPool>>,
+}
+
+impl BuildPool {
+    pub(in crate::data_layer) fn new(
+        requested: usize,
+        waiters: &Arc<Waiters>,
+    ) -> Result<Self, ManifestJoinError> {
+        let priority = waiters.pool_priority();
+        Ok(Self {
+            first: pool(requested, priority)?,
+            lift: (priority == Priority::Background).then(|| Lift {
+                requested,
+                waiters: Arc::clone(waiters),
+                pool: std::sync::OnceLock::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn awaited(requested: usize) -> Result<Self, ManifestJoinError> {
+        Ok(Self {
+            first: pool(requested, Priority::Awaited)?,
+            lift: None,
+        })
+    }
+
+    /// Runs the whole build in its first pool.
+    pub(crate) fn install<R: Send>(&self, build: impl FnOnce() -> R + Send) -> R {
+        crate::alloc_trace::install(&self.first, build)
+    }
+
+    /// Runs one batch of the build where [`Self::install`] runs it, or in the
+    /// pool of a waited-for build while a call waits.
+    pub(crate) fn batch<R: Send>(&self, batch: impl FnOnce() -> R + Send) -> R {
+        let lifted = self
+            .lift
+            .as_ref()
+            .filter(|lift| lift.waiters.any())
+            .and_then(|lift| {
+                lift.pool
+                    .get_or_init(|| {
+                        #[cfg(test)]
+                        lift.waiters.pool_priority();
+                        // Without it the build only stays slower.
+                        pool(lift.requested, Priority::Awaited).ok()
+                    })
+                    .as_ref()
+            });
+        match lifted {
+            Some(pool) => crate::alloc_trace::install(pool, batch),
+            None => batch(),
+        }
+    }
+}
+
 pub(crate) fn pool(
     requested: usize,
     priority: Priority,
@@ -193,6 +260,28 @@ mod tests {
         assert!(matches!(waiters.priority(), Priority::Awaited));
         drop(second);
         assert!(matches!(waiters.priority(), Priority::Background));
+    }
+
+    /// A call that begins to wait once a build runs moves the build's next
+    /// batches to a waited-for pool, and they go back when it stops.
+    #[test]
+    fn a_running_build_is_lifted_while_a_call_waits() {
+        let waiters = Arc::new(Waiters::default());
+        let build = BuildPool::new(2, &waiters).unwrap();
+        build.install(|| {
+            let own = std::thread::current().id();
+            let batch = || build.batch(|| std::thread::current().id());
+            assert_eq!(batch(), own);
+            let waiting = waiters.enter();
+            assert_ne!(batch(), own);
+            assert_ne!(batch(), own);
+            drop(waiting);
+            assert_eq!(batch(), own);
+        });
+        assert_eq!(
+            waiters.take_pool_priorities(),
+            [Priority::Background, Priority::Awaited]
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Real proxy requests against a vault that files its approval cards itself.
 
+use super::unfilled::{line, Cause};
 use super::vault_tests::{condition, live_config, record, Clock, PhoneGuard};
 use super::*;
 use crate::secret::transport::fake::FakeClaustrum;
@@ -150,6 +151,16 @@ async fn a_request_with_two_keys_goes_out_only_when_both_are_released() {
 async fn stopping_the_command_ends_a_wait_for_the_vaults_card() {
     let mut wait = waiting(false).await;
     wait.proxy.stop();
+    assert_eq!(
+        wait.proxy.saved_key_lines(),
+        [line(
+            "test",
+            "localhost",
+            Cause::Open { notice: false },
+            false
+        )],
+        "AFT can't promise a notice about the vault's own card"
+    );
     let calls = wait.daemon.state.lock().unwrap().calls;
     // Longer than the pause between two asks.
     tokio::time::sleep(Duration::from_secs(3)).await;

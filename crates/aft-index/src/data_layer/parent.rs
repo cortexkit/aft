@@ -147,12 +147,20 @@ impl ChildCheckouts {
         }
     }
 
-    /// Has every bound child compare its files with its state again, after
-    /// the parent's watcher lost events.
+    /// Has every bound child compare its files with its state again.
     #[doc(hidden)]
     pub fn rescan(&self) {
         for checkout in self.bound() {
             checkout.rescan();
+        }
+    }
+
+    /// [`Self::rescan`] after the watcher lost events; see
+    /// [`DataCheckout::rescan_after_loss`].
+    #[doc(hidden)]
+    pub fn rescan_after_loss(&self) {
+        for checkout in self.bound() {
+            checkout.rescan_after_loss();
         }
     }
 

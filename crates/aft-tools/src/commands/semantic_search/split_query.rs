@@ -323,9 +323,14 @@ impl PatternFile {
         });
         // A preview must not populate the shared symbol index: its readiness
         // determines which ranking methods a later search can use. So the
-        // index is only read here, and a parse on a miss is not kept.
+        // index is only read here, and a parse on a miss is not kept. Nothing
+        // fills that index for another checkout, but the checkout's own
+        // records can hold the file's symbols.
         let cached = super::waits::timed(super::waits::SearchWait::FileRead, || {
-            crate::parser::fresh_cached_symbols(&ctx.symbol_cache(), self.path())
+            crate::parser::fresh_cached_symbols(&ctx.symbol_cache(), self.path()).or_else(|| {
+                let view = ctx.data_checkout()?.view()?;
+                crate::data_layer::outline::stored_symbols(&view, self.path())
+            })
         });
         let symbols = cached.or_else(|| {
             super::waits::timed(super::waits::SearchWait::Parse, || {

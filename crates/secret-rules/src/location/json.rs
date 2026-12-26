@@ -77,7 +77,7 @@ pub(crate) fn evaluate(
     let value: serde_json::Value = if request.body.is_empty() {
         serde_json::Value::Null
     } else {
-        serde_json::from_slice(request.body).map_err(|_| RequestRefusal::MalformedJsonBody)?
+        serde_json::from_slice(request.body).map_err(|_| malformed(request.body))?
     };
 
     let mut outcomes = Vec::with_capacity(rules.len());
@@ -110,6 +110,32 @@ pub(crate) fn evaluate(
         outcomes,
         rewritten_body,
     })
+}
+
+/// Why `body` can't be parsed. Half of a surrogate pair is the one fault that
+/// other JSON parsers let pass, so it has a refusal of its own.
+fn malformed(body: &[u8]) -> RequestRefusal {
+    let mut readable = body.to_vec();
+    let mut index = 0;
+    while index < readable.len() {
+        if readable[index] != b'\\' {
+            index += 1;
+            continue;
+        }
+        index += match unicode_escape(&readable, index) {
+            Some((code, len)) => {
+                if char::from_u32(code).is_none() {
+                    readable[index + 2..index + len].copy_from_slice(b"fffd");
+                }
+                len
+            }
+            None => 2,
+        };
+    }
+    match serde_json::from_slice::<serde::de::IgnoredAny>(&readable) {
+        Ok(_) if readable != body => RequestRefusal::LoneSurrogate,
+        _ => RequestRefusal::MalformedJsonBody,
+    }
 }
 
 /// The deepest object/array nesting the duplicate check will walk.
@@ -257,7 +283,7 @@ fn evaluate_pointer(
     if body.get(span.0..span.1) != Some(escaped.as_bytes()) {
         return Err(RequestRefusal::MalformedJsonBody);
     }
-    let replacement = encode_for_location(key, &rule.label, &rule.location)?;
+    let replacement = encode_for_location(key, &rule.label, &rule.location, b"")?;
     edits.push(Edit {
         start: span.0,
         end: span.1,
@@ -267,6 +293,53 @@ fn evaluate_pointer(
         byte_start: span.0,
         byte_end: span.1,
         replacement: Zeroizing::new(replacement),
+    })
+}
+
+/// Whether some pointer leads to a string that is exactly `label`'s placeholder.
+pub(super) fn can_be_filled(request: &RequestView<'_>, label: &str) -> bool {
+    // A vault's pointer names a member or an item, never the whole body.
+    let inside = matches!(
+        request.body.get(skip_ws(request.body, 0)),
+        Some(b'{' | b'[')
+    );
+    inside && is_json_string_value(request.body, label) && evaluate(request, &[], &[]).is_ok()
+}
+
+/// True when a string value in `body` is exactly `label`'s placeholder. Member
+/// names and longer texts that only mention it don't count.
+///
+/// Only strings are looked at, so this also works on the start of a body that
+/// is too large to be read whole.
+pub fn is_json_string_value(body: &[u8], label: &str) -> bool {
+    let placeholder = crate::placeholder::placeholder_text(label);
+    json_strings(body).any(|(start, text)| {
+        let end = start + text.len();
+        text == placeholder.as_bytes()
+            && end < body.len()
+            && body.get(skip_ws(body, end + 1)) != Some(&b':')
+    })
+}
+
+/// The strings in `body` in order, member names included, as they are written
+/// between their quotes. The last one can be cut off.
+pub fn json_string_texts(body: &[u8]) -> impl Iterator<Item = &[u8]> {
+    json_strings(body).map(|(_, text)| text)
+}
+
+/// The same with the offset of each text in `body`.
+fn json_strings(body: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        let quote = body.get(index..)?.iter().position(|byte| *byte == b'"')?;
+        let start = index + quote + 1;
+        let mut end = start;
+        while body.get(end).is_some_and(|byte| *byte != b'"') {
+            end += if body[end] == b'\\' { 2 } else { 1 };
+        }
+        let end = end.min(body.len());
+        index = end + 1;
+        Some((start, &body[start..end]))
     })
 }
 
@@ -467,10 +540,10 @@ fn scan_json_string(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
                     b'r' => out.push(b'\r'),
                     b't' => out.push(b'\t'),
                     b'u' => {
-                        let hex = std::str::from_utf8(bytes.get(index + 2..index + 6)?).ok()?;
-                        let code = u32::from_str_radix(hex, 16).ok()?;
-                        out.extend_from_slice(char::from_u32(code)?.to_string().as_bytes());
-                        index += 4;
+                        let (code, len) = unicode_escape(bytes, index)?;
+                        push_code_point(&mut out, code);
+                        index += len;
+                        continue;
                     }
                     _ => return None,
                 }
@@ -483,6 +556,42 @@ fn scan_json_string(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
         }
     }
     None
+}
+
+/// The code point of the `\u` escape at `index`, and how many bytes it takes.
+///
+/// JSON writes a character beyond U+FFFF, such as most emoji, as two escapes.
+/// Half of such a pair stands for no character, so it comes back as its own
+/// number, which is no `char`.
+fn unicode_escape(bytes: &[u8], index: usize) -> Option<(u32, usize)> {
+    let unit = |at: usize| {
+        let digits = bytes.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let first = unit(index)?;
+    if (0xD800..0xDC00).contains(&first) {
+        if let Some(second) = unit(index + 6).filter(|unit| (0xDC00..0xE000).contains(unit)) {
+            return Some((0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00), 12));
+        }
+    }
+    Some((first, 6))
+}
+
+/// Append `code` as UTF-8. Half of a surrogate pair gets the three bytes that
+/// UTF-8 forbids, so two names with different halves stay different, and
+/// neither equals a name that is valid text.
+fn push_code_point(out: &mut Vec<u8>, code: u32) {
+    match char::from_u32(code) {
+        Some(ch) => out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes()),
+        None => out.extend_from_slice(&[
+            0xE0 | (code >> 12) as u8,
+            0x80 | ((code >> 6) & 0x3F) as u8,
+            0x80 | (code & 0x3F) as u8,
+        ]),
+    }
 }
 
 fn skip_value(bytes: &[u8], start: usize) -> Option<usize> {
