@@ -75,9 +75,9 @@ ort = { version = "=2.0.0-rc.11", default-features = false, features = ["ndarray
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 ndarray = "0.17.2"
 half = "2"
-subc-protocol = "=0.40.0"
-subc-transport = "=0.20.0"
-subc-client-rs = ">=0.49.1, <0.50"
+subc-protocol = "=0.40.14"
+subc-transport = "=0.20.3"
+subc-client-rs = ">=0.52.32, <0.53"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

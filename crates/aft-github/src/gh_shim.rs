@@ -77,6 +77,7 @@ pub mod read_contract;
 mod real_gh;
 mod rename_guard;
 mod repo_scope;
+mod route_census;
 mod rung_cache;
 mod secret_list;
 mod security_advisories;
@@ -775,6 +776,10 @@ fn run_with_native(
     };
     let args = entered.args(args);
     if is_reserved_self_report(args) {
+        // AFT itself asks for `--shim-version` before each shell.
+        if args[0] == "--status" {
+            route_census::update(&paths);
+        }
         print_self_report(&paths, status_audit_requested(args));
         return 0;
     }
@@ -2642,7 +2647,6 @@ fn probe_governance(
         };
     }
     let connection_file = connection_file.to_path_buf();
-    let record_paths = paths.clone();
     let agent_id = agent_id.to_string();
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -2676,17 +2680,17 @@ fn probe_governance(
                 .map_err(|_| ProbeResult::Unreachable)?;
 
             *stage_handle.lock().unwrap() = ProbeStage::CatalogList;
-            let catalog = consumer
-                .catalog_list()
-                .await
-                .map_err(|_| ProbeResult::Unreachable)?;
-            let holder = route_holder(&catalog.modules);
-            record_unexpected_gh_route_advertisers(&record_paths, &holder.unexpected_advertisers);
+            let listed = aft_base::protocol::module_list::listed_module(
+                &consumer,
+                relay_client::RELAY_MODULE_ID,
+            )
+            .await
+            .map_err(|_| ProbeResult::Unreachable)?;
             // Governed writes now travel through the AFT daemon's relay, so
             // discovery asks whether `aft` serves it rather than who holds
             // `gh.route`. The management route opened below is the one each
             // governed write uses.
-            let Some(module_id) = relay_client::relay_holder(&catalog.modules) else {
+            let Some(module_id) = relay_client::relay_holder(listed.as_slice()) else {
                 return Err(ProbeResult::NoRoute);
             };
 

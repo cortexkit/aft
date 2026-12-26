@@ -11,6 +11,7 @@ use super::{
 };
 use crate::bash_background::frames::BashBodies;
 use aft_base::protocol::catalog_presence::CatalogPresence;
+use aft_base::protocol::module_list::{Listing, ModuleList};
 use cortexkit_role_tool_display::{
     schema::{validate_completion, validate_record},
     DisplayKind, DisplayLimits,
@@ -21,7 +22,6 @@ use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
 pub(crate) mod bash_tail;
 mod capture;
-mod catalog_watch;
 pub(super) mod counters;
 mod diagnostics;
 mod edit_hunks;
@@ -31,7 +31,6 @@ mod store;
 pub(in crate::subc) use capture::with_detail_byte_limit_for_test;
 #[cfg(any(test, all(unix, feature = "test-hooks")))]
 pub use capture::{test_record_pin, with_test_resolver};
-use catalog_watch::CatalogWatch;
 use counters::{count, Counter::*};
 pub(crate) use notice_pull::publish_awaited_notice;
 #[cfg(all(test, unix))]
@@ -1120,7 +1119,7 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
     use subc_client_rs::ConsumerOptions;
     let writer = SENDER.get().expect("display writer started");
     let mut consumer = None;
-    let mut provider = DisplayProvider::default();
+    let mut provider = DisplayProvider::new(ModuleList::of(&connection_file));
     while let Some(entry) = next_display_entry(&writer.outbox, &mut receiver).await {
         if consumer.is_none() {
             let options = ConsumerOptions {
@@ -1130,7 +1129,7 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
             match crate::subc::registration::connect_consumer("display", &connection_file, options)
                 .await
             {
-                Ok(client) => consumer = Some(client),
+                Ok(client) => consumer = Some(Arc::new(client)),
                 Err(_) => count(WriterConnect),
             }
         }
@@ -1150,11 +1149,10 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
     }
 }
 
-#[derive(Default)]
 struct DisplayProvider {
     presence: CatalogPresence,
     catalog_epoch: u64,
-    watch: CatalogWatch,
+    modules: Arc<ModuleList>,
     route: Option<DisplayRoute>,
 }
 
@@ -1165,9 +1163,18 @@ struct DisplayRoute {
 }
 
 impl DisplayProvider {
+    fn new(modules: Arc<ModuleList>) -> Self {
+        Self {
+            presence: CatalogPresence::default(),
+            catalog_epoch: 0,
+            modules,
+            route: None,
+        }
+    }
+
     async fn send(
         &mut self,
-        client: &SubcConsumer,
+        client: &Arc<SubcConsumer>,
         writer_limits: &parking_lot::Mutex<DisplayLimits>,
         entry: &outbox::Entry,
     ) -> bool {
@@ -1177,18 +1184,26 @@ impl DisplayProvider {
             // its last running declarations carry over to a reconnect.
             self.route = None;
             self.presence = CatalogPresence::default();
-            self.watch = CatalogWatch::default();
             self.catalog_epoch = epoch;
         }
-        // Check already delivered catalog events before trusting a retained route.
-        self.watch.drain();
+        // With the process's catalog watch running this costs no request.
+        // Without it, a request for one module proves the list current.
+        let watched = self.modules.watched();
+        let from_watch = watched.is_some();
+        let listing = match watched {
+            Some(listing) => listing,
+            None => match self.listing(client, epoch).await {
+                Some(listing) => listing,
+                None => return true,
+            },
+        };
         let route = match self.route.take() {
-            Some(route) if self.watch.covers(route.generation) => route,
+            Some(route) if route.generation == listing.generation => route,
             stale => {
                 if let Some(route) = stale {
                     close_display_route(client, &route.handle).await;
                 }
-                let Some(route) = self.resolve(client, epoch).await else {
+                let Some(route) = self.resolve(client, epoch, listing, from_watch).await else {
                     return true;
                 };
                 *writer_limits.lock() = route.limits.clone();
@@ -1200,7 +1215,7 @@ impl DisplayProvider {
         // Lose that optional kind rather than change its first bytes.
         if entry.body.len() as u64 > route.limits.max_bytes(&entry.kind).unwrap_or(0) {
             count(WriterTooLarge);
-            self.retain_or_close(client, route).await;
+            self.route = Some(route);
             return false;
         }
 
@@ -1211,7 +1226,7 @@ impl DisplayProvider {
         {
             Ok(bytes) => match write_reply(&bytes) {
                 WriteReply::Stored => {
-                    self.retain_or_close(client, route).await;
+                    self.route = Some(route);
                     return false;
                 }
                 WriteReply::Refused => false,
@@ -1235,39 +1250,43 @@ impl DisplayProvider {
         retry
     }
 
-    async fn retain_or_close(&mut self, client: &SubcConsumer, route: DisplayRoute) {
-        if self.watch.covers(route.generation) {
-            self.route = Some(route);
-        } else {
-            close_display_route(client, &route.handle).await;
-        }
-    }
-
-    async fn resolve(&mut self, client: &SubcConsumer, epoch: u64) -> Option<DisplayRoute> {
-        let mut catalog = match client.catalog_list().await {
-            Ok(catalog) => catalog,
+    /// The daemon's list as it is now, or `None` when this record has to wait.
+    async fn listing(&mut self, client: &Arc<SubcConsumer>, epoch: u64) -> Option<Listing> {
+        let listing = match self.modules.current(client).await {
+            Ok(listing) => listing,
             Err(_) => {
                 self.presence = CatalogPresence::default();
                 count(WriterCatalog);
                 return None;
             }
         };
-        if client.current_epoch() != epoch {
-            // catalog.list can reconnect internally; its reply is not tagged
-            // with a transport epoch. Retry without projecting this snapshot.
-            return None;
+        // The request can reconnect internally; its reply is not tagged with a
+        // transport epoch. Retry without projecting this snapshot.
+        (client.current_epoch() == epoch).then_some(listing)
+    }
+
+    async fn resolve(
+        &mut self,
+        client: &Arc<SubcConsumer>,
+        epoch: u64,
+        mut listing: Listing,
+        from_watch: bool,
+    ) -> Option<DisplayRoute> {
+        let mut modules = listing.modules.to_vec();
+        self.presence.update(&mut modules);
+        if from_watch && declared_display(&modules).is_none() {
+            // The announcement of a display server that has just started can
+            // still be on its way, so ask before holding the record back.
+            let current = self.listing(client, epoch).await?;
+            if current.generation != listing.generation {
+                listing = current;
+                modules = listing.modules.to_vec();
+                self.presence.update(&mut modules);
+            }
         }
-        let generation = catalog.generation;
-        self.watch
-            .start_if_supported(client, &catalog.subc_ops)
-            .await;
-        self.watch.drain();
-        if client.current_epoch() != epoch || self.watch.newer_than(generation) {
-            return None;
-        }
-        self.presence.update(&mut catalog.modules);
-        let Some(module_id) = declared_display(&catalog.modules) else {
-            let present = crate::late_result_bus::display::display_claimants(&catalog.modules)
+        let generation = listing.generation;
+        let Some(module_id) = declared_display(&modules) else {
+            let present = crate::late_result_bus::display::display_claimants(&modules)
                 .next()
                 .is_some();
             count(if present {
@@ -1311,9 +1330,8 @@ impl DisplayProvider {
                 None
             }
         };
-        self.watch.drain();
-        if let Some(limits) =
-            limits.filter(|_| client.current_epoch() == epoch && !self.watch.newer_than(generation))
+        if let Some(limits) = limits
+            .filter(|_| client.current_epoch() == epoch && !self.modules.changed_since(generation))
         {
             Some(DisplayRoute {
                 handle,

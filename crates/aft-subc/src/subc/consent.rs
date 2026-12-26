@@ -621,13 +621,15 @@ impl SubcConsentTransport {
         Ok(consumer)
     }
 
-    async fn catalog(self: &Arc<Self>) -> Option<subc_client_rs::CatalogList> {
+    /// Cingulate's entry in the daemon's module list, as a list of at most one.
+    /// `None` when the daemon gave no answer.
+    async fn cingulate(self: &Arc<Self>) -> Option<Vec<subc_client_rs::CatalogEntry>> {
         let transport = Arc::clone(self);
         self.on_own_runtime(async move {
             let consumer = transport.consumer().await?;
-            consumer
-                .catalog_list()
+            aft_base::protocol::module_list::listed_module(&consumer, CINGULATE_MODULE_ID)
                 .await
+                .map(Vec::from_iter)
                 .map_err(|error| ConsentError::Unavailable(error.to_string()))
         })
         .await
@@ -880,11 +882,11 @@ impl SharedSubcConsent {
             if let Some(listed) = claim.watched() {
                 return listed;
             }
-            let catalog = tokio::time::timeout(timeout, transport.catalog())
+            let listed = tokio::time::timeout(timeout, transport.cingulate())
                 .await
                 .ok()
                 .flatten();
-            claim.unwatched(catalog.as_ref().map(|catalog| &catalog.modules[..]))
+            claim.unwatched(listed.as_deref())
         })
     }
 }
@@ -897,19 +899,18 @@ impl ConsentTransport for SharedSubcConsent {
     fn supports_card_presence(&self, timeout: Duration) -> presence::CapabilityFuture {
         let transport = Arc::clone(&self.0);
         Box::pin(async move {
-            tokio::time::timeout(timeout, transport.catalog())
+            tokio::time::timeout(timeout, transport.cingulate())
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|catalog| {
-                    catalog.modules.iter().any(|module| {
-                        module.module_id == CINGULATE_MODULE_ID
-                            && module.capabilities.as_ref().is_some_and(|capabilities| {
-                                capabilities
-                                    .provides
-                                    .iter()
-                                    .any(|name| name == presence::CAPABILITY)
-                            })
+                .is_some_and(|listed| {
+                    listed.iter().any(|module| {
+                        module.capabilities.as_ref().is_some_and(|capabilities| {
+                            capabilities
+                                .provides
+                                .iter()
+                                .any(|name| name == presence::CAPABILITY)
+                        })
                     })
                 })
         })
@@ -931,10 +932,9 @@ impl ConsentTransport for SharedSubcConsent {
     fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
         let transport = Arc::clone(&self.0);
         Box::pin(async move {
-            transport.catalog().await.is_some_and(|catalog| {
-                catalog.modules.iter().any(|module| {
+            transport.cingulate().await.is_some_and(|listed| {
+                listed.iter().any(|module| {
                     module.is_running()
-                        && module.module_id == CINGULATE_MODULE_ID
                         && module.capabilities.as_ref().is_some_and(|caps| {
                             caps.provides
                                 .iter()

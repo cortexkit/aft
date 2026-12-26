@@ -1621,17 +1621,11 @@ impl SynapseState {
             aft_base::registration::connect_consumer(owner, &self.connection_file, options)
                 .await
                 .map_err(|error| classify_transport_failure("route setup", &error))?;
-        let catalog = consumer
-            .catalog_list()
+        let listed = aft_base::protocol::module_list::listed_module(&consumer, SYNAPSE_MODULE_ID)
             .await
             .map_err(|error| classify_call_failure("route setup", &error))?;
-        if !catalog_advertises_operations(&catalog.modules, self.required_operations) {
-            if !catalog
-                .modules
-                .iter()
-                .any(|entry| entry.module_id == SYNAPSE_MODULE_ID)
-                && synapse_is_not_configured(&consumer).await
-            {
+        if !catalog_advertises_operations(listed.as_slice(), self.required_operations) {
+            if listed.is_none() && synapse_is_not_configured(&consumer).await {
                 return Err(SynapseEmbeddingError::Off(MeaningOff::EngineNotInstalled));
             }
             return Err(SynapseEmbeddingError::CapabilityUnavailable(format!(

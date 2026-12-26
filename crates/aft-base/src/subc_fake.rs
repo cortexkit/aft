@@ -94,6 +94,32 @@ pub fn server_describe_reply(request: &Frame) -> Option<Frame> {
     )
 }
 
+/// Answer `catalog.list` as the daemon does: a request that names a module gets
+/// that module alone, and every answer carries the generation of the whole list.
+pub fn catalog_reply(
+    request: &serde_json::Value,
+    generation: u64,
+    modules: &serde_json::Value,
+) -> serde_json::Value {
+    let mut listed = modules.as_array().cloned().unwrap_or_default();
+    if let Some(wanted) = request.get("module_id") {
+        listed.retain(|module| module["module_id"] == *wanted);
+    }
+    serde_json::json!({
+        "op": "catalog.list", "generation": generation, "modules": listed,
+        "subc_ops": ["catalog.list", "route.open"], "catalog_complete": true,
+    })
+}
+
+/// Answer `catalog.list` as a daemon does that knows neither `module_id` nor
+/// `catalog_complete`: always with the whole list.
+pub fn old_catalog_reply(generation: u64, modules: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "op": "catalog.list", "generation": generation, "modules": modules,
+        "subc_ops": ["catalog.list", "route.open"],
+    })
+}
+
 /// Read the next scripted frame, answering advisory probes along the way so
 /// exact assertions about application requests remain unchanged.
 pub async fn read_frame<S>(stream: &mut S) -> Result<Option<Frame>, subc_transport::FrameIoError>

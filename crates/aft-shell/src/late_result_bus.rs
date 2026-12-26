@@ -273,8 +273,13 @@ async fn run(
     health.share_daemon_consumer(&consumer);
     let daemon_connected = Arc::new(AtomicBool::new(true));
     let state = daemon_connected.clone();
+    let modules = aft_base::protocol::module_list::ModuleList::of(&path);
+    let lost = Arc::clone(&modules);
     consumer.on_connection_state(move |event| {
         display::invalidate_reader();
+        if event == ConnectionState::Dropped {
+            lost.connection_lost();
+        }
         state.store(
             matches!(event, ConnectionState::Restored { .. }),
             Ordering::Relaxed,
@@ -285,7 +290,7 @@ async fn run(
         tokio::select! {
             _ = &mut stopped => {},
             _ = drive(database, consumer.clone(), daemon_connected.clone(), &clients) => {},
-            _ = display::watch_reader(consumer.clone(), daemon_connected) => {},
+            _ = display::watch_reader(consumer.clone(), daemon_connected, modules) => {},
             _ = connection_health::monitor(health, current_client) => {},
         }
     }
