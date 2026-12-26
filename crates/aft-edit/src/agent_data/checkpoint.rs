@@ -340,6 +340,7 @@ impl CheckpointStore {
                 name: name.clone(),
                 file_contents,
                 imported_guards,
+                link_targets: HashMap::new(),
                 created_at: *created_at,
                 created_order: *created_order,
                 automatic: is_name_of_saved_change(name),
