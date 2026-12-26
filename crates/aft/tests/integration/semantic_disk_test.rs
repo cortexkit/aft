@@ -990,7 +990,7 @@ fn mismatched_load_preserves_cache_until_replacement_is_written() {
     let logs = take_logs();
     assert!(
         logs.iter().any(|line| {
-            line.contains("fingerprint mismatch")
+            line.contains("fingerprint_mismatch")
                 && line.contains("backend kind")
                 && line.contains("model")
                 && line.contains("base_url host")
