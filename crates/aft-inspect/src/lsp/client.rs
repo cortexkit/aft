@@ -20,6 +20,7 @@ use crate::lsp::jsonrpc::{
 };
 use crate::lsp::position::path_to_uri;
 use crate::lsp::registry::{ServerKind, TeardownMode};
+use crate::lsp::server_start::ConfinedLaunch;
 use crate::lsp::{transport, LspError};
 
 /// Default timeout for interactive LSP requests (hover, goto-def, references, rename).
@@ -1174,6 +1175,34 @@ impl WorkDoneAnalysis {
     }
 }
 
+/// What a worker's sandbox changes about one server's process.
+#[derive(Default)]
+pub(super) struct ServerConfinement {
+    /// The ready command, when the server runs inside the sandbox.
+    pub(super) launch: Option<ConfinedLaunch>,
+    /// The folder whose programs AFT must not name to the server.
+    pub(super) excluded: Option<PathBuf>,
+}
+
+/// The variables that AFT sets for a server of `kind`, on top of `env`.
+pub(super) fn server_environment(
+    kind: &ServerKind,
+    env: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    // Git status may run in server descendants such as build scripts.
+    // Disable its optional index lock so killing a check cannot leave
+    // a stale lock behind; per-server env entries may override it.
+    let mut environment = HashMap::from([("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned())]);
+    environment.extend(env.clone());
+    if kind.pyright_diagnostic_source().is_some() {
+        // Pyright gives its internal checker failure no diagnostic code.
+        // Its localizer reads this before the system locale, so the error
+        // can be distinguished from an ordinary source diagnostic.
+        environment.insert("VSCODE_NLS_CONFIG".into(), r#"{"locale":"en"}"#.into());
+    }
+    environment
+}
+
 /// A client connected to one language server process.
 pub struct LspClient {
     pub(super) teardown: TeardownMode,
@@ -1194,6 +1223,8 @@ pub struct LspClient {
     _rust_analyzer_permit: Option<RustAnalyzerPermit>,
     // Drop runs after the process group has been killed and reaped.
     pub(crate) _typescript_temp_dir: Option<super::typescript_temp::TypeScriptTempDir>,
+    /// The private folders of a sandboxed server, also removed after that.
+    sandbox_lease: Option<Box<dyn Send + Sync>>,
     /// Child PID captured at spawn time. Used by Drop to untrack the
     /// PID from the shared registry; we capture once rather than reading
     /// `child.id()` later because Drop ordering with the Child can race.
@@ -1378,9 +1409,11 @@ impl LspClient {
             child_registry,
             reclaim_root,
             permit,
+            ServerConfinement::default(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_with_worker_permit(
         kind: ServerKind,
         root: PathBuf,
@@ -1391,7 +1424,12 @@ impl LspClient {
         child_registry: LspChildRegistry,
         reclaim_root: Option<&Path>,
         rust_analyzer_permit: Option<RustAnalyzerPermit>,
+        confinement: ServerConfinement,
     ) -> io::Result<Self> {
+        let ServerConfinement {
+            launch: confined,
+            excluded,
+        } = confinement;
         let instance = match &event_tx {
             LspEventSender::Standalone(_) => ServerInstanceId::next(),
             LspEventSender::Managed { instance, .. } => *instance,
@@ -1432,11 +1470,7 @@ impl LspClient {
         if !is_batch_file {
             command.args(args);
         }
-        // Git status may run in server descendants such as build scripts.
-        // Disable its optional index lock so killing a check cannot leave
-        // a stale lock behind; per-server env entries below may override it.
-        command.env("GIT_OPTIONAL_LOCKS", "0");
-        for (key, value) in env {
+        for (key, value) in &server_environment(&kind, env) {
             #[cfg(windows)]
             if is_batch_file && crate::windows_command::is_batch_internal_env(key, args.len()) {
                 crate::slog_warn!(
@@ -1445,12 +1479,6 @@ impl LspClient {
                 continue;
             }
             command.env(key, value);
-        }
-        if kind.pyright_diagnostic_source().is_some() {
-            // Pyright gives its internal checker failure no diagnostic code.
-            // Its localizer reads this before the system locale, so the error
-            // can be distinguished from an ordinary source diagnostic.
-            command.env("VSCODE_NLS_CONFIG", r#"{"locale":"en"}"#);
         }
         // The VS Code Pyright extension invokes its restart command directly.
         // Pyright handles it even when its initialize command list is empty.
@@ -1472,6 +1500,11 @@ impl LspClient {
         let mut command = command.build();
         #[cfg(not(windows))]
         command.args(args);
+        // The sandbox has built the whole command, environment included.
+        let sandbox_lease = confined.map(|launch| {
+            command = launch.command;
+            launch.lease
+        });
         command
             .current_dir(&root)
             .stdin(Stdio::piped())
@@ -1706,6 +1739,7 @@ impl LspClient {
                             id.clone(),
                             &method,
                             params.as_ref(),
+                            excluded.as_deref(),
                         );
                         if let Ok(payload) = serde_json::to_string(&response) {
                             let biome_startup_registration =
@@ -1776,6 +1810,7 @@ impl LspClient {
             instance,
             _rust_analyzer_permit: rust_analyzer_permit,
             _typescript_temp_dir: None,
+            sandbox_lease,
             rust_cargo_disabled_for_worker: worker_policy,
             runtime_note: None,
             kind,
@@ -1899,8 +1934,13 @@ impl LspClient {
             ))
         })?;
 
+        // Node servers watch this process and end themselves once they can't
+        // signal it. On Linux the sandbox refuses that signal although AFT
+        // runs. Such a server ends when its input closes.
+        let watched_process =
+            (!cfg!(target_os = "linux") || self.sandbox_lease.is_none()).then(std::process::id);
         let mut params_value = json!({
-            "processId": std::process::id(),
+            "processId": watched_process,
             "rootUri": root_uri,
             "capabilities": {
                 "experimental": {
@@ -4025,6 +4065,7 @@ fn workspace_configuration_response(
     kind: &ServerKind,
     root: &Path,
     params: Option<&Value>,
+    excluded: Option<&Path>,
 ) -> Value {
     let items = params
         .and_then(|params| params.get("items"))
@@ -4032,6 +4073,9 @@ fn workspace_configuration_response(
     let python_path = (kind == &ServerKind::Python)
         .then(|| project_python_path(root))
         .flatten()
+        .filter(|path| {
+            excluded.is_none_or(|folder| !crate::lsp::server_start::lies_in(path, folder))
+        })
         // Lossy on purpose: PathBuf's Serialize rejects non-UTF-8 bytes and a
         // panic here would wedge the reader thread mid-handshake. A lossy
         // interpreter path degrades one exotic workspace instead.
@@ -4059,9 +4103,10 @@ fn server_request_response(
     id: RequestId,
     method: &str,
     params: Option<&Value>,
+    excluded: Option<&Path>,
 ) -> Value {
     let result = match method {
-        "workspace/configuration" => workspace_configuration_response(kind, root, params),
+        "workspace/configuration" => workspace_configuration_response(kind, root, params, excluded),
         "workspace/workspaceFolders" => match path_to_uri(root) {
             Ok(uri) => json!([{
                 "uri": uri.as_str(),
@@ -4456,6 +4501,7 @@ mod tests {
                 RequestId::Int(42),
                 method,
                 None,
+                None,
             )
         };
         let folders = response("workspace/workspaceFolders");
@@ -4613,7 +4659,8 @@ mod tests {
             ]
         });
 
-        let response = workspace_configuration_response(&ServerKind::Python, root, Some(&params));
+        let response =
+            workspace_configuration_response(&ServerKind::Python, root, Some(&params), None);
 
         assert_eq!(response[0]["pythonPath"], python.display().to_string());
         assert!(response[1].is_null());
@@ -4632,7 +4679,7 @@ mod tests {
         std::fs::write(python, []).unwrap();
         let params = json!({ "items": [{ "section": "python" }] });
 
-        let response = workspace_configuration_response(&ServerKind::Ty, root, Some(&params));
+        let response = workspace_configuration_response(&ServerKind::Ty, root, Some(&params), None);
 
         assert!(response[0].is_null());
     }

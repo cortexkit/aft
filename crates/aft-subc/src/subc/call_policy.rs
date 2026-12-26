@@ -46,6 +46,7 @@ pub fn with_tool_call_policy<T, R>(
     let _judged = ctx.judged_call_guard(matches!(trust, BindTrust::Untrusted));
     let _head = head_scope_guard(identity, trust);
     crate::access_policy::with_scope(Some(access_grants::policy_scope_key(identity)), || {
+        let _server_caller = server_caller_guard(ctx, identity, trust);
         let run = || {
             finish(remote_policy::with_call_policy(
                 ctx, identity, request_id, tool, arguments, work,
@@ -57,6 +58,25 @@ pub fn with_tool_call_policy<T, R>(
             run()
         }
     })
+}
+
+/// Name the caller for every language server that the call could start. Take
+/// it after the scope of the call's saved grants, which a worker's server
+/// starts under as well.
+pub(super) fn server_caller_guard(
+    ctx: &AppContext,
+    identity: &RouteIdentity,
+    trust: BindTrust,
+) -> crate::lsp::server_start::ServerStartScope {
+    use crate::lsp::server_start::{enter, ServerStart};
+    enter(Some(if matches!(trust, BindTrust::Untrusted) {
+        ServerStart::Refused
+    } else {
+        ctx.server_start_for(
+            &identity.spawn_principal,
+            access_grants::alfonso_worker(identity),
+        )
+    }))
 }
 
 /// Let a call that could show a permission card write settings files without

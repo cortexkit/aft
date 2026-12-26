@@ -4995,30 +4995,50 @@ pub(crate) fn allow_provider_path(plan: &mut SpawnPlan, path: Option<&str>) {
         if !entry.starts_with(&home) {
             continue;
         }
-        #[cfg(target_os = "linux")]
-        {
-            let intended = [IntendedReadGrant {
-                path: entry,
-                force_children: false,
-                mandatory: false,
-            }];
-            let denies: Vec<_> = profile
-                .read_deny
-                .iter()
-                .chain(&profile.data_policy.deny)
-                .cloned()
-                .collect();
-            if let Ok(grants) =
-                split_read_grants(&intended, &denies, &mut SecureReadDirectoryLister)
-            {
-                profile.read_allow.extend(grants);
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        profile.read_allow.push(entry);
+        push_strict_read(profile, entry);
     }
     profile.read_allow.sort_unstable();
     profile.read_allow.dedup();
+}
+
+fn push_strict_read(profile: &mut SandboxProfile, entry: PathBuf) {
+    #[cfg(target_os = "linux")]
+    {
+        let intended = [IntendedReadGrant {
+            path: entry,
+            force_children: false,
+            mandatory: false,
+        }];
+        let denies: Vec<_> = profile
+            .read_deny
+            .iter()
+            .chain(&profile.data_policy.deny)
+            .cloned()
+            .collect();
+        if let Ok(grants) = split_read_grants(&intended, &denies, &mut SecureReadDirectoryLister) {
+            profile.read_allow.extend(grants);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    profile.read_allow.push(entry);
+}
+
+/// Open one installed folder for reading at `strict`. The other levels leave
+/// such folders open. A folder that holds the whole home is never opened.
+#[cfg(unix)]
+fn allow_strict_read(plan: &mut SpawnPlan, folder: &Path) {
+    let SpawnPlan::Launcher { profile, .. } = plan else {
+        return;
+    };
+    let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
+    let Ok(folder) = folder.canonicalize() else {
+        return;
+    };
+    if profile.mode == SandboxMode::Strict && !home.is_none_or(|home| home.starts_with(&folder)) {
+        push_strict_read(profile, folder);
+        profile.read_allow.sort_unstable();
+        profile.read_allow.dedup();
+    }
 }
 
 /// Stores live output secrets and whether any non-ticket secret must remain
@@ -5436,6 +5456,10 @@ impl RequestToolLaunch {
 }
 
 mod edit_tool_launcher;
+#[cfg(unix)]
+mod server_launch;
+#[cfg(unix)]
+pub use server_launch::{server_command, sweep_server_folders, ServerFolders, ServerProgram};
 
 impl<'ctx> ToolLaunchPolicy<'ctx> {
     /// The inherited external-tool policy, or one resolved for this request.

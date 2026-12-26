@@ -31,6 +31,7 @@ pub mod position;
 pub mod pull_params;
 pub mod registry;
 pub mod roots;
+pub mod server_start;
 mod sourcekit;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -55,8 +56,13 @@ pub enum LspError {
     TypeScriptSdkUnavailable(String),
     Timeout(String),
     ProxyNotReaped(String),
-    ServerError { code: i32, message: String },
+    ServerError {
+        code: i32,
+        message: String,
+    },
     NotFound(String),
+    /// The worker's sandbox could not be set up, so nothing was started.
+    SandboxUnavailable(String),
     ProjectClosed,
 }
 
@@ -69,7 +75,9 @@ impl std::fmt::Display for LspError {
             | Self::ServerDisconnected(message)
             | Self::TypeScriptSdkUnavailable(message) => write!(f, "server not ready: {message}"),
             Self::Timeout(message) => write!(f, "timeout: {message}"),
-            Self::ProxyNotReaped(message) => f.write_str(message),
+            Self::ProxyNotReaped(message) | Self::SandboxUnavailable(message) => {
+                f.write_str(message)
+            }
             Self::ServerError { code, message } => {
                 write!(f, "server error {code}: {message}")
             }

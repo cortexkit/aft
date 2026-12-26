@@ -112,8 +112,8 @@ impl<'ctx> ToolLaunchPolicy<'ctx> {
     }
 
     /// Direct tools carry only their formatter-and-checker launch policy across
-    /// dispatch. General sandbox scopes must not cover dispatch: it can start
-    /// shared LSP servers.
+    /// dispatch. A language server that dispatch starts outlives the call, so it
+    /// gets the same policy on its own way (see `server_command`).
     #[doc(hidden)]
     pub fn with_current<R>(
         policy: Option<std::rc::Rc<RequestToolLaunch>>,

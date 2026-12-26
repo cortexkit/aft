@@ -13,6 +13,7 @@ pub(super) fn typescript_runtime_options(
     server_root: &Path,
     config: &Config,
     folders: &[PathBuf],
+    excluded: Option<&Path>,
 ) -> Result<(serde_json::Value, String), LspError> {
     let mut options = configured.unwrap_or_else(|| serde_json::json!({}));
     if options
@@ -30,7 +31,18 @@ pub(super) fn typescript_runtime_options(
         .as_deref()
         .filter(|p| source_file.starts_with(p))
         .unwrap_or(server_root);
-    let (lib, fallback) = match find_project_typescript_package(source_file, boundary) {
+    let project = find_project_typescript_package(source_file, boundary);
+    // A worker must not bring the compiler either, where no sandbox holds it.
+    let project_excluded = project.as_ref().filter(|project| {
+        excluded.is_some_and(|folder| {
+            crate::lsp::server_start::lies_in(&project.package_dir.join("package.json"), folder)
+        })
+    });
+    let (lib, fallback) = match project
+        .as_ref()
+        .filter(|_| project_excluded.is_none())
+        .cloned()
+    {
         // The built-in server is swapped for the native language server before
         // this point, but an install can change between selection and spawn.
         // A TypeScript 7+ project must still not be served by the cached 5.x
@@ -65,6 +77,14 @@ pub(super) fn typescript_runtime_options(
                 .map(|modules| modules.join("typescript").join("lib"))
                 .find(|lib| aft_base::network_share::look::is_file(&lib.join("tsserver.js")))
             else {
+                if let Some(project) = project_excluded {
+                    return Err(LspError::ServerNotReady(
+                        crate::lsp::server_start::program_in_checkout_reason(
+                            "TypeScript",
+                            &project.package_dir,
+                        ),
+                    ));
+                }
                 // typescript-language-server can still find a global or
                 // bundled SDK that AFT does not resolve, so let it try.
                 return Ok((

@@ -305,6 +305,7 @@ pub fn drain_flycheck_end_for_maintenance_test(
             env: HashMap::new(),
             options: None,
             launch_env: None,
+            sandbox: None,
             #[cfg(test)]
             validation_gate: None,
         },

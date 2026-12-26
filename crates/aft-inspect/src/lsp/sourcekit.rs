@@ -223,6 +223,19 @@ pub(super) fn for_spawn(
     Ok(Some(options))
 }
 
+/// Leave the index in the package's own `.build` folder.
+pub(super) fn use_package_scratch(def: &ServerDef, options: Option<&mut serde_json::Value>) {
+    if has_configured_scratch(def) {
+        return;
+    }
+    if let Some(swift) = options
+        .and_then(|options| options.get_mut("swiftPM"))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        swift.remove("scratchPath");
+    }
+}
+
 /// Track and return the scratch parent only when AFT computed it for this spawn.
 /// A user override names storage that AFT must never reclaim.
 pub(super) fn track_computed_scratch(
