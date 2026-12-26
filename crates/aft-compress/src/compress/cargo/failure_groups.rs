@@ -71,6 +71,12 @@ impl FailureGroup<'_, '_> {
                 let mut message = message.clone();
                 if message.len() > FOLDED_MESSAGE_BYTES {
                     let end = floor_char_boundary(&message, FOLDED_MESSAGE_BYTES);
+                    let end = aft_base::text_boundary::preserve_token_boundaries(
+                        message.as_bytes(),
+                        0..end,
+                        FOLDED_MESSAGE_BYTES,
+                    )
+                    .end;
                     let marker = truncated_marker(message.len() - end);
                     message.replace_range(end.., &marker);
                 }

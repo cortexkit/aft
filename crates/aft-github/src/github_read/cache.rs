@@ -949,6 +949,12 @@ fn select(canonical_text: &str, selector: GithubReadSelector) -> (String, bool) 
             {
                 let shown = if line.len() > MAX_LINE_LENGTH {
                     let safe_end = line.floor_char_boundary(MAX_LINE_LENGTH);
+                    let safe_end = aft_base::text_boundary::preserve_token_boundaries(
+                        line.as_bytes(),
+                        0..safe_end,
+                        MAX_LINE_LENGTH,
+                    )
+                    .end;
                     format!("{}... (truncated)\n", &line[..safe_end])
                 } else {
                     format!("{line}\n")
@@ -970,9 +976,51 @@ fn select(canonical_text: &str, selector: GithubReadSelector) -> (String, bool) 
                 .map(|limit| start.saturating_add(limit).min(canonical_text.len()))
                 .unwrap_or(canonical_text.len());
             let end = canonical_text.floor_char_boundary(requested_end);
+            let end = start
+                + aft_base::text_boundary::preserve_token_boundaries(
+                    &canonical_text.as_bytes()[start..],
+                    0..end - start,
+                    limit.unwrap_or(end - start),
+                )
+                .end;
             (canonical_text[start..end].to_string(), false)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn token_boundaries_protect_github_read_pages() {
+    let prefix = format!("head{}", " ".repeat(MAX_LINE_LENGTH - 14));
+    let remaining = "Az-012345_6789+/=BCDef tail";
+    let text = format!("{prefix}{remaining}");
+    let line = apply_selector(
+        &text,
+        GithubReadSelector::LineRange {
+            start_line: 1,
+            end_line: None,
+            limit: 1,
+        },
+    );
+    assert_eq!(line, format!("{prefix}... (truncated)\n"));
+    let page = apply_selector(
+        &text,
+        GithubReadSelector::ByteOffset {
+            offset: 0,
+            limit: Some(MAX_LINE_LENGTH),
+        },
+    );
+    assert_eq!(page, prefix);
+    assert_eq!(
+        apply_selector(
+            &text,
+            GithubReadSelector::ByteOffset {
+                offset: page.len(),
+                limit: Some(MAX_LINE_LENGTH),
+            }
+        ),
+        remaining
+    );
 }
 
 fn short_alias(request: &GithubReadRequest) -> ShortResourceAlias {

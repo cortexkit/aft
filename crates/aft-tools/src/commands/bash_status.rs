@@ -673,10 +673,15 @@ fn read_status_artifact_page(
     let registry = ctx.bash_background();
     let read = |offset| {
         if let Some(paths) = pages.disk_paths {
-            crate::bash_background::capture_cut::read_page_with(paths, artifact, offset, || {})
-                .map_err(|error| format!("artifact_refused: {error}"))
+            crate::bash_background::capture_cut::read_page_context_with(
+                paths,
+                artifact,
+                offset,
+                || {},
+            )
+            .map_err(|error| format!("artifact_refused: {error}"))
         } else {
-            registry.read_artifact_page(pages.task, pages.session, artifact, offset)
+            registry.read_artifact_page_context(pages.task, pages.session, artifact, offset)
         }
     };
     let mut page = read(offset)?;
@@ -724,7 +729,7 @@ fn status_page_endpoint(bytes: &[u8], limit: usize) -> usize {
             return start;
         }
     }
-    end
+    aft_base::text_boundary::preserve_token_boundaries(bytes, 0..end, limit).end
 }
 
 #[cfg(test)]
@@ -1101,6 +1106,63 @@ mod tests {
             }
         }
         assert_eq!(collected, output);
+    }
+
+    #[test]
+    fn token_boundaries_move_saved_page_cursors_without_losing_bytes() {
+        use crate::bash_background::capture_cut::{read_page_with, ARTIFACT_PAGE_BYTES};
+        use crate::bash_background::persistence::TaskArtifact;
+        use base64::Engine as _;
+
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let key = "Az-012345_6789+/=BCDef";
+        for (limit, rendered) in [
+            (super::STATUS_PAGE_TEXT_BYTES, true),
+            (ARTIFACT_PAGE_BYTES, false),
+        ] {
+            let prefix = format!("head{}", " ".repeat(limit - 14));
+            let text = format!("{prefix}{key} tail");
+            fs::write(&fixture.running.stdout, &text).unwrap();
+            let page = |offset| {
+                if rendered {
+                    let request = serde_json::from_value(serde_json::json!({
+                        "id": "key-page", "command": "bash_status", "session_id": SESSION,
+                        "params": { "task_id": RUNNING_TASK, "output_offset": offset },
+                    }))
+                    .unwrap();
+                    let response = super::handle(&request, &fixture.ctx);
+                    assert!(response.success, "{response:?}");
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(response.data["output_chunk_base64"].as_str().unwrap())
+                        .unwrap();
+                    assert_eq!(
+                        response.data["output_page_text"],
+                        std::str::from_utf8(&bytes).unwrap()
+                    );
+                    (
+                        bytes,
+                        response.data["output_next_offset"].as_u64().unwrap(),
+                        response.data["output_has_more"].as_bool().unwrap(),
+                    )
+                } else {
+                    let page =
+                        read_page_with(&fixture.running, TaskArtifact::Stdout, offset, || {})
+                            .unwrap();
+                    (page.bytes, page.next_offset, page.has_more)
+                }
+            };
+            let (mut first, next, has_more) = page(0);
+            assert_eq!(first, prefix.as_bytes());
+            assert_eq!(next, prefix.len() as u64);
+            assert!(has_more);
+            let (second, next, has_more) = page(next);
+            assert_eq!(second, format!("{key} tail").as_bytes());
+            assert_eq!(next, text.len() as u64);
+            assert!(!has_more);
+            first.extend(second);
+            assert_eq!(first, text.as_bytes());
+            assert_eq!(page(limit as u64).0, &text.as_bytes()[limit..]);
+        }
     }
 
     #[test]

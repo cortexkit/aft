@@ -206,11 +206,32 @@ impl BgTaskRegistry {
         artifact: TaskArtifact,
         offset: u64,
     ) -> Result<ArtifactPage, String> {
+        self.read_artifact_page_mode(task_id, session_id, artifact, offset, false)
+    }
+
+    pub fn read_artifact_page_context(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        artifact: TaskArtifact,
+        offset: u64,
+    ) -> Result<ArtifactPage, String> {
+        self.read_artifact_page_mode(task_id, session_id, artifact, offset, true)
+    }
+
+    fn read_artifact_page_mode(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        artifact: TaskArtifact,
+        offset: u64,
+        context: bool,
+    ) -> Result<ArtifactPage, String> {
         validate_task_id(task_id).map_err(|error| error.to_string())?;
         let paths = self
             .task_paths_for_session(task_id, session_id)
             .ok_or_else(|| "task_not_found".to_string())?;
-        super::super::capture_cut::read_page_with(&paths, artifact, offset, || {
+        let after_sample = || {
             #[cfg(test)]
             ARTIFACT_RANGE_AFTER_STAT.with(|hook| {
                 if let Some(run) = hook.borrow_mut().take() {
@@ -221,8 +242,18 @@ impl BgTaskRegistry {
             if let Some(delay) = ARTIFACT_PAGE_DELAY.with(std::cell::Cell::get) {
                 std::thread::sleep(delay);
             }
-        })
-        .map_err(|error| format!("artifact_refused: {error}"))
+        };
+        let page = if context {
+            super::super::capture_cut::read_page_context_with(
+                &paths,
+                artifact,
+                offset,
+                after_sample,
+            )
+        } else {
+            super::super::capture_cut::read_page_with(&paths, artifact, offset, after_sample)
+        };
+        page.map_err(|error| format!("artifact_refused: {error}"))
     }
 
     pub fn read_artifact(

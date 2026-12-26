@@ -12,13 +12,11 @@ use serde_json::Value;
 use super::{
     append_clipped_line_notice, capture, handle_image_media, handle_pdf_media, has_requested_range,
     inverted_range_error, is_binary, media_file_too_large_response, raw_text, sniff_media,
-    start_past_end_error, RawRequest, Response, SniffedMedia, DEFAULT_LIMIT, MAX_BYTES,
-    MAX_FILE_READ_BYTES, MAX_LINE_LENGTH, MEDIA_MAGIC_BYTES,
+    start_past_end_error, RawRequest, Response, SniffedMedia, DEFAULT_LIMIT, LINE_CONTEXT_BYTES,
+    MAX_BYTES, MAX_FILE_READ_BYTES, MAX_LINE_LENGTH, MEDIA_MAGIC_BYTES,
 };
 
 const CHUNK_BYTES: usize = 64 * 1024;
-/// Enough of a line to see whether the display cutoff splits a character.
-const KEPT_LINE_BYTES: usize = MAX_LINE_LENGTH + 1;
 /// The least a shown line adds to its text: one digit, a colon, a space and
 /// the line ending.
 const LINE_FRAME_BYTES: usize = 4;
@@ -246,7 +244,7 @@ impl Window {
     }
 
     fn push_content(&mut self, content: &[u8]) {
-        let room = KEPT_LINE_BYTES - (self.text.len() - self.line_start);
+        let room = LINE_CONTEXT_BYTES - (self.text.len() - self.line_start);
         self.text
             .extend_from_slice(&content[..room.min(content.len())]);
         self.line_bytes += content.len();
@@ -262,13 +260,23 @@ impl Window {
         while clipped && end > self.line_start && self.text[end] & 0xc0 == 0x80 {
             end -= 1;
         }
-        self.shown_bytes += self.line_bytes.min(MAX_LINE_LENGTH) + LINE_FRAME_BYTES;
+        if clipped {
+            end = self.line_start
+                + aft_base::text_boundary::preserve_token_boundaries(
+                    &self.text[self.line_start..],
+                    0..end - self.line_start,
+                    MAX_LINE_LENGTH,
+                )
+                .end;
+        }
+        self.shown_bytes += end - self.line_start + LINE_FRAME_BYTES;
         self.lines.push(KeptLine {
             start: self.line_start,
             end,
             clipped,
         });
-        self.line_start = self.text.len();
+        self.text.truncate(end);
+        self.line_start = end;
         self.line_bytes = 0;
         self.ends_with_cr = false;
     }

@@ -22,10 +22,30 @@ pub(crate) fn cap_text(text: &mut String, ceiling: usize, narrow: &str) {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
+    let end = aft_base::text_boundary::preserve_token_boundaries(
+        text.as_bytes(),
+        0..end,
+        ceiling.saturating_sub(footer_budget),
+    )
+    .end;
     text.truncate(end);
     text.push_str(&format!(
         "\ntruncated at {end} of {total} bytes; narrow with {narrow}"
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn token_boundaries_protect_url_output() {
+    let prefix = " ".repeat(80);
+    let mut text = format!("{prefix}Az-012345_6789+/=BCDef{}", " ".repeat(100));
+    let total = text.len();
+    let footer = format!("\ntruncated at 000 of {total} bytes; narrow with lines");
+    cap_text(&mut text, 90 + footer.len(), "lines");
+    assert_eq!(
+        text,
+        format!("{prefix}\ntruncated at 80 of {total} bytes; narrow with lines")
+    );
 }
 
 pub(crate) fn request_has_url(req: &RawRequest) -> bool {

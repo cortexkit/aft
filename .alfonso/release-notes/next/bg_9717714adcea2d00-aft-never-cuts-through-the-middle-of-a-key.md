@@ -1,0 +1,1 @@
+- Shortened tool replies avoid cutting through passwords, tokens, and keys so they can still be hidden before reaching the model.

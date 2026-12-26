@@ -916,20 +916,29 @@ fn walk_bound_phrase(bound: WalkBound) -> String {
 pub(crate) fn truncate_grep_line(text: &str) -> (String, bool) {
     match text.char_indices().nth(GREP_MAX_LINE_CHARS) {
         None => (text.to_string(), false),
-        Some((byte_index, _)) => (
-            format!("{}{}", &text[..byte_index], GREP_LINE_TRUNCATED_MARKER),
-            true,
-        ),
+        Some((byte_index, _)) => {
+            let end = aft_base::text_boundary::preserve_token_boundaries(
+                text.as_bytes(),
+                0..byte_index,
+                GREP_MAX_LINE_CHARS,
+            )
+            .end;
+            (
+                format!("{}{}", &text[..end], GREP_LINE_TRUNCATED_MARKER),
+                true,
+            )
+        }
     }
 }
 
 pub(crate) fn truncate_line_text(text: &str) -> String {
-    let char_count = text.chars().count();
-    if char_count <= MAX_LINE_CHARS {
+    let Some((end, _)) = text.char_indices().nth(MAX_LINE_CHARS) else {
         return text.to_string();
-    }
-    let truncated: String = text.chars().take(MAX_LINE_CHARS).collect();
-    format!("{}…", truncated)
+    };
+    let end =
+        aft_base::text_boundary::preserve_token_boundaries(text.as_bytes(), 0..end, MAX_LINE_CHARS)
+            .end;
+    format!("{}…", &text[..end])
 }
 
 /// Rows of the first page of a result too large to print whole.
@@ -1887,12 +1896,11 @@ fn expand_braces(pattern: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether the engine kept only the start of a long line: its first
-/// `GREP_MAX_LINE_CHARS` characters and the truncation marker.
+/// Whether the engine kept a bounded prefix and the truncation marker.
 fn line_text_was_cut(line_text: &str) -> bool {
     line_text
         .strip_suffix(GREP_LINE_TRUNCATED_MARKER)
-        .is_some_and(|kept| kept.chars().count() == GREP_MAX_LINE_CHARS)
+        .is_some_and(|kept| kept.chars().count() <= GREP_MAX_LINE_CHARS)
 }
 
 /// The printed text of each row: the whole line when it is short, else a
@@ -1961,7 +1969,13 @@ fn read_line_windows(
 ) -> std::io::Result<HashMap<u32, RenderedWindow>> {
     let mut wanted = std::collections::BTreeMap::new();
     for row in rows {
-        wanted.insert(row.line, row.column);
+        wanted.insert(
+            row.line,
+            (
+                row.column,
+                row.match_full_bytes.unwrap_or(row.match_text.len()),
+            ),
+        );
     }
     let wanted = wanted.into_iter().peekable();
     let mut reader = crate::project_content::reader_bounded(file, None, false)?;
@@ -1978,7 +1992,7 @@ fn read_line_windows(
 fn line_windows_from(
     reader: &mut crate::bounded_io::Reader,
     read: &mut u64,
-    mut wanted: std::iter::Peekable<std::collections::btree_map::IntoIter<u32, u32>>,
+    mut wanted: std::iter::Peekable<std::collections::btree_map::IntoIter<u32, (u32, usize)>>,
 ) -> std::io::Result<HashMap<u32, RenderedWindow>> {
     use crate::commands::semantic_search::snippet_bounds::LineWindow;
     let mut windows = HashMap::new();
@@ -1995,9 +2009,9 @@ fn line_windows_from(
         loop {
             let newline = memchr::memchr(b'\n', &buffer[start..]).map(|index| start + index);
             let end = newline.unwrap_or(buffer.len());
-            if let Some(&(next, column)) = wanted.peek() {
+            if let Some(&(next, (column, match_bytes))) = wanted.peek() {
                 if line == next {
-                    let active = window.get_or_insert_with(|| LineWindow::new(column));
+                    let active = window.get_or_insert_with(|| LineWindow::new(column, match_bytes));
                     pending.extend_from_slice(&buffer[start..end]);
                     push_window_bytes(active, &mut pending, eof || newline.is_some());
                     if active.ready() || eof || newline.is_some() {
@@ -2040,7 +2054,7 @@ mod opened_size_window_tests {
                 .unwrap()
                 .write_all(b"-appended\nnew appended line\n")
                 .unwrap();
-            let wanted = std::collections::BTreeMap::from([(1, 1), (2, 1)]);
+            let wanted = std::collections::BTreeMap::from([(1, (1, 1)), (2, (1, 1))]);
             let mut read = 0;
             let windows =
                 line_windows_from(&mut reader, &mut read, wanted.into_iter().peekable()).unwrap();

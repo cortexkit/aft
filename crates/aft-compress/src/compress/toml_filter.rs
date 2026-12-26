@@ -743,6 +743,14 @@ fn truncate_line(line: &str, line_max: usize) -> Option<String> {
         .take(keep_each_side)
         .last()
         .map_or(line.len(), |(at, _)| at);
+    let head =
+        aft_base::text_boundary::preserve_token_boundaries(line.as_bytes(), 0..head, line_max).end;
+    let tail = aft_base::text_boundary::preserve_token_boundaries(
+        line.as_bytes(),
+        tail..line.len(),
+        line_max,
+    )
+    .start;
     let marker = truncated_marker(tail.checked_sub(head)?);
     (head + marker.len() + line.len() - tail < line.len())
         .then(|| format!("{}{marker}{}", &line[..head], &line[tail..]))
