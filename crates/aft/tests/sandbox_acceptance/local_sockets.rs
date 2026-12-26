@@ -397,6 +397,53 @@ fn ends(root: &Path, stock: bool) {
     assert_gone(session, "time limit");
 }
 
+/// Without bubblewrap a part of the launcher runs beside what a command leaves behind,
+/// and AFT leaves only that part out of its list. A leftover can't get out of the list by
+/// calling itself what the launcher is called.
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_a_leftover_cannot_pose_as_the_launcher() {
+    isolated(
+        "local_sockets::stock_landlock_fallback_a_leftover_cannot_pose_as_the_launcher",
+        false,
+        leftover,
+    );
+}
+
+/// In a container AFT and its launcher have a filter of the container's.
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_a_leftover_cannot_pose_as_the_launcher_in_a_container() {
+    isolated(
+        "local_sockets::stock_landlock_fallback_a_leftover_cannot_pose_as_the_launcher_in_a_container",
+        false,
+        |root| {
+            refuse_as_a_container_does(libc::SYS_acct);
+            leftover(root);
+        },
+    );
+}
+
+fn leftover(root: &Path) {
+    let shell = launch::Shell::new(root, false);
+    std::fs::write(
+        root.join("project/sandbox-launch"),
+        "import time\nopen('started', 'w').close()\ntime.sleep(30)\n",
+    )
+    .unwrap();
+    // The arguments that the launcher has.
+    let program = "import os, subprocess, time\n\
+                   none = subprocess.DEVNULL\n\
+                   subprocess.Popen(['aft', 'sandbox-launch'], executable='/usr/bin/python3', stdin=none, stdout=none, stderr=none)\n\
+                   while not os.path.exists('started'): time.sleep(0.01)";
+    let script = format!("/usr/bin/python3 -I -B -c {}", super::quote(program));
+    let (snapshot, transcript) = shell.finish_task(SandboxMode::Standard, &script, false);
+    assert_backend(&transcript, true, "leftover");
+    let left = snapshot.live_descendants.as_deref().unwrap_or_default();
+    let names: Vec<_> = left.iter().map(|process| process.argv0.as_str()).collect();
+    assert_eq!(names, ["aft"], "{snapshot:?}");
+}
+
 /// Two processes that ignore every signal which can be ignored.
 fn stubborn(pids: &Path) -> String {
     let temporary = pids.with_extension("part");
