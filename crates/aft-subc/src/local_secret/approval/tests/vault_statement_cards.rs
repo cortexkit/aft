@@ -136,6 +136,45 @@ async fn a_card_outlives_its_command_and_the_same_command_takes_it_over() {
     }
 }
 
+/// The vault gives a card a day only because of this name, and it gives the same
+/// request again for that day. So the name must go if AFT ever ends an open card
+/// early again, or a repeat after AFT's start asks for another card.
+#[tokio::test(start_paused = true)]
+async fn aft_declares_day_long_cards_and_keeps_them_open_over_its_own_restart() {
+    let listed = crate::subc::build_manifest_for_test()
+        .capabilities
+        .unwrap()
+        .provides
+        .contains(&"secret-card-day/v1".to_owned());
+    let c = connected();
+    let context = &c.f.broker.context;
+    let request = SecretConsentRequest {
+        scope: SecretScope::from_stamp(&context.stamp),
+        project_root: context.project_root.clone(),
+        session: context.session.clone(),
+        label: "key".into(),
+        request_id: "01HF7YAT000000000000000001".into(),
+        statement_b64url: "c3RhdGVtZW50".into(),
+        expires_at_ms: Some(crate::secret::vault::now_ms() + 86_400_000),
+    };
+    let ask = || crate::secret::consent::wait_consent(request.clone());
+    assert!(tokio::time::timeout(WAITING, ask()).await.is_err());
+    tokio::time::sleep(Duration::from_secs(20 * 3_600)).await;
+    crate::secret::consent::shutdown().await;
+    let kept_open =
+        c.approvals.count("consent.withdraw") == 0 && c.approvals.count("consent.detach") == 1;
+
+    crate::subc::install_secret_transport(c.approvals.clone());
+    c.approvals.allowed.store(true, Ordering::SeqCst);
+    let answered = ask().await == crate::secret::ConsentOutcome::Answered
+        || ask().await == crate::secret::ConsentOutcome::AnsweredOnce;
+    let filed = c.approvals.filed();
+    let same_card = filed.len() == 2 && filed[0] == filed[1];
+
+    assert!(listed);
+    assert_eq!((kept_open, same_card, answered), (true, true, true));
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_end_of_the_chat_withdraws_a_card_that_its_command_left_open() {
     let c = connected();

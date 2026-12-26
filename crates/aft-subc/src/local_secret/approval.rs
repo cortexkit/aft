@@ -2834,7 +2834,10 @@ mod tests {
                 .approved(
                     Probe(dropped.clone()),
                     Program::Sudo,
-                    Some(card),
+                    Some(HeldCard {
+                        pending: card,
+                        vault: None,
+                    }),
                     CardLog::default(),
                 )
                 .await

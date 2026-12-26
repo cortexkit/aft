@@ -98,6 +98,10 @@ mod codemode;
 mod codemode_owners;
 mod consent;
 #[cfg(test)]
+pub(crate) fn build_manifest_for_test() -> subc_protocol::manifest::ModuleManifest {
+    manifest::build_manifest_for_host(true)
+}
+#[cfg(test)]
 pub(crate) use consent::presence::CapabilityFuture;
 pub(crate) use consent::{ConsentCall, ConsentError, ConsentFuture, ConsentTransport};
 #[cfg(test)]
