@@ -55,8 +55,9 @@ function run(command: string, args: string[], cwd: string): string {
 
 function parsePackedFilename(stdout: string): string {
   try {
-    const packed = JSON.parse(stdout.trim()) as Array<{ filename?: string }>;
-    const filename = packed[0]?.filename;
+    // Up to npm 11 this is a list; npm 12 gives an object keyed by package name.
+    const packed = JSON.parse(stdout.trim()) as Record<string, { filename?: string }>;
+    const filename = Object.values(packed)[0]?.filename;
     if (typeof filename === "string" && filename.length > 0) return filename;
   } catch {
     // npm can print warnings around the JSON on some versions; fall back to the

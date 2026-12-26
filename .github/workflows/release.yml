@@ -1236,6 +1236,10 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
+      # Publishing uses the newest npm, too. Its output changes between major
+      # versions, so an older one here would hide that.
+      - name: Use the same npm as publishing
+        run: npm install -g npm@latest
       - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
