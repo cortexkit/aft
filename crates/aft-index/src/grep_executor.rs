@@ -2027,8 +2027,9 @@ pub fn target_is_ignored(path: &Path) -> bool {
 /// Whether a search that starts at `outer` stays out of `inner`, a directory
 /// below it, although naming `inner` on its own would search it: an ignore rule
 /// matches a directory on the way, or a linked worktree of the same repository
-/// begins there. Both paths are canonical. A confined call answers `false`: it
-/// treats a named ignored directory like any other one.
+/// begins there. Both paths are canonical. While the read fence is active, the
+/// answer is `false`: a fenced search gives a named ignored directory no
+/// special treatment, and this check must not open ignore files outside it.
 fn walk_leaves_out_named_directory(outer: &Path, inner: &Path) -> bool {
     if crate::data_layer::read_fence::active() {
         return false;
