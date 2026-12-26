@@ -347,15 +347,19 @@ function preservedOldContent(
 // config and could wipe a fingerprint-keyed semantic index. `winningHarness` is
 // undefined when the target already existed (we don't know which harness wrote
 // it first), in which case the message describes the existing shared config.
+// When the copy can't be written, the source is the only place with these
+// settings: the message names it, and `saved: false` keeps it from being moved
+// aside. The next start then tries again.
 function preserveDifferingSourceAsOld(
   source: { path: string; content: string; harness?: MigrationHarness },
   winningHarness: MigrationHarness | undefined,
   targetPath: string,
   logger?: AftConfigFileMigrationOptions["logger"],
-): string {
+): { warning: string; saved: boolean } {
   const losingHarness = source.harness ?? "pi";
   const desiredOldPath = `${targetPath}.${losingHarness}${PRESERVED_OLD_SUFFIX}`;
   const oldPath = nonClobberingSidecarPath(desiredOldPath);
+  let saved = true;
   try {
     if (oldPath !== desiredOldPath) {
       logger?.warn?.(
@@ -369,13 +373,14 @@ function preserveDifferingSourceAsOld(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     logger?.warn?.(`Could not preserve ${losingHarness} config as ${oldPath} (${msg})`);
+    saved = false;
   }
   const usingDesc = winningHarness ? `${winningHarness}'s config` : "the existing shared config";
-  return (
+  const warning =
     `AFT found different OpenCode and Pi configs during config unification. ` +
     `Using ${usingDesc} at ${targetPath}; preserved ${losingHarness}'s previous ` +
-    `config at ${oldPath} — merge any settings you want to keep, then delete it.`
-  );
+    `config at ${saved ? oldPath : source.path} — merge any settings you want to keep, then delete it.`;
+  return { warning, saved };
 }
 
 function visibleConfigMigrationWarning(
@@ -427,6 +432,16 @@ export function migrateAftConfigFile(
       ...source,
       content: readFileSync(source.path, "utf-8"),
     }));
+    const unsaved = new Set<string>();
+    const preserve = (source: (typeof sources)[number], winner?: MigrationHarness) => {
+      const kept = preserveDifferingSourceAsOld(source, winner, opts.targetPath, opts.logger);
+      warnings.push(kept.warning);
+      if (!kept.saved) unsaved.add(source.path);
+    };
+    const moveAside = () => {
+      const done = sources.filter((source) => !unsaved.has(source.path));
+      warnings.push(...markLegacySourcesMovedAside(done, opts.targetPath, opts.logger));
+    };
 
     // Target already exists: first-opened wins permanently. We never overwrite
     // it (whichever harness migrated first owns the shared config). Any legacy
@@ -436,14 +451,12 @@ export function migrateAftConfigFile(
       const targetContent = readFileSync(opts.targetPath, "utf-8");
       for (const source of sources) {
         if (fileSemanticsMatch(source.content, targetContent)) continue;
-        warnings.push(
-          preserveDifferingSourceAsOld(source, undefined, opts.targetPath, opts.logger),
-        );
+        preserve(source);
       }
       info?.(
         `AFT ${opts.scope} config already present at ${opts.targetPath}; reconciled ${sources.length} legacy source(s)`,
       );
-      warnings.push(...markLegacySourcesMovedAside(sources, opts.targetPath, opts.logger));
+      moveAside();
       return { migrated: false, conflict: false, targetPath: opts.targetPath, warnings };
     }
 
@@ -462,12 +475,10 @@ export function migrateAftConfigFile(
     for (const source of sources) {
       if (source.path === winner.path) continue;
       if (fileSemanticsMatch(source.content, winner.content)) continue;
-      warnings.push(
-        preserveDifferingSourceAsOld(source, winner.harness, opts.targetPath, opts.logger),
-      );
+      preserve(source, winner.harness);
     }
 
-    warnings.push(...markLegacySourcesMovedAside(sources, opts.targetPath, opts.logger));
+    moveAside();
     return {
       migrated: true,
       conflict: false,
