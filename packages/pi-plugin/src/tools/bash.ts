@@ -6,8 +6,10 @@ import {
   BASH_RETURN_PATHS_DESCRIPTION,
   BASH_RUNON_DESCRIPTION,
   BASH_WAIT_DESCRIPTION,
-  BashOutputPageDecoder,
   BashPermissionLoopError,
+  type BashStatusWaited,
+  type BashWaitPattern,
+  BashWatchScan,
   type BridgeRequestOptions,
   bashHostFallbackAskPattern,
   bashToolDescription,
@@ -29,12 +31,13 @@ import {
   maxWatchTimeoutMs,
   maybeAppendConflictsHint,
   maybeAppendGrepSearchHint,
-  REGEX_WINDOW_SCAN_INCOMPLETE_TEXT,
+  parseBashWaitPattern,
   refuseAftModuleOptionWithoutFallback,
   resolveBashTaskId,
   resolveWatchTimeoutMs,
   runBashHostFallback,
   runningTaskStatusHint,
+  scanIncompleteText,
   TERMINAL_SCAN_INCOMPLETE_TEXT,
   taskKillDeadlineText,
   taskKillDeadlineWithinHandoffMargin,
@@ -103,16 +106,6 @@ export function appendBashStreamTail(previous: string, chunk: string): string {
   const cap = 64 * 1024;
   return (previous + chunk.slice(-cap)).slice(-cap);
 }
-
-const REGEX_WAIT_SCAN_WINDOW_BYTES = 64 * 1024;
-/**
- * Most bytes a held regex match may keep in the scan buffer: the window plus
- * one 64 KiB bash_status page. The engine's own watch never holds more than
- * that either (it cuts to its window after every page). A held match that
- * would need more is let go, the buffer is trimmed as usual, and the trimmed
- * bytes mark the scan incomplete.
- */
-const REGEX_WAIT_HELD_MATCH_CAP_BYTES = 2 * REGEX_WAIT_SCAN_WINDOW_BYTES;
 
 /**
  * Decide whether a bash_watch caller should be treated as a delegated worker.
@@ -545,20 +538,6 @@ interface BashDetails {
   output_path?: string;
   task_id?: string;
   bg_completions?: BgCompletion[];
-}
-
-interface BashStatusWaited {
-  reason: "matched" | "exited" | "timeout" | "user_message" | "unavailable" | "aborted";
-  /** Real time the watch held the call, measured on a monotonic clock. */
-  elapsed_ms: number;
-  /** Longest time this watch was allowed to hold the call; absent when it had no deadline. */
-  limit_ms?: number;
-  match?: string;
-  match_offset?: number;
-  match_stream?: "stdout" | "stderr";
-  /** The task exited without a match, but a regex scan dropped older output
-   * from its window, so the non-match is not a complete answer. */
-  scan_incomplete?: boolean;
 }
 
 /**
@@ -1298,7 +1277,7 @@ export function createBashWatchTool(ctx: PluginContext) {
           callBashBridge(bridge, "bash_status", { task_id: reference }, extCtx),
         ),
       };
-      const waitFor = parseWaitPattern(params.pattern);
+      const waitFor = parseBashWaitPattern(params.pattern);
       const bashCfg = resolveBashConfig(ctx.config);
       // A worker that may not background also may not park an async watch it
       // will never be woken by; the watch becomes a sync wait like any worker
@@ -1590,24 +1569,13 @@ function bashKillResult(
   };
 }
 
-type BashWaitPattern = { kind: "substring"; value: string } | { kind: "regex"; source: string };
-type OutputStream = "output" | "stderr";
-type OutputCursor = { output: number; stderr: number };
-type OutputScanChunk = { stream: OutputStream; text: string; baseOffset: number };
-/**
- * One stream's scan buffer. `context` is the character just before a trimmed
- * regex window: it is sent with the text but the search starts after it, so
- * the trimmed start never looks like the start of the output.
- */
-type OutputScanState = Record<OutputStream, { text: string; baseOffset: number; context: string }>;
-
 async function bashStatusSnapshot(
   bridge: AftProjectTransport,
   extCtx: ExtensionContext,
   taskId: string,
   outputMode: string | undefined,
   options?: BridgeRequestOptions,
-  cursor?: OutputCursor,
+  cursor?: BashWatchScan["cursor"],
 ): Promise<Record<string, unknown>> {
   return await callBashBridge(
     bridge,
@@ -1660,29 +1628,14 @@ async function waitForBashStatus(
     ...(effectiveWaitMs === undefined ? {} : { limit_ms: effectiveWaitMs }),
     ...extra,
   });
-  let spillCursor: OutputCursor = { output: 0, stderr: 0 };
-  // One decoder per stream, so a character split across two pages decodes whole.
-  const decoders = { output: new BashOutputPageDecoder(), stderr: new BashOutputPageDecoder() };
-  const scanState: OutputScanState = {
-    output: { text: "", baseOffset: 0, context: "" },
-    stderr: { text: "", baseOffset: 0, context: "" },
-  };
-  // Stream byte offset of a regex match held back at a page edge, per stream
-  // (see the scan below).
-  const heldMatchAt: Record<OutputStream, number | undefined> = {
-    output: undefined,
-    stderr: undefined,
-  };
-  // Set once a regex scan trims older output out of its window; a later
-  // no-match exit then cannot rule out a match longer than the window.
-  let regexWindowDropped = false;
+  const scan = waitFor
+    ? new BashWatchScan(waitFor, (params) => matchRegexWithBridge(bridge, extCtx, params))
+    : undefined;
   const bridgeOptions = {
     keepBridgeOnTimeout: true,
     transportTimeoutMs: BASH_TRANSPORT_TIMEOUT_MS,
   };
-  if (waitFor?.kind === "regex") {
-    await validateWaitRegex(bridge, extCtx, waitFor);
-  }
+  await scan?.validate();
 
   // Pre-mark BEFORE first poll: ingestBgCompletions will suppress any push
   // frame that arrives while we're waiting, so no wake is ever scheduled for
@@ -1709,7 +1662,7 @@ async function waitForBashStatus(
           taskId,
           outputMode,
           bridgeOptions,
-          waitFor ? spillCursor : undefined,
+          scan?.cursor,
         );
       } catch (err) {
         // A single poll's transport timeout means the bridge is *busy*, not
@@ -1738,75 +1691,22 @@ async function waitForBashStatus(
       lastData = data;
       const terminal = isTerminalStatus(data.status);
 
-      if (waitFor) {
-        const scan = await readNewTaskOutput(data, spillCursor, decoders);
-        spillCursor = scan.nextCursor;
-        // Independent buffers prevent a stdout suffix and stderr prefix from
-        // becoming a fabricated match. When both streams match in one poll,
-        // stdout is checked first and wins.
-        for (const stream of OUTPUT_STREAMS) {
-          const chunk = scan.chunks.find((candidate) => candidate.stream === stream);
-          const more = streamHasMore(data, stream);
-          // A held-back match is checked again once its stream is known to end there.
-          const held = heldMatchAt[stream];
-          if (!chunk && !(held !== undefined && !more)) continue;
-          heldMatchAt[stream] = undefined;
-          const state = scanState[stream];
-          if (chunk) {
-            if (state.text.length === 0) state.baseOffset = chunk.baseOffset;
-            state.text += chunk.text;
-            if (waitFor.kind === "regex") {
-              const trimmed = trimWaitScanBuffer(
-                state.text,
-                state.baseOffset,
-                waitFor,
-                held,
-                state.context,
-              );
-              if (trimmed.baseOffset !== state.baseOffset) regexWindowDropped = true;
-              state.text = trimmed.text;
-              state.baseOffset = trimmed.baseOffset;
-              state.context = trimmed.context;
-            }
-          }
-          const match = await findWaitMatch(bridge, extCtx, state.text, waitFor, state.context);
-          if (match && more && regexMatchReachesBufferEnd(waitFor, match, state.text)) {
-            // A page ends where the read stopped, not where the output ends.
-            // A regex match reaching the end of the buffer may depend on what
-            // follows ($, \z, \b, a greedy repeat), so it waits for the next page.
-            heldMatchAt[stream] = state.baseOffset + match.byteOffset;
-          } else if (match) {
-            if (waitForExit && terminal) {
-              sawTerminal = true;
-              consumeBgCompletion(sessionId, taskId);
-              await markBgCompletionDelivered(
-                { ctx, directory: extCtx.cwd, sessionID: sessionId },
-                taskId,
-              );
-            }
-            const matchStream: "stdout" | "stderr" | undefined =
-              data.mode === "pty" ? undefined : stream === "output" ? "stdout" : "stderr";
-            return withWaited(
-              data,
-              waited("matched", {
-                match: match.text,
-                match_offset: state.baseOffset + match.byteOffset,
-                match_stream: matchStream,
-              }),
-            );
-          }
-          if (waitFor.kind === "substring") {
-            const trimmed = trimWaitScanBuffer(state.text, state.baseOffset, waitFor);
-            state.text = trimmed.text;
-            state.baseOffset = trimmed.baseOffset;
-          }
+      const match = await scan?.scan(data);
+      if (match) {
+        if (waitForExit && terminal) {
+          sawTerminal = true;
+          consumeBgCompletion(sessionId, taskId);
+          await markBgCompletionDelivered(
+            { ctx, directory: extCtx.cwd, sessionID: sessionId },
+            taskId,
+          );
         }
+        return withWaited(data, waited("matched", match));
       }
 
       // An exited task can still have captured output past this page. Scan
       // it all, within the watch's deadline, before reporting the exit.
-      const outputPending =
-        !!waitFor && (data.output_has_more === true || data.stderr_has_more === true);
+      const outputPending = scan?.hasMore === true;
       if (terminal && !outputPending) {
         if (waitForExit) {
           sawTerminal = true;
@@ -1816,10 +1716,7 @@ async function waitForBashStatus(
             taskId,
           );
         }
-        return withWaited(
-          data,
-          waited("exited", regexWindowDropped ? { scan_incomplete: true } : {}),
-        );
+        return withWaited(data, waited("exited", scan?.incomplete(true)));
       }
 
       // User-message abort: if the user sent a message while we were
@@ -1834,7 +1731,7 @@ async function waitForBashStatus(
         watchClock.now() >= deadline &&
         taskKillDeadlineWithinHandoffMargin(data);
       if (watchClock.now() >= deadline && !waitPastDeadline) {
-        return withWaited(data, waited("timeout"));
+        return withWaited(data, waited("timeout", scan?.incomplete(false)));
       }
       if (outputPending) continue;
       await pause(waitPastDeadline);
@@ -1844,262 +1741,19 @@ async function waitForBashStatus(
   }
 }
 
-async function readNewTaskOutput(
-  data: Record<string, unknown>,
-  cursor: OutputCursor,
-  decoders: Record<OutputStream, BashOutputPageDecoder>,
-): Promise<{ chunks: OutputScanChunk[]; nextCursor: OutputCursor }> {
-  const stdoutBytes =
-    typeof data.output_chunk_base64 === "string"
-      ? Buffer.from(data.output_chunk_base64, "base64")
-      : Buffer.alloc(0);
-  const stderrBytes =
-    typeof data.stderr_chunk_base64 === "string"
-      ? Buffer.from(data.stderr_chunk_base64, "base64")
-      : Buffer.alloc(0);
-  // A stream really ends only when its task has exited and no captured
-  // bytes remain; only then may a held-back partial character be flushed.
-  const terminal = isTerminalStatus(data.status);
-  const stdout = decoders.output.decode(
-    stdoutBytes,
-    cursor.output,
-    terminal && data.output_has_more !== true,
-  );
-  const stderr = decoders.stderr.decode(
-    stderrBytes,
-    cursor.stderr,
-    terminal && data.stderr_has_more !== true,
-  );
-  const chunks: OutputScanChunk[] = [];
-  if (stdout.text.length > 0) {
-    chunks.push({ stream: "output", text: stdout.text, baseOffset: stdout.baseOffset });
-  }
-  if (stderr.text.length > 0) {
-    chunks.push({ stream: "stderr", text: stderr.text, baseOffset: stderr.baseOffset });
-  }
-  return {
-    chunks,
-    nextCursor: {
-      output:
-        typeof data.output_next_offset === "number"
-          ? data.output_next_offset
-          : cursor.output + stdoutBytes.length,
-      stderr:
-        typeof data.stderr_next_offset === "number"
-          ? data.stderr_next_offset
-          : cursor.stderr + stderrBytes.length,
-    },
-  };
-}
-
-function parseWaitPattern(value: unknown): BashWaitPattern | undefined {
-  if (typeof value === "string") return { kind: "substring", value };
-  if (isRegexWaitObject(value)) return { kind: "regex", source: value.regex };
-  return undefined;
-}
-
-export function __parseWaitPatternForTests(value: unknown): BashWaitPattern | undefined {
-  return parseWaitPattern(value);
-}
-
-function isRegexWaitObject(value: unknown): value is { regex: string } {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "regex" in value &&
-    typeof (value as { regex?: unknown }).regex === "string"
-  );
-}
-
-type WaitMatch = { text: string; byteOffset: number };
-
-const OUTPUT_STREAMS: readonly OutputStream[] = ["output", "stderr"];
-
-/** Whether bash_status reported captured bytes past this page for `stream`. */
-function streamHasMore(data: Record<string, unknown>, stream: OutputStream): boolean {
-  return (stream === "output" ? data.output_has_more : data.stderr_has_more) === true;
-}
-
-/** A regex match that ends exactly at the end of the scanned text. A literal
- * is complete once its bytes are in, so it never qualifies. */
-function regexMatchReachesBufferEnd(
-  pattern: BashWaitPattern,
-  match: WaitMatch,
-  text: string,
-): boolean {
-  return (
-    pattern.kind === "regex" &&
-    match.byteOffset + Buffer.byteLength(match.text, "utf8") === Buffer.byteLength(text, "utf8")
-  );
-}
-
-async function validateWaitRegex(
-  bridge: AftProjectTransport,
-  extCtx: ExtensionContext,
-  pattern: Extract<BashWaitPattern, { kind: "regex" }>,
-): Promise<void> {
-  await matchRegexWithBridge(bridge, extCtx, pattern.source, "");
-}
-
-async function findWaitMatch(
-  bridge: AftProjectTransport,
-  extCtx: ExtensionContext,
-  text: string,
-  pattern: BashWaitPattern,
-  context = "",
-): Promise<WaitMatch | undefined> {
-  if (pattern.kind === "substring") {
-    const index = text.indexOf(pattern.value);
-    return index >= 0
-      ? { text: pattern.value, byteOffset: Buffer.byteLength(text.slice(0, index), "utf8") }
-      : undefined;
-  }
-  return await matchRegexWithBridge(bridge, extCtx, pattern.source, text, context);
-}
-
 async function matchRegexWithBridge(
   bridge: AftProjectTransport,
   extCtx: ExtensionContext,
-  pattern: string,
-  text: string,
-  context = "",
-): Promise<WaitMatch | undefined> {
-  const start = Buffer.byteLength(context, "utf8");
+  params: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
   try {
-    const result = await callBashBridge(
-      bridge,
-      "bash_regex_match",
-      start === 0 ? { pattern, text } : { pattern, text: context + text, start },
-      extCtx,
-    );
-    if (result.matched !== true) return undefined;
-    return contextRelativeMatch(result, start);
+    return await callBashBridge(bridge, "bash_regex_match", params, extCtx);
   } catch (err) {
     if (err instanceof BridgeError && err.code === "invalid_regex") {
       throw new Error(`invalid_request: invalid_regex: ${err.message}`);
     }
     throw err;
   }
-}
-
-/**
- * A bash_regex_match reply as a match in the text after `start` bytes of
- * context. An engine that echoes `start` searched from there. An older engine
- * ignores `start` and searches from the beginning, so a match it reports
- * inside the context may rest on a false start of input; it is dropped,
- * missing a match rather than inventing one.
- */
-function contextRelativeMatch(
-  result: Record<string, unknown>,
-  start: number,
-): WaitMatch | undefined {
-  const offset = coerceMatchOffset(result.match_offset);
-  if (offset < start) return undefined;
-  return {
-    text: typeof result.match_text === "string" ? result.match_text : "",
-    byteOffset: offset - start,
-  };
-}
-
-function coerceMatchOffset(value: unknown): number {
-  const offset = typeof value === "number" ? value : Number(value ?? 0);
-  return Number.isFinite(offset) && offset >= 0 ? offset : 0;
-}
-
-/**
- * Trims the scan buffer to what a later match still needs. `heldAt`, the
- * stream byte offset of a regex match held back at a page edge, keeps that
- * match whole until the next page settles it, as long as the kept text stays
- * within REGEX_WAIT_HELD_MATCH_CAP_BYTES. An open-ended match (for example
- * `BEGIN[\s\S]*`) would otherwise pin the buffer start and grow it by a page
- * on every poll.
- */
-function trimWaitScanBuffer(
-  text: string,
-  baseOffset: number,
-  pattern: BashWaitPattern,
-  heldAt?: number,
-  context = "",
-): { text: string; baseOffset: number; context: string } {
-  let keepFrom =
-    pattern.kind === "substring"
-      ? substringKeepStart(text, pattern.value)
-      : regexKeepStart(text, REGEX_WAIT_SCAN_WINDOW_BYTES);
-  if (
-    heldAt !== undefined &&
-    heldAt >= baseOffset &&
-    Buffer.byteLength(text, "utf8") - (heldAt - baseOffset) <= REGEX_WAIT_HELD_MATCH_CAP_BYTES
-  ) {
-    keepFrom = Math.min(keepFrom, charIndexAtByteOffset(text, heldAt - baseOffset));
-  }
-  if (keepFrom <= 0) return { text, baseOffset, context };
-
-  return {
-    text: text.slice(keepFrom),
-    baseOffset: baseOffset + Buffer.byteLength(text.slice(0, keepFrom), "utf8"),
-    context: characterBefore(text, keepFrom),
-  };
-}
-
-/**
- * The whole character (one or two UTF-16 units) just before `index`. A lone
- * surrogate is never returned, because it cannot be sent as JSON text.
- */
-function characterBefore(text: string, index: number): string {
-  if (index <= 0) return "";
-  const last = text.charCodeAt(index - 1);
-  if (isLowSurrogate(last)) {
-    return index >= 2 && isHighSurrogate(text.charCodeAt(index - 2))
-      ? text.slice(index - 2, index)
-      : "";
-  }
-  return isHighSurrogate(last) ? "" : text.slice(index - 1, index);
-}
-
-/** The string index of the character that starts `byteOffset` bytes into `text`. */
-function charIndexAtByteOffset(text: string, byteOffset: number): number {
-  return Buffer.from(text, "utf8").subarray(0, byteOffset).toString("utf8").length;
-}
-
-function substringKeepStart(text: string, pattern: string): number {
-  const keepChars = Math.max(0, pattern.length - 1);
-  return text.length > keepChars ? text.length - keepChars : 0;
-}
-
-function regexKeepStart(text: string, maxBytes: number): number {
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return 0;
-
-  let low = 0;
-  let high = text.length;
-  while (low < high) {
-    const mid = Math.floor((low + high) / 2);
-    if (Buffer.byteLength(text.slice(mid), "utf8") > maxBytes) {
-      low = mid + 1;
-    } else {
-      high = mid;
-    }
-  }
-  // Never start the window inside a surrogate pair: a lone surrogate cannot
-  // be sent as JSON text. Moving forward past the pair keeps the byte bound.
-  return isLowSurrogate(text.charCodeAt(low)) && isHighSurrogate(text.charCodeAt(low - 1))
-    ? low + 1
-    : low;
-}
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-export function __trimWaitScanBufferForTests(
-  text: string,
-  baseOffset: number,
-  pattern: BashWaitPattern,
-): { text: string; baseOffset: number; context: string } {
-  return trimWaitScanBuffer(text, baseOffset, pattern);
 }
 
 /**
@@ -2147,7 +1801,7 @@ function formatWaitSummary(
   if (waited.reason === "timeout" && isTerminalStatus(details.status)) {
     // The task exited, but the watch ran out of time before it scanned all
     // of the captured output: neither "still running" nor "no match" is true.
-    return `${waitedText}; ${watchRole.completionOnly ? "task already exited." : TERMINAL_SCAN_INCOMPLETE_TEXT}`;
+    return `${waitedText}; ${watchRole.completionOnly ? "task already exited." : TERMINAL_SCAN_INCOMPLETE_TEXT + scanIncompleteText(waited)}`;
   }
   if (completionOnlyTimeout && watchRole.role === "primary") {
     return `${waitedText}. Do other work or end your turn; the completion reminder wakes you.`;
@@ -2181,8 +1835,7 @@ function formatWaitSummary(
     return `${waitedText}; the watch was cancelled. The task keeps running.`;
   }
   const exit = typeof details.exit_code === "number" ? `, exit ${details.exit_code}` : "";
-  const incomplete = waited.scan_incomplete ? ` ${REGEX_WINDOW_SCAN_INCOMPLETE_TEXT}` : "";
-  return `${waitedText}; task exited (${details.status}${exit}).${incomplete}`;
+  return `${waitedText}; task exited (${details.status}${exit}).${scanIncompleteText(waited)}`;
 }
 
 /** Role and resolved sync cap used to word a bash_watch timeout reply. */

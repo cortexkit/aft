@@ -23,6 +23,15 @@ export const REGEX_WINDOW_SCAN_INCOMPLETE_TEXT =
   "No match found, but the scan is incomplete: a regex match longer than 64 KiB may have been missed. Literal patterns are always scanned in full.";
 
 /**
+ * Added to a no-match watch result when the output limit removed bytes the
+ * watch had not read. The text is the engine's
+ * `OUTPUT_DROPPED_SCAN_INCOMPLETE` in `commands/bash_watch.rs`; a bridge test
+ * keeps the two identical.
+ */
+export const OUTPUT_DROPPED_SCAN_INCOMPLETE_TEXT =
+  "Some output was dropped before this watch read it (the 100 MiB output limit); a match there was not checked.";
+
+/**
  * Decodes one stream's raw pages without turning a UTF-8 character split
  * across a page edge into replacement characters. The incomplete tail of a
  * page (at most three bytes) is held back and decoded with the next page;
@@ -32,6 +41,11 @@ export const REGEX_WINDOW_SCAN_INCOMPLETE_TEXT =
 export class BashOutputPageDecoder {
   private pending: Buffer = Buffer.alloc(0);
   private pendingOffset = 0;
+
+  /** Bytes at the end of the last page that are held back for the next one. */
+  get pendingBytes(): number {
+    return this.pending.length;
+  }
 
   decode(bytes: Buffer, offset: number, end: boolean): { text: string; baseOffset: number } {
     const contiguous =
