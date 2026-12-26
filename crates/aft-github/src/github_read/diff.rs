@@ -419,6 +419,7 @@ impl GithubDiff {
                 truncated,
             }),
             page_cut_by_size: false,
+            notice_lines: 0,
             document_gap: false,
         }
     }

@@ -1256,21 +1256,25 @@ fn github_read_response(
         // A start past the end selects nothing. An empty success would read
         // as "those lines exist and are empty", as for file reads.
         if start_line > completion.total_lines && completion.total_lines > 0 {
-            return Response::error(
-                &req.id,
-                "invalid_range",
-                format!(
-                    "invalid_range: startLine {start_line} is past the end of the document ({total} lines); no lines selected. Use a start line between 1 and {total}.",
-                    total = completion.total_lines
-                ),
+            let mut message = format!(
+                "invalid_range: startLine {start_line} is past the end of the document ({total} lines); no lines selected. Use a start line between 1 and {total}.",
+                total = completion.total_lines
             );
+            if completion.notice_lines > 0 {
+                // The length is that of a stored copy; the live document may
+                // be longer. No line was selected, so only the notice is here.
+                message.push('\n');
+                message.push_str(completion.content.trim_end());
+            }
+            return Response::error(&req.id, "invalid_range", message);
         }
-        // A page cut at the byte ceiling ends with the truncation notice,
-        // which is not a document line.
+        // Neither the notice before a cached page nor the truncation notice
+        // after a page cut at the byte ceiling is a document line.
         let lines_read = completion
             .content
             .lines()
             .count()
+            .saturating_sub(completion.notice_lines)
             .saturating_sub(usize::from(completion.page_cut_by_size));
         let actual_end = start_line.saturating_add(lines_read.saturating_sub(1));
         (
@@ -3204,6 +3208,7 @@ mod tests {
             document: None,
             diff_page: None,
             page_cut_by_size,
+            notice_lines: 0,
             document_gap,
         };
 
@@ -3260,6 +3265,7 @@ mod tests {
             document: None,
             diff_page: None,
             page_cut_by_size: false,
+            notice_lines: 0,
             document_gap: false,
         };
 
@@ -3300,6 +3306,7 @@ mod tests {
                 document: None,
                 diff_page: None,
                 page_cut_by_size: false,
+                notice_lines: 0,
                 document_gap: false,
             },
             1,
@@ -3360,6 +3367,7 @@ mod tests {
             document: None,
             diff_page: None,
             page_cut_by_size: false,
+            notice_lines: 0,
             document_gap: false,
         };
         let legacy = github_read_response(&request, completion(), 1, None);
@@ -3418,6 +3426,7 @@ mod tests {
             document: None,
             diff_page: None,
             page_cut_by_size: false,
+            notice_lines: 0,
             document_gap: false,
         };
         assert!(github_read_response(&request, completion(), 1, None).success);
@@ -3452,6 +3461,7 @@ mod tests {
             document: None,
             diff_page: None,
             page_cut_by_size: false,
+            notice_lines: 0,
             document_gap: false,
         };
         let _budget = aft_net::secret::call_context::enter(true);
@@ -5214,6 +5224,110 @@ mod github_deferred_deadline_tests {
             Some("# Pull request cached by an older build\n"),
             false,
         );
+    }
+
+    #[test]
+    fn a_cached_page_holds_the_lines_of_the_live_page_below_its_notice() {
+        let config = crate::config::GithubConfig {
+            read: true,
+            ..Default::default()
+        };
+        for (resource, notice_lines) in [("issue://owner/repo/1", 1), ("pr://owner/repo/1", 2)] {
+            let storage = tempfile::tempdir().unwrap();
+            let database = storage.path().join("aft.db");
+            let document = GithubDocument {
+                kind: if notice_lines == 1 {
+                    crate::github_read::GithubDocumentKind::Issue
+                } else {
+                    crate::github_read::GithubDocumentKind::PullRequest
+                },
+                body: (1..=2_500).map(|row| format!("row {row}\n")).collect(),
+                ..fixture_pull_request()
+            };
+            let start = |result, range: Option<(usize, usize)>| {
+                let mut params = serde_json::json!({
+                    "id": "cached-page", "command": "read", "file": resource,
+                });
+                if let Some((start, end)) = range {
+                    params["start_line"] = start.into();
+                    params["end_line"] = end.into();
+                }
+                let req: RawRequest = serde_json::from_value(params).unwrap();
+                let engine = GithubReadEngine::new(
+                    sqlite_cache_store(&database),
+                    Arc::new(FixtureFetch(result)),
+                    Arc::new(NoImages),
+                    Arc::new(FixedClock),
+                );
+                let request =
+                    GithubReadRequest::parse(resource, "/fixture", "identity", None).unwrap();
+                let (selector, start_line) = github_read_selector(&req);
+                let GithubReadStart::Deferred(deferred) =
+                    engine.start(&config, request, selector).unwrap()
+                else {
+                    panic!("read must attempt a live fetch");
+                };
+                (req, start_line, deferred.into_parts())
+            };
+            let limit = Duration::from_secs(60);
+            // The first page of a long document, a page inside it, and a start
+            // past its end.
+            for range in [None, Some((10, 12)), Some((9_000, 9_010))] {
+                let (req, start_line, (receiver, _)) = start(Ok(document.clone()), range);
+                let live = receiver.recv_timeout(limit).unwrap().unwrap();
+                let live = github_read_response(&req, live, start_line, None);
+
+                let offline = GithubReadError::FetchFailed("offline".into());
+                let (req, start_line, (receiver, late)) = start(Err(offline), range);
+                for cached in [
+                    receiver.recv_timeout(limit).unwrap().unwrap(),
+                    late.answer(limit).unwrap(),
+                ] {
+                    assert_eq!(cached.notice_lines, notice_lines, "{resource} {range:?}");
+                    let cached = github_read_response(&req, cached, start_line, None);
+                    assert_eq!(cached.success, live.success);
+                    if !live.success {
+                        let message = cached.data["message"].as_str().unwrap();
+                        let live = live.data["message"].as_str().unwrap();
+                        assert!(message.starts_with(live), "{message}");
+                        assert!(message.contains("\n[cached copy from "), "{message}");
+                        continue;
+                    }
+                    let content = cached.data["content"].as_str().unwrap();
+                    let notice = content
+                        .strip_suffix(live.data["content"].as_str().unwrap())
+                        .unwrap_or_else(|| panic!("{resource} {range:?}: other lines: {content}"));
+                    assert!(notice.starts_with("[cached copy from "), "{notice}");
+                    assert_eq!(notice.lines().count(), notice_lines);
+                    for field in [
+                        "total_lines",
+                        "lines_read",
+                        "start_line",
+                        "end_line",
+                        "truncated",
+                    ] {
+                        assert_eq!(cached.data[field], live.data[field], "{field}");
+                    }
+                    // The footer names the line to go on from.
+                    assert_eq!(
+                        crate::subc_format::format_read_footer(range.is_some(), &cached.data),
+                        crate::subc_format::format_read_footer(range.is_some(), &live.data),
+                    );
+                }
+                match range {
+                    None => {
+                        assert_eq!(live.data["end_line"], 2_000);
+                        assert!(crate::subc_format::format_read_footer(false, &live.data)
+                            .contains("(Showing lines 1-2000 of "));
+                    }
+                    Some((10, _)) => {
+                        assert_eq!(live.data["end_line"], 12);
+                        assert!(live.data["content"].as_str().unwrap().contains("row "));
+                    }
+                    Some(_) => assert!(!live.success),
+                }
+            }
+        }
     }
 
     #[test]
