@@ -1093,13 +1093,16 @@ fn runner_notices_shared_send_samples_follow_until_receipt_or_not_delivered() {
                     "{name}"
                 );
                 capture.reply(delivered.clone());
+                let new_generation_at = clock.load(Ordering::Relaxed);
                 next = advance_notice(&scheduler, &clock, &mut due, Duration::from_millis(250));
                 let resent = capture.receiver.try_recv().unwrap();
                 let mut expected_request = first.request.clone();
                 expected_request["params"]["send_id"] = json!(task.frozen().send_id);
+                expected_request["params"]["expires_at_ms"] =
+                    json!(new_generation_at + MAX_ACCOUNT_AGE_MS);
                 assert_eq!(
                     resent.request, expected_request,
-                    "{name}: only send_id may change"
+                    "{name}: only the send ID and its delivery deadline may change"
                 );
             }
             assert!(matches!(next, Next::Done), "{name}");
