@@ -51,19 +51,49 @@ fn small_binary() -> PathBuf {
     crate::test_helpers::executable_cache::cached_executable_named(&bytes, "aft").unwrap()
 }
 
+/// Set in the process that runs one case.
+const CASE: &str = "AFT_TEST_SETTINGS_PROTECTION_CASE";
+
 pub(super) async fn refused_file_counts_while_protection_is_off() {
+    if let Ok(case) = std::env::var(CASE) {
+        let (case, registration_channel, home, program): (usize, bool, PathBuf, PathBuf) =
+            serde_json::from_str(&case).unwrap();
+        return starts(&CASES[case], registration_channel, &home, &program).await;
+    }
     let program = small_binary();
     // With a registration channel, AFT inherits its connection to the service.
     // Without one, it connects to the service's TCP port.
     for registration_channel in [true, false] {
-        for case in &CASES {
-            starts(&program, registration_channel, case).await;
+        for case in 0..CASES.len() {
+            // The embedded service takes the settings folder from the
+            // environment, so each case gets a process of its own.
+            let (_temp, home, _project) = hermetic_home();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--nocapture", "--exact"])
+                .arg("tool_provider_subc_e2e::settings_real_daemon_refused_file_counts_while_protection_is_off")
+                .env(CASE, json!([case, registration_channel, home, program]).to_string())
+                .env("HOME", home.join("home"))
+                .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("XDG_DATA_HOME", home.join("data"))
+                .env("XDG_STATE_HOME", home.join("state"))
+                .env("XDG_CACHE_HOME", home.join("cache"))
+                .env("XDG_RUNTIME_DIR", home.join("runtime"))
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "case {case}, registration channel {registration_channel}:\n{text}"
+            );
         }
     }
 }
 
-async fn starts(program: &Path, registration_channel: bool, case: &Case) {
-    let (_temp, home, _project) = hermetic_home();
+async fn starts(case: &Case, registration_channel: bool, home: &Path, program: &Path) {
     let service_file = home.join("config/cortexkit/subc.jsonc");
     let mut service: Value =
         serde_json::from_slice(&std::fs::read(&service_file).unwrap()).unwrap();
@@ -82,7 +112,7 @@ async fn starts(program: &Path, registration_channel: bool, case: &Case) {
     // fixture's folder can be longer. Without a socket the service has nothing
     // but its TCP port, where it doesn't see who asks.
     let sockets = tempfile::tempdir_in("/tmp").unwrap();
-    let daemon = HermeticDaemon::start_with(&home, |config| {
+    let daemon = HermeticDaemon::start_with(home, |config| {
         config
             .with_config_store_root(authority)
             .unwrap()
