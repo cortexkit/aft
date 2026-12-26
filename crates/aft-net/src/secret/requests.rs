@@ -442,26 +442,15 @@ impl RequestSecrets {
         F: FnMut(Connection) -> Fut,
         Fut: Future<Output = Result<(), UseError>>,
     {
-        self.use_planned_in_request(label, target, |_| Ok(()), |_| Ok(()), before_retry)
-            .await
-    }
-
-    pub(crate) async fn use_planned_in_request<F, Fut, P, O>(
-        &self,
-        label: &str,
-        target: &ApiKeyTarget,
-        plan: P,
-        observe: O,
-        before_retry: F,
-    ) -> Result<UseAnswer, UseError>
-    where
-        F: FnMut(Connection) -> Fut,
-        Fut: Future<Output = Result<(), UseError>>,
-        P: Fn(&str) -> Result<(), UseError>,
-        O: Fn(&[u8]) -> Result<(), UseError>,
-    {
-        self.use_planned_with_metadata(label, target, plan, observe, before_retry, |_| {})
-            .await
+        self.use_planned_with_metadata(
+            label,
+            target,
+            |_| Ok(()),
+            |_| Ok(()),
+            before_retry,
+            |_| {},
+        )
+        .await
     }
 
     /// `metadata` gets the card this use waits for, or `None` once no card
