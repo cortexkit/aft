@@ -156,6 +156,29 @@ fn delete_open_database_free_folder_and_file_are_deleted() {
 }
 
 #[test]
+fn delete_open_database_free_tree_reuses_the_unbacked_delete_manifest() {
+    use crate::commands::delete_open_files::FAIL_TREE_WALKS;
+    let f = Fixture::new();
+    without_temp_backups(&f.ctx);
+    let temp = tempfile::tempdir().unwrap();
+    let _route = f.plugin();
+    let folder = temp.path().join("scratch");
+    std::fs::create_dir_all(folder.join("nested")).unwrap();
+    std::fs::write(folder.join("nested/log.txt"), "not a database").unwrap();
+
+    FAIL_TREE_WALKS.set(true);
+    let response = handle_delete_file(
+        &request("delete_file", json!({"file": folder, "recursive": true})),
+        &f.ctx,
+    );
+    FAIL_TREE_WALKS.set(false);
+
+    assert!(response.success, "{:?}", response.data);
+    assert!(!folder.exists());
+    assert!(response.data["backup_skipped_reason"].is_string());
+}
+
+#[test]
 fn delete_open_database_held_by_child_is_refused_with_its_name() {
     let f = Fixture::new();
     let temp = tempfile::tempdir().unwrap();

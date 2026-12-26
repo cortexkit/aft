@@ -139,6 +139,28 @@ pub(crate) struct TreeEntry {
     /// no portable identity here and binds children through handles instead.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) identity: Option<(u64, u64)>,
+    /// A link can hide a database even when its own name and inode don't.
+    #[cfg(target_os = "linux")]
+    pub(crate) possible_db_alias: bool,
+}
+
+impl TreeEntry {
+    pub(crate) fn record(
+        path: PathBuf,
+        kind: NodeKind,
+        metadata: Option<&std::fs::Metadata>,
+    ) -> Self {
+        Self {
+            path,
+            kind,
+            identity: metadata.and_then(recorded_identity),
+            #[cfg(target_os = "linux")]
+            possible_db_alias: metadata.is_some_and(|metadata| {
+                use std::os::unix::fs::MetadataExt;
+                metadata.is_symlink() || metadata.is_file() && metadata.nlink() > 1
+            }),
+        }
+    }
 }
 
 /// The identity a recursive delete records for an entry, from metadata read
@@ -198,12 +220,12 @@ pub(crate) fn walk_tree(
         seen_files: HashSet::new(),
     };
     walk.count_entry()?;
-    let identity = recorded_identity(&std::fs::symlink_metadata(root)?);
-    walk.manifest.entries.push(TreeEntry {
-        path: root.to_path_buf(),
-        kind: NodeKind::Directory,
-        identity,
-    });
+    let metadata = std::fs::symlink_metadata(root)?;
+    walk.manifest.entries.push(TreeEntry::record(
+        root.to_path_buf(),
+        NodeKind::Directory,
+        Some(&metadata),
+    ));
     walk.walk_dir(root)?;
     Ok(walk.manifest)
 }
@@ -261,15 +283,15 @@ impl Walk<'_> {
             // symlinks, so a link is recorded as a link and never entered.
             let file_type = entry.file_type()?;
             // `DirEntry::metadata` does not follow a symlink either.
-            let identity = recorded_identity(&entry.metadata()?);
+            let metadata = entry.metadata()?;
             crate::tool_progress::report();
             if file_type.is_dir() {
                 if self.boundary.should_descend(&path)? {
-                    self.manifest.entries.push(TreeEntry {
-                        path: path.clone(),
-                        kind: NodeKind::Directory,
-                        identity,
-                    });
+                    self.manifest.entries.push(TreeEntry::record(
+                        path.clone(),
+                        NodeKind::Directory,
+                        Some(&metadata),
+                    ));
                     self.walk_dir(&path)?;
                 } else {
                     self.manifest
@@ -278,31 +300,30 @@ impl Walk<'_> {
                 }
             } else if file_type.is_symlink() {
                 match symlink_support(&path)? {
-                    None => self.manifest.entries.push(TreeEntry {
+                    None => self.manifest.entries.push(TreeEntry::record(
                         path,
-                        kind: NodeKind::Symlink,
-                        identity,
-                    }),
+                        NodeKind::Symlink,
+                        Some(&metadata),
+                    )),
                     Some(kind) => self.manifest.unsupported.push((path, kind)),
                 }
             } else if file_type.is_file() {
-                let metadata = entry.metadata()?;
                 let (dev, ino, nlink) = file_identity(&metadata);
                 if self.seen_files.insert((dev, ino)) || nlink <= 1 {
                     self.count_bytes(metadata.len())?;
                 }
-                self.manifest.entries.push(TreeEntry {
+                self.manifest.entries.push(TreeEntry::record(
                     path,
-                    kind: NodeKind::File { dev, ino, nlink },
-                    identity,
-                });
+                    NodeKind::File { dev, ino, nlink },
+                    Some(&metadata),
+                ));
             } else {
                 match special_file_kind(&file_type) {
-                    None => self.manifest.entries.push(TreeEntry {
+                    None => self.manifest.entries.push(TreeEntry::record(
                         path,
-                        kind: NodeKind::Socket,
-                        identity,
-                    }),
+                        NodeKind::Socket,
+                        Some(&metadata),
+                    )),
                     Some(kind) => self.manifest.unsupported.push((path, kind)),
                 }
             }

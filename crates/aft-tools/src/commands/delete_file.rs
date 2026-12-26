@@ -1240,8 +1240,8 @@ fn unlink_pinned(
         UnlinkError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
     })?;
     open_files
-        .check(req, ctx, path, &judged, &|| {
-            vec![entry_identity(&directory, &name)]
+        .check_entry(req, ctx, path, &judged, || {
+            entry_identity(&directory, &name)
         })
         .map_err(UnlinkError::Refused)?;
     crate::edit::remote_links::check_at(directory.as_raw_fd(), &name, path)
@@ -1316,7 +1316,7 @@ fn unlink_pinned(
     #[cfg(test)]
     unlink_seam(UnlinkStage::BeforeUnlink);
     open_files
-        .check(req, ctx, path, &judged, &|| vec![None])
+        .check_entry(req, ctx, path, &judged, || None)
         .map_err(UnlinkError::Refused)?;
     crate::edit::remote_links::check_open(&entry, path).map_err(UnlinkError::Io)?;
     let watched = aft_base::settings_notes::watch(path);
@@ -1581,16 +1581,9 @@ fn delete_directory(
     #[cfg(debug_assertions)]
     inject_entry_for_tests(path);
 
-    let objects = || {
-        manifest
-            .entries
-            .iter()
-            .map(|entry| entry.identity)
-            .collect()
-    };
     let mut authorize = |root: &Path| {
         let (_, judged) = ctx.authorize_delete_location(&req.id, root)?;
-        open_files.check(req, ctx, root, &judged, &objects)?;
+        open_files.check_tree(req, ctx, root, &judged, &manifest)?;
         Ok(judged)
     };
     if let Err(mut stopped) = delete_recorded_tree(&manifest, &req.id, &mut authorize) {
@@ -1746,14 +1739,12 @@ fn delete_directory_without_backups(
     open_files: &mut OpenFileCheck,
 ) -> Result<serde_json::Value, DeleteError> {
     let mut manifest = TreeManifest::default();
-    let identity = std::fs::symlink_metadata(path)
-        .ok()
-        .and_then(|metadata| crate::commands::delete_tree::recorded_identity(&metadata));
-    manifest.entries.push(TreeEntry {
-        path: path.to_path_buf(),
-        kind: NodeKind::Directory,
-        identity,
-    });
+    let metadata = std::fs::symlink_metadata(path).ok();
+    manifest.entries.push(TreeEntry::record(
+        path.to_path_buf(),
+        NodeKind::Directory,
+        metadata.as_ref(),
+    ));
     let mut mounts = Vec::new();
     let mut visits = 0;
     collect_for_unbacked_delete(
@@ -1790,16 +1781,9 @@ fn delete_directory_without_backups(
     // Reuse preflight instead of enumerating the tree again in remove_dir_all.
     // Descriptor-relative removal never follows links and can stop between
     // entries, including for an explicit Cancel after some unlinks succeeded.
-    let objects = || {
-        manifest
-            .entries
-            .iter()
-            .map(|entry| entry.identity)
-            .collect()
-    };
     let mut authorize = |root: &Path| {
         let (_, judged) = ctx.authorize_delete_location(&req.id, root)?;
-        open_files.check(req, ctx, root, &judged, &objects)?;
+        open_files.check_tree(req, ctx, root, &judged, &manifest)?;
         Ok(judged)
     };
     let mut stopped = delete_recorded_tree(&manifest, &req.id, &mut authorize).err();
@@ -1897,15 +1881,15 @@ fn collect_for_unbacked_delete(
         // Neither `DirEntry::file_type` nor `DirEntry::metadata` follows
         // symlinks. The identity lets the delete refuse an entry that was
         // replaced after this walk instead of unlinking it by name.
-        let identity = crate::commands::delete_tree::recorded_identity(&entry.metadata()?);
+        let metadata = entry.metadata()?;
         crate::tool_progress::report();
         if entry.file_type()?.is_dir() {
             if boundary.should_descend(&path)? {
-                manifest.entries.push(TreeEntry {
-                    path: path.clone(),
-                    kind: NodeKind::Directory,
-                    identity,
-                });
+                manifest.entries.push(TreeEntry::record(
+                    path.clone(),
+                    NodeKind::Directory,
+                    Some(&metadata),
+                ));
                 collect_for_unbacked_delete(
                     &path,
                     boundary,
@@ -1918,11 +1902,9 @@ fn collect_for_unbacked_delete(
                 mounts.push(path.display().to_string());
             }
         } else {
-            manifest.entries.push(TreeEntry {
-                path,
-                kind: NodeKind::Unbacked,
-                identity,
-            });
+            manifest
+                .entries
+                .push(TreeEntry::record(path, NodeKind::Unbacked, Some(&metadata)));
         }
     }
     Ok(())
