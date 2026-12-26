@@ -407,8 +407,14 @@ fn a_closed_route_is_logged() {
             };
             tokio::join!(ask(&f, program), stop).0
         });
-        assert_eq!(result, Err(Refusal::SecretCardLost));
-        assert_line(&lines, program, "route_closed", "secret_card_lost", "el_1");
+        // Only the sudo card shows the vault's statement here, so it stays open.
+        let refusal = if program == Program::Sudo {
+            nothing(program, NothingGiven::WaitInterrupted)
+        } else {
+            Refusal::SecretCardLost
+        };
+        assert_eq!(result, Err(refusal));
+        assert_line(&lines, program, "route_closed", refusal.code(), "el_1");
     }
 }
 

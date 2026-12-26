@@ -401,7 +401,8 @@ async fn ssh_and_sudo_wait_for_the_vaults_card_until_its_own_end_after_a_day_at_
                             "{program:?} still waits after {passed} ms"
                         );
                     }
-                    clock.store(start + hours * HOUR + 1, Ordering::SeqCst);
+                    // The card began a moment after `start`, on the real clock.
+                    clock.store(start + hours * HOUR + 60_000, Ordering::SeqCst);
                     assert_eq!(asking.await.err(), Some(expired(program, hours * HOUR)));
                 })
                 .await;

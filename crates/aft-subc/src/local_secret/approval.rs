@@ -772,8 +772,9 @@ impl Broker {
         // process crashes or the reply is lost before its id is known, the
         // card remains visible until its filed expiry (600000 ms). Without an
         // owner, its answer cannot create an AFT rule or deliver material; a
-        // typed card also loses its private opening key. Cingulate does find a
-        // card with the vault's statement again, by the vault's request id.
+        // typed card also loses its private opening key. A card with the vault's
+        // statement isn't lost: Cingulate, the approval service, finds it again
+        // by the vault's request id.
         spawn_detached(&*self.consent, async move {
             let result = async {
                 let id = consent
