@@ -590,7 +590,12 @@ fn purge_backups_inner(
                 .chain(session)
                 .collect();
             for session in sessions {
-                working.forget_skips(session, |skip| key_matches(&skip.path, path_filter));
+                working.forget_skips(session, |skip| {
+                    key_matches(&skip.path, path_filter)
+                        || purged
+                            .iter()
+                            .any(|(owner, key)| owner == session && *key == skip.path)
+                });
             }
         }
     }
@@ -858,11 +863,7 @@ fn purge_session_path_in_memory(
     target: &PurgeTarget,
 ) -> PurgeReport {
     let mut guard = store.lock();
-    let keys = guard
-        .in_memory_stack_keys()
-        .into_iter()
-        .filter(|(owner, key)| owner == session && key_matches(key, Some(target)))
-        .collect::<Vec<_>>();
+    let keys = in_memory_candidates(&guard, session, target);
     let mut removed = TotalsBuilder::default();
     let mut removed_paths = Vec::new();
     let mut purged = BTreeSet::new();
@@ -915,11 +916,8 @@ pub fn session_path_keys(
         )
     };
     let Some(storage_dir) = storage_dir else {
-        return store
-            .lock()
-            .in_memory_stack_keys()
+        return in_memory_candidates(&store.lock(), session, target)
             .into_iter()
-            .filter(|(owner, key)| owner == session && key_matches(key, Some(target)))
             .map(|(_, key)| key)
             .collect();
     };
@@ -1016,6 +1014,74 @@ fn key_matches(key: &Path, path_filter: Option<&PurgeTarget>) -> bool {
     path_filter.is_none_or(|target| target.selects(key, true))
 }
 
+/// The undo stacks that a purge selects, collected one by one.
+///
+/// A change of only the case of a file's name is saved under the old name, and
+/// undo by the new name finds it there. So a purge by the new name also has to
+/// select the old name's stack, and that of the name before it.
+struct Candidates<'a> {
+    path_filter: Option<&'a PurgeTarget>,
+    selected: BTreeSet<(String, PathBuf)>,
+    /// Stacks that the filter doesn't select by their own name, each with the
+    /// names that its steps gave the file.
+    renamed: Vec<((String, PathBuf), Vec<PathBuf>)>,
+}
+
+impl<'a> Candidates<'a> {
+    fn new(path_filter: Option<&'a PurgeTarget>) -> Self {
+        Self {
+            path_filter,
+            selected: BTreeSet::new(),
+            renamed: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, session: String, key: PathBuf, new_names: Vec<PathBuf>) {
+        if key_matches(&key, self.path_filter) {
+            self.selected.insert((session, key));
+        } else if !new_names.is_empty() {
+            self.renamed.push(((session, key), new_names));
+        }
+    }
+
+    fn finish(mut self) -> BTreeSet<(String, PathBuf)> {
+        loop {
+            let (found, rest): (Vec<_>, Vec<_>) =
+                self.renamed.into_iter().partition(|((session, _), names)| {
+                    names.iter().any(|name| {
+                        key_matches(name, self.path_filter)
+                            || self
+                                .selected
+                                .iter()
+                                .any(|(owner, key)| owner == session && key == name)
+                    })
+                });
+            if found.is_empty() {
+                return self.selected;
+            }
+            self.selected
+                .extend(found.into_iter().map(|(stack, _)| stack));
+            self.renamed = rest;
+        }
+    }
+}
+
+/// The stacks that `target` selects in a store that keeps them only in memory.
+fn in_memory_candidates(
+    store: &BackupStore,
+    session: &str,
+    target: &PurgeTarget,
+) -> BTreeSet<(String, PathBuf)> {
+    let mut candidates = Candidates::new(Some(target));
+    for (owner, key) in store.in_memory_stack_keys() {
+        if owner == session {
+            let new_names = store.in_memory_new_names(&owner, &key);
+            candidates.add(owner, key, new_names);
+        }
+    }
+    candidates.finish()
+}
+
 fn note_skipped(examined: &mut PurgeExamined, what: String) {
     examined.skipped += 1;
     if examined.skipped_samples.len() < SAMPLE_LIMIT {
@@ -1061,7 +1127,7 @@ fn namespaces(
 }
 
 /// Every `(session, key)` in one namespace that matches the filters, from disk,
-/// database rows, and live caches.
+/// database rows, and live caches. See [`Candidates`] for older names of a file.
 fn collect_candidates(
     working: &BackupStore,
     live_stores: &[LiveStore<'_>],
@@ -1069,7 +1135,7 @@ fn collect_candidates(
     path_filter: Option<&PurgeTarget>,
     examined: &mut PurgeExamined,
 ) -> BTreeSet<(String, PathBuf)> {
-    let mut candidates = BTreeSet::new();
+    let mut candidates = Candidates::new(path_filter);
 
     if let Some(backups_dir) = working.backups_dir().filter(|dir| dir.is_dir()) {
         let session_dirs: Vec<(PathBuf, Option<String>)> = match session_filter {
@@ -1112,7 +1178,7 @@ fn collect_candidates(
                 if !path_dir.is_dir() || path_dir.file_name().is_some_and(|name| name == ".locks") {
                     continue;
                 }
-                let Some(key) = recorded_key(&path_dir) else {
+                let Some((key, new_names)) = recorded_names(&path_dir) else {
                     note_skipped(
                         examined,
                         format!("{}: no readable meta.json", path_dir.display()),
@@ -1121,9 +1187,7 @@ fn collect_candidates(
                 };
                 examined.disk_stacks += 1;
                 crate::tool_progress::report();
-                if key_matches(&key, path_filter) {
-                    candidates.insert((session.clone(), key));
-                }
+                candidates.add(session.clone(), key, new_names);
             }
         }
     }
@@ -1146,26 +1210,25 @@ fn collect_candidates(
             }
             examined.db_stacks += 1;
             crate::tool_progress::report();
-            if key_matches(&key, path_filter) {
-                candidates.insert((stack.session_id, key));
-            }
+            // The rows don't hold new names; the history's index file does.
+            candidates.add(stack.session_id, key, Vec::new());
         }
     }
 
     for store in live_stores {
-        for (session, key) in store.lock().in_memory_stack_keys() {
+        let store = store.lock();
+        for (session, key) in store.in_memory_stack_keys() {
             if session_filter.is_some_and(|filter| filter != session) {
                 continue;
             }
             examined.memory_stacks += 1;
             crate::tool_progress::report();
-            if key_matches(&key, path_filter) {
-                candidates.insert((session, key));
-            }
+            let new_names = store.in_memory_new_names(&session, &key);
+            candidates.add(session, key, new_names);
         }
     }
 
-    candidates
+    candidates.finish()
 }
 
 fn session_id_from_marker(session_dir: &Path) -> Option<String> {
@@ -1179,10 +1242,24 @@ fn session_id_from_marker(session_dir: &Path) -> Option<String> {
 }
 
 pub(super) fn recorded_key(path_dir: &Path) -> Option<PathBuf> {
+    recorded_names(path_dir).map(|(key, _)| key)
+}
+
+/// The path that the stack in `path_dir` belongs to, and the names that its
+/// steps gave the file by changing only their case.
+fn recorded_names(path_dir: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
     let content = std::fs::read_to_string(path_dir.join("meta.json")).ok()?;
     let meta: serde_json::Value = serde_json::from_str(&content).ok()?;
     let key = PathBuf::from(meta.get("path")?.as_str()?);
-    is_loadable_backup_path(&key, path_dir).then_some(key)
+    let new_names = meta
+        .get("entries")
+        .and_then(|entries| entries.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| super::meta_string(entry, "renamed_to"))
+        .map(PathBuf::from)
+        .collect();
+    is_loadable_backup_path(&key, path_dir).then_some((key, new_names))
 }
 
 fn dir_file_totals(dir: &Path) -> (usize, u64) {
@@ -1239,6 +1316,18 @@ impl BackupStore {
             }
         }
         keys.into_iter().collect()
+    }
+
+    /// The names that the loaded steps of `key` gave the file by changing only
+    /// their case.
+    fn in_memory_new_names(&self, session: &str, key: &Path) -> Vec<PathBuf> {
+        self.entries
+            .get(session)
+            .and_then(|files| files.get(key))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.renamed_to.clone())
+            .collect()
     }
 
     fn in_memory_entry_count(&self, session: &str, key: &Path) -> usize {

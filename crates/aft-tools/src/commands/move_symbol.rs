@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use aft_base::call_places;
 
-use super::content_target::validate_content_path;
+use super::content_target::{language_link, validate_content_path};
 use super::edit_symbol::{defined_in_another_file, display_from_root};
 use super::multi_file::discard_undo_steps_except;
 use super::rollback_outcome::RollbackOutcome;
@@ -117,7 +117,16 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     }
 
-    let source_lang = match detect_language(source_path) {
+    // A file whose own name tells no language goes by the link that leads to it,
+    // both for its language and in the imports that name it.
+    let source_link =
+        language_link(ctx, Path::new(file), source_path).map(|link| link_location(&link));
+    let dest_link =
+        language_link(ctx, Path::new(destination), dest_path).map(|link| link_location(&link));
+    let source_module = source_link.as_deref().unwrap_or(source_path);
+    let dest_module = dest_link.as_deref().unwrap_or(dest_path);
+
+    let source_lang = match detect_language(source_module) {
         Some(lang @ (LangId::TypeScript | LangId::Tsx | LangId::JavaScript)) => lang,
         Some(lang) => {
             return Response::error(
@@ -138,7 +147,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
-    match detect_language(dest_path) {
+    match detect_language(dest_module) {
         Some(LangId::TypeScript | LangId::Tsx | LangId::JavaScript) => {}
         Some(lang) => {
             return Response::error(
@@ -160,7 +169,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     // --- Resolve symbol ---
-    let matches = match ctx.provider().resolve_symbol(&source_path, symbol_name) {
+    let matches = match ctx.provider().resolve_symbol(source_module, symbol_name) {
         Ok(m) => m,
         Err(e) => {
             return Response::error(&req.id, e.code(), e.to_string());
@@ -411,9 +420,9 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut source_rewritten_as_consumer = false;
     match rewrite_consumer_imports(
         &new_source,
-        source_path,
-        source_path,
-        dest_path,
+        source_module,
+        source_module,
+        dest_module,
         symbol_name,
         Some(source_lang),
         moved_symbol_is_default,
@@ -448,8 +457,8 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         match rewrite_consumer_imports(
             &consumer_content,
             consumer_file,
-            source_path,
-            dest_path,
+            source_module,
+            dest_module,
             symbol_name,
             detect_language(consumer_file),
             moved_symbol_is_default,
@@ -646,7 +655,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         source_path,
         &new_source,
         &versions[source_path],
-        &ctx.config(),
+        edit::WriteConfig::from(&ctx.config()).with_language_of(source_link.as_deref()),
         &req.params,
         false,
         &|| {
@@ -670,7 +679,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         Ok(wr) => {
             replaced.note(source_path, original, wr.text_left(&new_source).as_bytes());
             if let Ok(final_content) = call_places::read_to_string(source_path) {
-                ctx.lsp_notify_file_changed(source_path, &final_content);
+                ctx.lsp_notify_file_changed(source_module, &final_content);
             }
 
             written_files.push(source_path.to_path_buf());
@@ -704,7 +713,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         dest_path,
         &new_dest,
         &seen,
-        &ctx.config(),
+        edit::WriteConfig::from(&ctx.config()).with_language_of(dest_link.as_deref()),
         &req.params,
         false,
         &|| {
@@ -729,7 +738,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         Ok(wr) => {
             replaced.note(dest_path, original, wr.text_left(&new_dest).as_bytes());
             if let Ok(final_content) = call_places::read_to_string(dest_path) {
-                ctx.lsp_notify_file_changed(dest_path, &final_content);
+                ctx.lsp_notify_file_changed(dest_module, &final_content);
             }
 
             if dest_existed {
@@ -822,8 +831,8 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     }
 
-    let paths: Vec<PathBuf> = std::iter::once(source_path.to_path_buf())
-        .chain(std::iter::once(dest_path.to_path_buf()))
+    let paths: Vec<PathBuf> = std::iter::once(source_module.to_path_buf())
+        .chain(std::iter::once(dest_module.to_path_buf()))
         .chain(consumer_rewrites.iter().map(|(path, _, _)| path.clone()))
         .collect();
     mutation.writes_finished();
@@ -861,6 +870,18 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
+
+/// Where `link` itself lies, spelled like the canonical paths of the files that
+/// import it.
+fn link_location(link: &Path) -> PathBuf {
+    let folder = link
+        .parent()
+        .and_then(|folder| std::fs::canonicalize(folder).ok());
+    match (folder, link.file_name()) {
+        (Some(folder), Some(name)) => folder.join(name),
+        _ => link.to_path_buf(),
+    }
+}
 
 /// Compute a relative import path from `from_file` to `to_file`.
 ///

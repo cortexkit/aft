@@ -10,6 +10,7 @@ use aft_base::held_entry::HeldEntry;
 use lsp_types::FileChangeType;
 use serde_json::{json, Value};
 
+use super::content_target::{language_link, validate_content_path};
 use crate::context::AppContext;
 use crate::edit;
 use crate::edit::guarded::{remove_seen, ReplaceError, ReplacedFiles, NOT_OURS};
@@ -31,6 +32,8 @@ struct ResolvedHunk {
 struct ResolvedPath {
     abs: PathBuf,
     rel: String,
+    /// See [`language_link`].
+    language_link: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -227,20 +230,28 @@ fn resolve_path(
         let _usual = aft_base::settings_approval::usual_permission();
         ctx.validate_write_location(&req.id, &input)?
     } else {
-        super::content_target::validate_content_path(ctx, &req.id, &input)?
+        validate_content_path(ctx, &req.id, &input)?
     };
     let abs = if preserve_final_component {
         normalize_write_location(validated)
     } else {
         normalize_resolved_path(validated)
     };
+    // A path that stands for the entry itself never leads through a link.
+    let language_link = (!preserve_final_component)
+        .then(|| language_link(ctx, &input, &abs))
+        .flatten();
     let root = project_root_for_relative_paths(ctx);
     let rel = if preserve_final_component {
         relative_path_without_final_resolution(&abs, root.as_deref())
     } else {
         relative_path(&abs, root.as_deref())
     };
-    Ok(ResolvedPath { abs, rel })
+    Ok(ResolvedPath {
+        abs,
+        rel,
+        language_link,
+    })
 }
 
 fn relative_path_without_final_resolution(abs: &Path, root: Option<&Path>) -> String {
@@ -511,7 +522,7 @@ fn write_patched_file(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
     req: &RawRequest,
     ctx: &AppContext,
-    path: &Path,
+    file: &ResolvedPath,
     content: &str,
     op_id: &str,
     description: &str,
@@ -521,6 +532,7 @@ fn write_patched_file(
     admission: &PatchAdmission,
     target: PatchTarget<'_>,
 ) -> Result<PatchedFile, String> {
+    let path = file.abs.as_path();
     let (original, moved_from) = match target {
         PatchTarget::Absent => (None, None),
         PatchTarget::Read(original, _) => (Some(original), None),
@@ -565,7 +577,7 @@ fn write_patched_file(
             path,
             content,
             seen,
-            edit::WriteConfig::for_target(&config),
+            edit::WriteConfig::for_target(&config).with_language_of(file.language_link.as_deref()),
             params,
             created_in_call,
             &|| admission.written(path),
@@ -951,7 +963,7 @@ fn apply_add(
         tool_policy,
         req,
         ctx,
-        &resolved.source.abs,
+        &resolved.source,
         &after,
         op_id,
         &format!(
@@ -1068,7 +1080,7 @@ fn apply_update(
             tool_policy,
             req,
             ctx,
-            &resolved.source.abs,
+            &resolved.source,
             &patched.content,
             op_id,
             &format!("{}: pre-update backup", req.host_tool_names().patch()),
@@ -1153,7 +1165,7 @@ fn apply_move_update(
             tool_policy,
             req,
             ctx,
-            &dest.abs,
+            dest,
             &new_content,
             op_id,
             &format!("{}: move destination backup", req.host_tool_names().patch()),
@@ -1359,12 +1371,14 @@ mod audit_regressions {
                 source: ResolvedPath {
                     abs: source.clone(),
                     rel: "source.txt".into(),
+                    language_link: None,
                 },
                 move_dest: None,
             };
             let dest = ResolvedPath {
                 abs: destination.clone(),
                 rel: "destination.txt".into(),
+                language_link: None,
             };
             let mut backed = HashSet::new();
             assert!(apply_move_update(
@@ -1849,10 +1863,16 @@ fn apply_patch(
     // A partial patch keeps successful writes, but is not a completed project
     // mutation. Do not run checkers when any hunk failed or rolled back.
     if failures.is_empty() {
+        // A file behind a link is checked under the name that tells its language.
+        let checked_path =
+            |hunk: &AppliedHunkResult| match &resolved[hunk.index].source.language_link {
+                Some(link) if hunk.move_path.is_none() => link.clone(),
+                _ => hunk.display_path.clone(),
+            };
         let paths: Vec<PathBuf> = applied
             .iter()
             .filter(|hunk| hunk.kind != "delete" && hunk.display_path.is_file())
-            .map(|hunk| hunk.display_path.clone())
+            .map(checked_path)
             .collect();
         if let Some(validation) =
             edit::validate_written_files(tool_policy, &paths, &ctx.config(), command_params(req))
@@ -1864,7 +1884,8 @@ fn apply_patch(
                     .and_then(Value::as_str)
                     .map(PathBuf::from);
                 if let Some(path) = path {
-                    validation.append_to(&path, file);
+                    let hunk = applied.iter().rev().find(|hunk| hunk.display_path == path);
+                    validation.append_to(&hunk.map_or(path, checked_path), file);
                 }
             }
             output_lines.push(validation.summary());
