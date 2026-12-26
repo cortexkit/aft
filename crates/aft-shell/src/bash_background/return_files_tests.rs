@@ -361,6 +361,50 @@ mod receiving {
         }
     }
 
+    /// A branch switch and back writes a file anew. Its text decides then, not
+    /// its time and number; a large file isn't read for that.
+    #[test]
+    fn a_small_local_file_written_again_with_the_same_text_is_replaced() {
+        const MIB: usize = 1024 * 1024;
+        for (size, last_byte, expected) in [
+            (4, b'a', RETURNED),
+            (4, b'b', RETURNED_BESIDE),
+            (MIB, b'a', RETURNED),
+            (MIB + 1, b'a', RETURNED_BESIDE),
+        ] {
+            let label = format!("{size} {last_byte}");
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            let local = root.join("dist/hello.txt");
+            fs::create_dir(root.join("dist")).unwrap();
+            let mut bytes = vec![b'a'; size];
+            fs::write(&local, &bytes).unwrap();
+            let edits = submitted(&root);
+            // A restarted AFT reads them back from the task record.
+            let edits = LocalEdits {
+                submitted: serde_json::from_str(&serde_json::to_string(&edits.submitted).unwrap())
+                    .unwrap(),
+                ..edits
+            };
+            bytes[size - 1] = last_byte;
+            let anew = root.join("dist/anew");
+            fs::write(&anew, &bytes).unwrap();
+            let file = fs::File::options().write(true).open(&anew).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+                .unwrap();
+            drop(file);
+            fs::rename(&anew, &local).unwrap();
+            let (line, _) = receive_one(&root, edits);
+            assert_eq!(line, expected, "{label}");
+            let kept: &[u8] = if expected == RETURNED {
+                b"hello"
+            } else {
+                &bytes
+            };
+            assert!(fs::read(&local).unwrap() == kept, "{label}");
+        }
+    }
+
     /// AFT 0.75.0 doesn't know that the file is beside the local one. It must
     /// still read the saved report, and must not call the local file returned.
     #[test]
