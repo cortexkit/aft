@@ -2,10 +2,11 @@
 //! passes assignments, declarations and the ends of blocks.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 use tree_sitter::Node;
 
-use super::{find_child_by_kind, is_identifier_reference, trace_node_text};
+use super::{find_child_by_kind, function_container, is_identifier_reference, trace_node_text};
 
 /// Each name that holds the value, with whether it does so only approximately.
 #[derive(Debug, Default)]
@@ -14,13 +15,44 @@ pub(super) struct TrackedBindings {
     /// For each block around the walk, innermost last, the names declared in
     /// it and what each meant outside: `None` when it did not hold the value.
     scopes: Vec<HashMap<String, Option<bool>>>,
+    /// The followed name while it is a local that has no value yet.
+    awaited: Option<AwaitedLocal>,
+}
+
+/// A local whose value the walk follows from where the function gives it one.
+#[derive(Debug)]
+struct AwaitedLocal {
+    name: String,
+    /// The id of the assignment or declaration that gives it that value.
+    definition: usize,
+    approximate: bool,
 }
 
 impl TrackedBindings {
-    pub(super) fn with_origin(name: &str, approximate: bool) -> Self {
+    /// Follows `name` from the start of the walk, as a parameter or a name from
+    /// outside the function needs it. With a `definition` (see
+    /// [`local_definition`]) `name` is a local, followed from that node on.
+    pub(super) fn with_origin(name: &str, approximate: bool, definition: Option<Node<'_>>) -> Self {
         let mut bindings = Self::default();
-        bindings.track(name.to_string(), approximate);
+        match definition {
+            Some(definition) => {
+                bindings.awaited = Some(AwaitedLocal {
+                    name: name.to_string(),
+                    definition: definition.id(),
+                    approximate,
+                });
+            }
+            None => bindings.track(name.to_string(), approximate),
+        }
         bindings
+    }
+
+    /// Follows the awaited local once the walk has passed `node`, if that is
+    /// what gives it its value. `may_be_skipped` says the node might not run.
+    pub(super) fn pass(&mut self, node: Node<'_>, may_be_skipped: bool) {
+        if let Some(local) = self.awaited.take_if(|local| local.definition == node.id()) {
+            self.track(local.name, local.approximate || may_be_skipped);
+        }
     }
 
     pub(super) fn approximation(&self, name: &str) -> Option<bool> {
@@ -105,6 +137,7 @@ impl TrackedBindings {
                 self.kill(&name);
             }
         }
+        self.pass(node, control_flow_uncertain && !declares);
     }
 }
 
@@ -142,6 +175,96 @@ fn declares_in_block(node: Node<'_>) -> bool {
             .and_then(|declaration| declaration.child(0))
             .is_none_or(|keyword| keyword.kind() != "var"),
         _ => false,
+    }
+}
+
+/// The assignment or declaration that first gives `name` a value in the
+/// function at `function`, if `name` is a local of it. `None` for a name that
+/// is read before that: a parameter, or one the function takes from outside.
+pub(super) fn local_definition<'tree>(
+    function: Node<'tree>,
+    source: &str,
+    name: &str,
+) -> Option<Node<'tree>> {
+    first_use(function, source, name, false).break_value()?
+}
+
+/// Looks for the first use of `name` at and below `node`, in the order the
+/// code runs. Breaks with the node that gives it a value, or with `None` when
+/// something else names it first. Functions inside the one searched
+/// (`in_function`) are left out: they can stand before a name they use has its
+/// value, and have locals of their own.
+fn first_use<'tree>(
+    node: Node<'tree>,
+    source: &str,
+    name: &str,
+    in_function: bool,
+) -> ControlFlow<Option<Node<'tree>>> {
+    if names_binding(node) && &source[node.byte_range()] == name {
+        return ControlFlow::Break(None);
+    }
+    let is_function = function_container(node.kind())
+        || ["parameters", "parameter"]
+            .iter()
+            .any(|field| node.child_by_field_name(field).is_some());
+    if is_function && in_function {
+        return ControlFlow::Continue(());
+    }
+    let in_function = in_function || is_function;
+
+    let (names, value) = match node.kind() {
+        "local_variable_declaration" => (
+            luau_declared_names(node, source),
+            find_child_by_kind(node, "expression_list"),
+        ),
+        "assignment_statement" => (
+            crate::luau::assignment_pairs(node)
+                .into_iter()
+                .map(|(target, _)| trace_node_text(target, source))
+                .collect(),
+            find_child_by_kind(node, "expression_list"),
+        ),
+        _ => (
+            assigned_names(node, source, true),
+            node.child_by_field_name("value")
+                .or_else(|| node.child_by_field_name("right")),
+        ),
+    };
+    if let Some(value) = value {
+        first_use(value, source, name, in_function)?;
+    }
+    if names.iter().any(|assigned| assigned == name) {
+        // `let name;` leaves it to a later assignment to give the value.
+        return match value {
+            Some(_) => ControlFlow::Break(Some(node)),
+            None => ControlFlow::Continue(()),
+        };
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if value.is_none_or(|value| value.id() != child.id()) {
+            first_use(child, source, name, in_function)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// Whether `node` is a name that reads or declares a binding.
+fn names_binding(node: Node<'_>) -> bool {
+    match node.kind() {
+        "shorthand_property_identifier_pattern" | "shorthand_field_identifier" => true,
+        // `call(name=1)` names a parameter of the function it calls.
+        "identifier"
+            if node.parent().is_some_and(|parent| {
+                parent.kind() == "keyword_argument"
+                    && parent
+                        .child_by_field_name("name")
+                        .is_some_and(|keyword| keyword.id() == node.id())
+            }) =>
+        {
+            false
+        }
+        _ => is_identifier_reference(node),
     }
 }
 

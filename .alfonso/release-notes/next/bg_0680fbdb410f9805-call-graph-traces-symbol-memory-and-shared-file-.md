@@ -1,0 +1,1 @@
+- `trace_data` follows a value from a local variable again. Asking where `x` goes in `let x = 7; sink(x);` found nothing before.

@@ -256,3 +256,98 @@ fn trace_data_follows_a_name_only_while_its_binding_holds_the_value() {
         assert_eq!(sink_hops(file, &source), expected, "{case}");
     }
 }
+
+/// The name asked for can be a local: the value it is followed from is the one
+/// its declaration gives it.
+#[test]
+fn trace_data_follows_a_local_from_the_value_it_is_given() {
+    let sinks = "fn sink(input: i32) {}\nfn other_sink(input: i32, second: i32) {}\n";
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "a declaration from a constant",
+            "src/lib.rs",
+            "fn entry() { let x = 7; sink(x); }",
+            &["input"],
+        ),
+        (
+            "a second declaration before the call",
+            "src/lib.rs",
+            "fn entry() { let x = 7; let x = 8; sink(x); }",
+            &[],
+        ),
+        (
+            "a declaration that shadows a parameter",
+            "src/lib.rs",
+            "fn entry(x: i32) { let x = 7; sink(x); }",
+            &[],
+        ),
+        (
+            "a declaration without a value",
+            "src/lib.rs",
+            "fn entry() { let x; x = 7; sink(x); x = 8; other_sink(0, x); }",
+            &["input"],
+        ),
+        (
+            "a local of an inner block",
+            "src/lib.rs",
+            "fn entry() { { let x = 7; sink(x); } other_sink(0, x); }",
+            &["input"],
+        ),
+        (
+            "one name of a pattern",
+            "src/lib.rs",
+            "fn entry() { let (x, rest) = make(); sink(x); }",
+            &["input"],
+        ),
+        (
+            "a TypeScript constant that a closure before it uses",
+            "lib.ts",
+            "function sink(input: number) {}\nfunction entry() { const later = () => x; const x = makeValue(); sink(x); }\n",
+            &["input"],
+        ),
+        (
+            "a TypeScript arrow function",
+            "lib.ts",
+            "function sink(input: number) {}\nconst entry = () => { const x = makeValue(); sink(x); };\n",
+            &["input"],
+        ),
+        (
+            "a JavaScript `var` set again",
+            "lib.js",
+            "function sink(input) {}\nfunction entry() { var x = 7; x = 8; sink(x); }\n",
+            &[],
+        ),
+        (
+            "a value from outside the function, set after its use",
+            "lib.js",
+            "let x = 7;\nfunction sink(input) {}\nfunction other_sink(input) {}\nfunction entry() { sink(x); x = 8; other_sink(x); }\n",
+            &["input"],
+        ),
+        (
+            "a Python local",
+            "lib.py",
+            "def sink(value):\n    pass\n\ndef entry():\n    sink(value=1, x=2)\n    x = 7\n    sink(x)\n",
+            &["value"],
+        ),
+        (
+            "a Python local set in a branch",
+            "lib.py",
+            "def sink(value):\n    pass\n\ndef entry(flag):\n    if flag:\n        x = 7\n    sink(x)\n",
+            &["value~"],
+        ),
+        (
+            "a Go local with an error beside it",
+            "lib.go",
+            "package demo\n\nfunc sink(input int) {}\n\nfunc entry() {\n\tx, err := load()\n\tsink(x)\n\t_ = err\n}\n",
+            &["input"],
+        ),
+    ];
+    for &(case, file, body, expected) in cases {
+        let source = if file.ends_with(".rs") {
+            format!("{sinks}{body}\n")
+        } else {
+            body.to_string()
+        };
+        assert_eq!(sink_hops(file, &source), expected, "{case}");
+    }
+}
