@@ -3305,7 +3305,6 @@ mod tests {
 
     #[test]
     fn clock_rollback_orders_checkpoint_after_both_durable_domains() {
-        use super::*;
         let storage = tempfile::tempdir().unwrap();
         let (file, _project) = temp_file("file.txt", "before");
         let mut store = fresh_checkpoint_store(storage.path());
@@ -3327,7 +3326,6 @@ mod tests {
 
     #[test]
     fn clock_pass_checkpoint_sweep_skips_a_large_jump_then_resumes() {
-        use super::*;
         let storage = tempfile::tempdir().unwrap();
         let (file, _project) = temp_file("file.txt", "before");
         let mut store = CheckpointStore::for_portable_history(storage.path().to_owned(), "agent");
