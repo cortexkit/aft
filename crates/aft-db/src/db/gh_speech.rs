@@ -9,7 +9,7 @@ use super::{SqliteStore, TrackedConnection};
 
 pub(crate) mod retention;
 
-pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(50);
+pub const BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 
 pub(crate) const LEGACY_DISPATCH_MIGRATION: &str = r#"
 CREATE TABLE IF NOT EXISTS gh_speech_legacy_dispatch (
@@ -77,6 +77,58 @@ CREATE TABLE IF NOT EXISTS gh_speech_initialization (
 INSERT OR IGNORE INTO gh_speech_initialization(singleton,initialized) VALUES(1,0);
 "#;
 
+/// The command lists that came with AFT and that saved authorities name by
+/// their digest. `gh_speech_policy_versions` can't hold them: older AFT
+/// versions keep their ledger of signed lists there and refuse every bot
+/// command if they find a row in it before they have set it up.
+const COMMAND_LISTS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS gh_speech_command_lists (
+    digest BLOB PRIMARY KEY NOT NULL CHECK(length(digest)=32),
+    list BLOB NOT NULL,
+    stored_at_ms INTEGER NOT NULL
+);
+"#;
+
+/// Older AFT versions still open schema 29 and leave this table alone.
+pub(super) fn install(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(COMMAND_LISTS_DDL)
+}
+
+/// Make sure that `digest` names exactly `list`. False means that another
+/// content is stored under it; the caller must not refer to it then.
+pub fn store_command_list(
+    conn: &rusqlite::Connection,
+    digest: &[u8],
+    list: &[u8],
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    conn.execute(
+        "INSERT OR IGNORE INTO gh_speech_command_lists(digest,list,stored_at_ms) VALUES(?1,?2,?3)",
+        params![digest, list, now_ms],
+    )?;
+    let same = conn
+        .query_row(
+            "SELECT list=?2 FROM gh_speech_command_lists WHERE digest=?1",
+            params![digest, list],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(same.unwrap_or(false))
+}
+
+/// The bytes stored under `digest`. The caller must check that they match it.
+pub fn command_list(
+    conn: &rusqlite::Connection,
+    digest: &[u8],
+) -> rusqlite::Result<Option<Vec<u8>>> {
+    conn.query_row(
+        "SELECT list FROM gh_speech_command_lists WHERE digest=?1",
+        [digest],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 pub fn connect(path: &Path) -> rusqlite::Result<TrackedConnection> {
     connect_with_busy_timeout(path, BUSY_TIMEOUT)
 }
@@ -92,12 +144,18 @@ pub fn connect_with_busy_timeout(
     )?;
     conn.close_in_background();
     conn.busy_timeout(timeout)?;
+    make_durable(&conn)?;
+    Ok(conn)
+}
+
+/// Make every commit on `conn` reach the drive before it returns.
+pub fn make_durable(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "synchronous", "FULL")?;
     // macOS fsync can leave data in the drive cache. Use F_FULLFSYNC so
     // commits granting or revoking permission to speak survive power loss.
     #[cfg(target_os = "macos")]
     conn.pragma_update(None, "fullfsync", true)?;
-    Ok(conn)
+    Ok(())
 }
 
 pub fn schema_version(conn: &rusqlite::Connection) -> rusqlite::Result<u32> {

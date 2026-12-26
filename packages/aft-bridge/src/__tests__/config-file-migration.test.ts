@@ -2,7 +2,15 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,6 +51,25 @@ describe("config file migration", () => {
     expect(result.migrated).toBe(false);
     expect(result.conflict).toBe(false);
     expect(existsSync(target)).toBe(true);
+    expect(readFileSync(target, "utf8")).toBe(live);
+    expect(existsSync(`${target}.MOVED_READPLEASE`)).toBe(false);
+  });
+
+  test("a folder link that leads a legacy source to the target leaves the live config alone", () => {
+    const target = join(root, "cortexkit", "aft.jsonc");
+    mkdirSync(join(root, "cortexkit"), { recursive: true });
+    const live = '{\n  "semantic_search": true,\n}\n';
+    writeFileSync(target, live, "utf8");
+    symlinkSync(join(root, "cortexkit"), join(root, "opencode"), "junction");
+
+    const result = migrateAftConfigFile({
+      scope: "user",
+      targetPath: target,
+      legacySources: [{ path: join(root, "opencode", "aft.jsonc"), label: "OpenCode user" }],
+    });
+
+    expect(result.migrated).toBe(false);
+    expect(result.warnings).toEqual([]);
     expect(readFileSync(target, "utf8")).toBe(live);
     expect(existsSync(`${target}.MOVED_READPLEASE`)).toBe(false);
   });

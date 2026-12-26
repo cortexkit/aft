@@ -972,3 +972,115 @@ fn audit_unfilled_key_is_named_in_every_result_of_the_command() {
         },
     );
 }
+
+/// The command's time limit ends it while the person is still asked. Its
+/// client gets no reply then, so only the result can name the reason.
+#[test]
+fn audit_time_limit_during_an_approval_names_the_open_card() {
+    isolated(
+        "audit_time_limit_during_an_approval_names_the_open_card",
+        || {
+            use crate::secret::consent::{Cancellation, Detached};
+            use crate::secret::transport::fake::{FakeClaustrum, Record, NONCE};
+            use crate::secret::{
+                ConsentOutcome, SecretConsentRequest, SecretConsentTransport, SubcSecretVault,
+            };
+            use std::{future::Future, pin::Pin};
+
+            struct Approvals {
+                runtime: tokio::runtime::Handle,
+                detached: Arc<std::sync::atomic::AtomicUsize>,
+            }
+            impl SecretConsentTransport for Approvals {
+                fn runtime(&self) -> Option<tokio::runtime::Handle> {
+                    Some(self.runtime.clone())
+                }
+                fn wait(
+                    self: Arc<Self>,
+                    _: SecretConsentRequest,
+                    cancel: Cancellation,
+                ) -> Pin<Box<dyn Future<Output = ConsentOutcome> + Send>> {
+                    Box::pin(async move {
+                        cancel.cancelled().await;
+                        ConsentOutcome::Cancelled
+                    })
+                }
+                fn detach(
+                    self: Arc<Self>,
+                    _: SecretConsentRequest,
+                ) -> Pin<Box<dyn Future<Output = Detached> + Send>> {
+                    self.detached.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Detached::Confirmed })
+                }
+                fn file(&self, _: &SecretConsentRequest) -> ConsentOutcome {
+                    unreachable!("the proxy waits")
+                }
+                fn withhold(&self, _: &SecretConsentRequest) -> ConsentOutcome {
+                    ConsentOutcome::Cancelled
+                }
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let detached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            crate::secret::consent::install_transport(Some(Arc::new(Approvals {
+                runtime: runtime.handle().clone(),
+                detached: detached.clone(),
+            })));
+            let f = Fixture::new();
+            let daemon = FakeClaustrum::start();
+            daemon.state.lock().unwrap().record = Some(Record {
+                name: "test".into(),
+                host: "localhost".into(),
+                path: "/api".into(),
+                location: "authorization_bearer".into(),
+                key: KEY.to_vec(),
+            });
+            let transport = crate::secret::transport::SubcSecretUseTransport::for_test(
+                daemon.path.clone(),
+                subc_protocol::BindIdentity::new("late-secret-bash", "secret-bash"),
+                Duration::from_secs(2),
+                subc_client_rs::ConsumerIdentity {
+                    module_id: "aft".into(),
+                    launch_nonce: NONCE.into(),
+                },
+            );
+            let vault = Arc::new(SubcSecretVault::new(Arc::new(transport)));
+            let command = f.curl().replace("--max-time 2", "--max-time 60");
+            let id = f.task(&f.launch_with_vault(vault, &command, false, json!({"timeout": 4000})));
+            f.wait_terminal(&id);
+            let snapshot = f
+                .ctx
+                .bash_background()
+                .status(
+                    &id,
+                    "secret-bash",
+                    Some(f.root.path()),
+                    Some(f._storage.path()),
+                    8192,
+                )
+                .unwrap();
+            // AFT stops the proxy before it ends the command, so curl can see
+            // the closed connection first and fail by itself.
+            assert!(matches!(
+                snapshot.info.status,
+                crate::protocol::BgTaskStatus::TimedOut | crate::protocol::BgTaskStatus::Failed
+            ));
+            let lines: Vec<_> = snapshot
+                .output_preview
+                .lines()
+                .filter(|line| line.starts_with("The saved key"))
+                .collect();
+            assert_eq!(
+                lines,
+                ["The saved key `test` wasn't filled in for localhost: the person hasn't answered the card yet. The request wasn't sent. You get a notice when they answer. If they allow it, run the command again."],
+                "{}",
+                snapshot.output_preview
+            );
+            assert_eq!(detached.load(Ordering::SeqCst), 1);
+            assert!(f.seen.lock().unwrap().is_empty());
+        },
+    );
+}

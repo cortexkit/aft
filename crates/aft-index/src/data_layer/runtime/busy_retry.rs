@@ -92,10 +92,15 @@ mod tests {
         fixture.add("many", 1100);
         let refreshes = fixture.refreshes() + 1;
         fixture.handle.request_refresh();
-        wait_until(|| checkout.last_failure().is_some());
+        // The refresh gives up on so many changes and builds, so for a moment
+        // the failure it leaves is that of the build.
+        wait_until(|| {
+            checkout
+                .last_failure()
+                .is_some_and(|failure| failure.stage == "refresh")
+        });
         let refused = checkout.last_failure().unwrap();
         assert!(refused.busy, "{refused:?}");
-        assert_eq!(refused.stage, "refresh");
         assert_eq!(
             refused.error,
             "Another build is writing this repository's index; try again shortly."

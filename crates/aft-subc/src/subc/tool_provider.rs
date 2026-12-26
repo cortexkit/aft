@@ -29,6 +29,7 @@ pub(super) mod admission_close;
 mod late_results;
 pub(super) use late_results::project_free_custody;
 use late_results::{late_custody_request, run_late_custody};
+mod argument_checker;
 mod attach;
 mod catalog_contract;
 #[cfg(test)]
@@ -497,7 +498,7 @@ static ADMISSION_READY: LazyLock<()> = LazyLock::new(|| {
                             count.set((catalogs, validators + 1));
                         });
                         let validator = schema_memory::measured(|| {
-                            jsonschema::validator_for(&versions::validator_schema(tool))
+                            argument_checker::compile(&versions::validator_schema(tool))
                                 .expect("embedded schemas are valid JSON schemas")
                         });
                         #[cfg(test)]
@@ -2813,8 +2814,16 @@ impl LedgerEdge {
             return Err(decoded);
         };
         route_head_call_name(&mut call, identity.scope.is_some());
+        let gate_checked = matches!(
+            &prerequisites.step_resume,
+            Some(step_order::Resume::Allowed)
+        );
         let Some(call_key) = call.call_key.as_deref() else {
-            return Err(decoded);
+            return if gate_checked {
+                Err(decoded)
+            } else {
+                metrics.step_order.admit_program_job(decoded, &identity)
+            };
         };
         let carrier = super::occipital_carrier_route(&identity);
         let admitted = if carrier {
@@ -2856,7 +2865,8 @@ impl LedgerEdge {
                 return Err(decoded);
             };
         }
-        let has_step = body.get("step").is_some();
+        let ordered =
+            body.get("step").is_some() || metrics.step_order.holds_program_job(&decoded, &identity);
         if let Some((ctx, response)) = executor.actor_context(&identity.root).and_then(|ctx| {
             ctx.database_runtime_refusal("ledger-admission", "bash")
                 .map(|response| (ctx, response))
@@ -2914,13 +2924,11 @@ impl LedgerEdge {
             digest,
             scope,
         };
-        let resume = prerequisites.ready_step();
-        let gate_checked = matches!(&resume, Some(step_order::Resume::Allowed));
-        let replay = match resume {
+        let replay = match prerequisites.ready_step() {
             Some(step_order::Resume::Replay(result)) => Some(*result),
             _ => None,
         };
-        let mut decoded = if !gate_checked && replay.is_none() && has_step {
+        let mut decoded = if !gate_checked && replay.is_none() && ordered {
             self.note_received(&decoded, routes);
             match self.check_step_key(
                 decoded,
@@ -4186,6 +4194,8 @@ impl LedgerEdge {
                 };
                 if terminal && hold.is_none() && !outgoing.held_reply {
                     metrics.step_order.reply(route, corr, outgoing.header.ty);
+                } else if terminal {
+                    metrics.step_order.held(route, corr);
                 }
                 let call = match &hold {
                     Some(hold) => {

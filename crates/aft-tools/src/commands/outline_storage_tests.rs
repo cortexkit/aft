@@ -5,7 +5,7 @@ mod tests {
 
     use crate::context::AppContext;
     use crate::data_layer::content;
-    use crate::data_layer::outline::{fill_owed, root_bound, warm_file};
+    use crate::data_layer::outline::{fill_owed, root_bound, stored_symbols, warm_file};
     use crate::parser::work_counters;
     use crate::parser::{SharedSymbolCache, SymbolCache};
     use crate::protocol::{RawRequest, Response};
@@ -446,6 +446,78 @@ pub fn separator() -> char {
         let again = prewarm(&view, &cache, generation, &|| false).unwrap();
         assert_eq!(again.cached(), sources.len() as u64);
         assert_eq!(again.loaded(), 0);
+    }
+
+    /// A reader that only shows symbols gets the parser's table from the
+    /// checkout's records, without a parse and without a cache being filled.
+    #[test]
+    fn stored_symbols_are_the_parsed_ones_while_the_file_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let sources = fixture(&root);
+        let (ctx, _storage) = published_then_restarted(&root);
+        let view = ctx.data_checkout().unwrap().view().unwrap();
+        for source in &sources {
+            let path = root.join(source);
+            let parsed = crate::parser::FileParser::new()
+                .extract_symbols(&path)
+                .unwrap();
+            let before = work_counters::tree_parses();
+            let stored = stored_symbols(&view, &path).unwrap_or_else(|| panic!("{source}"));
+            assert_eq!(work_counters::tree_parses(), before, "{source} was parsed");
+            assert_eq!(*stored, parsed, "{source}");
+        }
+        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 0);
+        let store = write(&root, "src/store.rs", "pub fn only() {}\n");
+        assert!(stored_symbols(&view, &store).is_none());
+        assert!(stored_symbols(&view, &root.join("README.md")).is_none());
+        assert!(stored_symbols(&view, &root.with_file_name("elsewhere.rs")).is_none());
+    }
+
+    /// A pattern search of another checkout names the symbol around each match
+    /// from that checkout's records, also when only its text index is open.
+    #[test]
+    fn a_pattern_search_of_another_checkout_parses_no_shown_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (own, other) = (base.join("own"), base.join("other"));
+        for root in [&own, &other] {
+            std::fs::create_dir(root).unwrap();
+            crate::commands::callgraph_side_copies_tests::git(root, &["init", "--quiet"]);
+        }
+        fixture(&other);
+        let (_, storage) = published_then_restarted(&other);
+        let ctx = context(&own, storage.path());
+        let search = || {
+            let before = work_counters::tree_parses();
+            let reply = crate::commands::semantic_search::handle_semantic_search(
+                &request(
+                    "semantic_search",
+                    serde_json::json!({
+                        "query": "where is the path joined",
+                        "pattern": "self\\.path, part",
+                        "path": other,
+                    }),
+                ),
+                &ctx,
+            );
+            assert!(reply.success, "{reply:?}");
+            assert!(reply.data.get("unindexed_scan").is_none(), "{reply:?}");
+            let row = reply.data["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["file"].as_str().unwrap().ends_with("store.rs"))
+                .unwrap_or_else(|| panic!("the match is shown: {reply:?}"));
+            (row["name"].clone(), work_counters::tree_parses() - before)
+        };
+        assert_eq!(search(), (serde_json::json!("join"), 0));
+        write(
+            &other,
+            "src/store.rs",
+            "pub fn moved(&self) { show(self.path, part) }\n",
+        );
+        assert_eq!(search(), (serde_json::json!("moved"), 1));
     }
 
     /// A file that moved on from its published content, on disk only or

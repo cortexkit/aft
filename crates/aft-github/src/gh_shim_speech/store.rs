@@ -15,8 +15,8 @@ use crate::gh_shim_speech::{Code, Refusal};
 use crate::db::access_grants::ScopeKey;
 use crate::db::file_identity::{self, FileIdentity};
 use crate::db::gh_speech::{self as rows, AuthorityRow, ScopeEndRow};
-use crate::db::DbMutex;
 use crate::db::TrackedConnection;
+use crate::db::{DbGuard, DbMutex};
 use crate::gh_shim_speech::scope::ValidatedEnd;
 
 mod legacy_dispatch;
@@ -30,7 +30,40 @@ pub struct Store {
     anchor: Arc<OnceLock<Arc<Anchor>>>,
 }
 
-type Anchor = DbMutex;
+/// The idle connection that all stores of one database file share.
+#[derive(Debug)]
+struct Anchor {
+    /// The file the connection has open, if the system could name it.
+    identity: Option<FileIdentity>,
+    connection: DbMutex,
+}
+
+/// The connection of one short step: the shared idle one, or one of its own.
+#[derive(Debug)]
+enum StepConnection<'a> {
+    Shared(DbGuard<'a>),
+    Own(TrackedConnection),
+}
+
+impl std::ops::Deref for StepConnection<'_> {
+    type Target = TrackedConnection;
+
+    fn deref(&self) -> &TrackedConnection {
+        match self {
+            Self::Shared(conn) => conn,
+            Self::Own(conn) => conn,
+        }
+    }
+}
+
+impl std::ops::DerefMut for StepConnection<'_> {
+    fn deref_mut(&mut self) -> &mut TrackedConnection {
+        match self {
+            Self::Shared(conn) => conn,
+            Self::Own(conn) => conn,
+        }
+    }
+}
 
 #[derive(Eq, Hash, PartialEq)]
 enum AnchorKey {
@@ -129,6 +162,71 @@ fn encoded(record: &AuthorityRecord) -> Result<(String, Vec<u8>), Refusal> {
     })
 }
 
+/// The form in which a record is saved. A list of commands that came with AFT
+/// is most of a record's size and the same for every command, so it is stored
+/// once and the record keeps its digest beside empty bytes. An older AFT
+/// decodes such a record, finds that the empty bytes don't match the digest,
+/// and refuses its writes.
+///
+/// Call it in the transaction that saves the record, so that no other one can
+/// remove the list in between.
+fn encoded_for_row(
+    tx: &Transaction<'_>,
+    record: &AuthorityRecord,
+) -> Result<(String, Vec<u8>), Refusal> {
+    let shared = match &record.policy {
+        Some(policy) if policy.is_built_in() && policy_bytes_valid(policy) => {
+            rows::store_command_list(
+                tx,
+                &policy.digest,
+                &policy.signed_envelope,
+                crate::db::call_ledger::now_ms(),
+            )
+            .map_err(db_error)?
+        }
+        _ => false,
+    };
+    if !shared {
+        return encoded(record);
+    }
+    let mut short = record.clone();
+    if let Some(policy) = &mut short.policy {
+        policy.signed_envelope.clear();
+    }
+    encoded(&short)
+}
+
+/// Put the list that a record names by its digest back into the record. The
+/// digest is part of the record and covered by the record's own digest.
+fn read_command_list(
+    conn: &rusqlite::Connection,
+    record: &mut AuthorityRecord,
+) -> Result<(), Refusal> {
+    let invalid = |check| {
+        unavailable(
+            "db::gh_speech::load",
+            check,
+            serde_json::json!({"incarnation": record.incarnation}),
+        )
+    };
+    let Some(policy) = &mut record.policy else {
+        return Ok(());
+    };
+    if !policy.is_built_in() || !policy.signed_envelope.is_empty() {
+        return Ok(());
+    }
+    policy.signed_envelope = rows::command_list(conn, &policy.digest)
+        .map_err(db_error)?
+        .ok_or_else(|| invalid("command_list_missing"))?;
+    if !policy_bytes_valid(policy) {
+        return Err(invalid("command_list_digest_mismatch"));
+    }
+    Ok(())
+}
+
+/// Every use of a saved authority comes through here. The last check before a
+/// send does so inside its write transaction, so it reads the stored command
+/// list then, not earlier.
 fn load(conn: &rusqlite::Connection, incarnation: &str) -> Result<StoredAuthority, Refusal> {
     let invalid = |check| {
         unavailable(
@@ -155,7 +253,7 @@ fn load(conn: &rusqlite::Connection, incarnation: &str) -> Result<StoredAuthorit
     if digest.as_slice() != blake3::hash(text.as_bytes()).as_bytes() {
         return Err(invalid("record_digest_mismatch"));
     }
-    let record: AuthorityRecord =
+    let mut record: AuthorityRecord =
         serde_json::from_str(&text).map_err(|_| invalid("record_decode"))?;
     record.launch.validate()?;
     if record.incarnation != incarnation
@@ -176,6 +274,7 @@ fn load(conn: &rusqlite::Connection, incarnation: &str) -> Result<StoredAuthorit
             "task_mismatch"
         }));
     }
+    read_command_list(conn, &mut record)?;
     Ok(StoredAuthority {
         record,
         ticket_digest,
@@ -185,9 +284,9 @@ fn load(conn: &rusqlite::Connection, incarnation: &str) -> Result<StoredAuthorit
 }
 
 /// The stored record of a row about to be revoked, re-encoded without its start
-/// policy. The policy holds a full copy of the list of commands, most of the
-/// record's size, and only the send gate of a live row reads it. A revoked row
-/// is refused before any policy check. Every field a refused lookup still
+/// policy. The policy names a list of commands, or holds a full copy of it in
+/// records of older AFT versions, and only the send gate of a live row reads
+/// it. A revoked row is refused before any policy check. Every field a refused lookup still
 /// verifies (identity columns, launch scopes, seal) is kept.
 ///
 /// `None` leaves the record as it is: the row is absent or already revoked, or
@@ -268,7 +367,7 @@ impl Store {
         &self,
         mut write: impl FnMut(&Transaction<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
-        let mut attempt = |mut conn: TrackedConnection, deadline: Instant| {
+        let mut attempt = |mut conn: StepConnection<'_>, deadline: Instant| {
             conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(db_error)?;
             let tx = conn
@@ -281,12 +380,7 @@ impl Store {
         let deadline = Instant::now() + crate::db::TOOL_RETRY_BUSY_WAIT;
         loop {
             let result = self
-                .connect_with(|| {
-                    rows::connect_with_busy_timeout(
-                        &self.path,
-                        deadline.saturating_duration_since(Instant::now()),
-                    )
-                })
+                .step(deadline.saturating_duration_since(Instant::now()))
                 .and_then(|conn| attempt(conn, deadline));
             let Err(error) = result else { return result };
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -319,8 +413,48 @@ impl Store {
         open()
     }
 
+    /// A connection for one short step that reads, or commits one transaction,
+    /// without calling back into other code. See [`Self::try_step`].
+    fn step(&self, busy_timeout: Duration) -> Result<StepConnection<'_>, Refusal> {
+        self.try_step(busy_timeout)
+            .map_err(StorageError::logged_refusal)
+    }
+
+    /// Reuses the shared idle connection if nothing else uses it right now,
+    /// which saves opening the database and reading its schema. A step never
+    /// waits for another one here: it opens its own connection instead.
+    fn try_step(&self, busy_timeout: Duration) -> Result<StepConnection<'_>, StorageError> {
+        let open =
+            || Self::checked_connection(rows::connect_with_busy_timeout(&self.path, busy_timeout)?);
+        self.keep_anchor(open)?;
+        let Some(conn) = self.idle_anchor() else {
+            return open().map(StepConnection::Own);
+        };
+        conn.busy_timeout(busy_timeout)?;
+        Self::check_connection(&conn)?;
+        Ok(StepConnection::Shared(conn))
+    }
+
+    fn idle_anchor(&self) -> Option<DbGuard<'_>> {
+        let anchor = self.anchor.get()?;
+        // After the database file was replaced, the anchor still has the old
+        // one open. Only a new connection sees the current file.
+        if anchor.identity.is_none() || file_identity::identity_of(&self.path) != anchor.identity {
+            return None;
+        }
+        let conn = anchor.connection.try_lock().ok()?;
+        // Never continue a transaction that an earlier step couldn't end.
+        conn.is_autocommit().then_some(conn)
+    }
+
     pub(crate) fn keep_schema_connection(&self, conn: TrackedConnection) {
         conn.close_in_background();
+        // Steps commit on this connection. Without durable commits it isn't
+        // kept, and the first step opens one that has them.
+        if let Err(error) = rows::make_durable(&conn) {
+            crate::slog_warn!("speech store could not keep its schema connection: {error}");
+            return;
+        }
         let Ok(()) = self.keep_anchor(|| Ok::<_, std::convert::Infallible>(conn));
     }
 
@@ -354,7 +488,13 @@ impl Store {
         let anchor = if let Some(anchor) = anchors.get(&key).and_then(Weak::upgrade) {
             anchor
         } else {
-            let anchor = Arc::new(crate::db::DbMutex::new(open()?));
+            let anchor = Arc::new(Anchor {
+                identity: match &key {
+                    AnchorKey::File(identity) => Some(*identity),
+                    AnchorKey::Path(_) => None,
+                },
+                connection: DbMutex::new(open()?),
+            });
             anchors.insert(key, Arc::downgrade(&anchor));
             anchor
         };
@@ -363,15 +503,20 @@ impl Store {
     }
 
     fn checked_connection(conn: TrackedConnection) -> Result<TrackedConnection, StorageError> {
+        Self::check_connection(&conn)?;
+        Ok(conn)
+    }
+
+    fn check_connection(conn: &TrackedConnection) -> Result<(), StorageError> {
         let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         if mode != "wal" {
             return Err(StorageError::JournalNotWal);
         }
-        let schema = rows::schema_version(&conn)?;
+        let schema = rows::schema_version(conn)?;
         if schema < 22 {
             return Err(StorageError::SchemaTooOld(schema));
         }
-        Ok(conn)
+        Ok(())
     }
 
     pub(crate) fn capture(&self, record: &AuthorityRecord) -> Result<(), Refusal> {
@@ -398,10 +543,9 @@ impl Store {
                 serde_json::json!({"incarnation": record.incarnation, "session_id": record.session_id, "task_id": record.task_id}),
             ));
         }
-        let (text, digest) = encoded(record)?;
-        let row = AuthorityRow {
-            record_json: text,
-            record_digest: digest,
+        let mut row = AuthorityRow {
+            record_json: String::new(),
+            record_digest: Vec::new(),
             ticket_digest: None,
             phase: "candidate".into(),
             generation: 0,
@@ -413,6 +557,7 @@ impl Store {
         self.immediate_write(|tx| {
             check_scopes(tx, &record.launch)?;
             check_not_revoked(tx, &record.incarnation)?;
+            (row.record_json, row.record_digest) = encoded_for_row(tx, record)?;
             rows::capture(tx, &record.incarnation, &row).map_err(db_error)
         })
     }
@@ -424,9 +569,7 @@ impl Store {
                 "task_unverifiable",
             ));
         }
-        let mut conn = self.connect_with(|| {
-            rows::connect_with_busy_timeout(&self.path, crate::db::TOOL_RETRY_BUSY_WAIT)
-        })?;
+        let mut conn = self.step(crate::db::TOOL_RETRY_BUSY_WAIT)?;
         // Reading the committed revocation does not need the write lock. Recheck
         // inside the transaction in case a revocation committed while we waited.
         check_not_revoked(&conn, incarnation)?;
@@ -449,7 +592,7 @@ impl Store {
             ));
         }
         stored.record.seal = Some(seal.clone());
-        let (text, digest) = encoded(&stored.record)?;
+        let (text, digest) = encoded_for_row(&tx, &stored.record)?;
         tx.execute("UPDATE gh_speech_authorities SET record_json=?2,record_digest=?3,generation=generation+1 WHERE incarnation=?1",
             params![incarnation,text,digest]).map_err(db_error)?;
         tx.commit().map_err(db_error)
@@ -461,7 +604,7 @@ impl Store {
         digest: &[u8; 32],
         minting_run: &str,
     ) -> Result<(), Refusal> {
-        let mut conn = self.connect()?;
+        let mut conn = self.step(rows::BUSY_TIMEOUT)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
@@ -503,7 +646,7 @@ impl Store {
     /// A digest hit identifies issued state only. Authorizing it still requires
     /// loading the saved authority and checking revocation, scopes and execution.
     pub(crate) fn recognizes_ticket_digest(&self, digest: &[u8]) -> Result<bool, Refusal> {
-        self.connect()?
+        self.step(rows::BUSY_TIMEOUT)?
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM gh_speech_authorities WHERE ticket_digest=?1)",
                 [digest],
@@ -513,7 +656,7 @@ impl Store {
     }
 
     pub(crate) fn get(&self, incarnation: &str) -> Result<StoredAuthority, Refusal> {
-        let conn = self.connect()?;
+        let conn = self.step(rows::BUSY_TIMEOUT)?;
         let value = load(&conn, incarnation)?;
         check_scopes(&conn, &value.record.launch)?;
         check_not_revoked(&conn, incarnation)?;
@@ -581,7 +724,7 @@ impl Store {
         digest: &[u8; 32],
         current_run: &str,
     ) -> Result<StoredAuthority, Refusal> {
-        let conn = self.connect()?;
+        let conn = self.step(rows::BUSY_TIMEOUT)?;
         let incarnation: Option<String> = conn
             .query_row(
                 "SELECT incarnation FROM gh_speech_authorities WHERE ticket_digest=?1",
@@ -632,7 +775,7 @@ impl Store {
         session: &str,
         task: &str,
     ) -> Result<Vec<String>, Refusal> {
-        let conn = self.connect()?;
+        let conn = self.step(rows::BUSY_TIMEOUT)?;
         let mut stmt = conn
             .prepare(
                 "SELECT incarnation FROM gh_speech_authorities WHERE session_id=?1 AND task_id=?2",
@@ -654,7 +797,7 @@ impl Store {
         incarnation: &str,
         reason: &str,
     ) -> Result<(), StorageError> {
-        let mut conn = self.try_connect_with(|| rows::connect(&self.path))?;
+        let mut conn = self.try_step(rows::BUSY_TIMEOUT)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("INSERT OR IGNORE INTO gh_speech_task_revocations(incarnation,reason,recorded_at_ms) VALUES(?1,?2,?3)",
             params![incarnation,reason,crate::db::call_ledger::now_ms()])?;
@@ -668,7 +811,7 @@ impl Store {
     }
 
     pub(crate) fn record_end(&self, proof: &ValidatedEnd) -> Result<(), Refusal> {
-        Self::record_end_on(&mut *self.connect()?, proof)
+        Self::record_end_on(&mut *self.step(rows::BUSY_TIMEOUT)?, proof)
     }
 
     pub(super) fn record_end_with_budget(
@@ -676,8 +819,7 @@ impl Store {
         proof: &ValidatedEnd,
         remaining: std::time::Duration,
     ) -> Result<(), Refusal> {
-        let mut connection =
-            self.connect_with(|| rows::connect_with_busy_timeout(&self.path, remaining))?;
+        let mut connection = self.step(remaining)?;
         Self::record_end_on(&mut connection, proof)
     }
 
@@ -702,7 +844,7 @@ impl Store {
 
     pub(crate) fn check_launch(&self, launch: &LaunchAuthority) -> Result<(), Refusal> {
         launch.validate()?;
-        let conn = self.connect()?;
+        let conn = self.step(rows::BUSY_TIMEOUT)?;
         check_scopes(&conn, launch)
     }
 
@@ -727,7 +869,7 @@ impl Store {
                 serde_json::json!({"incarnation": incarnation, "nonce_bytes": nonce.len()}),
             ));
         }
-        let mut conn = self.connect()?;
+        let mut conn = self.step(rows::BUSY_TIMEOUT)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
@@ -894,7 +1036,7 @@ mod tests;
 impl Store {
     #[doc(hidden)]
     pub fn scope_ended(&self, scope: &subc_protocol::scope::ScopeStamp) -> Result<bool, Refusal> {
-        let conn = self.connect()?;
+        let conn = self.step(rows::BUSY_TIMEOUT)?;
         let key = ScopeKey::from_stamp(scope);
         conn.query_row("SELECT EXISTS(SELECT 1 FROM gh_speech_scope_ends WHERE owner=?1 AND scope_ref=?2 AND epoch=?3)",params![key.owner,key.scope_ref,key.epoch.to_string()],|row|row.get(0)).map_err(db_error)
     }

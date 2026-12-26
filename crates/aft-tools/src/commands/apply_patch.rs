@@ -1161,6 +1161,11 @@ fn apply_move_update(
         true
     };
 
+    let source_unbacked = ctx
+        .backup()
+        .lock()
+        .skipped_reason_for_operation(req.session(), op_id, Some(source))
+        .is_some();
     let source_unlink = if case_only {
         Ok(())
     } else {
@@ -1187,6 +1192,17 @@ fn apply_move_update(
             }
         }
         .into());
+    }
+    if source_unbacked && !case_only {
+        // The moved file is now the only copy. Undo must not take it away, nor
+        // put back a file that an earlier section deleted there over it.
+        if dest_snapshot_taken {
+            discard_latest_backup(ctx, req, op_id, &dest.abs);
+        } else {
+            ctx.backup()
+                .lock()
+                .preserve_before_undo(req.session(), op_id, &dest.abs);
+        }
     }
     admission.written(&resolved.source.abs);
     ctx.lsp_notify_watched_config_file(&resolved.source.abs, FileChangeType::DELETED);

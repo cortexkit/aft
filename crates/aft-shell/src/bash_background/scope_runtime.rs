@@ -1,5 +1,5 @@
 use super::*;
-use crate::bash_background::app_launch_block;
+use crate::bash_background::sandbox_refusal;
 #[cfg(unix)]
 use crate::bash_background::scope_start::CaptureMarks;
 
@@ -37,7 +37,7 @@ pub(super) fn replay_terminal_metadata(
     } else {
         let mut metadata = terminal_metadata_from_marker(metadata, marker, reason);
         let buffer = BgBuffer::registered(paths, metadata.mode.clone());
-        app_launch_block::record(&mut metadata, &buffer, None);
+        sandbox_refusal::record(&mut metadata, &buffer, &Default::default());
         metadata
     }
 }

@@ -10,12 +10,16 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 mod filesystem;
+mod system_access;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Launch {
     profile: SandboxProfile,
     command_line: String,
+    /// The command itself is the sandbox's first program, without the task
+    /// child that otherwise starts it.
+    first_program: bool,
     capture_pipes: bool,
     bash_start_marker: Option<String>,
     cwd: PathBuf,
@@ -99,12 +103,16 @@ impl Launch {
         };
         // Windows assigns container TEMP/TMP during process creation. Run the
         // bootstrap under the existing policy before it starts this command.
-        let command_line = format!(
-            "{} --task-child {} {}",
-            quote_path(&executable)?,
-            quote_path(&scratch)?,
-            windows_mxc::quote_command_arg(&self.command_line),
-        );
+        let command_line = if self.first_program {
+            self.command_line.clone()
+        } else {
+            format!(
+                "{} --task-child {} {}",
+                quote_path(&executable)?,
+                quote_path(&scratch)?,
+                windows_mxc::quote_command_arg(&self.command_line),
+            )
+        };
         let egress = mxc_policy::Egress::Allow;
         #[cfg(feature = "test-hooks")]
         let egress = if std::env::var_os("AFT_TEST_MXC_EGRESS_DENY").is_some() {

@@ -1,0 +1,1663 @@
+{
+  "answered_after": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "grant:23232323232323232323232323232323",
+        "clientFeatures": [
+          "grant-card",
+          "grant-card-groups",
+          "grant-card-secrets",
+          "grant-card-alternatives"
+        ],
+        "elicitationId": "el_1",
+        "grantSignatures": [
+          {
+            "grant_id": "23232323232323232323232323232323",
+            "signature_b64url": "MEUCIQD2-DaJHL60O9fD2vAMlUhbnVuJDVnBeLPU5GM4t_2tnQIgRdE27WJ9BGfPlPgrqxQHgVYVM91x89hBbsLl2wxKYjI",
+            "signer": "c8f193e678e762f9c4b28fc9e11a6e43d5cd792d2e1e376e56b80a76f22744ac"
+          }
+        ]
+      },
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 1800000000000,
+            "answeredChoiceId": "grant:23232323232323232323232323232323",
+            "answeredDevice": "20000000000000000000000000000000",
+            "createdAtMs": 1800000000000,
+            "default": "decline",
+            "elicitationId": "el_1",
+            "expiresAtMs": 1800000300000,
+            "facts": [
+              {
+                "label": "Can send",
+                "value": "Use this secret"
+              }
+            ],
+            "grant": {
+              "alternatives": [
+                {
+                  "card": {
+                    "computers": [
+                      {
+                        "clash": false,
+                        "machine_id": "10000000000000000000000000000000",
+                        "name": "Unknown computer ‹10000000›",
+                        "name_source": "unknown",
+                        "short_id": "10000000"
+                      }
+                    ],
+                    "decision": "use",
+                    "expert": {
+                      "grant_id": "24242424242424242424242424242424",
+                      "issuer": "claustrum",
+                      "rows": [
+                        {
+                          "actions": [
+                            {
+                              "definition_digest": "68830269f3dbeae0fb95c89a3522b703a9dde4cfd673c99db667954f3e4f8bbe",
+                              "id": "use"
+                            }
+                          ],
+                          "row_key": "agent+workers:agent-A|secret:github-token|*"
+                        }
+                      ]
+                    },
+                    "expires_at_ms": null,
+                    "replaces": [],
+                    "rows": [
+                      {
+                        "changes": [],
+                        "holder": {
+                          "id": "agent-A",
+                          "name": "agent-A",
+                          "name_source": "unknown",
+                          "workers": true
+                        },
+                        "reads": [],
+                        "resource": null,
+                        "row_key": "agent+workers:agent-A|secret:github-token|*",
+                        "sends": [
+                          "Use this secret"
+                        ],
+                        "subject": {
+                          "destination": {
+                            "kind": "agent_api_key",
+                            "use": {
+                              "location": "authorization_bearer",
+                              "rules": [
+                                {
+                                  "host": "*.github.com",
+                                  "path_prefix": "/repos"
+                                }
+                              ]
+                            }
+                          },
+                          "destination_line": "Sent only to *.github.com/repos",
+                          "id": "github-token",
+                          "name": "Secret github-token",
+                          "name_source": "payload"
+                        }
+                      }
+                    ],
+                    "title": "Allow this access?"
+                  },
+                  "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6dHJ1ZX0sInN1YmplY3QiOnsiZGVzdGluYXRpb24iOnsia2luZCI6ImFnZW50X2FwaV9rZXkiLCJ1c2UiOnsibG9jYXRpb24iOiJhdXRob3JpemF0aW9uX2JlYXJlciIsInJ1bGVzIjpbeyJob3N0IjoiKi5naXRodWIuY29tIiwicGF0aF9wcmVmaXgiOiIvcmVwb3MifV19fSwiaWQiOiJnaXRodWItdG9rZW4iLCJraW5kIjoic2VjcmV0In19XX0",
+                  "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiYzFhYjhmZWFlNjYzNGZmY2JkYzI2YjNiZTdmYzliNDBlZmM4NDY1NjQyMjI3NWY2ZTlmMGE1Y2E5ZDBkNjExYyJ9"
+                },
+                {
+                  "card": {
+                    "computers": [
+                      {
+                        "clash": false,
+                        "machine_id": "10000000000000000000000000000000",
+                        "name": "Unknown computer ‹10000000›",
+                        "name_source": "unknown",
+                        "short_id": "10000000"
+                      }
+                    ],
+                    "decision": "use",
+                    "expert": {
+                      "grant_id": "16161616161616161616161616161616",
+                      "issuer": "claustrum",
+                      "rows": [
+                        {
+                          "actions": [
+                            {
+                              "definition_digest": "68830269f3dbeae0fb95c89a3522b703a9dde4cfd673c99db667954f3e4f8bbe",
+                              "id": "use"
+                            }
+                          ],
+                          "row_key": "agent:agent-A|secret:github-token|*"
+                        }
+                      ]
+                    },
+                    "expires_at_ms": 1800003599000,
+                    "replaces": [],
+                    "rows": [
+                      {
+                        "changes": [],
+                        "holder": {
+                          "id": "agent-A",
+                          "name": "agent-A",
+                          "name_source": "unknown",
+                          "workers": false
+                        },
+                        "reads": [],
+                        "resource": null,
+                        "row_key": "agent:agent-A|secret:github-token|*",
+                        "sends": [
+                          "Use this secret"
+                        ],
+                        "subject": {
+                          "destination": {
+                            "kind": "agent_api_key",
+                            "use": {
+                              "location": "authorization_bearer",
+                              "rules": [
+                                {
+                                  "host": "*.github.com",
+                                  "path_prefix": "/repos"
+                                }
+                              ]
+                            }
+                          },
+                          "destination_line": "Sent only to *.github.com/repos",
+                          "id": "github-token",
+                          "name": "Secret github-token",
+                          "name_source": "payload"
+                        }
+                      }
+                    ],
+                    "title": "Allow this access?"
+                  },
+                  "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjoxODAwMDAzNTk5MDAwLCJncmFudF9pZCI6IjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                  "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNmZiMjhjNWM5YWNkYWRlOGNiMTRkMDRiYTY0M2ZiNTFiYmNlNzk5MTA1MjY0YWY0ZTI0ZTc0MWJmOTExMGEwZSJ9"
+                },
+                {
+                  "card": {
+                    "computers": [
+                      {
+                        "clash": false,
+                        "machine_id": "10000000000000000000000000000000",
+                        "name": "Unknown computer ‹10000000›",
+                        "name_source": "unknown",
+                        "short_id": "10000000"
+                      }
+                    ],
+                    "decision": "use",
+                    "expert": {
+                      "grant_id": "23232323232323232323232323232323",
+                      "issuer": "claustrum",
+                      "rows": [
+                        {
+                          "actions": [
+                            {
+                              "definition_digest": "68830269f3dbeae0fb95c89a3522b703a9dde4cfd673c99db667954f3e4f8bbe",
+                              "id": "use"
+                            }
+                          ],
+                          "row_key": "agent:agent-A|secret:github-token|*"
+                        }
+                      ]
+                    },
+                    "expires_at_ms": null,
+                    "replaces": [],
+                    "rows": [
+                      {
+                        "changes": [],
+                        "holder": {
+                          "id": "agent-A",
+                          "name": "agent-A",
+                          "name_source": "unknown",
+                          "workers": false
+                        },
+                        "reads": [],
+                        "resource": null,
+                        "row_key": "agent:agent-A|secret:github-token|*",
+                        "sends": [
+                          "Use this secret"
+                        ],
+                        "subject": {
+                          "destination": {
+                            "kind": "agent_api_key",
+                            "use": {
+                              "location": "authorization_bearer",
+                              "rules": [
+                                {
+                                  "host": "*.github.com",
+                                  "path_prefix": "/repos"
+                                }
+                              ]
+                            }
+                          },
+                          "destination_line": "Sent only to *.github.com/repos",
+                          "id": "github-token",
+                          "name": "Secret github-token",
+                          "name_source": "payload"
+                        }
+                      }
+                    ],
+                    "title": "Allow this access?"
+                  },
+                  "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                  "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiMDA1OGJjNDcyNWRjNzEzMjIxZWEyYTE3ZTlmYWY0NWMxNzhlMDEyYTQ2NWJmZjVkZjJiMzMwNDFlYTA2MjRkMiJ9"
+                }
+              ],
+              "local_choices": [
+                "once",
+                "session"
+              ],
+              "local_statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDAwMDMwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjEsImtpbmQiOiJoZWFkIiwib3duZXIiOiJyZXNlcnZlZDpwcmVmcm9udGFsLWNvcmUiLCJyZWYiOiJIIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoiZ2l0aHViLXRva2VuIn0sInVzZSI6eyJsb2NhdGlvbiI6ImF1dGhvcml6YXRpb25fYmVhcmVyIiwicnVsZXMiOlt7Imhvc3QiOiIqLmdpdGh1Yi5jb20iLCJwYXRoX3ByZWZpeCI6Ii9yZXBvcyJ9XX0sInYiOiJjay1zZWNyZXQtdXNlLXN0YXRlbWVudC92NCJ9"
+            },
+            "kind": "grant",
+            "lateExecution": "notify_only",
+            "materialDamage": false,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "detail": "Covers only this Fonso, not its workers.",
+                "effect": "grant",
+                "id": "once",
+                "label": "Once"
+              },
+              {
+                "detail": "Covers only this Fonso, not its workers.",
+                "effect": "grant",
+                "id": "session",
+                "label": "For a day"
+              },
+              {
+                "detail": "Covers only this Fonso, not its workers.",
+                "duration": "hour",
+                "effect": "grant",
+                "grant_id": "16161616161616161616161616161616",
+                "id": "grant:16161616161616161616161616161616",
+                "label": "For an hour",
+                "workers": false
+              },
+              {
+                "detail": "Covers only this Fonso, not its workers.",
+                "duration": "lasting",
+                "effect": "grant",
+                "grant_id": "23232323232323232323232323232323",
+                "id": "grant:23232323232323232323232323232323",
+                "label": "Until you revoke it",
+                "workers": false
+              },
+              {
+                "detail": "Covers the Fonso and all its workers.",
+                "duration": "lasting",
+                "effect": "grant",
+                "grant_id": "24242424242424242424242424242424",
+                "id": "grant:24242424242424242424242424242424",
+                "label": "Until you revoke it",
+                "workers": true
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Decline"
+              }
+            ],
+            "prompt": "Secret github-token, sent only to *.github.com/repos. For agent-A and its workers, on Unknown computer ‹10000000›.",
+            "requesterLabel": "reserved:claustrum",
+            "requesterName": "Credential Vault",
+            "scope": {},
+            "state": "answered",
+            "subject": {
+              "label": "Credential Vault"
+            },
+            "target": {
+              "kind": "grant",
+              "label": "Grant"
+            },
+            "title": "Allow this access?",
+            "urgency": "normal"
+          },
+          "ok": true
+        }
+      }
+    },
+    "detach": {
+      "method": "consent.detach",
+      "params": {
+        "elicitation_id": "el_1"
+      },
+      "reply": {
+        "result": {
+          "created_at_ms": 1800000000000,
+          "default": "decline",
+          "detached": true,
+          "elicitation_id": "el_1",
+          "expires_at_ms": 1800000300000,
+          "facts": [
+            {
+              "label": "Can send",
+              "value": "Use this secret"
+            }
+          ],
+          "grant": {
+            "alternatives": [
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6dHJ1ZX0sInN1YmplY3QiOnsiZGVzdGluYXRpb24iOnsia2luZCI6ImFnZW50X2FwaV9rZXkiLCJ1c2UiOnsibG9jYXRpb24iOiJhdXRob3JpemF0aW9uX2JlYXJlciIsInJ1bGVzIjpbeyJob3N0IjoiKi5naXRodWIuY29tIiwicGF0aF9wcmVmaXgiOiIvcmVwb3MifV19fSwiaWQiOiJnaXRodWItdG9rZW4iLCJraW5kIjoic2VjcmV0In19XX0",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiYzFhYjhmZWFlNjYzNGZmY2JkYzI2YjNiZTdmYzliNDBlZmM4NDY1NjQyMjI3NWY2ZTlmMGE1Y2E5ZDBkNjExYyJ9"
+              },
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjoxODAwMDAzNTk5MDAwLCJncmFudF9pZCI6IjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNmZiMjhjNWM5YWNkYWRlOGNiMTRkMDRiYTY0M2ZiNTFiYmNlNzk5MTA1MjY0YWY0ZTI0ZTc0MWJmOTExMGEwZSJ9"
+              },
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiMDA1OGJjNDcyNWRjNzEzMjIxZWEyYTE3ZTlmYWY0NWMxNzhlMDEyYTQ2NWJmZjVkZjJiMzMwNDFlYTA2MjRkMiJ9"
+              }
+            ],
+            "local_choices": [
+              "once",
+              "session"
+            ],
+            "local_statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDAwMDMwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjEsImtpbmQiOiJoZWFkIiwib3duZXIiOiJyZXNlcnZlZDpwcmVmcm9udGFsLWNvcmUiLCJyZWYiOiJIIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoiZ2l0aHViLXRva2VuIn0sInVzZSI6eyJsb2NhdGlvbiI6ImF1dGhvcml6YXRpb25fYmVhcmVyIiwicnVsZXMiOlt7Imhvc3QiOiIqLmdpdGh1Yi5jb20iLCJwYXRoX3ByZWZpeCI6Ii9yZXBvcyJ9XX0sInYiOiJjay1zZWNyZXQtdXNlLXN0YXRlbWVudC92NCJ9"
+          },
+          "kind": "grant",
+          "late_execution": "notify_only",
+          "material_damage": false,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "effect": "grant",
+              "id": "once",
+              "label": "Once"
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "effect": "grant",
+              "id": "session",
+              "label": "For a day"
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "duration": "hour",
+              "effect": "grant",
+              "grant_id": "16161616161616161616161616161616",
+              "id": "grant:16161616161616161616161616161616",
+              "label": "For an hour",
+              "workers": false
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "duration": "lasting",
+              "effect": "grant",
+              "grant_id": "23232323232323232323232323232323",
+              "id": "grant:23232323232323232323232323232323",
+              "label": "Until you revoke it",
+              "workers": false
+            },
+            {
+              "detail": "Covers the Fonso and all its workers.",
+              "duration": "lasting",
+              "effect": "grant",
+              "grant_id": "24242424242424242424242424242424",
+              "id": "grant:24242424242424242424242424242424",
+              "label": "Until you revoke it",
+              "workers": true
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Decline"
+            }
+          ],
+          "prompt": "1 permission on 1 computer.",
+          "requester_label": "reserved:claustrum",
+          "scope": {},
+          "state": "pending",
+          "subject": {
+            "label": "Credential Vault"
+          },
+          "target": {
+            "kind": "grant",
+            "label": "Grant"
+          },
+          "title": "Allow this access?",
+          "urgency": "normal"
+        }
+      }
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "grant": {
+          "alternatives": [
+            {
+              "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6dHJ1ZX0sInN1YmplY3QiOnsiZGVzdGluYXRpb24iOnsia2luZCI6ImFnZW50X2FwaV9rZXkiLCJ1c2UiOnsibG9jYXRpb24iOiJhdXRob3JpemF0aW9uX2JlYXJlciIsInJ1bGVzIjpbeyJob3N0IjoiKi5naXRodWIuY29tIiwicGF0aF9wcmVmaXgiOiIvcmVwb3MifV19fSwiaWQiOiJnaXRodWItdG9rZW4iLCJraW5kIjoic2VjcmV0In19XX0",
+              "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiYzFhYjhmZWFlNjYzNGZmY2JkYzI2YjNiZTdmYzliNDBlZmM4NDY1NjQyMjI3NWY2ZTlmMGE1Y2E5ZDBkNjExYyJ9"
+            },
+            {
+              "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjoxODAwMDAzNTk5MDAwLCJncmFudF9pZCI6IjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+              "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNmZiMjhjNWM5YWNkYWRlOGNiMTRkMDRiYTY0M2ZiNTFiYmNlNzk5MTA1MjY0YWY0ZTI0ZTc0MWJmOTExMGEwZSJ9"
+            },
+            {
+              "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+              "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiMDA1OGJjNDcyNWRjNzEzMjIxZWEyYTE3ZTlmYWY0NWMxNzhlMDEyYTQ2NWJmZjVkZjJiMzMwNDFlYTA2MjRkMiJ9"
+            }
+          ],
+          "local_choices": [
+            "once",
+            "session"
+          ],
+          "local_statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDAwMDMwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjEsImtpbmQiOiJoZWFkIiwib3duZXIiOiJyZXNlcnZlZDpwcmVmcm9udGFsLWNvcmUiLCJyZWYiOiJIIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoiZ2l0aHViLXRva2VuIn0sInVzZSI6eyJsb2NhdGlvbiI6ImF1dGhvcml6YXRpb25fYmVhcmVyIiwicnVsZXMiOlt7Imhvc3QiOiIqLmdpdGh1Yi5jb20iLCJwYXRoX3ByZWZpeCI6Ii9yZXBvcyJ9XX0sInYiOiJjay1zZWNyZXQtdXNlLXN0YXRlbWVudC92NCJ9"
+        },
+        "kind": "grant"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "el_1"
+        }
+      }
+    },
+    "notice": {
+      "asker": {
+        "scope_epoch": 1,
+        "scope_ref": "H"
+      },
+      "elicitation_id": "el_1",
+      "fields": {
+        "choice_id": "grant:23232323232323232323232323232323",
+        "choice_label": "Until you revoke it",
+        "outcome": "answered",
+        "requester": "claustrum",
+        "settled_at_ms": 1800000000000
+      },
+      "purpose": "consent_answered"
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "el_1"
+      },
+      "reply": {
+        "result": {
+          "answered_at_ms": 1800000000000,
+          "answered_choice_id": "grant:23232323232323232323232323232323",
+          "answered_device": "20000000000000000000000000000000",
+          "created_at_ms": 1800000000000,
+          "default": "decline",
+          "elicitation_id": "el_1",
+          "expires_at_ms": 1800000300000,
+          "facts": [
+            {
+              "label": "Can send",
+              "value": "Use this secret"
+            }
+          ],
+          "grant": {
+            "alternatives": [
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6dHJ1ZX0sInN1YmplY3QiOnsiZGVzdGluYXRpb24iOnsia2luZCI6ImFnZW50X2FwaV9rZXkiLCJ1c2UiOnsibG9jYXRpb24iOiJhdXRob3JpemF0aW9uX2JlYXJlciIsInJ1bGVzIjpbeyJob3N0IjoiKi5naXRodWIuY29tIiwicGF0aF9wcmVmaXgiOiIvcmVwb3MifV19fSwiaWQiOiJnaXRodWItdG9rZW4iLCJraW5kIjoic2VjcmV0In19XX0",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiYzFhYjhmZWFlNjYzNGZmY2JkYzI2YjNiZTdmYzliNDBlZmM4NDY1NjQyMjI3NWY2ZTlmMGE1Y2E5ZDBkNjExYyJ9"
+              },
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjoxODAwMDAzNTk5MDAwLCJncmFudF9pZCI6IjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNmZiMjhjNWM5YWNkYWRlOGNiMTRkMDRiYTY0M2ZiNTFiYmNlNzk5MTA1MjY0YWY0ZTI0ZTc0MWJmOTExMGEwZSJ9"
+              },
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiMDA1OGJjNDcyNWRjNzEzMjIxZWEyYTE3ZTlmYWY0NWMxNzhlMDEyYTQ2NWJmZjVkZjJiMzMwNDFlYTA2MjRkMiJ9"
+              }
+            ],
+            "local_choices": [
+              "once",
+              "session"
+            ],
+            "local_statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDAwMDMwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjEsImtpbmQiOiJoZWFkIiwib3duZXIiOiJyZXNlcnZlZDpwcmVmcm9udGFsLWNvcmUiLCJyZWYiOiJIIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoiZ2l0aHViLXRva2VuIn0sInVzZSI6eyJsb2NhdGlvbiI6ImF1dGhvcml6YXRpb25fYmVhcmVyIiwicnVsZXMiOlt7Imhvc3QiOiIqLmdpdGh1Yi5jb20iLCJwYXRoX3ByZWZpeCI6Ii9yZXBvcyJ9XX0sInYiOiJjay1zZWNyZXQtdXNlLXN0YXRlbWVudC92NCJ9"
+          },
+          "grant_container_b64url": "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjpbIjEwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIl0sImRlbGl2ZXJfdW50aWxfbXMiOjE4MDAwMDA2MDAwMDAsImZsZWV0X2lkIjoiMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIiLCJpZCI6IjIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzIiwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJpc3N1ZXIiOiJjbGF1c3RydW0iLCJraW5kIjoiZmxlZXQtZ3JhbnQvdjEiLCJwYXlsb2FkX2RpZ2VzdCI6IjAwNThiYzQ3MjVkYzcxMzIyMWVhMmExN2U5ZmFmNDVjMTc4ZTAxMmE0NjViZmY1ZGYyYjMzMDQxZWEwNjI0ZDIifSwic2lnbmVyIjp7ImtleSI6ImRldmljZSIsImZpbmdlcnByaW50IjoiYzhmMTkzZTY3OGU3NjJmOWM0YjI4ZmM5ZTExYTZlNDNkNWNkNzkyZDJlMWUzNzZlNTZiODBhNzZmMjI3NDRhYyJ9LCJzaWduYXR1cmUiOiJNRVVDSVFEMi1EYUpITDYwTzlmRDJ2QU1sVWhiblZ1SkRWbkJlTFBVNUdNNHRfMnRuUUlnUmRFMjdXSjlCR2ZQbFBncnF4UUhnVllWTTkxeDg5aEJic0xsMnd4S1lqSSIsInBheWxvYWQiOiJleUpqYjIxd2RYUmxjbk1pT2xzaU1UQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREFpWFN3aVpHVmphWE5wYjI0aU9pSjFjMlVpTENKbGVIQnBjbVZ6WDJGMFgyMXpJanB1ZFd4c0xDSm5jbUZ1ZEY5cFpDSTZJakl6TWpNeU16SXpNak15TXpJek1qTXlNekl6TWpNeU16SXpNak15TXpJeklpd2lhWE56ZFdWeUlqb2lZMnhoZFhOMGNuVnRJaXdpYTJsdVpDSTZJbWR5WVc1MExYQmhlV3h2WVdRdmRqSWlMQ0p5WlhCc1lXTmxjeUk2VzEwc0luSnZkM01pT2x0N0ltRmpkR2x2Ym5NaU9sdDdJbVJsWm1sdWFYUnBiMjVmWkdsblpYTjBJam9pTmpnNE16QXlOamxtTTJSaVpXRmxNR1ppT1RWak9EbGhNelV5TW1JM01ETmhPV1JrWlRSalptUTJOek5qT1Rsa1lqWTJOemsxTkdZelpUUm1PR0ppWlNJc0ltVm1abVZqZENJNkluTmxibVFpTENKcFpDSTZJblZ6WlNJc0lteGhZbVZzSWpvaVZYTmxJSFJvYVhNZ2MyVmpjbVYwSW4xZExDSm9iMnhrWlhJaU9uc2lZV2RsYm5SZmFXUWlPaUpoWjJWdWRDMUJJaXdpYTJsdVpDSTZJbUZuWlc1MElpd2lkMjl5YTJWeWN5STZabUZzYzJWOUxDSnpkV0pxWldOMElqcDdJbVJsYzNScGJtRjBhVzl1SWpwN0ltdHBibVFpT2lKaFoyVnVkRjloY0dsZmEyVjVJaXdpZFhObElqcDdJbXh2WTJGMGFXOXVJam9pWVhWMGFHOXlhWHBoZEdsdmJsOWlaV0Z5WlhJaUxDSnlkV3hsY3lJNlczc2lhRzl6ZENJNklpb3VaMmwwYUhWaUxtTnZiU0lzSW5CaGRHaGZjSEpsWm1sNElqb2lMM0psY0c5ekluMWRmWDBzSW1sa0lqb2laMmwwYUhWaUxYUnZhMlZ1SWl3aWEybHVaQ0k2SW5ObFkzSmxkQ0o5ZlYxOSJ9",
+          "kind": "grant",
+          "late_execution": "notify_only",
+          "material_damage": false,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "effect": "grant",
+              "id": "once",
+              "label": "Once"
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "effect": "grant",
+              "id": "session",
+              "label": "For a day"
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "duration": "hour",
+              "effect": "grant",
+              "grant_id": "16161616161616161616161616161616",
+              "id": "grant:16161616161616161616161616161616",
+              "label": "For an hour",
+              "workers": false
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "duration": "lasting",
+              "effect": "grant",
+              "grant_id": "23232323232323232323232323232323",
+              "id": "grant:23232323232323232323232323232323",
+              "label": "Until you revoke it",
+              "workers": false
+            },
+            {
+              "detail": "Covers the Fonso and all its workers.",
+              "duration": "lasting",
+              "effect": "grant",
+              "grant_id": "24242424242424242424242424242424",
+              "id": "grant:24242424242424242424242424242424",
+              "label": "Until you revoke it",
+              "workers": true
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Decline"
+            }
+          ],
+          "prompt": "1 permission on 1 computer.",
+          "requester_label": "reserved:claustrum",
+          "scope": {},
+          "state": "answered",
+          "subject": {
+            "label": "Credential Vault"
+          },
+          "target": {
+            "kind": "grant",
+            "label": "Grant"
+          },
+          "title": "Allow this access?",
+          "urgency": "normal"
+        }
+      }
+    }
+  },
+  "answered_before": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "grant:23232323232323232323232323232323",
+        "clientFeatures": [
+          "grant-card",
+          "grant-card-groups",
+          "grant-card-secrets",
+          "grant-card-alternatives"
+        ],
+        "elicitationId": "el_1",
+        "grantSignatures": [
+          {
+            "grant_id": "23232323232323232323232323232323",
+            "signature_b64url": "MEUCIQD2-DaJHL60O9fD2vAMlUhbnVuJDVnBeLPU5GM4t_2tnQIgRdE27WJ9BGfPlPgrqxQHgVYVM91x89hBbsLl2wxKYjI",
+            "signer": "c8f193e678e762f9c4b28fc9e11a6e43d5cd792d2e1e376e56b80a76f22744ac"
+          }
+        ]
+      },
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 1800000000000,
+            "answeredChoiceId": "grant:23232323232323232323232323232323",
+            "answeredDevice": "20000000000000000000000000000000",
+            "createdAtMs": 1800000000000,
+            "default": "decline",
+            "elicitationId": "el_1",
+            "expiresAtMs": 1800000300000,
+            "facts": [
+              {
+                "label": "Can send",
+                "value": "Use this secret"
+              }
+            ],
+            "grant": {
+              "alternatives": [
+                {
+                  "card": {
+                    "computers": [
+                      {
+                        "clash": false,
+                        "machine_id": "10000000000000000000000000000000",
+                        "name": "Unknown computer ‹10000000›",
+                        "name_source": "unknown",
+                        "short_id": "10000000"
+                      }
+                    ],
+                    "decision": "use",
+                    "expert": {
+                      "grant_id": "24242424242424242424242424242424",
+                      "issuer": "claustrum",
+                      "rows": [
+                        {
+                          "actions": [
+                            {
+                              "definition_digest": "68830269f3dbeae0fb95c89a3522b703a9dde4cfd673c99db667954f3e4f8bbe",
+                              "id": "use"
+                            }
+                          ],
+                          "row_key": "agent+workers:agent-A|secret:github-token|*"
+                        }
+                      ]
+                    },
+                    "expires_at_ms": null,
+                    "replaces": [],
+                    "rows": [
+                      {
+                        "changes": [],
+                        "holder": {
+                          "id": "agent-A",
+                          "name": "agent-A",
+                          "name_source": "unknown",
+                          "workers": true
+                        },
+                        "reads": [],
+                        "resource": null,
+                        "row_key": "agent+workers:agent-A|secret:github-token|*",
+                        "sends": [
+                          "Use this secret"
+                        ],
+                        "subject": {
+                          "destination": {
+                            "kind": "agent_api_key",
+                            "use": {
+                              "location": "authorization_bearer",
+                              "rules": [
+                                {
+                                  "host": "*.github.com",
+                                  "path_prefix": "/repos"
+                                }
+                              ]
+                            }
+                          },
+                          "destination_line": "Sent only to *.github.com/repos",
+                          "id": "github-token",
+                          "name": "Secret github-token",
+                          "name_source": "payload"
+                        }
+                      }
+                    ],
+                    "title": "Allow this access?"
+                  },
+                  "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6dHJ1ZX0sInN1YmplY3QiOnsiZGVzdGluYXRpb24iOnsia2luZCI6ImFnZW50X2FwaV9rZXkiLCJ1c2UiOnsibG9jYXRpb24iOiJhdXRob3JpemF0aW9uX2JlYXJlciIsInJ1bGVzIjpbeyJob3N0IjoiKi5naXRodWIuY29tIiwicGF0aF9wcmVmaXgiOiIvcmVwb3MifV19fSwiaWQiOiJnaXRodWItdG9rZW4iLCJraW5kIjoic2VjcmV0In19XX0",
+                  "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiYzFhYjhmZWFlNjYzNGZmY2JkYzI2YjNiZTdmYzliNDBlZmM4NDY1NjQyMjI3NWY2ZTlmMGE1Y2E5ZDBkNjExYyJ9"
+                },
+                {
+                  "card": {
+                    "computers": [
+                      {
+                        "clash": false,
+                        "machine_id": "10000000000000000000000000000000",
+                        "name": "Unknown computer ‹10000000›",
+                        "name_source": "unknown",
+                        "short_id": "10000000"
+                      }
+                    ],
+                    "decision": "use",
+                    "expert": {
+                      "grant_id": "16161616161616161616161616161616",
+                      "issuer": "claustrum",
+                      "rows": [
+                        {
+                          "actions": [
+                            {
+                              "definition_digest": "68830269f3dbeae0fb95c89a3522b703a9dde4cfd673c99db667954f3e4f8bbe",
+                              "id": "use"
+                            }
+                          ],
+                          "row_key": "agent:agent-A|secret:github-token|*"
+                        }
+                      ]
+                    },
+                    "expires_at_ms": 1800003599000,
+                    "replaces": [],
+                    "rows": [
+                      {
+                        "changes": [],
+                        "holder": {
+                          "id": "agent-A",
+                          "name": "agent-A",
+                          "name_source": "unknown",
+                          "workers": false
+                        },
+                        "reads": [],
+                        "resource": null,
+                        "row_key": "agent:agent-A|secret:github-token|*",
+                        "sends": [
+                          "Use this secret"
+                        ],
+                        "subject": {
+                          "destination": {
+                            "kind": "agent_api_key",
+                            "use": {
+                              "location": "authorization_bearer",
+                              "rules": [
+                                {
+                                  "host": "*.github.com",
+                                  "path_prefix": "/repos"
+                                }
+                              ]
+                            }
+                          },
+                          "destination_line": "Sent only to *.github.com/repos",
+                          "id": "github-token",
+                          "name": "Secret github-token",
+                          "name_source": "payload"
+                        }
+                      }
+                    ],
+                    "title": "Allow this access?"
+                  },
+                  "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjoxODAwMDAzNTk5MDAwLCJncmFudF9pZCI6IjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                  "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNmZiMjhjNWM5YWNkYWRlOGNiMTRkMDRiYTY0M2ZiNTFiYmNlNzk5MTA1MjY0YWY0ZTI0ZTc0MWJmOTExMGEwZSJ9"
+                },
+                {
+                  "card": {
+                    "computers": [
+                      {
+                        "clash": false,
+                        "machine_id": "10000000000000000000000000000000",
+                        "name": "Unknown computer ‹10000000›",
+                        "name_source": "unknown",
+                        "short_id": "10000000"
+                      }
+                    ],
+                    "decision": "use",
+                    "expert": {
+                      "grant_id": "23232323232323232323232323232323",
+                      "issuer": "claustrum",
+                      "rows": [
+                        {
+                          "actions": [
+                            {
+                              "definition_digest": "68830269f3dbeae0fb95c89a3522b703a9dde4cfd673c99db667954f3e4f8bbe",
+                              "id": "use"
+                            }
+                          ],
+                          "row_key": "agent:agent-A|secret:github-token|*"
+                        }
+                      ]
+                    },
+                    "expires_at_ms": null,
+                    "replaces": [],
+                    "rows": [
+                      {
+                        "changes": [],
+                        "holder": {
+                          "id": "agent-A",
+                          "name": "agent-A",
+                          "name_source": "unknown",
+                          "workers": false
+                        },
+                        "reads": [],
+                        "resource": null,
+                        "row_key": "agent:agent-A|secret:github-token|*",
+                        "sends": [
+                          "Use this secret"
+                        ],
+                        "subject": {
+                          "destination": {
+                            "kind": "agent_api_key",
+                            "use": {
+                              "location": "authorization_bearer",
+                              "rules": [
+                                {
+                                  "host": "*.github.com",
+                                  "path_prefix": "/repos"
+                                }
+                              ]
+                            }
+                          },
+                          "destination_line": "Sent only to *.github.com/repos",
+                          "id": "github-token",
+                          "name": "Secret github-token",
+                          "name_source": "payload"
+                        }
+                      }
+                    ],
+                    "title": "Allow this access?"
+                  },
+                  "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                  "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiMDA1OGJjNDcyNWRjNzEzMjIxZWEyYTE3ZTlmYWY0NWMxNzhlMDEyYTQ2NWJmZjVkZjJiMzMwNDFlYTA2MjRkMiJ9"
+                }
+              ],
+              "local_choices": [
+                "once",
+                "session"
+              ],
+              "local_statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDAwMDMwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjEsImtpbmQiOiJoZWFkIiwib3duZXIiOiJyZXNlcnZlZDpwcmVmcm9udGFsLWNvcmUiLCJyZWYiOiJIIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoiZ2l0aHViLXRva2VuIn0sInVzZSI6eyJsb2NhdGlvbiI6ImF1dGhvcml6YXRpb25fYmVhcmVyIiwicnVsZXMiOlt7Imhvc3QiOiIqLmdpdGh1Yi5jb20iLCJwYXRoX3ByZWZpeCI6Ii9yZXBvcyJ9XX0sInYiOiJjay1zZWNyZXQtdXNlLXN0YXRlbWVudC92NCJ9"
+            },
+            "kind": "grant",
+            "lateExecution": "notify_only",
+            "materialDamage": false,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "detail": "Covers only this Fonso, not its workers.",
+                "effect": "grant",
+                "id": "once",
+                "label": "Once"
+              },
+              {
+                "detail": "Covers only this Fonso, not its workers.",
+                "effect": "grant",
+                "id": "session",
+                "label": "For a day"
+              },
+              {
+                "detail": "Covers only this Fonso, not its workers.",
+                "duration": "hour",
+                "effect": "grant",
+                "grant_id": "16161616161616161616161616161616",
+                "id": "grant:16161616161616161616161616161616",
+                "label": "For an hour",
+                "workers": false
+              },
+              {
+                "detail": "Covers only this Fonso, not its workers.",
+                "duration": "lasting",
+                "effect": "grant",
+                "grant_id": "23232323232323232323232323232323",
+                "id": "grant:23232323232323232323232323232323",
+                "label": "Until you revoke it",
+                "workers": false
+              },
+              {
+                "detail": "Covers the Fonso and all its workers.",
+                "duration": "lasting",
+                "effect": "grant",
+                "grant_id": "24242424242424242424242424242424",
+                "id": "grant:24242424242424242424242424242424",
+                "label": "Until you revoke it",
+                "workers": true
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Decline"
+              }
+            ],
+            "prompt": "Secret github-token, sent only to *.github.com/repos. For agent-A and its workers, on Unknown computer ‹10000000›.",
+            "requesterLabel": "reserved:claustrum",
+            "requesterName": "Credential Vault",
+            "scope": {},
+            "state": "answered",
+            "subject": {
+              "label": "Credential Vault"
+            },
+            "target": {
+              "kind": "grant",
+              "label": "Grant"
+            },
+            "title": "Allow this access?",
+            "urgency": "normal"
+          },
+          "ok": true
+        }
+      }
+    },
+    "detach": {
+      "method": "consent.detach",
+      "params": {
+        "elicitation_id": "el_1"
+      },
+      "reply": {
+        "result": {
+          "answered_at_ms": 1800000000000,
+          "answered_choice_id": "grant:23232323232323232323232323232323",
+          "answered_device": "20000000000000000000000000000000",
+          "created_at_ms": 1800000000000,
+          "default": "decline",
+          "elicitation_id": "el_1",
+          "expires_at_ms": 1800000300000,
+          "facts": [
+            {
+              "label": "Can send",
+              "value": "Use this secret"
+            }
+          ],
+          "grant": {
+            "alternatives": [
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6dHJ1ZX0sInN1YmplY3QiOnsiZGVzdGluYXRpb24iOnsia2luZCI6ImFnZW50X2FwaV9rZXkiLCJ1c2UiOnsibG9jYXRpb24iOiJhdXRob3JpemF0aW9uX2JlYXJlciIsInJ1bGVzIjpbeyJob3N0IjoiKi5naXRodWIuY29tIiwicGF0aF9wcmVmaXgiOiIvcmVwb3MifV19fSwiaWQiOiJnaXRodWItdG9rZW4iLCJraW5kIjoic2VjcmV0In19XX0",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiYzFhYjhmZWFlNjYzNGZmY2JkYzI2YjNiZTdmYzliNDBlZmM4NDY1NjQyMjI3NWY2ZTlmMGE1Y2E5ZDBkNjExYyJ9"
+              },
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjoxODAwMDAzNTk5MDAwLCJncmFudF9pZCI6IjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNmZiMjhjNWM5YWNkYWRlOGNiMTRkMDRiYTY0M2ZiNTFiYmNlNzk5MTA1MjY0YWY0ZTI0ZTc0MWJmOTExMGEwZSJ9"
+              },
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiMDA1OGJjNDcyNWRjNzEzMjIxZWEyYTE3ZTlmYWY0NWMxNzhlMDEyYTQ2NWJmZjVkZjJiMzMwNDFlYTA2MjRkMiJ9"
+              }
+            ],
+            "local_choices": [
+              "once",
+              "session"
+            ],
+            "local_statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDAwMDMwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjEsImtpbmQiOiJoZWFkIiwib3duZXIiOiJyZXNlcnZlZDpwcmVmcm9udGFsLWNvcmUiLCJyZWYiOiJIIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoiZ2l0aHViLXRva2VuIn0sInVzZSI6eyJsb2NhdGlvbiI6ImF1dGhvcml6YXRpb25fYmVhcmVyIiwicnVsZXMiOlt7Imhvc3QiOiIqLmdpdGh1Yi5jb20iLCJwYXRoX3ByZWZpeCI6Ii9yZXBvcyJ9XX0sInYiOiJjay1zZWNyZXQtdXNlLXN0YXRlbWVudC92NCJ9"
+          },
+          "grant_container_b64url": "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjpbIjEwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIl0sImRlbGl2ZXJfdW50aWxfbXMiOjE4MDAwMDA2MDAwMDAsImZsZWV0X2lkIjoiMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIiLCJpZCI6IjIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzIiwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJpc3N1ZXIiOiJjbGF1c3RydW0iLCJraW5kIjoiZmxlZXQtZ3JhbnQvdjEiLCJwYXlsb2FkX2RpZ2VzdCI6IjAwNThiYzQ3MjVkYzcxMzIyMWVhMmExN2U5ZmFmNDVjMTc4ZTAxMmE0NjViZmY1ZGYyYjMzMDQxZWEwNjI0ZDIifSwic2lnbmVyIjp7ImtleSI6ImRldmljZSIsImZpbmdlcnByaW50IjoiYzhmMTkzZTY3OGU3NjJmOWM0YjI4ZmM5ZTExYTZlNDNkNWNkNzkyZDJlMWUzNzZlNTZiODBhNzZmMjI3NDRhYyJ9LCJzaWduYXR1cmUiOiJNRVVDSVFEMi1EYUpITDYwTzlmRDJ2QU1sVWhiblZ1SkRWbkJlTFBVNUdNNHRfMnRuUUlnUmRFMjdXSjlCR2ZQbFBncnF4UUhnVllWTTkxeDg5aEJic0xsMnd4S1lqSSIsInBheWxvYWQiOiJleUpqYjIxd2RYUmxjbk1pT2xzaU1UQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREFpWFN3aVpHVmphWE5wYjI0aU9pSjFjMlVpTENKbGVIQnBjbVZ6WDJGMFgyMXpJanB1ZFd4c0xDSm5jbUZ1ZEY5cFpDSTZJakl6TWpNeU16SXpNak15TXpJek1qTXlNekl6TWpNeU16SXpNak15TXpJeklpd2lhWE56ZFdWeUlqb2lZMnhoZFhOMGNuVnRJaXdpYTJsdVpDSTZJbWR5WVc1MExYQmhlV3h2WVdRdmRqSWlMQ0p5WlhCc1lXTmxjeUk2VzEwc0luSnZkM01pT2x0N0ltRmpkR2x2Ym5NaU9sdDdJbVJsWm1sdWFYUnBiMjVmWkdsblpYTjBJam9pTmpnNE16QXlOamxtTTJSaVpXRmxNR1ppT1RWak9EbGhNelV5TW1JM01ETmhPV1JrWlRSalptUTJOek5qT1Rsa1lqWTJOemsxTkdZelpUUm1PR0ppWlNJc0ltVm1abVZqZENJNkluTmxibVFpTENKcFpDSTZJblZ6WlNJc0lteGhZbVZzSWpvaVZYTmxJSFJvYVhNZ2MyVmpjbVYwSW4xZExDSm9iMnhrWlhJaU9uc2lZV2RsYm5SZmFXUWlPaUpoWjJWdWRDMUJJaXdpYTJsdVpDSTZJbUZuWlc1MElpd2lkMjl5YTJWeWN5STZabUZzYzJWOUxDSnpkV0pxWldOMElqcDdJbVJsYzNScGJtRjBhVzl1SWpwN0ltdHBibVFpT2lKaFoyVnVkRjloY0dsZmEyVjVJaXdpZFhObElqcDdJbXh2WTJGMGFXOXVJam9pWVhWMGFHOXlhWHBoZEdsdmJsOWlaV0Z5WlhJaUxDSnlkV3hsY3lJNlczc2lhRzl6ZENJNklpb3VaMmwwYUhWaUxtTnZiU0lzSW5CaGRHaGZjSEpsWm1sNElqb2lMM0psY0c5ekluMWRmWDBzSW1sa0lqb2laMmwwYUhWaUxYUnZhMlZ1SWl3aWEybHVaQ0k2SW5ObFkzSmxkQ0o5ZlYxOSJ9",
+          "kind": "grant",
+          "late_execution": "notify_only",
+          "material_damage": false,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "effect": "grant",
+              "id": "once",
+              "label": "Once"
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "effect": "grant",
+              "id": "session",
+              "label": "For a day"
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "duration": "hour",
+              "effect": "grant",
+              "grant_id": "16161616161616161616161616161616",
+              "id": "grant:16161616161616161616161616161616",
+              "label": "For an hour",
+              "workers": false
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "duration": "lasting",
+              "effect": "grant",
+              "grant_id": "23232323232323232323232323232323",
+              "id": "grant:23232323232323232323232323232323",
+              "label": "Until you revoke it",
+              "workers": false
+            },
+            {
+              "detail": "Covers the Fonso and all its workers.",
+              "duration": "lasting",
+              "effect": "grant",
+              "grant_id": "24242424242424242424242424242424",
+              "id": "grant:24242424242424242424242424242424",
+              "label": "Until you revoke it",
+              "workers": true
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Decline"
+            }
+          ],
+          "prompt": "1 permission on 1 computer.",
+          "requester_label": "reserved:claustrum",
+          "scope": {},
+          "state": "answered",
+          "subject": {
+            "label": "Credential Vault"
+          },
+          "target": {
+            "kind": "grant",
+            "label": "Grant"
+          },
+          "title": "Allow this access?",
+          "urgency": "normal"
+        }
+      }
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "grant": {
+          "alternatives": [
+            {
+              "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6dHJ1ZX0sInN1YmplY3QiOnsiZGVzdGluYXRpb24iOnsia2luZCI6ImFnZW50X2FwaV9rZXkiLCJ1c2UiOnsibG9jYXRpb24iOiJhdXRob3JpemF0aW9uX2JlYXJlciIsInJ1bGVzIjpbeyJob3N0IjoiKi5naXRodWIuY29tIiwicGF0aF9wcmVmaXgiOiIvcmVwb3MifV19fSwiaWQiOiJnaXRodWItdG9rZW4iLCJraW5kIjoic2VjcmV0In19XX0",
+              "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiYzFhYjhmZWFlNjYzNGZmY2JkYzI2YjNiZTdmYzliNDBlZmM4NDY1NjQyMjI3NWY2ZTlmMGE1Y2E5ZDBkNjExYyJ9"
+            },
+            {
+              "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjoxODAwMDAzNTk5MDAwLCJncmFudF9pZCI6IjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+              "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNmZiMjhjNWM5YWNkYWRlOGNiMTRkMDRiYTY0M2ZiNTFiYmNlNzk5MTA1MjY0YWY0ZTI0ZTc0MWJmOTExMGEwZSJ9"
+            },
+            {
+              "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+              "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiMDA1OGJjNDcyNWRjNzEzMjIxZWEyYTE3ZTlmYWY0NWMxNzhlMDEyYTQ2NWJmZjVkZjJiMzMwNDFlYTA2MjRkMiJ9"
+            }
+          ],
+          "local_choices": [
+            "once",
+            "session"
+          ],
+          "local_statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDAwMDMwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjEsImtpbmQiOiJoZWFkIiwib3duZXIiOiJyZXNlcnZlZDpwcmVmcm9udGFsLWNvcmUiLCJyZWYiOiJIIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoiZ2l0aHViLXRva2VuIn0sInVzZSI6eyJsb2NhdGlvbiI6ImF1dGhvcml6YXRpb25fYmVhcmVyIiwicnVsZXMiOlt7Imhvc3QiOiIqLmdpdGh1Yi5jb20iLCJwYXRoX3ByZWZpeCI6Ii9yZXBvcyJ9XX0sInYiOiJjay1zZWNyZXQtdXNlLXN0YXRlbWVudC92NCJ9"
+        },
+        "kind": "grant"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "el_1"
+        }
+      }
+    },
+    "notice": null
+  },
+  "expired_after": {
+    "detach": {
+      "method": "consent.detach",
+      "params": {
+        "elicitation_id": "el_1"
+      },
+      "reply": {
+        "result": {
+          "created_at_ms": 1800000000000,
+          "default": "decline",
+          "detached": true,
+          "elicitation_id": "el_1",
+          "expires_at_ms": 1800000300000,
+          "facts": [
+            {
+              "label": "Can send",
+              "value": "Use this secret"
+            }
+          ],
+          "grant": {
+            "alternatives": [
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6dHJ1ZX0sInN1YmplY3QiOnsiZGVzdGluYXRpb24iOnsia2luZCI6ImFnZW50X2FwaV9rZXkiLCJ1c2UiOnsibG9jYXRpb24iOiJhdXRob3JpemF0aW9uX2JlYXJlciIsInJ1bGVzIjpbeyJob3N0IjoiKi5naXRodWIuY29tIiwicGF0aF9wcmVmaXgiOiIvcmVwb3MifV19fSwiaWQiOiJnaXRodWItdG9rZW4iLCJraW5kIjoic2VjcmV0In19XX0",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiYzFhYjhmZWFlNjYzNGZmY2JkYzI2YjNiZTdmYzliNDBlZmM4NDY1NjQyMjI3NWY2ZTlmMGE1Y2E5ZDBkNjExYyJ9"
+              },
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjoxODAwMDAzNTk5MDAwLCJncmFudF9pZCI6IjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNmZiMjhjNWM5YWNkYWRlOGNiMTRkMDRiYTY0M2ZiNTFiYmNlNzk5MTA1MjY0YWY0ZTI0ZTc0MWJmOTExMGEwZSJ9"
+              },
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiMDA1OGJjNDcyNWRjNzEzMjIxZWEyYTE3ZTlmYWY0NWMxNzhlMDEyYTQ2NWJmZjVkZjJiMzMwNDFlYTA2MjRkMiJ9"
+              }
+            ],
+            "local_choices": [
+              "once",
+              "session"
+            ],
+            "local_statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDAwMDMwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjEsImtpbmQiOiJoZWFkIiwib3duZXIiOiJyZXNlcnZlZDpwcmVmcm9udGFsLWNvcmUiLCJyZWYiOiJIIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoiZ2l0aHViLXRva2VuIn0sInVzZSI6eyJsb2NhdGlvbiI6ImF1dGhvcml6YXRpb25fYmVhcmVyIiwicnVsZXMiOlt7Imhvc3QiOiIqLmdpdGh1Yi5jb20iLCJwYXRoX3ByZWZpeCI6Ii9yZXBvcyJ9XX0sInYiOiJjay1zZWNyZXQtdXNlLXN0YXRlbWVudC92NCJ9"
+          },
+          "kind": "grant",
+          "late_execution": "notify_only",
+          "material_damage": false,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "effect": "grant",
+              "id": "once",
+              "label": "Once"
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "effect": "grant",
+              "id": "session",
+              "label": "For a day"
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "duration": "hour",
+              "effect": "grant",
+              "grant_id": "16161616161616161616161616161616",
+              "id": "grant:16161616161616161616161616161616",
+              "label": "For an hour",
+              "workers": false
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "duration": "lasting",
+              "effect": "grant",
+              "grant_id": "23232323232323232323232323232323",
+              "id": "grant:23232323232323232323232323232323",
+              "label": "Until you revoke it",
+              "workers": false
+            },
+            {
+              "detail": "Covers the Fonso and all its workers.",
+              "duration": "lasting",
+              "effect": "grant",
+              "grant_id": "24242424242424242424242424242424",
+              "id": "grant:24242424242424242424242424242424",
+              "label": "Until you revoke it",
+              "workers": true
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Decline"
+            }
+          ],
+          "prompt": "1 permission on 1 computer.",
+          "requester_label": "reserved:claustrum",
+          "scope": {},
+          "state": "pending",
+          "subject": {
+            "label": "Credential Vault"
+          },
+          "target": {
+            "kind": "grant",
+            "label": "Grant"
+          },
+          "title": "Allow this access?",
+          "urgency": "normal"
+        }
+      }
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "grant": {
+          "alternatives": [
+            {
+              "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6dHJ1ZX0sInN1YmplY3QiOnsiZGVzdGluYXRpb24iOnsia2luZCI6ImFnZW50X2FwaV9rZXkiLCJ1c2UiOnsibG9jYXRpb24iOiJhdXRob3JpemF0aW9uX2JlYXJlciIsInJ1bGVzIjpbeyJob3N0IjoiKi5naXRodWIuY29tIiwicGF0aF9wcmVmaXgiOiIvcmVwb3MifV19fSwiaWQiOiJnaXRodWItdG9rZW4iLCJraW5kIjoic2VjcmV0In19XX0",
+              "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiYzFhYjhmZWFlNjYzNGZmY2JkYzI2YjNiZTdmYzliNDBlZmM4NDY1NjQyMjI3NWY2ZTlmMGE1Y2E5ZDBkNjExYyJ9"
+            },
+            {
+              "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjoxODAwMDAzNTk5MDAwLCJncmFudF9pZCI6IjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+              "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNmZiMjhjNWM5YWNkYWRlOGNiMTRkMDRiYTY0M2ZiNTFiYmNlNzk5MTA1MjY0YWY0ZTI0ZTc0MWJmOTExMGEwZSJ9"
+            },
+            {
+              "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+              "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiMDA1OGJjNDcyNWRjNzEzMjIxZWEyYTE3ZTlmYWY0NWMxNzhlMDEyYTQ2NWJmZjVkZjJiMzMwNDFlYTA2MjRkMiJ9"
+            }
+          ],
+          "local_choices": [
+            "once",
+            "session"
+          ],
+          "local_statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDAwMDMwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjEsImtpbmQiOiJoZWFkIiwib3duZXIiOiJyZXNlcnZlZDpwcmVmcm9udGFsLWNvcmUiLCJyZWYiOiJIIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoiZ2l0aHViLXRva2VuIn0sInVzZSI6eyJsb2NhdGlvbiI6ImF1dGhvcml6YXRpb25fYmVhcmVyIiwicnVsZXMiOlt7Imhvc3QiOiIqLmdpdGh1Yi5jb20iLCJwYXRoX3ByZWZpeCI6Ii9yZXBvcyJ9XX0sInYiOiJjay1zZWNyZXQtdXNlLXN0YXRlbWVudC92NCJ9"
+        },
+        "kind": "grant"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "el_1"
+        }
+      }
+    },
+    "notice": {
+      "asker": {
+        "scope_epoch": 1,
+        "scope_ref": "H"
+      },
+      "elicitation_id": "el_1",
+      "fields": {
+        "outcome": "expired",
+        "requester": "claustrum",
+        "settled_at_ms": 1800000300000
+      },
+      "purpose": "consent_answered"
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "el_1"
+      },
+      "reply": {
+        "result": {
+          "answered_at_ms": 1800000300000,
+          "created_at_ms": 1800000000000,
+          "default": "decline",
+          "elicitation_id": "el_1",
+          "expires_at_ms": 1800000300000,
+          "facts": [
+            {
+              "label": "Can send",
+              "value": "Use this secret"
+            }
+          ],
+          "grant": {
+            "alternatives": [
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6dHJ1ZX0sInN1YmplY3QiOnsiZGVzdGluYXRpb24iOnsia2luZCI6ImFnZW50X2FwaV9rZXkiLCJ1c2UiOnsibG9jYXRpb24iOiJhdXRob3JpemF0aW9uX2JlYXJlciIsInJ1bGVzIjpbeyJob3N0IjoiKi5naXRodWIuY29tIiwicGF0aF9wcmVmaXgiOiIvcmVwb3MifV19fSwiaWQiOiJnaXRodWItdG9rZW4iLCJraW5kIjoic2VjcmV0In19XX0",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQyNDI0MjQiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiYzFhYjhmZWFlNjYzNGZmY2JkYzI2YjNiZTdmYzliNDBlZmM4NDY1NjQyMjI3NWY2ZTlmMGE1Y2E5ZDBkNjExYyJ9"
+              },
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjoxODAwMDAzNTk5MDAwLCJncmFudF9pZCI6IjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYxNjE2MTYiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNmZiMjhjNWM5YWNkYWRlOGNiMTRkMDRiYTY0M2ZiNTFiYmNlNzk5MTA1MjY0YWY0ZTI0ZTc0MWJmOTExMGEwZSJ9"
+              },
+              {
+                "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiYWdlbnRfaWQiOiJhZ2VudC1BIiwia2luZCI6ImFnZW50Iiwid29ya2VycyI6ZmFsc2V9LCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7ImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJydWxlcyI6W3siaG9zdCI6IiouZ2l0aHViLmNvbSIsInBhdGhfcHJlZml4IjoiL3JlcG9zIn1dfX0sImlkIjoiZ2l0aHViLXRva2VuIiwia2luZCI6InNlY3JldCJ9fV19",
+                "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDAwMDYwMDAwMCwiZmxlZXRfaWQiOiIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsImlkIjoiMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMyMzIzMjMiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiMDA1OGJjNDcyNWRjNzEzMjIxZWEyYTE3ZTlmYWY0NWMxNzhlMDEyYTQ2NWJmZjVkZjJiMzMwNDFlYTA2MjRkMiJ9"
+              }
+            ],
+            "local_choices": [
+              "once",
+              "session"
+            ],
+            "local_statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTgwMDAwMDMwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjEsImtpbmQiOiJoZWFkIiwib3duZXIiOiJyZXNlcnZlZDpwcmVmcm9udGFsLWNvcmUiLCJyZWYiOiJIIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoiZ2l0aHViLXRva2VuIn0sInVzZSI6eyJsb2NhdGlvbiI6ImF1dGhvcml6YXRpb25fYmVhcmVyIiwicnVsZXMiOlt7Imhvc3QiOiIqLmdpdGh1Yi5jb20iLCJwYXRoX3ByZWZpeCI6Ii9yZXBvcyJ9XX0sInYiOiJjay1zZWNyZXQtdXNlLXN0YXRlbWVudC92NCJ9"
+          },
+          "kind": "grant",
+          "late_execution": "notify_only",
+          "material_damage": false,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "effect": "grant",
+              "id": "once",
+              "label": "Once"
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "effect": "grant",
+              "id": "session",
+              "label": "For a day"
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "duration": "hour",
+              "effect": "grant",
+              "grant_id": "16161616161616161616161616161616",
+              "id": "grant:16161616161616161616161616161616",
+              "label": "For an hour",
+              "workers": false
+            },
+            {
+              "detail": "Covers only this Fonso, not its workers.",
+              "duration": "lasting",
+              "effect": "grant",
+              "grant_id": "23232323232323232323232323232323",
+              "id": "grant:23232323232323232323232323232323",
+              "label": "Until you revoke it",
+              "workers": false
+            },
+            {
+              "detail": "Covers the Fonso and all its workers.",
+              "duration": "lasting",
+              "effect": "grant",
+              "grant_id": "24242424242424242424242424242424",
+              "id": "grant:24242424242424242424242424242424",
+              "label": "Until you revoke it",
+              "workers": true
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Decline"
+            }
+          ],
+          "prompt": "1 permission on 1 computer.",
+          "requester_label": "reserved:claustrum",
+          "scope": {},
+          "state": "expired",
+          "subject": {
+            "label": "Credential Vault"
+          },
+          "target": {
+            "kind": "grant",
+            "label": "Grant"
+          },
+          "title": "Allow this access?",
+          "urgency": "normal"
+        }
+      }
+    }
+  },
+  "filed_by_a_module": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "allow",
+        "clientFeatures": [
+          "secret-use-approval"
+        ],
+        "elicitationId": "el_1"
+      },
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 1700000000000,
+            "answeredChoiceId": "allow",
+            "answeredSurface": "operator_app",
+            "createdAtMs": 1700000000000,
+            "default": "decline",
+            "elicitationId": "el_1",
+            "expiresAtMs": 1700000600000,
+            "facts": [],
+            "kind": "secret_use",
+            "lateExecution": "notify_only",
+            "materialDamage": false,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "allow",
+                "label": "Allow"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Decline"
+              }
+            ],
+            "prompt": "Review the vault's requested access.",
+            "requesterLabel": "reserved:aft",
+            "requesterName": "Agent Foundational Toolkit",
+            "scope": {},
+            "secretUse": {
+              "items": [
+                {
+                  "request_id": "01HF7YAT000000000000000001",
+                  "statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJob3VyIiwic2Vzc2lvbiIsInBlcm1hbmVudCJdLCJtZW1iZXJfaWQiOiJmZWQtY29tcHV0ZXI6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCJyZXF1ZXN0X2V4cGlyZXNfYXRfbXMiOjE3MDAwMDA2MDAwMDAsInJlcXVlc3RfaWQiOiIwMUhGN1lBVDAwMDAwMDAwMDAwMDAwMDAwMSIsInNjb3BlIjp7ImVwb2NoIjo3LCJraW5kIjoiaGVhZCIsIm93bmVyIjoicmVzZXJ2ZWQ6cHJlZnJvbnRhbC1jb3JlIiwicmVmIjoiSCJ9LCJzZWNyZXQiOnsiaW5jYXJuYXRpb24iOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDE0OSIsImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwibmFtZSI6ImtleSJ9LCJ1c2UiOnsiaG9zdCI6IngudGVzdCIsImxvY2F0aW9uIjoiaGVhZGVyOlgtQXBpLUtleSIsInBhdGhfcHJlZml4IjoiL3JlcG9zL2EifSwidiI6ImNrLXNlY3JldC11c2Utc3RhdGVtZW50L3YxIn0"
+                }
+              ]
+            },
+            "state": "answered",
+            "subject": {
+              "agentId": "agent-A",
+              "headAgentId": "agent-A",
+              "label": "agent-A"
+            },
+            "target": {
+              "kind": "secret_use",
+              "label": "Vault access"
+            },
+            "title": "Secret use approval",
+            "urgency": "normal"
+          },
+          "ok": true
+        }
+      }
+    },
+    "detach": {
+      "method": "consent.detach",
+      "params": {
+        "elicitation_id": "el_1"
+      },
+      "reply": {
+        "result": {
+          "created_at_ms": 1700000000000,
+          "default": "decline",
+          "detached": true,
+          "elicitation_id": "el_1",
+          "expires_at_ms": 1700000600000,
+          "facts": [],
+          "kind": "secret_use",
+          "late_execution": "notify_only",
+          "material_damage": false,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow",
+              "label": "Allow"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Decline"
+            }
+          ],
+          "prompt": "Review the vault's requested access.",
+          "requester_label": "reserved:aft",
+          "scope": {},
+          "secret_use": {
+            "items": [
+              {
+                "request_id": "01HF7YAT000000000000000001",
+                "statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJob3VyIiwic2Vzc2lvbiIsInBlcm1hbmVudCJdLCJtZW1iZXJfaWQiOiJmZWQtY29tcHV0ZXI6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCJyZXF1ZXN0X2V4cGlyZXNfYXRfbXMiOjE3MDAwMDA2MDAwMDAsInJlcXVlc3RfaWQiOiIwMUhGN1lBVDAwMDAwMDAwMDAwMDAwMDAwMSIsInNjb3BlIjp7ImVwb2NoIjo3LCJraW5kIjoiaGVhZCIsIm93bmVyIjoicmVzZXJ2ZWQ6cHJlZnJvbnRhbC1jb3JlIiwicmVmIjoiSCJ9LCJzZWNyZXQiOnsiaW5jYXJuYXRpb24iOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDE0OSIsImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwibmFtZSI6ImtleSJ9LCJ1c2UiOnsiaG9zdCI6IngudGVzdCIsImxvY2F0aW9uIjoiaGVhZGVyOlgtQXBpLUtleSIsInBhdGhfcHJlZml4IjoiL3JlcG9zL2EifSwidiI6ImNrLXNlY3JldC11c2Utc3RhdGVtZW50L3YxIn0"
+              }
+            ]
+          },
+          "state": "pending",
+          "subject": {
+            "agent_id": "agent-A",
+            "head_agent_id": "agent-A",
+            "label": "agent-A"
+          },
+          "target": {
+            "kind": "secret_use",
+            "label": "Vault access"
+          },
+          "title": "Secret use approval",
+          "urgency": "normal"
+        }
+      }
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "kind": "secret_use",
+        "secret_use": {
+          "items": [
+            {
+              "request_id": "01HF7YAT000000000000000001",
+              "statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJob3VyIiwic2Vzc2lvbiIsInBlcm1hbmVudCJdLCJtZW1iZXJfaWQiOiJmZWQtY29tcHV0ZXI6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCJyZXF1ZXN0X2V4cGlyZXNfYXRfbXMiOjE3MDAwMDA2MDAwMDAsInJlcXVlc3RfaWQiOiIwMUhGN1lBVDAwMDAwMDAwMDAwMDAwMDAwMSIsInNjb3BlIjp7ImVwb2NoIjo3LCJraW5kIjoiaGVhZCIsIm93bmVyIjoicmVzZXJ2ZWQ6cHJlZnJvbnRhbC1jb3JlIiwicmVmIjoiSCJ9LCJzZWNyZXQiOnsiaW5jYXJuYXRpb24iOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDE0OSIsImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwibmFtZSI6ImtleSJ9LCJ1c2UiOnsiaG9zdCI6IngudGVzdCIsImxvY2F0aW9uIjoiaGVhZGVyOlgtQXBpLUtleSIsInBhdGhfcHJlZml4IjoiL3JlcG9zL2EifSwidiI6ImNrLXNlY3JldC11c2Utc3RhdGVtZW50L3YxIn0"
+            }
+          ]
+        }
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "el_1"
+        }
+      }
+    },
+    "notice": {
+      "asker": {
+        "scope_epoch": 7,
+        "scope_ref": "H"
+      },
+      "elicitation_id": "el_1",
+      "fields": {
+        "choice_id": "allow",
+        "choice_label": "Allow",
+        "outcome": "answered",
+        "requester": "aft",
+        "settled_at_ms": 1700000000000
+      },
+      "purpose": "consent_answered"
+    }
+  },
+  "kind": "vault-late-answers-v1",
+  "without_a_chat": {
+    "detach": {
+      "method": "consent.detach",
+      "params": {
+        "elicitation_id": "el_1"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_requester_refused",
+          "message": "elicitation_requester_refused: consent.detach is admitted only for kind consent, and for cards about a saved secret that a chat asked for"
+        }
+      }
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "grant": {
+          "payload_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCIyMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCJdLCJkZWNpc2lvbiI6InVzZSIsImV4cGlyZXNfYXRfbXMiOm51bGwsImdyYW50X2lkIjoiYWJjZGVmMDEwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJpc3N1ZXIiOiJjbGF1c3RydW0iLCJraW5kIjoiZ3JhbnQtcGF5bG9hZC92MSIsInJlcGxhY2VzIjpbXSwicm93cyI6W3siYWN0aW9ucyI6W3siZGVmaW5pdGlvbl9kaWdlc3QiOiIzNDM0MzQzNDM0MzQzNDM0MzQzNDM0MzQzNDM0MzQzNDM0MzQzNDM0MzQzNDM0MzQzNDM0MzQzNDM0MzQzNDM0IiwiZWZmZWN0IjoicmVhZCIsImlkIjoibm90ZXMubGlzdCIsImxhYmVsIjoiTGlzdCBub3RlcyJ9XSwiaG9sZGVyIjp7ImFnZW50X2lkIjoiYWdlbnQtZXhhbXBsZSIsImtpbmQiOiJhZ2VudCJ9LCJzdWJqZWN0Ijp7ImlkIjoiY29ubmVjdGlvbjpub3RlcyIsImtpbmQiOiJjb25uZWN0aW9uIn19XX0",
+          "record_b64url": "eyJjb21wdXRlcnMiOlsiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCIyMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCJdLCJkZWxpdmVyX3VudGlsX21zIjoxODAwMDAwNjAwMDAwLCJmbGVldF9pZCI6IjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyIiwiaWQiOiJhYmNkZWYwMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsImlzc3VlZF9hdF9tcyI6MTc5OTk5OTk5OTAwMCwiaXNzdWVyIjoiMTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJraW5kIjoiZmxlZXQtZ3JhbnQvdjEiLCJwYXlsb2FkX2RpZ2VzdCI6IjQyNTYwZDI2OTAxNjJjMTQwYzJjYTVmM2M5Y2E5ZWYyYTRmMDFiYmMyMzBkMjRiMDM4NzY3Y2QyOGViMWM0MWMifQ"
+        },
+        "kind": "grant"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "el_1"
+        }
+      }
+    }
+  },
+  "worker": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "decline",
+        "clientFeatures": [
+          "secret-use-approval",
+          "secret-use-envelope"
+        ],
+        "elicitationId": "el_1"
+      },
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 1700000000000,
+            "answeredChoiceId": "decline",
+            "answeredSurface": "operator_app",
+            "createdAtMs": 1700000000000,
+            "dedupKey": "01HF7YAT000000000000000001",
+            "default": "decline",
+            "elicitationId": "el_1",
+            "expiresAtMs": 1700000600000,
+            "facts": [],
+            "kind": "secret_use",
+            "lateExecution": "notify_only",
+            "materialDamage": false,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "allow",
+                "label": "Allow"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Decline"
+              }
+            ],
+            "prompt": "Review the vault's requested access.",
+            "requesterLabel": "reserved:claustrum",
+            "requesterName": "Credential Vault",
+            "scope": {},
+            "secretUse": {
+              "computer": {
+                "clash": false,
+                "member_id": "fed-computer:11111111111111111111111111111111",
+                "name": "Unknown computer ‹11111111›",
+                "name_source": "unknown",
+                "short_id": "11111111"
+              },
+              "items": [
+                {
+                  "request_id": "01HF7YAT000000000000000001",
+                  "statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTcwMDAwMDYwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjcsImtpbmQiOiJ3b3JrZXIiLCJvd25lciI6InJlc2VydmVkOnByZWZyb250YWwtY29yZSIsInJlZiI6IlcxIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTQ5Iiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoia2V5In0sInVzZSI6eyJob3N0IjoiYXBpLmV4YW1wbGUudGVzdCIsImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJwYXRoX3ByZWZpeCI6IiJ9LCJ2IjoiY2stc2VjcmV0LXVzZS1zdGF0ZW1lbnQvdjQifQ"
+                }
+              ]
+            },
+            "state": "answered",
+            "subject": {
+              "agentId": "agent-A",
+              "headAgentId": "agent-A",
+              "label": "agent-A",
+              "viaWorker": true
+            },
+            "target": {
+              "kind": "secret_use",
+              "label": "Vault access"
+            },
+            "title": "Secret use approval",
+            "urgency": "normal"
+          },
+          "ok": true
+        }
+      }
+    },
+    "detach": {
+      "method": "consent.detach",
+      "params": {
+        "elicitation_id": "el_1"
+      },
+      "reply": {
+        "result": {
+          "created_at_ms": 1700000000000,
+          "dedup_key": "01HF7YAT000000000000000001",
+          "default": "decline",
+          "detached": true,
+          "elicitation_id": "el_1",
+          "expires_at_ms": 1700000600000,
+          "facts": [],
+          "kind": "secret_use",
+          "late_execution": "notify_only",
+          "material_damage": false,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow",
+              "label": "Allow"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Decline"
+            }
+          ],
+          "prompt": "Review the vault's requested access.",
+          "requester_label": "reserved:claustrum",
+          "scope": {},
+          "secret_use": {
+            "items": [
+              {
+                "request_id": "01HF7YAT000000000000000001",
+                "statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTcwMDAwMDYwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjcsImtpbmQiOiJ3b3JrZXIiLCJvd25lciI6InJlc2VydmVkOnByZWZyb250YWwtY29yZSIsInJlZiI6IlcxIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTQ5Iiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoia2V5In0sInVzZSI6eyJob3N0IjoiYXBpLmV4YW1wbGUudGVzdCIsImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJwYXRoX3ByZWZpeCI6IiJ9LCJ2IjoiY2stc2VjcmV0LXVzZS1zdGF0ZW1lbnQvdjQifQ"
+              }
+            ]
+          },
+          "state": "pending",
+          "subject": {
+            "agent_id": "agent-A",
+            "head_agent_id": "agent-A",
+            "label": "agent-A",
+            "via_worker": true
+          },
+          "target": {
+            "kind": "secret_use",
+            "label": "Vault access"
+          },
+          "title": "Secret use approval",
+          "urgency": "normal"
+        }
+      }
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "dedup_key": "01HF7YAT000000000000000001",
+        "kind": "secret_use",
+        "secret_use": {
+          "items": [
+            {
+              "request_id": "01HF7YAT000000000000000001",
+              "statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJzZXNzaW9uIl0sIm1lbWJlcl9pZCI6ImZlZC1jb21wdXRlcjoxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsIm1vZGUiOiJmbGVldCIsInJlcXVlc3RfZXhwaXJlc19hdF9tcyI6MTcwMDAwMDYwMDAwMCwicmVxdWVzdF9pZCI6IjAxSEY3WUFUMDAwMDAwMDAwMDAwMDAwMDAxIiwic2NvcGUiOnsiZXBvY2giOjcsImtpbmQiOiJ3b3JrZXIiLCJvd25lciI6InJlc2VydmVkOnByZWZyb250YWwtY29yZSIsInJlZiI6IlcxIn0sInNlY3JldCI6eyJpbmNhcm5hdGlvbiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTQ5Iiwia2luZCI6ImFnZW50X2FwaV9rZXkiLCJuYW1lIjoia2V5In0sInVzZSI6eyJob3N0IjoiYXBpLmV4YW1wbGUudGVzdCIsImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJwYXRoX3ByZWZpeCI6IiJ9LCJ2IjoiY2stc2VjcmV0LXVzZS1zdGF0ZW1lbnQvdjQifQ"
+            }
+          ]
+        }
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "el_1"
+        }
+      }
+    },
+    "notice": {
+      "asker": {
+        "scope_epoch": 7,
+        "scope_ref": "W1"
+      },
+      "elicitation_id": "el_1",
+      "fields": {
+        "choice_id": "decline",
+        "choice_label": "Decline",
+        "outcome": "answered",
+        "requester": "claustrum",
+        "settled_at_ms": 1700000000000
+      },
+      "purpose": "consent_answered"
+    }
+  }
+}

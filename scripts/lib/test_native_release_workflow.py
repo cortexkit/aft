@@ -3,6 +3,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+import fnmatch
 import importlib.util
 import io
 import json
@@ -39,6 +40,57 @@ PLATFORMS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-ar
 TAG_PUBLISH_GUARD = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
 RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-compress", "aft-net", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
 REHEARSAL_VERSION = "0.63.5-rehearsal.1.1"
+BUILD_GUARD = "github.event_name != 'push' && !inputs.rehearse_publishing"
+REHEARSE_PUBLISHING = "github.event_name == 'workflow_dispatch' && inputs.rehearse_publishing"
+PUBLISH_JOBS = ("publish-crates", "github-release", "publish-npm")
+TESTED_COMMIT = "${{ needs.tested-run.outputs.commit }}"
+FROM_TESTED_RUN = {"run-id": "${{ needs.tested-run.outputs.run_id }}", "github-token": "${{ github.token }}"}
+
+
+def needed_artifacts(commit):
+    """The files that release-tested-run.py wants a run to have."""
+    spec = importlib.util.spec_from_file_location("release_tested_run", ROOT / "scripts/release-tested-run.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    return script.needed_artifacts(commit)
+
+
+def publish_job_condition(name):
+    """A tag needs the CI gate; a rehearsal of publishing has none. Both need the tested build."""
+    release = "needs.github-release.result == 'success' && " if name == "publish-npm" else ""
+    return ("!cancelled() && needs.tested-run.result == 'success' && needs.build-js-packages.result == 'success' && "
+            f"{release}(({TAG_PUBLISH_GUARD} && needs.gate.result == 'success') || ({REHEARSE_PUBLISHING}))")
+
+
+def holds(condition, *, event, ref="refs/heads/main", rehearse=False, results=None):
+    """Evaluate the small part of GitHub's expression language that release.yml's conditions use."""
+    results = results or {}
+    text = re.sub(r"needs\.([\w-]+)\.result", lambda m: repr(results.get(m[1], "skipped")), condition)
+    # A job that ran set its outputs; a skipped one has none.
+    text = re.sub(r"needs\.([\w-]+)\.outputs\.\w+", lambda m: repr("true" if results.get(m[1]) == "success" else ""), text)
+    for name, value in (("github.event_name", event), ("github.ref", ref), ("inputs.rehearse_publishing", rehearse)):
+        text = text.replace(name, repr(value))
+    text = re.sub(r"!(?!=)", " not ", text.replace("&&", " and ").replace("||", " or "))
+    names = {"startsWith": str.startswith, "cancelled": lambda: False,
+             "success": lambda: all(result == "success" for result in results.values())}
+    return bool(eval(text, {"__builtins__": {}}, names))
+
+
+def jobs_that_run(jobs, failed=(), **run):
+    """The jobs that GitHub starts for an event, if every job succeeds except the failed ones."""
+    results = {}
+    while len(results) < len(jobs):
+        for name, job in jobs.items():
+            needs = [job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", [])
+            if name in results or not set(needs) <= set(results):
+                continue
+            condition = job.get("if", "success()")
+            # Without a status function, GitHub first asks for the success of every needed job.
+            if not re.search(r"\b(?:success|cancelled|always|failure)\(\)", condition):
+                condition = f"success() && ({condition})"
+            started = holds(condition, results={need: results[need] for need in needs}, **run)
+            results[name] = "skipped" if not started else "failure" if name in failed else "success"
+    return {name for name, result in results.items() if result != "skipped"}
 
 
 def release_steps(job):
@@ -522,7 +574,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     self.assertEqual(rust["with"]["toolchain"], version)
                 for step in steps:
                     action = step.get("uses", "")
-                    if action.startswith(("dtolnay/rust-toolchain@", "mozilla-actions/sccache-action@", "Swatinem/rust-cache@")):
+                    if action.startswith("dtolnay/rust-toolchain@"):
                         self.assertNotIn("if", step)
                     if action == "./.github/actions/setup-bun":
                         self.assertEqual(step["with"]["no-cache"], "true")
@@ -630,6 +682,14 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     step.get("id") == "bundle" or step.get("with", {}).get("name") == f"win32-{arch}"
                 ))
                 self.assertLess(max(stage, launcher), check)
+                # CortexKit installs only AFT's program, so it must carry the launcher.
+                builds = [i for i, step in enumerate(steps) if "-p agent-file-tools" in step.get("run", "")]
+                self.assertTrue(builds)
+                for build in builds:
+                    self.assertLess(launcher, build)
+                    self.assertRegex(steps[build]["run"], r"--features \S*\bbuilt-in-windows-launcher\b")
+                    self.assertEqual(steps[build]["env"]["AFT_WINDOWS_LAUNCHER"],
+                                     f"${{{{ github.workspace }}}}/target/{target}/release/aft-mxc-launch.exe")
                 self.assertLess(check, artifact)
                 self.assertNotIn("if", steps[check])
                 self.assertNotIn("continue-on-error", steps[check])
@@ -715,15 +775,21 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 expected = tools / "timeout" if executable == "timeout" else root / "runner-temp/aft-e2e-tools/timeout"
                 self.assertIn(str(expected), result.stdout)
 
-    def test_every_publish_job_requires_shipped_e2e_on_release_sha(self):
+    def test_every_publish_job_requires_a_run_that_passed_shipped_e2e(self):
         jobs = self.workflow("release.yml")["jobs"]
         macos = self.workflow("_release-macos.yml")["jobs"]
-        required = {f"e2e-{platform}" for platform in COVERED}
-        for name in ("publish-crates", "publish-npm", "github-release"):
+        for name in PUBLISH_JOBS:
             with self.subTest(job=name):
-                self.assertTrue(required.issubset(jobs[name]["needs"]))
+                # The tested run ended with success, so its E2E jobs did, too:
+                # none of them may fail without failing the run.
+                self.assertIn("tested-run", jobs[name]["needs"])
                 self.assertIn("gate", jobs[name]["needs"])
-                self.assertEqual(jobs[name]["if"], TAG_PUBLISH_GUARD)
+                self.assertEqual(jobs[name]["if"], publish_job_condition(name))
+        run_tests = set(jobs["installer-assets"]["needs"])
+        self.assertTrue({f"e2e-{platform}" for platform in COVERED} <= run_tests)
+        # The files that publishing needs include the installer assets, which only
+        # a run with every one of these jobs has.
+        self.assertIn('"installer-assets"', (ROOT / "scripts/release-tested-run.py").read_text())
         for platform, (target, harness, binary) in COVERED.items():
             with self.subTest(platform=platform):
                 is_macos = platform == "darwin-arm64"
@@ -783,8 +849,10 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(download["with"]["path"] + "/release.tar", steps[upload_index]["with"]["path"])
                 for publish in ("publish-npm", "github-release", "installer-assets"):
                     job = jobs[publish]
-                    tested_download = next(step for step in job["steps"] if step.get("uses") == "actions/download-artifact@v4" and step.get("with", {}).get("name") == f"tested-{platform}-${{{{ github.sha }}}}")
-                    self.assertNotIn("run-id", tested_download["with"])
+                    commit = "${{ github.sha }}" if publish == "installer-assets" else TESTED_COMMIT
+                    tested_download = next(step for step in job["steps"] if step.get("uses") == "actions/download-artifact@v4" and step.get("with", {}).get("name") == f"tested-{platform}-{commit}")
+                    if publish == "installer-assets":
+                        self.assertNotIn("run-id", tested_download["with"])
                     verification = next(step for step in job["steps"] if "unpack-published" in step.get("run", "") and f"tested-{platform}/release.tar" in step["run"])
                     self.assertNotIn("if", verification)
                     self.assertNotIn("continue-on-error", verification)
@@ -855,7 +923,8 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 steps = jobs[job]["steps"]
                 names = [step.get("name") for step in steps]
                 download = steps[names.index("Download installer assets for their notices")]
-                self.assertEqual(download["with"], {"name": "installer-assets", "path": "${{ runner.temp }}/installer-assets"})
+                source = {} if job == "rehearse-publish" else FROM_TESTED_RUN
+                self.assertEqual(download["with"], {**source, "name": "installer-assets", "path": "${{ runner.temp }}/installer-assets"})
                 stage = names.index("Add notices and license to the platform packages")
                 self.assertEqual(steps[stage]["run"], 'python3 scripts/stage-npm-notices.py "$RUNNER_TEMP/installer-assets"')
                 validate = next(i for i, step in enumerate(steps) if "--check-platform-packs" in step.get("run", ""))
@@ -893,6 +962,8 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
             r"release_crates=\(([^)]+)\)", (ROOT / "scripts/release.sh").read_text()
         ).group(1).split()
         dry_order = re.findall(r"-p ([\w-]+)", dry_run)
+        publishing = next(step["run"] for step in publish["steps"] if step.get("name") == "Rehearse crates.io publishing")
+        self.assertEqual(re.findall(r"-p ([\w-]+)", publishing), dry_order)
         pending, seen = [ROOT / "crates/aft"], set()
         while pending:
             manifest_dir = pending.pop()
@@ -1013,7 +1084,9 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         for name in required:
             with self.subTest(job=name):
                 job = self.jobs[name]
-                if name not in ("e2e-darwin-arm64", "build-macos", "sign-macos"):
+                if name in ("build-linux-arm64", "build-linux-x64", "build-win32-arm64", "build-win32-x64"):
+                    self.assertEqual(job["if"], BUILD_GUARD)
+                elif name not in ("e2e-darwin-arm64", "build-macos"):
                     self.assertNotIn("if", job)
                 if name != "build-macos":
                     self.assertNotIn("mac-mini-window", job.get("needs", ()))
@@ -1102,22 +1175,130 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                 self.assertEqual((root / "summary").exists(), not expect_grant)
 
     def test_schedule_and_dispatch_skip_every_external_publication_step(self):
-        external_jobs = set()
+        external_jobs, external_steps = set(), []
         for name, job in self.runner_jobs.items():
             for step in release_steps(job):
                 run = step.get("run", "")
-                publishes = any(
-                    "--dry-run" not in line
-                    for line in re.findall(r"(?m)^\s*(?:cargo|npm) publish\b[^\n]*", run)
-                ) or "bash scripts/publish-crates.sh" in run
+                # --dry-run must follow directly, so no other command on the line can supply it.
+                publishes = re.search(r"\b(?:cargo|npm) publish\b(?! --dry-run )", run) or "publish-crates.sh" in run
                 mutates_release = re.search(r"\b(?:gh release (?:create|upload|edit)|git (?:push|tag))\b", run)
                 external_action = "github-releases-to-discord@" in step.get("uses", "")
                 if publishes or mutates_release or external_action:
                     external_jobs.add(name)
+                    external_steps.append(step.get("name"))
                     with self.subTest(job=name, step=step.get("name")):
-                        expected = ("success() && " if name == "discord-announce" else "") + TAG_PUBLISH_GUARD
+                        # The step's own condition: a mistake in the job's can't publish.
+                        self.assertEqual(step.get("if"), TAG_PUBLISH_GUARD)
+                        expected = f"success() && {TAG_PUBLISH_GUARD}" if name == "discord-announce" else publish_job_condition(name)
                         self.assertEqual(job.get("if"), expected)
-        self.assertEqual(external_jobs, {"publish-crates", "publish-npm", "github-release", "discord-announce"})
+                elif name in (*PUBLISH_JOBS, "discord-announce"):
+                    # Nothing else in these jobs holds a key that could publish.
+                    self.assertNotIn("secrets.", json.dumps(step))
+        self.assertEqual(external_jobs, {*PUBLISH_JOBS, "discord-announce"})
+        self.assertEqual(external_steps, [
+            "Publish to crates.io", "Publish platform packages", "Publish @cortexkit/aft-bridge",
+            "Publish @cortexkit/aft-opencode", "Publish @cortexkit/aft-pi", "Publish @cortexkit/aft (unified CLI)",
+            "Create GitHub Release", "Post to Discord",
+        ])
+        tag = "refs/tags/v1.2.3"
+        self.assertTrue(holds(TAG_PUBLISH_GUARD, event="push", ref=tag))
+        for ref in ("refs/heads/main", tag):
+            for rehearse in (False, True):
+                self.assertFalse(holds(TAG_PUBLISH_GUARD, event="workflow_dispatch", ref=ref, rehearse=rehearse))
+        self.assertFalse(holds(TAG_PUBLISH_GUARD, event="schedule"))
+
+    def test_a_tag_and_a_rehearsal_of_publishing_build_nothing(self):
+        publishing = {"tested-run", "build-js-packages", *PUBLISH_JOBS}
+        tag = {"event": "push", "ref": "refs/tags/v1.2.3"}
+        self.assertEqual(jobs_that_run(self.jobs, **tag), publishing | {"gate", "discord-announce"})
+        self.assertEqual(jobs_that_run(self.jobs, event="workflow_dispatch", rehearse=True), publishing)
+        building = set(self.jobs) - publishing - {"gate", "discord-announce"} | {"build-js-packages"}
+        self.assertIn("rehearse-publish", building)
+        for event in ("workflow_dispatch", "schedule"):
+            self.assertEqual(jobs_that_run(self.jobs, event=event), building, event)
+        self.assertEqual(self.workflow["on"]["workflow_dispatch"]["inputs"]["rehearse_publishing"]["default"], "false")
+        self.assertNotIn("cancel-failed-tag-builds", self.jobs)
+        # Each of these must stop every publication.
+        for failed in ("gate", "tested-run", "build-js-packages"):
+            with self.subTest(failed=failed):
+                self.assertFalse(jobs_that_run(self.jobs, failed={failed}, **tag) & {*PUBLISH_JOBS, "discord-announce"})
+        self.assertNotIn("publish-npm", jobs_that_run(self.jobs, failed={"github-release"}, **tag))
+        self.assertLessEqual({"github-release", "publish-npm"}, jobs_that_run(self.jobs, failed={"publish-crates"}, **tag))
+
+    def test_publishing_takes_every_file_from_the_tested_run(self):
+        finder = self.jobs["tested-run"]
+        self.assertEqual(finder["permissions"], {"contents": "read", "actions": "read"})
+        self.assertNotIn("needs", finder)
+        steps = {step.get("id"): step for step in finder["steps"]}
+        self.assertEqual(finder["steps"][0]["with"], {"fetch-depth": "0"})
+        self.assertEqual(steps["tested"]["run"], 'python3 scripts/release-tested-run.py --commit "$GITHUB_SHA" --tag "$RELEASE_TAG"')
+        self.assertEqual(finder["outputs"], {
+            "run_id": "${{ steps.tested.outputs.run_id }}", "commit": "${{ steps.tested.outputs.commit }}",
+            "tag": "${{ steps.version.outputs.tag }}",
+        })
+        published = set()
+        for name in ("github-release", "publish-npm"):
+            job = self.jobs[name]
+            self.assertEqual(job["permissions"]["actions"], "read")
+            self.assertEqual(job["env"], {"TESTED_COMMIT": TESTED_COMMIT, "RELEASE_TAG": "${{ needs.tested-run.outputs.tag }}"})
+            for step in job["steps"]:
+                with self.subTest(job=name, step=step.get("name")):
+                    self.assertNotIn("github.sha", json.dumps(step))
+                    if step.get("uses", "").startswith("actions/download-artifact@"):
+                        self.assertEqual(step["with"] | FROM_TESTED_RUN, step["with"])
+                        artifact = step["with"].get("name") or step["with"]["pattern"]
+                        published.add(artifact.replace(TESTED_COMMIT, "COMMIT"))
+                    if "unpack-published" in step.get("run", ""):
+                        self.assertIn('unpack-published --commit "$TESTED_COMMIT" --target', step["run"])
+        self.assertEqual(self.jobs["publish-npm"]["permissions"]["id-token"], "write")
+        # The script asks for exactly the files that these jobs download.
+        needed = needed_artifacts("COMMIT")
+        for artifact in published:
+            self.assertTrue(any(fnmatch.fnmatchcase(name, artifact) for name in needed), artifact)
+        for name in needed:
+            self.assertTrue(any(fnmatch.fnmatchcase(name, artifact) for artifact in published), name)
+
+    def test_files_for_publishing_outlive_a_manual_run_by_14_days(self):
+        days = {}
+        for job in self.runner_jobs.values():
+            for step in release_steps(job):
+                if step.get("uses", "").startswith("actions/upload-artifact@"):
+                    kept = step["with"].get("retention-days", "")
+                    manual = re.fullmatch(r"\$\{\{ github\.event_name == 'schedule' && \d+ \|\| (\d+) \}\}", kept)
+                    for arch in ("arm64", "x64"):
+                        name = step["with"]["name"].replace("${{ matrix.arch }}", arch).replace("${{ github.sha }}", "COMMIT")
+                        days[name] = int(manual[1] if manual else kept or 0)
+        for name in needed_artifacts("COMMIT"):
+            with self.subTest(artifact=name):
+                self.assertGreaterEqual(days[name], 14)
+
+    def test_publishing_rehearsal_runs_the_release_steps_with_dry_runs(self):
+        dry = {step["name"]: step for name in PUBLISH_JOBS for step in self.jobs[name]["steps"]
+               if step.get("name", "").startswith("Rehearse ")}
+        self.assertEqual(set(dry), {"Rehearse crates.io publishing", "Rehearse publishing every npm package", "Rehearse the GitHub release"})
+        for name, step in dry.items():
+            self.assertEqual(step["if"], REHEARSE_PUBLISHING, name)
+        self.assertEqual(dry["Rehearse crates.io publishing"]["run"],
+                         "cargo publish --dry-run --locked " + " ".join(f"-p {name}" for name in RELEASE_CRATES))
+        # Run the actual loops, with a shell function in npm's place.
+        with tempfile.TemporaryDirectory() as folder:
+            packages = ("aft-bridge", "opencode-plugin", "pi-plugin", "aft-cli")
+            for package in packages:
+                (Path(folder) / "packages" / package).mkdir(parents=True)
+            result = subprocess.run(["bash", "-e", "-c", 'npm() { echo "${PWD##*/packages/}|$*"; };\n' + dry["Rehearse publishing every npm package"]["run"]],
+                                    cwd=folder, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        flags = "publish --dry-run --access public --provenance"
+        calls = [line.split("|")[1] for line in result.stdout.splitlines()]
+        self.assertCountEqual(calls[:6], [f"{flags} packages/npm/{platform}" for platform in PLATFORMS])
+        self.assertEqual(result.stdout.splitlines()[6:], [f"{package}|{flags}" for package in packages])
+        # Every other step of these jobs runs in a rehearsal as on a tag, apart from
+        # the version sync, which has no tag to read.
+        for name in PUBLISH_JOBS:
+            for step in self.jobs[name]["steps"]:
+                if "if" in step and step["if"] != REHEARSE_PUBLISHING:
+                    self.assertEqual(step["if"], TAG_PUBLISH_GUARD)
+                    self.assertTrue(step["name"].startswith("Publish ") or step["name"] in ("Create GitHub Release", "Sync versions from tag"), step["name"])
 
     def test_all_jobs_have_explicit_budgets_and_builds_have_measured_headroom(self):
         for name, job in self.runner_jobs.items():
@@ -1174,13 +1355,14 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
     def test_npm_rehearsal_prepares_the_same_ten_packages_and_tested_binaries(self):
         published = self.jobs["publish-npm"]
         def transfers(job):
-            return [step["with"] for step in job["steps"] if step.get("uses") == "actions/download-artifact@v4"]
+            return [{key: value.replace(TESTED_COMMIT, "${{ github.sha }}") for key, value in step["with"].items() if key not in FROM_TESTED_RUN}
+                    for step in job["steps"] if step.get("uses") == "actions/download-artifact@v4"]
         self.assertEqual(transfers(self.rehearsal), transfers(published))
         for step_name in ("Verify tested macOS binary for npm", "Verify signed macOS x64 binary for npm",
                           "Verify tested Windows binary for npm", "Verify tested Linux binary for npm"):
             real = next(step["run"] for step in published["steps"] if step.get("name") == step_name)
             dry = next(step["run"] for step in self.rehearsal["steps"] if step.get("name") == step_name)
-            self.assertEqual(dry, real)
+            self.assertEqual(dry, real.replace('--commit "$TESTED_COMMIT" ', ""))
         run = commands(self.rehearsal)
         self.assertIn("bun run --cwd packages/aft-bridge build", run)
         self.assertIn("bun run --filter '*' build", run)
@@ -1278,91 +1460,6 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                     archive.unlink()
                 with self.assertRaisesRegex(AssertionError, "missing packaged crates:.*aft-secret-rules.*aft-store.*aft-tokenizer.*agent-file-tools"):
                     exec(script, {})
-
-    def test_tag_canceller_catches_first_failure_and_timeouts_without_waiting_for_other_builds(self):
-        job = self.jobs["cancel-failed-tag-builds"]
-        self.assertEqual(job["if"], TAG_PUBLISH_GUARD)
-        self.assertNotIn("needs", job)
-        self.assertEqual(job["permissions"]["actions"], "write")
-        self.assertGreater(int(job["timeout-minutes"]), max(int(self.runner_jobs[f"build-{platform}"]["timeout-minutes"]) for platform in PLATFORMS))
-        self.assertEqual(job["steps"][0]["env"]["GH_TOKEN"], "${{ github.token }}")
-        script = inline_python(job, "Watch builds and cancel on failure")
-        environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
-        for build_name, conclusion in (
-            ("Build macOS / Build macOS ARM64", "failure"),
-            ("Build macOS / Build macOS x64", "timed_out"),
-            ("Build Linux x64", "cancelled"),
-        ):
-            with self.subTest(build=build_name, conclusion=conclusion):
-                pages = [{"jobs": [
-                    {"name": build_name, "status": "completed", "conclusion": conclusion},
-                    {"name": "Build Windows ARM64", "status": "in_progress", "conclusion": None},
-                ]}]
-                with mock.patch.dict(os.environ, environment), \
-                     mock.patch("subprocess.check_output", side_effect=[json.dumps(pages)]) as api, \
-                     mock.patch("subprocess.run") as cancel, mock.patch("time.sleep") as sleep, \
-                     mock.patch("builtins.print"):
-                    namespace = {}
-                    exec(script, namespace)
-                self.assertEqual(namespace["build_names"], set(self.build_api_names()))
-                self.assertIn("repos/cortexkit/aft/actions/runs/123/attempts/2/jobs?per_page=100", api.call_args.args[0])
-                self.assertIn("--paginate", api.call_args.args[0])
-                cancel.assert_called_once_with(["gh", "run", "cancel", "123", "--repo", "cortexkit/aft"], check=True)
-                sleep.assert_not_called()
-
-    def build_api_names(self):
-        # The Actions jobs API prefixes a called job with the caller job name.
-        caller_name = self.jobs["build-macos"]["name"]
-        return [
-            f"{caller_name} / {job['name']}" if name in self.macos["jobs"] else job["name"]
-            for name, job in self.runner_jobs.items() if name.startswith("build-")
-        ]
-
-    def test_tag_canceller_waits_for_all_builds_and_exits_on_success(self):
-        script = inline_python(self.jobs["cancel-failed-tag-builds"], "Watch builds and cancel on failure")
-        environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
-        complete = [
-            {"name": name, "status": "completed", "conclusion": "success"}
-            for name in self.build_api_names()
-        ]
-        pending = json.dumps([{"jobs": complete[:-1]}])
-        done = json.dumps([{"jobs": complete[:3]}, {"jobs": complete[3:]}])
-        with mock.patch.dict(os.environ, environment), \
-             mock.patch("subprocess.check_output", side_effect=[pending, done]), \
-             mock.patch("subprocess.run") as cancel, mock.patch("time.sleep") as sleep:
-            exec(script, {})
-        sleep.assert_called_once_with(30)
-        cancel.assert_not_called()
-
-    def test_tag_canceller_retries_failed_reads_and_still_cancels_after_one(self):
-        script = inline_python(self.jobs["cancel-failed-tag-builds"], "Watch builds and cancel on failure")
-        environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
-        api_error = subprocess.CalledProcessError(1, ["gh", "api"])
-        failed = json.dumps([{"jobs": [{"name": "Build Linux x64", "status": "completed", "conclusion": "failure"}]}])
-        with mock.patch.dict(os.environ, environment), \
-             mock.patch("subprocess.check_output", side_effect=[api_error, "not json", failed]), \
-             mock.patch("subprocess.run") as cancel, mock.patch("time.sleep") as sleep, \
-             mock.patch("builtins.print"):
-            exec(script, {})
-        self.assertEqual(sleep.call_count, 2)
-        cancel.assert_called_once_with(["gh", "run", "cancel", "123", "--repo", "cortexkit/aft"], check=True)
-
-    def test_tag_canceller_fails_after_ten_consecutive_misses_and_a_success_resets_the_count(self):
-        script = inline_python(self.jobs["cancel-failed-tag-builds"], "Watch builds and cancel on failure")
-        environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
-        api_error = subprocess.CalledProcessError(1, ["gh", "api"])
-        pending = json.dumps([{"jobs": [{"name": "Build Linux x64", "status": "in_progress", "conclusion": None}]}])
-        # Nine misses, one good poll, then ten more misses: only the last run of
-        # ten in a row fails the job.
-        reads = [api_error] * 9 + [pending] + [api_error] * 10
-        with mock.patch.dict(os.environ, environment), \
-             mock.patch("subprocess.check_output", side_effect=reads) as api, \
-             mock.patch("subprocess.run") as cancel, mock.patch("time.sleep"), \
-             mock.patch("builtins.print"):
-            with self.assertRaises(subprocess.CalledProcessError):
-                exec(script, {})
-        self.assertEqual(api.call_count, 20)
-        cancel.assert_not_called()
 
 
 if __name__ == "__main__":

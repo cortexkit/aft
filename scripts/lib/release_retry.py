@@ -155,6 +155,9 @@ def preflight(repo: str, branch: str) -> None:
     release = Path(".github/workflows/release.yml").read_text()
     if "refs/heads/release/" not in release:
         raise ValueError("release.yml gate must fetch refs/heads/release/*:refs/remotes/origin/release/* before checking retry tags")
+    if "release-tested-run.py" not in release:
+        raise ValueError("release.yml of this release line still builds on a tag, so the tag would publish untested files; "
+                         "cherry-pick the change that publishes a tested run too")
     if "lib/release_retry.py" not in Path("scripts/release-ci-gate.sh").read_text():
         raise ValueError("retry branch needs the release gate with release-branch provenance support; cherry-pick the tooling fix too")
     rules = json.loads(operator_gh("api", f"repos/{repo}/rules/branches/{quote(branch, safe='')}"))

@@ -52,6 +52,9 @@ pub(super) struct ApplicabilityRefreshState {
     watcher_attached: Option<Arc<AtomicBool>>,
     /// The configuration of the newest request, once its walk has started.
     last_walk: Option<Arc<Config>>,
+    /// A change made the stored result outdated while nobody had a use for a
+    /// new one. The next caller that needs the result starts the walk.
+    outdated: bool,
     /// The context is gone, so a walk that has not started has no reader.
     stopped: bool,
     pub(super) waits: ApplicabilityWaits,
@@ -74,6 +77,7 @@ impl Default for ApplicabilityRefreshState {
             watcher_expected_until: None,
             watcher_attached: None,
             last_walk: None,
+            outdated: false,
             stopped: false,
             waits: ApplicabilityWaits {
                 settle: CHANGES_SETTLE,
@@ -336,10 +340,34 @@ impl AppContext {
         );
     }
 
-    /// Walk again because files changed or watcher events were lost.
+    /// Files changed or watcher events were lost. The project is walked again
+    /// soon if a language server runs or has reported; otherwise the stored
+    /// result is only marked as outdated.
     pub(super) fn refresh_applicability_after_change(&self, config: Arc<Config>) {
-        self.project_applicability
-            .refresh(config, false, WalkStart::AfterChangesSettle);
+        if !self.project_applicability.leave_outdated() {
+            self.project_applicability
+                .refresh(config, false, WalkStart::AfterChangesSettle);
+        }
+    }
+
+    pub(super) fn invalidate_project_applicability(
+        &self,
+        cause: crate::lsp::manager::InvalidationCause,
+    ) {
+        let config = self.config();
+        if let Some(root) = &config.project_root {
+            crate::lsp::manager::invalidate_applicability_walk(root, cause);
+            self.refresh_applicability_after_change(config);
+        }
+    }
+
+    /// Start the walk that an earlier change left out. A no-op while the
+    /// stored result is current or a walk is already on its way.
+    pub(super) fn refresh_outdated_applicability(&self) {
+        let applicability = &self.project_applicability;
+        if applicability.progress.refresh.lock().outdated {
+            applicability.refresh(self.config_unpinned(), false, WalkStart::Now);
+        }
     }
 
     /// Whether the latest applicability refresh is still running.
@@ -355,7 +383,8 @@ impl AppContext {
     /// diagnostics state (blocking inspect, tests reading the status bar right
     /// after configure) use it so a walk still running is not reported as
     /// "pending" diagnostics. While a caller waits, a walk starts at once
-    /// instead of waiting for changes to settle or for the file watcher.
+    /// instead of waiting for changes to settle or for the file watcher, and a
+    /// walk that a change left out is made now.
     pub fn wait_for_project_applicability(&self, timeout: Duration) -> bool {
         struct Waiting<'a>(&'a ProjectApplicabilityProgress);
         impl Drop for Waiting<'_> {
@@ -367,6 +396,7 @@ impl AppContext {
         let progress = &self.project_applicability.progress;
         progress.update_refresh(|refresh| refresh.waiting += 1);
         let _waiting = Waiting(progress);
+        self.refresh_outdated_applicability();
         let mut gate = progress.gate.lock();
         gate.waiters += 1;
         let finished = loop {
@@ -496,13 +526,41 @@ impl ProjectApplicability {
             .update_refresh(|refresh| refresh.stopped = true);
     }
 
+    /// Record that the stored result is outdated instead of walking again, if
+    /// nobody has a use for a new one: only an inspect, which asks for the
+    /// walk, and counts from a language server read it. Returns false when a
+    /// walk is needed, also when the manager is busy, since whoever holds it
+    /// may be starting a server.
+    fn leave_outdated(&self) -> bool {
+        let unread = self
+            .manager
+            .try_lock()
+            .is_some_and(|lsp| lsp.has_project_applicability() && !lsp.produces_diagnostics());
+        if !unread {
+            return false;
+        }
+        let mut refresh = self.progress.refresh.lock();
+        if refresh.pending.is_some() || refresh.waiting > 0 {
+            return false;
+        }
+        refresh.outdated = true;
+        true
+    }
+
     /// Lets a walk that waits for the file watcher start. A walk that already
     /// started, for a waiting caller or because the watcher took too long, may
-    /// have missed files that no event will report, so another one follows it.
+    /// have missed files that no event will report, so its result is outdated.
     fn watcher_reports_changes(&self) {
+        let walked = {
+            let mut refresh = self.progress.refresh.lock();
+            refresh.watcher_expected_until = None;
+            self.progress.refresh_changed.notify_all();
+            refresh.last_walk.is_some()
+        };
+        if !walked || self.leave_outdated() {
+            return;
+        }
         let mut refresh = self.progress.refresh.lock();
-        refresh.watcher_expected_until = None;
-        self.progress.refresh_changed.notify_all();
         // Queue under the same lock: a configuration published in between must
         // not be replaced by the older one of that walk.
         if let Some(config) = refresh.last_walk.take() {
@@ -539,6 +597,7 @@ impl ProjectApplicability {
     ) {
         let progress = Arc::clone(&self.progress);
         refresh.last_walk = None;
+        refresh.outdated = false;
         let epoch = progress
             .requested
             .fetch_add(1, Ordering::SeqCst)

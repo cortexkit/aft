@@ -23,9 +23,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          folder: linux-dev
       - name: Install the sandbox probe tools
         shell: bash
         run: |
@@ -127,9 +128,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          folder: macos-dev
       - name: Create and unlock a disposable acceptance keychain
         shell: bash
         run: |
