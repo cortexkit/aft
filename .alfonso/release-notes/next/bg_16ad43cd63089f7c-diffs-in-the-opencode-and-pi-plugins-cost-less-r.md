@@ -1,0 +1,1 @@
+- OpenCode uses less memory to show diffs for edits far apart in the same file. The diff itself is unchanged.
