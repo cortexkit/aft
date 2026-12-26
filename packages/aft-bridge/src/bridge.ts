@@ -2272,8 +2272,15 @@ export class BinaryBridge implements AftProjectTransport {
         return;
       }
       if (response.type === "bash_pattern_match") {
+        // AFT sends no bash_completed frame for a task whose watch reports its
+        // end. A match alone does not end the task: it can still be running.
+        const frame = response as unknown as BashPatternMatchFrame;
+        if (frame.reason === "task_exit" || frame.batch?.terminal_summary) {
+          this.outstandingBackgroundTaskIds.delete(frame.task_id);
+          this.syncEventLoopHold();
+        }
         this.dispatchHostCallback("bash pattern-match", () =>
-          this.onBashPatternMatch?.(response as unknown as BashPatternMatchFrame, this),
+          this.onBashPatternMatch?.(frame, this),
         );
         return;
       }
@@ -2394,6 +2401,13 @@ export class BinaryBridge implements AftProjectTransport {
   }
 
   private accountForBashTaskResponse(command: string, response: Record<string, unknown>): void {
+    // A task that exits while its watch match waits for the host to confirm it
+    // gets no exit frame at all. The confirmation's reply says that it ended.
+    if (command === "bash_ack_completions" && Array.isArray(response.acked_matches)) {
+      for (const match of response.acked_matches) {
+        if (match?.task_settled === true) this.outstandingBackgroundTaskIds.delete(match.task_id);
+      }
+    }
     const taskId = bashTaskIdFrom(response);
     if (!taskId) return;
 

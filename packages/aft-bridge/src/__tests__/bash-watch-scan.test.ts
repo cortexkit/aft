@@ -1,0 +1,211 @@
+/// <reference path="../bun-test.d.ts" />
+import { describe, expect, test } from "bun:test";
+import {
+  OUTPUT_DROPPED_SCAN_INCOMPLETE_TEXT,
+  REGEX_WINDOW_SCAN_INCOMPLETE_TEXT,
+} from "../bash-output-page.js";
+import {
+  type BashWaitPattern,
+  BashWatchScan,
+  parseBashWaitPattern,
+  scanIncompleteText,
+} from "../bash-watch-scan.js";
+
+/** Serves one stdout capture the way bash_status pages it. */
+class Capture {
+  removed = 0;
+  running = false;
+
+  constructor(
+    public bytes: Buffer,
+    private readonly pageBytes = 20 * 1024,
+  ) {}
+
+  /** The output limit removes the first `count` bytes; offsets count from what is left. */
+  cutFront(count: number): void {
+    this.bytes = this.bytes.subarray(count);
+    this.removed += count;
+  }
+
+  status(cursor: { output: number }): Record<string, unknown> {
+    const page = this.bytes.subarray(cursor.output, cursor.output + this.pageBytes);
+    const next = cursor.output + page.length;
+    return {
+      status: this.running ? "running" : "completed",
+      mode: "pipes",
+      output_chunk_base64: page.toString("base64"),
+      output_next_offset: next,
+      output_has_more: next < this.bytes.length,
+      ...(this.removed > 0 ? { output_removed_bytes: this.removed } : {}),
+    };
+  }
+}
+
+/** A scan whose regex engine is a JS RegExp, and the length of every text sent to it. */
+function scanFor(pattern: BashWaitPattern) {
+  const sent: number[] = [];
+  const scan = new BashWatchScan(pattern, async (params) => {
+    sent.push(Buffer.byteLength(params.text));
+    const regex = new RegExp(params.pattern, "gm");
+    regex.lastIndex = Buffer.from(params.text)
+      .subarray(0, params.start ?? 0)
+      .toString().length;
+    const found = regex.exec(params.text);
+    return found
+      ? {
+          matched: true,
+          match_text: found[0],
+          match_offset: Buffer.byteLength(params.text.slice(0, found.index)),
+        }
+      : { matched: false };
+  });
+  return { scan, sent };
+}
+
+async function scanToEnd(scan: BashWatchScan, capture: Capture) {
+  do {
+    const found = await scan.scan(capture.status(scan.cursor));
+    if (found) return found;
+  } while (scan.hasMore);
+  return undefined;
+}
+
+describe("watch patterns", () => {
+  test("regex wait patterns keep raw source without compiling JS RegExp", () => {
+    expect(parseBashWaitPattern({ regex: "(" })).toEqual({ kind: "regex", source: "(" });
+    expect(parseBashWaitPattern("needle")).toEqual({ kind: "substring", value: "needle" });
+    expect(parseBashWaitPattern({ regex: 1 })).toBeUndefined();
+  });
+});
+
+describe("matches across output pages", () => {
+  test("a regex match a little shorter than the window is found across four pages", async () => {
+    const bytes = Buffer.alloc(80 * 1024, "x");
+    bytes.write("BEGIN", 0);
+    bytes.write("END", 61_440);
+    const { scan } = scanFor({ kind: "regex", source: "BEGINx*END" });
+    const found = await scanToEnd(scan, new Capture(bytes));
+    expect(found?.match_offset).toBe(0);
+    expect(found?.match.length).toBe(61_443);
+    expect(found?.match_stream).toBe("stdout");
+  });
+
+  test("a regex match across a page edge survives a full next page", async () => {
+    const page = 64 * 1024;
+    const bytes = Buffer.alloc(3 * page, "x");
+    bytes.write("READY", page - 2);
+    const { scan } = scanFor({ kind: "regex", source: "READY" });
+    expect(await scanToEnd(scan, new Capture(bytes, page))).toMatchObject({
+      match: "READY",
+      match_offset: page - 2,
+    });
+  });
+
+  test("regex watches keep a 64 KiB window beside the new page", async () => {
+    const { scan, sent } = scanFor({ kind: "regex", source: "NEVER" });
+    expect(await scanToEnd(scan, new Capture(Buffer.alloc(200 * 1024, "x")))).toBeUndefined();
+    // The window, one page and one character of context.
+    expect(Math.max(...sent)).toBe(84 * 1024 + 1);
+    expect(scan.incomplete(true)).toEqual({
+      scan_incomplete: true,
+      scan_incomplete_reasons: ["regex_window"],
+    });
+  });
+
+  test("a no-match over output that was scanned as one text is complete", async () => {
+    const { scan } = scanFor({ kind: "regex", source: "NEVER" });
+    await scanToEnd(scan, new Capture(Buffer.alloc(80 * 1024, "x")));
+    expect(scan.incomplete(true)).toEqual({});
+  });
+
+  test("a literal after an emoji at a page edge is reported at its byte offset", async () => {
+    const capture = new Capture(Buffer.from("😀"));
+    capture.running = true;
+    const { scan } = scanFor({ kind: "substring", value: "OK" });
+    expect(await scanToEnd(scan, capture)).toBeUndefined();
+    capture.bytes = Buffer.from("😀OK");
+    const found = await scanToEnd(scan, capture);
+    expect(found?.match_offset).toBe(4);
+    expect(capture.bytes.subarray(found?.match_offset).toString()).toBe("OK");
+  });
+});
+
+describe("output removed from the front of a capture", () => {
+  test("text on both sides of removed output is not joined into a match", async () => {
+    // The watch reads `RE`. Then `RExx` is removed, two bytes of it unread.
+    const capture = new Capture(Buffer.from("REx"), 2);
+    capture.running = true;
+    const { scan } = scanFor({ kind: "substring", value: "READY" });
+    expect(await scan.scan(capture.status(scan.cursor))).toBeUndefined();
+    capture.bytes = Buffer.from("RExxADY more");
+    capture.running = false;
+    capture.cutFront(4);
+    expect(await scanToEnd(scan, capture)).toBeUndefined();
+    expect(scan.incomplete(true).scan_incomplete_reasons).toEqual(["output_dropped"]);
+  });
+
+  test("the old offset is not used in the shortened capture", async () => {
+    // Two scanned bytes are removed: an unchanged offset would skip `xx`.
+    const capture = new Capture(Buffer.from("..RExxADY"), 4);
+    const { scan } = scanFor({ kind: "substring", value: "READY" });
+    expect(await scan.scan(capture.status(scan.cursor))).toBeUndefined();
+    capture.cutFront(2);
+    expect(await scanToEnd(scan, capture)).toBeUndefined();
+    expect(scan.incomplete(true)).toEqual({});
+  });
+
+  test("a match across the page edge is still found after scanned output is removed", async () => {
+    // The page ends inside `€`, whose bytes must not be lost either.
+    const capture = new Capture(Buffer.from("....RE€ADY"), 7);
+    const { scan } = scanFor({ kind: "substring", value: "RE€ADY" });
+    expect(await scan.scan(capture.status(scan.cursor))).toBeUndefined();
+    capture.cutFront(3);
+    expect(await scanToEnd(scan, capture)).toMatchObject({ match: "RE€ADY", match_offset: 1 });
+  });
+
+  test("a regex window follows the capture and drops only the removed text", async () => {
+    const capture = new Capture(Buffer.from("START😀aREADY!"), 10);
+    const { scan } = scanFor({ kind: "regex", source: "(START|READY)!" });
+    expect(await scan.scan(capture.status(scan.cursor))).toBeUndefined();
+    // Cuts the emoji in half; the rest of it has no text of its own.
+    capture.cutFront(7);
+    expect(await scanToEnd(scan, capture)).toMatchObject({ match: "READY!", match_offset: 3 });
+  });
+
+  test("output removed before the first read is reported, and the rest is scanned", async () => {
+    const bytes = Buffer.from("FINAL-MATCH and the rest");
+    const missed = new Capture(bytes);
+    missed.cutFront(11);
+    const literal = scanFor({ kind: "substring", value: "FINAL-MATCH" });
+    expect(await scanToEnd(literal.scan, missed)).toBeUndefined();
+    expect(literal.scan.incomplete(true)).toEqual({
+      scan_incomplete: true,
+      scan_incomplete_reasons: ["output_dropped"],
+    });
+
+    // The first page is not read again: it already starts at the first byte left.
+    let pages = 0;
+    const kept = new Capture(bytes);
+    kept.cutFront(11);
+    const rest = scanFor({ kind: "substring", value: "rest" });
+    const status = kept.status.bind(kept);
+    kept.status = (cursor) => {
+      pages++;
+      return status(cursor);
+    };
+    expect(await scanToEnd(rest.scan, kept)).toMatchObject({ match: "rest", match_offset: 9 });
+    expect(pages).toBe(1);
+  });
+
+  test("each kind of unchecked output has its own sentence", () => {
+    expect(
+      scanIncompleteText({
+        reason: "exited",
+        elapsed_ms: 1,
+        scan_incomplete: true,
+        scan_incomplete_reasons: ["output_dropped", "regex_window"],
+      }),
+    ).toBe(` ${OUTPUT_DROPPED_SCAN_INCOMPLETE_TEXT} ${REGEX_WINDOW_SCAN_INCOMPLETE_TEXT}`);
+    expect(scanIncompleteText({ reason: "exited", elapsed_ms: 1 })).toBe("");
+  });
+});

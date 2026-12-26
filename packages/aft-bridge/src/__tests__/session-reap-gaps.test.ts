@@ -171,3 +171,75 @@ test.each([
     await pool.shutdown();
   }
 });
+
+/** A session whose only task has finished, and whose replies the test chooses. */
+function finishedTaskSession() {
+  const task_id = "task-read-again";
+  const page = { success: true, task_id, status: "completed", output_page_text: "ready" };
+  const replies: Record<string, Record<string, unknown>> = {
+    bash: { success: true, task_id, status: "running" },
+    bash_status: page,
+    bash_drain_completions: {
+      success: true,
+      bg_completions: [{ task_id, status: "completed" }],
+      pending_matches: [],
+    },
+    bash_ack_completions: { success: true, acked_task_ids: [task_id] },
+    bash_notify: { success: true, watch_id: "watch-1" },
+  };
+  const pool = makePool((name) => replies[name] ?? {});
+  observeFreshSessionStart(pool, TEST_PROJECT_ROOT, "fresh", "new");
+  return {
+    pool,
+    task_id,
+    replies,
+    call: (name: string, args: Record<string, unknown> = { task_id }) =>
+      pool.toolCall(TEST_PROJECT_ROOT, { sessionID: "fresh" }, name, args),
+    counts: async () => {
+      await pool.reapIdleSessions(Date.now() + 16 * 60_000);
+      const { sessions, routes, subscriptions } = pool.__retainedSessionCountsForTests();
+      return { sessions, routes, subscriptions };
+    },
+  };
+}
+const RELEASED = { sessions: 0, routes: 0, subscriptions: 0 };
+
+test("reading a delivered task's output again does not pin an idle session", async () => {
+  const { pool, call, counts } = finishedTaskSession();
+  try {
+    await call("bash", { command: "echo ready", background: true });
+    // Read before the confirmation: the result is still owed to the host.
+    await call("bash_status");
+    expect((await counts()).sessions).toBe(1);
+    await call("bash_drain_completions", {});
+    await call("bash_ack_completions", {});
+    for (let page = 0; page < 3; page++) await call("bash_status");
+    expect(await counts()).toEqual(RELEASED);
+  } finally {
+    await pool.shutdown();
+  }
+});
+
+test("a delivered task pins its session again for new work or an open watch", async () => {
+  const { pool, call, counts, replies, task_id } = finishedTaskSession();
+  try {
+    await call("bash", { command: "echo ready", background: true });
+    await call("bash_drain_completions", {});
+    await call("bash_ack_completions", {});
+
+    await call("bash_notify", { task_id, pattern: "ready" });
+    await call("bash_status");
+    expect((await counts()).sessions).toBe(1);
+    await call("bash_ack_completions", {});
+
+    replies.bash_status = { success: true, task_id, status: "running" };
+    await call("bash_status");
+    replies.bash_status = { success: true, task_id, status: "completed" };
+    await call("bash_status");
+    expect((await counts()).sessions).toBe(1);
+    await call("bash_ack_completions", {});
+    expect(await counts()).toEqual(RELEASED);
+  } finally {
+    await pool.shutdown();
+  }
+});

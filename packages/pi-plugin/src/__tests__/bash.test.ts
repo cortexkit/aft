@@ -19,6 +19,7 @@ import {
   type BinaryBridge,
   BridgeTransportTimeoutError,
   BridgeTransportUnavailableError,
+  OUTPUT_DROPPED_SCAN_INCOMPLETE_TEXT,
   REGEX_WINDOW_SCAN_INCOMPLETE_TEXT,
   watchClock,
 } from "@cortexkit/aft-bridge";
@@ -32,13 +33,7 @@ import {
   sessionBgStates,
 } from "../bg-notifications.js";
 import { BridgeError } from "../tools/_shared.js";
-import {
-  __parseWaitPatternForTests,
-  __trimWaitScanBufferForTests,
-  createBashStatusTool,
-  createBashWatchTool,
-  registerBashTool,
-} from "../tools/bash.js";
+import { createBashStatusTool, createBashWatchTool, registerBashTool } from "../tools/bash.js";
 import type { PluginContext } from "../types.js";
 
 let projectRoot: string;
@@ -247,24 +242,6 @@ function toolText(result: unknown): string {
 }
 
 describe("bash tool adapter", () => {
-  test("regex wait patterns keep raw source without compiling JS RegExp", () => {
-    const pattern = __parseWaitPatternForTests({ regex: "(" });
-
-    expect(pattern).toEqual({ kind: "regex", source: "(" });
-    expect("value" in pattern!).toBe(false);
-  });
-
-  test("regex watches retain at most a 64 KB rolling scan window", () => {
-    const pattern = __parseWaitPatternForTests({ regex: "not-found" });
-    expect(pattern).toBeDefined();
-    const text = "x".repeat(80 * 1024);
-
-    const trimmed = __trimWaitScanBufferForTests(text, 5, pattern!);
-
-    expect(Buffer.byteLength(trimmed.text, "utf8")).toBeLessThanOrEqual(64 * 1024);
-    expect(trimmed.baseOffset).toBe(5 + 16 * 1024);
-  });
-
   test("schema has comprehensive descriptions", () => {
     const tools = new Map<string, MockToolDef>();
     const api = makeMockApi(tools);
@@ -2641,6 +2618,7 @@ describe("bash tool adapter", () => {
     stdout: Buffer,
     onPage?: () => void,
     regexEngine: (params: Record<string, unknown>) => unknown = regexMatchLikeEngine,
+    pageBytes = 64 * 1024,
   ) {
     const offsets: unknown[] = [];
     const bridge = {
@@ -2650,7 +2628,7 @@ describe("bash tool adapter", () => {
         onPage?.();
         offsets.push(params.output_offset);
         const offset = Number(params.output_offset ?? 0);
-        const page = stdout.subarray(offset, offset + 64 * 1024);
+        const page = stdout.subarray(offset, offset + pageBytes);
         const next = offset + page.length;
         return {
           success: true,
@@ -2785,6 +2763,50 @@ describe("bash tool adapter", () => {
     expect(result).toContain(
       `task exited (completed, exit 0). ${REGEX_WINDOW_SCAN_INCOMPLETE_TEXT}`,
     );
+  });
+
+  test("a regex match shorter than the window is found across small pages", async () => {
+    const stdout = Buffer.alloc(80 * 1024, "x");
+    stdout.write("BEGIN", 0);
+    stdout.write("END", 61_440);
+    const { bridge } = pagedExitedBridge(stdout, undefined, undefined, 20 * 1024);
+    const result = await watchPaged(bridge, {
+      task_id: "bash-small-pages",
+      pattern: { regex: "BEGINx*END" },
+    });
+    expect(result).toContain("in stdout at offset 0.");
+    expect(result).toContain("; matched ");
+  });
+
+  test("output removed between two polls neither joins its neighbours nor goes unreported", async () => {
+    // The first poll reads the "RE" of "RExxADY". Reading on at the old offset
+    // after two bytes were removed would give "ADY". Four removed bytes include
+    // the unread "xx".
+    for (const [removed, incomplete] of [
+      [2, ""],
+      [4, ` ${OUTPUT_DROPPED_SCAN_INCOMPLETE_TEXT}`],
+    ] as const) {
+      let polls = 0;
+      const bridge = {
+        send: async (_command: string, params: Record<string, unknown> = {}) => {
+          const first = polls++ === 0;
+          const left = Buffer.from(first ? "RE" : "RExxADY".slice(removed));
+          return {
+            success: true,
+            status: first ? "running" : "completed",
+            exit_code: first ? undefined : 0,
+            mode: "pipes",
+            output_chunk_base64: left.subarray(Number(params.output_offset)).toString("base64"),
+            output_next_offset: left.length,
+            output_has_more: false,
+            ...(first ? {} : { output_removed_bytes: removed }),
+          };
+        },
+      } as unknown as BinaryBridge;
+      const result = await watchPaged(bridge, { task_id: "bash-cut", pattern: "READY" });
+      expect(result).not.toContain("matched");
+      expect(result.split("\n")[1]).toEndWith(`task exited (completed, exit 0).${incomplete}`);
+    }
   });
 
   test("an absent regex is incomplete only when the scan window dropped output", async () => {

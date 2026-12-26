@@ -234,21 +234,20 @@ struct StreamScan {
     /// the start of the output to `^`, `\b` or `\B`.
     search_from: usize,
     /// Bytes the terminal cap had removed from the front of the capture when
-    /// `base` and `next` were set; they are offsets into that file. `None`
-    /// until the first page is read.
-    removed_prefix: Option<u64>,
+    /// `base` and `next` were set; they are offsets into that file.
+    removed_prefix: u64,
     /// The cap removed bytes this scan had not read yet.
     skipped: bool,
 }
 
 impl StreamScan {
-    /// Move the scan's offsets from a capture with `known` bytes cut from its
-    /// front to the same capture with `now` bytes cut. Bytes the scan already
-    /// holds stay in its window unless the cut removed them; if the cut also
-    /// removed bytes it had not read, it starts over at the start of the file
-    /// and records that output was skipped.
-    fn rebase_after_cut(&mut self, known: u64, now: u64) {
-        self.removed_prefix = Some(now);
+    /// Move the scan's offsets to the capture after `now` bytes in all have
+    /// been cut from its front. Bytes the scan already holds stay in its window
+    /// unless the cut removed them; if the cut also removed bytes it had not
+    /// read, it starts over at the start of the file and records that output
+    /// was skipped.
+    fn rebase_after_cut(&mut self, now: u64) {
+        let known = std::mem::replace(&mut self.removed_prefix, now);
         let next = self.next.saturating_add(known);
         if next < now {
             self.skipped = true;
@@ -1268,12 +1267,16 @@ impl WatchJob {
             scan.has_more = page.has_more;
             // The terminal cap can cut the front off a capture between two
             // pages, which shifts every offset in it. Move this scan's offsets
-            // to the file as it is now, and read again from there.
-            let known = *scan.removed_prefix.get_or_insert(page.removed_prefix);
-            if page.removed_prefix != known {
-                scan.rebase_after_cut(known, page.removed_prefix);
-                scan.has_more = true;
-                continue;
+            // to the file as it is now, and read again from there. A page
+            // that already starts there, such as the first page of a capture
+            // cut before the watch began, is scanned as it is.
+            if page.removed_prefix != scan.removed_prefix {
+                let read_from = scan.next;
+                scan.rebase_after_cut(page.removed_prefix);
+                if scan.next != read_from {
+                    scan.has_more = true;
+                    continue;
+                }
             }
             let bytes = page.bytes;
             let next = page.next_offset;
@@ -2285,6 +2288,33 @@ mod tests {
         assert_eq!(facts.watch_end, "finished");
         assert!(facts.scan_incomplete && facts.output_dropped);
         assert!(facts.matched.is_none());
+    }
+
+    #[test]
+    fn a_watch_reports_output_the_cap_removed_before_it_began() {
+        let mut output = vec![b'x'; 2 * PAGE];
+        output[100..111].copy_from_slice(b"FINAL-MATCH");
+        output[2 * PAGE - 4..].copy_from_slice(b"KEPT");
+        let (dir, mut job) = terminal_watch_with_stdout(&output);
+        let removed = cut_fixture_stdout(&dir, PAGE as u64);
+        assert_eq!(removed, PAGE as u64);
+
+        job.pattern = Some(literal_pattern("FINAL-MATCH"));
+        let waited = job.wait(&crate::executor::JobCancellation::new()).unwrap();
+        assert!(matches!(waited.reason, WaitReason::Exited));
+        assert!(waited.matched.is_none(), "{:?}", waited.matched);
+        assert!(
+            waited.output_skipped,
+            "a match in the removed output was never checked"
+        );
+
+        // What the cap kept is still scanned from its first byte.
+        job.pattern = Some(literal_pattern("KEPT"));
+        let waited = job.wait(&crate::executor::JobCancellation::new()).unwrap();
+        assert_eq!(
+            waited.matched,
+            Some(("KEPT".into(), PAGE as u64 - 4, Some("stdout")))
+        );
     }
 
     fn regex_pattern(source: &str) -> WaitPattern {

@@ -84,6 +84,7 @@ export {
 } from "./bash-host-fallback.js";
 export {
   BashOutputPageDecoder,
+  OUTPUT_DROPPED_SCAN_INCOMPLETE_TEXT,
   REGEX_WINDOW_SCAN_INCOMPLETE_TEXT,
   TERMINAL_SCAN_INCOMPLETE_TEXT,
 } from "./bash-output-page.js";
@@ -120,6 +121,15 @@ export {
   WatchBatchProgress,
   watchBatchHasContent,
 } from "./bash-watch-progress.js";
+export {
+  type BashRegexMatcher,
+  type BashStatusWaited,
+  type BashWaitPattern,
+  type BashWatchMatch,
+  BashWatchScan,
+  parseBashWaitPattern,
+  scanIncompleteText,
+} from "./bash-watch-scan.js";
 // --- binary identity (no-exec cache trust) ---
 export type { BinaryIdentity, BinaryIdentityCheck } from "./binary-identity.js";
 export {

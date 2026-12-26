@@ -22,6 +22,7 @@ import {
   BridgeTransportTimeoutError,
   BridgeTransportUnavailableError,
   bashToolDescription,
+  OUTPUT_DROPPED_SCAN_INCOMPLETE_TEXT,
   REGEX_WINDOW_SCAN_INCOMPLETE_TEXT,
   WaitClock,
   watchClock,
@@ -2596,19 +2597,20 @@ describe("bash_status tool", () => {
   });
 
   /** Serves an exited task's stdout the way bash_status pages it: at most
-   * 64 KiB per call from the requested offset, with output_has_more. Regex
+   * `pageBytes` per call from the requested offset, with output_has_more. Regex
    * matching stands in for the engine's multi-line regex with a JS RegExp. */
   function pagedExitedTask(
     stdout: Buffer,
     onPage?: () => void,
     regexEngine: (params: Record<string, unknown>) => BridgeResponse = regexMatchLikeEngine,
+    pageBytes = 64 * 1024,
   ) {
     return (cmd: string, params: Record<string, unknown>): BridgeResponse => {
       if (cmd === "bash_regex_match") return regexEngine(params);
       if (cmd !== "bash_status") return { success: true };
       onPage?.();
       const offset = Number(params.output_offset ?? 0);
-      const page = stdout.subarray(offset, offset + 64 * 1024);
+      const page = stdout.subarray(offset, offset + pageBytes);
       const next = offset + page.length;
       return {
         success: true,
@@ -2696,6 +2698,51 @@ describe("bash_status tool", () => {
     expect(result).toContain(
       `task exited (completed, exit 0). ${REGEX_WINDOW_SCAN_INCOMPLETE_TEXT}`,
     );
+  });
+
+  test("a regex match shorter than the window is found across small pages", async () => {
+    const stdout = Buffer.alloc(80 * 1024, "x");
+    stdout.write("BEGIN", 0);
+    stdout.write("END", 61_440);
+    const { watchTool } = makeCtx(pagedExitedTask(stdout, undefined, undefined, 20 * 1024));
+    const result = await watchTool.execute(
+      { taskId: "bash-small-pages", pattern: { regex: "BEGINx*END" } },
+      createMockSdkContext(),
+    );
+    expect(result).toContain("in stdout at offset 0.");
+    expect(result).toContain("; matched ");
+  });
+
+  test("output removed between two polls neither joins its neighbours nor goes unreported", async () => {
+    // The first poll reads the "RE" of "RExxADY". Reading on at the old offset
+    // after two bytes were removed would give "ADY". Four removed bytes include
+    // the unread "xx".
+    for (const [removed, incomplete] of [
+      [2, ""],
+      [4, ` ${OUTPUT_DROPPED_SCAN_INCOMPLETE_TEXT}`],
+    ] as const) {
+      let polls = 0;
+      const { watchTool } = makeCtx((_cmd, params) => {
+        const first = polls++ === 0;
+        const left = Buffer.from(first ? "RE" : "RExxADY".slice(removed));
+        return {
+          success: true,
+          status: first ? "running" : "completed",
+          exit_code: first ? undefined : 0,
+          mode: "pipes",
+          output_chunk_base64: left.subarray(Number(params.output_offset)).toString("base64"),
+          output_next_offset: left.length,
+          output_has_more: false,
+          ...(first ? {} : { output_removed_bytes: removed }),
+        };
+      });
+      const result = await watchTool.execute(
+        { taskId: "bash-cut", pattern: "READY" },
+        createMockSdkContext(),
+      );
+      expect(result).not.toContain("matched");
+      expect(result.split("\n")[1]).toEndWith(`task exited (completed, exit 0).${incomplete}`);
+    }
   });
 
   test("an absent regex is incomplete only when the scan window dropped output", async () => {
