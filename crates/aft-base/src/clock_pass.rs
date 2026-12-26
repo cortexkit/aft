@@ -159,7 +159,11 @@ fn check_age_pass(storage: &Path, pass: Pass, now: SystemTime) -> io::Result<Age
         }
     }
     let previous = read_marker(&directory, &marker)?;
-    directory.ensure_current_identity()?;
+    if !directory.same_identity(&PinnedDir::open(storage)?)? {
+        return Err(io::Error::other(
+            "the maintenance storage folder was replaced",
+        ));
+    }
     let elapsed = previous.map(|(last, _)| now.checked_sub(last));
     let jump = if matches!(elapsed, Some(None)) {
         Some("the clock moved backwards")

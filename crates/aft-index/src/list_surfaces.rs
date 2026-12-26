@@ -842,10 +842,10 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "bounds encoded reply bytes, not a particular result list; oversized replies keep existing status and recovery fields in a transport fallback",
     },
     ExclusionEntry {
-        file: "gh_shim.rs",
-        enclosing_item: "summarize_bypass_audit",
-        location_or_primitive: "BYPASS_AUDIT_RECENT_LIMIT (10), VecDeque::pop_front",
-        reason: "gh --status audit preview, not an AFT tool result list; bypass_audit_count discloses the exact total and --status --audit returns the full audit",
+        file: "gh_shim/bypass_audit.rs",
+        enclosing_item: "report",
+        location_or_primitive: "RECENT_LIMIT (10), VecDeque::pop_front",
+        reason: "gh --status audit preview, not an AFT tool result list; bypass_audit_count counts every valid entry and --status --audit returns all valid entries, with a count of malformed lines when any were skipped",
     },
     ExclusionEntry {
         file: "gh_shim/read_contract.rs",
