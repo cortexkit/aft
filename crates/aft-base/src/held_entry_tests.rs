@@ -289,7 +289,7 @@ mod replaced {
         refused(HeldEntry::with_folders(&path, &mut Vec::new()));
     }
 
-    /// As on Linux without `/proc`.
+    /// A lookup error other than a missing mount still refuses the read.
     #[test]
     fn a_system_that_names_no_open_file_gets_its_own_refusal() {
         use crate::opened_floor::LOCATION_UNKNOWN;
@@ -307,6 +307,49 @@ mod replaced {
             assert!(protected_alias(&error).is_some());
             assert_eq!(error.to_string(), LOCATION_UNKNOWN);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_proc_reads_only_the_file_at_the_judged_path() {
+        use crate::opened_floor::protected_alias;
+        use crate::opened_location::unnamed_for_test::without_proc_below;
+        let f = Fixture::new();
+        let path = f.root.join("folder/file");
+        fs::write(&path, "original").unwrap();
+        let _call = f.call();
+        let _without_proc = without_proc_below(&f.root);
+
+        assert_eq!(crate::bounded_io::read(&path, None).unwrap(), b"original");
+        assert_eq!(crate::call_places::read(&path).unwrap(), b"original");
+
+        let opened = fs::File::open(&path).unwrap();
+        let moved = path.with_file_name("moved");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        let error = crate::call_places::check_opened(&path, &opened).unwrap_err();
+        assert!(protected_alias(&error).unwrap().is_location_unknown());
+
+        fs::remove_file(&path).unwrap();
+        symlink(&moved, &path).unwrap();
+        let error = crate::call_places::read(&path).unwrap_err();
+        assert!(protected_alias(&error).unwrap().is_location_unknown());
+
+        let alias = f.root.join("alias");
+        symlink(path.parent().unwrap(), &alias).unwrap();
+        let error = crate::call_places::read(alias.join("moved")).unwrap_err();
+        assert!(protected_alias(&error).unwrap().is_location_unknown());
+
+        let protected = f.outside.join("protected");
+        fs::write(&protected, "protected").unwrap();
+        crate::opened_floor::register([protected.clone()], []);
+        let hard_link = f.root.join("hard-link");
+        fs::hard_link(&protected, &hard_link).unwrap();
+        let error = crate::bounded_io::read(&hard_link, None).unwrap_err();
+        assert_eq!(
+            protected_alias(&error).unwrap().protected(),
+            Some(protected.as_path())
+        );
     }
 
     /// The system reports another location than the judged one, as it does for

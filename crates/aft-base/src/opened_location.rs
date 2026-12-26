@@ -40,6 +40,13 @@ fn system_answer(file: &File) -> io::Result<PathBuf> {
 pub(crate) struct ProcUnavailable;
 
 #[cfg(target_os = "linux")]
+pub(crate) fn proc_unavailable(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|error| error.is::<ProcUnavailable>())
+}
+
+#[cfg(target_os = "linux")]
 impl std::fmt::Display for ProcUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("/proc isn't available here")
@@ -143,7 +150,14 @@ pub mod unnamed_for_test {
         DeviceAsOpened,
     }
 
-    static UNNAMED: Mutex<Vec<(PathBuf, Question)>> = Mutex::new(Vec::new());
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Unsupported,
+        #[cfg(target_os = "linux")]
+        ProcUnavailable,
+    }
+
+    static UNNAMED: Mutex<Vec<(PathBuf, Question, Answer)>> = Mutex::new(Vec::new());
 
     /// Ends what [`below`] started.
     pub struct Unnamed(PathBuf);
@@ -153,7 +167,7 @@ pub mod unnamed_for_test {
             UNNAMED
                 .lock()
                 .unwrap()
-                .retain(|(folder, _)| *folder != self.0);
+                .retain(|(folder, _, _)| *folder != self.0);
         }
     }
 
@@ -161,8 +175,19 @@ pub mod unnamed_for_test {
     /// the existing folder `folder`, on all threads.
     #[must_use]
     pub fn below(folder: &Path, last: Question) -> Unnamed {
+        answer_below(folder, last, Answer::Unsupported)
+    }
+
+    /// Simulate an unmounted `/proc` for files below `folder`.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn without_proc_below(folder: &Path) -> Unnamed {
+        answer_below(folder, Question::Usual, Answer::ProcUnavailable)
+    }
+
+    fn answer_below(folder: &Path, last: Question, answer: Answer) -> Unnamed {
         let folder = std::fs::canonicalize(folder).unwrap();
-        UNNAMED.lock().unwrap().push((folder.clone(), last));
+        UNNAMED.lock().unwrap().push((folder.clone(), last, answer));
         Unnamed(folder)
     }
 
@@ -172,11 +197,15 @@ pub mod unnamed_for_test {
             return Ok(());
         }
         let real = system_answer(file)?;
-        if unnamed
+        if let Some((_, _, answer)) = unnamed
             .iter()
-            .any(|(folder, last)| question <= *last && real.starts_with(folder))
+            .find(|(folder, last, _)| question <= *last && real.starts_with(folder))
         {
-            return Err(io::ErrorKind::Unsupported.into());
+            return Err(match answer {
+                Answer::Unsupported => io::ErrorKind::Unsupported.into(),
+                #[cfg(target_os = "linux")]
+                Answer::ProcUnavailable => io::Error::new(io::ErrorKind::NotFound, ProcUnavailable),
+            });
         }
         Ok(())
     }
