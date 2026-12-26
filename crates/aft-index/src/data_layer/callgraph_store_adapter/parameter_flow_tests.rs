@@ -157,3 +157,101 @@ fn impact_reads_a_continued_list_only_from_the_indexed_source() {
     std::fs::write(&file, source.replace("first", "renamed")).unwrap();
     assert!(impact().parameters.is_empty());
 }
+
+#[test]
+fn trace_data_follows_a_name_only_while_its_binding_holds_the_value() {
+    let sinks = "fn sink(input: i32) {}\nfn other_sink(input: i32, second: i32) -> i32 { input }\n";
+    for (case, file, body, expected) in [
+        (
+            "a later declaration",
+            "src/lib.rs",
+            "fn entry(x: i32) { let carried = x; let carried = 0; sink(carried); }",
+            &[][..],
+        ),
+        (
+            "a declaration without a value",
+            "src/lib.rs",
+            "fn entry(x: i32) { let carried = x; let carried: i32; carried = 1; sink(carried); }",
+            &[],
+        ),
+        (
+            "a declaration from the binding it replaces",
+            "src/lib.rs",
+            "fn entry(x: i32) { let carried = x; let carried = carried + 1; sink(carried); }",
+            &["input"],
+        ),
+        (
+            "a format string that reads the binding",
+            "src/lib.rs",
+            "fn entry(x: &str) { let x = format!(\"<{x}>\"); sink(x); }",
+            &["input"],
+        ),
+        (
+            "an escaped brace in a format string",
+            "src/lib.rs",
+            "fn entry(x: &str) { let x = format!(\"{{x}}\"); sink(x); }",
+            &[],
+        ),
+        (
+            "a nested block that shadows",
+            "src/lib.rs",
+            "fn entry(x: i32) { let carried = x; { let carried = 0; sink(carried); } other_sink(0, carried); }",
+            &["second"],
+        ),
+        (
+            "a binding that ends with its block",
+            "src/lib.rs",
+            "fn entry(x: i32) { let carried = 0; { let carried = x; other_sink(0, carried); } sink(carried); }",
+            &["second"],
+        ),
+        (
+            "an assignment that outlives the block",
+            "src/lib.rs",
+            "fn entry(x: i32) { let mut carried = x; { carried = 0; } sink(carried); }",
+            &[],
+        ),
+        (
+            "an initializer that uses the earlier binding",
+            "src/lib.rs",
+            "fn entry(x: i32) { let carried = 0; let carried = other_sink(carried, x); }",
+            &["second"],
+        ),
+        (
+            "a tuple pattern",
+            "src/lib.rs",
+            "fn entry(x: i32) { let carried = x; let (carried, rest) = (0, 1); sink(carried); }",
+            &[],
+        ),
+        (
+            "a TypeScript block",
+            "lib.ts",
+            "function sink(input: number) {}\nfunction entry(x: number) { let carried = x; { const carried = 0; sink(carried); } sink(carried); }\n",
+            &["input"],
+        ),
+        (
+            "a TypeScript destructuring",
+            "lib.ts",
+            "function sink(input: number) {}\nfunction entry(x: number, o: any) { { const { x = 1 } = o; sink(x); } }\n",
+            &[],
+        ),
+        (
+            "a JavaScript `var` in a block belongs to the function",
+            "lib.js",
+            "function sink(input) {}\nfunction entry(x) { { var x = 0; } sink(x); }\n",
+            &[],
+        ),
+        (
+            "a Go block and an `if` header",
+            "lib.go",
+            "package demo\n\nfunc sink(input int) {}\n\nfunc entry(x int) {\n\tcarried := x\n\tif carried := 0; carried == 0 {\n\t\tsink(carried)\n\t}\n\t{\n\t\tcarried, other := 0, 1\n\t\tsink(carried)\n\t\tsink(other)\n\t}\n\tsink(carried)\n}\n",
+            &["input"],
+        ),
+    ] {
+        let source = if file.ends_with(".rs") {
+            format!("{sinks}{body}\n")
+        } else {
+            body.to_string()
+        };
+        assert_eq!(sink_hops(file, &source), expected, "{case}");
+    }
+}

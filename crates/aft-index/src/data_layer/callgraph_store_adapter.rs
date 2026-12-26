@@ -28,6 +28,9 @@ use crate::symbols::Symbol;
 
 pub type StoreAdapterResult<T> = Result<T, CallGraphStoreError>;
 
+mod tracked_bindings;
+use tracked_bindings::{declaration_scope, luau_declared_names, TrackedBindings};
+
 pub use crate::list_surfaces::callgraph as callgraph_surface;
 pub use callgraph_surface::*;
 
@@ -1947,47 +1950,12 @@ fn unresolved_calls_reached(
     Ok(StoreUnresolvedCallers::new(name, total, sites))
 }
 
-#[derive(Debug, Default)]
-struct TrackedBindings {
-    approximate_by_name: HashMap<String, bool>,
-}
-
 struct AssignmentInfo {
     binding: String,
     hop_variable: String,
     line: u32,
     approximate: bool,
     stop_after_hop: bool,
-}
-
-impl TrackedBindings {
-    fn with_origin(name: &str, approximate: bool) -> Self {
-        let mut bindings = Self::default();
-        bindings.track(name.to_string(), approximate);
-        bindings
-    }
-
-    fn contains(&self, name: &str) -> bool {
-        self.approximate_by_name.contains_key(name)
-    }
-
-    fn approximation(&self, name: &str) -> Option<bool> {
-        self.approximate_by_name.get(name).copied()
-    }
-
-    fn track(&mut self, name: String, approximate: bool) {
-        self.approximate_by_name.insert(name, approximate);
-    }
-
-    fn kill(&mut self, name: &str) {
-        self.approximate_by_name.remove(name);
-    }
-
-    fn mark_approximate(&mut self, name: &str) {
-        if let Some(approximate) = self.approximate_by_name.get_mut(name) {
-            *approximate = true;
-        }
-    }
 }
 
 pub fn trace_data_result(
@@ -2214,11 +2182,9 @@ fn walk_for_data_flow(
             for (name, _) in crate::luau::assignment_pairs(node) {
                 tracked.kill(&trace_node_text(name, source));
             }
-        } else if let Some(bindings) = find_child_by_kind(node, "binding_list") {
-            for binding in bindings.named_children(&mut bindings.walk()) {
-                if let Some(name) = binding.child_by_field_name("name") {
-                    tracked.kill(&trace_node_text(name, source));
-                }
+        } else {
+            for name in luau_declared_names(node, source) {
+                tracked.shadow(&name);
             }
         }
         return Ok(());
@@ -2233,6 +2199,7 @@ fn walk_for_data_flow(
             | "short_var_declaration"
     );
 
+    let mut carried = None;
     if is_var_decl || luau_assignment {
         if let Some(assignment) = extract_assignment_info(node, source, tracked, luau_assignment) {
             let approximate = assignment.approximate || control_flow_uncertain;
@@ -2244,24 +2211,16 @@ fn walk_for_data_flow(
                 flow_type: "assignment".to_string(),
                 approximate,
             });
-            tracked.track(assignment.binding, approximate);
             if assignment.stop_after_hop {
+                tracked.assign(
+                    node,
+                    source,
+                    Some((assignment.binding, approximate)),
+                    control_flow_uncertain,
+                );
                 return Ok(());
             }
-        } else if let Some(overwritten_name) = if luau_assignment {
-            luau_assignment_pair(node).map(|(name, _)| trace_node_text(name, source))
-        } else {
-            plain_assignment_target(node, source)
-        } {
-            if tracked.contains(&overwritten_name) {
-                if control_flow_uncertain {
-                    // Because an assignment inside a conditional or loop may be skipped,
-                    // retain the previously tracked path and mark subsequent uses as approximate.
-                    tracked.mark_approximate(&overwritten_name);
-                } else {
-                    tracked.kill(&overwritten_name);
-                }
-            }
+            carried = Some((assignment.binding, approximate));
         }
     }
 
@@ -2295,6 +2254,10 @@ fn walk_for_data_flow(
         || conditional_flow_container(kind)
         || (is_function && origin_function_seen);
     let descendants_origin_function_seen = origin_function_seen || is_function;
+    let scoped = declaration_scope(kind);
+    if scoped {
+        tracked.enter_block();
+    }
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
         loop {
@@ -2321,6 +2284,13 @@ fn walk_for_data_flow(
                 break;
             }
         }
+    }
+    if scoped {
+        tracked.leave_block();
+    }
+    // The right side ran with the bindings from before this node.
+    if is_var_decl || luau_assignment {
+        tracked.assign(node, source, carried, control_flow_uncertain);
     }
     Ok(())
 }
@@ -2444,17 +2414,6 @@ fn is_identifier_reference(node: Node<'_>) -> bool {
             .child_by_field_name(field)
             .is_some_and(|child| child.id() == node.id())
     })
-}
-
-fn plain_assignment_target(node: Node<'_>, source: &str) -> Option<String> {
-    if node.kind() == "augmented_assignment_expression" {
-        return None;
-    }
-    let target = match node.kind() {
-        "assignment_expression" | "assignment" => node.child_by_field_name("left")?,
-        _ => return None,
-    };
-    is_identifier_reference(target).then(|| trace_node_text(target, source))
 }
 
 fn conditional_flow_container(kind: &str) -> bool {
