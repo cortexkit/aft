@@ -2295,20 +2295,31 @@ mod tests {
         ]))
         .unwrap();
         assert!(ctx.watcher_query_has_pending_changes());
-        let (line, response) = slow_tool_line_and_response(
-            &ctx,
-            &root,
-            "glob",
-            json!({"pattern": "*.rs"}),
-            &|request, ctx| {
-                let response = crate::commands::glob::handle_glob(&request, ctx);
-                assert_eq!(response.data["complete"], true, "{:?}", response.data);
-                response
-            },
-        );
-        assert_eq!(response.data["complete"], false, "{:?}", response.data);
-        assert_eq!(response.data["gaps"][0]["kind"], "watcher_pending");
-        assert!(line.contains(" truncated=true "), "{line}");
+        // A walk reads the folder itself, so it misses no change. An answer from
+        // the index can.
+        for from_disk in [true, false] {
+            let (line, response) = slow_tool_line_and_response(
+                &ctx,
+                &root,
+                "glob",
+                json!({"pattern": "*.rs"}),
+                &|request, ctx| {
+                    let mut response = crate::commands::glob::handle_glob(&request, ctx);
+                    assert_eq!(response.data["complete"], true, "{:?}", response.data);
+                    assert!(response.notices.read_from_disk);
+                    response.notices.read_from_disk = from_disk;
+                    response
+                },
+            );
+            assert_eq!(response.data["complete"], from_disk, "{:?}", response.data);
+            assert!(
+                line.contains(&format!(" truncated={} ", !from_disk)),
+                "{line}"
+            );
+            if !from_disk {
+                assert_eq!(response.data["gaps"][0]["kind"], "watcher_pending");
+            }
+        }
     }
 
     /// A slow URL outline's line says where the fetch's time went (here the
