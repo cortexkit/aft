@@ -118,7 +118,9 @@ fn similar_names(folder: &Path, wanted: &str, only_folders: bool) -> std::io::Re
         else {
             continue;
         };
-        if only_folders && !is_folder(&entry) {
+        // The type comes from the listing. A link is not followed: on Windows,
+        // its target can be a server that nobody approved.
+        if only_folders && !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         if let Some(score) = distance(&wanted, &name.to_lowercase()) {
@@ -132,14 +134,6 @@ fn similar_names(folder: &Path, wanted: &str, only_folders: bool) -> std::io::Re
         .map(|(_, name)| name)
         .filter(|name| !has_other_names(&folder.join(name)))
         .collect())
-}
-
-/// Whether an entry is a folder. On Windows a link isn't followed: it can lead to
-/// another computer, which Windows would sign in to before anybody was asked.
-fn is_folder(entry: &fs::DirEntry) -> bool {
-    entry.file_type().is_ok_and(|kind| {
-        kind.is_dir() || (cfg!(unix) && kind.is_symlink() && entry.path().is_dir())
-    })
 }
 
 fn listed(folder: &Path) -> std::io::Result<impl Iterator<Item = std::io::Result<fs::DirEntry>>> {
@@ -348,6 +342,16 @@ mod tests {
             !text.contains("config.key") && !text.contains("config.txt"),
             "{text}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_missing_does_not_follow_a_link_for_a_similar_folder() {
+        let f = fixture(&["root/packages/main.rs"]);
+        std::os::unix::fs::symlink(f.root.join("packages"), f.root.join("package1")).unwrap();
+        let path = f.root.join("package/src/main.rs");
+        let text = message(&f, &[], &path);
+        assert!(text.contains("similar names there: `packages`."), "{text}");
     }
 
     #[test]
