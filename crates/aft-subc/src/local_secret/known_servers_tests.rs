@@ -399,53 +399,79 @@ fn sandboxed_ssh_and_git_log_in_to_a_known_server() {
     });
 }
 
-/// The agent decides by the program that connects. A program can connect and then
-/// become ssh, so it must get no signature for what isn't this ssh's own login. The
-/// answers are the same whether the kernel names the program or the sandbox launcher
-/// does, which is the way without bubblewrap.
+/// What AFT guarantees for a signature, whichever program of the approved command uses
+/// the connection: the person's card for that login, a server that the person's list of
+/// known servers has, and only the login that the card names.
+///
+/// AFT can't guarantee which program that is. A program can connect, hand the connection
+/// to another one and then become ssh, and ssh runs code of the command (`LD_PRELOAD`,
+/// `ProxyCommand`). So here a program that isn't ssh asks with valid requests over such a
+/// connection. A program that asks as itself gets nothing, not even the list of keys.
 #[cfg(target_os = "linux")]
 #[ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"]
 #[test]
-fn a_program_that_only_becomes_ssh_gets_no_signature() {
+fn a_signature_needs_the_persons_card_a_known_server_and_the_cards_login() {
     with_home(
-        "a_program_that_only_becomes_ssh_gets_no_signature",
+        "a_signature_needs_the_persons_card_a_known_server_and_the_cards_login",
         |root| {
             let fixture = Fixture::new(root);
             let client = fixture.project.join("agent_client.py");
             std::fs::write(&client, include_str!("agent_client.py")).unwrap();
-            let refused = ["SIGN any closed", "SIGN login closed", "BIND closed"];
-            for (program, listed) in [("other", "LIST closed"), ("exec", "LIST 12")] {
-                for mode in [SandboxMode::Off].into_iter().chain(LEVELS) {
-                    let command = format!(
-                        "/usr/bin/python3 -I -B agent_client.py {program} {}",
-                        fixture.user
-                    );
-                    let output = fixture.admitted(mode, &command);
-                    let answers: Vec<_> = output
-                        .lines()
-                        .map(str::trim_end)
-                        .filter(|line| {
-                            ["LIST ", "SIGN ", "BIND "]
-                                .iter()
-                                .any(|start| line.starts_with(start))
-                        })
-                        .collect();
-                    let expected: Vec<_> = [listed]
-                        .into_iter()
-                        .chain(refused)
-                        .chain(["SIGN bound closed"])
-                        .collect();
-                    assert_eq!(answers, expected, "{mode} {program}: {output}");
-                }
+            let requests = ["NO SERVER ", "OTHER USER ", "OTHER DATA ", "LOGIN "];
+            let ask = |mode, program: &str| {
+                let cards = fixture.cards.0.lock().unwrap().len();
+                let signs = || {
+                    fixture
+                        ._upstream
+                        .signs
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                };
+                let before = signs();
+                let command = format!(
+                    "/usr/bin/python3 -I -B agent_client.py {program} {} {}",
+                    fixture.user, fixture.server.port
+                );
+                let output = fixture.admitted(mode, &command);
+                let answers = requests.map(|request| {
+                    let answer = output.lines().find_map(|line| line.strip_prefix(request));
+                    answer
+                        .unwrap_or_else(|| panic!("{mode} {program}: no {request:?} in {output}"))
+                        .trim_end()
+                        .to_owned()
+                });
+                let cards = fixture.cards.0.lock().unwrap()[cards..].to_vec();
+                (answers, cards, signs() - before)
+            };
+            for mode in [SandboxMode::Off].into_iter().chain(LEVELS) {
+                let (answers, cards, signs) = ask(mode, "other");
+                assert_eq!(answers, ["no keys"; 4], "{mode}");
+                assert_eq!((cards.len(), signs), (0, 0), "{mode}");
+
+                let (answers, cards, signs) = ask(mode, "exec");
+                let refused = "refused";
+                assert_eq!(answers, [refused, refused, refused, "signed"], "{mode}");
+                // One card, and it names the login that was signed.
+                assert_eq!((cards.len(), signs), (1, 1), "{mode}: {cards:?}");
+                let login = format!("-p {} {}@127.0.0.1", fixture.server.port, fixture.user);
+                assert!(cards[0].to_string().contains(&login), "{mode}: {cards:?}");
             }
-            assert!(fixture.cards.0.lock().unwrap().is_empty());
-            assert_eq!(
-                fixture
-                    ._upstream
-                    .signs
-                    .load(std::sync::atomic::Ordering::SeqCst),
-                0
-            );
+
+            // The rest doesn't depend on how the connection reaches the agent.
+            for mode in [SandboxMode::Off, SandboxMode::Standard] {
+                let decline = ("answered_choice_id".to_owned(), json!("decline"));
+                fixture.cards.1.lock().unwrap().extend([decline]);
+                let (answers, cards, signs) = ask(mode, "exec");
+                assert_eq!(answers, ["refused"; 4], "{mode}");
+                assert_eq!((cards.len(), signs), (1, 0), "{mode}: {cards:?}");
+                fixture.cards.1.lock().unwrap().clear();
+
+                fixture.know("");
+                let (answers, cards, signs) = ask(mode, "exec");
+                let unknown = "unknown server";
+                assert_eq!(answers, ["refused", unknown, unknown, unknown], "{mode}");
+                assert_eq!((cards.len(), signs), (0, 0), "{mode}: {cards:?}");
+                fixture.know(&fixture.known_line());
+            }
         },
     );
 }

@@ -1,15 +1,17 @@
 //! Connections to a call's SSH agent that the sandbox launcher passes on.
 //!
-//! The agent decides by the program that connects. On Linux without bubblewrap a
-//! service of the launcher makes every connection of the command, so the kernel
-//! names that service and never the program. For this one socket the service
+//! The agent answers only a process of its call that is ssh. On Linux without
+//! bubblewrap a service of the launcher makes every connection of the command, so the
+//! kernel names that service and never the program. For this one socket the service
 //! therefore connects to nothing: it gives the program one end of a new pair, and
 //! sends AFT the other one over a channel, with the number of the process that asked
 //! and a descriptor for that process (a pidfd). Only the launcher holds the other
 //! end of the channel, so the command can't send such a message.
 //!
 //! The number means that process only as long as the pidfd says that it lives. So
-//! whoever uses it reads `/proc/<number>` first and asks the pidfd afterwards.
+//! whoever uses it reads `/proc/<number>` first and asks the pidfd afterwards. It says
+//! who connected, as the kernel does for a direct connection, and not which program
+//! uses the connection later. See the agent's own rules for a signature.
 
 use super::refusal::{Program, Refusal};
 use std::io;

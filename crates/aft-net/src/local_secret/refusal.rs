@@ -132,9 +132,10 @@ pub enum Refusal<'a> {
     SecretCallerUnverified {
         program: Program,
     },
-    /// The command itself started the program that asked, but AFT serves only the
-    /// one named here. `ssh-add` gets this, and so does an ssh from another
-    /// installation than the one AFT verified.
+    /// The command itself started the program that asked, but AFT answers only a process
+    /// that is the one named here. `ssh-add` gets this, and so does an ssh from another
+    /// installation than the one AFT verified. It says nothing about which program uses
+    /// a connection that such a process has opened.
     SecretProgramNotServed {
         program: Program,
     },
