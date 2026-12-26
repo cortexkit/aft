@@ -2990,11 +2990,12 @@ pub(super) mod tests {
         };
 
         // Deleted files: one look each, however many directories are watched.
+        // No look at all would mean that nothing counts them any more.
         for index in 0..DIRECTORIES {
             let file = PathBuf::from(format!("/root/dir{index:04}/file.txt"));
             let (unwatched, visited) = visits(&mut watched, &[file]);
             assert!(unwatched.is_empty());
-            assert!(visited <= 1, "{visited} watches visited for one file");
+            assert_eq!(visited, 1, "watches visited for one file");
         }
         assert_eq!(watched.len(), before);
 
@@ -3006,7 +3007,10 @@ pub(super) mod tests {
             unwatched,
             ["/root/gone", "/root/gone/a", "/root/gone/a/deep"]
         );
-        assert!(visited <= 12, "{visited} watches visited");
+        assert!(
+            (unwatched.len()..=12).contains(&visited),
+            "{visited} watches visited"
+        );
         assert_eq!(watched.len(), before - 3);
         for kept in ["/root", "/root/gone-too", "/root/gone.d/a"] {
             assert!(watched.contains_key(Path::new(kept)), "{kept}");
