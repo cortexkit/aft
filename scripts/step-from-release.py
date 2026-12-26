@@ -381,12 +381,17 @@ def seed_tasks(aft, session):
 
 def check_tasks(aft, project, session, tasks):
     finished, timed, running = tasks
-    done = aft.ok("old finished command", "bash_status", session, params={"task_id": finished})
+    # Configure can acknowledge the project before old task records become readable.
+    # A missing record stays a failure if it cannot be read within the budget.
+    def recovered(label, task_id):
+        return wait_reply(aft, "bash_status", session, label, lambda reply: True, params={"task_id": task_id})
+
+    done = recovered("old finished command is readable", finished)
     aft.checks.equal("old command state, exit and output", ("completed", 0, "old-release-environment"),
                      (done.get("status"), done.get("exit_code"), task_output(done).strip()))
-    status = aft.ok("old timed command", "bash_status", session, params={"task_id": timed})
+    status = recovered("old timed command is readable", timed)
     aft.checks.equal("old command time limit is still recorded", "timed_out", status.get("status"))
-    status = aft.ok("interrupted old command", "bash_status", session, params={"task_id": running})
+    status = recovered("interrupted old command is readable", running)
     actual = status.get("status")
     if actual == "running":
         # A stale PID or a record stuck on Running cannot acknowledge this file.
