@@ -156,8 +156,8 @@ mod impact_budget_tests {
     const HUB_CALLEES: usize = 60;
 
     /// `entry` calls `HUB_CALLEES` functions, each of which calls the next two
-    /// and a function nothing defines. The callees are all in one file, or
-    /// each in its own. The last one reaches `target`.
+    /// and a function nothing defines. The callees are spread over `files`
+    /// files. The last one reaches `target`.
     fn hub(files: usize) -> (tempfile::TempDir, SliceReader<MemorySlices>) {
         let file_of = |index: usize| format!("part{}", index % files);
         let mut sources = vec![String::new(); files];
@@ -894,7 +894,8 @@ impl<S: SliceSource> SliceReader<S> {
         let Some(slice) = self.source.slice(file) else {
             return Vec::new();
         };
-        nodes_scoped_among(&slice, &BTreeSet::from([symbol]))
+        let mut nodes = nodes_scoped_among(&slice, &BTreeSet::from([symbol]));
+        nodes
             .remove(symbol)
             .unwrap_or_default()
             .into_iter()
