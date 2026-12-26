@@ -15,7 +15,7 @@ impl Fixture {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let connection_file = directory.path().join("connection.json");
-        let daemon = FakeRelayDaemon::spawn(Arc::new(|_| json!(null)));
+        let daemon = FakeRelayDaemon::spawn(Arc::new(|_: &Value| json!(null)));
         daemon.write_connection_file(&connection_file);
         Self {
             directory,

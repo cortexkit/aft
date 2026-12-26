@@ -1,0 +1,1 @@
+- AFT no longer loads the CortexKit service's whole module list over and over. It asks for the one module it needs, so AFT and the service do much less work when many workers start at once.

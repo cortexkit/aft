@@ -1,146 +1,14 @@
 use super::*;
-use crate::subc_fake::{catalog_reply, old_catalog_reply, server_describe_reply};
+use crate::subc_fake::ListDaemon;
 use serde_json::{json, Value};
 use subc_client_rs::ConsumerOptions;
-use subc_protocol::{Frame, FrameType};
-use subc_transport::connection_file::{self, ConnectionInfo, Endpoint};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
 
-const VERSION: &str = "0.39.0";
-const KEY: [u8; subc_transport::KEY_LEN] = [0x42; subc_transport::KEY_LEN];
-const DAEMON_ID: [u8; subc_transport::DAEMON_ID_LEN] = [0x24; subc_transport::DAEMON_ID_LEN];
-
-/// A daemon that counts its `catalog.list` requests by the module they name.
-#[derive(Default)]
-struct Daemon {
-    state: Mutex<Served>,
-    disconnect: Notify,
-    held: Notify,
-    release: Notify,
-}
-
-#[derive(Default)]
-struct Served {
-    generation: u64,
-    modules: Vec<Value>,
-    /// Ignore `module_id`, as a daemon that predates it.
-    old: bool,
-    hold_next: bool,
-    requests: Vec<Option<String>>,
-}
-
-impl Daemon {
-    async fn start(modules: Vec<Value>) -> (Arc<Self>, tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let path = dir.path().join("connection.json");
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        connection_file::write_atomic(
-            &path,
-            &ConnectionInfo {
-                schema: connection_file::SCHEMA_VERSION,
-                wire_version: Some(subc_protocol::PROTOCOL_VERSION),
-                endpoints: vec![Endpoint {
-                    host: "127.0.0.1".into(),
-                    port: listener.local_addr().unwrap().port(),
-                }],
-                key: KEY.to_vec(),
-                daemon_id: DAEMON_ID,
-                pid: std::process::id(),
-                daemon_ver: VERSION.into(),
-            },
-        )
-        .unwrap();
-        let daemon = Arc::new(Self::default());
-        daemon.publish(modules);
-        let serving = Arc::clone(&daemon);
-        tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                let serving = Arc::clone(&serving);
-                tokio::spawn(async move {
-                    tokio::select! {
-                        () = serving.connection(stream) => {},
-                        () = serving.disconnect.notified() => {},
-                    }
-                });
-            }
-        });
-        (daemon, dir, path)
-    }
-
-    async fn connection(&self, mut stream: TcpStream) {
-        subc_transport::authenticate_server(
-            &mut stream,
-            &KEY,
-            &DAEMON_ID,
-            VERSION,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        while let Ok(Some(frame)) = subc_transport::read_frame(&mut stream).await {
-            if frame.header.ty != FrameType::Request {
-                continue;
-            }
-            let reply = match server_describe_reply(&frame) {
-                Some(reply) => reply,
-                None => self.list(&frame).await,
-            };
-            subc_transport::write_frame(&mut stream, &reply)
-                .await
-                .unwrap();
-        }
-    }
-
-    async fn list(&self, frame: &Frame) -> Frame {
-        let request: Value = serde_json::from_slice(&frame.body).unwrap();
-        assert_eq!(request["op"], "catalog.list");
-        let hold = {
-            let mut state = self.state.lock();
-            state
-                .requests
-                .push(request["module_id"].as_str().map(str::to_owned));
-            std::mem::take(&mut state.hold_next)
-        };
-        if hold {
-            self.held.notify_one();
-            self.release.notified().await;
-        }
-        let state = self.state.lock();
-        let modules = Value::from(state.modules.clone());
-        let body = if state.old {
-            old_catalog_reply(state.generation, &modules)
-        } else {
-            catalog_reply(&request, state.generation, &modules)
-        };
-        Frame::build_with_version(
-            frame.header.ver,
-            FrameType::Response,
-            frame.header.flags,
-            0,
-            0,
-            frame.header.corr,
-            serde_json::to_vec(&body).unwrap(),
-        )
-        .unwrap()
-    }
-
-    fn publish(&self, modules: Vec<Value>) {
-        let mut state = self.state.lock();
-        state.modules = modules;
-        state.generation += 1;
-    }
-
-    /// The modules named by the requests since the last call.
-    fn requests(&self) -> Vec<Option<String>> {
-        std::mem::take(&mut self.state.lock().requests)
-    }
+/// A daemon that lists `modules`, and its connection file.
+async fn start(modules: Vec<Value>) -> (Arc<ListDaemon>, tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connection.json");
+    let daemon = ListDaemon::start(&path, modules).await;
+    (daemon, dir, path)
 }
 
 async fn connect(path: &Path) -> Arc<SubcConsumer> {
@@ -185,7 +53,7 @@ fn narrowed() -> Option<String> {
 
 #[tokio::test]
 async fn the_whole_list_is_read_again_only_when_it_changed() {
-    let (daemon, _dir, path) = Daemon::start(modules(None)).await;
+    let (daemon, _dir, path) = start(modules(None)).await;
     let list = ModuleList::default();
     let consumer = connect(&path).await;
 
@@ -207,8 +75,8 @@ async fn the_whole_list_is_read_again_only_when_it_changed() {
 
 #[tokio::test]
 async fn an_older_daemon_that_ignores_the_narrowing_still_works() {
-    let (daemon, _dir, path) = Daemon::start(modules(None)).await;
-    daemon.state.lock().old = true;
+    let (daemon, _dir, path) = start(modules(None)).await;
+    daemon.ignore_the_named_module();
     let list = ModuleList::default();
     let consumer = connect(&path).await;
     list.current(&consumer).await.unwrap();
@@ -227,22 +95,22 @@ async fn an_older_daemon_that_ignores_the_narrowing_still_works() {
 
 #[tokio::test]
 async fn callers_that_come_together_share_one_whole_list() {
-    let (daemon, _dir, path) = Daemon::start(modules(None)).await;
+    let (daemon, _dir, path) = start(modules(None)).await;
     let list = Arc::new(ModuleList::default());
     let consumer = connect(&path).await;
-    daemon.state.lock().hold_next = true;
+    daemon.hold_next();
     let ask = || {
         let (list, consumer) = (Arc::clone(&list), Arc::clone(&consumer));
         tokio::spawn(async move { list.current(&consumer).await.unwrap().generation })
     };
     let first = ask();
-    daemon.held.notified().await;
+    daemon.held().await;
     let others: Vec<_> = (0..8).map(|_| ask()).collect();
     // All of them have to be waiting before the first answer arrives.
     while list.clock.load(Ordering::Relaxed) < 10 {
         tokio::task::yield_now().await;
     }
-    daemon.release.notify_one();
+    daemon.release();
     first.await.unwrap();
     for other in others {
         other.await.unwrap();
@@ -254,7 +122,7 @@ async fn callers_that_come_together_share_one_whole_list() {
 
 #[tokio::test]
 async fn a_reconnect_ends_the_copy_even_when_the_number_is_the_same() {
-    let (daemon, _dir, path) = Daemon::start(modules(Some("run-a"))).await;
+    let (daemon, _dir, path) = start(modules(Some("run-a"))).await;
     let list = ModuleList::default();
     let consumer = connect(&path).await;
     list.current(&consumer).await.unwrap();
@@ -262,8 +130,8 @@ async fn a_reconnect_ends_the_copy_even_when_the_number_is_the_same() {
 
     // A restarted daemon counts from the start and can reach the same number
     // with other modules.
-    daemon.state.lock().modules = modules(Some("run-b")).split_off(1);
-    daemon.disconnect.notify_one();
+    daemon.replace_modules(modules(Some("run-b")).split_off(1));
+    daemon.disconnect();
     while consumer.current_epoch() == epoch {
         let _ = consumer.server_describe().await;
         tokio::task::yield_now().await;
@@ -281,7 +149,7 @@ async fn a_new_connection_confirms_the_copy_only_for_the_same_daemon_run() {
         // Without the name of the run, the same number proves nothing.
         (None, vec![whole(), narrowed(), whole()]),
     ] {
-        let (daemon, _dir, path) = Daemon::start(modules(run)).await;
+        let (daemon, _dir, path) = start(modules(run)).await;
         let list = ModuleList::default();
         let first = connect(&path).await;
         list.current(&first).await.unwrap();
@@ -290,11 +158,11 @@ async fn a_new_connection_confirms_the_copy_only_for_the_same_daemon_run() {
         assert_eq!(daemon.requests(), expected, "run: {run:?}");
     }
 
-    let (daemon, _dir, path) = Daemon::start(modules(Some("run-a"))).await;
+    let (daemon, _dir, path) = start(modules(Some("run-a"))).await;
     let list = ModuleList::default();
     let first = connect(&path).await;
     list.current(&first).await.unwrap();
-    daemon.state.lock().modules = modules(Some("run-b"));
+    daemon.replace_modules(modules(Some("run-b")));
     let second = connect(&path).await;
     list.current(&second).await.unwrap();
     assert_eq!(daemon.requests(), [whole(), narrowed(), whole()]);
@@ -310,7 +178,7 @@ async fn a_new_connection_confirms_the_copy_only_for_the_same_daemon_run() {
 
 #[tokio::test]
 async fn a_watch_answers_without_a_request_until_it_reports_a_change_or_ends() {
-    let (daemon, _dir, path) = Daemon::start(modules(None)).await;
+    let (daemon, _dir, path) = start(modules(None)).await;
     let list = Arc::new(ModuleList::default());
     let consumer = connect(&path).await;
     let generation = list.current(&consumer).await.unwrap().generation;

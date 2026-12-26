@@ -3,6 +3,9 @@
 use subc_protocol::{Frame, FrameType};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+mod list_daemon;
+pub use list_daemon::ListDaemon;
+
 /// These daemons have no bus module. Refuse `ckbus` discovery requests while
 /// preserving their correlation, leaving other route opens for the test's assertions.
 pub fn ckbus_route_refusal(request: &Frame) -> Option<Frame> {
