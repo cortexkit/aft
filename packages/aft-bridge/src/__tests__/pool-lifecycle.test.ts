@@ -179,6 +179,41 @@ describe("BridgePool lifecycle", () => {
     }
   });
 
+  test("cleanup evicts a project whose watched task has exited", async () => {
+    const pool = new BridgePool("/fake/aft", { idleTimeoutMs: 1 });
+    try {
+      const bridge = pool.getBridge("/project/watched-cleanup");
+      (bridge as unknown as { shutdown: () => Promise<void> }).shutdown = async () => {};
+      markOutstandingBackgroundTask(bridge, "bash-watched");
+      const internals = pool as unknown as {
+        bridges: Map<string, { lastUsed: number }>;
+        cleanup(): void;
+      };
+      for (const entry of internals.bridges.values()) entry.lastUsed = 0;
+      internals.cleanup();
+      expect(pool.size).toBe(1);
+
+      // The watch's notice is the only one: no bash_completed frame follows it.
+      (bridge as unknown as { processStdoutLine(line: string): void }).processStdoutLine(
+        JSON.stringify({
+          type: "bash_pattern_match",
+          task_id: "bash-watched",
+          session_id: "session-1",
+          watch_id: "exit",
+          match_text: "exited (completed, exit 0)",
+          match_offset: 0,
+          context: "",
+          once: true,
+          reason: "task_exit",
+        }),
+      );
+      internals.cleanup();
+      expect(pool.size).toBe(0);
+    } finally {
+      await pool.shutdown();
+    }
+  });
+
   test("replaceBinary keeps old bridges reachable for cleanup and shutdown", async () => {
     const pool = new BridgePool("/fake/old-aft", { idleTimeoutMs: Infinity });
     const bridge = pool.getBridge("/project/stale-bridge");
