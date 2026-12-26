@@ -112,7 +112,7 @@ fn kept_graph_exact_restore_swaps_roles_without_resolution_after_restart() {
     let view = checkout.view().unwrap();
     assert_eq!(candidates_for(&view, "alpha"), ["a.ts", "api.ts"]);
     assert!(candidates_for(&view, "beta").is_empty());
-    let prior = read_manifest(&fixture.kept_dir(&checkout)).unwrap();
+    let (prior, _) = read_manifest(&fixture.kept_dir(&checkout)).unwrap();
     assert!(prior.get(b"b.ts").is_some());
     drop(checkout);
 
@@ -253,7 +253,7 @@ fn kept_graph_exact_restore_preserves_a_gap_without_reextracting_it() {
     let fixture = Fixture::new();
     let checkout = fixture.cold_switch();
     let dir = fixture.kept_dir(&checkout);
-    let state = read_manifest(&dir).unwrap();
+    let (state, version) = read_manifest(&dir).unwrap();
     let fragments = state
         .paths()
         .iter()
@@ -264,7 +264,6 @@ fn kept_graph_exact_restore_preserves_a_gap_without_reextracting_it() {
                 .flatten()
         })
         .collect();
-    let version = content::graph_version(&state);
     let state = state
         .with_fragments_for(fragments, &version)
         .unwrap()
@@ -408,7 +407,7 @@ fn kept_graph_cannot_bypass_incremental_admission() {
     let result = checkout.refresh_callgraph().unwrap().unwrap();
     assert!(result.cold_build);
     assert_eq!(checkout.refresh_counts().precheck_fallbacks, 1);
-    let previous = read_manifest(&fixture.kept_dir(&checkout)).unwrap();
+    let (previous, _) = read_manifest(&fixture.kept_dir(&checkout)).unwrap();
     assert!(previous.get(b"b.ts").is_some());
 }
 

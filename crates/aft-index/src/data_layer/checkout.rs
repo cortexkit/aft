@@ -1719,20 +1719,13 @@ impl Checkout {
         super::refresh_probe::stage("publish");
         resume::kill_point("stage.publish");
         let started = Instant::now();
-        let per_path = state
-            .paths()
-            .iter()
-            .map(|record| {
-                std::str::from_utf8(&record.path)
-                    .ok()
-                    .and_then(|path| fragments.get(path))
-                    .map(|key| key.digest())
-            })
-            .collect();
-        let version = super::content::graph_version(&state);
-        let state = state
-            .with_fragments_for(per_path, &version)
-            .map_err(DataError::store)?;
+        let state = super::content::stamp_fragments(state, |record| {
+            std::str::from_utf8(&record.path)
+                .ok()
+                .and_then(|path| fragments.get(path))
+                .map(|key| key.digest())
+        })
+        .map_err(DataError::store)?;
         let written = session
             .write_checkout_state(self.checkout, &state)
             .map_err(DataError::store)?;
@@ -2271,28 +2264,19 @@ impl Checkout {
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "state");
         let segment = session.finish_segment(pending).map_err(DataError::store)?;
-        let per_path = inputs
-            .state
-            .paths()
-            .iter()
-            .map(|record| {
-                let path = std::str::from_utf8(&record.path).ok();
-                if let Some(key) = path.and_then(|path| fragments.get(path)) {
-                    return Some(key.digest());
-                }
-                stored_fragments
-                    .get(record.path.as_slice())
-                    .filter(|(stored, _)| {
-                        stored.content == record.content && stored.language == record.language
-                    })
-                    .map(|(_, fragment)| *fragment)
-            })
-            .collect();
-        let state = inputs
-            .state
-            .clone()
-            .with_fragments_for(per_path, &super::content::graph_version(&inputs.state))
-            .map_err(DataError::store)?;
+        let state = super::content::stamp_fragments(inputs.state.clone(), |record| {
+            let path = std::str::from_utf8(&record.path).ok();
+            if let Some(key) = path.and_then(|path| fragments.get(path)) {
+                return Some(key.digest());
+            }
+            stored_fragments
+                .get(record.path.as_slice())
+                .filter(|(stored, _)| {
+                    stored.content == record.content && stored.language == record.language
+                })
+                .map(|(_, fragment)| *fragment)
+        })
+        .map_err(DataError::store)?;
         let written = session
             .write_checkout_state(self.checkout, &state)
             .map_err(DataError::store)?;
@@ -2675,11 +2659,7 @@ impl Checkout {
         published: &Arc<Published>,
         timings: &mut Vec<(&'static str, f64)>,
     ) -> Result<GraphEngine, DataError> {
-        if !published
-            .state
-            .has_fragments_for(&super::content::graph_version(&published.state))
-            || !published.graph_built
-        {
+        if published.graph_version.is_none() || !published.graph_built {
             return Err(DataError::Damaged(
                 "the call graph was not built by this extractor".to_string(),
             ));
@@ -2720,7 +2700,10 @@ impl Checkout {
         // that fail their checks) is treated as never published: the
         // checkout is built again. One a newer build wrote fails with its
         // refusal instead, and nothing is built over it.
-        let state = match snapshot.checkout_state(self.checkout) {
+        let mut dependencies = super::content::GraphDependencies::default();
+        let state = match snapshot
+            .checkout_state_with_paths(self.checkout, |path| dependencies.observe(path))
+        {
             Ok(Some(state)) => state,
             Ok(None) => return Ok(None),
             Err(error) if error.is_unusable_file() => {
@@ -2743,6 +2726,7 @@ impl Checkout {
         let published = Published::open(
             self.root.clone(),
             identity,
+            dependencies.validate(&state),
             state,
             segments,
             snapshot,
@@ -2810,6 +2794,8 @@ struct Published {
     texts: Vec<(usize, TextSections)>,
     membership: TextMembership,
     graph: Arc<StoredSlices>,
+    /// The graph's producer, checked against the paths before opening its records.
+    graph_version: Option<String>,
     /// Whether the call graph was built: a checkout's first publication
     /// can hold its text index alone.
     graph_built: bool,
@@ -2905,6 +2891,7 @@ impl Published {
     fn open(
         root: PathBuf,
         identity: String,
+        graph_version: Option<String>,
         state: CheckoutState,
         segments: Vec<Arc<Segment>>,
         snapshot: Snapshot,
@@ -2927,19 +2914,17 @@ impl Published {
         let text = TextLocator::build(&texts).map_err(DataError::store)?;
         let membership = TextMembership::build(&state, &text);
         drop(texts);
-        // Validate the graph's producer before pairing any state fragment
-        // with a current record. Another checkout in the shared family can
-        // supply current records while this publication names old fragments.
+        // Another checkout can supply current records while this publication
+        // names old fragments. Only pair them if the producer was validated.
+        let graph_built = graph_version.is_some();
         let mut files = Vec::new();
         let mut unparsed = BTreeSet::new();
-        let graph_built = state.has_fragments_for(&super::content::graph_version(&state));
         for (index, record) in state.paths().iter().enumerate() {
             if !graph_built {
                 break;
             }
             let Some(fragment) = state.fragment(index) else {
-                if graph_built
-                    && is_unparsed(record)
+                if is_unparsed(record)
                     && !state.skipped_parses().contains_key(record.path.as_slice())
                 {
                     unparsed.insert(record.path.to_vec());
@@ -2987,6 +2972,7 @@ impl Published {
             texts: sections,
             membership,
             graph: Arc::new(graph),
+            graph_version,
             graph_built,
             unparsed,
             dead_code: DeadCodeMemo::new(memory_epoch),
@@ -5871,6 +5857,75 @@ pub fn other() { callee(); }
         let view = checkout.view().unwrap();
         let outline = view.outline_symbols(b"item.swift").unwrap().unwrap();
         assert!(outline.symbols.iter().any(|symbol| symbol.name == "init"));
+    }
+
+    #[test]
+    fn graph_version_shares_delta_path_walks_and_tracks_language_changes() {
+        use super::super::content::{base_graph_version, GRAPH_PATH_VISITS};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        for i in 0..256 {
+            write(
+                root.path(),
+                &format!("file{i}.rs"),
+                &format!("fn f{i}() {{}}\n"),
+            );
+        }
+        let checkout = Checkout::bind(
+            Arc::new(DataLayer::new(8 << 20, 2)),
+            store.path(),
+            family(),
+            root.path(),
+        )
+        .unwrap();
+        checkout.build().unwrap();
+
+        let publish = |paths: &[&str], count, version: &str| {
+            checkout
+                .record_paths(
+                    &paths
+                        .iter()
+                        .map(|p| p.as_bytes().to_vec())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            checkout.refresh_callgraph().unwrap();
+            GRAPH_PATH_VISITS.set(0);
+            checkout
+                .publish_changes()
+                .unwrap()
+                .expect("published delta");
+            let view = checkout.view().unwrap();
+            assert_eq!(view.state().paths().len(), count);
+            assert_eq!(view.published.graph_version.as_deref(), Some(version));
+            assert!(view.state().has_fragments_for(version));
+            assert_eq!(
+                GRAPH_PATH_VISITS.get(),
+                2 * count,
+                "one observation per path in the fragment and decode walks"
+            );
+
+            GRAPH_PATH_VISITS.set(0);
+            checkout
+                .start_engine_timed(&view.published, &mut Vec::new())
+                .unwrap();
+            assert_eq!(
+                GRAPH_PATH_VISITS.get(),
+                0,
+                "engine start uses the validated publication"
+            );
+        };
+        let rust_only = base_graph_version();
+        let mixed = format!("{rust_only}+swift@outline-v1");
+        write(root.path(), "file0.rs", "fn first_edit() {}\n");
+        publish(&["file0.rs"], 256, &rust_only);
+        write(root.path(), "item.swift", "struct Item { init() {} }\n");
+        publish(&["item.swift"], 257, &mixed);
+        write(root.path(), "file0.rs", "fn second_edit() {}\n");
+        publish(&["file0.rs"], 257, &mixed);
+        std::fs::rename(root.path().join("item.swift"), root.path().join("item.txt")).unwrap();
+        publish(&["item.swift", "item.txt"], 257, &rust_only);
     }
 
     /// A call graph stored in an earlier form is built again once, from the

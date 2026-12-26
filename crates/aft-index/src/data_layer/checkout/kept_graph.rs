@@ -150,7 +150,7 @@ fn write_manifest(dir: &Path, state: &CheckoutState, graph_len: u64) -> io::Resu
     fs::rename(temporary, dir.join(MANIFEST))
 }
 
-fn read_manifest(dir: &Path) -> io::Result<CheckoutState> {
+fn read_manifest(dir: &Path) -> io::Result<(CheckoutState, String)> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid kept call graph");
     let mut file = File::open(dir.join(MANIFEST))?;
     fn field<const N: usize>(file: &mut File) -> io::Result<[u8; N]> {
@@ -173,11 +173,11 @@ fn read_manifest(dir: &Path) -> io::Result<CheckoutState> {
     if compressed.read(&mut [0; 1])? != 0 || Digest128::of(&raw) != digest {
         return Err(invalid());
     }
-    let state = CheckoutState::decode_payload(&raw).map_err(|_| invalid())?;
-    if !state.has_fragments_for(&content::graph_version(&state)) {
-        return Err(invalid());
-    }
-    Ok(state)
+    let mut dependencies = content::GraphDependencies::default();
+    let state = CheckoutState::decode_payload_with_paths(&raw, |path| dependencies.observe(path))
+        .map_err(|_| invalid())?;
+    let version = dependencies.validate(&state).ok_or_else(invalid)?;
+    Ok((state, version))
 }
 
 fn keep_root(family: &Family) -> PathBuf {
@@ -377,7 +377,7 @@ impl Checkout {
         let Ok(Some(slot)) = Slot::lock(&parent, &name) else {
             return Ok(Restore::Skipped);
         };
-        let kept = match read_manifest(&slot.dir) {
+        let (kept, graph_version) = match read_manifest(&slot.dir) {
             Ok(kept) => kept,
             Err(_) => {
                 let _ = slot.remove();
@@ -455,6 +455,7 @@ impl Checkout {
             let base = Arc::new(Published::open(
                 self.root.clone(),
                 served.identity.clone(),
+                Some(graph_version),
                 kept,
                 vec![segment],
                 snapshot,
@@ -523,34 +524,24 @@ impl Checkout {
                 None => (state.as_ref(), BTreeMap::new()),
             };
             let delta = writer.finish_segment(delta).map_err(DataError::store)?;
-            let per_path = state
-                .paths()
-                .iter()
-                .map(|record| {
-                    std::str::from_utf8(&record.path)
-                        .ok()
-                        .and_then(|path| fragments.get(path))
-                        .map(|key| key.digest())
-                        .or_else(|| {
-                            base.state.position(&record.path).and_then(|old| {
-                                let before = &base.state.paths()[old];
-                                let removed = engine.as_ref().is_some_and(|engine| {
-                                    std::str::from_utf8(&record.path)
-                                        .is_ok_and(|path| engine.refreshed.removed.contains(path))
-                                });
-                                (!removed
-                                    && before.content == record.content
-                                    && before.language == record.language)
-                                    .then(|| base.state.fragment(old))
-                                    .flatten()
-                            })
-                        })
-                })
-                .collect();
-            let state = state
-                .clone()
-                .with_fragments_for(per_path, &content::graph_version(state))
-                .map_err(DataError::store)?;
+            let state = content::stamp_fragments(state.clone(), |record| {
+                let path = std::str::from_utf8(&record.path).ok();
+                path.and_then(|path| fragments.get(path))
+                    .map(|key| key.digest())
+                    .or_else(|| {
+                        let old = base.state.position(&record.path)?;
+                        let before = &base.state.paths()[old];
+                        let removed = engine.as_ref().is_some_and(|engine| {
+                            path.is_some_and(|path| engine.refreshed.removed.contains(path))
+                        });
+                        (!removed
+                            && before.content == record.content
+                            && before.language == record.language)
+                            .then(|| base.state.fragment(old))
+                            .flatten()
+                    })
+            })
+            .map_err(DataError::store)?;
             let installed = writer
                 .write_checkout_state(self.checkout, &state)
                 .map_err(DataError::store)?;

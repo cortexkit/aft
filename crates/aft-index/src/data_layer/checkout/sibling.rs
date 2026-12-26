@@ -39,6 +39,7 @@ const TRIES: usize = 4;
 struct Sibling {
     published_as: StateRef,
     state: CheckoutState,
+    graph_version: String,
     /// How many paths differ from it.
     differing: usize,
 }
@@ -132,39 +133,38 @@ impl BuildCourse {
 fn siblings(
     snapshot: &Snapshot,
     own: CheckoutId,
-) -> impl Iterator<Item = Result<(StateRef, CheckoutState), DataError>> + '_ {
+) -> impl Iterator<Item = Result<(StateRef, CheckoutState, String), DataError>> + '_ {
     snapshot
         .manifest()
         .checkouts()
         .iter()
         .filter(move |state_ref| state_ref.checkout != own)
-        .filter_map(
-            |state_ref| match snapshot.checkout_state(state_ref.checkout) {
-                Ok(Some(state))
-                    if state
-                        .has_fragments_for(&crate::data_layer::content::graph_version(&state))
-                        && !state.root().is_some_and(folder_is_gone) =>
-                {
-                    Some(Ok((*state_ref, state)))
-                }
+        .filter_map(|state_ref| {
+            let mut dependencies = crate::data_layer::content::GraphDependencies::default();
+            match snapshot
+                .checkout_state_with_paths(state_ref.checkout, |path| dependencies.observe(path))
+            {
+                Ok(Some(state)) if !state.root().is_some_and(folder_is_gone) => dependencies
+                    .validate(&state)
+                    .map(|version| Ok((*state_ref, state, version))),
                 Ok(_) => None,
                 // One this build cannot read is no place to start from.
                 Err(error) if error.is_unusable_file() => None,
                 Err(error) => Some(Err(DataError::store(error))),
-            },
-        )
+            }
+        })
 }
 
 /// The one of `siblings` that differs least from `now`, among those that
 /// differ in at most `most` paths.
 fn closest(
-    siblings: impl Iterator<Item = Result<(StateRef, CheckoutState), DataError>>,
+    siblings: impl Iterator<Item = Result<(StateRef, CheckoutState, String), DataError>>,
     now: &CheckoutState,
     most: usize,
 ) -> Result<Option<Sibling>, DataError> {
     let mut found: Option<Sibling> = None;
     for sibling in siblings {
-        let (published_as, state) = sibling?;
+        let (published_as, state, graph_version) = sibling?;
         let limit = found
             .as_ref()
             .map_or(most.saturating_add(1), |found| found.differing);
@@ -173,6 +173,7 @@ fn closest(
             found = Some(Sibling {
                 published_as,
                 state,
+                graph_version,
                 differing,
             });
         }
@@ -506,7 +507,7 @@ impl Checkout {
             .with_root_of(now)
             .with_skipped_parses(gaps)
             .map_err(DataError::store)?
-            .with_fragments_for(fragments, &crate::data_layer::content::graph_version(state))
+            .with_fragments_for(fragments, &sibling.graph_version)
             .map_err(DataError::store)?;
 
         #[cfg(test)]
