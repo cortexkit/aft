@@ -8,6 +8,10 @@ pub const OUTPUT_WITHHELD_NOTICE: &str =
     "Output withheld: it could contain an approved secret that AFT can't mask safely here.";
 pub(crate) const COMPUTER_REMOVED: &str = "This computer isn't in the person's CortexKit account any more, so saved keys given for all their computers can't be used here.";
 
+/// The vault takes a limited number of open questions, for each chat and in all.
+/// Its refusal doesn't say which limit was reached.
+const TOO_MANY_OPEN: &str = "Too many questions about saved keys and logins are still open, so nothing was sent. Ask the person to answer or decline them, then try again.";
+
 /// The program whose approval or caller check was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Program {
@@ -135,6 +139,9 @@ pub enum NothingGiven {
     ApprovalRanOut,
     /// AFT is stopping or lost the approval service after the person's yes.
     RouteLost,
+    /// AFT is stopping or lost the approval service before an answer to a card
+    /// that stays open, because the vault still has its request.
+    WaitInterrupted,
     /// The vault couldn't be reached for the approved request.
     VaultSilent,
     /// The vault answered the approved request without giving the secret.
@@ -144,6 +151,8 @@ pub enum NothingGiven {
     VaultUnreadable,
     /// The vault needs a yes, but couldn't save the card that asks for it.
     VaultSavedNoCard,
+    /// So many of the vault's questions wait for the person that it asks no more.
+    TooManyOpen,
     VaultHasNone,
     VaultHasSeveral,
     KeyFileLocked,
@@ -177,6 +186,8 @@ impl NothingGiven {
             Self::ApprovalNotSaved => ("secret_approval_not_saved", "AFT could not save the approval, so nothing was sent; run the command again."),
             Self::ApprovalRanOut => ("secret_approval_ran_out", "The approval ran out before it was used, so nothing was sent; run the command again."),
             Self::RouteLost => ("secret_route_lost", "AFT stopped or lost its connection after the approval, so nothing was sent; run the command again."),
+            Self::WaitInterrupted => ("secret_wait_interrupted", "AFT stopped or lost its connection before an answer, so nothing was sent. The approval card stays open; run the command again."),
+            Self::TooManyOpen => ("secret_too_many_open", TOO_MANY_OPEN),
             Self::VaultSilent => ("secret_vault_silent", "The vault did not answer after the approval, so nothing was sent; try again later."),
             Self::VaultRefused => ("secret_vault_refused", "The vault did not give the approved secret, so nothing was sent."),
             Self::VaultRefusedUnasked => ("secret_vault_refused", "The vault refused this request, so nothing was sent."),
@@ -315,6 +326,9 @@ pub enum SudoRefusal {
     ApprovalExpired {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_answer: bool,
+        /// How long the card was open, if that wasn't ten minutes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minutes: Option<u64>,
     },
     #[serde(rename = "secret_approval_unavailable")]
     ApprovalUnavailable,
@@ -353,7 +367,10 @@ impl SudoRefusal {
             Refusal::SudoRequiresTerminal => Self::RequiresTerminal,
             Refusal::SudoNonPasswordPrompt => Self::NonPasswordPrompt,
             Refusal::SecretDeclined { .. } => Self::NotApproved { declined: true },
-            Refusal::SecretApprovalExpired { .. } => Self::ApprovalExpired { no_answer: true },
+            Refusal::SecretApprovalExpired { minutes, .. } => Self::ApprovalExpired {
+                no_answer: true,
+                minutes: (minutes != 10).then_some(minutes),
+            },
             Refusal::NothingGiven { reason, .. } => Self::NotDelivered {
                 reason: Some(reason),
             },
@@ -379,12 +396,17 @@ impl SudoRefusal {
             // Older versions also stored this when nobody had declined: the
             // vault gave nothing for an approved command.
             Self::NotApproved { declined: false } => nothing(NothingGiven::VaultRefused),
-            Self::ApprovalExpired { no_answer: true } => Refusal::SecretApprovalExpired {
+            Self::ApprovalExpired {
+                no_answer: true,
+                minutes,
+            } => Refusal::SecretApprovalExpired {
                 program: Program::Sudo,
-                minutes: 10,
+                minutes: minutes.unwrap_or(10),
             },
             // Older versions stored this when a yes ran out before its use.
-            Self::ApprovalExpired { no_answer: false } => nothing(NothingGiven::ApprovalRanOut),
+            Self::ApprovalExpired {
+                no_answer: false, ..
+            } => nothing(NothingGiven::ApprovalRanOut),
             Self::ApprovalUnavailable => Refusal::SecretApprovalUnavailable,
             Self::ComputerRemoved => Refusal::SecretComputerRemoved,
             Self::CardLost => Refusal::SecretCardLost,
@@ -413,7 +435,7 @@ impl Refusal<'_> {
     fn entry(&self) -> (&'static str, &'static str) {
         match self {
             Self::SecretDeclined { .. } => ("secret_not_approved", "The user declined the {program} request; nothing was sent."),
-            Self::SecretApprovalExpired { .. } => ("secret_approval_expired", "No answer to the {program} request within {minutes} minutes; nothing was sent."),
+            Self::SecretApprovalExpired { .. } => ("secret_approval_expired", "No answer to the {program} request within {time}; nothing was sent."),
             Self::NothingGiven { reason, .. } => reason.entry(),
             Self::SecretApprovalUnavailable => ("secret_approval_unavailable", "The approval service is not reachable, so nothing was sent; try again later."),
             Self::SecretComputerRemoved => ("not_found", COMPUTER_REMOVED),
@@ -483,13 +505,14 @@ impl Refusal<'_> {
                 template.replace("{program}", program.as_str())
             }
             Self::SecretApprovalExpired { program, minutes } => {
-                template.replace("{program}", program.as_str()).replace(
-                    "{minutes} minutes",
-                    &match minutes {
-                        1 => "1 minute".to_owned(),
-                        _ => format!("{minutes} minutes"),
-                    },
-                )
+                let (count, unit) = match minutes {
+                    0..60 => (*minutes, "minute"),
+                    _ => ((minutes + 30) / 60, "hour"),
+                };
+                let plural = if count == 1 { "" } else { "s" };
+                template
+                    .replace("{program}", program.as_str())
+                    .replace("{time}", &format!("{count} {unit}{plural}"))
             }
             Self::SecretRequestInvalid { reason } => template.replace("{reason}", reason.as_str()),
             Self::SshHostUnknown { host: Some(host) } => template.replace("{host}", host),
@@ -1028,6 +1051,43 @@ mod tests {
             assert_eq!(read(stored).render(), line);
         }
     }
+
+    #[test]
+    fn a_long_card_counts_its_hours_and_a_stored_sudo_result_keeps_them() {
+        for (minutes, time) in [
+            (1, "1 minute"),
+            (10, "10 minutes"),
+            (59, "59 minutes"),
+            (60, "1 hour"),
+            (1_439, "24 hours"),
+            (1_440, "24 hours"),
+        ] {
+            let refusal = Refusal::SecretApprovalExpired {
+                program: Program::Sudo,
+                minutes,
+            };
+            let text =
+                format!("No answer to the sudo request within {time}; the command did not run.");
+            assert_eq!(refusal.render(), text);
+            let stored = serde_json::to_string(&SudoRefusal::from_refusal(refusal)).unwrap();
+            assert_eq!(stored.contains("minutes"), minutes != 10, "{stored}");
+            let read: SudoRefusal = serde_json::from_str(&stored).unwrap();
+            assert_eq!(read.render(), text);
+        }
+    }
+
+    golden!(
+        too_many_open_ssh,
+        Refusal::nothing(Program::Ssh, NothingGiven::TooManyOpen),
+        "secret_too_many_open",
+        "Too many questions about saved keys and logins are still open, so nothing was sent. Ask the person to answer or decline them, then try again."
+    );
+    golden!(
+        wait_interrupted_sudo,
+        Refusal::nothing(Program::Sudo, NothingGiven::WaitInterrupted),
+        "secret_wait_interrupted",
+        "AFT stopped or lost its connection before an answer, so the command did not run. The approval card stays open; run the command again."
+    );
 
     #[test]
     fn program_names_are_closed() {

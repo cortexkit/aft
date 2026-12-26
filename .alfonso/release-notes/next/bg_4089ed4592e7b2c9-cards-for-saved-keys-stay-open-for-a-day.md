@@ -1,0 +1,2 @@
+- **Cards for saved keys and logins stay open for up to a day**, once your vault supports it. After a late yes, the Fonso can run the command again.
+- When too many questions about saved keys and logins are open, the Fonso says so and asks you to answer or decline them.

@@ -6,13 +6,26 @@
 //! waits for the card again takes this back.
 
 use super::{
-    locked_cards, scope_inventory_changed, CancellationReason, CardKey, ConsentOutcome,
-    SecretConsentRequest, SecretConsentTransport, SharedCard,
+    join, locked_cards, scope_inventory_changed, CancellationReason, CardKey, ConsentOutcome,
+    SecretConsentRequest, SecretConsentTransport, SharedCard, Waiter,
 };
 use crate::secret::SecretScope;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
+
+/// Counts as a command that waits for a card, for a caller that reads the answer
+/// itself. When it goes, the card stays open like that of any other command that
+/// ended: a late answer goes to the chat, and the end of the chat withdraws it.
+pub struct CardHold(#[allow(dead_code)] Waiter);
+
+impl CardHold {
+    /// `None` if AFT has no connection to the approval service. The card is open
+    /// then too, but nobody learns of a late answer.
+    pub fn new(request: SecretConsentRequest) -> Option<Self> {
+        join(request).ok().map(Self)
+    }
+}
 
 /// What came of telling the approval service that nobody waits for a card.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,9 +129,15 @@ impl Turn {
         if let Some(runtime) = runtime {
             runtime.spawn(async move {
                 let mut turn = self;
-                turn.comes = turn.card.tell_approval_service().await;
+                turn.comes = turn.card.tell_approval_service(false).await;
             });
         }
+    }
+
+    /// Tell the approval service that nobody waits, although commands may still
+    /// do so: AFT lets go of the card, so they won't get its answer.
+    pub(super) async fn tell_that_all_left(mut self) {
+        self.comes = self.card.tell_approval_service(true).await;
     }
 }
 
@@ -138,14 +157,14 @@ impl Drop for Turn {
 
 impl SharedCard {
     /// Make the approval service's knowledge match the commands that wait now.
-    /// Returns whether a notice will come.
-    async fn tell_approval_service(&self) -> bool {
+    /// `all_left` counts them as gone. Returns whether a notice will come.
+    async fn tell_approval_service(&self, all_left: bool) -> bool {
         let late = &self.late;
         let mut told = late.told.lock().await;
         if !self.is_pending() {
             return false;
         }
-        if self.waiters.load(Ordering::Acquire) != 0 {
+        if !all_left && self.waiters.load(Ordering::Acquire) != 0 {
             if *told != Told::SomeoneWaits {
                 late.transport
                     .clone()
@@ -224,15 +243,16 @@ impl OpenCard {
             // The person can allow the card in the same moment in which the
             // command ends. The request wasn't sent then either, and the right
             // step is the same: run the command again.
-            None | Some(ConsentOutcome::Answered | ConsentOutcome::AnsweredOnce) => {
-                match card.cancel.reason().filter(|_| outcome.is_none()) {
-                    Some(CancellationReason::Expired) => CardNow::Expired,
-                    Some(CancellationReason::Cancelled) => CardNow::Gone,
-                    None => CardNow::Open {
-                        notice: card.late.notice().1 == Notice::Comes,
-                    },
-                }
-            }
+            None
+            | Some(
+                ConsentOutcome::Pending | ConsentOutcome::Answered | ConsentOutcome::AnsweredOnce,
+            ) => match card.cancel.reason().filter(|_| outcome.is_none()) {
+                Some(CancellationReason::Expired) => CardNow::Expired,
+                Some(CancellationReason::Cancelled) => CardNow::Gone,
+                None => CardNow::Open {
+                    notice: card.late.notice().1 == Notice::Comes,
+                },
+            },
             Some(ConsentOutcome::Declined) => CardNow::Declined,
             Some(ConsentOutcome::Expired) => CardNow::Expired,
             Some(_) => CardNow::Gone,

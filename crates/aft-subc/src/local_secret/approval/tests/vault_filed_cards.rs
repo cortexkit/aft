@@ -4,7 +4,7 @@ use super::*;
 
 const WAITING: Duration = Duration::from_secs(5);
 
-fn deposit(f: &Fixture) {
+pub(super) fn deposit(f: &Fixture) {
     deposit_sudo(f);
     f.vault
         .deposit(Record::Ssh {
@@ -34,7 +34,7 @@ fn waiting_fixture() -> Fixture {
 }
 
 /// Run one operation up to and including the delivery of its material.
-async fn deliver(f: &Fixture, program: Program) -> Result<Vec<u8>> {
+pub(super) async fn deliver(f: &Fixture, program: Program) -> Result<Vec<u8>> {
     match program {
         Program::Sudo => {
             let mut approved = f.broker.sudo(sudo()).await?;
@@ -346,7 +346,10 @@ async fn stopping_ssh_or_sudo_stops_the_asking_and_withdraws_no_card() {
                 "revoked" => {
                     assert_eq!(result.unwrap().err(), Some(ended(program)));
                 }
-                "lost" => assert_eq!(result.unwrap().err(), Some(Refusal::SecretCardLost)),
+                "lost" => assert_eq!(
+                    result.unwrap().err(),
+                    Some(nothing(program, NothingGiven::WaitInterrupted))
+                ),
                 _ => assert!(result.is_err(), "the caller went away"),
             }
             let asks = vault.asks.load(Ordering::SeqCst);
@@ -359,9 +362,10 @@ async fn stopping_ssh_or_sudo_stops_the_asking_and_withdraws_no_card() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn ssh_and_sudo_stop_waiting_for_the_vaults_card_after_ten_minutes() {
+async fn ssh_and_sudo_wait_ten_minutes_for_a_card_whose_end_the_vault_does_not_name() {
     for program in [Program::Ssh, Program::Sudo] {
         let f = waiting_fixture();
+        f.vault.names_no_end();
         let clock = Arc::new(AtomicI64::new(10_000));
         TEST_CLOCK
             .scope(clock.clone(), async {
@@ -373,6 +377,37 @@ async fn ssh_and_sudo_stop_waiting_for_the_vaults_card_after_ten_minutes() {
             })
             .await;
         assert_no_card_of_aft(&f);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ssh_and_sudo_wait_for_the_vaults_card_until_its_own_end_after_a_day_at_most() {
+    const HOUR: i64 = 3_600_000;
+    for program in [Program::Ssh, Program::Sudo] {
+        for (lifetime, hours) in [(3 * HOUR, 3), (72 * HOUR, 24)] {
+            let f = waiting_fixture();
+            f.vault.card_lifetime(lifetime as u64);
+            let start = now_ms();
+            let clock = Arc::new(AtomicI64::new(start));
+            TEST_CLOCK
+                .scope(clock.clone(), async {
+                    let asking = deliver(&f, program);
+                    tokio::pin!(asking);
+                    // The clock jumps, so every step leaves room for an ask.
+                    for passed in [0, 11 * 60_000, hours * HOUR - 60_000] {
+                        clock.store(start + passed, Ordering::SeqCst);
+                        assert!(
+                            tokio::time::timeout(WAITING, &mut asking).await.is_err(),
+                            "{program:?} still waits after {passed} ms"
+                        );
+                    }
+                    // The card began a moment after `start`, on the real clock.
+                    clock.store(start + hours * HOUR + 60_000, Ordering::SeqCst);
+                    assert_eq!(asking.await.err(), Some(expired(program, hours * HOUR)));
+                })
+                .await;
+            assert_no_card_of_aft(&f);
+        }
     }
 }
 

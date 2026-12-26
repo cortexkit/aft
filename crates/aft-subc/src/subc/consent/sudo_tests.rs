@@ -451,16 +451,27 @@ async fn a_vault_card_waits_the_same_way_and_the_command_gets_the_stored_passwor
     assert!(reply.success, "{reply:?}");
     assert_eq!(f.starts(), started_once());
 
-    // Withdrawing a vault card leaves no grant behind for the next command.
+    // The card of a call that ended first stays open. A late yes takes no
+    // password and starts nothing by itself: it counts for the next identical
+    // command, once.
     let mut call = f.ask().await;
     assert!(f
         .metrics
         .held_bash_calls
         .request_cancel(call.route, call.corr));
     call.ended_silently().await;
-    f.person.wait_withdrawn().await;
-    assert!(!f.person.approve());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!f.person.state(|card| card.withdrawn));
+    assert!(f.person.approve());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!f.person.state(|card| card.taken));
     assert_eq!(f.starts(), started_once());
+    assert_eq!(unused_approvals(&f.identity.session), 0);
+    let cards = f.person.filed_count();
+    let reply = f.submit(Fixture::arguments()).reply().await;
+    assert!(reply.success, "{reply:?}");
+    assert_eq!(f.starts().len(), 2);
+    assert_eq!(f.person.filed_count(), cards, "the late yes was enough");
 }
 
 #[tokio::test]

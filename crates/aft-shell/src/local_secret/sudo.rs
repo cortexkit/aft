@@ -983,7 +983,7 @@ mod execution {
                         continue;
                     }
                     // A code/PIN prompt cannot be answered. Thirty seconds is
-                    // deliberately shorter than the ten-minute card lifetime,
+                    // deliberately shorter than the ten minutes of an approval for sudo,
                     // avoiding an unattended authentication conversation.
                     if !prompted && safe && started.elapsed() >= Duration::from_secs(30) {
                         failure = Some(Refusal::SudoNonPasswordPrompt);

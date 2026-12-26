@@ -428,6 +428,22 @@ async fn prepare_and_send(
         }
         let answer = match answer {
             Ok(answer) => answer,
+            Err(crate::secret::requests::UseError::StillOpen { .. }) => {
+                unsettled.labels.push(label.clone());
+                unsettled.refused = Some(label.clone());
+                let metadata = unsettled
+                    .approvals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                return Ok(not_approved(
+                    label,
+                    &authority.host,
+                    state,
+                    Reason::ApprovalPendingAtDeadline,
+                    "pending_at_deadline",
+                    metadata.get(label),
+                ));
+            }
             Err(
                 reason @ (crate::secret::requests::UseError::Declined
                 | crate::secret::requests::UseError::Expired
@@ -532,6 +548,11 @@ async fn prepare_and_send(
                 state.key_released(label, &authority.host);
                 rules.push(rule);
                 materials.push(Some(material));
+            }
+            crate::secret::UseAnswer::Failed(fault) if fault.too_many_open() => {
+                let mut refusal = Refusal::for_label(Reason::TooManyOpen, label);
+                refusal.unfilled = vec![(label.clone(), Cause::TooManyOpen)];
+                return Err(refusal);
             }
             crate::secret::UseAnswer::Failed(fault) => {
                 return Err(Refusal::vault_unavailable(label, fault.code()))

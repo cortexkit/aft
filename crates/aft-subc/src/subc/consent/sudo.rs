@@ -125,8 +125,10 @@ async fn answer(call: &HeldCall, plan: SudoPlan, route_hold: &RouteHold) -> Answ
         return Answer::Refused(Refusal::SecretApprovalUnavailable);
     };
     let identity = call.identity.clone();
-    // Every early return below drops this wait, which withdraws the card and
-    // wipes a password that arrived meanwhile.
+    // Every early return below drops this wait, which wipes a password that
+    // arrived meanwhile and withdraws the card. Only a card with the vault's
+    // statement stays open: a late yes counts for the next identical command,
+    // and the vault keeps the password until that command asks for it.
     let mut waiting = sudo::wait_for_person(async move {
         let (broker, request) = {
             let _identity = super::super::secret_consent::SecretIdentityGuard::install(identity);
@@ -162,8 +164,8 @@ async fn answer(call: &HeldCall, plan: SudoPlan, route_hold: &RouteHold) -> Answ
     }
 }
 
-/// The card goes away with the call for every kind of stop. A dropped
-/// connection or a restart can't keep it for a retry as other cards do,
+/// A card for a typed password goes away with the call for every kind of stop. A
+/// dropped connection or a restart can't keep it for a retry as other cards do,
 /// because the key that opens the password exists only in this wait.
 fn stopped(stop: Stop) -> Answer {
     match stop {

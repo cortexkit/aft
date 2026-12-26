@@ -806,6 +806,8 @@ pub mod fake {
         pending: Vec<Pending>,
         next_id: u64,
         files_cards: Option<bool>,
+        card_lifetime_ms: Option<u64>,
+        names_no_end: bool,
         next_reply: Option<Value>,
     }
 
@@ -855,6 +857,16 @@ pub mod fake {
         /// save a card leaves out the card's id and expiry.
         pub fn files_cards(&self, saves_them: bool) {
             self.0.lock().unwrap().files_cards = Some(saves_them);
+        }
+
+        /// How long the next cards stay open. Without it they do for a minute.
+        pub fn card_lifetime(&self, ms: u64) {
+            self.0.lock().unwrap().card_lifetime_ms = Some(ms);
+        }
+
+        /// Leave the end out of the cards that this vault files itself.
+        pub fn names_no_end(&self) {
+            self.0.lock().unwrap().names_no_end = true;
         }
 
         /// The ids of the requests that wait for a person.
@@ -922,9 +934,12 @@ pub mod fake {
                 return reply;
             }
             let files_cards = state.files_cards;
+            let names_no_end = state.names_no_end;
             let approval_reply = |approval: &ApprovalRequest| match files_cards {
                 None => approval_reply(approval),
                 Some(false) => json!({"result":{"status":"approval_required"}}),
+                Some(true) if names_no_end => json!({"result":{"status":"approval_required",
+                    "request_id":approval.request_id}}),
                 Some(true) => json!({"result":{"status":"approval_required",
                     "request_id":approval.request_id, "expires_at_ms":approval.expires_at_ms}}),
             };
@@ -999,7 +1014,7 @@ pub mod fake {
             }
             state.next_id += 1;
             let request_id = format!("{:026}", state.next_id);
-            let expires_at_ms = now_ms() + 60_000;
+            let expires_at_ms = now_ms() + state.card_lifetime_ms.unwrap_or(60_000);
             let mut statement = match &request.0 {
                 Params::Sudo(p) => serde_json::to_value(&p.target).unwrap(),
                 _ => request.to_params(),

@@ -105,12 +105,13 @@ impl CardEnd {
                 NothingGiven::AnswerNotDeleted => Self::AnswerNotReleased,
                 NothingGiven::ApprovalNotSaved => Self::StorageFailed,
                 NothingGiven::ApprovalRanOut => Self::ApprovalRanOut,
-                NothingGiven::RouteLost => Self::RouteClosed,
+                NothingGiven::RouteLost | NothingGiven::WaitInterrupted => Self::RouteClosed,
                 NothingGiven::VaultSilent => Self::VaultUnreachable,
                 NothingGiven::VaultRefused
                 | NothingGiven::VaultRefusedUnasked
                 | NothingGiven::VaultUnreadable
                 | NothingGiven::VaultSavedNoCard
+                | NothingGiven::TooManyOpen
                 | NothingGiven::VaultHasNone
                 | NothingGiven::VaultHasSeveral => Self::VaultRefused,
                 NothingGiven::KeyFileLocked

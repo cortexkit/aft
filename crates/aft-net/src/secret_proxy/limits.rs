@@ -64,7 +64,7 @@ impl<T> IdleIo<T> {
         self
     }
     fn expired(&mut self, cx: &mut Context<'_>) -> bool {
-        // A held approval has its own ten-minute deadline. Quiet sockets must
+        // A request that waits for a person has a deadline of its own. Quiet sockets must
         // remain usable long enough to return the card's result to the client.
         if let Some(activity) = &self.approval_waits {
             let (waiting, last_activity) = activity.snapshot();
