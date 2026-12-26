@@ -585,7 +585,7 @@ struct PolicySlot {
 struct PolicyKey {
     policy: crate::access_policy::AccessPolicy,
     route: crate::access_policy::AskRoute,
-    scope: Option<crate::db::access_grants::ScopeKey>,
+    scope: Option<crate::access_policy::CallScope>,
     unrestored: Vec<super::launch_grants::UnrestoredGrant>,
     session: String,
     force_restrict: bool,

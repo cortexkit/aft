@@ -158,6 +158,8 @@ fn a_parent_without_its_role_row_gets_nothing_from_allow() {
 /// counts there for main agents only, as for the paths the call names.
 #[test]
 fn the_record_of_a_workers_call_does_not_open_what_only_heads_may() {
+    use aft_base::call_places::CallPlaces;
+
     let (dir, ctx, head, worker) = allow_fixture();
     let outside = policy_path(dir.path()).join("outside.txt");
     std::fs::write(&outside, "fixture").unwrap();

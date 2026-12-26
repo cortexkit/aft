@@ -1015,6 +1015,7 @@ fn outside_project_read_grant_does_not_cover_working_directory_writes() {
 #[test]
 fn a_call_without_a_route_is_refused_outside_the_project_only_in_the_daemon() {
     use crate::context::{confinement::judged_call, App};
+    use aft_base::call_places::CallPlaces;
 
     let mut f = Fixture::new();
     let _temp = access_policy::temp::override_roots_for_test(Vec::new());
