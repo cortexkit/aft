@@ -1,5 +1,6 @@
 //! Rust implementation of the `apply_patch` command.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::context::AppContext;
 use crate::edit;
-use crate::edit::guarded::{remove_seen, ReplaceError, ReplacedFiles};
+use crate::edit::guarded::{remove_seen, ReplaceError, ReplacedFiles, NOT_OURS};
 use crate::edit::ports::PostWriteDiagnostics;
 use crate::error::AftError;
 use crate::lsp::manager::PostEditWaitOutcome;
@@ -495,16 +496,6 @@ fn snapshot_for_write_once(
     Ok(true)
 }
 
-fn restore_pre_write_state(path: &Path, existed: bool, original: Option<&str>) {
-    if existed {
-        if let Some(original) = original {
-            let _ = edit::remote_links::restore(path, original.as_bytes());
-        }
-    } else if path.exists() {
-        let _ = edit::remote_links::unlink(path);
-    }
-}
-
 /// What a patched text is written over.
 #[derive(Clone, Copy)]
 enum PatchTarget<'a> {
@@ -597,11 +588,23 @@ fn write_patched_file(
     let mut write_result = match written {
         Ok(result) => result,
         Err(error) => {
-            // A file that was not written because someone else saved it has
-            // nothing to put back.
+            // A write that fails leaves the old text there or puts it back
+            // itself. Only when taking back broken syntax fails does the file
+            // still hold the patched text. A write that was refused because
+            // someone else saved the file has nothing to put back.
+            let mut patched = ReplacedFiles::default();
             let refused = matches!(error, AftError::FileChangedSinceRead { .. });
-            if moved_from.is_none() && !refused {
-                restore_pre_write_state(path, existed, original);
+            if let Some(original) = original.filter(|_| !refused) {
+                let original = Some(Cow::Borrowed(original.as_bytes()));
+                patched.note(path, original, content.as_bytes());
+            }
+            // If the old text isn't back, its undo step stays.
+            if let Some((_, reason)) = patched.restore(|_, _| {}).pop() {
+                return Err(if reason == NOT_OURS {
+                    format!("{error}; the file holds neither its old text nor the patched one now, so it was left as it is")
+                } else {
+                    format!("{error}; its old text could not be put back: {reason}")
+                });
             }
             if snapshot_taken {
                 discard_latest_backup(ctx, req, op_id, path);
@@ -2086,6 +2089,83 @@ mod tests {
             error.ends_with("source.txt was saved during the move, so it was kept. The destination was written too and could not be removed: it no longer holds what AFT wrote, so it was left as it is"),
             "{error}"
         );
+    }
+
+    /// Applies a patch whose text doesn't parse, and makes the replacement
+    /// number `failing` fail by taking away the file with the new content.
+    #[cfg(unix)]
+    fn patch_with_a_failing_write(failing: usize) -> (tempfile::TempDir, u64, Value) {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("value.ts");
+        fs::write(&file, "const value = 1;\n").unwrap();
+        let inode = fs::metadata(&file).unwrap().ino();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(temp.path().to_path_buf()),
+                storage_dir: Some(temp.path().join("state")),
+                format_on_edit: false,
+                ..Default::default()
+            },
+        );
+        let req = RawRequest {
+            id: "failing-write".into(),
+            command: "apply_patch".into(),
+            params: json!({"patch_text": "*** Begin Patch\n*** Update File: value.ts\n@@\n-const value = 1;\n+const value = {;\n*** End Patch"}),
+            lsp_hints: None,
+            session_id: None,
+        };
+        let folder = temp.path().to_path_buf();
+        let replacements = AtomicUsize::new(0);
+        edit::mutation::set_before_last_look(
+            &file,
+            Some(std::sync::Arc::new(move || {
+                if replacements.fetch_add(1, Ordering::SeqCst) + 1 != failing {
+                    return;
+                }
+                for entry in fs::read_dir(&folder).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".aft-source-")
+                    {
+                        fs::remove_file(entry.path()).unwrap();
+                    }
+                }
+            })),
+        );
+        let response = serde_json::to_value(handle_apply_patch(&req, &ctx)).unwrap();
+        edit::mutation::set_before_last_look(&file, None);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "const value = 1;\n");
+        (temp, inode, response)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_patch_write_is_not_followed_by_a_second_one() {
+        use std::os::unix::fs::MetadataExt;
+        let (temp, inode, response) = patch_with_a_failing_write(1);
+        let error = response["failures"][0]["error"].as_str().unwrap();
+        assert!(error.contains("failed to write file"), "{error}");
+        // Writing the old text again would have put a new file there, also
+        // over what someone saved meanwhile.
+        let now = fs::metadata(temp.path().join("value.ts")).unwrap().ino();
+        assert_eq!(now, inode);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_patch_whose_syntax_rollback_failed_still_puts_the_old_text_back() {
+        let (_temp, _, response) = patch_with_a_failing_write(2);
+        let error = response["failures"][0]["error"].as_str().unwrap();
+        assert!(
+            error.contains("failed to roll back invalid edit"),
+            "{error}"
+        );
+        assert!(!error.contains("; "), "{error}");
     }
 
     #[test]
