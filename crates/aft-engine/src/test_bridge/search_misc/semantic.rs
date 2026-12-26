@@ -55,6 +55,6 @@ pub fn record_embedding_backend_build_failure_for_test(root: &Path, reason: &str
 
 pub mod pause_test_support {
     pub use crate::synapse_embed::pause_test_support::{
-        with_compiling_synapse, with_fake_synapse, PAUSE_MS, START,
+        with_compiling_synapse, with_fake_synapse, with_fake_synapse_refusing, PAUSE_MS, START,
     };
 }

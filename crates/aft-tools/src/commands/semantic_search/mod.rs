@@ -24,6 +24,7 @@ pub use crate::search_state::memo;
 pub(crate) mod matching_source_cache;
 mod meaning_off;
 pub(crate) use meaning_off::end_with_meaning_off;
+mod embed_refusal;
 mod nearest_names;
 pub mod paging;
 mod path_lookup;
@@ -7791,9 +7792,6 @@ struct ClassifiedEmbedQueryError {
     footer_reason: std::borrow::Cow<'static, str>,
 }
 
-const PAUSED_EMBEDDING_DETAIL: &str =
-    "Semantic search unavailable: the embedding model is paused; using keyword search only.";
-
 /// Footer reason shown when Synapse refuses the embedding request for a
 /// query because it is compiling a new input shape or loading the model
 /// (`shape_compiling`, `model_loading`).
@@ -7828,7 +7826,7 @@ fn classify_embed_query_error(error: &str) -> ClassifiedEmbedQueryError {
             };
         }
         ClassifiedEmbedQueryError {
-            detail: PAUSED_EMBEDDING_DETAIL.to_string(),
+            detail: embed_refusal::fallback_detail(pause.cause).into(),
             footer_reason: "unavailable".into(),
         }
     } else if let Some(timeout_ms) = query_embedding_timeout_budget(error) {
@@ -11329,6 +11327,32 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn query_refusals_only_say_paused_for_an_actual_pause() {
+        use aft_engine::test_bridge::search_misc::semantic::pause_test_support::*;
+        for (code, details, expected) in [
+            ("engine_crashed", serde_json::json!({"reason":"device_memory_exhausted"}),
+             "Semantic search unavailable: the graphics card has no memory left for the embedding model; using keyword search only. It works again when another program, such as a game, frees memory."),
+            ("queue_full", serde_json::Value::Null,
+             "Semantic search unavailable: the embedding model can't answer at the moment; using keyword search only."),
+        ] {
+            aft_engine::test_bridge::search_misc::semantic::with_lane_pause_clock(START, |clock| {
+                with_fake_synapse_refusing(clock.clone(), u64::MAX, move |_| {
+                    serde_json::json!({"code":code,"message":"embedding request refused","detail":{"class":"transient","details":details}})
+                }, |semantic, _requests| {
+                    let (_project, _storage, ctx, _model_free) = served_over_fake_synapse(semantic);
+                    let response = response_value(handle_semantic_search(
+                        &semantic_request("where remix panel mounted option switching handled", 5), &ctx,
+                    ));
+                    assert_eq!(response["lexical_only_fallback"], true, "{response}");
+                    let text = response["text"].as_str().unwrap();
+                    assert!(text.contains(expected), "{text}");
+                    assert!(!text.contains("embedding model is paused"), "{text}");
+                });
+            });
+        }
     }
 
     #[test]
