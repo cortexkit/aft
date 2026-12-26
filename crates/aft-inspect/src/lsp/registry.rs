@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::config::{Config, UserServerDef};
 use crate::lsp::roots::{
-    find_rust_workspace_root_with_mode, find_workspace_root_matching,
+    dotnet, find_rust_workspace_root_with_mode, find_workspace_root_matching,
     find_workspace_root_with_mode, outermost_marker_root_with_mode, RootPathMode,
 };
 use crate::lsp::typescript_project::{typescript_for_server, NATIVE_SERVER_ARGS};
@@ -434,8 +434,25 @@ impl ServerDef {
         approved_folders: &[PathBuf],
         mode: RootPathMode,
     ) -> Option<PathBuf> {
+        self.workspace_root_for_walk(
+            file,
+            project_root,
+            approved_folders,
+            mode,
+            &mut dotnet::DirectoryListings::default(),
+        )
+    }
+
+    fn workspace_root_for_walk(
+        &self,
+        file: &Path,
+        project_root: Option<&Path>,
+        approved_folders: &[PathBuf],
+        mode: RootPathMode,
+        listings: &mut dotnet::DirectoryListings,
+    ) -> Option<PathBuf> {
         if !self.kind.is_project_bounded() || approved_folders.is_empty() {
-            return self.workspace_root_with_mode(file, project_root, mode);
+            return self.workspace_root_with_listings(file, project_root, mode, listings);
         }
         let file = mode.resolve(file);
         let project_root = project_root.map(|root| mode.resolve(root));
@@ -444,7 +461,7 @@ impl ServerDef {
             project_root.as_deref(),
             approved_folders,
         )?;
-        self.workspace_root_with_mode(&file, Some(&boundary), RootPathMode::WalkEntry)
+        self.workspace_root_with_listings(&file, Some(&boundary), RootPathMode::WalkEntry, listings)
     }
 
     pub(crate) fn workspace_root_with_mode(
@@ -453,6 +470,21 @@ impl ServerDef {
         project_root: Option<&Path>,
         mode: RootPathMode,
     ) -> Option<PathBuf> {
+        self.workspace_root_with_listings(
+            file_path,
+            project_root,
+            mode,
+            &mut dotnet::DirectoryListings::default(),
+        )
+    }
+
+    fn workspace_root_with_listings(
+        &self,
+        file_path: &Path,
+        project_root: Option<&Path>,
+        mode: RootPathMode,
+        listings: &mut dotnet::DirectoryListings,
+    ) -> Option<PathBuf> {
         if self.kind == ServerKind::Rust {
             if let Some(root) = find_rust_workspace_root_with_mode(file_path, project_root, mode) {
                 return Some(root);
@@ -460,24 +492,29 @@ impl ServerDef {
         }
 
         let bounded_to_project = self.kind.is_project_bounded();
-        let nearest =
-            match self.nearest_marker_root(file_path, project_root, bounded_to_project, mode) {
-                Some(nearest) => nearest,
-                // Python and Slang can use defaults without a project file.
-                // Serve them from the configured root rather than leaving those
-                // files without a workspace in scoped inspect.
-                None if matches!(
-                    self.kind,
-                    ServerKind::Python | ServerKind::Ty | ServerKind::SlangServer
-                ) =>
-                {
-                    let project_root = mode.resolve(project_root?);
-                    mode.resolve(file_path)
-                        .starts_with(&project_root)
-                        .then_some(project_root)?
-                }
-                None => return None,
-            };
+        let nearest = match self.nearest_marker_root(
+            file_path,
+            project_root,
+            bounded_to_project,
+            mode,
+            listings,
+        ) {
+            Some(nearest) => nearest,
+            // Python and Slang can use defaults without a project file.
+            // Serve them from the configured root rather than leaving those
+            // files without a workspace in scoped inspect.
+            None if matches!(
+                self.kind,
+                ServerKind::Python | ServerKind::Ty | ServerKind::SlangServer
+            ) =>
+            {
+                let project_root = mode.resolve(project_root?);
+                mode.resolve(file_path)
+                    .starts_with(&project_root)
+                    .then_some(project_root)?
+            }
+            None => return None,
+        };
         let Some(project_root) = project_root else {
             return Some(nearest);
         };
@@ -525,6 +562,7 @@ impl ServerDef {
         project_root: Option<&Path>,
         bounded_to_project: bool,
         mode: RootPathMode,
+        listings: &mut dotnet::DirectoryListings,
     ) -> Option<PathBuf> {
         let boundary = project_root.filter(|_| bounded_to_project);
         if self.kind == ServerKind::Python && !self.priority_root_markers.is_empty() {
@@ -562,7 +600,21 @@ impl ServerDef {
             }
         }
 
-        find_workspace_root_with_mode(file_path, &self.root_markers, boundary, mode)
+        if matches!(
+            self.kind,
+            ServerKind::CSharp | ServerKind::Razor | ServerKind::FSharp
+        ) {
+            dotnet::find_root(
+                &self.kind,
+                file_path,
+                &self.root_markers,
+                boundary,
+                mode,
+                listings,
+            )
+        } else {
+            find_workspace_root_with_mode(file_path, &self.root_markers, boundary, mode)
+        }
     }
 
     /// Check if this server handles a given file extension.
@@ -859,7 +911,12 @@ pub fn builtin_servers() -> Vec<ServerDef> {
             &["kt", "kts"],
             "kotlin-language-server",
             &[],
-            &["settings.gradle", "settings.gradle.kts", "build.gradle"],
+            &[
+                "settings.gradle",
+                "settings.gradle.kts",
+                "build.gradle",
+                "build.gradle.kts",
+            ],
         ),
         builtin_server(
             ServerKind::Texlab,
@@ -1221,6 +1278,7 @@ pub(crate) struct WalkServerResolver<'a> {
     extensions: HashMap<String, Vec<usize>>,
     markers: HashMap<String, Vec<usize>>,
     directories: HashMap<PathBuf, HashMap<usize, Option<WalkDirectoryServer>>>,
+    dotnet_listings: dotnet::DirectoryListings,
     stored_slang_grammar: Option<bool>,
 }
 
@@ -1269,6 +1327,7 @@ impl<'a> WalkServerResolver<'a> {
             extensions,
             markers,
             directories: HashMap::new(),
+            dotnet_listings: dotnet::DirectoryListings::default(),
             stored_slang_grammar: None,
         }
     }
@@ -1319,11 +1378,12 @@ impl<'a> WalkServerResolver<'a> {
                 if is_disabled(&definition, self.config) {
                     return None;
                 }
-                let root = definition.workspace_root_with_approved_folders(
+                let root = definition.workspace_root_for_walk(
                     path,
                     self.config.project_root.as_deref(),
                     self.approved_folders,
                     self.mode,
+                    &mut self.dotnet_listings,
                 )?;
                 let biome = biome_file_selection(&definition, path, self.mode);
                 Some(WalkDirectoryServer {
@@ -1835,16 +1895,37 @@ fn marker_signals_language(marker: &str, server: &ServerDef) -> bool {
     true
 }
 
-pub(super) fn applicability_marker_names(config: &Config) -> std::collections::HashSet<String> {
-    resolved_servers(config)
-        .into_iter()
-        .flat_map(|server| {
-            server
-                .root_markers
-                .into_iter()
-                .chain(server.priority_root_markers)
-        })
-        .collect()
+#[derive(Default)]
+pub(super) struct ApplicabilityMarkers {
+    pub(super) names: HashSet<String>,
+    pub(super) suffixes: HashSet<String>,
+}
+
+impl ApplicabilityMarkers {
+    pub(super) fn matches(&self, path: &Path) -> bool {
+        self.names.iter().any(|marker| path.ends_with(marker))
+            || path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                self.suffixes
+                    .iter()
+                    .any(|suffix| dotnet::name_has_suffix(&name, suffix))
+            })
+    }
+}
+
+pub(super) fn applicability_markers(config: &Config) -> ApplicabilityMarkers {
+    let mut markers = ApplicabilityMarkers::default();
+    for server in resolved_servers(config) {
+        for marker in server.root_markers {
+            if dotnet::marker_suffix(&server.kind, &marker).is_some() {
+                markers.suffixes.insert(marker);
+            } else {
+                markers.names.insert(marker);
+            }
+        }
+        markers.names.extend(server.priority_root_markers);
+    }
+    markers
 }
 
 #[cfg(test)]
@@ -2121,6 +2202,87 @@ mod tests {
         resolve_lsp_binary, servers_for_file, ServerDef, ServerKind, BIOME_PARSES,
     };
     use crate::config::{Config, UserServerDef};
+
+    #[test]
+    fn dotnet_workspace_roots_use_named_solution_and_project_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        let project = root.join("src/MyApp");
+        std::fs::create_dir_all(&project).unwrap();
+        // A directory that happens to end in .sln is not a solution file.
+        std::fs::create_dir(root.join("NotASolution.sln")).unwrap();
+        let servers = builtin_servers();
+        for (kind, source, project_name) in [
+            (ServerKind::CSharp, "Program.cs", "MyApp.csproj"),
+            (ServerKind::Razor, "Index.razor", "MyApp.csproj"),
+            (ServerKind::FSharp, "Program.fs", "MyApp.fsproj"),
+        ] {
+            let server = servers.iter().find(|server| server.kind == kind).unwrap();
+            let source = project.join(source);
+            std::fs::write(&source, "").unwrap();
+            assert_eq!(server.workspace_root_for_file(&source), None);
+
+            let solution = root.join("MyApp.sln");
+            std::fs::write(&solution, "").unwrap();
+            assert_eq!(server.workspace_root_for_file(&source), Some(root.clone()));
+
+            let project_file = project.join(project_name);
+            std::fs::write(&project_file, "").unwrap();
+            assert_eq!(
+                server.workspace_root_for_file(&source),
+                Some(project.clone())
+            );
+            // A project under the source directory must not claim files above it.
+            assert_eq!(
+                server.workspace_root_for_file(&root.join("Loose.cs")),
+                Some(root.clone())
+            );
+            std::fs::remove_file(solution).unwrap();
+            assert_eq!(server.workspace_root_for_file(&root.join("Loose.cs")), None);
+            std::fs::remove_file(project_file).unwrap();
+        }
+    }
+
+    #[test]
+    fn dotnet_workspace_roots_share_listings_between_servers_in_one_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        let cs = root.join("src/cs");
+        let fs = root.join("src/fs");
+        std::fs::create_dir_all(&cs).unwrap();
+        std::fs::create_dir_all(&fs).unwrap();
+        let solution = root.join("MyApp.sln");
+        std::fs::write(&solution, "").unwrap();
+        let config = Config::default();
+        let mut resolver = super::WalkServerResolver::new(&config, super::RootPathMode::WalkEntry);
+        let mut found = Vec::new();
+        resolver.for_each_file_server(&cs.join("Program.cs"), |_, path| {
+            found.push(path.to_path_buf())
+        });
+        // A second source folder and server must reuse the root's listing.
+        std::fs::remove_file(solution).unwrap();
+        resolver.for_each_file_server(&fs.join("Program.fs"), |_, path| {
+            found.push(path.to_path_buf())
+        });
+        assert_eq!(found, vec![root.clone(), root]);
+    }
+
+    #[test]
+    fn kotlin_workspace_root_recognizes_gradle_kotlin_dsl() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        let src = root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(root.join("build.gradle.kts"), "").unwrap();
+        let server = builtin_servers()
+            .into_iter()
+            .find(|server| server.kind == ServerKind::KotlinLs)
+            .unwrap();
+        assert_eq!(
+            server.workspace_root_for_file(&src.join("Main.kt")),
+            Some(root)
+        );
+    }
 
     fn resolve_server_binary(
         server: &ServerDef,

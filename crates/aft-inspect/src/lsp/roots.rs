@@ -8,6 +8,8 @@ use crate::lsp::registry::ServerKind;
 
 #[path = "roots/cargo_members.rs"]
 mod cargo_members;
+#[path = "roots/dotnet.rs"]
+pub(super) mod dotnet;
 
 /// Walk entries below a canonical root already have resolved parents: the
 /// applicability walker never descends through directory symlinks. Other callers
