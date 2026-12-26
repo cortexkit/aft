@@ -6,6 +6,15 @@ pub(super) fn canonical_artifact_root(paths: &TaskPaths) -> PathBuf {
     fs::canonicalize(&paths.io_dir).unwrap_or_else(|_| paths.io_dir.clone())
 }
 
+/// The artifacts a session may name by their path.
+const SESSION_ARTIFACTS: [TaskArtifact; 5] = [
+    TaskArtifact::Stdout,
+    TaskArtifact::Stderr,
+    TaskArtifact::Exit,
+    TaskArtifact::Pty,
+    TaskArtifact::Combined,
+];
+
 impl BgTaskRegistry {
     /// Return whether `path` is an exact artifact registered to `session_id`.
     ///
@@ -32,34 +41,9 @@ impl BgTaskRegistry {
         requested: &Path,
     ) -> bool {
         let registered = self.inner.tasks.lock().is_ok_and(|tasks| {
-            tasks.compacted().any(|entry| {
-                entry.origin.session_id == session_id
-                    && entry
-                        .artifact_at(
-                            requested,
-                            [
-                                TaskArtifact::Stdout,
-                                TaskArtifact::Stderr,
-                                TaskArtifact::Exit,
-                                TaskArtifact::Pty,
-                                TaskArtifact::Combined,
-                            ]
-                            .into_iter(),
-                        )
-                        .is_some()
-            }) || tasks.values().any(|task| {
-                task.session_id == session_id
-                    && [
-                        &task.paths.stdout,
-                        &task.paths.stderr,
-                        &task.paths.exit,
-                        &task.paths.pty,
-                        &task.paths.combined,
-                    ]
-                    .into_iter()
-                    .filter_map(|known| known.file_name())
-                    .any(|name| task.artifact_root.join(name) == requested)
-            })
+            tasks
+                .artifact_owner(session_id, requested, &SESSION_ARTIFACTS)
+                .is_some()
         });
         if registered {
             return requested.is_file();
@@ -117,15 +101,9 @@ impl BgTaskRegistry {
         if metadata.session_id != session_id {
             return None;
         }
-        let allowed = [
-            TaskArtifact::Stdout,
-            TaskArtifact::Stderr,
-            TaskArtifact::Exit,
-            TaskArtifact::Pty,
-            TaskArtifact::Combined,
-        ]
-        .into_iter()
-        .any(|artifact| resolved.paths.artifact_path(artifact) == requested);
+        let allowed = SESSION_ARTIFACTS
+            .into_iter()
+            .any(|artifact| resolved.paths.artifact_path(artifact) == requested);
         if !allowed
             || resolved
                 .dirs
@@ -151,31 +129,8 @@ impl BgTaskRegistry {
     ) -> Option<Result<Vec<u8>, String>> {
         let requested = fs::canonicalize(path).ok()?;
         let tasks = self.inner.tasks.lock().ok()?;
-        let compacted = tasks
-            .compacted()
-            .filter(|entry| entry.origin.session_id == session_id)
-            .find_map(|entry| {
-                entry
-                    .artifact_at(&requested, TaskArtifact::ALL.into_iter())
-                    .map(|artifact| (entry.task_id.clone(), artifact))
-            });
-        let full = || {
-            tasks.values().find_map(|task| {
-                if task.session_id != session_id {
-                    return None;
-                }
-                TaskArtifact::ALL.into_iter().find_map(|artifact| {
-                    let expected = task
-                        .paths
-                        .artifact_path(artifact)
-                        .file_name()
-                        .map(|name| task.artifact_root.join(name));
-                    (expected.as_deref() == Some(requested.as_path()))
-                        .then(|| (task.task_id.clone(), artifact))
-                })
-            })
-        };
-        let (task_id, artifact) = compacted.or_else(full)?;
+        let (task_id, artifact) =
+            tasks.artifact_owner(session_id, &requested, &TaskArtifact::ALL)?;
         drop(tasks);
         Some(self.read_artifact(&task_id, session_id, artifact))
     }

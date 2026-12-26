@@ -455,6 +455,56 @@ fn every_reader_answers_the_same_from_a_compact_task() {
     assert_eq!((report.killed.len(), report.already_finished), (0, 1));
 }
 
+/// The path of an output file leads to its compact task without a look at the
+/// others, also when the captured folder does not name the task.
+#[test]
+fn output_lookup_compares_only_the_compact_task_its_path_names() {
+    let f = Fixture::new();
+    let ids = ["one", "two", "three"].map(|word| f.finish_and_deliver(&format!("echo {word}")));
+    for id in &ids {
+        f.compact(id);
+    }
+    let owned = |path: &Path| {
+        task_records::OUTPUT_OWNERS_COMPARED.with(|count| count.set(0));
+        let owned = f.registry.is_session_owned_artifact_path(SESSION, path);
+        (
+            owned,
+            task_records::OUTPUT_OWNERS_COMPARED.with(std::cell::Cell::get),
+        )
+    };
+    let ordinary = f.storage.path().join("source.rs");
+    fs::write(&ordinary, "fn main() {}\n").unwrap();
+    assert_eq!(owned(&ordinary), (false, 0));
+    for id in &ids {
+        let paths = f.registry.task_paths_for_session(id, SESSION).unwrap();
+        assert_eq!(owned(&paths.stdout), (true, 1));
+    }
+
+    // Register the last task again while its output folder is a link.
+    let id = &ids[2];
+    let paths = f.registry.task_paths_for_session(id, SESSION).unwrap();
+    let metadata = read_task(&paths.json).unwrap();
+    f.registry.inner.tasks.lock().unwrap().remove(id);
+    let captured = f.storage.path().join("captured");
+    fs::rename(&paths.io_dir, &captured).unwrap();
+    std::os::unix::fs::symlink(&captured, &paths.io_dir).unwrap();
+    f.registry
+        .insert_rehydrated_task(metadata, paths.clone(), true)
+        .unwrap();
+    fs::remove_file(&paths.io_dir).unwrap();
+    fs::create_dir(&paths.io_dir).unwrap();
+
+    let output = captured.join("stdout");
+    assert_eq!(owned(&output), (true, 1));
+    f.compact(id);
+    assert_eq!(owned(&output), (true, 1));
+    f.registry.task(id).unwrap();
+    assert!(!f.is_compact(id));
+    assert_eq!(owned(&output), (true, 1));
+    f.registry.inner.tasks.lock().unwrap().remove(id);
+    assert_eq!(owned(&output), (false, 0));
+}
+
 /// Garbage collection removes both forms at the same age, and gives a failed
 /// deletion the same number of retries.
 #[test]
