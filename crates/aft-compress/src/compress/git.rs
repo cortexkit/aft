@@ -162,7 +162,7 @@ fn compress_commit(output: &str) -> String {
     let summary = output.lines().find(|line| looks_like_commit_summary(line));
     match (subject, summary) {
         (Some(subject), Some(summary)) => {
-            trim_trailing_lines(&format!("{}\n{}", subject.trim_end(), summary.trim()))
+            trim_trailing_lines(&format!("{}\n{}", subject.trim_end(), summary.trim_end()))
         }
         (Some(subject), None) => subject.trim_end().to_string(),
         _ => GenericCompressor::compress_output(output),
