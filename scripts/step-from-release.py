@@ -381,7 +381,7 @@ def seed_tasks(aft, session):
     return finished, timed, running
 
 
-def check_tasks(aft, project, session, tasks):
+def check_tasks(aft, project, user, session, tasks):
     finished, timed, running = tasks
     # Configure can acknowledge the project before old task records become readable.
     # A missing record stays a failure if it cannot be read within the budget.
@@ -399,7 +399,7 @@ def check_tasks(aft, project, session, tasks):
         # A stale PID or a record stuck on Running cannot acknowledge this file.
         # Use another session so the marker does not become the next undo step.
         control = "step-task-control"
-        aft.ok(control, "configure", control, harness="opencode", project_root=str(project))
+        configure(aft, project, user, control)
         write(aft, control, project / "finish-running", "finish\n")
         wait_reply(aft, "bash_status", session, "reattached process acknowledges and finishes",
                    lambda r: r.get("status") == "completed" and r.get("exit_code") == 0
@@ -499,7 +499,7 @@ def rehearse(old: Path, new: Path, root: Path, checks: Checks):
         checks.equal(f"{main_session} effective settings reported in status", old_features[main_session],
                      configure(aft, projects[0], user, main_session))
         # Inspect the interrupted process as soon as its project is bound.
-        check_tasks(aft, projects[0], main_session, tasks)
+        check_tasks(aft, projects[0], user, main_session, tasks)
         check_read_deny(aft, projects[0], main_session)
         greeting = "Write-Output $env:FIXTURE_GREETING" if os.name == "nt" else 'printf "%s\\n" "$FIXTURE_GREETING"'
         task = launch(aft, main_session, "new command with old settings", greeting, 15000)
