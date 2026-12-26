@@ -172,9 +172,11 @@ fn an_update_builds_the_graph_of_a_session_other_than_a_workers_at_once() {
     let ready = |handle: &DataCheckout| {
         wait_until(|| handle.checkout().status().callgraph == PlaneStatus::Ready);
     };
-    ready(&after_an_update().open(true));
+    let restarted = after_an_update();
+    ready(&restarted.open(true));
 
-    let joined = after_an_update().open(false);
+    let restarted = after_an_update();
+    let joined = restarted.open(false);
     wait_until(|| !joined.work.running());
     assert!(joined.checkout().needs_build());
     joined.set_background_refresh(true);

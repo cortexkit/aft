@@ -154,6 +154,18 @@ impl Checkout {
         }
     }
 
+    /// [`Self::turn_beside_other_version`] for a publication that starts now.
+    /// The other version may have published again during the wait, and it is
+    /// the newest publication that this one replaces.
+    pub(super) fn take_turn_beside_other_version(&self) -> Result<Turn, DataError> {
+        let turn = self.turn_beside_other_version();
+        if !matches!(turn, Turn::Over(_)) {
+            return Ok(turn);
+        }
+        self.adopt_newer_publication()?;
+        Ok(self.turn_beside_other_version())
+    }
+
     /// When this checkout publishes its own call graph over another version's;
     /// `None` while the store holds none of another version.
     pub(in crate::data_layer) fn own_turn_at(&self) -> Option<Instant> {
@@ -192,12 +204,13 @@ impl Checkout {
         let unneeded = self.unneeded(&state, true, &[]).unwrap();
         assert!(!unneeded.segments.is_empty());
         let mut session = self.writer().unwrap();
-        session
+        let outcome = session
             .publish(&Publication {
                 remove_segments: unneeded.segments,
                 ..Publication::default()
             })
             .unwrap();
+        assert_eq!(outcome.sync, aft_store::family::PublishSync::Synced);
         session.reclaim().unwrap();
     }
 
@@ -334,19 +347,34 @@ mod tests {
     #[test]
     fn a_first_build_is_not_thrown_away_for_an_older_versions_publication() {
         let project = Project::new();
+        let older = project.bind();
+        super::super::tests::publish_legacy_graph(&older, "older", Some("older"));
         let ours = Arc::new(project.bind());
+        assert!(ours.needs_build());
         let hold = hold_build_publication_for_test(project.root.path());
         let building = std::thread::spawn({
             let ours = Arc::clone(&ours);
             move || ours.build()
         });
         hold.wait_until_held();
-        let older = project.bind();
-        super::super::tests::publish_legacy_graph(
-            &older,
-            EXTRACTOR_VERSION,
-            Some(EXTRACTOR_VERSION),
-        );
+        // The older version publishes again before the build ends.
+        let snapshot = older.family.snapshot().unwrap();
+        let state = snapshot.checkout_state(older.checkout).unwrap().unwrap();
+        let fragments = (0..state.paths().len()).map(|index| state.fragment(index));
+        let state = state
+            .clone()
+            .with_fragments_for(fragments.collect(), "older, again")
+            .unwrap();
+        let mut session = older.writer().unwrap();
+        let written = session.write_checkout_state(older.checkout, &state);
+        let outcome = session
+            .publish(&Publication {
+                states: vec![written.unwrap()],
+                ..Publication::default()
+            })
+            .unwrap();
+        assert_eq!(outcome.sync, aft_store::family::PublishSync::Synced);
+        drop(session);
         drop(hold);
         assert!(!building.join().unwrap().unwrap().superseded);
         assert_answers(&ours, &["kept"]);

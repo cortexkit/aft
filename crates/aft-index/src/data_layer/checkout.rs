@@ -2102,7 +2102,7 @@ impl Checkout {
         #[cfg(test)]
         let mut phase = publication_tests::phase("prepare");
         // Another version's publication that this one replaces.
-        let over = match self.turn_beside_other_version() {
+        let over = match self.take_turn_beside_other_version()? {
             Turn::Wait => return Ok(None),
             Turn::Over(theirs) => Some(theirs),
             Turn::Free => None,
