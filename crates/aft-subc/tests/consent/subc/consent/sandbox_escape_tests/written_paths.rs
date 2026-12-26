@@ -38,18 +38,18 @@ fn expect_code(f: &Fixture, cases: &[Value], code: &str, mismatches: &mut Vec<St
     }
 }
 
-/// Every route asks the person about the command as written, and none refuses
-/// it. A route that answers shell permissions itself, with none configured,
-/// goes straight to the Run once card. The others ask their own shell question
-/// about a command that can't be read first, as for any such command.
+/// Every route sends the command to the Run once card as written, with or
+/// without somebody to answer shell questions. Only configured shell
+/// permissions may ask their own question first.
 #[track_caller]
 fn expect_card(f: &Fixture, cases: &[Value], mismatches: &mut Vec<String>) {
     let card = aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE;
     for arguments in cases {
-        for (index, (route, reply)) in routes_reply(f, arguments).into_iter().enumerate() {
+        for (route, reply) in routes_reply(f, arguments) {
             let carded = reply.data["code"] == card
                 && reply.data["sandbox_escape"]["command"] == arguments["command"];
-            let asked = index != 0 && index != 2 && reply.data["code"] == "permission_required";
+            let asked = route.ends_with("bash_permissions=true")
+                && reply.data["code"] == "permission_required";
             if !carded && !asked {
                 mismatches.push(format!(
                     "{route}, {arguments}: expected a card, got {reply:?}"
@@ -132,6 +132,8 @@ async fn sandbox_escape_sends_relative_operands_in_an_unknown_folder_to_the_card
     let cases = [
         json!({ "command": "source .venv/bin/activate; python test.py" }),
         json!({ "command": ". ./setup.sh && cargo build" }),
+        json!({ "command": ". ~/.cargo/env && cargo build" }),
+        json!({ "command": r#"cd "$DIR"; make test"# }),
         json!({ "command": r#"eval "$(direnv export bash)"; make test"# }),
         json!({ "command": "source ./setup.sh; head README.md" }),
         json!({ "command": "alias ll='ls -l'; ll src" }),

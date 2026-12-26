@@ -1050,15 +1050,8 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     let floor = escape_reply(invoke(&format!("cat '{}'", denied.display()), true)).await;
     assert_eq!(floor.response_for_test().data["code"], "path_access_denied");
 
-    let unreadable = escape_reply(invoke("echo '", true)).await;
-    let response = unreadable.response_for_test();
-    assert_eq!(
-        response.data["code"],
-        crate::protocol::ERROR_PERMISSION_REQUIRED
-    );
-    assert_eq!(response.data["asks"][0]["unreadable"], true);
-    assert_eq!(unreadable.text_for_test().unwrap(),
-        "Permission required to run echo '. This session cannot approve shell permissions. The command was not run.");
+    // The person decides on the card about a command that AFT can't read.
+    decline_escape(&f, 2, invoke("echo '", true)).await;
 
     f.ctx.update_config(|cfg| cfg.bash_permissions = true);
     let configured = escape_reply(invoke("echo requires-approval", true)).await;
@@ -1069,7 +1062,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     assert_eq!(configured.text_for_test().unwrap(),
         "Permission required to run echo requires-approval. This session cannot approve shell permissions. The command was not run.");
 
-    assert_eq!(f.fake.calls("consent.request").len(), 2);
+    assert_eq!(f.fake.calls("consent.request").len(), 3);
     let db = db.lock().unwrap();
     let entry = records::get(&db, card_key).unwrap().unwrap();
     assert_eq!(entry.decision, "run_once");
@@ -1135,34 +1128,40 @@ async fn unreadable_outside_escape(
     reply
 }
 
+/// The card stands for the outside folder that AFT knows and for those that it
+/// may have missed, so it comes even when escapes may run without a card. A
+/// login file in such a command still refuses it.
 #[cfg(unix)]
 #[tokio::test]
-async fn sandbox_escape_unreadable_outside_ask_keeps_command_summary() {
-    let reply = unreadable_outside_escape(crate::config::OutsideProject::Ask, false).await;
-    let response = reply.response_for_test();
-    assert_eq!(
-        response.data["code"],
-        crate::protocol::ERROR_PERMISSION_REQUIRED
-    );
-    let mut asks = response.data["asks"].clone();
-    let ask = asks[0].as_object_mut().unwrap();
-    let directories = ask.remove("directories");
-    assert_eq!(ask.remove("savable_directories"), directories);
-    assert_eq!(
-        asks,
-        json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
-    );
-    assert_eq!(directories.unwrap().as_array().unwrap().len(), 1);
-    let message = reply.text_for_test().unwrap();
-    assert!(
-        message.starts_with("Permission required to run sed -n 'e :' f; cat "),
-        "{message}"
-    );
-    assert!(
-        message
-            .ends_with(". This session cannot approve shell permissions. The command was not run."),
-        "{message}"
-    );
+async fn sandbox_escape_unreadable_outside_command_always_gets_the_card() {
+    use aft_engine::sandbox_spawn::sandbox_escape::{CARD_COVERS_OUTSIDE, REQUIRED_CODE};
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = escape_argument_fixture();
+    f.ctx.update_config(|cfg| cfg.bash_permissions = false);
+    let outside = f.dir.path().join("outside.txt");
+    std::fs::write(&outside, "fixture").unwrap();
+    let reply = |command: &str| {
+        escape_preflight_reply(
+            &f,
+            true,
+            json!({
+                "command": command,
+                "escape_sandbox": "Check permissions before a host launch.",
+            }),
+        )
+    };
+    for command in [
+        format!("sed -n 'e :' f; cat '{}'", outside.display()),
+        "echo '".into(),
+        "source .venv/bin/activate; python test.py".into(),
+        "cd \"$DIR\"; make test".into(),
+    ] {
+        let reply = reply(&command);
+        assert_eq!(reply.data["code"], REQUIRED_CODE, "{command}: {reply:?}");
+        assert_eq!(reply.data[CARD_COVERS_OUTSIDE], true, "{command}");
+    }
+    let login = reply("sed -n 'e :' f; cat ~/.kube/config");
+    assert_ne!(login.data["code"], REQUIRED_CODE, "{login:?}");
 }
 
 #[cfg(unix)]
@@ -1397,12 +1396,15 @@ fn escape_preflight_reply(f: &Fixture, no_responder: bool, arguments: Value) -> 
     })
 }
 
-/// A command the reader cannot follow no longer refuses for that reason. A
-/// route without a shell-permission responder keeps the unreadable ask it
-/// had before, and a responder route sends the command to the card as written.
+/// A command the reader cannot follow reaches the card as written, also on a
+/// route without a shell-permission responder. That route once kept the
+/// unreadable ask, which nobody there can answer, so the command was refused.
+/// The person decided on 19 December 2026 that protected paths are refused and
+/// the card decides about everything else. Only configured shell permissions
+/// still ask first.
 #[cfg(unix)]
 #[tokio::test]
-async fn sandbox_escape_unreadable_bash_keeps_its_ask_or_reaches_the_card() {
+async fn sandbox_escape_unreadable_bash_reaches_the_card_unless_shell_permissions_ask() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = escape_argument_fixture();
     let mut mismatches = Vec::new();
@@ -1412,7 +1414,11 @@ async fn sandbox_escape_unreadable_bash_keeps_its_ask_or_reaches_the_card() {
             false,
             aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE,
         ),
-        (true, false, "permission_required"),
+        (
+            true,
+            false,
+            aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE,
+        ),
         (true, true, "permission_required"),
     ] {
         f.ctx
@@ -1450,15 +1456,8 @@ async fn sandbox_escape_sends_inline_code_to_the_card_unless_it_writes_a_protect
         for bash_permissions in [false, true] {
             f.ctx
                 .update_config(|cfg| cfg.bash_permissions = bash_permissions);
-            // Without a responder or with shell permissions configured, an
-            // unreadable ask is answered first; otherwise the card decides.
-            let opaque = if no_responder || bash_permissions {
-                "permission_required"
-            } else {
-                aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
-            };
-            // Interpreter code the ordinary scan reads as plain arguments asks
-            // only when shell permissions are configured.
+            // With shell permissions configured, their question is answered
+            // first; otherwise the card decides.
             let inline = if bash_permissions {
                 "permission_required"
             } else {
@@ -1479,10 +1478,10 @@ async fn sandbox_escape_sends_inline_code_to_the_card_unless_it_writes_a_protect
                 ("python3 -X tools/$SETTING -c 'print(1)'", inline),
                 ("deno eval 'console.log(1)'", inline),
                 ("deno ev$X 'console.log(1)'", inline),
-                ("env npm_config_call=fixture npm exec -- true", opaque),
-                ("env -S 'node -e 1'", opaque),
-                ("git log --ext-diff", opaque),
-                ("make --eval='fixture: ; @true'", opaque),
+                ("env npm_config_call=fixture npm exec -- true", inline),
+                ("env -S 'node -e 1'", inline),
+                ("git log --ext-diff", inline),
+                ("make --eval='fixture: ; @true'", inline),
                 ("sh -c 'head private/key'", "path_access_denied"),
             ] {
                 let reply = escape_preflight_reply(

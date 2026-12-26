@@ -305,6 +305,16 @@ fn shell_escape_floor_refusal(
     )
 }
 
+/// What the approval card of a sandbox escape stands for beside the command it
+/// shows.
+#[derive(Debug, Default)]
+pub struct EscapeCardCover {
+    /// The known targets outside the project.
+    pub outside: Vec<access_policy::AccessGrant>,
+    /// AFT couldn't read a part of the command, so there can be other targets.
+    pub unread: bool,
+}
+
 impl super::AppContext {
     /// A preview for plugin prechecks, not a grant or an authorization to run
     /// the tool. The tool still resolves and checks the path at dispatch.
@@ -455,17 +465,19 @@ impl super::AppContext {
         Ok(())
     }
 
-    /// Remove the questions about folders outside the project that the
-    /// approval card of a sandbox escape stands for, and return their targets.
-    /// The card shows the exact command and says that it gets full access, so
-    /// a session with nobody to answer a separate folder question needs only
-    /// that one approval.
+    /// Remove the questions that the approval card of a sandbox escape stands
+    /// for: those about folders outside the project, and those about a command
+    /// that AFT can't read. The card shows the exact command and says that it
+    /// gets full access, so a session with nobody to answer a separate
+    /// question needs only that one approval.
     ///
-    /// Nothing is removed on a route that cannot show the card or when
-    /// `outside_project` is not `ask`. An ask stays, and refuses the call, if
-    /// a target is unknown, is denied by the access policy, or is one of the
-    /// login files that the sandbox protects or a folder holding one. For a
-    /// command, the access policy itself covers only some of those files.
+    /// Nothing is removed on a route that cannot show the card. Folder
+    /// questions stay when `outside_project` is not `ask`, and questions about
+    /// the command itself stay when the person set `bash_permissions`. An ask
+    /// also stays, and refuses the call, if a known target is denied by the
+    /// access policy, or is one of the login files that the sandbox protects
+    /// or a folder holding one. For a command, the access policy itself covers
+    /// only some of those files.
     ///
     /// `other` holds the scan's targets for which it asks nothing, such as
     /// where the links in a zipped folder lead. A login file among them keeps
@@ -477,15 +489,28 @@ impl super::AppContext {
         req_id: &str,
         asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
         other: &crate::bash_permissions::scan::EscapeTargets,
-    ) -> Result<Vec<access_policy::AccessGrant>, Response> {
+    ) -> Result<EscapeCardCover, Response> {
         use crate::access_policy::AskRoute;
-        use crate::bash_permissions::PermissionKind::ExternalDirectory;
+        use crate::bash_permissions::PermissionAsk;
+        use crate::bash_permissions::PermissionKind::{Bash, ExternalDirectory};
         use aft_db::login_files::CredentialList;
 
-        if self.request_outside_roots(req_id) != OutsideRoots::Ask
-            || !matches!(access_policy::current_ask_route(), AskRoute::Consent { .. })
-        {
-            return Ok(Vec::new());
+        let nothing = EscapeCardCover::default;
+        if !matches!(access_policy::current_ask_route(), AskRoute::Consent { .. }) {
+            return Ok(nothing());
+        }
+        let covers_folders = self.request_outside_roots(req_id) == OutsideRoots::Ask;
+        let covers_commands = !self.config().bash_permissions;
+        // The plain question about a command that AFT read names a pattern
+        // that could be allowed always; the others tell that it couldn't.
+        let unread = |ask: &PermissionAsk| {
+            covers_commands
+                && ask.kind == Bash
+                && (ask.unreadable || ask.reason.is_some() || ask.always.is_empty())
+        };
+        let any_unread = asks.iter().any(unread);
+        if !covers_folders && !any_unread {
+            return Ok(nothing());
         }
         let policy = self.access_policy(req_id)?;
         let outside = |target: &&access_policy::AccessGrant| {
@@ -493,17 +518,22 @@ impl super::AppContext {
             !policy.roots.iter().any(|root| path.starts_with(root))
                 && !aft_base::system_temp::is_system_temp_path(&path)
         };
-        let elsewhere: Vec<_> = other.omitted.iter().filter(outside).collect();
+        let elsewhere: Vec<_> = other
+            .omitted
+            .iter()
+            .filter(|_| covers_folders)
+            .filter(outside)
+            .collect();
         let questions = asks.iter().any(|ask| ask.kind == ExternalDirectory);
-        if !questions && elsewhere.is_empty() {
-            return Ok(Vec::new());
+        if !questions && !any_unread && elsewhere.is_empty() {
+            return Ok(nothing());
         }
         let home = home_folder();
         let logins = match CredentialList::load(&home, &policy.roots) {
             Ok(logins) => logins,
             Err(error) => {
-                log::warn!("folder questions stay beside the escape card: {error}");
-                return Ok(Vec::new());
+                log::warn!("permission questions stay beside the escape card: {error}");
+                return Ok(nothing());
             }
         };
         let login = elsewhere
@@ -512,15 +542,17 @@ impl super::AppContext {
         if let Some(login) = login.filter(|_| !questions) {
             return Err(denied_path(req_id, &login.path));
         }
-        if login.is_some() || !questions {
-            return Ok(Vec::new());
+        if login.is_some() || !(questions || any_unread) {
+            return Ok(nothing());
         }
-        let mut taken = Vec::new();
+        let mut cover = nothing();
         asks.retain(|ask| {
-            let covered = ask.kind == ExternalDirectory
+            let folder = covers_folders
+                && ask.kind == ExternalDirectory
                 && !ask.unreadable
                 && ask.reason.is_none()
-                && !ask.targets.is_empty()
+                && !ask.targets.is_empty();
+            let covered = (folder || unread(ask))
                 && ask.targets.iter().all(|target| {
                     let path = shell_policy_path(&target.path);
                     matches!(
@@ -529,15 +561,18 @@ impl super::AppContext {
                     ) && !logins.touches(&path)
                 });
             if covered {
-                taken.extend(ask.targets.iter().cloned());
+                cover.outside.extend(ask.targets.iter().cloned());
+                cover.unread |= !folder;
             }
             !covered
         });
-        if !taken.is_empty() {
-            taken.extend(elsewhere.into_iter().cloned());
-            taken.extend(other.listed.iter().filter(outside).cloned());
+        if covers_folders && (cover.unread || !cover.outside.is_empty()) {
+            cover.outside.extend(elsewhere.into_iter().cloned());
+            cover
+                .outside
+                .extend(other.listed.iter().filter(outside).cloned());
         }
-        Ok(taken)
+        Ok(cover)
     }
 
     /// Escape approval is not file access approval. Refuse known policy denials
