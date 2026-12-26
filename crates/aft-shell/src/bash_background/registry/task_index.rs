@@ -636,6 +636,11 @@ impl BgTaskRegistry {
         let task_id = metadata.task_id.clone();
         let session_id = metadata.session_id.clone();
         let started = started_instant_from_unix_millis(metadata.started_at);
+        let time_used = match metadata.time_used.take() {
+            Some(time) => time.resumed(),
+            // An older AFT saved only the start.
+            None => AwakeTime::with_used(started.elapsed()),
+        };
         let renewable = metadata.default_hard_kill;
         // A worker may have been waiting on this task when AFT stopped, and
         // its last renewal may have reached the record up to a minute late,
@@ -644,11 +649,6 @@ impl BgTaskRegistry {
         // the moment AFT comes back; the worker's next wait renews it again,
         // and if none comes the task is killed one window later. A caller's
         // explicit `timeout` is never extended.
-        let time_used = match metadata.time_used.take() {
-            Some(time) => time.resumed(),
-            // An older AFT saved only the start.
-            None => AwakeTime::with_used(started.elapsed()),
-        };
         if renewable && !metadata.status.is_terminal() {
             if let Some(limit) = metadata.timeout_ms {
                 let window = self.inner.worker_wait_window_ms.load(Ordering::Relaxed);
