@@ -1,1 +1,2 @@
 - The release gate can find an older passing train even after newer runs push it off the first page.
+- Settings change cards name the Fonso that edited a linked settings file directly, even when the target has a different file extension.

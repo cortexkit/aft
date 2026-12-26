@@ -250,6 +250,24 @@ fn settings_notes_follow_links() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn settings_notes_name_the_link_when_the_target_has_another_extension() {
+    let f = Fixture::new();
+    let target = f.elsewhere.join("mine.conf");
+    std::fs::write(&target, "old").unwrap();
+    std::os::unix::fs::symlink(&target, f.folder.join("subc.jsonc")).unwrap();
+
+    let notes = f.call(|| {
+        let watched = watch(&target);
+        std::fs::write(&target, "new").unwrap();
+        if let Some(watched) = watched {
+            watched.wrote(b"new");
+        }
+    });
+    assert_eq!(notes, [f.note("subc.jsonc", sum("old"), sum("new"))]);
+}
+
 /// Run a command that works on the places `used`.
 fn run(
     f: &Fixture,

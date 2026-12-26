@@ -218,9 +218,6 @@ pub struct Watched {
 /// Look at `path` right before it is changed. `None` for everything but a
 /// settings file, and when no tool call is recorded.
 pub fn watch(path: &Path) -> Option<Watched> {
-    if !has_settings_ending(path) {
-        return None;
-    }
     let call = current()?;
     let path = settings_file(&call.folder, path)?;
     let before = read(&path).ok()?;
@@ -354,17 +351,21 @@ fn same(left: &Path, right: &Path) -> bool {
 fn settings_file(folder: &Path, path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?;
     // On Windows a colon names a stream inside another file.
-    if !has_settings_ending(path) || name.to_str()?.contains(':') {
+    if name.to_str()?.contains(':') {
         return None;
     }
-    if !same(&real(path.parent()?)?, &real(folder)?) {
-        return linked_settings_file(folder, path);
+    let folder_on_disk = real(folder)?;
+    if has_settings_ending(path) && same(&real(path.parent()?)?, &folder_on_disk) {
+        // Where the disk ignores letter case, `Foo.jsonc` opens `foo.jsonc`.
+        let is_file = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+        let on_disk = if is_file { real(path) } else { None };
+        let name = on_disk.as_deref().and_then(Path::file_name).unwrap_or(name);
+        if Path::new(name).extension() == Some(OsStr::new("jsonc")) {
+            return Some(folder.join(name));
+        }
     }
-    // Where the disk ignores letter case, `Foo.jsonc` opens `foo.jsonc`.
-    let is_file = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
-    let on_disk = if is_file { real(path) } else { None };
-    let name = on_disk.as_deref().and_then(Path::file_name).unwrap_or(name);
-    (Path::new(name).extension() == Some(OsStr::new("jsonc"))).then(|| folder.join(name))
+    // The service recognizes the link's name, not the target's extension.
+    linked_settings_file(folder, path)
 }
 
 /// The settings file that is a link to `path`. People who keep their settings
