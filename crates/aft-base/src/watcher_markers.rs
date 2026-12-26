@@ -37,14 +37,21 @@ pub fn is_cookie_path(path: &Path) -> bool {
         })
 }
 
+const REMOVE_ATTEMPTS: u32 = 10;
+
 /// Removes a watcher marker without recursing. Markers are empty folders;
 /// a leftover marker from an older AFT can still be a file, so accept both.
 /// A path that is already gone counts as removed.
 pub fn remove_marker(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir(path) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => {}
+    for attempt in 1..=REMOVE_ATTEMPTS {
+        match std::fs::remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if !cfg!(windows) || !path.is_dir() => break,
+            Err(error) if attempt == REMOVE_ATTEMPTS => return Err(error),
+            // Windows refuses while anybody, such as a virus scanner, has the folder open.
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
     }
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),

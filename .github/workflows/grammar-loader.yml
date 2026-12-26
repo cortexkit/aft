@@ -94,9 +94,10 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-26-intel, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    # GitHub's macOS runners need 42-60 minutes for this job's three builds;
-    # 60 cancelled some runs just before the end.
-    timeout-minutes: 90
+    # GitHub's macOS runners need 37-60 minutes for this job's three builds. On
+    # 26 December 2026 one Intel machine was three times slower than usual, and
+    # 90 minutes cancelled the run at its last step.
+    timeout-minutes: 130
     defaults:
       run:
         shell: bash
