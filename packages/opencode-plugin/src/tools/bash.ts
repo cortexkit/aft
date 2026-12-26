@@ -42,7 +42,7 @@ import {
 } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
-import { noteMessageTask, withMessageTask } from "../message-calls.js";
+import { isPlaceholderTaskId, noteMessageTask, withMessageTask } from "../message-calls.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { unreadableShellPatterns } from "../permissions/unreadable-text.js";
 import { v1UnreadableResource } from "../permissions/unreadable-v1.js";
@@ -802,8 +802,9 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
           .join("\n");
       };
       const taskId = args.taskId as string;
-      // A longer limit for the wrong task helps nobody, so it needs a known ID.
-      return extendTimeout === undefined
+      // A concrete ID (and any timeout change) is answered from one snapshot of
+      // that task: never another task, and never a wait for a sibling to start.
+      return extendTimeout === undefined && isPlaceholderTaskId(taskId)
         ? await withMessageTask("bash_status", taskId, context, run)
         : await run(taskId);
     },

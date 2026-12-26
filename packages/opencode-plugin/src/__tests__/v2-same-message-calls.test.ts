@@ -315,4 +315,67 @@ describe("a watch in the message that starts its task", () => {
       expect(f.sends.some((s) => s.command === name && s.params.task_id === REAL)).toBe(false);
     });
   }
+
+  test.each([
+    "placeholder",
+    "bash-latest",
+    "<task_id>",
+  ])("bash_status still borrows the task of the message for placeholder %s", async (reference) => {
+    const f = rig();
+    await f.background("make", REAL)();
+    const text = await f.call("bash_status", { taskId: reference });
+    expect(text).toStartWith(
+      `\`${reference}\` is not a task ID that this session knows, so this shows the task that the same message started: ${REAL}\nTask ${REAL}: `,
+    );
+  });
+
+  test("bash_status answers an expired real ID in a new message at once", async () => {
+    for (const reference of [SECOND, crypto.randomUUID()]) {
+      const f = rig();
+      const startedAt = performance.now();
+      await expect(f.call("bash_status", { taskId: reference })).rejects.toThrow(NOT_FOUND);
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+      expect(
+        f.sends.filter((s) => s.command === "bash_status").map((s) => s.params.task_id),
+      ).toEqual([reference]);
+    }
+  });
+
+  test.each([
+    SECOND,
+    "bash-0000000000000000",
+    "bash-fedcba98765432",
+    "0192a64a-1234-7000-8000-000000000001",
+  ])("bash_status never answers about another task for real-looking ID %s", async (reference) => {
+    const f = rig();
+    await f.background("make", REAL)();
+    const startedAt = performance.now();
+    await expect(f.call("bash_status", { taskId: reference })).rejects.toThrow(
+      `background task not found: ${reference}.`,
+    );
+    expect(performance.now() - startedAt).toBeLessThan(1_000);
+    expect(f.sends.filter((s) => s.command === "bash_status").map((s) => s.params.task_id)).toEqual(
+      [reference],
+    );
+  });
+
+  for (const [name, input] of [
+    ["bash_kill", {}],
+    ["bash_write", { input: "y" }],
+  ] as const) {
+    test(`${name} never touches another task when given a real-looking ID`, async () => {
+      const f = rig();
+      await f.background("make", REAL)();
+      for (const reference of [SECOND, "0192a64a-1234-7000-8000-000000000001"]) {
+        const startedAt = performance.now();
+        await expect(f.call(name, { ...input, taskId: reference })).rejects.toThrow(
+          `background task not found: ${reference}.`,
+        );
+        expect(performance.now() - startedAt).toBeLessThan(1_000);
+      }
+      const actedOn = f.sends.filter((s) => s.command === name).map((s) => s.params.task_id);
+      expect(actedOn).toEqual([SECOND, "0192a64a-1234-7000-8000-000000000001"]);
+      expect(f.sends.some((s) => s.params.task_id === REAL && s.command !== "bash")).toBe(false);
+    });
+  }
 });

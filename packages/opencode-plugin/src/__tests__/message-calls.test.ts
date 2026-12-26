@@ -4,6 +4,7 @@ import {
   __messageNoteCountForTests,
   __resetMessageCallsForTests,
   beginMessageCall,
+  isPlaceholderTaskId,
   noteMessageTask,
   withMessageTask,
 } from "../message-calls.js";
@@ -70,6 +71,37 @@ test("an other error is never replaced by the task of the message", async () => 
       throw new Error("invalid_request: invalid_regex: (");
     }),
   ).rejects.toThrow("invalid_regex");
+});
+
+test("placeholder task references are told apart from AFT task IDs", () => {
+  for (const value of [
+    "placeholder",
+    "bash-latest",
+    "pending",
+    "task_id",
+    "TASK-ID",
+    "<task_id>",
+    "${task_id}",
+    "bash-...",
+    "x",
+    "none",
+    "bash-0",
+    "`placeholder`",
+    "your-task-id",
+    "task-id-here",
+  ]) {
+    expect(isPlaceholderTaskId(value)).toBe(true);
+  }
+  for (const value of [
+    "bash-6b454047a1c39ded",
+    "bash-0000000000000000",
+    "bash-fedcba98765432",
+    "bash-fedcba98765432g",
+    "0192a64a-1234-7000-8000-000000000001",
+    "",
+  ]) {
+    expect(isPlaceholderTaskId(value)).toBe(false);
+  }
 });
 
 test("a long reference is shown short and on one line", async () => {
