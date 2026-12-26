@@ -884,7 +884,9 @@ fn resolve_grep_scope_for_root(
             let filter_root = if let Some(filter_root) = task_filter_root {
                 filter_root
             } else if ignored_target {
-                // Keep the named folder as the primary base for the ignored walk.
+                // Walk the ignored folder directly rather than querying the
+                // parent session's repositories. Use the requested folder
+                // and, for targets inside the project, the session folder.
                 scope.root.clone()
             } else {
                 compute_filter_root(&project_root, &scope.root, scope.use_index, is_external)
