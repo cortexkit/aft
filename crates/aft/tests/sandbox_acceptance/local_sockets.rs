@@ -499,7 +499,9 @@ fn stop(root: &Path, shell: &launch::Shell, stock: bool, terminal: bool, number:
     let task = shell.start_task(SandboxMode::Standard, &script, false, terminal, |_| {});
     let session = session_of(&pids);
     task.stop();
+    let (_, transcript) = task.finish();
     assert!(done.exists(), "{label}: the command couldn't clean up");
-    assert_eq!(server.connections(), 1, "{label}");
+    assert_line(&transcript, "REACHED cleanup", &label);
+    server.wait_for(1, &label);
     assert_gone(session, &label);
 }
