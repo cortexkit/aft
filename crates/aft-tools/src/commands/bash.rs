@@ -1476,20 +1476,9 @@ fn project_env_trusted(ctx: &AppContext) -> bool {
     let Some(root) = ctx.config().project_root.clone() else {
         return false;
     };
-    // `aft doctor filters trust` writes the trust file under the configured
-    // storage directory; a routed session's task storage sits one segment
-    // deeper, so both are checked and the user's decision is found either way.
     let staged = crate::bash_background::task_storage_dir(ctx);
-    if crate::compress::trust::is_project_env_trusted(Some(&staged), &root) {
-        return true;
-    }
-    ctx.config()
-        .storage_dir
-        .as_ref()
-        .filter(|configured| **configured != staged)
-        .is_some_and(|configured| {
-            crate::compress::trust::is_project_env_trusted(Some(configured), &root)
-        })
+    let storage = ctx.storage_dir();
+    crate::compress::trust::is_project_env_trusted_with_staged(&storage, &root, Some(&staged))
 }
 
 fn blocked_env_var(env: &HashMap<String, String>) -> Option<&str> {

@@ -390,7 +390,7 @@ fn an_untrusted_project_bash_env_is_ignored_until_the_project_is_trusted() {
 }
 
 #[test]
-fn a_linked_worktree_inherits_trust_from_its_main_checkout() {
+fn project_trust_withdrawal_overrides_inherited_worktree_trust() {
     let main = tempfile::tempdir().unwrap();
     let worktree = tempfile::tempdir().unwrap();
     // Git pairs a linked worktree both ways: the worktree's `.git` names the
@@ -430,6 +430,48 @@ fn a_linked_worktree_inherits_trust_from_its_main_checkout() {
         run_output(&ctx, worktree.path(), &request("worktree-trusted", command)),
         "from-worktree"
     );
+
+    let change = |command| {
+        serde_json::from_value(
+            json!({ "id": command, "command": command, "project_root": worktree.path() }),
+        )
+        .unwrap()
+    };
+    let response = crate::commands::untrust_filter_project::handle_untrust_filter_project(
+        &change("untrust_filter_project"),
+        &ctx,
+    );
+    assert!(response.success);
+    assert_eq!(response.data["trusted"], false);
+    assert!(!project_env_trusted(&ctx));
+
+    let response = crate::commands::trust_filter_project::handle_trust_filter_project(
+        &change("trust_filter_project"),
+        &ctx,
+    );
+    assert!(response.success);
+    untrust(storage.path(), main.path());
+    assert!(
+        project_env_trusted(&ctx),
+        "an explicit grant does not depend on the main checkout"
+    );
+}
+
+#[test]
+fn project_trust_withdrawal_at_host_root_vetoes_a_staged_grant() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let ctx = context(project.path(), storage.path());
+    ctx.update_config(|cfg| cfg.harness = Some(crate::harness::Harness::Opencode));
+    let staged = crate::bash_background::task_storage_dir(&ctx);
+    assert_ne!(staged, storage.path());
+    trust(&staged, project.path());
+    assert!(project_env_trusted(&ctx));
+
+    untrust(storage.path(), project.path());
+    assert!(!project_env_trusted(&ctx));
+    trust(storage.path(), project.path());
+    assert!(project_env_trusted(&ctx));
 }
 
 #[test]

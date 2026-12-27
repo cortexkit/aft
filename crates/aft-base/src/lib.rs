@@ -169,6 +169,8 @@ pub mod program_memory;
 #[doc(hidden)]
 pub mod progress_sender;
 pub mod project_content;
+#[doc(hidden)]
+pub mod project_trust_journal;
 pub mod project_walk;
 pub mod protocol;
 #[doc(hidden)]

@@ -11,7 +11,13 @@ const CALLS: &str = "aft.db-journal-calls";
 const PREVIOUS: &str = "aft.db-journal-calls.previous";
 const AUTHORITY: &str = "aft.db-journal-authority";
 const COMPACTING: &str = "aft.db-journal-authority.compacting";
-pub const FILE_NAMES: &[&str] = &[CALLS, PREVIOUS, AUTHORITY, COMPACTING];
+pub const FILE_NAMES: &[&str] = &[
+    CALLS,
+    PREVIOUS,
+    AUTHORITY,
+    COMPACTING,
+    aft_base::project_trust_journal::FILE_NAME,
+];
 
 const CALL_BYTES: u64 = 8 * 1024 * 1024;
 const AUTHORITY_LINES: usize = 10_000;
