@@ -6,7 +6,7 @@
     "includeTests": true,
     "topK": 20
   },
-  "probe_path": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/views_perf_probe.rs",
+  "probe_path": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/views_perf_probe.rs",
   "marker": "VIEWS_PERF_STATE_ALPHA",
   "projection": "Captured structured reply with only duplicated text and structuredContent envelopes removed. All result rows and readiness fields are retained.",
   "reply": {
@@ -44,7 +44,7 @@
       {
         "end_line": 3,
         "exact": true,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/views_perf_probe.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/views_perf_probe.rs",
         "hybrid_boosted": false,
         "kind": "file_summary",
         "lexical_score": 3.329190731048584,
@@ -59,7 +59,7 @@
       {
         "end_line": 3,
         "exact": true,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/views_perf_probe.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/views_perf_probe.rs",
         "hybrid_boosted": false,
         "kind": "file_summary",
         "lexical_score": 3.329190731048584,
@@ -74,7 +74,7 @@
       {
         "end_line": 440,
         "exact": true,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/effective_path.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/effective_path.rs",
         "hybrid_boosted": false,
         "kind": "file_summary",
         "lexical_score": 2.1031904220581055,
@@ -89,7 +89,7 @@
       {
         "end_line": null,
         "exact": true,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/packages/opencode-plugin/test/load-matrix/load-matrix.ts",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/packages/opencode-plugin/test/load-matrix/load-matrix.ts",
         "hybrid_boosted": false,
         "kind": "file_summary",
         "lexical_score": null,
@@ -104,7 +104,7 @@
       {
         "end_line": 8920,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/search_index.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/search_index.rs",
         "hybrid_boosted": true,
         "kind": "function",
         "lexical_score": 2.814164161682129,
@@ -119,7 +119,7 @@
       {
         "end_line": 15898,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/semantic_index.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/semantic_index.rs",
         "hybrid_boosted": true,
         "kind": "function",
         "lexical_score": 2.767683982849121,
@@ -134,7 +134,7 @@
       {
         "end_line": 7972,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/context.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/context.rs",
         "hybrid_boosted": true,
         "kind": "method",
         "lexical_score": 2.719486951828003,
@@ -149,7 +149,7 @@
       {
         "end_line": 1279,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/subc/wire.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/subc/wire.rs",
         "hybrid_boosted": true,
         "kind": "function",
         "lexical_score": 2.436025857925415,
@@ -164,7 +164,7 @@
       {
         "end_line": 161,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/scripts/lib/views-soak/test_views_soak.py",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/scripts/lib/views-soak/test_views_soak.py",
         "hybrid_boosted": true,
         "kind": "method",
         "lexical_score": 2.5980336666107178,
@@ -179,7 +179,7 @@
       {
         "end_line": 5110,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/inspect/manager.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/inspect/manager.rs",
         "hybrid_boosted": true,
         "kind": "function",
         "lexical_score": 2.65988826751709,
@@ -194,7 +194,7 @@
       {
         "end_line": 1222,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/commands/grep.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/commands/grep.rs",
         "hybrid_boosted": true,
         "kind": "function",
         "lexical_score": 2.74330472946167,
@@ -209,7 +209,7 @@
       {
         "end_line": 625,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/views/mod.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/views/mod.rs",
         "hybrid_boosted": true,
         "kind": "function",
         "lexical_score": 2.227735757827759,
@@ -224,7 +224,7 @@
       {
         "end_line": 1276,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/main.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/main.rs",
         "hybrid_boosted": true,
         "kind": "function",
         "lexical_score": 2.8026089668273926,
@@ -239,7 +239,7 @@
       {
         "end_line": 106,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/scripts/lib/views-soak/common.py",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/scripts/lib/views-soak/common.py",
         "hybrid_boosted": true,
         "kind": "method",
         "lexical_score": 2.650347948074341,
@@ -254,7 +254,7 @@
       {
         "end_line": 90,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/examples/edit_match_perf_probe.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/examples/edit_match_perf_probe.rs",
         "hybrid_boosted": true,
         "kind": "function",
         "lexical_score": 2.1805272102355957,
@@ -269,7 +269,7 @@
       {
         "end_line": 70,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/views/closure_connection_tests.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/views/closure_connection_tests.rs",
         "hybrid_boosted": true,
         "kind": "function",
         "lexical_score": 1.9175288677215576,
@@ -284,7 +284,7 @@
       {
         "end_line": 755,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/alert_render.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/alert_render.rs",
         "hybrid_boosted": true,
         "kind": "function",
         "lexical_score": 2.298837184906006,
@@ -299,7 +299,7 @@
       {
         "end_line": 85,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/scripts/test_views_branch_drill.py",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/scripts/test_views_branch_drill.py",
         "hybrid_boosted": true,
         "kind": "class",
         "lexical_score": 1.9511185884475708,
@@ -314,7 +314,7 @@
       {
         "end_line": 225,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/callgraph_store/perf_tests.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/callgraph_store/perf_tests.rs",
         "hybrid_boosted": true,
         "kind": "function",
         "lexical_score": 2.314246416091919,
@@ -329,7 +329,7 @@
       {
         "end_line": 742,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/bounded_io.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/bounded_io.rs",
         "hybrid_boosted": true,
         "kind": "function",
         "lexical_score": 2.3474338054656982,

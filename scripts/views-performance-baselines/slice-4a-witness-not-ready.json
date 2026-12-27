@@ -6,7 +6,7 @@
     "includeTests": true,
     "topK": 20
   },
-  "probe_path": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/views_perf_probe.rs",
+  "probe_path": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/views_perf_probe.rs",
   "marker": "VIEWS_PERF_STATE_ALPHA",
   "projection": "Captured structured reply with only duplicated text and structuredContent envelopes removed. All result rows and readiness fields are retained.",
   "reply": {
@@ -22,7 +22,7 @@
       "status": "omitted"
     },
     "exact_fallback_gap": [
-      "exact pass: bounded (1652 files, result limit); checked 1652 of 5335 discovered files (trigram index unavailable); source code and other files under /Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo not fully searched; use grep for an exhaustive check; examined 12360 directory entries; narrow: path or query"
+      "exact pass: bounded (1652 files, result limit); checked 1652 of 5335 discovered files (trigram index unavailable); source code and other files under /Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo not fully searched; use grep for an exhaustive check; examined 12360 directory entries; narrow: path or query"
     ],
     "fully_degraded": false,
     "id": "subc-1-109",
@@ -49,7 +49,7 @@
       {
         "end_line": 72,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/compression-tokens/spike.ts",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/compression-tokens/spike.ts",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -64,7 +64,7 @@
       {
         "end_line": 728,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/bash_db_hints/mod.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/bash_db_hints/mod.rs",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -79,7 +79,7 @@
       {
         "end_line": 173,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-replication/src/cli.ts",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-replication/src/cli.ts",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -94,7 +94,7 @@
       {
         "end_line": 783,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-vs-aft-agent/src/cli.ts",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-vs-aft-agent/src/cli.ts",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -109,7 +109,7 @@
       {
         "end_line": 232,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/aft-search/test_run_real_query.py",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/aft-search/test_run_real_query.py",
         "hybrid_boosted": false,
         "kind": "class",
         "lexical_score": null,
@@ -124,7 +124,7 @@
       {
         "end_line": 62,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-vs-aft-retrieval/src/reporter.ts",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-vs-aft-retrieval/src/reporter.ts",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -139,7 +139,7 @@
       {
         "end_line": 47,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/examples/fuzzy_miss_perf_probe.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/examples/fuzzy_miss_perf_probe.rs",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -154,7 +154,7 @@
       {
         "end_line": 99,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/bounded_io_tests.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/bounded_io_tests.rs",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -169,7 +169,7 @@
       {
         "end_line": 131,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-replication/src/scoring.ts",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-replication/src/scoring.ts",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -184,7 +184,7 @@
       {
         "end_line": 97,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/commands/bash_regex_match.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/commands/bash_regex_match.rs",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -199,7 +199,7 @@
       {
         "end_line": 613,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/bash_background/pty_process.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/bash_background/pty_process.rs",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -214,7 +214,7 @@
       {
         "end_line": 198,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/search-bench-v2.py",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/search-bench-v2.py",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -229,7 +229,7 @@
       {
         "end_line": 384,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/aft-search/test_search_quality.py",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/aft-search/test_search_quality.py",
         "hybrid_boosted": false,
         "kind": "method",
         "lexical_score": null,
@@ -244,7 +244,7 @@
       {
         "end_line": 23,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-vs-aft-agent/corpora/agent-fixture/src/pricing.ts",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-vs-aft-agent/corpora/agent-fixture/src/pricing.ts",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -259,7 +259,7 @@
       {
         "end_line": 68,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-vs-aft-retrieval/src/scoring.ts",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-vs-aft-retrieval/src/scoring.ts",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -274,7 +274,7 @@
       {
         "end_line": 1486,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/inspect-truth/run.py",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/inspect-truth/run.py",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -289,7 +289,7 @@
       {
         "end_line": 348,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-vs-aft-retrieval/src/drivers.ts",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/codegraph-vs-aft-retrieval/src/drivers.ts",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -304,7 +304,7 @@
       {
         "end_line": 101,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/benchmarks/src/reporter.ts",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/benchmarks/src/reporter.ts",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -319,7 +319,7 @@
       {
         "end_line": 270,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft-tokenizer/build.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft-tokenizer/build.rs",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,
@@ -334,7 +334,7 @@
       {
         "end_line": 92,
         "exact": false,
-        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-acquire/subject/repo/crates/aft/src/callgraph_store/perf_tests.rs",
+        "file": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-acquire/subject/repo/crates/aft/src/callgraph_store/perf_tests.rs",
         "hybrid_boosted": false,
         "kind": "function",
         "lexical_score": null,

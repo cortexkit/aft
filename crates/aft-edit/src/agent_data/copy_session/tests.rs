@@ -83,7 +83,7 @@ impl Fixture {
     }
 
     fn reply(root: &Path, records: Value) -> ResolveReply {
-        serde_json::from_value(json!({"projectId":"pj-8927c1cb18bee339","via":"root",
+        serde_json::from_value(json!({"projectId":"pj-0123456789abcdef","via":"root",
             "gone":false,"generation":1,"incarnation":"fixture","canonicalRoot":root,
             "rootRecords":records}))
         .unwrap()

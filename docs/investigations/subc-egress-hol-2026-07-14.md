@@ -93,7 +93,7 @@ summaries. Environment variables are documented by
 ## Measurement method and raw data
 
 Host: `tests-MacBook-Pro.local`, Apple M1 Max (`arm64`), macOS 26.5.2. The
-measurement lock contained `bg_1d44c6cd F-3 rerun` for every final-code run and
+measurement lock contained `bg_721127cc F-3 rerun` for every final-code run and
 was removed afterward. The release-profile command was:
 
 ```text

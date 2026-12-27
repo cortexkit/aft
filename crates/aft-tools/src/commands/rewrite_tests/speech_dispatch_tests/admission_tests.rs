@@ -7,7 +7,7 @@ fn subconscious_options(sdk_daemon: bool) -> LaunchOptions {
     LaunchOptions {
         sdk_daemon,
         repository: Some("cortexkit/subconscious".into()),
-        agent: Some("agent_2bfd6927602f7977".into()),
+        agent: Some("agent_3ebd651ff40009d3".into()),
         handle: Some("subc-alfonso".into()),
         ..Default::default()
     }
@@ -33,7 +33,7 @@ async fn agent_selected_bindings_allow_a_subconscious_head_to_post() {
         "capture and send-time revalidation both read bindings"
     );
     assert!(reads.iter().all(|request| request["arguments"]
-        == json!({"op":"bindings.read_for_agent", "agent_id":"agent_2bfd6927602f7977"})));
+        == json!({"op":"bindings.read_for_agent", "agent_id":"agent_3ebd651ff40009d3"})));
     let state = fixture.plex.state.lock().unwrap();
     assert_eq!(state.posts.len(), 1);
     assert_eq!(state.posts[0]["repository"], "cortexkit/subconscious");
@@ -98,7 +98,7 @@ async fn agent_selected_bindings_reject_a_row_for_another_agent() {
     assert_eq!(denial.reason, "binding_changed");
     let detail = denial.detail().as_deref().unwrap();
     assert!(
-        detail.contains(other_agent) && detail.contains("agent_2bfd6927602f7977"),
+        detail.contains(other_agent) && detail.contains("agent_3ebd651ff40009d3"),
         "{detail}"
     );
     let mut params = fixture.params.clone();

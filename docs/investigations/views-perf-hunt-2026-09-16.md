@@ -74,7 +74,7 @@ Store opens took **1.2–2.4 ms** on these eight publications, not the hundreds 
 
 ## Changes, tests and final comparison
 
-Implementation and final verification follow. No change is made to `apply_manifest_diff`, dependent selection, resolver/row emission, or semantic-fill skipping derived; those belong to sibling `wi_aab19ec1`.
+Implementation and final verification follow. No change is made to `apply_manifest_diff`, dependent selection, resolver/row emission, or semantic-fill skipping derived; those belong to sibling `wi_4e89069c`.
 
 Parent-authorized expansion: Tier-2 store chooser and tests in `inspect/manager.rs`; a pure delegation in `context.rs::callgraph_store_for_ops_with_wait` to a shared view-reader helper. A pending HEAD will be reported rather than silently refreshing legacy. Navigation absent-view and pinned-snapshot behavior must remain unchanged.
 
@@ -116,7 +116,7 @@ Raw outputs: `target/hunt-mutant-<test-name>.txt`. All three mutated files were 
 
 `runtime_drain::publish_view_if_quiet` requires the drain to be back in Collect and the one-second deadline to expire. It does not wait for Tier-2 completion. `publish_semantic_ready_view` passes only `ViewRuntimeSnapshot.pending_paths`; it is not a full-root trigger. However, publication request setup (`context::publish_view_paths` → `migration::store_live_semantic_blobs`) still does semantic blob work on the transport/drain thread: the first sample has 234 samples under semantic-store preparation, 196 under `BlobStore::put`, with payload-tree `accessPayload`/`pread` below it. That setup is outside the assembly phase event and remains a follow-up, not conflated with the fixed candidate extraction.
 
-Remaining for sibling `wi_aab19ec1`: callgraph-plane materialization internals, dependent selection, resolver/row emission, and preventing the semantic-fill publication from cloning/materializing/checkpointing derived. Remaining for follow-up owners: transactional path-status batching; generation-pinned navigation reader caching and broader query benchmarks; semantic request-setup work on the drain thread; allocator/type-specific RSS census. The two samples demonstrate released resident memory but do not establish a leak-free long soak or attribute every allocation.
+Remaining for sibling `wi_4e89069c`: callgraph-plane materialization internals, dependent selection, resolver/row emission, and preventing the semantic-fill publication from cloning/materializing/checkpointing derived. Remaining for follow-up owners: transactional path-status batching; generation-pinned navigation reader caching and broader query benchmarks; semantic request-setup work on the drain thread; allocator/type-specific RSS census. The two samples demonstrate released resident memory but do not establish a leak-free long soak or attribute every allocation.
 
 ### Read-side measurements
 

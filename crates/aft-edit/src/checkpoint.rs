@@ -3472,7 +3472,7 @@ mod tests {
         ] {
             let storage = tempfile::tempdir().unwrap();
             let (file, _files) = temp_file("target.txt", "original");
-            let session = "019de471-4fdc-762d-9286-624dfad0b5fe";
+            let session = "9924a47a-71d9-bd7f-0578-33f9c3ed9926";
             let mut store = fresh_checkpoint_store(storage.path());
             store.set_storage_dir_for_harness(storage.path().to_path_buf(), owner.clone());
             let created = with_request_harness(&owner.wire_label(), || {

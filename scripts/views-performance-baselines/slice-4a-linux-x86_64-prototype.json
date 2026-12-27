@@ -98,7 +98,7 @@
       "root_index": 1,
       "repetition": 0,
       "position": 0,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-1",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-1",
       "semantic": {
         "bind_to_ready_s": 1.4106429379899055
       },
@@ -141,7 +141,7 @@
       "root_index": 2,
       "repetition": 0,
       "position": 1,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-2",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-2",
       "semantic": {
         "bind_to_ready_s": 1.4613166758790612
       },
@@ -184,7 +184,7 @@
       "root_index": 3,
       "repetition": 0,
       "position": 2,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-3",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-3",
       "semantic": {
         "bind_to_ready_s": 1.4639257118105888
       },
@@ -227,7 +227,7 @@
       "root_index": 4,
       "repetition": 0,
       "position": 3,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-4",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-4",
       "semantic": {
         "bind_to_ready_s": 1.4573644138872623
       },
@@ -270,7 +270,7 @@
       "root_index": 5,
       "repetition": 0,
       "position": 4,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-5",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-5",
       "semantic": {
         "bind_to_ready_s": 1.4082343271002173
       },
@@ -313,7 +313,7 @@
       "root_index": 6,
       "repetition": 1,
       "position": 0,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-6",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-6",
       "semantic": {
         "bind_to_ready_s": 1.3486427189782262
       },
@@ -356,7 +356,7 @@
       "root_index": 7,
       "repetition": 1,
       "position": 1,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-7",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-7",
       "semantic": {
         "bind_to_ready_s": 1.3248979810159653
       },
@@ -399,7 +399,7 @@
       "root_index": 8,
       "repetition": 1,
       "position": 2,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-8",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-8",
       "semantic": {
         "bind_to_ready_s": 1.2955488488078117
       },
@@ -442,7 +442,7 @@
       "root_index": 9,
       "repetition": 1,
       "position": 3,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-9",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-9",
       "semantic": {
         "bind_to_ready_s": 1.3239146911073476
       },
@@ -485,7 +485,7 @@
       "root_index": 10,
       "repetition": 1,
       "position": 4,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-10",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-10",
       "semantic": {
         "bind_to_ready_s": 1.338903991971165
       },
@@ -528,7 +528,7 @@
       "root_index": 11,
       "repetition": 2,
       "position": 0,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-11",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-11",
       "semantic": {
         "bind_to_ready_s": 1.4235850959084928
       },
@@ -571,7 +571,7 @@
       "root_index": 12,
       "repetition": 2,
       "position": 1,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-12",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-12",
       "semantic": {
         "bind_to_ready_s": 1.2663209540769458
       },
@@ -614,7 +614,7 @@
       "root_index": 13,
       "repetition": 2,
       "position": 2,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-13",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-13",
       "semantic": {
         "bind_to_ready_s": 2.90421099611558
       },
@@ -657,7 +657,7 @@
       "root_index": 14,
       "repetition": 2,
       "position": 3,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-14",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-14",
       "semantic": {
         "bind_to_ready_s": 1.3855332098901272
       },
@@ -700,7 +700,7 @@
       "root_index": 15,
       "repetition": 2,
       "position": 4,
-      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/root-15",
+      "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/root-15",
       "semantic": {
         "bind_to_ready_s": 1.637600971153006
       },
@@ -755,7 +755,7 @@
     "root_index": 0,
     "repetition": null,
     "position": null,
-    "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_735689e06642cc1b/target/slice-4a-g1-prototype-trigram/repo",
+    "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_db4171c1c1a78fa8/target/slice-4a-g1-prototype-trigram/repo",
     "semantic": {
       "bind_to_ready_s": 969.324199117953
     },

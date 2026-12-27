@@ -6,7 +6,7 @@ The original claim that `bash-8f0c2baa8a36ef34` had been erased was false. The S
 
 Correct queries show:
 
-- `bash_tasks` is intact: harness `opencode`, session `ses_331acff95fferWZOYF1pG0cjOn`, status `failed`, exit code 1, started 19:23:52Z, completed 19:25:26Z (94 seconds).
+- `bash_tasks` is intact: harness `opencode`, session `ses_cc6c1452a963e423fd0ae078da`, status `failed`, exit code 1, started 19:23:52Z, completed 19:25:26Z (94 seconds).
 - `bash_pattern_watches` is intact with `pending_match=1`, `scanning=0`, `match_text='(fail)'`, and `match_offset=756237`.
 - The watchdog found and durably recorded the match, but no notification reached the session.
 - A later query found the task bundle absent from `opencode/bash-tasks/a5ddf3872780000a/`, matching eventual one-hour `cleanup_finished` bundle-only retirement. There is no quarantine entry. This does not prove the bundle was already absent during the earlier status failure.

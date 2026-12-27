@@ -37,7 +37,7 @@ Both builds succeeded. SHA-256 of the preserved executables:
 
 Source references below are relative to `crates/aft/src/` at the main SHA unless prefixed **tag:**. Observed means execution of the preserved binary, not execution of a reimplementation of its reader. “Future probe” means an intentionally unsupported version **99** in a copied fixture; it is not a claim that main writes version 99. Unsupported-header probes do not synthesize a complete future layout.
 
-Raw local evidence is retained under the task worktree's ignored `target/rollback-audit/`: `probe.py`, `future.py`, `followup.py`, `view-future.py`, per-run `.stdout`, `.stderr`, `.files.json`, and future-probe `.before.json`. Only this document is committed. The worktree is `bg_5296aecce78141f9` under the Alfonso worktrees directory. The tables and log excerpts here are the durable evidence summary; local scratch files are not a shipped test suite.
+Raw local evidence is retained under the task worktree's ignored `target/rollback-audit/`: `probe.py`, `future.py`, `followup.py`, `view-future.py`, per-run `.stdout`, `.stderr`, `.files.json`, and future-probe `.before.json`. Only this document is committed. The worktree is `bg_7bec5b099fa4654e` under the Alfonso worktrees directory. The tables and log excerpts here are the durable evidence summary; local scratch files are not a shipped test suite.
 
 ## Format inventory
 

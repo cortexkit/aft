@@ -6235,7 +6235,7 @@ async fn drive_checkpoint_rebind_daemon(input: FakeDaemonInput) {
     std::fs::create_dir_all(&nested).unwrap();
     let file = nested.join("pool-authority.test.ts");
     std::fs::write(&file, "checkpoint contents").unwrap();
-    let session = "019de471-4fdc-762d-9286-624dfad0b5fe";
+    let session = "9924a47a-71d9-bd7f-0578-33f9c3ed9926";
     let doc = json!({ "indexes": { "trigram": false, "semantic": false, "callgraph": false } });
     send_route_bind_with_harness_session_principal_and_doc(
         &mut stream,

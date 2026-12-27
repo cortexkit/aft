@@ -59,7 +59,7 @@ recorded ones.
 ### Read-only look for real responses on this machine
 
 - `~/.local/state/cortexkit/aft/gh-shim/seam-state.json`: `bound_holder`
-  `prefrontal-core`, binding `cortexkit/insula` → `agent_2fd02cfeb9c0484f`,
+  `prefrontal-core`, binding `cortexkit/insula` → `agent_1a06678b90cf1ffc`,
   `last_seam_refusal` `{"code":"custody_unreachable","at_unix_secs":1790181348}`.
   That code is the only real holder output found. The shim stores the code
   alone, not the response bytes, so `refusal-custody_unreachable.response.json`
