@@ -360,7 +360,7 @@ fn vector(name: &str, request: Value, result: Result<Value, ErrorBody>) {
     let actual = json!({"request":request,"reply":reply});
     let dir =
         Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/aft-copy-session-v1");
+            .join("../../test-vectors/aft-copy-session-v1.1");
     let path = dir.join(format!("{name}.json"));
     if std::env::var_os("AFT_UPDATE_COPY_SESSION_VECTORS").as_deref() == Some("1".as_ref()) {
         fs::create_dir_all(dir).unwrap();

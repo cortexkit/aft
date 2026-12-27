@@ -1,0 +1,26 @@
+{
+  "request": {
+    "op": "agent_data.copy_session",
+    "params": {
+      "request_key": "copy",
+      "from": {
+        "harness": "pi",
+        "session": "old-chat"
+      },
+      "to": {
+        "harness": "broca",
+        "session": "new-chat"
+      },
+      "folder": "/projects/chat/subfolder"
+    }
+  },
+  "reply": {
+    "done": {
+      "undo_files": 1,
+      "undo_entries": 1,
+      "checkpoints": 0,
+      "dropped": {},
+      "already_done": false
+    }
+  }
+}
