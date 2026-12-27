@@ -668,7 +668,7 @@ fn project_control_rollback_replay_preserves_existing_git_and_quarantines_new_ho
         b"ref: refs/heads/main\n"
     );
     assert_eq!(fs::read(git.join("config")).unwrap(), b"changed");
-    assert!(!git.join("hooks").exists());
+    assert!(!git.join("hooks").exists(), "{completion:?}");
     assert_eq!(
         fs::read(quarantined_entry(&f, "hooks").join("pre-commit")).unwrap(),
         b"fixture"
