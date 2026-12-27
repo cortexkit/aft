@@ -78,7 +78,7 @@ The list covers a time window, so changes made by other processes in that window
 
 `bash.env` adds fixed variables to every local shell command (for example, `"env": { "TZ": "UTC" }`). Both tiers accept it, with one shape:
 
-- **User tier** always applies. **Project tier** applies only while the project is on the filter trust list (`aft doctor filters trust`), checked on every command, and a linked worktree inherits its main checkout's trust. Untrusting a project takes effect on the next command, with no reload.
+- **User tier** always applies. **Project tier** applies only while the project is trusted (`aft doctor filters trust`), checked on every command; a linked worktree inherits its main checkout's trust unless trust was explicitly withdrawn from the worktree. Untrusting a project takes effect on the next command, with no reload.
 - On the same name, **the user value wins** and the project value is ignored; a project can add names but cannot undo a user's. A harness block's `bash.env` merges its names into that tier's base map instead of replacing it.
 - Refused names reject the whole config, naming the key: names that hijack startup, redirect a lookup root, inject into an interpreter or Git, or drive AFT, the sandbox, or a build worker are refused at both tiers, and credentials, identity, proxy, and TLS-trust names are refused at the project tier only. Matching is case-insensitive on every platform.
 - `bash.runon_env` (user tier only) lists the `bash.env` names whose value also goes to a `runon` build-server job. Every other value applies to local commands only, a project's values are never sent, and the job's disclosure names what it did not receive.

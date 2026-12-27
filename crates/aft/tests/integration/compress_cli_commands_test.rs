@@ -131,26 +131,51 @@ replacement = "project filter active"
 }
 
 #[test]
-fn untrust_project_removes_trusted_path() {
+fn restored_filter_trust_file_does_not_restore_withdrawn_trust() {
     let project = tempdir().unwrap();
     let storage = tempdir().unwrap();
+    write_filter(
+        &project.path().join(".cortexkit/aft/filters"),
+        "project-specific",
+        "[filter]\nmatches = [\"project-specific\"]\n",
+    );
     let mut aft = AftProcess::spawn();
     configure(&mut aft, project.path(), storage.path());
 
-    let trust = aft.send(
-        &json!({ "id": "trust", "command": "trust_filter_project", "project_root": project.path() })
-            .to_string(),
-    );
-    assert_eq!(trust["success"], true);
+    let trust_request =
+        json!({ "id": "trust", "command": "trust_filter_project", "project_root": project.path() })
+            .to_string();
+    assert_eq!(aft.send(&trust_request)["success"], true);
+    let trust_file = storage.path().join("trusted-filter-projects.json");
+    let backup = fs::read(&trust_file).unwrap();
     let untrust = aft.send(
         &json!({ "id": "untrust", "command": "untrust_filter_project", "project_root": project.path() })
             .to_string(),
     );
     assert_eq!(untrust["success"], true, "untrust failed: {untrust}");
     assert_eq!(untrust["trusted"], false);
+    assert!(aft.shutdown().success());
 
-    let list = aft.send(&json!({ "id": "list", "command": "list_filters" }).to_string());
-    assert_eq!(list["trusted_projects"].as_array().unwrap().len(), 0);
+    fs::write(&trust_file, backup).unwrap();
+    let mut restarted = AftProcess::spawn();
+    configure(&mut restarted, project.path(), storage.path());
+    let check = |aft: &mut AftProcess, trusted| {
+        let list = aft.send(&json!({ "id": "list", "command": "list_filters" }).to_string());
+        let filter = list["filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|filter| filter["name"] == "project-specific")
+            .unwrap();
+        assert_eq!(filter["trusted"], trusted);
+        assert_eq!(
+            list["trusted_projects"].as_array().unwrap().len(),
+            usize::from(trusted)
+        );
+    };
+    check(&mut restarted, false);
+    assert_eq!(restarted.send(&trust_request)["trusted"], true);
+    check(&mut restarted, true);
 }
 
 #[test]

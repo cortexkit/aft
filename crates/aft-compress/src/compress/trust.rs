@@ -12,17 +12,16 @@
 //! it survives across bridge restarts and OpenCode restarts.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
 
+use aft_base::durability::{self, AtomicWriteDurability};
+use aft_base::project_trust_journal::{Decision, Replay};
 use aft_base::{fs_lock, private_storage};
 
 const TRUST_FILE: &str = "trusted-filter-projects.json";
-static TRUST_SAVE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct TrustState {
@@ -58,13 +57,34 @@ pub fn is_project_trusted(storage_dir: Option<&Path>, project_root: &Path) -> bo
 /// controls. Compression filters deliberately keep the exact-root rule
 /// (`is_project_trusted`) and do not inherit.
 pub fn is_project_env_trusted(storage_dir: Option<&Path>, project_root: &Path) -> bool {
-    if is_project_trusted(storage_dir, project_root) {
+    storage_dir.is_some_and(|dir| is_project_env_trusted_with_staged(dir, project_root, None))
+}
+
+/// A session can still use grants from a legacy list under its harness folder.
+/// Trust commands write only to the host root, whose journal covers both lists.
+pub fn is_project_env_trusted_with_staged(
+    host_dir: &Path,
+    project_root: &Path,
+    staged_dir: Option<&Path>,
+) -> bool {
+    let Ok(canonical) = project_root.canonicalize() else {
+        return false;
+    };
+    let Ok((state, replay)) = load_for_decision(host_dir, staged_dir) else {
+        return false;
+    };
+    let trusted = state.trusted_projects;
+    let project = canonical.to_string_lossy();
+    if trusted.is_empty() || replay.is_withdrawn(&project) {
+        return false;
+    }
+    if trusted.contains(project.as_ref()) {
         return true;
     }
-    match main_checkout_of(project_root) {
-        Some(main) => is_project_trusted(storage_dir, &main),
-        None => false,
-    }
+    main_checkout_of(project_root).is_some_and(|main| {
+        let main = main.to_string_lossy();
+        !replay.is_withdrawn(&main) && trusted.contains(main.as_ref())
+    })
 }
 
 /// The main checkout of a linked worktree, or `None` for a main checkout, a
@@ -177,27 +197,37 @@ pub fn trust_project(storage_dir: &Path, project_root: &Path) -> Result<(), Stri
     let canonical = project_root
         .canonicalize()
         .map_err(|e| format!("canonicalize {}: {e}", project_root.display()))?;
+    let project = canonical.to_string_lossy();
     with_trust_lock(storage_dir, || {
-        let mut state = load(storage_dir).unwrap_or_default();
-        state
-            .trusted_projects
-            .insert(canonical.display().to_string());
-        save(storage_dir, &state)
+        let mut replay = Replay::read(storage_dir)?;
+        let mut state = load_raw(storage_dir).unwrap_or_default();
+        state.trusted_projects.insert(project.to_string());
+        // Publish the grant before lifting its veto so an interrupted trust
+        // cannot activate an old grant restored from a backup.
+        save(storage_dir, &state)?;
+        if replay.is_withdrawn(&project) {
+            replay.record(storage_dir, &project, Decision::Trust)?;
+        }
+        Ok(())
     })
+    .map_err(|error| error.to_string())
 }
 
-/// Remove a project from the trusted set. No-op if the project wasn't trusted.
+/// Withdraw trust even if it was inherited or the file no longer has the grant.
 pub fn untrust_project(storage_dir: &Path, project_root: &Path) -> Result<(), String> {
     let canonical = project_root
         .canonicalize()
         .map_err(|e| format!("canonicalize {}: {e}", project_root.display()))?;
+    let project = canonical.to_string_lossy();
     with_trust_lock(storage_dir, || {
-        let mut state = load(storage_dir).unwrap_or_default();
-        state
-            .trusted_projects
-            .remove(&canonical.display().to_string());
+        // The withdrawal must already hold if publication of the new list is
+        // interrupted, even for readers still looking at the old trust file.
+        Replay::read(storage_dir)?.record(storage_dir, &project, Decision::Untrust)?;
+        let mut state = load_raw(storage_dir).unwrap_or_default();
+        state.trusted_projects.remove(project.as_ref());
         save(storage_dir, &state)
     })
+    .map_err(|error| error.to_string())
 }
 
 /// List all trusted project paths (for `aft doctor filters trust --list`).
@@ -215,57 +245,85 @@ fn trust_lock_path(storage_dir: &Path) -> PathBuf {
     trust_path(storage_dir).with_extension("json.lock")
 }
 
-fn with_trust_lock<T>(
-    storage_dir: &Path,
-    action: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    private_storage::open_root(storage_dir)
-        .map_err(|e| format!("create_dir_all {}: {e}", storage_dir.display()))?;
+fn with_trust_lock<T>(storage_dir: &Path, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    private_storage::open_root(storage_dir)?;
     let lock_path = trust_lock_path(storage_dir);
-    let _guard = fs_lock::acquire(&lock_path)
-        .map_err(|e| format!("acquire trust lock {}: {e}", lock_path.display()))?;
+    let _guard = fs_lock::acquire(&lock_path).map_err(io::Error::other)?;
     action()
 }
 
-fn load(storage_dir: &Path) -> Result<TrustState, String> {
-    let path = trust_path(storage_dir);
-    let bytes = match fs::read(&path) {
+fn load(storage_dir: &Path) -> io::Result<TrustState> {
+    let (mut state, replay) = load_for_decision(storage_dir, None)?;
+    state
+        .trusted_projects
+        .retain(|project| !replay.is_withdrawn(project));
+    Ok(state)
+}
+
+fn load_for_decision(
+    host_dir: &Path,
+    staged_dir: Option<&Path>,
+) -> io::Result<(TrustState, Replay)> {
+    let mut state = load_raw(host_dir).unwrap_or_default();
+    if let Some(dir) = staged_dir.filter(|dir| *dir != host_dir) {
+        state
+            .trusted_projects
+            .extend(load_raw(dir).unwrap_or_default().trusted_projects);
+    }
+    // The JSON list can be restored independently of SQLite. Also, a
+    // downgraded reader can grant trust without lifting the withdrawal:
+    // trust must be given again by a version that records the decision.
+    let replay = if state.trusted_projects.is_empty() {
+        Replay::default()
+    } else {
+        Replay::read(host_dir)?
+    };
+    Ok((state, replay))
+}
+
+fn load_raw(storage_dir: &Path) -> io::Result<TrustState> {
+    let bytes = match fs::read(trust_path(storage_dir)) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Ok(TrustState::default());
         }
-        Err(e) => return Err(format!("read {}: {e}", path.display())),
+        Err(e) => return Err(e),
     };
-    serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn save(storage_dir: &Path, state: &TrustState) -> Result<(), String> {
-    private_storage::open_root(storage_dir)
-        .map_err(|e| format!("create_dir_all {}: {e}", storage_dir.display()))?;
-    let path = trust_path(storage_dir);
-    let tmp_path = save_temp_path(&path);
-    let bytes =
-        serde_json::to_vec_pretty(state).map_err(|e| format!("serialize trust state: {e}"))?;
-    private_storage::write(&tmp_path, &bytes)
-        .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
-    if let Err(e) = fs::rename(&tmp_path, &path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "rename {} → {}: {e}",
-            tmp_path.display(),
-            path.display()
-        ));
-    }
-    Ok(())
+fn save(storage_dir: &Path, state: &TrustState) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(state)?;
+    durability::atomic_write(
+        &trust_path(storage_dir),
+        &bytes,
+        AtomicWriteDurability::FileAndDirectory,
+    )
 }
 
-fn save_temp_path(path: &Path) -> PathBuf {
-    let seq = TRUST_SAVE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    path.with_extension(format!("json.tmp.{}.{}.{}", std::process::id(), nanos, seq))
+/// The legacy host-state command still mirrors raw values. Only a value with
+/// the actual trust schema can express removals, and this mirror cannot lift
+/// an explicit withdrawal.
+pub fn write_legacy_state(storage_dir: &Path, value: &str) -> io::Result<()> {
+    with_trust_lock(storage_dir, || {
+        if let Ok(replacement) = serde_json::from_str::<TrustState>(value) {
+            let current = load_raw(storage_dir).unwrap_or_default();
+            let mut replay = Replay::read(storage_dir)?;
+            for project in current
+                .trusted_projects
+                .difference(&replacement.trusted_projects)
+            {
+                if !replay.is_withdrawn(project) {
+                    replay.record(storage_dir, project, Decision::Untrust)?;
+                }
+            }
+        }
+        durability::atomic_write(
+            &trust_path(storage_dir),
+            value.as_bytes(),
+            AtomicWriteDurability::FileAndDirectory,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -297,6 +355,105 @@ mod tests {
         trust_project(storage.path(), project.path()).unwrap();
         untrust_project(storage.path(), project.path()).unwrap();
         assert!(!is_project_trusted(Some(storage.path()), project.path()));
+    }
+
+    #[test]
+    fn restored_file_does_not_load_withdrawn_project_filters() {
+        use crate::compress::{build_registry_for_paths, project_filter_dir};
+        use aft_base::{config::ProjectFilters, harness::Harness};
+
+        let storage = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let dir = project_filter_dir(project.path());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("project.toml"),
+            "[filter]\nmatches = [\"project-fixture\"]\n",
+        )
+        .unwrap();
+        let loads = || {
+            build_registry_for_paths(
+                Harness::Opencode,
+                Some(storage.path()),
+                Some(project.path()),
+                ProjectFilters::TrustedOnly,
+            )
+            .lookup("project-fixture")
+            .is_some()
+        };
+
+        trust_project(storage.path(), project.path()).unwrap();
+        assert!(loads());
+        let path = trust_path(storage.path());
+        let backup = fs::read(&path).unwrap();
+        untrust_project(storage.path(), project.path()).unwrap();
+        fs::write(path, backup).unwrap();
+        assert!(!loads());
+        trust_project(storage.path(), project.path()).unwrap();
+        assert!(loads());
+    }
+
+    #[test]
+    fn interrupted_untrust_leaves_the_old_file_but_not_its_authority() {
+        let storage = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        trust_project(storage.path(), project.path()).unwrap();
+        let path = trust_path(storage.path());
+        let original = fs::read(&path).unwrap();
+
+        // Stop publication immediately before creating the trust file's temp.
+        durability::BEFORE_TEMP_CREATE.with(|slot| {
+            slot.replace(Some(Box::new(|temp| fs::create_dir(temp).unwrap())));
+        });
+        assert!(untrust_project(storage.path(), project.path()).is_err());
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert!(!is_project_trusted(Some(storage.path()), project.path()));
+        assert!(list_trusted(storage.path()).is_empty());
+    }
+
+    #[test]
+    fn interrupted_retrust_leaves_the_withdrawal_in_place() {
+        let storage = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        trust_project(storage.path(), project.path()).unwrap();
+        untrust_project(storage.path(), project.path()).unwrap();
+
+        // Stop after the trust file has been published, before lifting the veto.
+        durability::FAIL_DIRECTORY_SYNC.with(|slot| {
+            slot.replace(Some(storage.path().to_path_buf()));
+        });
+        assert!(trust_project(storage.path(), project.path()).is_err());
+        assert_eq!(load_raw(storage.path()).unwrap().trusted_projects.len(), 1);
+        assert!(!is_project_trusted(Some(storage.path()), project.path()));
+        trust_project(storage.path(), project.path()).unwrap();
+        assert!(is_project_trusted(Some(storage.path()), project.path()));
+    }
+
+    #[test]
+    fn damaged_journal_lines_do_not_lift_a_withdrawal_or_untrust_other_projects() {
+        let storage = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        trust_project(storage.path(), project.path()).unwrap();
+        trust_project(storage.path(), other.path()).unwrap();
+        let original = fs::read(trust_path(storage.path())).unwrap();
+        untrust_project(storage.path(), project.path()).unwrap();
+        fs::write(trust_path(storage.path()), original).unwrap();
+
+        let path = storage
+            .path()
+            .join(aft_base::project_trust_journal::FILE_NAME);
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"\n{\"decision\":\"trust\",").unwrap();
+        drop(file);
+        assert!(!is_project_trusted(Some(storage.path()), project.path()));
+        assert!(is_project_trusted(Some(storage.path()), other.path()));
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(path).unwrap();
+        assert!(!is_project_trusted(Some(storage.path()), other.path()));
+        assert!(list_trusted(storage.path()).is_empty());
     }
 
     #[test]
