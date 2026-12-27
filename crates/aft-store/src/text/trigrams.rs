@@ -42,6 +42,8 @@ impl ContentTrigrams {
         if bytes.len() < 3 {
             return Self::default();
         }
+        // A trigram and its mask share one word, trigram in the high bits, so
+        // that sorting compares and moves plain numbers.
         let mut all = Vec::with_capacity(bytes.len() - 2);
         for start in 0..=bytes.len() - 3 {
             let trigram = pack(
@@ -50,11 +52,12 @@ impl ContentTrigrams {
                 fold(bytes[start + 2]),
             );
             let mask = bytes.get(start + 3).map_or(0, |next| next_bit(*next));
-            all.push((trigram, mask));
+            all.push((trigram << 8) | u32::from(mask));
         }
-        all.sort_unstable_by_key(|(trigram, _)| *trigram);
+        sort_by_trigram(&mut all);
         let mut entries: Vec<(u32, u8)> = Vec::new();
-        for (trigram, mask) in all {
+        for word in all {
+            let (trigram, mask) = (word >> 8, (word & 0xff) as u8);
             match entries.last_mut() {
                 Some(last) if last.0 == trigram => last.1 |= mask,
                 _ => entries.push((trigram, mask)),
@@ -88,6 +91,38 @@ impl ContentTrigrams {
 
 crate::heap_bytes_of_fields!(ContentTrigrams { entries });
 
+/// Below this many words a comparison sort is faster than counting.
+const RADIX_MIN: usize = 1024;
+
+/// Sorts words by their upper 24 bits. Words with the same trigram may end in
+/// any order.
+fn sort_by_trigram(words: &mut Vec<u32>) {
+    if words.len() < RADIX_MIN {
+        words.sort_unstable();
+        return;
+    }
+    let mut counts = [[0_usize; 256]; 3];
+    for word in words.iter() {
+        let [_, low, middle, high] = word.to_le_bytes();
+        counts[0][usize::from(low)] += 1;
+        counts[1][usize::from(middle)] += 1;
+        counts[2][usize::from(high)] += 1;
+    }
+    let mut sorted = vec![0; words.len()];
+    for (byte, counts) in counts.iter_mut().enumerate() {
+        let mut next = 0;
+        for count in counts.iter_mut() {
+            next += std::mem::replace(count, next);
+        }
+        for word in words.iter() {
+            let slot = &mut counts[usize::from(word.to_le_bytes()[byte + 1])];
+            sorted[*slot] = *word;
+            *slot += 1;
+        }
+        std::mem::swap(words, &mut sorted);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +140,44 @@ mod tests {
                 .all(|pair| pair[0].0 < pair[1].0)
         );
         assert_eq!(ContentTrigrams::of(b"ab").distinct(), 0);
+    }
+
+    #[test]
+    fn a_long_content_has_the_trigrams_a_map_collects() {
+        // Bytes of a small generator: every value occurs, many trigrams repeat.
+        let mut state = 0x2545_f491_u32;
+        let bytes: Vec<u8> = (0..20_000)
+            .map(|index| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let byte = (state >> 24) as u8;
+                if index % 3 == 0 {
+                    byte
+                } else {
+                    byte % 7 + b'A'
+                }
+            })
+            .collect();
+        for len in [
+            RADIX_MIN,
+            RADIX_MIN + 1,
+            RADIX_MIN + 2,
+            RADIX_MIN + 3,
+            bytes.len(),
+        ] {
+            let mut expected = std::collections::BTreeMap::<u32, u8>::new();
+            for start in 0..len - 2 {
+                let at = |offset: usize| fold(bytes[start + offset]);
+                let next = (start + 3 < len).then(|| next_bit(bytes[start + 3]));
+                *expected.entry(pack(at(0), at(1), at(2))).or_default() |= next.unwrap_or(0);
+            }
+            assert_eq!(
+                ContentTrigrams::of(&bytes[..len]).entries(),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{len} bytes"
+            );
+        }
     }
 
     #[test]

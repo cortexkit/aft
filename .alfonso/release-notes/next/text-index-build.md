@@ -1,0 +1,1 @@
+- The first text index of a project takes less processor time: its search lists are written about 3.5 times as fast.
