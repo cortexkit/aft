@@ -31,10 +31,46 @@ impl Bindings {
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .unwrap_or(raw);
-        if unquoted == "$(mktemp -d)" {
+        if self.makes_temp_folder(unquoted) {
             return Some(RUNNER_TEMP.into());
         }
         expand_word(raw, |name| self.0.get(name).map(String::as_str))
+    }
+
+    /// Whether `raw` is `$(mktemp -d)`, also with a name for the new folder
+    /// that puts it into the runner's temporary folder or into `/tmp`.
+    fn makes_temp_folder(&self, raw: &str) -> bool {
+        let Some(rest) = raw
+            .strip_prefix("$(mktemp -d")
+            .and_then(|rest| rest.strip_suffix(')'))
+        else {
+            return false;
+        };
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(rest) = rest.strip_prefix(' ') else {
+            return false;
+        };
+        let (named, template) = match rest.trim().strip_prefix("-t ") {
+            Some(name) => (true, name.trim()),
+            None => (false, rest.trim()),
+        };
+        if template.is_empty() || template.starts_with('-') || template.contains([' ', ';', '&']) {
+            return false;
+        }
+        // The runner sets TMPDIR, so its fallback is never used there.
+        let template = template.replace("${TMPDIR:-/tmp}", "$TMPDIR");
+        let Some(path) = expand_word(&template, |name| self.0.get(name).map(String::as_str)) else {
+            return false;
+        };
+        let steps_back = path.split('/').any(|part| part == "..");
+        !steps_back
+            && if named {
+                !path.contains('/')
+            } else {
+                is_runner_temp(&path) || path.starts_with("/tmp/") || path.starts_with("/var/tmp/")
+            }
     }
 
     pub(super) fn operand(&self, raw: &str, track_oldpwd: bool) -> Option<String> {
