@@ -138,7 +138,7 @@ impl Project {
         let next = match project_view(reply, Some(&self.id)) {
             Ok(view) => view,
             Err(reason) => {
-                self.keep_after_invalid_reply(&mut current, reason);
+                self.keep_after_invalid_reply(&mut current, reason.as_str());
                 return Ok(Fetched::Answered);
             }
         };

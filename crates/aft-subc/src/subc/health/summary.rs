@@ -1,5 +1,6 @@
 use super::{storage_disk, DataStoreFailedRoots, HealthDiagnosticRollup, HealthReport};
 use crate::data_layer::status::MeaningOff;
+use cortexkit_causes::{Causes, Value, MAX_CAUSES, MAX_SAFE_INTEGER};
 
 /// In display order: an interrupted operation outranks a stale health check,
 /// and an actual degradation outranks a notice on an otherwise healthy report.
@@ -58,8 +59,11 @@ impl Reason {
     }
 }
 
-pub(super) fn pick(reasons: impl IntoIterator<Item = Option<Reason>>) -> Option<Reason> {
-    reasons.into_iter().flatten().min()
+fn pick(reasons: impl IntoIterator<Item = Reason>) -> Vec<Reason> {
+    let mut reasons: Vec<_> = reasons.into_iter().collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    reasons
 }
 
 pub(super) fn rollup(
@@ -70,29 +74,31 @@ pub(super) fn rollup(
     too_busy: bool,
     meaning_off: Option<MeaningOff>,
     warming: bool,
-) -> Option<Reason> {
-    pick([
-        disk_full.then_some(Reason::DiskFull),
-        standing_refused.then_some(Reason::SavedFolderMoved),
-        store.needs_newer_reader.then_some(Reason::IndexNeedsUpdate),
-        (store.count != 0).then_some(Reason::IndexFailed),
-        outages
-            .iter()
-            .filter_map(|outage| match outage.plane {
-                "trigram" => Some(Reason::TextIndexOutage),
-                "semantic" => Some(Reason::MeaningIndexOutage),
-                "callgraph" => Some(Reason::CallGraphOutage),
-                _ => None,
-            })
-            .min(),
-        too_busy.then_some(Reason::BusyHealthCheck),
-        meaning_off.map(|off| match off {
-            MeaningOff::NoModel => Reason::MeaningNeedsModel,
-            MeaningOff::UnusableGraphics => Reason::MeaningUnsupportedGraphics,
-            MeaningOff::EngineNotInstalled => Reason::MeaningNeedsEngine,
-        }),
-        warming.then_some(Reason::PreparingIndexes),
-    ])
+) -> Vec<Reason> {
+    let outages = outages.iter().filter_map(|outage| match outage.plane {
+        "trigram" => Some(Reason::TextIndexOutage),
+        "semantic" => Some(Reason::MeaningIndexOutage),
+        "callgraph" => Some(Reason::CallGraphOutage),
+        _ => None,
+    });
+    pick(
+        [
+            disk_full.then_some(Reason::DiskFull),
+            standing_refused.then_some(Reason::SavedFolderMoved),
+            store.needs_newer_reader.then_some(Reason::IndexNeedsUpdate),
+            (store.count != 0).then_some(Reason::IndexFailed),
+            too_busy.then_some(Reason::BusyHealthCheck),
+            meaning_off.map(|off| match off {
+                MeaningOff::NoModel => Reason::MeaningNeedsModel,
+                MeaningOff::UnusableGraphics => Reason::MeaningUnsupportedGraphics,
+                MeaningOff::EngineNotInstalled => Reason::MeaningNeedsEngine,
+            }),
+            warming.then_some(Reason::PreparingIndexes),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(outages),
+    )
 }
 
 pub(super) fn finish(
@@ -103,49 +109,117 @@ pub(super) fn finish(
     indexing: bool,
     dependency: Option<Reason>,
     settings: Option<&super::super::settings::Session>,
-) {
-    let settings = super::super::settings::note_health(report, settings);
-    report.summary = current_reason(
+) -> Option<Causes> {
+    let settings_health = super::super::settings::note_health(report, settings);
+    let reasons = current_reasons(
         rollup,
         gap_health,
         scheduler_degraded,
         indexing,
         dependency,
-        settings,
+        settings_health.reason,
+        settings_health.approval_pending,
         aft_github::gh_shim::live_owners::bot_writes_unavailable(),
+    );
+    report.summary = reasons.first().map(|reason| reason.text().to_owned());
+    let values = ReasonValues {
+        projects: rollup.failed_projects as u64,
+        free: low_disk_bytes(rollup).unwrap_or_default(),
+        settings: settings_health
+            .skipped
+            .unwrap_or_else(|| Value::names(Vec::<String>::new(), 0)),
+    };
+    Causes::new(
+        reasons
+            .into_iter()
+            .take(MAX_CAUSES)
+            .map(|reason| reason.cause(&values))
+            .collect(),
     )
-    .map(|reason| reason.text().to_owned());
+    .ok()
 }
 
-fn current_reason(
+struct ReasonValues {
+    projects: u64,
+    free: u64,
+    settings: Value,
+}
+
+impl Reason {
+    fn cause(self, values: &ReasonValues) -> cortexkit_causes::Cause {
+        use super::causes;
+        let cause = causes::make(causes::definition(self));
+        match self {
+            Self::IndexFailed => cause.with_value("projects", Value::count(values.projects)),
+            Self::LowDiskSpace => causes::low_disk_space(values.free),
+            Self::SettingsEntriesSkipped => cause.with_value("settings", values.settings.clone()),
+            Self::MeaningNeedsModel => cause
+                .with_value("model", Value::thing("qwen3-embedding-0.6b"))
+                .with_value("download", Value::size(1_203_010_848)),
+            Self::MeaningNeedsEngine => cause.with_value("module", Value::thing("synapse")),
+            Self::DiskFull
+            | Self::WatchGap
+            | Self::WatchGapUnconfirmed
+            | Self::BusUnavailable
+            | Self::SavedFolderMoved
+            | Self::IndexNeedsUpdate
+            | Self::CortexKitTooOld
+            | Self::TextIndexOutage
+            | Self::MeaningIndexOutage
+            | Self::CallGraphOutage
+            | Self::FirstHealthCheck
+            | Self::BusyHealthCheck
+            | Self::SettingsFileUnread
+            | Self::GitHubBotsUnavailable
+            | Self::SettingsApprovalPending
+            | Self::MeaningUnsupportedGraphics
+            | Self::PreparingIndexes => cause,
+        }
+    }
+}
+
+fn low_disk_bytes(rollup: &HealthDiagnosticRollup) -> Option<u64> {
+    rollup
+        .storage_disk
+        .iter()
+        .filter_map(|disk| match disk.state {
+            storage_disk::State::Low(free) => Some(free.min(MAX_SAFE_INTEGER)),
+            _ => None,
+        })
+        .min()
+}
+
+fn current_reasons(
     rollup: &HealthDiagnosticRollup,
     gap_health: &serde_json::Value,
     scheduler_degraded: bool,
     indexing: bool,
     dependency: Option<Reason>,
     settings: Option<Reason>,
+    approval_pending: bool,
     github_bots_unavailable: bool,
-) -> Option<Reason> {
-    pick([
-        rollup.summary_reason,
-        (gap_health["status"] != "ok").then(|| {
-            if gap_health["reason"] == "watch_gap_persistence_unconfirmed" {
-                Reason::WatchGapUnconfirmed
-            } else {
-                Reason::WatchGap
-            }
-        }),
-        scheduler_degraded.then_some(Reason::BusyHealthCheck),
-        indexing.then_some(Reason::PreparingIndexes),
-        dependency,
-        rollup
-            .storage_disk
-            .iter()
-            .any(|disk| matches!(disk.state, storage_disk::State::Low(_)))
-            .then_some(Reason::LowDiskSpace),
-        settings,
-        github_bots_unavailable.then_some(Reason::GitHubBotsUnavailable),
-    ])
+) -> Vec<Reason> {
+    pick(
+        [
+            (gap_health["status"] != "ok").then(|| {
+                if gap_health["reason"] == "watch_gap_persistence_unconfirmed" {
+                    Reason::WatchGapUnconfirmed
+                } else {
+                    Reason::WatchGap
+                }
+            }),
+            scheduler_degraded.then_some(Reason::BusyHealthCheck),
+            indexing.then_some(Reason::PreparingIndexes),
+            dependency,
+            low_disk_bytes(rollup).map(|_| Reason::LowDiskSpace),
+            settings,
+            approval_pending.then_some(Reason::SettingsApprovalPending),
+            github_bots_unavailable.then_some(Reason::GitHubBotsUnavailable),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(rollup.summary_reasons.iter().copied()),
+    )
 }
 
 #[cfg(test)]

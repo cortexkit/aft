@@ -199,7 +199,7 @@ pub(super) async fn send_cached_health_response(
         settings,
     );
     health::with_route_ownership_summary(&mut report, ownership_summary);
-    let body = serde_json::to_vec(&ModuleControlResponse::from(report)).map_err(SubcError::Json)?;
+    let body = serde_json::to_vec(&report).map_err(SubcError::Json)?;
     let response = Frame::build_with_version(
         frame.header.ver,
         FrameType::Response,

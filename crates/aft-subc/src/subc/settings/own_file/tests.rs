@@ -356,9 +356,13 @@ async fn aft_starts_with_a_file_that_the_service_refuses() {
 
     let mut report = subc_protocol::session::HealthReport::ok();
     report.metrics = Some(json!({}));
-    let notice = note_health(&mut report, Some(&session)).unwrap();
-    assert_eq!(notice, Reason::SettingsEntriesSkipped);
-    assert!(!notice.text().contains("my_note"));
+    let notice = note_health(&mut report, Some(&session));
+    assert_eq!(notice.reason, Some(Reason::SettingsEntriesSkipped));
+    assert!(!notice.reason.unwrap().text().contains("my_note"));
+    assert_eq!(
+        notice.skipped,
+        Some(cortexkit_causes::Value::names(["my_note"], 1))
+    );
     assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(
         report.metrics.as_ref().unwrap()["settings"]["file_refused"],
@@ -367,7 +371,10 @@ async fn aft_starts_with_a_file_that_the_service_refuses() {
 
     report.status = subc_protocol::session::HealthStatus::Degraded;
     report.detail = Some("index storage is full".into());
-    assert_eq!(note_health(&mut report, Some(&session)), Some(notice));
+    assert_eq!(
+        note_health(&mut report, Some(&session)).reason,
+        notice.reason
+    );
     let detail = report.detail.unwrap();
     assert!(detail.starts_with("index storage is full\n"), "{detail}");
     assert!(detail.contains("my_note"));
@@ -416,12 +423,32 @@ async fn an_unapproved_file_is_not_read_while_approval_is_on_or_unknown() {
         assert!(health(&session).unwrap().contains("standard settings"));
         let mut report = subc_protocol::session::HealthReport::ok();
         assert_eq!(
-            note_health(&mut report, Some(&session)),
+            note_health(&mut report, Some(&session)).reason,
             Some(Reason::SettingsFileUnread)
         );
         assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
+}
+
+#[test]
+fn health_summary_settings_names_do_not_leak_paths_and_stay_bounded() {
+    let mut skipped = vec![
+        "/folder~1private".into(),
+        "/C:\\work".into(),
+        "/path\nname".into(),
+    ];
+    skipped.extend((0..25).map(|i| format!("/settings/key_{i}")));
+    let cortexkit_causes::Value::Names { names, total } = skipped_names(&skipped) else {
+        panic!("expected a names value");
+    };
+    assert_eq!(total, 28);
+    assert_eq!(
+        names,
+        (0..20)
+            .map(|i| format!("settings.key_{i}"))
+            .collect::<Vec<_>>()
+    );
 }
 
 /// On a busy computer the answer takes longer than usual. AFT then starts later

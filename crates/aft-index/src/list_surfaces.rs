@@ -1166,6 +1166,18 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "diagnostics.findings v1 is a bounded diagnosis snapshot, not a paginated ledger; samples are removed first, then tail findings, and retained counts are unchanged as required by the vendored contract",
     },
     ExclusionEntry {
+        file: "subc/health/summary.rs",
+        enclosing_item: "finish",
+        location_or_primitive: "take(MAX_CAUSES)",
+        reason: "health causes are a prioritized, bounded snapshot limited by cortexkit.causes/v1, not a paginated tool result",
+    },
+    ExclusionEntry {
+        file: "subc/settings/own_file.rs",
+        enclosing_item: "skipped_names",
+        location_or_primitive: "take(MAX_NAMES)",
+        reason: "the health value carries the exact number of skipped settings and only the permitted name preview, as required by cortexkit.causes/v1",
+    },
+    ExclusionEntry {
         file: "subc/perf_sweep.rs",
         enclosing_item: "summarize_profile, child_output, ChildCapture::drain",
         location_or_primitive: "top eight threads, first stack, leaf frame and child-output ceilings",

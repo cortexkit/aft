@@ -2025,6 +2025,8 @@ jobs:
             release-assets/ck-aft-*
             release-assets/module-aft.md
             release-assets/module-aft.md.sha256
+            release-assets/causes-aft.json
+            release-assets/causes-aft.json.sha256
             release-assets/release-manifest.json
             release-assets/THIRD-PARTY-NOTICES-*.md
           compression-level: 0
@@ -2146,7 +2148,7 @@ jobs:
           sha256sum aft-* > checksums.sha256
           cat checksums.sha256
 
-      # The ZIPs, AFT's documentation page, their checksums,
+      # The ZIPs, AFT's documentation page, cause list, their checksums,
       # release-manifest.json and the notices for the bare binaries. No other
       # step may make them: what people installed from the tested run is what gets
       # published.

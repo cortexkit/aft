@@ -29,6 +29,7 @@ pub(super) mod contention;
 #[cfg(feature = "test-hooks")]
 pub use contention::EXECUTOR_SCHEDULER_CONTENTION_DETAIL;
 use contention::{root_health_rollup_state, scheduler_contention_degraded, RootContention};
+pub(super) mod causes;
 #[path = "health/demand.rs"]
 pub(super) mod demand;
 pub(super) mod dependencies;
@@ -2703,7 +2704,8 @@ fn protected_health_field(field: &str) -> bool {
 pub struct HealthDiagnosticRollup {
     pub status: HealthStatus,
     pub detail: Option<String>,
-    summary_reason: Option<summary::Reason>,
+    summary_reasons: Vec<summary::Reason>,
+    failed_projects: usize,
     pub busy_roots: usize,
     pub generated_at_ms: Option<u64>,
     /// Publication number of this census; 0 for the placeholder served before
@@ -2776,7 +2778,8 @@ impl HealthDiagnosticRollup {
         Self {
             status: HealthStatus::Degraded,
             detail: Some("health diagnostic snapshot is being refreshed".to_string()),
-            summary_reason: Some(summary::Reason::FirstHealthCheck),
+            summary_reasons: vec![summary::Reason::FirstHealthCheck],
+            failed_projects: 0,
             busy_roots: 0,
             generated_at_ms: None,
             generation: 0,
@@ -3068,7 +3071,7 @@ impl HealthRollupCache {
             Err(std::sync::TryLockError::Poisoned(error)) => Arc::clone(&error.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => Arc::new(HealthDiagnosticRollup {
                 stale_reason: Some("cache_contended"),
-                summary_reason: Some(summary::Reason::BusyHealthCheck),
+                summary_reasons: vec![summary::Reason::BusyHealthCheck],
                 ..HealthDiagnosticRollup::unavailable()
             }),
         };
@@ -4386,7 +4389,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
         &data_store_failures,
     );
     let (status, detail) = index_planes::with_outages((status, detail), &index_plane_outages);
-    let summary_reason = summary::rollup(
+    let summary_reasons = summary::rollup(
         disk_full,
         standing_refusals > 0,
         &data_store_failures,
@@ -4481,7 +4484,8 @@ pub fn build_health_diagnostic_rollup_from_actors(
     HealthDiagnosticRollup {
         status,
         detail,
-        summary_reason,
+        summary_reasons,
+        failed_projects: data_store_failures.count,
         busy_roots,
         generated_at_ms: None,
         generation: 0,
@@ -4639,7 +4643,7 @@ fn assemble_health_report_with_settings(
     shared_app: &App,
     indexing_snapshot: impl FnOnce(u64) -> crate::cold_build_limiter::progress::Snapshot,
     settings: Option<&super::settings::Session>,
-) -> HealthReport {
+) -> subc_protocol::session::HealthAnswer {
     // The diagnostic payload is fixed-size and cached. Only probe-purpose
     // liveness signals are read fresh, using atomics or non-blocking snapshots.
     let (rollup, snapshot_age_ms) = cache.snapshot();
@@ -4832,7 +4836,7 @@ fn assemble_health_report_with_settings(
     report.metrics = Some(Value::Object(metrics));
     let dependency = cache.dependencies.apply(&mut report);
     storage_disk::apply(&rollup.storage_disk, &mut report);
-    summary::finish(
+    let causes = summary::finish(
         &mut report,
         &rollup,
         &gap_health,
@@ -4841,7 +4845,7 @@ fn assemble_health_report_with_settings(
         dependency,
         settings,
     );
-    report
+    subc_protocol::session::HealthAnswer::new(report).with_causes(causes)
 }
 
 fn resolved_path_drift_refusal(

@@ -16,6 +16,7 @@ fn health_summary_rollup_names_the_interrupted_work() {
     ];
     for (meaning, expected) in options {
         let actual = rollup(false, false, &no_store, &[], false, meaning, true)
+            .first()
             .unwrap()
             .text();
         assert!(actual.contains(expected), "{actual}");
@@ -33,6 +34,7 @@ fn health_summary_rollup_names_the_interrupted_work() {
         assert!(tracker.observe(&counts, 0).is_empty());
         let outages = tracker.observe(&counts, index_planes::INDEX_PLANE_OUTAGE_MS + 1);
         let actual = rollup(false, false, &no_store, &outages, true, None, true)
+            .first()
             .unwrap()
             .text();
         assert!(
@@ -53,6 +55,7 @@ fn health_summary_rollup_names_the_interrupted_work() {
             ..Default::default()
         };
         let actual = rollup(full, moved, &failed, &[], busy, None, true)
+            .first()
             .unwrap()
             .text();
         assert!(actual.contains(expected), "{actual}");
@@ -64,6 +67,7 @@ fn health_summary_rollup_names_the_interrupted_work() {
         ..Default::default()
     };
     let actual = rollup(false, false, &newer, &[], false, None, true)
+        .first()
         .unwrap()
         .text();
     assert!(actual.contains("made by a newer version"));
@@ -79,7 +83,13 @@ fn health_summary_prefers_outages_to_notices_and_leaves_the_report_verdict_alone
     let mut report = HealthReport::ok();
     report.status = snapshot.status.clone();
     report.detail = Some("operator-only /project/private".into());
-    finish(&mut report, &snapshot, &ok, false, true, None, None);
+    let causes = finish(&mut report, &snapshot, &ok, false, true, None, None).unwrap();
+    let codes: Vec<_> = causes
+        .as_slice()
+        .iter()
+        .map(|cause| cause.code.as_str())
+        .collect();
+    assert_eq!(codes, ["first_check_pending", "indexes_preparing"]);
     let first = report.summary.as_deref().unwrap();
     assert!(first.contains("first health check"));
     assert_valid_text(first);
@@ -89,12 +99,15 @@ fn health_summary_prefers_outages_to_notices_and_leaves_the_report_verdict_alone
         Some("operator-only /project/private")
     );
 
-    snapshot.summary_reason = None;
+    snapshot.summary_reasons.clear();
     snapshot.status = HealthStatus::Ok;
     let both = |gap: &serde_json::Value, dependency, settings| {
-        current_reason(&snapshot, gap, false, true, dependency, settings, true)
-            .unwrap()
-            .text()
+        current_reasons(
+            &snapshot, gap, false, true, dependency, settings, false, true,
+        )
+        .first()
+        .unwrap()
+        .text()
     };
     let confirmed = json!({"status": "degraded", "reason": "retry_overflow"});
     let unconfirmed = json!({"status": "degraded", "reason": "watch_gap_persistence_unconfirmed"});
@@ -131,19 +144,18 @@ fn health_summary_prefers_outages_to_notices_and_leaves_the_report_verdict_alone
         assert!(actual.contains(expected), "{actual}");
         assert_valid_text(actual);
     }
-    assert_eq!(
-        current_reason(&snapshot, &ok, false, false, None, None, false),
-        None
-    );
-    let pending = current_reason(
+    assert!(current_reasons(&snapshot, &ok, false, false, None, None, false, false).is_empty());
+    let pending = current_reasons(
         &snapshot,
         &ok,
         false,
         true,
         None,
         Some(Reason::SettingsApprovalPending),
+        true,
         false,
     )
+    .first()
     .unwrap()
     .text();
     assert!(pending.contains("wait for your approval"));
@@ -154,9 +166,110 @@ fn health_summary_prefers_outages_to_notices_and_leaves_the_report_verdict_alone
         state: storage_disk::State::Low(0),
     }]
     .into();
-    let low = current_reason(&snapshot, &ok, true, true, None, None, true)
+    let low = current_reasons(&snapshot, &ok, true, true, None, None, false, true)
+        .first()
         .unwrap()
         .text();
     assert!(low.contains("Little space") && !low.contains("/secret"));
     assert_valid_text(low);
+}
+
+#[test]
+fn health_summary_checks_every_reason_against_the_catalog_and_prioritizes_the_wire_list() {
+    use Reason::*;
+    let all = [
+        DiskFull,
+        WatchGap,
+        WatchGapUnconfirmed,
+        BusUnavailable,
+        SavedFolderMoved,
+        IndexNeedsUpdate,
+        IndexFailed,
+        CortexKitTooOld,
+        TextIndexOutage,
+        MeaningIndexOutage,
+        CallGraphOutage,
+        LowDiskSpace,
+        FirstHealthCheck,
+        BusyHealthCheck,
+        SettingsFileUnread,
+        SettingsEntriesSkipped,
+        GitHubBotsUnavailable,
+        SettingsApprovalPending,
+        MeaningNeedsModel,
+        MeaningUnsupportedGraphics,
+        MeaningNeedsEngine,
+        PreparingIndexes,
+    ];
+    let list = super::super::causes::cause_list();
+    let values = ReasonValues {
+        projects: 2,
+        free: 4096,
+        settings: Value::names(["bash.env.X"], 1),
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for reason in all {
+        let cause = reason.cause(&values);
+        list.allows(&cause).unwrap();
+        assert!(seen.insert(cause.code));
+        assert_valid_text(reason.text());
+    }
+    assert_eq!(
+        list.causes.len(),
+        seen.len() + 6,
+        "six additional startup codes"
+    );
+
+    let mut rollup = HealthDiagnosticRollup::unavailable();
+    rollup.summary_reasons = vec![
+        IndexNeedsUpdate,
+        DiskFull,
+        SavedFolderMoved,
+        IndexFailed,
+        TextIndexOutage,
+        MeaningIndexOutage,
+        CallGraphOutage,
+        PreparingIndexes,
+    ];
+    rollup.failed_projects = 2;
+    let gap = json!({"status":"degraded"});
+    let mut report = HealthReport::ok();
+    let causes = finish(
+        &mut report,
+        &rollup,
+        &gap,
+        true,
+        true,
+        Some(BusUnavailable),
+        None,
+    )
+    .unwrap();
+    let answer = subc_protocol::session::HealthAnswer::new(report).with_causes(Some(causes));
+    let wire = serde_json::to_value(answer).unwrap();
+    assert_eq!(wire["summary"], DiskFull.text());
+    assert_eq!(
+        wire["causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cause| cause["code"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "disk_full",
+            "command_message_missed",
+            "command_results_delayed",
+            "saved_folder_moved",
+            "index_from_newer_version",
+            "index_update_failed",
+            "text_index_late",
+            "meaning_index_late"
+        ]
+    );
+    assert_eq!(wire["causes"][5]["values"], json!({"projects":2}));
+    let legacy: subc_protocol::session::ModuleControlResponse =
+        serde_json::from_value(wire).unwrap();
+    assert_eq!(
+        legacy.health_report().unwrap().summary.as_deref(),
+        Some(DiskFull.text())
+    );
 }

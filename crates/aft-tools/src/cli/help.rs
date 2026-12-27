@@ -159,6 +159,11 @@ pub const COMMANDS: &[Command] = &[
     ),
     command!("--version", "[--help|-h]", "Print the version."),
     command!(
+        "--causes",
+        "[--help|-h]",
+        "Print AFT's list of causes as JSON."
+    ),
+    command!(
         "--formats",
         "[--help|-h]",
         "Print the highest readable storage format versions as JSON."

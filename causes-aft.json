@@ -1,0 +1,182 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "aft",
+  "causes": [
+    {
+      "code": "call_graph_late",
+      "group": "defect",
+      "about": "The call graph has not been ready for over an hour. Function lookups can be incomplete."
+    },
+    {
+      "code": "command_message_check",
+      "group": "wait",
+      "about": "Code Tools is checking for a missed command message. No action is needed."
+    },
+    {
+      "code": "command_message_missed",
+      "group": "defect",
+      "about": "A command message may have been missed. Check the command’s output directly."
+    },
+    {
+      "code": "command_results_delayed",
+      "group": "connection",
+      "about": "Some background command results cannot be delivered yet. Code Tools keeps trying."
+    },
+    {
+      "code": "data_folder_unusable",
+      "group": "disk",
+      "about": "Code Tools cannot use its data folder. Check that the disk is available and writable."
+    },
+    {
+      "code": "disk_almost_full",
+      "group": "disk",
+      "about": "Little space is left on the disk that holds Code Tools data. Free some space.",
+      "values": [
+        {
+          "name": "free",
+          "type": "size"
+        }
+      ]
+    },
+    {
+      "code": "disk_full",
+      "group": "disk",
+      "about": "The disk is full; search can miss the newest changes until space is freed."
+    },
+    {
+      "code": "first_check_pending",
+      "group": "wait",
+      "about": "The first health check is not ready yet. Look again in a few minutes."
+    },
+    {
+      "code": "first_settings_wait_for_approval",
+      "group": "settings",
+      "about": "Code Tools cannot start until its settings are approved."
+    },
+    {
+      "code": "github_bot_unconfirmed",
+      "group": "connection",
+      "about": "Service Connections cannot confirm your GitHub bot. Agents cannot write as that bot yet."
+    },
+    {
+      "code": "index_from_newer_version",
+      "group": "update",
+      "about": "An index was made by a newer version of Code Tools. Update Code Tools."
+    },
+    {
+      "code": "index_update_failed",
+      "group": "defect",
+      "about": "Code Tools couldn’t update its indexes for this many projects. Searches can be slower or miss newer changes.",
+      "values": [
+        {
+          "name": "projects",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "indexes_preparing",
+      "group": "wait",
+      "about": "Code Tools is preparing indexes. Its tools can still be used."
+    },
+    {
+      "code": "meaning_engine_missing",
+      "group": "not_found",
+      "about": "Search by meaning needs the Local AI Engine installed. Text search still works.",
+      "values": [
+        {
+          "name": "module",
+          "type": "thing",
+          "of": "module"
+        }
+      ]
+    },
+    {
+      "code": "meaning_graphics_unsupported",
+      "group": "other",
+      "about": "This computer’s graphics cannot run search by meaning. Text search still works."
+    },
+    {
+      "code": "meaning_index_late",
+      "group": "defect",
+      "about": "Search by meaning has not been ready for over an hour. Searches can be slower or find less."
+    },
+    {
+      "code": "meaning_model_missing",
+      "group": "not_found",
+      "about": "Search by meaning needs its model installed. Text search still works.",
+      "values": [
+        {
+          "name": "download",
+          "type": "size"
+        },
+        {
+          "name": "model",
+          "type": "thing",
+          "of": "model"
+        }
+      ]
+    },
+    {
+      "code": "saved_folder_moved",
+      "group": "not_found",
+      "about": "A saved folder now points elsewhere, so its index is no longer updated."
+    },
+    {
+      "code": "service_setup_unfinished",
+      "group": "connection",
+      "about": "Setup between Code Tools and CortexKit has not finished. Code Tools keeps trying."
+    },
+    {
+      "code": "service_too_old",
+      "group": "update",
+      "about": "Some parts of Code Tools need a newer CortexKit. Update CortexKit."
+    },
+    {
+      "code": "settings_disagree",
+      "group": "settings",
+      "about": "Code Tools and CortexKit do not agree about the settings. Check the settings and update CortexKit."
+    },
+    {
+      "code": "settings_file_unusable",
+      "group": "settings",
+      "about": "Code Tools cannot use the settings file and is using standard settings. Check the file."
+    },
+    {
+      "code": "settings_skipped",
+      "group": "settings",
+      "about": "Code Tools cannot use some settings. Correct or remove those settings.",
+      "values": [
+        {
+          "name": "settings",
+          "type": "names"
+        }
+      ]
+    },
+    {
+      "code": "settings_wait_for_approval",
+      "group": "settings",
+      "about": "New settings are waiting for approval. Code Tools still uses the approved settings."
+    },
+    {
+      "code": "starting",
+      "group": "wait",
+      "about": "Code Tools is starting and its tools are not ready."
+    },
+    {
+      "code": "text_index_late",
+      "group": "defect",
+      "about": "The text index has not been ready for over an hour. Searches can be slower or find less."
+    },
+    {
+      "code": "too_busy_to_check",
+      "group": "wait",
+      "about": "Code Tools is too busy to check itself. Look again in a few minutes."
+    },
+    {
+      "code": "tools_not_ready",
+      "group": "defect",
+      "about": "Code Tools could not get its tools ready. Restart CortexKit and run its doctor if the problem persists."
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+#[cfg(test)]
+mod cause_catalog_tests;
 #[cfg(feature = "test-hooks")]
 mod conformance_custody_gate;
 #[cfg(feature = "test-hooks")]
@@ -440,6 +442,10 @@ fn run_entry() -> std::process::ExitCode {
         }
         if invocation.version_requested() {
             println!("aft {}", env!("CARGO_PKG_VERSION"));
+            return std::process::ExitCode::SUCCESS;
+        }
+        if invocation.path() == "--causes" {
+            print!("{}", aft::subc::cause_list().to_json());
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--manifest" {
