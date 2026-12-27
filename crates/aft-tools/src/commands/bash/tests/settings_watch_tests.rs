@@ -159,7 +159,15 @@ fn settings_watch_project_command_names_files_patterns_and_variables() {
         ),
         ("sed -i.bak 's/{}/changed/' .cortexkit/*.jsonc", &f.project),
         (
+            "sed -i.bak 's/{}/changed/' .cortexkit/[ab]ft.jsonc",
+            &f.project,
+        ),
+        (
             "name=aft.jsonc; echo changed > .cortexkit/$name",
+            &f.project,
+        ),
+        (
+            "name=aft.jsonc; echo changed > .cortexkit/${name}",
             &f.project,
         ),
         ("echo changed > aft.jsonc", &folder),
