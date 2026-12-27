@@ -437,10 +437,10 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/profile/head`
 
-**Main agent sandbox level.** Choose how strictly AFT limits shell commands that a Fonso runs itself. This is also the level for the main session of OpenCode, Pi and OMP. The old value `relaxed` means `standard`.
+**Main agent sandbox level.** Choose how strictly AFT limits a main agent's shell commands. Without the CortexKit service, the default is `off`. This is also the level for the main session of OpenCode, Pi and OMP. The old value `relaxed` means `standard`.
 
 - **Values:** `off`, `credentials` (Credentials only), `standard`, `strict`
-- **Default:** `off`
+- **Default:** `credentials`
 - **Set in:** user or project settings; a project can only choose a stricter value
 - **Applies:** at once
 

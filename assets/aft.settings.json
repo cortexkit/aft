@@ -1179,9 +1179,9 @@
               "x-ck-level": "advanced"
             },
             "head": {
-              "description": "Choose how strictly AFT limits shell commands that a Fonso runs itself.",
+              "description": "Choose how strictly AFT limits a main agent's shell commands. Without the CortexKit service, the default is `off`.",
               "type": "string",
-              "default": "off",
+              "default": "credentials",
               "title": "Main agent sandbox level",
               "x-ck-layers": [
                 "user",

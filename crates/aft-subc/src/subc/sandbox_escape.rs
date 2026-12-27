@@ -238,7 +238,12 @@ pub(in crate::subc) fn head_launch_scope(
             if crate::sandbox_spawn::effective_sandbox_mode(ctx, &identity.spawn_principal)
                 == SandboxMode::Credentials
             {
-                log::warn!("config project [sandbox.profile.head]: projects may only select a stricter sandbox profile; ignoring off");
+                tracing::warn!(
+                    setting = "sandbox.profile.head",
+                    tier = "project",
+                    value = "off",
+                    "Projects may only select a stricter sandbox profile; ignoring the project setting"
+                );
             }
         }
     }
