@@ -132,6 +132,34 @@ fn runon_read_only_note_killed_job_completion() {
     }
 }
 
+#[test]
+fn remote_result_warning_reaches_live_disk_foreground_and_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task_id, _) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "printf remote");
+    let task = registry.test_task(&task_id).unwrap();
+    let record = TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 1, 0, 0)
+        .with_ran(Ran::Remote)
+        .with_refusal_detail("rule=disk_full; output_incomplete=true; extra");
+    let verdict = exec::grade(&record);
+    let mut sink = TaskSink::new(&registry, task.clone()).unwrap();
+    sink.terminal(&record, &verdict).unwrap();
+    let (disk, _) = self::registry()
+        .terminal_status_from_disk(&task_id, "session", Some(dir.path()), dir.path())
+        .unwrap();
+    registry.remote_terminal(&task, verdict, None);
+    let done = registry.observed_status(&task_id, "session", 8192).unwrap();
+    let completion = registry.drain_completions().into_iter()
+        .find(|completion| completion.task_id == task_id).unwrap();
+    let foreground = crate::commands::bash_orchestrate::foreground_result_response("warning", done.clone());
+    let warning = "This job reached its disk limit. Some output is missing. Files may be incomplete. Do not rely on the result.";
+    assert!(foreground.data["output"].as_str().unwrap().contains(warning));
+    for value in [serde_json::to_value(disk).unwrap(), serde_json::to_value(done).unwrap(), serde_json::to_value(&completion).unwrap(), serde_json::to_value(completion.into_push_frame()).unwrap(), foreground.data] {
+        assert_eq!(value["remote_result_warning"], warning);
+        assert_eq!(value["exit_code"], 0);
+    }
+}
+
 fn assert_remote_oom_terminal(cause: Option<&str>, expected: &str) {
     let dir = tempfile::tempdir().unwrap();
     let (registry, task_id, paths) =

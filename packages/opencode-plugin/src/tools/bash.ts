@@ -890,6 +890,7 @@ async function formatBashStatusText(
     typeof data.duration_ms === "number" ? ` ${Math.round(data.duration_ms / 1000)}s` : "";
   let text =
     formatUnknownPtyExit(taskId, data) ?? `Task ${taskId}: ${status}${stopped}${exit}${dur}`;
+  if (typeof data.remote_result_warning === "string") text += `\n${data.remote_result_warning}`;
   if (typeof data.live_descendants_summary === "string") {
     text += ` · ${data.live_descendants_summary}`;
   }

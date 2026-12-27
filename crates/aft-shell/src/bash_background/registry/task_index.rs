@@ -221,6 +221,7 @@ impl BgTask {
             sandbox_unavailable: metadata.sandbox_native && self.sandbox_marker_present(),
             remote_refusal: remote::remote_refusal(metadata),
             remote_oom_kill: remote::remote_oom_kill(metadata),
+            remote_result_warning: remote::remote_result_warning(metadata),
             remote_inputs_captured: metadata
                 .remote
                 .as_ref()

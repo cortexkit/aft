@@ -45,6 +45,7 @@ export interface BgCompletion {
   tokens_skipped?: boolean;
   status_reason?: string;
   output_incomplete?: boolean;
+  remote_result_warning?: string;
   live_descendants?: import("@cortexkit/aft-bridge").LiveDescendant[] | null;
   live_descendants_omitted?: number;
   live_descendants_unavailable?: import("@cortexkit/aft-bridge").LiveDescendantsUnavailable;
@@ -1541,6 +1542,7 @@ function formatCompletion(completion: BgCompletion): string {
       : "";
   return [
     header,
+    completion.remote_result_warning ? `    ${completion.remote_result_warning}` : "",
     captureWarning,
     previewBlock,
     descendantWarning,

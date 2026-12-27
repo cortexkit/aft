@@ -563,6 +563,7 @@ interface BashStatusDetails {
   duration_ms?: number;
   output_preview?: string;
   output_incomplete?: boolean;
+  remote_result_warning?: string;
   status_reason?: string;
   command?: string;
   mode?: string;
@@ -1988,6 +1989,7 @@ async function formatBashStatus(
   let text =
     formatUnknownPtyExit(taskId, details) ??
     `Task ${taskId}: ${details.status}${stopped}${exit}${dur}`;
+  if (details.remote_result_warning) text += `\n${details.remote_result_warning}`;
   if (details.live_descendants_summary) {
     text += ` · ${details.live_descendants_summary}`;
   }
@@ -2118,7 +2120,10 @@ function renderBashResult(
       const cmdPreview = bg.command ? bg.command.slice(0, 60) : "unknown command";
       const suffix = (bg.command?.length ?? 0) > 60 ? "..." : "";
       const exitInfo = bg.exit_code !== undefined ? `exit ${bg.exit_code}` : bg.status;
-      const statusColor = bg.status === "completed" && bg.exit_code === 0 ? "success" : "warning";
+      const statusColor =
+        bg.status === "completed" && bg.exit_code === 0 && !bg.remote_result_warning
+          ? "success"
+          : "warning";
       const line = theme.fg(
         statusColor,
         `Background task ${bg.task_id} completed (${exitInfo}): ${cmdPreview}${suffix}`,

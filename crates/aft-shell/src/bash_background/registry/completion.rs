@@ -1390,6 +1390,7 @@ impl BgTaskRegistry {
             tokens_skipped: false,
             status_reason: snapshot.info.status_reason,
             remote_oom_kill: snapshot.remote_oom_kill,
+            remote_result_warning: snapshot.remote_result_warning,
             output_incomplete: snapshot.output_incomplete,
             live_descendants: snapshot.live_descendants,
             live_descendants_omitted: snapshot.live_descendants_omitted,
