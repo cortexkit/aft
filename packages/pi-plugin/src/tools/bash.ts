@@ -540,6 +540,7 @@ const BashWriteParams = Type.Object({
 interface BashDetails {
   _bash_changed_files?: import("@cortexkit/aft-bridge").BashChangedFiles;
   exit_code?: number;
+  remote_result_warning?: string;
   duration_ms?: number;
   truncated?: boolean;
   output_path?: string;
@@ -1193,11 +1194,23 @@ export function registerBashTool(
           : undefined;
         if (finished) {
           return withStructuredContent(
-            bashResult(String(finished.output_preview ?? ""), {
-              exit_code: finished.exit_code as number | undefined,
-              duration_ms: finished.duration_ms as number | undefined,
-              task_id: response.task_id,
-            }),
+            bashResult(
+              [
+                finished.remote_result_warning && typeof finished.exit_code === "number"
+                  ? `[exit code: ${finished.exit_code}]`
+                  : undefined,
+                finished.remote_result_warning,
+                finished.output_preview,
+              ]
+                .filter(Boolean)
+                .join("\n"),
+              {
+                exit_code: finished.exit_code as number | undefined,
+                remote_result_warning: finished.remote_result_warning as string | undefined,
+                duration_ms: finished.duration_ms as number | undefined,
+                task_id: response.task_id,
+              },
+            ),
             bashFinishedContent(finished),
           );
         }
@@ -1226,6 +1239,7 @@ export function registerBashTool(
       const details: BashDetails = {
         _bash_changed_files: response._bash_changed_files as BashDetails["_bash_changed_files"],
         exit_code: response.exit_code as number | undefined,
+        remote_result_warning: response.remote_result_warning as string | undefined,
         duration_ms: response.duration_ms as number | undefined,
         truncated: response.truncated as boolean | undefined,
         output_path: response.output_path as string | undefined,
@@ -2108,7 +2122,8 @@ function renderBashResult(
 
   // Exit code indicator
   if (exitCode !== undefined) {
-    const exitColor = exitCode === 0 ? "success" : "error";
+    const exitColor =
+      exitCode === 0 ? (details?.remote_result_warning ? "warning" : "success") : "error";
     const exitText = theme.fg(exitColor, `exit ${exitCode}`);
     container.addChild(new Text(exitText, 1, 0));
   }

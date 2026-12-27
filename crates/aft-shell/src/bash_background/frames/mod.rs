@@ -45,7 +45,10 @@ pub(crate) fn bash_bodies(
         .filter(|_| !metadata.local_fallback_started);
     let execution = if remote.is_some() { "remote" } else { "local" };
     let terminal = metadata.is_terminal();
-    let mut record = json!({"outcome":if metadata.status == BgTaskStatus::Completed && metadata.exit_code == Some(0) {"success"} else if terminal {"error"} else {"success"},"phase":if terminal {"foreground_finished"} else {"background_started"},"execution":execution});
+    let clean_exit = metadata.status == BgTaskStatus::Completed
+        && metadata.exit_code == Some(0)
+        && super::registry::remote::remote_result_warning(metadata).is_none();
+    let mut record = json!({"outcome":if clean_exit {"success"} else if terminal {"error"} else {"success"},"phase":if terminal {"foreground_finished"} else {"background_started"},"execution":execution});
     let mut detail =
         json!({"schema":"aft/bash-detail/1","revision":1,"phase":"foreground_finished"});
     if let Some(remote) = remote {

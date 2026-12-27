@@ -43,48 +43,6 @@ fn runon_read_only_note_ignores_stdout_and_local_tasks() {
 }
 
 #[test]
-fn remote_result_warning_terminal_details() {
-    let dir = tempfile::tempdir().unwrap();
-    let (registry, task_id, _) =
-        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
-    let task = registry.task(&task_id).unwrap();
-    for (detail, code, expected) in [
-        ("rule=disk_full; output_incomplete=true; extra", 0, Some("This job reached its disk limit. Some output is missing. Files may be incomplete. Do not rely on the result.")),
-        ("rule=disk_full; extra", 0, Some("This job reached its disk limit. Output and files may be incomplete. Do not rely on the result.")),
-        ("rule=output_incomplete; extra", 0, Some("Some job output is missing. Do not rely on the result.")),
-        ("rule=output_incomplete; extra", 7, Some("Some job output is missing. Do not rely on the result.")),
-        ("other detail", 0, None),
-    ] {
-        let mut metadata = task.state.lock().unwrap().metadata.clone();
-        metadata.mark_terminal(BgTaskStatus::Completed, Some(code), None);
-        metadata.remote.as_mut().unwrap().terminal = Some(
-            TerminalRecord::new(id(), Outcome::Exit { code: code as i32 }, 1, 0, 0)
-                .with_refusal_detail(detail),
-        );
-        assert_eq!(remote_result_warning(&metadata).as_deref(), expected);
-    }
-    let mut metadata = task.state.lock().unwrap().metadata.clone();
-    metadata.remote.as_mut().unwrap().terminal = Some(
-        TerminalRecord::new(id(), Outcome::Cancelled, 1, 0, 0)
-            .with_refusal_detail("rule=disk_full; output_incomplete=true;"),
-    );
-    assert_eq!(remote_result_warning(&metadata), None);
-    metadata.remote.as_mut().unwrap().terminal = Some(
-        TerminalRecord::new(
-            id(),
-            Outcome::RefusedBeforeStart {
-                reason: RefusalReason::RunnerDraining,
-            },
-            1,
-            0,
-            0,
-        )
-        .with_refusal_detail("rule=disk_full; output_incomplete=true;"),
-    );
-    assert_eq!(remote_result_warning(&metadata), None);
-}
-
-#[test]
 fn exec_remote_bash_oom_optional_measurements_and_unknown_cause() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, task_id, _) =

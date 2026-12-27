@@ -67,6 +67,21 @@ pub fn completion(value: &Value) -> String {
             .map(|code| format!("exit {}", js_number(code)))
             .unwrap_or_else(|| raw_status.into()),
     };
+    let status = if value
+        .get("remote_result_warning")
+        .and_then(Value::as_str)
+        .is_some()
+        && matches!(raw_status, "killed" | "timed_out" | "timeout")
+    {
+        value
+            .get("exit_code")
+            .and_then(Value::as_f64)
+            .map_or(status.clone(), |code| {
+                format!("{status}, exit {}", js_number(code))
+            })
+    } else {
+        status
+    };
     let elapsed = ["duration_ms", "runtime_ms", "runtime"]
         .iter()
         .find_map(|key| value.get(*key).filter(|value| !value.is_null()))

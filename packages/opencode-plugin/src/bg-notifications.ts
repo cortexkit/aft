@@ -2653,6 +2653,12 @@ function formatOutputPreview(completion: BgCompletion): string {
 }
 
 function formatStatus(completion: BgCompletion): string {
+  if (completion.remote_result_warning && completion.exit_code !== null) {
+    if (completion.status === "killed") return `killed, exit ${completion.exit_code}`;
+    if (completion.status === "timed_out" || completion.status === "timeout")
+      return `timed out, exit ${completion.exit_code}`;
+    return `exit ${completion.exit_code}`;
+  }
   if (completion.status === "timed_out" || completion.status === "timeout") return "timed out";
   if (completion.status === "killed" && completion.status_reason === "stopped_by_person") {
     return "killed, stopped by the person";

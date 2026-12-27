@@ -131,7 +131,7 @@ pub(super) fn remote_oom_kill(metadata: &super::PersistedTask) -> Option<RemoteO
     })
 }
 
-pub(super) fn remote_result_warning(metadata: &super::PersistedTask) -> Option<String> {
+pub(crate) fn remote_result_warning(metadata: &super::PersistedTask) -> Option<String> {
     let terminal = metadata.remote.as_ref()?.terminal.as_ref()?;
     if matches!(
         terminal.outcome,

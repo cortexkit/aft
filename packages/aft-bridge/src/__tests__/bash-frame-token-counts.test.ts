@@ -100,6 +100,21 @@ describe("bash_completed token-count push frames", () => {
     expect(completion.status_reason).toBe(reason);
   });
 
+  test("bash_completed_frame_preserves_remote_result_warning", async () => {
+    const warning = "Some job output is missing. Do not rely on the result.";
+    const completion = await readPushedCompletion({
+      type: "bash_completed",
+      task_id: "bash-remote-warning",
+      session_id: "session-1",
+      status: "completed",
+      exit_code: 0,
+      command: "deploy",
+      remote_result_warning: warning,
+    });
+    expect(completion.exit_code).toBe(0);
+    expect(completion.remote_result_warning).toBe(warning);
+  });
+
   test("bash_completed_frame_passes_token_counts_through", async () => {
     const completion = await readPushedCompletion({
       type: "bash_completed",
