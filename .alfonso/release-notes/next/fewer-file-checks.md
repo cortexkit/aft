@@ -1,0 +1,1 @@
+- Grep and search make fewer filesystem calls when reading lots of small files, with the same checks for protected files and links.

@@ -146,12 +146,19 @@ pub fn open_observed(path: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn open_with_observation(path: &Path, observed_file: bool) -> io::Result<File> {
+    open_with_metadata(path, observed_file).map(|(file, _)| file)
+}
+
+pub(crate) fn open_with_metadata(
+    path: &Path,
+    observed_file: bool,
+) -> io::Result<(File, std::fs::Metadata)> {
     let check = check_path(path)?;
     // Sandbox task-temp directory names, and reads the general temp allowance
     // admitted, select stricter open checks so links cannot redirect the read
     // elsewhere. A matching name never grants access; the caller still needs
     // authorization from the task registry or the access policy.
-    let file = crate::bounded_io::open_content_file_with_observation(
+    let (file, metadata) = crate::bounded_io::open_content_file_with_observation(
         path,
         check.is_some(),
         observed_file,
@@ -159,20 +166,24 @@ pub(crate) fn open_with_observation(path: &Path, observed_file: bool) -> io::Res
     if let Some(check) = check {
         validate_opened(path, &check, &file)?;
     }
-    Ok(file)
+    Ok((file, metadata))
 }
 
 fn validate_opened(path: &Path, check: &OpenCheck, file: &File) -> io::Result<()> {
     let opened = crate::path_identity::normalize_path(&opened_location_as(file, path)?);
     // Judge the descriptor, not a second canonicalization of the input: a
     // parent directory may have become a symlink after permission was checked.
-    if !opened.starts_with(&check.root) || opened != check.expected || !file.metadata()?.is_file() {
+    if !opened.starts_with(&check.root) || opened != check.expected {
+        return Err(refused());
+    }
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(refused());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if file.metadata()?.nlink() != 1 {
+        if metadata.nlink() != 1 {
             return Err(refused());
         }
     }
