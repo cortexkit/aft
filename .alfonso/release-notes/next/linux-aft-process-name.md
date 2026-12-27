@@ -1,1 +1,0 @@
-- On Linux, the supervised AFT process has the name `ck-aft` in process listings.

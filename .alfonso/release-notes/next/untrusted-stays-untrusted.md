@@ -1,1 +1,0 @@
-- Withdrawing trust from a project now keeps its filters and local environment defaults untrusted even after you restore older AFT state.

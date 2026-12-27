@@ -1,1 +1,0 @@
-- Scaled screenshots sent to Model Runner use less bandwidth without changing any pixels.

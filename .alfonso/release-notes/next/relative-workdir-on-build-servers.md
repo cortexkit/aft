@@ -1,1 +1,0 @@
-- A build-server job started with a relative `workdir` that goes up (`../other-checkout`) is no longer refused.

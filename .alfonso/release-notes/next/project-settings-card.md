@@ -1,1 +1,0 @@
-- With settings protection on, you get a card when an agent changes a project's CortexKit settings (needs CortexKit 0.25.54).
