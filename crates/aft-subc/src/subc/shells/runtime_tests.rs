@@ -1808,11 +1808,18 @@ async fn shells_v1_real_routes_cover_stop_refusals_unknown_agent_watch_cancel_an
         // must reach the same lookup as local Desktop.
         let reply = request(&mut daemon, channel, 8, stop.clone()).await;
         assert_eq!(reply.header.ty, FrameType::Response);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&reply.body).unwrap(),
-            json!({"result":{"result":"not_found","task_id":task_id}})
-        );
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["result"]["result"], "not_found");
+        assert_eq!(body["result"]["task_id"], task_id);
     }
+    let read_only = request(&mut daemon, 42, 8, stop.clone()).await;
+    assert_eq!(read_only.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&read_only.body).unwrap();
+    assert_eq!(body["code"], "shells_read_only");
+    assert_eq!(
+        body["message"],
+        "this operator route can view but not stop shells"
+    );
     let forged_phone = bind(
         51,
         "fed-phone:person",
@@ -1981,10 +1988,9 @@ async fn shells_v1_real_routes_cover_stop_refusals_unknown_agent_watch_cancel_an
         // This fixture has no shell. The service must reach the lookup, not
         // reject the operator at the route or method gate.
         assert_eq!(output.header.ty, FrameType::Error);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&output.body).unwrap()["code"],
-            "shell_not_found"
-        );
+        let body: Value = serde_json::from_slice(&output.body).unwrap();
+        assert_eq!(body["code"], "shell_not_found");
+        assert_eq!(body["message"], "shell is not listed");
     }
     let app_list = request(
         &mut daemon,

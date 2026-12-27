@@ -204,21 +204,33 @@ fn page_collect_denied_references_are_never_opened() {
 fn page_collect_entry_refusals_name_no_denied_contents() {
     let f = fixture(BindTrust::FirstParty);
     std::fs::write(f.root.join("secret/page.html"), "<p>TOP-SECRET</p>").unwrap();
-    for (entry, code, reason) in [
-        ("secret/page.html", "entry_unreadable", "denied"),
-        ("absent.html", "entry_unreadable", "missing"),
-        ("ok.png", "entry_not_html", "extension"),
+    for (entry, code, reason, message) in [
+        (
+            "secret/page.html",
+            "entry_unreadable",
+            "denied",
+            "the page cannot be read under this session's read policy (denied)",
+        ),
+        (
+            "absent.html",
+            "entry_unreadable",
+            "missing",
+            "the page cannot be read under this session's read policy (missing)",
+        ),
+        (
+            "ok.png",
+            "entry_not_html",
+            "extension",
+            "the page is not HTML (extension)",
+        ),
     ] {
         let (hooks, opened) = recording_hooks();
         let response = collect_with_hooks(call(&f, core(), collect_params(entry)), hooks);
         assert_eq!(opened_paths(&opened), Vec::<PathBuf>::new(), "{entry}");
         assert!(!response.success);
         assert_eq!(response.data["code"], code, "{entry}");
-        assert_eq!(
-            response.data["detail"],
-            json!({"reason": reason}),
-            "{entry}"
-        );
+        assert_eq!(response.data["message"], message, "{entry}");
+        assert_eq!(response.data["detail"]["reason"], reason, "{entry}");
         assert!(!response.data.to_string().contains("TOP-SECRET"));
     }
 }

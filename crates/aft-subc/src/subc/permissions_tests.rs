@@ -3,6 +3,31 @@ use super::super::{
     RouteTarget, HELLO_CORR,
 };
 use super::*;
+
+#[test]
+fn permissions_app_wire_keeps_legacy_refusals() {
+    for operation in [LIST_OPERATION, REVOKE_OPERATION] {
+        let request = Request {
+            operation,
+            params: Map::new(),
+            needs_confirmation: false,
+        };
+        let error = answer(None, &request, |_| unreachable!()).unwrap_err();
+        assert_eq!(error.code, "grants_unavailable");
+        assert_eq!(
+            error.message,
+            "saved grants unavailable: aft.db is not open"
+        );
+    }
+    let reply = not_found();
+    assert_eq!(reply["outcome"], "not_found");
+    let error = confirmation_unavailable();
+    assert_eq!(error.code, "permissions_confirm_unavailable");
+    assert_eq!(
+        error.message,
+        "Couldn't confirm the removal. No access was removed."
+    );
+}
 use crate::access_policy::{AccessDecision, AccessGrant};
 use crate::config::Config;
 use crate::db::access_grants::{self as store, ScopeKey};
