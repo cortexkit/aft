@@ -478,7 +478,8 @@ fn a_confined_reader_opens_only_its_own_saved_outputs() {
     let data = temp.path().canonicalize().unwrap();
     aft_base::cortexkit_data::test_data_folders::add(data.clone());
     let save = |session: &str| {
-        let folder = saved_output::folder(&data, "runner-a", &f.route.harness, session).unwrap();
+        let route = f.route.saved_output_route().unwrap();
+        let folder = saved_output::folder(&data, "runner-a", &route.harness, session).unwrap();
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join(saved_output::file_name("call-1"));
         std::fs::write(&file, "first line\npinned_token kept\nlast line\n").unwrap();
