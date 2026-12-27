@@ -1,3 +1,4 @@
 - Workers no longer wait for a long command for nothing: its result reaches them, and AFT says so when it won't.
 - Searches give the number of files that AFT keeps closed instead of listing up to 20 of their names.
 - A reminder about a build job says that waiting in line doesn't use up its time limit.
+- A worker can read a GitHub job log with `--allow-escape-sequences`, as a main agent can.
