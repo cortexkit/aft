@@ -7344,7 +7344,8 @@ impl AppContext {
     /// changed, but it does not update an already-open document's in-memory text.
     /// Sending the normal didOpen/didChange path gives push-only servers a chance
     /// to publish fresh diagnostics and keeps pull-capable servers' document state
-    /// current for the next diagnostic request.
+    /// current for the next diagnostic request. It starts no server: nobody asked
+    /// for one, and the next edit or inspection starts what it needs.
     pub fn lsp_resync_changed_file_for_diagnostics(&self, file_path: &Path) -> bool {
         if !file_path.is_file() {
             return false;
@@ -7372,9 +7373,13 @@ impl AppContext {
             &self.lsp_pending_change_slot,
             Arc::clone(&config),
             |lsp| {
-                if let Err(err) =
-                    lsp.notify_captured_file_change(file_path, &content, &config, captured_at, true)
-                {
+                if let Err(err) = lsp.notify_captured_file_change(
+                    file_path,
+                    &content,
+                    &config,
+                    captured_at,
+                    false,
+                ) {
                     crate::slog_warn!(
                         "LSP resync failed for {} after external edit: {}",
                         file_path.display(),
@@ -7383,7 +7388,7 @@ impl AppContext {
                     sent = false;
                 }
             },
-            |pending| pending.queue_document(file_path, true),
+            |pending| pending.queue_document(file_path, false),
         );
         sent
     }
