@@ -546,7 +546,7 @@ export function projectV2Tool(
           };
           signal.addEventListener("abort", onAbort, { once: true });
           let stepAbort: { error: unknown } | undefined;
-          const endMessageCall = beginMessageCall(name, context);
+          const endMessageCall = beginMessageCall(name, context, rawInput);
           try {
             await waitForEarlierWrites(name, context, signal);
             if (name === "bash_status" || name === "bash_watch") {

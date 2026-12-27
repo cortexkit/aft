@@ -10,7 +10,9 @@
 
 const SHELL_TOOLS = new Set(["bash", "aft_bash"]);
 /** Names without the `aft_` prefix, which a tool has beside the host's own tool. */
-const WRITING_TOOLS = new Set(["bash", "write", "edit", "apply_patch"]);
+const WRITING_TOOLS = new Set(["bash", "write", "edit", "apply_patch", "delete", "move", "import"]);
+/** Operations of the `safety` tool that change files. */
+const WRITING_SAFETY_OPERATIONS = new Set<unknown>(["undo", "restore"]);
 const READING_TOOLS = new Set(["read", "grep", "glob", "search", "outline", "zoom"]);
 
 /** Longest wait for shell calls of the same message that are still in progress. */
@@ -100,10 +102,26 @@ function beginWrite(key: string): () => void {
   };
 }
 
+/** Whether this call can change files, as far as its input tells before it runs. */
+function changesFiles(tool: string, input: unknown): boolean {
+  const name = bareName(tool);
+  const options = (typeof input === "object" && input !== null ? input : {}) as {
+    dryRun?: unknown;
+    op?: unknown;
+  };
+  if (name === "ast_grep_replace") return options.dryRun !== true;
+  if (name === "safety") return WRITING_SAFETY_OPERATIONS.has(options.op);
+  return WRITING_TOOLS.has(name);
+}
+
 /** Note that a call of `tool` started. The caller runs the result when the call ends. */
-export function beginMessageCall(tool: string, context: MessageContext): () => void {
+export function beginMessageCall(
+  tool: string,
+  context: MessageContext,
+  input?: unknown,
+): () => void {
   const key = noteKey(context);
-  if (key === undefined || !WRITING_TOOLS.has(bareName(tool))) return () => {};
+  if (key === undefined || !changesFiles(tool, input)) return () => {};
   const endWrite = beginWrite(key);
   if (!SHELL_TOOLS.has(tool)) return endWrite;
   const note = openNote(key, context.sessionID as string);

@@ -260,6 +260,48 @@ fn repairs_lines_before_and_after_damage_in_both_call_files() {
     }
 }
 
+#[test]
+fn a_full_journal_drops_used_answers_before_withdrawn_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let withdrawn = |id: &str| Change::Revoke {
+        table: GrantTable::Program,
+        id: id.into(),
+    };
+    let mut file = fs::File::create(dir.path().join("aft.db-journal-authority")).unwrap();
+    let line = |seq, change| serde_json::to_string(&Line { seq, at: 1, change }).unwrap();
+    writeln!(file, "{}", line(1, withdrawn("oldest"))).unwrap();
+    for seq in 2..=10_000 {
+        let used = Change::Claim {
+            owner: "direct".into(),
+            scope_ref: "s".into(),
+            epoch: 1,
+            args_hash: seq.to_string(),
+        };
+        writeln!(file, "{}", line(seq, used)).unwrap();
+    }
+    drop(file);
+
+    let newest = Line {
+        seq: 10_001,
+        at: 1,
+        change: withdrawn("newest"),
+    };
+    files::append(dir.path(), newest).unwrap();
+
+    let kept = files::read_at_start(dir.path());
+    let ids: Vec<_> = kept
+        .iter()
+        .filter_map(|line| match &line.change {
+            Change::Revoke { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["oldest", "newest"]);
+    assert_eq!(kept.len(), 7_500);
+    // The newest of the used answers stay.
+    assert_eq!(kept[1].seq, 2_503);
+}
+
 #[cfg(windows)]
 #[test]
 fn rotation_keeps_recording_while_a_windows_reader_holds_the_file() {
