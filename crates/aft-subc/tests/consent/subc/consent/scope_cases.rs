@@ -983,6 +983,9 @@ async fn consent_scope_held_probe_at_settlement_keeps_advertised_tree_and_siblin
     let _permit = DIRECTORY_SCOPE_PROBE_LIMITER
         .try_acquire()
         .expect("the test owns the directory probe permit");
+    // Every look at the folder now waits for the permit until its budget ends.
+    // The fixture's generous budget would add up to the test's own time limit.
+    let f = f.with_production_directory_scope_probe_budget();
     f.fake.answer(
         request["call_key"].as_str().unwrap(),
         json!({"state":"settled", "outcome":"allow_scope", "answered_by":"head"}),
