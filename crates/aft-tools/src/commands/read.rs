@@ -32,6 +32,7 @@ use image_encode::{
 };
 mod image_encode;
 mod image_resize;
+mod image_webp;
 mod missing;
 mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -565,7 +566,7 @@ fn process_image_with_budget_timeout(
                 Some(budget) => {
                     process_image_fitting(raw_bytes, kind, budget, deadline, allow_webp)
                 }
-                None => process_image(raw_bytes, kind, allow_webp),
+                None => process_image(raw_bytes, kind, allow_webp, deadline),
             };
             let _ = tx.send(result);
         });
@@ -647,7 +648,7 @@ fn process_image_fitting(
         decoded
     };
     let mut result = if source_width.max(source_height) > MAX_INLINE_IMAGE_DIMENSION {
-        let (bytes, mime) = encode_fitted_image(&current, kind, allow_lossy, allow_webp)?;
+        let (bytes, mime) = encode_fitted_image(&current, kind, allow_lossy, allow_webp, deadline)?;
         ProcessedImage {
             bytes,
             mime,
@@ -701,7 +702,8 @@ fn process_image_fitting(
         if Instant::now() >= deadline {
             return Err("image processing timed out while fitting reply".into());
         }
-        let (mut bytes, mut mime) = encode_fitted_image(&current, kind, allow_lossy, allow_webp)?;
+        let (mut bytes, mut mime) =
+            encode_fitted_image(&current, kind, allow_lossy, allow_webp, deadline)?;
         if mime != ImageKind::Jpeg.mime()
             && base64_len(bytes.len()).is_none_or(|bytes| bytes > budget)
             && allow_lossy
@@ -746,6 +748,7 @@ fn process_image(
     raw_bytes: Vec<u8>,
     kind: ImageKind,
     allow_webp: bool,
+    deadline: Instant,
 ) -> Result<ProcessedImage, String> {
     let source_mime = kind.mime();
     let mut reader =
@@ -783,7 +786,7 @@ fn process_image(
     let (oriented_width, oriented_height) = decoded.dimensions();
     let (target_width, target_height) = resized_dimensions(oriented_width, oriented_height);
     let resized = image_resize::shrink(&decoded, target_width, target_height);
-    let (bytes, mime) = encode_resized_image(&resized, kind, allow_webp)?;
+    let (bytes, mime) = encode_resized_image(&resized, kind, allow_webp, deadline)?;
 
     Ok(ProcessedImage {
         bytes,

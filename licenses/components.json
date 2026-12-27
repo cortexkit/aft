@@ -7,6 +7,13 @@
     "text_file": "icu.txt"
   },
   {
+    "name": "libwebp (bundled by libwebp-sys)",
+    "version": "1.6.0 (4fa21912338357f89e4fd51cf2368325b59e9bd9)",
+    "license": "BSD-3-Clause",
+    "source": "https://github.com/webmproject/libwebp/tree/4fa21912338357f89e4fd51cf2368325b59e9bd9",
+    "text_file": "libwebp.txt"
+  },
+  {
     "name": "Microsoft MXC SDK (Windows launcher)",
     "version": "1.2.0 (d666552e8d88074f337ac522973341221f5f15cb)",
     "license": "MIT",
