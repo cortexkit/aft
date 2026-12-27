@@ -955,10 +955,6 @@
           {
             "label": "Reason",
             "value": "List the orchard folder."
-          },
-          {
-            "label": "Covers",
-            "value": "ls"
           }
         ],
         "kind": "tool_permission",
@@ -970,11 +966,6 @@
             "label": "Allow once"
           },
           {
-            "effect": "grant",
-            "id": "allow_scope",
-            "label": "Always allow this command"
-          },
-          {
             "effect": "decline",
             "id": "deny",
             "label": "Don't allow"
@@ -984,7 +975,7 @@
           "/example/orchard"
         ],
         "pattern": "ls",
-        "prompt": "Cedar wants to run: ls",
+        "prompt": "A Fonso wants to run: ls",
         "reason": "List the orchard folder.",
         "requesterLabel": "reserved:aft",
         "requesterName": "Agent Foundational Toolkit",
@@ -992,7 +983,7 @@
         "subject": {
           "agentId": "agent-alf",
           "headAgentId": "agent-alf",
-          "label": "Cedar"
+          "label": "agent-alf"
         },
         "title": "Fonso permission",
         "tool": "shell",
@@ -1030,25 +1021,12 @@
               "value": {
                 "code": "list_orchard"
               }
-            },
-            {
-              "label": {
-                "code": "covers",
-                "module": "cingulate"
-              },
-              "value": "as_written"
             }
           ],
           "options": {
             "allow_once": {
               "label": {
                 "code": "allow_once",
-                "module": "cingulate"
-              }
-            },
-            "allow_scope": {
-              "label": {
-                "code": "always_allow_this_command",
                 "module": "cingulate"
               }
             },
@@ -1063,9 +1041,8 @@
             "code": "wants_to_run",
             "module": "cingulate",
             "values": {
-              "asker": "Cedar",
               "command": "ls",
-              "who": "named"
+              "who": "unnamed"
             }
           },
           "title": {
@@ -1132,7 +1109,7 @@
             "value": "Reads files"
           },
           {
-            "label": "Paths",
+            "label": "Files and folders",
             "value": "/example/orchard/inventory.txt\n/example/orchard/plan.md"
           },
           {
@@ -1155,7 +1132,7 @@
           {
             "effect": "grant",
             "id": "allow_scope",
-            "label": "Always allow reading in orchard"
+            "label": "Always allow reading everything in orchard"
           },
           {
             "effect": "decline",
@@ -1168,7 +1145,7 @@
           "/example/orchard/plan.md"
         ],
         "pattern": "/example/orchard/**",
-        "prompt": "Cedar wants to read 2 files or folders in /example/orchard",
+        "prompt": "A Fonso wants to read 2 files or folders in /example/orchard",
         "reason": "Read the inventory.",
         "requesterLabel": "reserved:aft",
         "requesterName": "Agent Foundational Toolkit",
@@ -1176,7 +1153,7 @@
         "subject": {
           "agentId": "agent-alf",
           "headAgentId": "agent-alf",
-          "label": "Cedar"
+          "label": "agent-alf"
         },
         "title": "Fonso permission",
         "tool": "read",
@@ -1194,7 +1171,7 @@
             },
             {
               "label": {
-                "code": "paths",
+                "code": "files_and_folders",
                 "module": "cingulate"
               },
               "value": "as_written"
@@ -1231,7 +1208,7 @@
             },
             "allow_scope": {
               "label": {
-                "code": "always_allow_reading_in",
+                "code": "always_allow_reading_everything_in",
                 "module": "cingulate",
                 "values": {
                   "folder": "orchard"
@@ -1249,10 +1226,9 @@
             "code": "wants_to_read_in",
             "module": "cingulate",
             "values": {
-              "asker": "Cedar",
               "count": 2,
               "folder": "/example/orchard",
-              "who": "named"
+              "who": "unnamed"
             }
           },
           "title": {
@@ -1319,7 +1295,7 @@
             "value": "Reads files"
           },
           {
-            "label": "Paths",
+            "label": "Files and folders",
             "value": "/example/orchard/inventory.txt"
           },
           {
@@ -1377,7 +1353,7 @@
             },
             {
               "label": {
-                "code": "paths",
+                "code": "files_and_folders",
                 "module": "cingulate"
               },
               "value": "as_written"
@@ -1465,7 +1441,7 @@
             "value": "Reads files"
           },
           {
-            "label": "Paths",
+            "label": "Files and folders",
             "value": "/example/orchard/inventory.txt"
           },
           {
@@ -1523,7 +1499,7 @@
             },
             {
               "label": {
-                "code": "paths",
+                "code": "files_and_folders",
                 "module": "cingulate"
               },
               "value": "as_written"
@@ -1646,7 +1622,7 @@
             "value": "Reads files"
           },
           {
-            "label": "Paths",
+            "label": "Files and folders",
             "value": "/example/orchard"
           },
           {
@@ -1669,7 +1645,7 @@
           {
             "effect": "grant",
             "id": "allow_scope",
-            "label": "Always allow reading in orchard"
+            "label": "Always allow reading everything in orchard"
           },
           {
             "effect": "decline",
@@ -1681,7 +1657,7 @@
           "/example/orchard"
         ],
         "pattern": "/example/orchard/**",
-        "prompt": "Cedar wants to read /example/orchard",
+        "prompt": "A Fonso wants to read /example/orchard",
         "reason": "Read the inventory.",
         "requesterLabel": "reserved:aft",
         "requesterName": "Agent Foundational Toolkit",
@@ -1689,7 +1665,7 @@
         "subject": {
           "agentId": "agent-alf",
           "headAgentId": "agent-alf",
-          "label": "Cedar"
+          "label": "agent-alf"
         },
         "title": "Fonso permission",
         "tool": "read",
@@ -1707,7 +1683,7 @@
             },
             {
               "label": {
-                "code": "paths",
+                "code": "files_and_folders",
                 "module": "cingulate"
               },
               "value": "as_written"
@@ -1744,7 +1720,7 @@
             },
             "allow_scope": {
               "label": {
-                "code": "always_allow_reading_in",
+                "code": "always_allow_reading_everything_in",
                 "module": "cingulate",
                 "values": {
                   "folder": "orchard"
@@ -1762,9 +1738,8 @@
             "code": "wants_to_read",
             "module": "cingulate",
             "values": {
-              "asker": "Cedar",
               "path": "/example/orchard",
-              "who": "named"
+              "who": "unnamed"
             }
           },
           "title": {
@@ -1830,7 +1805,7 @@
             "value": "Reads files"
           },
           {
-            "label": "Paths",
+            "label": "Files and folders",
             "value": "/example/orchard/a�.txt"
           },
           {
@@ -1861,7 +1836,7 @@
           "/example/orchard/a‮.txt"
         ],
         "pattern": "/example/orchard/a‮.txt",
-        "prompt": "Cedar wants to read /example/orchard/a�.txt",
+        "prompt": "A Fonso wants to read /example/orchard/a�.txt",
         "reason": "Read the inventory.",
         "requesterLabel": "reserved:aft",
         "requesterName": "Agent Foundational Toolkit",
@@ -1869,7 +1844,7 @@
         "subject": {
           "agentId": "agent-alf",
           "headAgentId": "agent-alf",
-          "label": "Cedar"
+          "label": "agent-alf"
         },
         "title": "Fonso permission",
         "tool": "read",
@@ -1887,7 +1862,7 @@
             },
             {
               "label": {
-                "code": "paths",
+                "code": "files_and_folders",
                 "module": "cingulate"
               },
               "value": "as_written"
@@ -1929,9 +1904,8 @@
             "code": "wants_to_read",
             "module": "cingulate",
             "values": {
-              "asker": "Cedar",
               "path": "/example/orchard/a�.txt",
-              "who": "named"
+              "who": "unnamed"
             }
           },
           "title": {
@@ -1997,7 +1971,7 @@
             "value": "Reads files"
           },
           {
-            "label": "Paths",
+            "label": "Files and folders",
             "value": "/example/orchard/a\nb.txt"
           },
           {
@@ -2028,7 +2002,7 @@
           "/example/orchard/a\nb.txt"
         ],
         "pattern": "/example/orchard/a\nb.txt",
-        "prompt": "Cedar wants to read /example/orchard/a\nb.txt",
+        "prompt": "A Fonso wants to read /example/orchard/a\nb.txt",
         "reason": "Read the inventory.",
         "requesterLabel": "reserved:aft",
         "requesterName": "Agent Foundational Toolkit",
@@ -2036,7 +2010,7 @@
         "subject": {
           "agentId": "agent-alf",
           "headAgentId": "agent-alf",
-          "label": "Cedar"
+          "label": "agent-alf"
         },
         "title": "Fonso permission",
         "tool": "read"
@@ -2111,7 +2085,7 @@
         "subject": {
           "agentId": "agent-alf",
           "headAgentId": "agent-alf",
-          "label": "Cedar"
+          "label": "agent-alf"
         },
         "title": "macOS permission",
         "words": {
@@ -3055,7 +3029,7 @@
             "value": "Reads files"
           },
           {
-            "label": "Paths",
+            "label": "Files and folders",
             "value": "/example/orchard/inventory.txt"
           },
           {
@@ -3107,7 +3081,7 @@
             },
             {
               "label": {
-                "code": "paths",
+                "code": "files_and_folders",
                 "module": "cingulate"
               },
               "value": "as_written"
@@ -3751,6 +3725,262 @@
       }
     }
   },
+  "sandbox-always-app": {
+    "reply": {
+      "result": {
+        "createdAtMs": 10000,
+        "default": "decline",
+        "elicitationId": "el_15",
+        "expiresAtMs": 310000,
+        "facts": [],
+        "kind": "sandbox_escape",
+        "lateExecution": "notify_only",
+        "materialDamage": false,
+        "onExpiry": "deny",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "run_once",
+            "label": "Run once"
+          },
+          {
+            "effect": "decline",
+            "id": "decline",
+            "label": "Don't run"
+          },
+          {
+            "effect": "grant",
+            "id": "always_programs",
+            "label": "Always allow these programs for this project"
+          }
+        ],
+        "prompt": "Runs outside the “Credentials only” sandbox, with full access to your logins and files.",
+        "requesterLabel": "reserved:aft",
+        "requesterName": "Agent Foundational Toolkit",
+        "sandboxEscape": {
+          "always_programs": {
+            "programs": [
+              "/usr/bin/ls"
+            ],
+            "project_root": "/example/orchard"
+          },
+          "background": false,
+          "call_key": "outside-inventory",
+          "command": "ls /example/orchard",
+          "cwd": "/example/orchard",
+          "escapes_level": "credentials",
+          "expires_in_ms": 300000,
+          "reason": "List the orchard folder",
+          "shell": "/bin/sh"
+        },
+        "scope": {},
+        "state": "pending",
+        "subject": {
+          "agentId": "agent-alf",
+          "headAgentId": "agent-alf",
+          "label": "agent-alf"
+        },
+        "target": {
+          "kind": "sandbox_escape",
+          "label": "Shell command"
+        },
+        "title": "Run one command outside the sandbox?",
+        "urgency": "normal",
+        "words": {
+          "options": {
+            "always_programs": {
+              "label": {
+                "code": "always_allow_programs",
+                "module": "cingulate"
+              }
+            },
+            "decline": {
+              "label": {
+                "code": "do_not_run",
+                "module": "cingulate"
+              }
+            },
+            "run_once": {
+              "label": {
+                "code": "run_once",
+                "module": "cingulate"
+              }
+            }
+          },
+          "prompt": {
+            "code": "runs_outside_sandbox_level",
+            "module": "cingulate",
+            "values": {
+              "level": "credentials"
+            }
+          },
+          "target": {
+            "label": {
+              "code": "shell_command",
+              "module": "cingulate"
+            }
+          },
+          "title": {
+            "code": "run_one_command_outside_sandbox",
+            "module": "cingulate"
+          }
+        }
+      }
+    },
+    "request": {
+      "method": "consent.get",
+      "params": {
+        "clientFeatures": [
+          "sandbox-escape-approval",
+          "sandbox-escape-always"
+        ],
+        "elicitationId": "el_15"
+      }
+    }
+  },
+  "sandbox-always-file": {
+    "reply": {
+      "result": {
+        "elicitation_id": "el_15"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "kind": "sandbox_escape",
+        "sandbox_escape": {
+          "always_programs": {
+            "programs": [
+              "/usr/bin/ls"
+            ],
+            "project_root": "/example/orchard"
+          },
+          "background": false,
+          "call_key": "outside-inventory",
+          "command": "ls /example/orchard",
+          "cwd": "/example/orchard",
+          "escapes_level": "credentials",
+          "expires_in_ms": 300000,
+          "reason": "List the orchard folder",
+          "shell": "/bin/sh"
+        }
+      }
+    }
+  },
+  "sandbox-always-label-app": {
+    "reply": {
+      "result": {
+        "createdAtMs": 10000,
+        "default": "decline",
+        "elicitationId": "el_15",
+        "expiresAtMs": 310000,
+        "facts": [],
+        "kind": "sandbox_escape",
+        "lateExecution": "notify_only",
+        "materialDamage": false,
+        "onExpiry": "deny",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "run_once",
+            "label": "Run once"
+          },
+          {
+            "effect": "decline",
+            "id": "decline",
+            "label": "Don't run"
+          },
+          {
+            "effect": "grant",
+            "id": "always_programs",
+            "label": "Always let these programs run outside the sandbox in this project"
+          }
+        ],
+        "prompt": "Runs outside the “Credentials only” sandbox, with full access to your logins and files.",
+        "requesterLabel": "reserved:aft",
+        "requesterName": "Agent Foundational Toolkit",
+        "sandboxEscape": {
+          "always_programs": {
+            "programs": [
+              "/usr/bin/ls"
+            ],
+            "project_root": "/example/orchard"
+          },
+          "background": false,
+          "call_key": "outside-inventory",
+          "command": "ls /example/orchard",
+          "cwd": "/example/orchard",
+          "escapes_level": "credentials",
+          "expires_in_ms": 300000,
+          "reason": "List the orchard folder",
+          "shell": "/bin/sh"
+        },
+        "scope": {},
+        "state": "pending",
+        "subject": {
+          "agentId": "agent-alf",
+          "headAgentId": "agent-alf",
+          "label": "agent-alf"
+        },
+        "target": {
+          "kind": "sandbox_escape",
+          "label": "Shell command"
+        },
+        "title": "Run one command outside the sandbox?",
+        "urgency": "normal",
+        "words": {
+          "options": {
+            "always_programs": {
+              "label": {
+                "code": "always_let_programs_run_outside",
+                "module": "cingulate"
+              }
+            },
+            "decline": {
+              "label": {
+                "code": "do_not_run",
+                "module": "cingulate"
+              }
+            },
+            "run_once": {
+              "label": {
+                "code": "run_once",
+                "module": "cingulate"
+              }
+            }
+          },
+          "prompt": {
+            "code": "runs_outside_sandbox_level",
+            "module": "cingulate",
+            "values": {
+              "level": "credentials"
+            }
+          },
+          "target": {
+            "label": {
+              "code": "shell_command",
+              "module": "cingulate"
+            }
+          },
+          "title": {
+            "code": "run_one_command_outside_sandbox",
+            "module": "cingulate"
+          }
+        }
+      }
+    },
+    "request": {
+      "method": "consent.get",
+      "params": {
+        "clientFeatures": [
+          "sandbox-escape-approval",
+          "sandbox-escape-always",
+          "sandbox-escape-always-label"
+        ],
+        "elicitationId": "el_15"
+      }
+    }
+  },
   "sandbox-app": {
     "reply": {
       "result": {
@@ -3776,7 +4006,7 @@
             "label": "Don't run"
           }
         ],
-        "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+        "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
         "requesterLabel": "reserved:aft",
         "requesterName": "Agent Foundational Toolkit",
         "sandboxEscape": {
@@ -3822,7 +4052,7 @@
             }
           },
           "prompt": {
-            "code": "runs_outside_sandbox",
+            "code": "runs_outside_sandbox_level",
             "module": "cingulate",
             "values": {
               "level": "standard"
@@ -3899,7 +4129,7 @@
             "label": "Don't run"
           }
         ],
-        "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+        "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
         "requesterLabel": "reserved:aft",
         "requesterName": "Agent Foundational Toolkit",
         "sandboxEscape": {
@@ -3917,7 +4147,7 @@
         "subject": {
           "agentId": "agent-alf",
           "headAgentId": "agent-alf",
-          "label": "Cedar"
+          "label": "agent-alf"
         },
         "target": {
           "kind": "sandbox_escape",
@@ -3941,7 +4171,7 @@
             }
           },
           "prompt": {
-            "code": "runs_outside_sandbox",
+            "code": "runs_outside_sandbox_level",
             "module": "cingulate",
             "values": {
               "level": "standard"
@@ -4017,7 +4247,7 @@
             "label": "Don't run"
           }
         ],
-        "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+        "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
         "requester_label": "reserved:aft",
         "sandbox_escape": {
           "background": false,
@@ -4034,7 +4264,7 @@
         "subject": {
           "agent_id": "agent-alf",
           "head_agent_id": "agent-alf",
-          "label": "Cedar"
+          "label": "agent-alf"
         },
         "target": {
           "kind": "sandbox_escape",
@@ -4070,7 +4300,7 @@
             "value": "Reads files"
           },
           {
-            "label": "Paths",
+            "label": "Files and folders",
             "value": "C:\\orchard\\plan.md\nD:\\inventory.txt"
           },
           {
@@ -4079,7 +4309,7 @@
           },
           {
             "label": "Covers",
-            "value": "*"
+            "value": "Everything"
           }
         ],
         "kind": "tool_permission",
@@ -4106,7 +4336,7 @@
           "D:\\inventory.txt"
         ],
         "pattern": "*",
-        "prompt": "Cedar wants to read 2 files or folders: C:\\orchard\\plan.md, D:\\inventory.txt",
+        "prompt": "A Fonso wants to read 2 files or folders: C:\\orchard\\plan.md and D:\\inventory.txt",
         "reason": "Read the inventory.",
         "requesterLabel": "reserved:aft",
         "requesterName": "Agent Foundational Toolkit",
@@ -4114,7 +4344,7 @@
         "subject": {
           "agentId": "agent-alf",
           "headAgentId": "agent-alf",
-          "label": "Cedar"
+          "label": "agent-alf"
         },
         "title": "Fonso permission",
         "tool": "read",
@@ -4132,7 +4362,7 @@
             },
             {
               "label": {
-                "code": "paths",
+                "code": "files_and_folders",
                 "module": "cingulate"
               },
               "value": "as_written"
@@ -4151,7 +4381,10 @@
                 "code": "covers",
                 "module": "cingulate"
               },
-              "value": "as_written"
+              "value": {
+                "code": "everything",
+                "module": "cingulate"
+              }
             }
           ],
           "options": {
@@ -4178,7 +4411,6 @@
             "code": "wants_to_read_these",
             "module": "cingulate",
             "values": {
-              "asker": "Cedar",
               "count": 2,
               "paths": {
                 "names": [
@@ -4187,7 +4419,7 @@
                 ],
                 "total": 2
               },
-              "who": "named"
+              "who": "unnamed"
             }
           },
           "title": {
@@ -4735,6 +4967,142 @@
       }
     }
   },
+  "unnamed-file-app": {
+    "reply": {
+      "result": {
+        "argsHash": "example",
+        "asker": {
+          "agent_id": "agent-alf",
+          "scope_epoch": 7,
+          "scope_ref": "sc_head_alf"
+        },
+        "callKey": "unnamed-file",
+        "createdAtMs": 10000,
+        "default": "deny",
+        "elicitationId": "acc_13",
+        "facts": [
+          {
+            "label": "Action",
+            "value": "Reads files"
+          },
+          {
+            "label": "Reason",
+            "value": "Read the inventory."
+          }
+        ],
+        "kind": "tool_permission",
+        "operation": "read",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "allow_once",
+            "label": "Allow once"
+          },
+          {
+            "effect": "decline",
+            "id": "deny",
+            "label": "Don't allow"
+          }
+        ],
+        "paths": [],
+        "pattern": "**",
+        "prompt": "A Fonso wants to read a file, but didn't say which one. Only allow it if you expected this.",
+        "reason": "Read the inventory.",
+        "requesterLabel": "reserved:aft",
+        "requesterName": "Agent Foundational Toolkit",
+        "state": "pending",
+        "subject": {
+          "agentId": "agent-alf",
+          "headAgentId": "agent-alf",
+          "label": "agent-alf"
+        },
+        "title": "Fonso permission",
+        "tool": "read",
+        "words": {
+          "facts": [
+            {
+              "label": {
+                "code": "action",
+                "module": "cingulate"
+              },
+              "value": {
+                "code": "reads_files",
+                "module": "cingulate"
+              }
+            },
+            {
+              "label": {
+                "code": "reason",
+                "module": "cingulate"
+              },
+              "value": {
+                "code": "read_inventory"
+              }
+            }
+          ],
+          "options": {
+            "allow_once": {
+              "label": {
+                "code": "allow_once",
+                "module": "cingulate"
+              }
+            },
+            "deny": {
+              "label": {
+                "code": "do_not_allow",
+                "module": "cingulate"
+              }
+            }
+          },
+          "prompt": {
+            "code": "wants_to_read_unnamed_file",
+            "module": "cingulate",
+            "values": {
+              "who": "unnamed"
+            }
+          },
+          "title": {
+            "code": "fonso_permission",
+            "module": "cingulate"
+          }
+        }
+      }
+    },
+    "request": {
+      "method": "consent.get",
+      "params": {
+        "clientFeatures": [
+          "sandbox-escape-approval"
+        ],
+        "elicitationId": "acc_13"
+      }
+    }
+  },
+  "unnamed-file-file": {
+    "reply": {
+      "result": {
+        "elicitation_id": "acc_13"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example",
+        "call_key": "unnamed-file",
+        "kind": "tool_permission",
+        "operation": "read",
+        "paths": [],
+        "pattern": "**",
+        "reason": "Read the inventory.",
+        "tool": "read",
+        "words": {
+          "reason": {
+            "code": "read_inventory"
+          }
+        }
+      }
+    }
+  },
   "unworded-file-app": {
     "reply": {
       "result": {
@@ -4754,7 +5122,7 @@
             "value": "Reads files"
           },
           {
-            "label": "Paths",
+            "label": "Files and folders",
             "value": "/example/orchard/inventory.txt"
           },
           {
@@ -4785,7 +5153,7 @@
           "/example/orchard/inventory.txt"
         ],
         "pattern": "/example/orchard/inventory.txt",
-        "prompt": "Cedar wants to read /example/orchard/inventory.txt",
+        "prompt": "A Fonso wants to read /example/orchard/inventory.txt",
         "reason": "Read the inventory.",
         "requesterLabel": "reserved:aft",
         "requesterName": "Agent Foundational Toolkit",
@@ -4793,7 +5161,7 @@
         "subject": {
           "agentId": "agent-alf",
           "headAgentId": "agent-alf",
-          "label": "Cedar"
+          "label": "agent-alf"
         },
         "title": "Fonso permission",
         "tool": "read"
@@ -4850,7 +5218,7 @@
             "value": "Reads files"
           },
           {
-            "label": "Paths",
+            "label": "Files and folders",
             "value": "/example/orchard/inventory.txt"
           },
           {
@@ -4879,7 +5247,7 @@
           {
             "effect": "grant",
             "id": "allow_scope",
-            "label": "Allow reading inventory.txt until this worker ends"
+            "label": "Until this worker ends, allow reading inventory.txt"
           },
           {
             "effect": "decline",
@@ -4899,7 +5267,7 @@
         "subject": {
           "agentId": "agent-alf",
           "headAgentId": "agent-alf",
-          "label": "Cedar",
+          "label": "agent-alf",
           "viaWorker": true
         },
         "title": "Worker permission",
@@ -4918,7 +5286,7 @@
             },
             {
               "label": {
-                "code": "paths",
+                "code": "files_and_folders",
                 "module": "cingulate"
               },
               "value": "as_written"
@@ -4947,7 +5315,7 @@
             },
             "allow_scope": {
               "label": {
-                "code": "allow_reading_for_worker",
+                "code": "until_worker_ends_reading",
                 "module": "cingulate",
                 "values": {
                   "file": "inventory.txt"
@@ -4967,6 +5335,161 @@
             "values": {
               "path": "/example/orchard/inventory.txt",
               "who": "unnamed"
+            }
+          },
+          "title": {
+            "code": "worker_permission",
+            "module": "cingulate"
+          }
+        }
+      }
+    },
+    "request": {
+      "method": "consent.get",
+      "params": {
+        "clientFeatures": [
+          "sandbox-escape-approval"
+        ],
+        "elicitationId": "acc_6"
+      }
+    }
+  },
+  "worker-app-after-name": {
+    "reply": {
+      "result": {
+        "argsHash": "example",
+        "asker": {
+          "scope_epoch": 3,
+          "scope_ref": "sc_worker"
+        },
+        "callKey": "worker",
+        "createdAtMs": 10000,
+        "default": "deny",
+        "elicitationId": "acc_6",
+        "escalationNote": "Please review this read.",
+        "facts": [
+          {
+            "label": "Action",
+            "value": "Reads files"
+          },
+          {
+            "label": "Files and folders",
+            "value": "/example/orchard/inventory.txt"
+          },
+          {
+            "label": "Reason",
+            "value": "I want to compare this with my notes."
+          },
+          {
+            "label": "Fonso's note",
+            "value": "Please review this read."
+          }
+        ],
+        "head": {
+          "agent_id": "agent-alf",
+          "scope_epoch": 7,
+          "scope_ref": "sc_head_alf"
+        },
+        "headPolicy": "not_held",
+        "kind": "tool_permission",
+        "operation": "read",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "allow_once",
+            "label": "Allow once"
+          },
+          {
+            "effect": "grant",
+            "id": "allow_scope",
+            "label": "Until this worker ends, allow reading inventory.txt"
+          },
+          {
+            "effect": "decline",
+            "id": "deny",
+            "label": "Don't allow"
+          }
+        ],
+        "paths": [
+          "/example/orchard/inventory.txt"
+        ],
+        "pattern": "/example/orchard/inventory.txt",
+        "prompt": "One of Cedar's workers wants to read /example/orchard/inventory.txt",
+        "reason": "I want to compare this with my notes.",
+        "requesterLabel": "reserved:aft",
+        "requesterName": "Agent Foundational Toolkit",
+        "state": "pending",
+        "subject": {
+          "agentId": "agent-alf",
+          "headAgentId": "agent-alf",
+          "label": "Cedar",
+          "viaWorker": true
+        },
+        "title": "Worker permission",
+        "tool": "read",
+        "words": {
+          "facts": [
+            {
+              "label": {
+                "code": "action",
+                "module": "cingulate"
+              },
+              "value": {
+                "code": "reads_files",
+                "module": "cingulate"
+              }
+            },
+            {
+              "label": {
+                "code": "files_and_folders",
+                "module": "cingulate"
+              },
+              "value": "as_written"
+            },
+            {
+              "label": {
+                "code": "reason",
+                "module": "cingulate"
+              },
+              "value": "as_written"
+            },
+            {
+              "label": {
+                "code": "fonso_note",
+                "module": "cingulate"
+              },
+              "value": "as_written"
+            }
+          ],
+          "options": {
+            "allow_once": {
+              "label": {
+                "code": "allow_once",
+                "module": "cingulate"
+              }
+            },
+            "allow_scope": {
+              "label": {
+                "code": "until_worker_ends_reading",
+                "module": "cingulate",
+                "values": {
+                  "file": "inventory.txt"
+                }
+              }
+            },
+            "deny": {
+              "label": {
+                "code": "do_not_allow",
+                "module": "cingulate"
+              }
+            }
+          },
+          "prompt": {
+            "code": "a_worker_wants_to_read",
+            "module": "cingulate",
+            "values": {
+              "lead": "Cedar",
+              "path": "/example/orchard/inventory.txt"
             }
           },
           "title": {
@@ -5009,6 +5532,448 @@
         "words": {
           "reason": "as_written"
         }
+      }
+    }
+  },
+  "worker-folder-app": {
+    "reply": {
+      "result": {
+        "argsHash": "example",
+        "asker": {
+          "scope_epoch": 3,
+          "scope_ref": "sc_worker"
+        },
+        "callKey": "worker-folder",
+        "createdAtMs": 10000,
+        "default": "deny",
+        "elicitationId": "acc_14",
+        "escalationNote": "Please review this read.",
+        "facts": [
+          {
+            "label": "Action",
+            "value": "Reads files"
+          },
+          {
+            "label": "Files and folders",
+            "value": "/example/orchard/inventory.txt"
+          },
+          {
+            "label": "Reason",
+            "value": "Read the inventory."
+          },
+          {
+            "label": "Covers",
+            "value": "/example/orchard and everything in it"
+          },
+          {
+            "label": "Fonso's note",
+            "value": "Please review this read."
+          }
+        ],
+        "head": {
+          "agent_id": "agent-alf",
+          "scope_epoch": 7,
+          "scope_ref": "sc_head_alf"
+        },
+        "headPolicy": "not_held",
+        "kind": "tool_permission",
+        "operation": "read",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "allow_once",
+            "label": "Allow once"
+          },
+          {
+            "effect": "grant",
+            "id": "allow_scope",
+            "label": "Until this worker ends, allow reading everything in orchard"
+          },
+          {
+            "effect": "decline",
+            "id": "deny",
+            "label": "Don't allow"
+          }
+        ],
+        "paths": [
+          "/example/orchard/inventory.txt"
+        ],
+        "pattern": "/example/orchard/**",
+        "prompt": "A Fonso wants to read /example/orchard/inventory.txt",
+        "reason": "Read the inventory.",
+        "requesterLabel": "reserved:aft",
+        "requesterName": "Agent Foundational Toolkit",
+        "state": "pending",
+        "subject": {
+          "agentId": "agent-alf",
+          "headAgentId": "agent-alf",
+          "label": "agent-alf",
+          "viaWorker": true
+        },
+        "title": "Worker permission",
+        "tool": "read",
+        "words": {
+          "facts": [
+            {
+              "label": {
+                "code": "action",
+                "module": "cingulate"
+              },
+              "value": {
+                "code": "reads_files",
+                "module": "cingulate"
+              }
+            },
+            {
+              "label": {
+                "code": "files_and_folders",
+                "module": "cingulate"
+              },
+              "value": "as_written"
+            },
+            {
+              "label": {
+                "code": "reason",
+                "module": "cingulate"
+              },
+              "value": {
+                "code": "read_inventory"
+              }
+            },
+            {
+              "label": {
+                "code": "covers",
+                "module": "cingulate"
+              },
+              "value": {
+                "code": "folder_and_everything",
+                "module": "cingulate",
+                "values": {
+                  "folder": "/example/orchard"
+                }
+              }
+            },
+            {
+              "label": {
+                "code": "fonso_note",
+                "module": "cingulate"
+              },
+              "value": "as_written"
+            }
+          ],
+          "options": {
+            "allow_once": {
+              "label": {
+                "code": "allow_once",
+                "module": "cingulate"
+              }
+            },
+            "allow_scope": {
+              "label": {
+                "code": "until_worker_ends_reading_everything_in",
+                "module": "cingulate",
+                "values": {
+                  "folder": "orchard"
+                }
+              }
+            },
+            "deny": {
+              "label": {
+                "code": "do_not_allow",
+                "module": "cingulate"
+              }
+            }
+          },
+          "prompt": {
+            "code": "wants_to_read",
+            "module": "cingulate",
+            "values": {
+              "path": "/example/orchard/inventory.txt",
+              "who": "unnamed"
+            }
+          },
+          "title": {
+            "code": "worker_permission",
+            "module": "cingulate"
+          }
+        }
+      }
+    },
+    "request": {
+      "method": "consent.get",
+      "params": {
+        "clientFeatures": [
+          "sandbox-escape-approval"
+        ],
+        "elicitationId": "acc_14"
+      }
+    }
+  },
+  "worker-folder-app-after-name": {
+    "reply": {
+      "result": {
+        "argsHash": "example",
+        "asker": {
+          "scope_epoch": 3,
+          "scope_ref": "sc_worker"
+        },
+        "callKey": "worker-folder",
+        "createdAtMs": 10000,
+        "default": "deny",
+        "elicitationId": "acc_14",
+        "escalationNote": "Please review this read.",
+        "facts": [
+          {
+            "label": "Action",
+            "value": "Reads files"
+          },
+          {
+            "label": "Files and folders",
+            "value": "/example/orchard/inventory.txt"
+          },
+          {
+            "label": "Reason",
+            "value": "Read the inventory."
+          },
+          {
+            "label": "Covers",
+            "value": "/example/orchard and everything in it"
+          },
+          {
+            "label": "Fonso's note",
+            "value": "Please review this read."
+          }
+        ],
+        "head": {
+          "agent_id": "agent-alf",
+          "scope_epoch": 7,
+          "scope_ref": "sc_head_alf"
+        },
+        "headPolicy": "not_held",
+        "kind": "tool_permission",
+        "operation": "read",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "allow_once",
+            "label": "Allow once"
+          },
+          {
+            "effect": "grant",
+            "id": "allow_scope",
+            "label": "Until this worker ends, allow reading everything in orchard"
+          },
+          {
+            "effect": "decline",
+            "id": "deny",
+            "label": "Don't allow"
+          }
+        ],
+        "paths": [
+          "/example/orchard/inventory.txt"
+        ],
+        "pattern": "/example/orchard/**",
+        "prompt": "One of Cedar's workers wants to read /example/orchard/inventory.txt",
+        "reason": "Read the inventory.",
+        "requesterLabel": "reserved:aft",
+        "requesterName": "Agent Foundational Toolkit",
+        "state": "pending",
+        "subject": {
+          "agentId": "agent-alf",
+          "headAgentId": "agent-alf",
+          "label": "Cedar",
+          "viaWorker": true
+        },
+        "title": "Worker permission",
+        "tool": "read",
+        "words": {
+          "facts": [
+            {
+              "label": {
+                "code": "action",
+                "module": "cingulate"
+              },
+              "value": {
+                "code": "reads_files",
+                "module": "cingulate"
+              }
+            },
+            {
+              "label": {
+                "code": "files_and_folders",
+                "module": "cingulate"
+              },
+              "value": "as_written"
+            },
+            {
+              "label": {
+                "code": "reason",
+                "module": "cingulate"
+              },
+              "value": {
+                "code": "read_inventory"
+              }
+            },
+            {
+              "label": {
+                "code": "covers",
+                "module": "cingulate"
+              },
+              "value": {
+                "code": "folder_and_everything",
+                "module": "cingulate",
+                "values": {
+                  "folder": "/example/orchard"
+                }
+              }
+            },
+            {
+              "label": {
+                "code": "fonso_note",
+                "module": "cingulate"
+              },
+              "value": "as_written"
+            }
+          ],
+          "options": {
+            "allow_once": {
+              "label": {
+                "code": "allow_once",
+                "module": "cingulate"
+              }
+            },
+            "allow_scope": {
+              "label": {
+                "code": "until_worker_ends_reading_everything_in",
+                "module": "cingulate",
+                "values": {
+                  "folder": "orchard"
+                }
+              }
+            },
+            "deny": {
+              "label": {
+                "code": "do_not_allow",
+                "module": "cingulate"
+              }
+            }
+          },
+          "prompt": {
+            "code": "a_worker_wants_to_read",
+            "module": "cingulate",
+            "values": {
+              "lead": "Cedar",
+              "path": "/example/orchard/inventory.txt"
+            }
+          },
+          "title": {
+            "code": "worker_permission",
+            "module": "cingulate"
+          }
+        }
+      }
+    },
+    "request": {
+      "method": "consent.get",
+      "params": {
+        "clientFeatures": [
+          "sandbox-escape-approval"
+        ],
+        "elicitationId": "acc_14"
+      }
+    }
+  },
+  "worker-folder-file": {
+    "reply": {
+      "result": {
+        "elicitation_id": "acc_14"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example",
+        "call_key": "worker-folder",
+        "head_policy": "not_held",
+        "kind": "tool_permission",
+        "operation": "read",
+        "paths": [
+          "/example/orchard/inventory.txt"
+        ],
+        "pattern": "/example/orchard/**",
+        "reason": "Read the inventory.",
+        "tool": "read",
+        "words": {
+          "reason": {
+            "code": "read_inventory"
+          }
+        }
+      }
+    }
+  },
+  "worker-folder-head-answer": {
+    "reply": {
+      "result": {
+        "alreadyAnswered": false,
+        "elicitation": {
+          "args_hash": "example",
+          "asker": {
+            "scope_epoch": 3,
+            "scope_ref": "sc_worker"
+          },
+          "call_key": "worker-folder",
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "acc_14",
+          "escalation_note": "Please review this read.",
+          "head": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "head_policy": "not_held",
+          "kind": "tool_permission",
+          "operation": "read",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "allow_once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "allow_scope"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "deny"
+            }
+          ],
+          "paths": [
+            "/example/orchard/inventory.txt"
+          ],
+          "pattern": "/example/orchard/**",
+          "reason": "Read the inventory.",
+          "requester_label": "reserved:aft",
+          "state": "pending:user",
+          "tool": "read"
+        },
+        "ok": true
+      }
+    },
+    "request": {
+      "method": "consent.answer",
+      "params": {
+        "answer": "escalate",
+        "answered_by": {
+          "agent_id": "agent-alf",
+          "scope_epoch": 7,
+          "scope_ref": "sc_head_alf"
+        },
+        "elicitation_id": "acc_14",
+        "note": "Please review this read."
       }
     }
   },

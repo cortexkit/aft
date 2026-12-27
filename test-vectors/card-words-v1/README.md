@@ -6,7 +6,9 @@ a password field and a command that the filer could not read in full. An app
 that can't sign sees the mail choice for this computer. An app that can't run
 the check on the send choice doesn't get that choice. The command keeps its
 English note, which Approvals writes alongside its phrase. A second command
-outside the sandbox shows the card without the note. The module's own read of the
+outside the sandbox shows the card without the note. `sandbox-always-app` and
+`sandbox-always-label-app` are the same card for an app that compares the label of its
+lasting answer and for one that shows it as it comes. The module's own read of the
 calendar card (`picks-requester-get`) has no `words`.
 
 Permission examples cover one file, a folder and everything in it, paths in

@@ -8,7 +8,7 @@ use sha2::Digest as _;
 macro_rules! fixture_path {
     ($name:literal) => {
         concat!(
-            "../../../../../src/subc/fixtures/sandbox-escape-v1.4/",
+            "../../../../../src/subc/fixtures/sandbox-escape-v1.6/",
             $name
         )
     };
