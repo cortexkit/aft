@@ -889,6 +889,29 @@ fn cwd_symlink_escape_is_rejected() {
 }
 
 #[test]
+fn a_working_folder_with_parent_steps_is_sent_in_its_resolved_form() {
+    let root = tempfile::tempdir().unwrap();
+    let worktree = root.path().real_path().unwrap();
+    std::fs::create_dir_all(worktree.join("a/b")).unwrap();
+    let request = build_request(
+        &worktree.join("a").join(".."),
+        &worktree,
+        &worktree.join("a").join("..").join("a/b"),
+        "cargo test",
+        Default::default(),
+        None,
+        &PresetParams::default(),
+    )
+    .unwrap();
+    for path in [&request.workspace_key, &request.cwd] {
+        assert!(!path.contains(".."), "{path}");
+    }
+    let resolved = std::path::Path::new(&request.cwd).real_path().unwrap();
+    assert_eq!(resolved, worktree.join("a").join("b"));
+    assert!(std::path::Path::new(&request.cwd).starts_with(&request.workspace_key));
+}
+
+#[test]
 fn absent_metadata_stays_absent_and_remote_changes_stay_listed() {
     let before = TerminalRecord::new(
         job_id(),
