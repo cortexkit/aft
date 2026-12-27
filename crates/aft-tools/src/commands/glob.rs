@@ -1651,6 +1651,51 @@ mod tests {
     }
 
     #[test]
+    fn outside_project_glob_keeps_shallow_matches_at_the_entry_cap() {
+        let project = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().canonicalize().unwrap();
+        let checkout = outside.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        for i in 0..1030 {
+            std::fs::write(checkout.join(format!("entry-{i}.txt")), "not a match").unwrap();
+        }
+        let direct: Vec<_> = (0..8)
+            .map(|i| outside.join(format!("report-{i}.log")))
+            .collect();
+        for path in &direct {
+            std::fs::write(path, "match").unwrap();
+        }
+        let ctx = crate::test_context(
+            crate::context::default_language_provider_factory(),
+            crate::config::Config {
+                project_root: Some(project.path().canonicalize().unwrap()),
+                ..Default::default()
+            },
+        );
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "glob-shallow-entry-limit",
+            "command": "glob",
+            "pattern": "*.log",
+            "path": outside,
+        }))
+        .unwrap();
+        // The entire tree has only eight matches, so the file cap cannot
+        // truncate this call. The nested checkout alone exceeds the entry cap.
+        let response = aft_engine::test_bridge::search_misc::grep_executor::with_walk_limit(
+            direct.len(),
+            || handle_glob(&request, &ctx),
+        );
+        let body = serde_json::to_value(response).unwrap();
+        assert_eq!(body["success"], true, "{body}");
+        assert_eq!(body["walk_truncated"], true, "{body}");
+        assert_eq!(body["complete"], false, "{body}");
+        let mut files: Vec<PathBuf> = serde_json::from_value(body["files"].clone()).unwrap();
+        files.sort();
+        assert_eq!(files, direct);
+    }
+
+    #[test]
     fn outside_project_glob_reports_when_its_walk_budget_expires() {
         let project_dir = tempfile::tempdir().unwrap();
         let project = std::fs::canonicalize(project_dir.path()).unwrap();
