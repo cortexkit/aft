@@ -2047,7 +2047,10 @@ export class SubcTransportPool implements AftTransportPool {
     return this.getBridge(projectRoot).toolCall(runtime.sessionID, name, rawArgs, options);
   }
 
-  private getOrCreateSession(identity: AftBindIdentity, generation?: RootGeneration): SessionRecord {
+  private getOrCreateSession(
+    identity: AftBindIdentity,
+    generation?: RootGeneration,
+  ): SessionRecord {
     const key = identityKey(identity);
     const root = asCanonicalRootPath(identity.project_root);
     let record = this.sessions.get(key);
@@ -3020,7 +3023,10 @@ export class SubcTransportPool implements AftTransportPool {
     return { route: await opening, entry };
   }
 
-  private openHostToolRoute(client: SubcClientLike, identity: AftBindIdentity): Promise<RouteHandle> {
+  private openHostToolRoute(
+    client: SubcClientLike,
+    identity: AftBindIdentity,
+  ): Promise<RouteHandle> {
     return client.routeOpen({ kind: "tool_provider", module_id: AFT_MODULE_ID }, identity, {
       consumerIdentity: this.consumerIdentity,
     });
