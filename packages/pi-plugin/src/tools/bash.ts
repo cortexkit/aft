@@ -2003,7 +2003,6 @@ async function formatBashStatus(
   let text =
     formatUnknownPtyExit(taskId, details) ??
     `Task ${taskId}: ${details.status}${stopped}${exit}${dur}`;
-  if (details.remote_result_warning) text += `\n${details.remote_result_warning}`;
   if (details.live_descendants_summary) {
     text += ` · ${details.live_descendants_summary}`;
   }
@@ -2015,6 +2014,7 @@ async function formatBashStatus(
   if (details.remote_phase_note && !details.waited) {
     text += ` · ${details.remote_phase_note}`;
   }
+  if (details.remote_result_warning) text += `\n${details.remote_result_warning}`;
   if (details.status === "fate_unknown" && personStopped) text += "\n[stopped by the person]";
   if (details.output_incomplete || (details.status === "failed" && details.status_reason)) {
     const reason = personStopped ? undefined : details.status_reason;

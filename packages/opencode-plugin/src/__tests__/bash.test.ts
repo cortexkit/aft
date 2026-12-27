@@ -1786,6 +1786,20 @@ describe("bash_status tool", () => {
     });
   }
 
+  test("remote status keeps the result warning next to the exit", async () => {
+    const warning = "Some job output is missing. Do not rely on the result.";
+    const { statusTool } = makeCtx(() => ({
+      success: true,
+      status: "completed",
+      exit_code: 0,
+      mode: "pipes",
+      remote_result_warning: warning,
+      output_preview: "output",
+    }));
+    const result = await statusTool.execute({ taskId: "bash-remote" }, createMockSdkContext());
+    expect(result).toContain(`Task bash-remote: completed (exit 0)\n${warning}`);
+  });
+
   test("PTY incomplete capture status preserves command outcome and shows warning", async () => {
     const reason = "PTY output may be incomplete: output drain deadline expired before EOF";
     for (const exitCode of [0, 17]) {
