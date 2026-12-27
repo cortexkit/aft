@@ -2707,7 +2707,13 @@ async fn runon_reads_current_head_project_folders_but_worker_is_refused() {
     );
 
     let original = external_root.join("original");
-    std::fs::rename(&approved, &original).unwrap();
+    // On Windows a folder can't be renamed while the last job's look at Git's
+    // staging area still runs in it.
+    let until = Instant::now() + Duration::from_secs(10);
+    while let Err(error) = std::fs::rename(&approved, &original) {
+        assert!(cfg!(windows) && Instant::now() < until, "{error}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     init_remote_git_fixture(&approved);
     let replaced = terminal(ctx.bash_background(), &submit(&head_source)).await;
     assert!(
