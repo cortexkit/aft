@@ -14,7 +14,7 @@
 # AFT needs it to load the ONNX Runtime library downloaded from Microsoft's
 # releases, which is signed without a Team ID and would otherwise be refused.
 #
-# On macOS arm64 the module can also be an app folder, such as Code Tools.app,
+# On macOS arm64 the module can also be an app folder, such as Agent Foundational Toolkit.app,
 # with the program at Contents/MacOS/ck-aft. The same rule holds for it with one
 # difference: its identifier is the app's. Its signature names the Info.plist and
 # every other file in the folder, so the functions below take the folder and

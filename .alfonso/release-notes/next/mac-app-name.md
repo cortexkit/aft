@@ -1,0 +1,1 @@
+- macOS shows AFT as "Agent Foundational Toolkit" in its permission windows and in System Settings. The permissions that you gave stay.
