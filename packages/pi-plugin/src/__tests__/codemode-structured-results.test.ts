@@ -103,6 +103,17 @@ describe("nested tool calls", () => {
 });
 
 describe("bash structured results", () => {
+  test("a nested remote result carries its warning with the exit code", async () => {
+    const warning = "Some job output is missing. Do not rely on the result.";
+    const { tool } = bashTool(() => finished("ok", { remote_result_warning: warning }));
+    markNested();
+    const result = await run(tool, { command: "printf ok" });
+    expect(result.structuredContent).toMatchObject({
+      exit_code: 0,
+      remote_result_warning: warning,
+    });
+  });
+
   test("declares Pi's bash output schema with Pi's field descriptions", () => {
     const { tool } = bashTool(() => finished("ok"));
     expect(tool.outputSchema).toBe(BASH_OUTPUT_SCHEMA);
