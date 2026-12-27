@@ -67,6 +67,21 @@ pub fn completion(value: &Value) -> String {
             .map(|code| format!("exit {}", js_number(code)))
             .unwrap_or_else(|| raw_status.into()),
     };
+    let status = if value
+        .get("remote_result_warning")
+        .and_then(Value::as_str)
+        .is_some()
+        && matches!(raw_status, "killed" | "timed_out" | "timeout")
+    {
+        value
+            .get("exit_code")
+            .and_then(Value::as_f64)
+            .map_or(status.clone(), |code| {
+                format!("{status}, exit {}", js_number(code))
+            })
+    } else {
+        status
+    };
     let elapsed = ["duration_ms", "runtime_ms", "runtime"]
         .iter()
         .find_map(|key| value.get(*key).filter(|value| !value.is_null()))
@@ -78,6 +93,9 @@ pub fn completion(value: &Value) -> String {
         "- task {} ({status}{elapsed})",
         string(value, "task_id")
     )];
+    if let Some(warning) = value.get("remote_result_warning").and_then(Value::as_str) {
+        lines.push(format!("    {warning}"));
+    }
     let reason = reason.filter(|_| person.is_none()).unwrap_or_default();
     if value["output_incomplete"] == true || (raw_status == "failed" && !reason.is_empty()) {
         lines.push(format!(
@@ -123,6 +141,16 @@ pub fn completion(value: &Value) -> String {
         "BACKGROUND BASH COMPLETED",
         &format!("{}{tail}", lines.join("\n")),
     )
+}
+
+#[test]
+fn remote_result_warning_notice_is_next_to_exit() {
+    let value = serde_json::json!({"task_id":"bash-test", "status":"completed", "exit_code":0, "remote_result_warning":"Some job output is missing. Do not rely on the result.", "output_preview":"large output", "output_truncated":true});
+    let text = completion(&value);
+    assert!(
+        text.contains("(exit 0)\n    Some job output is missing. Do not rely on the result."),
+        "{text}"
+    );
 }
 
 /// Whether the shortened output says itself where the rest is. The closing line

@@ -200,6 +200,21 @@ describe("Pi background notifications", () => {
     ).toContain("- task bash-killed (killed)");
   });
 
+  test("remote warning follows the exit even when output is truncated", () => {
+    const warning = "Some job output is missing. Do not rely on the result.";
+    const text = formatSystemReminder([
+      {
+        task_id: "bash-remote",
+        command: "test",
+        status: "completed",
+        exit_code: 0,
+        remote_result_warning: warning,
+        output_preview: "output",
+        output_truncated: true,
+      },
+    ]);
+    expect(text).toContain(`(exit 0)\n    ${warning}`);
+  });
   test("PTY incomplete capture completion reminder preserves exit code and shows warning", () => {
     const reason = "PTY output may be incomplete: output capture failed before EOF";
     for (const exitCode of [0, 17]) {

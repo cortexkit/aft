@@ -1225,6 +1225,10 @@ fn format_bash_status(
         data.get("exit_code").and_then(Value::as_i64),
         status_reason,
     );
+    if let Some(warning) = data.get("remote_result_warning").and_then(Value::as_str) {
+        text.push('\n');
+        text.push_str(warning);
+    }
     let person_note = person.filter(|_| status == "fate_unknown");
     let mut paged = false;
     for (stream, cursor) in [

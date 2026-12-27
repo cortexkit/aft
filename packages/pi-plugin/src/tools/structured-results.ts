@@ -22,6 +22,7 @@ const BashFinishedOutput = Type.Object({
     }),
   ),
   exit_code: Type.Number(),
+  remote_result_warning: Type.Optional(Type.String()),
   wall_time_seconds: Type.Number(),
 });
 
@@ -204,6 +205,9 @@ export function bashFinishedContent(response: Record<string, unknown>): Record<s
     // A command AFT stopped without an exit status still finished; -1 marks
     // the missing status so the value keeps the schema's number type.
     exit_code: typeof response.exit_code === "number" ? response.exit_code : -1,
+    ...(typeof response.remote_result_warning === "string"
+      ? { remote_result_warning: response.remote_result_warning }
+      : {}),
     // Pi reports wall time in seconds rounded to a tenth.
     wall_time_seconds: Math.round(durationMs / 100) / 10,
   };

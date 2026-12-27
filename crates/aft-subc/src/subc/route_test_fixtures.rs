@@ -34,6 +34,7 @@ pub fn completion_frame_with_session(task_id: &str, session_id: &str) -> PushFra
         tokens_skipped: false,
         status_reason: None,
         remote_oom_kill: None,
+        remote_result_warning: None,
         output_incomplete: false,
         live_descendants: Some(Vec::new()),
         live_descendants_omitted: 0,

@@ -2,6 +2,110 @@ use super::*;
 use crate::exec_remote::wire_fixture::daemon_with_capabilities;
 use futures_util::FutureExt;
 
+fn assert_remote_result_warning(detail: &str, code: i32, expected: Option<&str>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task_id, _) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+    let task = registry.task(&task_id).unwrap();
+    let mut metadata = task.state.lock().unwrap().metadata.clone();
+    metadata.mark_terminal(BgTaskStatus::Completed, Some(i64::from(code)), None);
+    metadata.remote.as_mut().unwrap().terminal = Some(
+        TerminalRecord::new(id(), Outcome::Exit { code }, 1, 0, 0).with_refusal_detail(detail),
+    );
+    assert_eq!(remote_result_warning(&metadata).as_deref(), expected);
+    let bodies = crate::bash_background::frames::bash_bodies(&metadata, None, None);
+    assert_eq!(
+        bodies.facts["outcome"],
+        if code == 0 && expected.is_none() {
+            "success"
+        } else {
+            "error"
+        }
+    );
+}
+
+#[test]
+fn remote_result_warning_disk_full_and_incomplete() {
+    assert_remote_result_warning("rule=disk_full; output_incomplete=true; extra", 0, Some("This job reached its disk limit. Some output is missing. Files may be incomplete. Do not rely on the result."));
+}
+
+#[test]
+fn remote_result_warning_disk_full() {
+    assert_remote_result_warning("rule=disk_full; extra", 0, Some("This job reached its disk limit. Output and files may be incomplete. Do not rely on the result."));
+}
+
+#[test]
+fn remote_result_warning_incomplete_output() {
+    assert_remote_result_warning(
+        "rule=output_incomplete; extra",
+        0,
+        Some("Some job output is missing. Do not rely on the result."),
+    );
+}
+
+#[test]
+fn remote_result_warning_nonzero_exit() {
+    assert_remote_result_warning(
+        "rule=output_incomplete; extra",
+        7,
+        Some("Some job output is missing. Do not rely on the result."),
+    );
+}
+
+#[test]
+fn remote_result_warning_unrecognized_detail() {
+    assert_remote_result_warning("other detail", 0, None);
+}
+
+#[test]
+fn remote_result_warning_keeps_memory_advice() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task_id, _) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+    let task = registry.task(&task_id).unwrap();
+    let mut metadata = task.state.lock().unwrap().metadata.clone();
+    metadata.remote.as_mut().unwrap().terminal = Some(
+        TerminalRecord::new(id(), Outcome::Signal { signal: 9 }, 1, 0, 0)
+            .with_oom_kill(OomKill::new("job_limit"))
+            .with_refusal_detail("rule=disk_full; extra"),
+    );
+    assert!(remote_oom_kill(&metadata).is_some());
+    assert!(remote_result_warning(&metadata).is_some());
+}
+
+#[test]
+fn remote_result_warning_refusal_and_cancel_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task_id, _) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+    let task = registry.task(&task_id).unwrap();
+    let mut metadata = task.state.lock().unwrap().metadata.clone();
+    metadata.remote.as_mut().unwrap().terminal = Some(
+        TerminalRecord::new(id(), Outcome::Cancelled, 1, 0, 0)
+            .with_refusal_detail("rule=disk_full; output_incomplete=true;"),
+    );
+    assert_eq!(remote_result_warning(&metadata), None);
+    metadata.remote.as_mut().unwrap().terminal = Some(
+        TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 1, 0, 0)
+            .with_killed(Killed::Cancel)
+            .with_refusal_detail("rule=disk_full; output_incomplete=true;"),
+    );
+    assert_eq!(remote_result_warning(&metadata), None);
+    metadata.remote.as_mut().unwrap().terminal = Some(
+        TerminalRecord::new(
+            id(),
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::RunnerDraining,
+            },
+            1,
+            0,
+            0,
+        )
+        .with_refusal_detail("rule=disk_full; output_incomplete=true;"),
+    );
+    assert_eq!(remote_result_warning(&metadata), None);
+}
+
 #[test]
 fn remote_admission_progress_lines_are_exact_and_detail_is_plain_text() {
     use exec::types::{Progress, ProgressPhase};

@@ -104,6 +104,10 @@ export function formatWatchLineBatch(
 /** Page text is masked by the engine; never decode raw transport bytes for display. */
 export function formatBashOutputPages(data: Record<string, unknown>, camelCase: boolean): string {
   const lines: string[] = [];
+  if (typeof data.remote_result_warning === "string") {
+    if (typeof data.exit_code === "number") lines.push(`[exit code: ${data.exit_code}]`);
+    lines.push(data.remote_result_warning);
+  }
   for (const stream of ["output", "stderr"]) {
     if (typeof data[`${stream}_page_text`] !== "string") continue;
     const next = camelCase ? `${stream}Offset` : `${stream}_offset`;

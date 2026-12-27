@@ -116,8 +116,14 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
     if let Some(warning) = snapshot.timeout_cleanup_warning() {
         push_line(&mut rendered, warning);
     }
-    if let Some(exit) = snapshot.exit_code.filter(|exit| *exit != 0) {
+    if let Some(exit) = snapshot
+        .exit_code
+        .filter(|exit| *exit != 0 || snapshot.remote_result_warning.is_some())
+    {
         rendered.push_str(&format!("\n[exit code: {exit}]"));
+    }
+    if let Some(warning) = &snapshot.remote_result_warning {
+        push_line(&mut rendered, warning);
     }
     rendered
 }
@@ -1553,6 +1559,9 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
     if let Some(oom) = &snapshot.remote_oom_kill {
         data["remote_oom_kill"] = json!(oom);
     }
+    if let Some(warning) = &snapshot.remote_result_warning {
+        data["remote_result_warning"] = json!(warning);
+    }
     if let Some(refusal) = &snapshot.sudo_refusal {
         data["sudo_refusal"] = json!(refusal);
     }
@@ -2020,6 +2029,7 @@ mod tests {
             sandbox_unavailable: false,
             remote_refusal: None,
             remote_oom_kill: None,
+            remote_result_warning: None,
             remote_inputs_captured: None,
             remote_inputs_copied: false,
             phase: None,

@@ -119,6 +119,7 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
     let remote_inputs_copied = metadata.remote.as_ref().is_some_and(|r| r.inputs_copied());
     let remote_job_id = remote_job_id(&metadata);
     let remote_oom_kill = remote::remote_oom_kill(&metadata);
+    let remote_result_warning = remote::remote_result_warning(&metadata);
     let display_command = display_text(&metadata, None, &metadata.command);
     let description = metadata
         .shell_call
@@ -162,6 +163,7 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         sandbox_unavailable: false,
         remote_refusal,
         remote_oom_kill,
+        remote_result_warning,
         remote_inputs_captured,
         remote_inputs_copied,
         phase: None,

@@ -1420,6 +1420,10 @@ impl WatchJob {
             .map(|ms| format!(" {}s", (ms as f64 / 1000.0).round() as u64))
             .unwrap_or_default();
         let mut text = format!("Task {}: {status}{exit}{duration}", self.task_id);
+        if let Some(warning) = &snapshot.remote_result_warning {
+            text.push('\n');
+            text.push_str(warning);
+        }
         // Only a primary's watch is bounded by the configured cap.
         let cap_note = if !self.worker && waited.limit_ms >= self.primary_cap_ms {
             ", the session wait limit"

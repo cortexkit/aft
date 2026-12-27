@@ -331,6 +331,7 @@ impl BgTaskRegistry {
             tokens_skipped: token_counts.tokens_skipped,
             status_reason: metadata.status_reason.clone(),
             remote_oom_kill: remote::remote_oom_kill(metadata),
+            remote_result_warning: remote::remote_result_warning(metadata),
             output_incomplete: metadata.output_incomplete,
             live_descendants: metadata.live_descendants.clone(),
             live_descendants_omitted: metadata.live_descendants_omitted,

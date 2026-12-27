@@ -131,6 +131,32 @@ pub(super) fn remote_oom_kill(metadata: &super::PersistedTask) -> Option<RemoteO
     })
 }
 
+pub(crate) fn remote_result_warning(metadata: &super::PersistedTask) -> Option<String> {
+    let terminal = metadata.remote.as_ref()?.terminal.as_ref()?;
+    if matches!(
+        terminal.outcome,
+        Outcome::RefusedBeforeStart { .. } | Outcome::Cancelled
+    ) || terminal.killed == Some(Killed::Cancel)
+    {
+        return None;
+    }
+    if metadata.status == BgTaskStatus::Killed && terminal_proof::confirmed_caller_cancel(metadata)
+    {
+        return None;
+    }
+    let detail = terminal.refusal_detail()?;
+    let message = if detail.starts_with("rule=disk_full; output_incomplete=true;") {
+        "This job reached its disk limit. Some output is missing. Files may be incomplete. Do not rely on the result."
+    } else if detail.starts_with("rule=disk_full;") {
+        "This job reached its disk limit. Output and files may be incomplete. Do not rely on the result."
+    } else if detail.starts_with("rule=output_incomplete;") {
+        "Some job output is missing. Do not rely on the result."
+    } else {
+        return None;
+    };
+    Some(message.to_owned())
+}
+
 fn retry_duration(ms: u64) -> String {
     if ms < 1000 {
         return format!("{ms}ms");
