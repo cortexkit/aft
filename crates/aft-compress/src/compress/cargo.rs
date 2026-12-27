@@ -504,7 +504,7 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
         .iter()
         .zip(&successes)
         .any(|(header, success)| *header && !success);
-    let total = cargo_test_total_line(&lines, &successes);
+    let total = cargo_test_total_line(&lines, &successes, exit_code);
     if !has_failures {
         let outside_successes = || {
             lines
@@ -1008,7 +1008,11 @@ fn libtest_result_count(counts: &[Option<usize>; 4]) -> Option<usize> {
     passed?.checked_add(failed?)?.checked_add(ignored?)
 }
 
-fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
+fn cargo_test_total_line(
+    lines: &[&str],
+    successes: &[bool],
+    exit_code: Option<i64>,
+) -> Option<String> {
     let mut open_starts = Vec::new();
     let mut latest_match_in_group = std::collections::HashMap::new();
     let mut verdicts = Vec::new();
@@ -1114,13 +1118,19 @@ fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
 
     // Cargo announces each binary on stderr, which can be captured apart from
     // the tests' own lines, so a start then has no header beside it. If every
-    // announced binary reported, a start left over is a test's own child.
+    // announced binary reported, a start left over is a test's own child. That
+    // holds only for a run that succeeded: a child can also report just before
+    // its parent is killed.
     let announced = lines
         .iter()
         .zip(successes)
         .filter(|(line, success)| !**success && cargo_test_binary_header(line).is_some())
         .count();
-    if announced == binaries {
+    let succeeded = exit_code == Some(0)
+        && !lines
+            .iter()
+            .any(|line| line.trim_start().starts_with("error: test failed"));
+    if succeeded && announced == binaries {
         cut_off_binaries = 0;
     }
 
@@ -2121,19 +2131,27 @@ error: could not compile `demo` (lib test) due to 1 previous error
         let tests = "\nrunning 3 tests\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\nrunning 1 test\n\nrunning 1 test\ntest reads_the_stopped_store ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s\n";
         let headers = "     Running unittests src/lib.rs (target/debug/deps/vault-123)\n     Running tests/doctor.rs (target/debug/deps/doctor-456)\n";
         let total = "cargo test total: 4 passed, 0 failed, 0 ignored across 2 binaries";
-        for (output, expected) in [
-            (format!("{tests}{headers}"), total.to_string()),
-            (format!("{headers}{tests}"), total.to_string()),
+        let cut_off =
+            format!("{total} (incomplete: 1 test binary was cut off before reporting a result)");
+        for (output, exit, expected) in [
+            (format!("{tests}{headers}"), 0, total.to_string()),
+            (format!("{headers}{tests}"), 0, total.to_string()),
+            // The child's result can be the last thing before its parent dies.
+            (format!("{tests}{headers}"), 137, cut_off.clone()),
+            (
+                format!("{tests}{headers}error: test failed, to rerun pass `--test doctor`\n"),
+                0,
+                cut_off.clone(),
+            ),
             (
                 format!(
                     "{tests}{headers}     Running tests/lost.rs (target/debug/deps/lost-789)\n"
                 ),
-                format!(
-                    "{total} (incomplete: 1 test binary was cut off before reporting a result)"
-                ),
+                0,
+                cut_off,
             ),
         ] {
-            let result = compress_test(&output, Some(0));
+            let result = compress_test(&output, Some(exit));
             assert!(
                 result.text.lines().any(|line| line == expected),
                 "{}",
