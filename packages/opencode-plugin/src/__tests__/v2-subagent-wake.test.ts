@@ -265,6 +265,29 @@ for (const transport of ["standalone", "subc"] as const) {
     }
   });
 
+  test(`${transport}: an undone child that still runs isn't woken by what its turn starts later`, async () => {
+    const r = await rig({ transport });
+    try {
+      await r.launch("bash-undone");
+      await r.event("started");
+      await r.hostEvent("session.revert.committed", { sessionID: "parent", to: "msg_parent" }, 4);
+      const call = { sessionID: "child", directory };
+      await trackV2BackgroundTask(r.ctx, call, "bash-after-undo", 0);
+      allowV2WatchWake(r.host, "child", "bash-after-undo");
+      await r.event("succeeded");
+      await r.finish("bash-after-undo");
+      expect(r.wokenBy()).toEqual([]);
+
+      await r.event("started");
+      await trackV2BackgroundTask(r.ctx, call, "bash-new-prompt", 0);
+      await r.event("succeeded");
+      await r.finish("bash-new-prompt");
+      expect(r.wokenBy()).toEqual([["bash-new-prompt"]]);
+    } finally {
+      await r.close();
+    }
+  });
+
   test(`${transport}: undo that is taken back wakes the idle child for its unread result`, async () => {
     const r = await rig({ transport });
     try {

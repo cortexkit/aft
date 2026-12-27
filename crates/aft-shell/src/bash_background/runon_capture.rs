@@ -90,6 +90,19 @@ pub(super) fn capture_notes(
 }
 
 pub(super) fn store_warning(task: &BgTask, remote: &mut RemoteTask) {
+    // The check for staged changes may still run when the job is accepted. Its
+    // answer then comes with the job's end.
+    let mut probe = task
+        .staged_probe
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(answer) = probe.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+        if answer != Err(std::sync::mpsc::TryRecvError::Empty) {
+            *probe = None;
+            remote.capture_notes.staged_changes = answer.unwrap_or(false);
+        }
+    }
+    drop(probe);
     let overlaps = task
         .runon_copy_overlaps
         .lock()

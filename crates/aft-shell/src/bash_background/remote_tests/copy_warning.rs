@@ -140,18 +140,27 @@ fn staged_capture_note_survives_disk_replay_and_does_not_duplicate() {
 }
 
 #[test]
-fn staged_capture_unfinished_probe_does_not_delay_acceptance() {
+fn staged_capture_unfinished_probe_answers_with_the_end_of_the_job() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, task_id, paths) =
         persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
     let task = registry.task(&task_id).unwrap();
-    let (_sender, receiver) = std::sync::mpsc::channel();
+    let (sender, receiver) = std::sync::mpsc::channel();
     *task.staged_probe.lock().unwrap() = Some(receiver);
     let mut sink = TaskSink::new(&registry, task).unwrap();
     sink.accepted(&Accepted::new(id(), 1)).unwrap();
     let metadata = read_task(&paths.json).unwrap();
     assert!(!completion_preview::rendered_execution_note(&metadata)
         .unwrap_or_default()
+        .contains(STAGED_NOTE));
+
+    sender.send(true).unwrap();
+    let record = TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 1, 0, 0);
+    let verdict = exec::grade(&record);
+    sink.terminal(&record, &verdict).unwrap();
+    let metadata = read_task(&paths.json).unwrap();
+    assert!(completion_preview::rendered_execution_note(&metadata)
+        .unwrap()
         .contains(STAGED_NOTE));
 }
 

@@ -26,6 +26,8 @@ interface SessionWatches {
   revertEpoch: number;
   /** A turn is running, as far as the host's execution events have said. */
   running: boolean;
+  /** The launch was undone while a turn ran, so what that turn still starts wakes nobody. */
+  undoneTurn: boolean;
   /** AFT started the current or next turn with a background result. */
   woken: boolean;
   /**
@@ -107,6 +109,7 @@ function newSessionWatches(): SessionWatches {
     stopEpoch: 0,
     revertEpoch: 0,
     running: false,
+    undoneTurn: false,
     woken: false,
     stoppedTasks: new Set(),
     tasks: new Map(),
@@ -220,6 +223,12 @@ function killLater(ctx: PluginContext, runtime: SessionRuntime, taskId: string) 
   return () => killBackgroundTask(ctx, runtime, taskId);
 }
 
+function silenceIfUndone(client: unknown, sessionID: string, taskId: string, undone = false): void {
+  if (!client || typeof client !== "object") return;
+  if (undone || stateFor(client, sessionID, false)?.undoneTurn)
+    locations.get(client)?.launches.silence(sessionID, taskId);
+}
+
 /** Only a command's spawning call records ownership; watching another session's task does not. */
 export async function trackV2BackgroundTask(
   ctx: PluginContext,
@@ -238,8 +247,7 @@ export async function trackV2BackgroundTask(
     return;
   }
   // The host can commit the launch revert while a spawn reply is still on its way.
-  if (state.revertEpoch !== startedRevertEpoch && ctx.client && typeof ctx.client === "object")
-    locations.get(ctx.client)?.launches.silence(call.sessionID, taskId);
+  silenceIfUndone(ctx.client, call.sessionID, taskId, state.revertEpoch !== startedRevertEpoch);
   state.tasks.set(taskId, kill);
 }
 
@@ -350,6 +358,7 @@ function stopSubagent(
 export function allowV2WatchWake(client: unknown, sessionID: string, taskId: string): void {
   const state = stateFor(client, sessionID);
   if (state && !state.stopped) state.wakes.add(taskId);
+  silenceIfUndone(client, sessionID, taskId);
 }
 
 export function v2WatchWakeAllowed(client: unknown, sessionID: string, taskId: string): boolean {
@@ -466,6 +475,7 @@ function finalizeLaunchRevert(
 ): void {
   if (!state) return;
   state.revertEpoch += 1;
+  state.undoneTurn = state.running;
   const pending = sessionBgStates.get(sessionID);
   for (const taskId of state.tasks.keys()) launches.silence(sessionID, taskId);
   for (const taskId of state.wakes) launches.silence(sessionID, taskId);
@@ -504,6 +514,7 @@ export async function trackV2Watch(
     return;
   }
   state.wakes.add(taskId);
+  silenceIfUndone(ctx.client, sessionID, taskId);
   state.watches.set(watchId, { taskId, cancel });
 }
 
@@ -704,6 +715,7 @@ export function registerV2SessionLifecycle(
                   if (event.type === "session.execution.started") {
                     state.stopped = false;
                     state.running = true;
+                    state.undoneTurn = false;
                     return;
                   }
                   const ended =

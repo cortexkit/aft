@@ -1556,15 +1556,6 @@ impl OutputSink for TaskSink {
         r.job_id = Some(accepted.job_id);
         r.queue_position = Some(accepted.queue_position);
         r.accepted = true;
-        if let Some(receiver) = self
-            .task
-            .staged_probe
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            r.capture_notes.staged_changes = receiver.try_recv().unwrap_or(false);
-        }
         runon_capture::store_warning(&self.task, r);
         r.accepted_platform = accepted.platform.clone();
         r.granted_network = accepted.network == Some(Network::Outbound);
