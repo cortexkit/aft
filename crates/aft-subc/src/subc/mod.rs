@@ -94,6 +94,7 @@ mod tool_result_tests;
 mod bash_grant_tests;
 #[cfg(test)]
 mod bash_selector_tests;
+pub(crate) mod card_words;
 mod codemode;
 mod codemode_owners;
 mod consent;

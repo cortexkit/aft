@@ -7,6 +7,7 @@ pub fn cause_list() -> CauseList {
     HEALTH_CAUSES
         .to_list()
         .with_causes(super::super::app_causes::DEFINITIONS.iter().map(Into::into))
+        .with_phrases(super::super::card_words::definitions())
 }
 
 pub fn low_disk_space(free: u64) -> Cause {

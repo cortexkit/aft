@@ -462,5 +462,316 @@
       "group": "update",
       "about": "The Windows sandbox needs a newer Windows 11 build. Run Windows Update and restart."
     }
+  ],
+  "phrases": [
+    {
+      "code": "local_secret_allow_hours",
+      "as": "button",
+      "about": "Answer allowing use of a local credential for the stated number of hours.",
+      "values": [
+        {
+          "name": "hours",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "local_secret_allow_once",
+      "as": "button",
+      "about": "Answer allowing use of a local credential once."
+    },
+    {
+      "code": "local_secret_allow_session",
+      "as": "button",
+      "about": "Answer allowing use of a local credential for the current session."
+    },
+    {
+      "code": "local_secret_command",
+      "as": "label",
+      "about": "Label for the command that needs local credentials."
+    },
+    {
+      "code": "local_secret_decline",
+      "as": "button",
+      "about": "Answer declining use of a local credential."
+    },
+    {
+      "code": "local_secret_expects",
+      "as": "label",
+      "about": "Label for the Fonso's description of what sudo will do."
+    },
+    {
+      "code": "local_secret_folder",
+      "as": "label",
+      "about": "Label for the folder where the command runs."
+    },
+    {
+      "code": "local_secret_git_fetch_prompt",
+      "as": "sentence",
+      "about": "Question asking to use saved credentials to fetch from a git repository.",
+      "values": [
+        {
+          "name": "repository",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "local_secret_git_fetch_title",
+      "as": "title",
+      "about": "Title asking to allow a git fetch."
+    },
+    {
+      "code": "local_secret_git_how",
+      "as": "label",
+      "about": "Label for the fact explaining how saved git sign-in is used."
+    },
+    {
+      "code": "local_secret_git_push_prompt",
+      "as": "sentence",
+      "about": "Question asking to use saved credentials to push to a git repository.",
+      "values": [
+        {
+          "name": "repository",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "local_secret_git_push_title",
+      "as": "title",
+      "about": "Title asking to allow a git push."
+    },
+    {
+      "code": "local_secret_git_token",
+      "as": "value",
+      "about": "Fact explaining which host receives the saved git sign-in and that git never sees the token.",
+      "values": [
+        {
+          "name": "host",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "local_secret_purpose",
+      "as": "label",
+      "about": "Label for the Fonso's own explanation of the command."
+    },
+    {
+      "code": "local_secret_send",
+      "as": "button",
+      "about": "Answer sending the typed password or passphrase for this command."
+    },
+    {
+      "code": "local_secret_ssh_allows",
+      "as": "label",
+      "about": "Label for the fact explaining the access an ssh login gives."
+    },
+    {
+      "code": "local_secret_ssh_passphrase",
+      "as": "label",
+      "about": "Label of the passphrase input for a key file.",
+      "values": [
+        {
+          "name": "file",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "local_secret_ssh_passphrase_prompt",
+      "as": "sentence",
+      "about": "Explains custody of the passphrase and the shell access that an ssh login gives.",
+      "values": [
+        {
+          "name": "host",
+          "type": "name"
+        },
+        {
+          "name": "user",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "local_secret_ssh_passphrase_title",
+      "as": "title",
+      "about": "Title asking for the passphrase to a key used for an ssh login.",
+      "values": [
+        {
+          "name": "file",
+          "type": "name"
+        },
+        {
+          "name": "host",
+          "type": "name"
+        },
+        {
+          "name": "user",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "local_secret_ssh_prompt",
+      "as": "sentence",
+      "about": "Question asking to use an ssh key to log in as the named user at the named host.",
+      "values": [
+        {
+          "name": "host",
+          "type": "name"
+        },
+        {
+          "name": "user",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "local_secret_ssh_shell",
+      "as": "value",
+      "about": "Fact explaining that ssh gives the Fonso a shell on a host as a user.",
+      "values": [
+        {
+          "name": "host",
+          "type": "name"
+        },
+        {
+          "name": "user",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "local_secret_ssh_title",
+      "as": "title",
+      "about": "Title asking to allow an ssh login."
+    },
+    {
+      "code": "local_secret_sudo_password",
+      "as": "label",
+      "about": "Label of the password input for a sudo user on a computer.",
+      "values": [
+        {
+          "name": "computer",
+          "type": "name"
+        },
+        {
+          "name": "user",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "local_secret_sudo_prompt",
+      "as": "sentence",
+      "about": "Warning shown when asking for a sudo password."
+    },
+    {
+      "code": "local_secret_sudo_title",
+      "as": "title",
+      "about": "Title asking for a one-use sudo password on a computer.",
+      "values": [
+        {
+          "name": "computer",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "local_secret_undoable",
+      "as": "label",
+      "about": "Label introducing the Fonso's claim about whether sudo can be undone."
+    },
+    {
+      "code": "local_secret_undoable_no",
+      "as": "value",
+      "about": "The Fonso says the command cannot be undone."
+    },
+    {
+      "code": "local_secret_undoable_unknown",
+      "as": "value",
+      "about": "The Fonso does not know whether the command can be undone."
+    },
+    {
+      "code": "local_secret_undoable_yes",
+      "as": "value",
+      "about": "The Fonso says the command can be undone."
+    },
+    {
+      "code": "permission_bash",
+      "as": "sentence",
+      "about": "Reason for permission to run a shell command."
+    },
+    {
+      "code": "permission_macos_steps",
+      "as": "sentence",
+      "about": "Instructions for allowing a program to read a folder in macOS System Settings.",
+      "values": [
+        {
+          "name": "program",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "permission_read_file",
+      "as": "sentence",
+      "about": "Reason for permission to read one file."
+    },
+    {
+      "code": "permission_read_tree",
+      "as": "sentence",
+      "about": "Reason for permission to read a folder tree."
+    },
+    {
+      "code": "permission_remote_read",
+      "as": "sentence",
+      "about": "Reason for a Fonso on another computer to read a folder.",
+      "values": [
+        {
+          "name": "agent",
+          "type": "name"
+        },
+        {
+          "name": "computer",
+          "type": "name"
+        },
+        {
+          "name": "folder",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "permission_remote_write",
+      "as": "sentence",
+      "about": "Reason for a Fonso on another computer to read and edit a folder.",
+      "values": [
+        {
+          "name": "agent",
+          "type": "name"
+        },
+        {
+          "name": "computer",
+          "type": "name"
+        },
+        {
+          "name": "folder",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "permission_write_file",
+      "as": "sentence",
+      "about": "Reason for permission to read and change one file."
+    },
+    {
+      "code": "permission_write_tree",
+      "as": "sentence",
+      "about": "Reason for permission to read and change a folder tree."
+    }
   ]
 }
