@@ -482,15 +482,21 @@ impl GithubDiff {
         };
         let mut body = String::new();
         let mut shown = 0;
+        let mut line_cut = false;
         for line in &lines[start..end] {
             if body.len().saturating_add(line.len() + 1) > MAX_PAGE_BYTES {
+                if shown == 0 {
+                    body.push_str(&super::cache::render_cut_line(line));
+                    shown += 1;
+                    line_cut = true;
+                }
                 break;
             }
             body.push_str(line);
             body.push('\n');
             shown += 1;
         }
-        let truncated = self.cap_hit || start > 0 || start + shown < lines.len();
+        let truncated = self.cap_hit || line_cut || start > 0 || start + shown < lines.len();
         let mut content = format!("{}\n{body}", self.header);
         if self.cap_hit {
             content.push_str(&format!("\nIncomplete diff: fetched {MAX_DIFF_BYTES} bytes, reaching the {MAX_DIFF_BYTES}-byte ceiling. The diff may be partial; no complete diff is available from this read.\n"));
@@ -902,6 +908,34 @@ mod tests {
                 truncated: true
             }
         );
+    }
+
+    #[test]
+    fn oversized_diff_line_counts_toward_the_next_page() {
+        let diff = GithubDiff {
+            header: "PR diff".into(),
+            body: format!(" context\n+{}\n-next line\n", "é".repeat(MAX_PAGE_BYTES)),
+            cap_hit: false,
+        };
+        let read = |start_line| {
+            diff.clone().page(GithubReadSelector::LineRange {
+                start_line,
+                end_line: None,
+                limit: 3,
+            })
+        };
+        let before = read(1);
+        assert_eq!(before.diff_page.unwrap().end_line, 1);
+        let cut = read(2);
+        assert!(cut.content.starts_with("PR diff\n+é"));
+        assert!(cut.content.contains("... (truncated)\n"));
+        assert!(cut.content.len() < MAX_PAGE_BYTES);
+        let cut = cut.diff_page.unwrap();
+        assert_eq!((cut.start_line, cut.end_line, cut.lines_read), (2, 2, 1));
+        assert!(cut.truncated);
+        let after = read(cut.end_line + 1);
+        assert!(after.content.starts_with("PR diff\n-next line\n"));
+        assert_eq!(after.diff_page.unwrap().end_line, 3);
     }
 
     #[test]

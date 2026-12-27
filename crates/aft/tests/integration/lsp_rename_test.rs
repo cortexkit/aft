@@ -144,6 +144,81 @@ fn test_rename_applies_changes() {
     assert!(content.contains("\ngreet\n"), "content was: {content}");
 }
 
+#[cfg(unix)]
+#[test]
+fn linked_typescript_rename_and_diagnostics_use_one_document() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("store")).unwrap();
+    fs::write(root.join("tsconfig.json"), "{}").unwrap();
+    let target = root.join("store/3f2a");
+    fs::write(&target, "let hello = 1;\nconsole.log(hello);\nhello;\n").unwrap();
+    let link = root.join("app.ts");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let config = Config {
+        lsp_servers: vec![
+            aft::config::UserServerDef {
+                id: "typescript".into(),
+                disabled: true,
+                ..Default::default()
+            },
+            aft::config::UserServerDef {
+                id: "linked-typescript-test".into(),
+                extensions: vec!["ts".into()],
+                binary: fake_server_path().display().to_string(),
+                root_markers: vec!["tsconfig.json".into()],
+                ..Default::default()
+            },
+        ],
+        ..Config::default()
+    };
+    let ctx = AppContext::new(
+        Box::new(TreeSitterProvider::new()),
+        crate::context_storage::isolate(config),
+    )
+    .with_test_checkpoint_store();
+    ctx.lsp()
+        .set_extra_env("AFT_FAKE_LSP_RENAME_OPEN_DOCUMENT", "1");
+    let req: RawRequest = serde_json::from_value(serde_json::json!({
+        "id": "rename-link",
+        "command": "lsp_rename",
+        "file": link,
+        "line": 1,
+        "character": 5,
+        "new_name": "greet",
+    }))
+    .unwrap();
+    let response = serde_json::to_value(handle_lsp_rename(&req, &ctx)).unwrap();
+    assert_eq!(response["success"], true, "{response:#}");
+    assert!(link.is_symlink());
+    assert!(fs::read_to_string(&target)
+        .unwrap()
+        .starts_with("let greet"));
+
+    let config = ctx.config();
+    let reopened = ctx.lsp().ensure_file_open(&target, &config).unwrap();
+    assert_eq!(reopened.server_keys.len(), 1);
+    assert!(reopened.newly_opened.is_empty());
+
+    let content = "let greet = 2;\nconsole.log(greet);\ngreet;\n";
+    fs::write(&target, content).unwrap();
+    let outcome = ctx.lsp_notify_and_collect_diagnostics(&link, content, Duration::from_secs(10));
+    assert!(outcome.complete(), "{outcome:?}");
+    assert!(!outcome.diagnostics.is_empty(), "{outcome:?}");
+    assert!(outcome
+        .diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.file == target));
+
+    ctx.lsp().notify_file_closed(&target).unwrap();
+    let closed = custom_event(&ctx, "custom/documentClosed");
+    assert_eq!(
+        closed["uri"],
+        url::Url::from_file_path(&link).unwrap().as_str()
+    );
+}
+
 /// The server's positions are for the text it was sent. Someone else's save
 /// moves that text, so the edits must not be applied to it.
 #[test]

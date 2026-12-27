@@ -57,13 +57,18 @@ impl LspManager {
         captured_at: Instant,
         start_servers: bool,
     ) -> Result<Vec<(ServerKey, i32)>, LspError> {
-        let canonical_path = canonicalize_for_lsp(file_path)?;
-        let server_keys = if start_servers {
-            self.document_notification_servers(&canonical_path, config)
+        let path = DocumentPath::new(file_path, config)?;
+        let server_keys = self.open_alias_keys(&path.canonical);
+        let server_keys = if !server_keys.is_empty() {
+            server_keys
+        } else if start_servers {
+            self.document_notification_servers(path.selected(), config)
         } else {
-            self.running_server_keys_for_file(&canonical_path, config)
+            self.running_server_keys_for_file(path.selected(), config)
         };
-        self.notify_captured_file_change_for_keys(canonical_path, content, server_keys, captured_at)
+        let mut versions = Vec::with_capacity(server_keys.len());
+        self.send_captured_file_change(path, content, server_keys, captured_at, &mut versions)?;
+        Ok(versions)
     }
 
     /// Notify the edit without overwriting newer text already sent to a server.
@@ -76,8 +81,12 @@ impl LspManager {
         config: &Config,
         captured_at: Instant,
     ) -> Result<PostEditNotification, LspError> {
-        let canonical_path = canonicalize_for_lsp(file_path)?;
-        let server_keys = self.document_notification_servers(&canonical_path, config);
+        let path = DocumentPath::new(file_path, config)?;
+        let canonical_path = &path.canonical;
+        let mut server_keys = self.open_alias_keys(canonical_path);
+        if server_keys.is_empty() {
+            server_keys = self.document_notification_servers(path.selected(), config);
+        }
         let mut notification = PostEditNotification::default();
         let mut send_to = Vec::new();
         let mut captured_hash = None;
@@ -85,7 +94,7 @@ impl LspManager {
             let current = self
                 .documents
                 .get(&key)
-                .and_then(|store| store.entry(&canonical_path));
+                .and_then(|store| store.entry(canonical_path));
             if let Some(newer) = current.filter(|entry| {
                 entry
                     .last_synced_capture_at
@@ -105,7 +114,7 @@ impl LspManager {
         }
         notification.sync_error = self
             .send_captured_file_change(
-                canonical_path,
+                path,
                 content,
                 send_to,
                 captured_at,
@@ -155,7 +164,7 @@ impl LspManager {
     ) -> Result<Vec<(ServerKey, i32)>, LspError> {
         let mut versions = Vec::with_capacity(server_keys.len());
         self.send_captured_file_change(
-            canonical_path,
+            DocumentPath::canonical_only(canonical_path),
             content,
             server_keys,
             captured_at,
@@ -166,7 +175,7 @@ impl LspManager {
 
     fn send_captured_file_change(
         &mut self,
-        canonical_path: PathBuf,
+        path: DocumentPath,
         content: &str,
         server_keys: Vec<ServerKey>,
         captured_at: Instant,
@@ -175,10 +184,8 @@ impl LspManager {
         if server_keys.is_empty() {
             return Ok(());
         }
-        self.end_inspect_close_exception_on_reopen(&canonical_path);
-
-        let uri = uri_for_path(&canonical_path)?;
-        let language_id = language_id_for_path(&canonical_path, Some(content)).to_string();
+        let canonical_path = &path.canonical;
+        self.end_inspect_close_exception_on_reopen(canonical_path);
 
         let mut first_error = None;
         // Read once for every server's store (see `ensure_file_open`).
@@ -186,7 +193,7 @@ impl LspManager {
 
         for key in server_keys {
             if self.starting.contains_key(&key) {
-                match self.queue_startup_notification(&key, &canonical_path) {
+                match self.queue_startup_notification(&key, &path) {
                     Ok(version) => versions.push((key, version)),
                     Err(err) => {
                         first_error.get_or_insert(err);
@@ -202,6 +209,7 @@ impl LspManager {
                 .and_then(|store| store.version(&canonical_path));
 
             if let Some(version) = current_version {
+                let uri = self.document_uri(&key, canonical_path)?;
                 let next_version = version + 1;
                 let mut sync_order = None;
                 if let Some(client) = self.clients.get_mut(&key) {
@@ -236,6 +244,8 @@ impl LspManager {
                 .documents
                 .get(&key)
                 .map_or(FIRST_VERSION, DocumentStore::next_open_version);
+            let uri = path.selection_uri()?;
+            let language_id = language_id_for_path(path.selected(), Some(content)).to_string();
             let mut sync_order = None;
             if let Some(client) = self.clients.get_mut(&key) {
                 let send = client.send_notification_ordered::<DidOpenTextDocument>(
@@ -251,10 +261,11 @@ impl LspManager {
                 sync_order = send.as_ref().ok().copied();
                 if let Err(err) = send {
                     if matches!(err, LspError::Timeout(_)) {
-                        self.documents
-                            .entry(key.clone())
-                            .or_default()
-                            .open_with(canonical_path.clone(), &DiskSnapshot::default());
+                        let store = self.documents.entry(key.clone()).or_default();
+                        store.open_with(canonical_path.clone(), &DiskSnapshot::default());
+                        if path.alias.is_some() {
+                            store.remember_alias(canonical_path, &uri);
+                        }
                     }
                     first_error.get_or_insert(err);
                     continue;
@@ -263,18 +274,23 @@ impl LspManager {
                 // The content was just written to disk: tell the server it
                 // was saved, so rust-analyzer re-runs `cargo check`.
                 if let Err(err) = send_did_save(client, &uri, content) {
-                    self.documents
-                        .entry(key.clone())
-                        .or_default()
-                        .open_with(canonical_path.clone(), &DiskSnapshot::default());
+                    let store = self.documents.entry(key.clone()).or_default();
+                    store.open_with(canonical_path.clone(), &DiskSnapshot::default());
+                    if path.alias.is_some() {
+                        store.remember_alias(canonical_path, &uri);
+                    }
                     first_error.get_or_insert(err);
                     continue;
                 }
             }
-            self.documents.entry(key.clone()).or_default().open_with(
+            let store = self.documents.entry(key.clone()).or_default();
+            store.open_with(
                 canonical_path.clone(),
                 &disk.clone().with_sync_order(sync_order),
             );
+            if path.alias.is_some() {
+                store.remember_alias(canonical_path, &uri);
+            }
             self.note_document_sync_for_diagnostics(&key, &canonical_path);
             self.queue_background_document_pull(&key, &canonical_path);
             versions.push((key, version));

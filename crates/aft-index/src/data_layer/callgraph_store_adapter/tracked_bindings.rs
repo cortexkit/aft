@@ -415,6 +415,10 @@ fn first_use<'tree>(
     name: &str,
     in_function: bool,
 ) -> ControlFlow<Option<Node<'tree>>> {
+    // A Rust import names an item, not a local variable.
+    if node.kind() == "use_declaration" {
+        return ControlFlow::Continue(());
+    }
     if names_binding(node) && &source[node.byte_range()] == name {
         return ControlFlow::Break(None);
     }

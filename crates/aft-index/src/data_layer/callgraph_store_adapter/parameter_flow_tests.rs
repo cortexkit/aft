@@ -6,12 +6,16 @@ use super::*;
 /// The hops into functions whose name ends in `sink`, as `name` or
 /// `name~` when approximate, for `x` traced from `entry`.
 fn sink_hops(file: &str, source: &str) -> Vec<String> {
+    named_sink_hops(file, source, "x")
+}
+
+fn named_sink_hops(file: &str, source: &str, variable: &str) -> Vec<String> {
     let answers = Answers::of(&[(file, source)]);
     trace_data_result(
         &answers.view.callgraph(),
         &answers.root.join(file),
         "entry",
-        "x",
+        variable,
         5,
         std::sync::Arc::new(std::sync::RwLock::new(crate::parser::SymbolCache::new())),
     )
@@ -21,6 +25,16 @@ fn sink_hops(file: &str, source: &str) -> Vec<String> {
     .filter(|hop| hop.symbol.ends_with("sink"))
     .map(|hop| format!("{}{}", hop.variable, if hop.approximate { "~" } else { "" }))
     .collect()
+}
+
+#[test]
+fn trace_data_follows_rust_locals_named_like_macros_and_imports() {
+    let file = "src/lib.rs";
+    let macro_source =
+        "fn sink(input: String) {}\nfn entry() { let format = format!(\"{}\", 7); sink(format); }";
+    let import_source = "mod config {}\nfn sink(input: i32) {}\nfn entry() { use config; let config = 7; sink(config); }";
+    assert_eq!(named_sink_hops(file, macro_source, "format"), ["input"]);
+    assert_eq!(named_sink_hops(file, import_source, "config"), ["input"]);
 }
 
 #[test]

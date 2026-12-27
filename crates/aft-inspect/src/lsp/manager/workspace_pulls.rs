@@ -54,8 +54,8 @@ impl LspManager {
             .into_iter()
             .filter(|(file, _, hash)| self.workspace_pull_content_matches(server_key, file, *hash))
             .filter_map(|(file, value, hash)| {
-                let uri = uri_for_path(&file).ok()?;
-                let file = uri_to_path(&uri)?;
+                let uri = self.document_uri(server_key, &file).ok()?;
+                let file = self.diagnostic_path(server_key, &uri)?;
                 let previous = lsp_types::PreviousResultId {
                     uri,
                     value: value.clone(),
@@ -153,7 +153,7 @@ impl LspManager {
                     ),
                 ),
             };
-            if let Some(file) = uri_to_path(&uri) {
+            if let Some(file) = self.diagnostic_path(server_key, &uri) {
                 let previous = self
                     .diagnostics
                     .entries_for_file(&file)

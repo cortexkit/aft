@@ -98,10 +98,19 @@ pub fn handle_lsp_rename(req: &RawRequest, ctx: &AppContext) -> Response {
         Ok(path) => path,
         Err(resp) => return resp,
     };
+    let named = ctx.resolve_relative_path(Path::new(&params.file));
+    let opened_path = if named.is_symlink()
+        && std::fs::canonicalize(&named)
+            .is_ok_and(|target| crate::path_identity::normalize_path(&target) == file_path)
+    {
+        &named
+    } else {
+        &file_path
+    };
 
     let server_keys = {
         let config = ctx.config();
-        match crate::lsp::manager::ensure_file_open_unlocked(|| ctx.lsp(), &file_path, &config) {
+        match crate::lsp::manager::ensure_file_open_unlocked(|| ctx.lsp(), opened_path, &config) {
             Ok(keys) => keys,
             Err(err) => {
                 return Response::error(

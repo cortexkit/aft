@@ -146,8 +146,8 @@ impl Refreshes {
                 }),
             );
             for (_, verified, files) in projects {
-                // A reloaded opaque config can yield a current report even though
-                // its snapshot cannot be used to skip a future reload.
+                // A reload can confirm this report even if the snapshot can't
+                // track changes behind a link or in paths named by a config.
                 if !current || verified.is_none() {
                     reject_reports(sweep, &key, files);
                 }
