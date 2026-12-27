@@ -2525,7 +2525,7 @@ fn both_recorded_forms_of_a_refused_account_count_as_routing_refused() {
 
 #[test]
 fn runner_notices_are_offered_again_after_every_account_refusal() {
-    let samples = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let samples = Path::new(crate::test_support::manifest_dir())
         .join("../aft/tests/fixtures/llm-runner/broca-account-refusals-v1");
     for form in ["old", "new"] {
         for case in ["busy", "silent", "timeout"] {
