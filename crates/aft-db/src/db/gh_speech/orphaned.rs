@@ -6,12 +6,12 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::db::{DbMutex, MaintenanceWriteError};
+use crate::db::{bash_tasks::BashTaskRow, DbMutex, MaintenanceWriteError};
 
 // Page through rowids before filtering so a long run of ineligible rows does
 // not turn a single batch into a scan of all retained authorities.
 const PAGE: &str = "WITH page AS MATERIALIZED (
-    SELECT rowid, incarnation, harness, session_id, task_id, phase, generation
+    SELECT rowid, incarnation, harness, session_id, task_id, phase, generation, minting_run
     FROM gh_speech_authorities WHERE rowid > ?1 ORDER BY rowid LIMIT ?2
 )
 SELECT p.rowid, p.incarnation, p.harness, p.session_id, p.task_id, p.phase, p.generation,
@@ -23,7 +23,7 @@ SELECT p.rowid, p.incarnation, p.harness, p.session_id, p.task_id, p.phase, p.ge
                                 AND b.completed_at < ?3)) THEN a.record_json END,
        CASE WHEN p.phase IN ('active', 'candidate') AND (
            b.task_id IS NULL OR (b.status IN ('completed', 'failed', 'killed', 'timed_out')
-                                AND b.completed_at < ?3)) THEN a.record_digest END
+                                 AND b.completed_at < ?3)) THEN a.record_digest END, p.minting_run
 FROM page AS p
 JOIN gh_speech_authorities AS a ON a.rowid = p.rowid
 LEFT JOIN bash_tasks AS b ON b.harness = p.harness AND b.session_id = p.session_id AND b.task_id = p.task_id
@@ -37,11 +37,13 @@ struct Identity {
     task: String,
     phase: String,
     generation: i64,
+    minting_run: String,
 }
 
 #[derive(Deserialize)]
 struct AuthorityEvidence {
     incarnation: String,
+    minting_run: String,
     harness: String,
     session_id: String,
     task_id: String,
@@ -64,6 +66,7 @@ struct SealEvidence {
 
 #[derive(Deserialize)]
 struct TaskEvidence {
+    schema_version: u32,
     harness: Option<String>,
     session_id: String,
     task_id: String,
@@ -113,6 +116,7 @@ fn candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
             task: row.get(4)?,
             phase: row.get(5)?,
             generation: row.get(6)?,
+            minting_run: row.get(13)?,
         },
         record: row.get(11)?,
         digest: row.get(12)?,
@@ -129,6 +133,7 @@ fn eligible(candidate: &Candidate, storage: &Path, cutoff: i64) -> bool {
         return false;
     };
     if authority.incarnation != id.incarnation
+        || authority.minting_run != id.minting_run
         || authority.harness != id.harness
         || authority.session_id != id.session
         || authority.task_id != id.task
@@ -144,7 +149,8 @@ fn eligible(candidate: &Candidate, storage: &Path, cutoff: i64) -> bool {
             let Ok(command) = serde_json::from_str::<TaskEvidence>(metadata) else {
                 return false;
             };
-            command.harness.as_ref().is_none_or(|h| h == &id.harness)
+            command.schema_version <= crate::persisted_format::BASH_TASK_SCHEMA_VERSION
+                && command.harness.as_ref().is_none_or(|h| h == &id.harness)
                 && command.session_id == id.session
                 && command.task_id == id.task
                 && command.status == *status
@@ -212,15 +218,13 @@ fn bundles_absent(storage: &Path, id: &Identity) -> io::Result<bool> {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let flat = format!("{}.json", id.task);
-    for prefix in [None, Some(id.harness.as_str())] {
-        let Some(parent) = descend(&root, prefix.into_iter())? else {
-            continue;
-        };
-        if descend(&parent, ["bash-tasks-quarantine", &session_hash])?.is_some() {
+    let legacy = descend(&root, [id.harness.as_str()])?;
+    for parent in std::iter::once(&root).chain(legacy.as_ref()) {
+        if descend(parent, ["bash-tasks-quarantine", &session_hash])?.is_some() {
             // Quarantine may have taken unreadable records out of the way.
             return Ok(false);
         }
-        if let Some(session) = descend(&parent, ["bash-tasks", &session_hash])? {
+        if let Some(session) = descend(parent, ["bash-tasks", &session_hash])? {
             for name in [&id.task, &flat] {
                 match fs::symlink_metadata(session.path().join(name)) {
                     Ok(_) => return Ok(false),
@@ -240,15 +244,19 @@ fn descend<'a>(
     root: &PinnedDir,
     names: impl IntoIterator<Item = &'a str>,
 ) -> io::Result<Option<PinnedDir>> {
-    let mut directory = PinnedDir::open(root.path())?;
+    let mut directory: Option<PinnedDir> = None;
     for name in names {
-        directory = match directory.open_dir_at(OsStr::new(name)) {
-            Ok(child) => child,
+        directory = match directory
+            .as_ref()
+            .unwrap_or(root)
+            .open_dir_at(OsStr::new(name))
+        {
+            Ok(child) => Some(child),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
     }
-    Ok(Some(directory))
+    Ok(directory)
 }
 
 fn record_revocation(tx: &Transaction<'_>, incarnation: &str, now_ms: i64) -> rusqlite::Result<()> {
@@ -260,27 +268,39 @@ fn record_revocation(tx: &Transaction<'_>, incarnation: &str, now_ms: i64) -> ru
     Ok(())
 }
 
+fn durable_revocation(
+    conn: &Connection,
+    write: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    // Speech revocations survive power loss. Restore the shared connection's
+    // normal settings even when a write fails, before other requests can use it.
+    let synchronous: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+    #[cfg(target_os = "macos")]
+    let fullfsync: i64 = conn.pragma_query_value(None, "fullfsync", |row| row.get(0))?;
+    let result = super::make_durable(conn).and_then(|()| {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        write(&tx)?;
+        tx.commit()
+    });
+    let restore = conn.pragma_update(None, "synchronous", synchronous);
+    #[cfg(target_os = "macos")]
+    let restore = restore.and(conn.pragma_update(None, "fullfsync", fullfsync));
+    result.and(restore)
+}
+
 /// A terminal mirror write also retires a ticket minted by an earlier daemon,
 /// which the process-local ticket registry cannot see.
-pub fn revoke_finished_task(db: &DbMutex, harness: &str, session: &str, task: &str) {
+pub fn revoke_finished_task(db: &DbMutex, row: &BashTaskRow) {
     // Let retention retry if another writer is busy instead of waiting behind
     // it on the command completion path.
     let _ = crate::db::maintenance_write(db, super::BUSY_TIMEOUT, |conn| {
-        revoke_finished_task_on(
-            conn,
-            harness,
-            session,
-            task,
-            crate::db::call_ledger::now_ms(),
-        )
+        revoke_finished_task_on(conn, row, crate::db::call_ledger::now_ms())
     });
 }
 
 fn revoke_finished_task_on(
     conn: &Connection,
-    harness: &str,
-    session: &str,
-    task: &str,
+    row: &BashTaskRow,
     now_ms: i64,
 ) -> rusqlite::Result<()> {
     let incarnation: Option<String> = conn
@@ -289,24 +309,35 @@ fn revoke_finished_task_on(
              WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3
                AND phase IN ('active', 'candidate')",
         )?
-        .query_row(params![harness, session, task], |row| row.get(0))
+        .query_row(params![row.harness, row.session_id, row.task_id], |row| {
+            row.get(0)
+        })
         .optional()?;
     let Some(incarnation) = incarnation else {
         return Ok(());
     };
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let changed = tx.execute(
-        "UPDATE gh_speech_authorities SET phase = 'revoked', generation = generation + 1
-         WHERE incarnation = ?1 AND phase IN ('active', 'candidate') AND EXISTS (
-           SELECT 1 FROM bash_tasks WHERE harness = ?2 AND session_id = ?3 AND task_id = ?4
-             AND status IN ('completed', 'failed', 'killed', 'timed_out') AND completed_at IS NOT NULL
-         )",
-        params![incarnation, harness, session, task],
-    )?;
-    if changed != 0 {
-        record_revocation(&tx, &incarnation, now_ms)?;
-    }
-    tx.commit()
+    durable_revocation(conn, |tx| {
+        let changed = tx.execute(
+            "UPDATE gh_speech_authorities SET phase = 'revoked', generation = generation + 1
+             WHERE incarnation = ?1 AND phase IN ('active', 'candidate') AND EXISTS (
+               SELECT 1 FROM bash_tasks WHERE harness = ?2 AND session_id = ?3 AND task_id = ?4
+                 AND status IN ('completed', 'failed', 'killed', 'timed_out')
+                 AND completed_at = ?5 AND metadata = ?6
+             )",
+            params![
+                incarnation,
+                row.harness,
+                row.session_id,
+                row.task_id,
+                row.completed_at,
+                row.metadata
+            ],
+        )?;
+        if changed != 0 {
+            record_revocation(tx, &incarnation, now_ms)?;
+        }
+        Ok(())
+    })
 }
 
 fn retire(tx: &Transaction<'_>, candidate: &Candidate, now_ms: i64) -> rusqlite::Result<()> {
@@ -323,6 +354,7 @@ fn retire(tx: &Transaction<'_>, candidate: &Candidate, now_ms: i64) -> rusqlite:
         .prepare_cached(
             "UPDATE gh_speech_authorities SET phase = 'revoked', generation = generation + 1
          WHERE incarnation = ?1 AND phase = ?2 AND generation = ?3 AND record_digest = ?4
+           AND harness = ?5 AND session_id = ?6 AND task_id = ?7
            AND CASE WHEN ?8 IS NULL THEN NOT EXISTS (
                SELECT 1 FROM bash_tasks WHERE harness = ?5 AND session_id = ?6 AND task_id = ?7
            ) ELSE EXISTS (
@@ -382,11 +414,12 @@ pub(super) fn run_batch(
     candidates.retain(|candidate| eligible(candidate, storage, cutoff));
     if !candidates.is_empty() {
         crate::db::maintenance_write(db, super::BUSY_TIMEOUT, |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for candidate in &candidates {
-                retire(&tx, candidate, now_ms)?;
-            }
-            tx.commit()
+            durable_revocation(conn, |tx| {
+                for candidate in &candidates {
+                    retire(tx, candidate, now_ms)?;
+                }
+                Ok(())
+            })
         })?;
     }
     *cursor = if scanned < limit { 0 } else { last };

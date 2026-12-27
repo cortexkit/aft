@@ -43,6 +43,7 @@ fn authority(db: &DbMutex, phase: &str, session: &str, seal: Option<Value>) {
 
 fn bash_task(db: &DbMutex, harness: &str, session: &str, status: &str, at: Option<i64>) {
     let record = json!({
+        "schema_version": crate::persisted_format::BASH_TASK_SCHEMA_VERSION,
         "harness": harness,
         "session_id": session,
         "task_id": TASK,
@@ -290,4 +291,24 @@ fn a_reappearing_task_or_updated_authority_is_not_revoked() {
 
     assert_eq!(phase(&db, "new-task").as_deref(), Some("active"));
     assert_eq!(phase(&db, "new-generation").as_deref(), Some("active"));
+}
+
+#[test]
+fn revocation_requires_durable_commit_settings_and_restores_the_shared_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let db = open(root.path());
+    let conn = db.lock().unwrap();
+    let synchronous = |conn: &Connection| {
+        conn.pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = synchronous(&conn);
+
+    let result = durable_revocation(&conn, |tx| {
+        assert_eq!(synchronous(tx), 2);
+        Err(rusqlite::Error::InvalidQuery)
+    });
+
+    assert!(matches!(result, Err(rusqlite::Error::InvalidQuery)));
+    assert_eq!(synchronous(&conn), before);
 }

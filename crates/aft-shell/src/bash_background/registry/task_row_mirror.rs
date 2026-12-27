@@ -155,12 +155,7 @@ impl BgTaskRegistry {
                 .as_ref()
                 .is_some_and(|remote| remote.cancel_pending)
         {
-            crate::db::gh_speech::revoke_finished_task(
-                &pool,
-                harness,
-                &metadata.session_id,
-                &metadata.task_id,
-            );
+            crate::db::gh_speech::revoke_finished_task(&pool, &row);
         }
         self.settle_recovered_call(metadata, paths, row);
     }
