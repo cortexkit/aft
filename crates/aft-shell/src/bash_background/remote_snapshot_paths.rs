@@ -36,7 +36,7 @@ pub(super) fn staged_changes(checkout: &Path, git: &Path, deadline: Instant) -> 
         return false;
     };
     crate::format::wait_with_deadline(child, "git", deadline, || false)
-        .is_ok_and(|output| output.status.code() == Some(1) && output.stderr.is_empty())
+        .is_ok_and(|output| output.status.code() == Some(1))
 }
 
 /// Match the runner's tracked/non-ignored snapshot, including new output paths.

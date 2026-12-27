@@ -40,6 +40,50 @@ async fn staged_capture_reaches_a_submitted_job() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn staged_capture_slow_or_failing_git_does_not_stop_the_job() {
+    use std::os::unix::fs::PermissionsExt;
+    for (name, script) in [("slow", "sleep 3\nexit 1"), ("failure", "exit 128")] {
+        let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
+            Script::GatedAcceptanceThenExit,
+            &["exec-remote/v1", PROGRESS_CAPABILITY],
+            1,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().real_path().unwrap();
+        git_fixture(&root);
+        let fake = root.join("fake-git");
+        fs::write(&fake, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = registry();
+        let job = start_runon_retry(&registry, &root, daemon.connection.clone());
+        daemon.wait_for_requests("exec.run", 1).await;
+        let task = registry.task(&job).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let checkout = root.clone();
+        let probe = std::thread::spawn(move || {
+            let answer = snapshot_paths::staged_changes(
+                &checkout,
+                &fake,
+                Instant::now() + Duration::from_millis(100),
+            );
+            let _ = sender.send(answer);
+            answer
+        });
+        *task.staged_probe.lock().unwrap() = Some(receiver);
+        daemon.acceptance_gate.notify_one();
+        let done = terminal(&registry, &job).await;
+        assert_eq!(done.exit_code, Some(0), "{name}");
+        let note =
+            completion_preview::rendered_execution_note(&task.state.lock().unwrap().metadata)
+                .unwrap_or_default();
+        assert!(!note.contains(STAGED_NOTE), "{name}: {note}");
+        assert!(!probe.join().unwrap(), "{name}");
+    }
+}
+
 #[test]
 fn staged_capture_git_reports_only_the_copied_checkout_index() {
     let dir = tempfile::tempdir().unwrap();
