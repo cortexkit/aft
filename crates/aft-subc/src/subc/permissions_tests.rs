@@ -1027,10 +1027,12 @@ fn permissions_list_matches_the_published_sample() {
         assert_contract_row(row);
         assert!(row.as_object_mut().unwrap().remove("words").is_some());
     }
-    // A reader that ignores the new member gets exactly the published reply.
+    // The published fixture sorts object keys. Compare its bytes in that
+    // order after ignoring the new member, as a legacy reader would.
+    reply.sort_all_objects();
     assert_eq!(
-        serde_json::to_vec(&reply).unwrap(),
-        serde_json::to_vec(&sample["reply"]).unwrap()
+        serde_json::to_string(&reply).unwrap(),
+        serde_json::to_string(&sample["reply"]).unwrap()
     );
 }
 

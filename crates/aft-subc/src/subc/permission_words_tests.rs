@@ -244,7 +244,9 @@ mod samples {
     }
 
     fn sample_json(rows: &[Value]) -> String {
-        serde_json::to_string_pretty(&json!({"grants": rows})).unwrap() + "\n"
+        let mut sample = json!({"grants": rows});
+        sample.sort_all_objects();
+        serde_json::to_string_pretty(&sample).unwrap() + "\n"
     }
 
     #[test]

@@ -440,7 +440,7 @@ fn paths_value(paths: &[PathBuf]) -> (String, PhraseValue) {
 }
 
 fn remote_scope_words(row: &remote_grant_rows::Row) -> Option<Text> {
-    // Older rows store only the display label, not separate names. If more
+    // Saved rows store only the display label, not separate names. If more
     // than one split is possible, we don't know which computer name to send.
     let (agent, computer) = row.label.split_once(" on ")?;
     if row.label.rfind(" on ") != Some(agent.len()) {
