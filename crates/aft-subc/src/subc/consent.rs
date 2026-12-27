@@ -1470,33 +1470,37 @@ async fn try_apply_covering_grant(
     let identity = call.identity.clone();
     let joined = tokio::task::spawn_blocking(move || {
         let conn = db_for_claim.lock().ok()?;
-        let claim = || -> rusqlite::Result<Applied> {
+        let claim = || -> rusqlite::Result<_> {
             let tx = rusqlite::Transaction::new_unchecked(
                 &conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
-            let applied = if approval_origin_ended(&tx, &identity, &key_clone.scope)? {
+            let (applied, journal) = if approval_origin_ended(&tx, &identity, &key_clone.scope)? {
                 asks::discard(&tx, &key_clone)?;
-                Applied::Withdrawn
+                (Applied::Withdrawn, None)
             } else {
                 match asks::claim_in_transaction(&tx, &key_clone, &call_key_clone, &holder_clone)? {
-                    Some(once) => Applied::Run(once),
-                    None => Applied::NotClaimed,
+                    Some(claimed) => (Applied::Run(claimed.approved), claimed.journal),
+                    None => (Applied::NotClaimed, None),
                 }
             };
             tx.commit()?;
-            Ok(applied)
+            Ok((applied, journal))
         };
         let stamp = identity.scope.as_ref()?;
         let live_claim = || match identity.run_scope.get() {
             Some(run) => run.with_live_authority(claim),
             None => Some(claim()),
         };
-        ctx.bash_background()
+        let result = ctx
+            .bash_background()
             .with_live_scope(stamp, live_claim)
             .flatten()
-            .unwrap_or(Ok(Applied::Withdrawn))
-            .ok()
+            .unwrap_or(Ok((Applied::Withdrawn, None)));
+        drop(conn);
+        let (applied, journal) = result.ok()?;
+        crate::db::store_journal::append(journal);
+        Some(applied)
     })
     .await
     .ok()
@@ -1837,11 +1841,14 @@ impl ClaimedAsk {
                             asks::leave(&conn, &key, &original.call_key, expiry::wall_now())?;
                         }
                         Ok(released)
-                    }),
-                    None => asks::consume(&conn, &key, &holder),
+                    })
+                    .map(|released| (released, None)),
+                    None => asks::consume_committed(&conn, &key, &holder),
                 };
-                if let Err(error) = cleaned {
-                    crate::slog_warn!("consent approval cleanup failed: {error}");
+                drop(conn);
+                match cleaned {
+                    Ok((_, journal)) => crate::db::store_journal::append(journal),
+                    Err(error) => crate::slog_warn!("consent approval cleanup failed: {error}"),
                 }
             }
             Err(_) => crate::slog_warn!("consent approval cleanup failed: database mutex poisoned"),
@@ -3797,6 +3804,7 @@ pub fn apply_allow(
         }
     };
     let mut granted_card = None;
+    let mut journal = None;
     let requested = if by_user { None } else { grant.file() };
     let result = with_head_policy(db, ctx, identity, requested, check, |conn, checked| {
         let mut apply = || -> rusqlite::Result<Applied> {
@@ -3827,7 +3835,7 @@ pub fn apply_allow(
                     expiry::discard_card(conn, key, call_key)?;
                     return Ok(Applied::HeadNotHeld);
                 }
-                let Some(approved) = asks::claim_in_transaction(conn, key, call_key, claimant)?
+                let Some(claimed) = asks::claim_in_transaction(conn, key, call_key, claimant)?
                 else {
                     return Ok(Applied::NotClaimed);
                 };
@@ -3853,7 +3861,8 @@ pub fn apply_allow(
                     )?;
                     granted_card = audit.map(|record| record.elicitation_id);
                 }
-                Ok(Applied::Run(approved))
+                journal = claimed.journal;
+                Ok(Applied::Run(claimed.approved))
             })()?;
             tx.commit()?;
             Ok(applied)
@@ -3873,6 +3882,9 @@ pub fn apply_allow(
                 Ok(Applied::Withdrawn)
             })
     });
+    if result.is_ok() {
+        crate::db::store_journal::append(journal);
+    }
     if let (Ok(Applied::Run(_)), Some(card)) = (&result, granted_card) {
         log_consent(
             &identity.session,
@@ -4117,9 +4129,12 @@ async fn save_scope_answer(
             by_user,
         ) {
             Ok(Applied::Run(_)) => {
-                if let Ok(conn) = db.lock() {
-                    let _ = asks::consume(&conn, &prep.key, &holder);
-                }
+                let journal = db.lock().ok().and_then(|conn| {
+                    asks::consume_committed(&conn, &prep.key, &holder)
+                        .ok()
+                        .and_then(|(_, journal)| journal)
+                });
+                crate::db::store_journal::append(journal);
                 let sweep = start_covered_ask_sweep(&identity, &grant, &prep.key, &elicitation);
                 Some((prep.call_key, sweep))
             }

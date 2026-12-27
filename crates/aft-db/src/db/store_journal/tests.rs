@@ -1,0 +1,310 @@
+use super::*;
+use crate::{
+    access_policy::{AccessGrant, AccessOperation, GrantKind},
+    db::{self, access_asks as asks, access_grants::ScopeKey, program_grants},
+};
+use aft_base::private_storage;
+use std::{fs, io::Write, time::Instant};
+
+fn provider(value: bool) {
+    ledger::PROVIDER_FOR_TEST.with(|flag| flag.set(Some(value)));
+}
+
+fn open(path: &Path) -> db::TrackedConnection {
+    db::open(path).unwrap()
+}
+
+fn reopen(path: &Path) -> db::TrackedConnection {
+    let db = open(path);
+    repair_on_open(&db, path, |_, _| HashMap::new()).unwrap();
+    db
+}
+
+fn key(call_key: &str) -> ledger::Key {
+    ledger::Key {
+        carrier: "direct".into(),
+        call_key: call_key.into(),
+    }
+}
+
+fn launch(conn: &Connection, key: &ledger::Key, effect: impl FnOnce()) -> ledger::Admission {
+    let admission =
+        ledger::admit(conn, key, "digest", None, ledger::State::DispatchStarted).unwrap();
+    if matches!(admission, ledger::Admission::New) {
+        effect();
+    }
+    admission
+}
+
+#[test]
+fn restored_database_does_not_restore_revoked_grants_or_used_once_answers_or_rerun_a_call() {
+    provider(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let backup = dir.path().join("old.db");
+    let scope = ScopeKey {
+        owner: "direct".into(),
+        scope_ref: "s".into(),
+        epoch: 1,
+    };
+    let ask = AskKey {
+        scope: scope.clone(),
+        args_hash: "hash".into(),
+    };
+    let grant = AccessGrant {
+        path: dir.path().join("private.txt"),
+        kind: GrantKind::File,
+        operation: AccessOperation::Read,
+    };
+    let id = {
+        let db = open(&path);
+        asks::open(
+            &db,
+            &ask,
+            "ask",
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+            &grant,
+            1,
+        )
+        .unwrap();
+        program_grants::insert(
+            &db,
+            &program_grants::NewGrant {
+                project_root: dir.path(),
+                worktrees: &[],
+                programs: &[dir.path().join("tool")],
+                card_ref: "card",
+                scope: &scope,
+                holder: &db::access_grant_rows::GrantHolder::Agent { agent_id: None },
+            },
+        )
+        .unwrap()
+    };
+    fs::copy(&path, &backup).unwrap();
+    let call = key("call");
+    let ran = dir.path().join("ran-once");
+    let original_event = {
+        let db = open(&path);
+        assert!(program_grants::revoke(&db, &id).unwrap());
+        let holder = asks::new_holder();
+        assert!(asks::claim(&db, &ask, "ask", &holder).unwrap().is_some());
+        assert!(asks::consume(&db, &ask, &holder).unwrap());
+        launch(&db, &call, || fs::write(&ran, b"once").unwrap());
+        assert_eq!(sequence(&db).unwrap(), 4);
+        ledger::get(&db, &call).unwrap().unwrap().event_id
+    };
+
+    let db = reopen(&path);
+    let original = ledger::get(&db, &call).unwrap().unwrap();
+    assert_eq!(original.state, ledger::State::DispatchStarted);
+    assert_eq!(original.event_id, original_event);
+    drop(db);
+
+    fs::copy(&backup, &path).unwrap();
+    let db = reopen(&path);
+    assert!(!program_grants::exists(&db, &id).unwrap());
+    assert!(asks::claim(&db, &ask, "ask", &asks::new_holder())
+        .unwrap()
+        .is_none());
+    assert_ne!(
+        ledger::get(&db, &call).unwrap().unwrap().event_id,
+        original.event_id
+    );
+    ledger::recover(&db).unwrap();
+    let ledger::Admission::Repeat(row) =
+        launch(&db, &call, || panic!("a recovered key dispatched again"))
+    else {
+        panic!("no saved result")
+    };
+    assert_eq!(row.outcome.as_deref(), Some("unknown"));
+    assert_eq!(fs::read(&ran).unwrap(), b"once");
+    assert_eq!(sequence(&db).unwrap(), 4);
+
+    let second = key("second");
+    launch(&db, &second, || {});
+    assert_eq!(sequence(&db).unwrap(), 5);
+    drop(db);
+    fs::copy(&backup, &path).unwrap();
+    let db = reopen(&path);
+    assert_eq!(sequence(&db).unwrap(), 5);
+    assert!(ledger::get(&db, &second).unwrap().is_some());
+    assert!(!program_grants::exists(&db, &id).unwrap());
+}
+
+#[test]
+fn standalone_neither_repairs_nor_adds_journal_records() {
+    provider(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    drop(open(&path));
+    let backup = dir.path().join("backup");
+    fs::copy(&path, &backup).unwrap();
+    launch(&open(&path), &key("provider"), || {});
+    fs::copy(&backup, &path).unwrap();
+
+    provider(false);
+    let db = reopen(&path);
+    assert!(ledger::get(&db, &key("provider")).unwrap().is_none());
+    let file = dir.path().join(FILE_NAMES[0]);
+    let journal = fs::read(&file).unwrap();
+    launch(&db, &key("standalone"), || {});
+    assert_eq!(sequence(&db).unwrap(), 0);
+    assert_eq!(fs::read(&file).unwrap(), journal);
+}
+
+#[test]
+fn restored_database_reapplies_local_and_remote_folder_revokes_by_id() {
+    use crate::db::{access_grants, remote_grant_rows as remote};
+    provider(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let backup = dir.path().join("prior.db");
+    let scope = ScopeKey {
+        owner: "direct".into(),
+        scope_ref: "s".into(),
+        epoch: 1,
+    };
+    let folder = dir.path().join("private-folder");
+    fs::create_dir(&folder).unwrap();
+    let grant = AccessGrant {
+        path: folder.clone(),
+        kind: GrantKind::Subtree,
+        operation: AccessOperation::Read,
+    };
+    let id = {
+        let db = open(&path);
+        access_grants::register_scope(&db, &scope, None, &Default::default()).unwrap();
+        access_grants::insert(&db, &scope, &grant).unwrap();
+        remote::save(
+            &db,
+            &remote::Key {
+                pairing_id: "pair".into(),
+                caller_id: "caller".into(),
+                project_id: "project".into(),
+                root_kind: "worktree",
+                root_key: "root".into(),
+            },
+            folder.to_str().unwrap(),
+            remote::Mode::Read,
+            "private-label",
+            "card",
+        )
+        .unwrap()
+    };
+    fs::copy(&path, &backup).unwrap();
+    {
+        let db = open(&path);
+        assert_eq!(
+            access_grants::revoke(&db, &scope, &crate::policy_path::policy_path(&folder)).unwrap(),
+            1
+        );
+        assert!(remote::revoke(&db, &id).unwrap());
+    }
+    fs::copy(&backup, &path).unwrap();
+    let db = reopen(&path);
+    assert!(access_grants::list(&db, &scope).unwrap().is_empty());
+    assert!(!remote::exists(&db, &id).unwrap());
+    let file = dir.path().join(FILE_NAMES[2]);
+    let journal = fs::read_to_string(&file).unwrap();
+    assert!(!journal.contains("private-folder") && !journal.contains("private-label"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+fn fixture_line(seq: i64, key: &str) -> Line {
+    Line {
+        seq,
+        at: ledger::now_ms(),
+        change: Change::Call {
+            carrier: "direct".into(),
+            key: key.into(),
+            digest: "digest".into(),
+            scope: None,
+        },
+    }
+}
+
+#[test]
+fn repairs_lines_before_and_after_damage_in_both_call_files() {
+    provider(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let mut stale = fixture_line(1, "stale");
+    stale.at -= ledger::RETENTION_MS + 1_000;
+    files::append_call(dir.path(), &stale, 1).unwrap();
+    files::append_call(dir.path(), &fixture_line(2, "previous"), u64::MAX).unwrap();
+    files::append_call(dir.path(), &fixture_line(3, "before"), 1).unwrap();
+    let current = dir.path().join(FILE_NAMES[0]);
+    private_storage::options()
+        .append(true)
+        .open(&current)
+        .unwrap()
+        .write_all(b"\n{invalid")
+        .unwrap();
+    files::append_call(dir.path(), &fixture_line(4, "after"), u64::MAX).unwrap();
+    let db = reopen(&path);
+    assert_eq!(sequence(&db).unwrap(), 4);
+    assert!(ledger::get(&db, &key("stale")).unwrap().is_none());
+    for call in ["previous", "before", "after"] {
+        assert!(
+            ledger::get(&db, &key(call)).unwrap().is_some(),
+            "lost {call}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn rotation_keeps_recording_while_a_windows_reader_holds_the_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    provider(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    files::append_call(dir.path(), &fixture_line(1, "first"), 1).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(dir.path().join(FILE_NAMES[0]))
+        .unwrap();
+    assert!(files::append_call(dir.path(), &fixture_line(2, "second"), 1).is_err());
+    let db = reopen(&path);
+    assert!(ledger::get(&db, &key("second")).unwrap().is_some());
+    drop(lock);
+    files::append_call(dir.path(), &fixture_line(3, "third"), 1).unwrap();
+    assert!(dir.path().join(FILE_NAMES[1]).exists());
+}
+
+#[test]
+fn measures_admission_on_disk() {
+    const CALLS: usize = 6_000;
+    fn measure(enabled: bool, calls: &[ledger::Key]) -> f64 {
+        provider(enabled);
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("aft.db"));
+        let start = Instant::now();
+        for key in calls {
+            launch(&db, key, || {});
+        }
+        start.elapsed().as_secs_f64() * 1_000_000.0 / calls.len() as f64
+    }
+    let calls: Vec<_> = (0..CALLS)
+        .map(|id| key(&format!("tool-key-{id}")))
+        .collect();
+    let (_, mut overhead) = (0..3).map(|_| {
+        let plain = measure(false, &calls);
+        let journal = measure(true, &calls);
+        println!("{CALLS} admissions per run: plain {plain:.2} us/call, journal {journal:.2} us/call");
+        (plain, journal - plain)
+    }).unzip::<_, _, Vec<_>, Vec<_>>();
+    overhead.sort_by(f64::total_cmp);
+    println!("Median journal overhead: {:.2} us/call", overhead[1]);
+}

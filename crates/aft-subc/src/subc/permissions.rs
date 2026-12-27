@@ -767,22 +767,31 @@ pub fn apply_revoke(
     let conn = db
         .lock()
         .map_err(|_| database_unavailable("grant database lock poisoned", Some(Started::NO)))?;
-    match program_grants::revoke_through(&conn, id, requested_at_ms).map_err(revoke_failure)? {
-        Revoke::Revoked(()) => return Ok((Outcome::Revoked, 0)),
+    let (program, journal) = program_grants::revoke_committed(&conn, id).map_err(revoke_failure)?;
+    match program {
+        Revoke::Revoked(()) => {
+            drop(conn);
+            crate::db::store_journal::append(journal);
+            return Ok((Outcome::Revoked, 0));
+        }
         Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
         Revoke::NotFound => {}
     }
-    match remote_grant_rows::revoke_through(&conn, id, requested_at_ms).map_err(revoke_failure)? {
+    let (remote, journal) =
+        remote_grant_rows::revoke_committed(&conn, id, requested_at_ms).map_err(revoke_failure)?;
+    match remote {
         Revoke::Revoked(()) => {
             drop(conn);
+            crate::db::store_journal::append(journal);
             return Ok((Outcome::Revoked, stop(RevokedGrant::Remote(id))));
         }
         Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
         Revoke::NotFound => {}
     }
-    let revoked = access_grant_rows::revoke_live_through(&conn, id, requested_at_ms)
+    let (revoked, journal) = access_grant_rows::revoke_live_committed(&conn, id, requested_at_ms)
         .map_err(revoke_failure)?;
     drop(conn);
+    crate::db::store_journal::append(journal);
     Ok(match revoked {
         Revoke::NotFound => (Outcome::NotFound, 0),
         Revoke::KeptRegranted => (Outcome::KeptRegranted, 0),

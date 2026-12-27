@@ -34,6 +34,8 @@
 //!
 //! `aft.db` is declared as one entry: ENGRAM's page-db capture reads its
 //! `-wal`/`-shm` sidecars through SQLite, so they are never declared alone.
+//! The recovery journal is deliberately not declared: it must survive a
+//! restore so the provider can tell what changed after the database copy.
 //! Excluded entries carry a `reason`, which ENGRAM requires. Anything else in
 //! the storage root (lock folders, small UI state files, the two format-floor
 //! files `reader-floor.json` and `format-floor.json`, the catalog itself) is
@@ -897,7 +899,10 @@ pub mod tests {
             // another root would be wrong.
             "reader-floor.json",
             "format-floor.json",
-        ] {
+        ]
+        .into_iter()
+        .chain(crate::db::store_journal::FILE_NAMES.iter().copied())
+        {
             fs::write(root.join(file), b"x").unwrap();
         }
 

@@ -455,35 +455,59 @@ pub fn revoke_live_through(
     revoke_live_through_at(conn, grant_id, requested_at_ms, now_ms())
 }
 
+pub fn revoke_live_committed(
+    conn: &Connection,
+    grant_id: &str,
+    requested_at_ms: Option<i64>,
+) -> rusqlite::Result<super::store_journal::Revocation<GrantRow>> {
+    revoke_live_committed_at(conn, grant_id, requested_at_ms, now_ms())
+}
+
 fn revoke_live_through_at(
     conn: &Connection,
     grant_id: &str,
     requested_at_ms: Option<i64>,
     now_ms: i64,
 ) -> rusqlite::Result<Revoke<GrantRow>> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let raw = tx
-        .query_row(
-            &format!("SELECT {ROW} {LIVE} AND g.grant_id=?1"),
-            params![grant_id],
-            raw_row,
-        )
-        .optional()?;
-    let Some(raw) = raw else {
-        return Ok(Revoke::NotFound);
-    };
-    if requested_at_ms
-        .is_some_and(|requested| granted_after_request(raw.row.granted_at_ms, requested, now_ms))
-    {
-        return Ok(Revoke::KeptRegranted);
-    }
-    let row = resolve(&tx, raw)?;
-    tx.execute(
-        "DELETE FROM access_grants WHERE grant_id=?1",
-        params![grant_id],
-    )?;
-    tx.commit()?;
-    Ok(Revoke::Revoked(row))
+    let (result, journal) = revoke_live_committed_at(conn, grant_id, requested_at_ms, now_ms)?;
+    super::store_journal::append(journal);
+    Ok(result)
+}
+
+fn revoke_live_committed_at(
+    conn: &Connection,
+    grant_id: &str,
+    requested_at_ms: Option<i64>,
+    now_ms: i64,
+) -> rusqlite::Result<super::store_journal::Revocation<GrantRow>> {
+    super::store_journal::revoke_grant(
+        conn,
+        super::store_journal::GrantTable::Access,
+        grant_id,
+        |conn| {
+            let raw = conn
+                .query_row(
+                    &format!("SELECT {ROW} {LIVE} AND g.grant_id=?1"),
+                    params![grant_id],
+                    raw_row,
+                )
+                .optional()?;
+            let Some(raw) = raw else {
+                return Ok(Revoke::NotFound);
+            };
+            if requested_at_ms.is_some_and(|requested| {
+                granted_after_request(raw.row.granted_at_ms, requested, now_ms)
+            }) {
+                return Ok(Revoke::KeptRegranted);
+            }
+            let row = resolve(conn, raw)?;
+            conn.execute(
+                "DELETE FROM access_grants WHERE grant_id=?1",
+                params![grant_id],
+            )?;
+            Ok(Revoke::Revoked(row))
+        },
+    )
 }
 
 /// The caller holds the owning connection lock through this check and delete.

@@ -159,6 +159,8 @@ use crate::db::bash_tasks::BashTaskRow;
 use crate::db::bash_watches::BashPatternWatchRow;
 mod composition;
 mod git_blob;
+mod journal_tasks;
+pub use journal_tasks::find_journal_tasks;
 mod recovered_output;
 mod saved_delivery;
 mod saved_task_file;

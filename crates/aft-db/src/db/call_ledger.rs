@@ -463,6 +463,31 @@ pub enum Admission {
     Conflict,
 }
 
+/// Committed admission whose journal record must be appended before dispatch
+/// or reply. Finish it after releasing the shared connection.
+#[must_use]
+pub struct AdmissionWrite<T> {
+    result: T,
+    new: Option<(Option<State>, Option<super::store_journal::CommittedLine>)>,
+}
+
+impl<T> AdmissionWrite<T> {
+    pub fn finish(self) -> T {
+        if let Some((state, line)) = self.new {
+            super::store_journal::append(line);
+            if let Some(state) = state {
+                crash_point(state);
+            } else {
+                settled();
+            }
+            aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
+        }
+        self.result
+    }
+}
+
+type VisitResult = Option<(Admission, Option<String>)>;
+
 pub fn admit(
     conn: &Connection,
     key: &Key,
@@ -495,8 +520,11 @@ pub fn admit_with_event_id(
     state: State,
     include_body: bool,
 ) -> rusqlite::Result<(Admission, Option<String>)> {
-    visit(conn, key, digest, scope, Some(state), include_body, None)
-        .map(|result| result.expect("admission permits creating an absent key"))
+    visit(conn, key, digest, scope, Some(state), include_body, None).map(|write| {
+        write
+            .finish()
+            .expect("admission permits creating an absent key")
+    })
 }
 
 /// One admission visit at `now`: expire the key's settled result if it is due,
@@ -510,7 +538,20 @@ pub fn admit_or_probe(
     state: Option<State>,
     include_body: bool,
     now: i64,
-) -> rusqlite::Result<Option<(Admission, Option<String>)>> {
+) -> rusqlite::Result<VisitResult> {
+    admit_or_probe_committed(conn, key, digest, scope, state, include_body, now)
+        .map(AdmissionWrite::finish)
+}
+
+pub fn admit_or_probe_committed(
+    conn: &Connection,
+    key: &Key,
+    digest: &str,
+    scope: Option<&ScopeIdentity>,
+    state: Option<State>,
+    include_body: bool,
+    now: i64,
+) -> rusqlite::Result<AdmissionWrite<VisitResult>> {
     visit(conn, key, digest, scope, state, include_body, Some(now))
 }
 
@@ -522,7 +563,7 @@ fn visit(
     state: Option<State>,
     include_body: bool,
     expire_at: Option<i64>,
-) -> rusqlite::Result<Option<(Admission, Option<String>)>> {
+) -> rusqlite::Result<AdmissionWrite<VisitResult>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if let Some((admission, reduced)) = existing(&tx, key, digest, scope, include_body, expire_at)?
     {
@@ -530,16 +571,26 @@ fn visit(
         if reduced {
             tx.commit()?;
         }
-        return Ok(Some((admission, None)));
+        return Ok(AdmissionWrite {
+            result: Some((admission, None)),
+            new: None,
+        });
     }
-    let Some(state) = state else { return Ok(None) };
+    let Some(state) = state else {
+        return Ok(AdmissionWrite {
+            result: None,
+            new: None,
+        });
+    };
     #[cfg(any(test, feature = "test-support"))]
     run_after_ledger_read(&tx);
     let event_id = insert_call(&tx, key, digest, scope, state)?;
+    let line = super::store_journal::call(&tx, key, digest, scope)?;
     tx.commit()?;
-    crash_point(state);
-    aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
-    Ok(Some((Admission::New, Some(event_id))))
+    Ok(AdmissionWrite {
+        result: Some((Admission::New, Some(event_id))),
+        new: Some((Some(state), line)),
+    })
 }
 
 /// Admits a call that will never be dispatched and settles it as not started.
@@ -556,22 +607,40 @@ pub fn admit_not_started(
     include_body: bool,
     now: i64,
 ) -> rusqlite::Result<Admission> {
+    admit_not_started_committed(conn, key, digest, scope, reason, include_body, now)
+        .map(AdmissionWrite::finish)
+}
+
+pub fn admit_not_started_committed(
+    conn: &Connection,
+    key: &Key,
+    digest: &str,
+    scope: Option<&ScopeIdentity>,
+    reason: &str,
+    include_body: bool,
+    now: i64,
+) -> rusqlite::Result<AdmissionWrite<Admission>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if let Some((admission, reduced)) = existing(&tx, key, digest, scope, include_body, Some(now))?
     {
         if reduced {
             tx.commit()?;
         }
-        return Ok(admission);
+        return Ok(AdmissionWrite {
+            result: admission,
+            new: None,
+        });
     }
     insert_call(&tx, key, digest, scope, State::Prepared)?;
     let row = get(&tx, key)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let frame = not_started(key, reason);
     settle_row(&tx, &row, &frame, "not_started", Some(reason), now, None)?;
+    let line = super::store_journal::call(&tx, key, digest, scope)?;
     tx.commit()?;
-    settled();
-    aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
-    Ok(Admission::New)
+    Ok(AdmissionWrite {
+        result: Admission::New,
+        new: Some((None, line)),
+    })
 }
 
 /// What admission answers for a key that already names a call, and whether its
@@ -613,6 +682,21 @@ fn insert_call(
         VALUES (?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?5 IS NULL THEN NULL ELSE ?1 END,?8)",
         params![key.carrier,key.call_key,digest,state.as_str(),scope.map(|s| &s.owner),scope.map(|s| &s.scope_ref),scope.map(|s| bind_u64(s.scope_epoch)).transpose()?,event_id])?;
     Ok(event_id)
+}
+
+pub(super) fn restore_admission(
+    conn: &Connection,
+    key: &Key,
+    digest: &str,
+    scope: Option<&ScopeIdentity>,
+    task: Option<&str>,
+) -> rusqlite::Result<()> {
+    // The restored database can hold an earlier incarnation of a reused key.
+    // Only the admission after the restored sequence can describe this call.
+    conn.execute("INSERT OR REPLACE INTO call_ledger (carrier,call_key,digest,state,owner,scope_ref,scope_epoch,custodian,event_id,task_id)
+        VALUES (?1,?2,?3,'DispatchStarted',?4,?5,?6,CASE WHEN ?4 IS NULL THEN NULL ELSE ?1 END,?7,?8)",
+        params![key.carrier,key.call_key,digest,scope.map(|s| &s.owner),scope.map(|s| &s.scope_ref),scope.map(|s| bind_u64(s.scope_epoch)).transpose()?,new_event_id(),task])?;
+    Ok(())
 }
 
 pub fn transition(conn: &Connection, key: &Key, from: State, to: State) -> rusqlite::Result<bool> {
@@ -2119,8 +2203,29 @@ pub fn mark_provider_process() {
     LEDGER_PROVIDER_PROCESS.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn is_provider_process() -> bool {
+pub(super) fn is_provider_process() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(provider) = PROVIDER_FOR_TEST.with(std::cell::Cell::get) {
+        return provider;
+    }
     LEDGER_PROVIDER_PROCESS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    pub(super) static PROVIDER_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "test-support")]
+pub fn with_provider_for_test<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PROVIDER_FOR_TEST.set(self.0);
+        }
+    }
+    let _reset = Reset(PROVIDER_FOR_TEST.replace(Some(true)));
+    run()
 }
 
 /// Called once when a process installs its database, before admitting calls.
@@ -2228,7 +2333,9 @@ pub fn recover_pool_once(pool: &std::sync::Arc<super::DbMutex>) -> rusqlite::Res
         return Ok(());
     }
     let conn = pool.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
-    recover(&conn)?;
+    if super::grant_ids::writable(&conn)? {
+        recover(&conn)?;
+    }
     recovered.push(std::sync::Arc::downgrade(pool));
     Ok(())
 }
