@@ -217,8 +217,8 @@ fn a_root_rebound_before_the_release_keeps_its_overlay() {
 }
 
 #[test]
-fn worker_only_rescans_refresh_only_when_a_bind_requests_them() {
-    checks::worker_only_rescans_refresh_only_when_a_bind_requests_them(&routing_context);
+fn worker_only_rescans_leave_the_call_graph_to_its_next_use() {
+    checks::worker_only_rescans_leave_the_call_graph_to_its_next_use(&routing_context);
 }
 
 fn actor(
