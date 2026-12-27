@@ -391,7 +391,14 @@ fn project_settings_folder(folder: &Path) -> Option<PathBuf> {
     if !has_project_folder_name(folder) {
         return None;
     }
-    let resolved = real(folder)?;
+    let resolved = match std::fs::symlink_metadata(folder) {
+        // A project's first settings file: the command or tool is about to
+        // make the folder, too.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            real(folder.parent()?)?.join(folder.file_name()?)
+        }
+        _ => real(folder)?,
+    };
     (resolved.file_name() == Some(OsStr::new(".cortexkit"))).then_some(resolved)
 }
 

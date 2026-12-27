@@ -130,7 +130,11 @@ fn launch() -> Daemon {
     env["RUST_LOG"] = json!("info");
     env["AFT_STORAGE_DIR"] = json!(root.join("data/aft"));
     let module = root.join("ck-aft");
-    fs::hard_link(crate::test_helpers::aft_binary::aft_binary(), &module).unwrap();
+    let binary = crate::test_helpers::aft_binary::aft_binary();
+    // The build output can lie on another disk than the temporary folder.
+    if fs::hard_link(&binary, &module).is_err() {
+        fs::copy(&binary, &module).unwrap();
+    }
     // The supervisor appends the connection-file arguments. Use a launcher
     // so the libtest child receives only its own harness arguments.
     let launcher = root.join("peer");

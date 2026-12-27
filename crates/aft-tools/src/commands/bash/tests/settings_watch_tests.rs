@@ -192,6 +192,25 @@ fn settings_watch_project_command_names_files_patterns_and_variables() {
 }
 
 #[test]
+fn settings_watch_project_command_makes_the_folder_with_its_first_file() {
+    let f = Fixture::new();
+    let task = f.start(
+        "mkdir -p .cortexkit && echo first > .cortexkit/aft.jsonc",
+        json!({"workdir": f.project}),
+    );
+    f.wait(&task);
+    let aft = f.project.join(".cortexkit/aft.jsonc");
+    assert_eq!(std::fs::read_to_string(&aft).unwrap(), "first\n");
+    let notes = f.take();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(
+        notes[0].path,
+        crate::path_identity::canonicalize_normalized(&aft)
+    );
+    assert_eq!(notes[0].before, None);
+}
+
+#[test]
 fn settings_watch_project_directory_or_wrong_pattern_do_not_name_settings() {
     let f = Fixture::new();
     let folder = f.project.join(".cortexkit");
