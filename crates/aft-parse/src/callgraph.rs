@@ -167,6 +167,12 @@ impl MemoKeyWeight for (PathBuf, String) {
     }
 }
 
+impl MemoKeyWeight for ModuleResolutionKey {
+    fn key_weight(&self) -> usize {
+        path_retained_weight(&self.0) + self.1.len()
+    }
+}
+
 impl MemoKeyWeight for PathBuf {
     fn key_weight(&self) -> usize {
         path_retained_weight(self)
