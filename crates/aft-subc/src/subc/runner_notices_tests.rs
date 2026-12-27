@@ -2524,6 +2524,29 @@ fn both_recorded_forms_of_a_refused_account_count_as_routing_refused() {
 }
 
 #[test]
+fn runner_notices_are_offered_again_after_every_account_refusal() {
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../aft/tests/fixtures/llm-runner/broca-account-refusals-v1");
+    for form in ["old", "new"] {
+        for case in ["busy", "silent", "timeout"] {
+            let read = |name: &str| {
+                std::fs::read(samples.join(form).join(format!("{case}.{name}.json"))).unwrap()
+            };
+            let direct = decode_send_reply(&read("session.send"), true);
+            assert!(
+                matches!(&direct, Outcome::Retry(failure) if failure.class == FailureClass::PeerRefusal),
+                "{form} {case}: {direct:?}"
+            );
+            let queued = decode_send_reply(&read("session.send_status"), true);
+            assert!(
+                matches!(&queued, Outcome::NotDelivered(reason) if reason == ROUTING_REFUSED),
+                "{form} {case}: {queued:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn runner_notices_not_delivered_reminder_drops_once_without_resend() {
     let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
     let before = NOT_DELIVERED.load(Ordering::Relaxed);
