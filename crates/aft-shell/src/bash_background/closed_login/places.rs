@@ -36,11 +36,9 @@ impl AtLaunch {
 impl AtLaunch {
     pub(super) fn scan(metadata: &PersistedTask, plan: &SpawnPlan, powershell: bool) -> Self {
         let profile = plan.changed_files_read_profile();
-        let home = profile
-            .and_then(|profile| profile.home.clone())
-            .unwrap_or_else(aft_base::read_deny::home_folder);
+        let home = aft_base::read_deny::home_folder();
         let project = project(metadata);
-        let _shares = scan_report::network_share_scope(Some(project));
+        let _shares = scan_report::network_share_scope(project);
         let shell = if powershell {
             scan_report::Shell::PowerShell
         } else {
@@ -114,7 +112,7 @@ impl AtLaunch {
             return Some(target.place.clone());
         }
         let project = project(metadata);
-        let _shares = scan_report::network_share_scope(Some(project));
+        let _shares = scan_report::network_share_scope(project);
         let places = std::cell::OnceCell::new();
         let from_output = lines
             .iter()

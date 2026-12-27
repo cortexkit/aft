@@ -439,6 +439,19 @@ pub(super) struct NewServerFile {
     pub(super) checkout_path: String,
 }
 
+pub(super) fn sandbox_marker_present(paths: &TaskPaths) -> bool {
+    const MARKER: &[u8] = b"sandbox_unavailable";
+    // An empty marker is created at launch. Only a populated marker needs the
+    // validated layout and a read of the file.
+    #[cfg(test)]
+    work_counts::record_stat();
+    fs::symlink_metadata(&paths.sandbox_unavailable)
+        .is_ok_and(|m| m.is_file() && m.len() == MARKER.len() as u64)
+        && open_task_artifact(paths, TaskArtifact::SandboxUnavailable)
+            .and_then(|mut file| file.read_all())
+            .is_ok_and(|bytes| bytes == MARKER)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedTask {
     /// Absent in older task files. Approved sudo is direct host execution.

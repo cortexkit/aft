@@ -181,6 +181,14 @@ fn a_closed_login_place_survives_replay_without_changing_raw_output() {
         Found::search(&metadata, Some(0), &buffer, &opened).login,
         None
     );
+    let mut refused = metadata.clone();
+    refused.sandbox_native = true;
+    std::fs::write(&task.paths.sandbox_unavailable, "sandbox_unavailable").unwrap();
+    assert_eq!(
+        Found::search(&refused, Some(1), &buffer, &Enforced::default()).login,
+        None
+    );
+    std::fs::write(&task.paths.sandbox_unavailable, "").unwrap();
 
     let replayed = scope_runtime::replay_terminal_metadata(
         metadata,

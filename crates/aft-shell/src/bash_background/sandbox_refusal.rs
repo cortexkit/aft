@@ -57,6 +57,18 @@ impl Found {
         {
             return Self::default();
         }
+        #[cfg(unix)]
+        if exit_code == Some(i64::from(super::process::BOOTSTRAP_ABORTED_MARKER)) {
+            return Self::default();
+        }
+        if failed
+            && metadata.sandbox_native
+            && buffer
+                .task_paths()
+                .is_some_and(super::persistence::sandbox_marker_present)
+        {
+            return Self::default();
+        }
         let output = buffer
             .read_combined_head_tail(SEARCHED_BYTES, SEARCHED_BYTES / 2, SEARCHED_BYTES / 2)
             .text;
