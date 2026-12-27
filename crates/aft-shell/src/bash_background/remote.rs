@@ -136,7 +136,8 @@ pub(crate) fn remote_result_warning(metadata: &super::PersistedTask) -> Option<S
     if matches!(
         terminal.outcome,
         Outcome::RefusedBeforeStart { .. } | Outcome::Cancelled
-    ) {
+    ) || terminal.killed == Some(Killed::Cancel)
+    {
         return None;
     }
     if metadata.status == BgTaskStatus::Killed && terminal_proof::confirmed_caller_cancel(metadata)

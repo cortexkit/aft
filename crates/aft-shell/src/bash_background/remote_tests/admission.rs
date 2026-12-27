@@ -86,6 +86,12 @@ fn remote_result_warning_refusal_and_cancel_unchanged() {
     );
     assert_eq!(remote_result_warning(&metadata), None);
     metadata.remote.as_mut().unwrap().terminal = Some(
+        TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 1, 0, 0)
+            .with_killed(Killed::Cancel)
+            .with_refusal_detail("rule=disk_full; output_incomplete=true;"),
+    );
+    assert_eq!(remote_result_warning(&metadata), None);
+    metadata.remote.as_mut().unwrap().terminal = Some(
         TerminalRecord::new(
             id(),
             Outcome::RefusedBeforeStart {
