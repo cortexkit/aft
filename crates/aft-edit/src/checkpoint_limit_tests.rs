@@ -122,7 +122,34 @@ fn a_downgrade_does_not_count_new_automatic_checkpoints_against_named_ones() {
     );
     assert_eq!(fs::read_to_string(&fixture.file).unwrap(), "content");
     assert!(restarted.delete(SESSION, &saved_change(0)));
+    assert!(restarted.delete(SESSION, &restored.pre_restore_checkpoint.unwrap()));
     assert!(!automatic_dir.exists());
+}
+
+#[test]
+fn restore_keeps_its_source_and_named_checkpoints_at_the_retention_limit() {
+    let fixture = Fixture::new();
+    let mut store = fixture.start();
+    let name = |index: usize| format!("mine-{index:02}");
+    for index in 0..MAX_NAMED_CHECKPOINTS_PER_SESSION {
+        fixture.named(&mut store, &name(index));
+    }
+    for index in 0..MAX_AUTOMATIC_CHECKPOINTS_PER_SESSION {
+        fixture.before_undo(&mut store, index);
+    }
+    fs::write(&fixture.file, "changed").unwrap();
+
+    let source = saved_change(0);
+    let restored = store.restore(SESSION, &source).unwrap();
+    let saved = restored.pre_restore_checkpoint.unwrap();
+    let mut expected = numbered(name, 0..MAX_NAMED_CHECKPOINTS_PER_SESSION);
+    expected.extend(numbered(
+        saved_change,
+        2..MAX_AUTOMATIC_CHECKPOINTS_PER_SESSION,
+    ));
+    expected.extend([source, saved]);
+    assert_eq!(fixture.names(), expected);
+    assert_eq!(fs::read_to_string(&fixture.file).unwrap(), "content");
 }
 
 #[test]

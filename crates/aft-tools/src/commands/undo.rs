@@ -1,3 +1,4 @@
+use crate::checkpoint::external_change_checkpoint_name;
 use crate::context::AppContext;
 use crate::error::AftError;
 use crate::protocol::{RawRequest, Response};
@@ -270,35 +271,6 @@ mod audit_regressions {
             });
         }
     }
-}
-
-/// Name for the checkpoint that preserves files changed outside AFT before
-/// an undo overwrites them: `external-change-<file>-<nanoseconds>`, with
-/// `-and-<n>-more` when an operation undo covers several files.
-fn external_change_checkpoint_name(paths: &[PathBuf]) -> String {
-    let file = paths
-        .first()
-        .and_then(|path| path.file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_string())
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    let more = match paths.len() {
-        0 | 1 => String::new(),
-        count => format!("-and-{}-more", count - 1),
-    };
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    format!("external-change-{file}{more}-{nanos}")
 }
 
 /// Save `paths` as one session-scoped checkpoint. Every file must make it

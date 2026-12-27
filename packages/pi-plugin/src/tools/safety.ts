@@ -118,10 +118,12 @@ export function buildSafetySections(args: unknown, payload: unknown, theme: Them
   }
 
   if (op === "restore") {
+    const saved = asString(response.pre_restore_checkpoint);
     return [
       `${theme.fg("success", "checkpoint restored")} ${theme.fg("accent", asString(response.name) ?? name ?? "(checkpoint)")}`,
       `${theme.fg("muted", "files")} ${asNumber(response.file_count) ?? 0}`,
       asString(response.durability),
+      saved ? `the content before the restore is saved as checkpoint '${saved}'` : undefined,
     ].filter((section): section is string => Boolean(section));
   }
 

@@ -248,6 +248,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::language::StubProvider;
+    use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
     use std::fs;
 
     #[cfg(unix)]
@@ -417,7 +418,12 @@ mod tests {
             vec![("saved".to_string(), unrelated.clone())]
         );
         fs::write(&unrelated, "changed").unwrap();
-        ctx.checkpoint().lock().restore("s1", "saved").unwrap();
+        let mut backup = ctx.backup().lock();
+        backup.permit_temp_path_snapshots_for_test();
+        ctx.checkpoint()
+            .lock()
+            .restore_validated("s1", "saved", std::slice::from_ref(&unrelated), &backup)
+            .unwrap();
         assert_eq!(fs::read_to_string(&unrelated).unwrap(), "unrelated saved");
     }
 
@@ -496,7 +502,12 @@ mod tests {
         );
         assert!(ctx.backup().lock().history("s1", &secret).is_empty());
         fs::write(&secret, "changed").unwrap();
-        ctx.checkpoint().lock().restore("s1", "saved").unwrap();
+        let mut backup = ctx.backup().lock();
+        backup.permit_temp_path_snapshots_for_test();
+        ctx.checkpoint()
+            .lock()
+            .restore_validated("s1", "saved", std::slice::from_ref(&secret), &backup)
+            .unwrap();
         assert_eq!(fs::read_to_string(&secret).unwrap(), "saved-secret");
     }
 }

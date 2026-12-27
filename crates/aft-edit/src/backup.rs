@@ -2211,23 +2211,6 @@ impl BackupStore {
         })
     }
 
-    /// Refuse an undo whose overwritten content could not be preserved under
-    /// the backup policy (for example a file over the size cap).
-    fn ensure_preservable(&self, path: &Path) -> Result<(), AftError> {
-        match self.should_snapshot_path(path, false)? {
-            SnapshotDecision::Capture => Ok(()),
-            SnapshotDecision::Skip(reason) => Err(AftError::InvalidRequest {
-                message: format!(
-                    "undo refused: {} changed outside AFT since AFT last wrote it, and that \
-                     content cannot be preserved before the restore ({}); copy it elsewhere \
-                     and retry",
-                    path.display(),
-                    reason.as_str()
-                ),
-            }),
-        }
-    }
-
     /// Record on the entry an undo stopped at (now the newest of its stack)
     /// which checkpoint preserved the external change the undo overwrote, so
     /// `edit_history` can show it at that point.

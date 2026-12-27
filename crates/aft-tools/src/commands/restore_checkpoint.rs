@@ -10,7 +10,8 @@ use std::path::PathBuf;
 ///
 /// Params: `name` (string, required), plus optional `file`/`files` restore scope.
 /// Returns: `{ name, file_count, changed_count, paths, unchanged, created_at,
-/// storage_path, durability }` on success. `paths` lists every file written;
+/// storage_path, durability }` on success, plus `pre_restore_checkpoint` when
+/// a checkpoint keeps the overwritten content. `paths` lists every file written;
 /// `unchanged` lists those that already matched the checkpoint, and
 /// `changed_count` counts the rest. Naming a link also restores the file it led
 /// to, if the checkpoint holds that file. A restore is all or nothing: if any file
@@ -78,11 +79,14 @@ fn handle_restore_checkpoint_impl(
         ctx,
         restore_paths.iter().map(|path| path.as_path()),
     );
-    match ctx
-        .checkpoint()
-        .lock()
-        .restore_validated(req.session(), name, &restore_paths)
-    {
+    let restored = {
+        // Undo takes the backup lock before the checkpoint lock as well.
+        let backup = ctx.backup().lock();
+        ctx.checkpoint()
+            .lock()
+            .restore_validated(req.session(), name, &restore_paths, &backup)
+    };
+    match restored {
         Ok(info) => {
             let storage_path = info
                 .storage_path
@@ -94,19 +98,20 @@ fn handle_restore_checkpoint_impl(
                 .iter()
                 .map(|path| path.display().to_string())
                 .collect::<Vec<_>>();
-            Ok(Response::success(
-                &req.id,
-                serde_json::json!({
-                    "name": info.name,
-                    "file_count": restore_paths.len(),
-                    "changed_count": restore_paths.len().saturating_sub(unchanged.len()),
-                    "paths": restored_path_strings,
-                    "unchanged": unchanged,
-                    "created_at": info.created_at,
-                    "storage_path": storage_path,
-                    "durability": checkpoint_durability(std::path::Path::new(&storage_path)),
-                }),
-            ))
+            let mut data = serde_json::json!({
+                "name": info.name,
+                "file_count": restore_paths.len(),
+                "changed_count": restore_paths.len().saturating_sub(unchanged.len()),
+                "paths": restored_path_strings,
+                "unchanged": unchanged,
+                "created_at": info.created_at,
+                "storage_path": storage_path,
+                "durability": checkpoint_durability(std::path::Path::new(&storage_path)),
+            });
+            if let Some(name) = info.pre_restore_checkpoint {
+                data["pre_restore_checkpoint"] = name.into();
+            }
+            Ok(Response::success(&req.id, data))
         }
         Err(e) => Ok(Response::error(&req.id, e.code(), e.to_string())),
     }
@@ -249,6 +254,8 @@ mod tests {
 
     #[test]
     fn edit_review_opus_9_checkpoint_restore_probes_without_checkpoint_mutex() {
+        use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("original.txt");
         let ctx = std::sync::Arc::new(crate::test_context(
@@ -260,6 +267,7 @@ mod tests {
         }))
         .unwrap();
         std::fs::write(&path, b"before").unwrap();
+        ctx.backup().lock().permit_temp_path_snapshots_for_test();
         {
             let mut store = ctx.checkpoint().lock();
             store.set_storage_dir_for_harness(
@@ -284,5 +292,52 @@ mod tests {
         assert!(response.success, "{response:?}");
         assert!(checked.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(std::fs::read(path).unwrap(), b"before");
+    }
+
+    #[test]
+    fn restore_refuses_overwriting_a_file_past_the_undo_size_limit() {
+        use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("a.txt");
+        let second = root.path().join("b.txt");
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config::default(),
+        );
+        let req: RawRequest = serde_json::from_value(serde_json::json!({
+            "id": "restore-over-limit", "command": "restore_checkpoint", "name": "before",
+        }))
+        .unwrap();
+        {
+            let mut backup = ctx.backup().lock();
+            backup.permit_temp_path_snapshots_for_test();
+            let mut policy = backup.policy();
+            policy.max_file_size = Some(5);
+            backup.set_policy(policy);
+        }
+        for path in [&first, &second] {
+            std::fs::write(path, b"old").unwrap();
+        }
+        ctx.checkpoint()
+            .lock()
+            .create_for_files(req.session(), "before", vec![first.clone(), second.clone()])
+            .unwrap();
+        std::fs::write(&first, b"new").unwrap();
+        std::fs::write(&second, b"too large").unwrap();
+
+        let response = handle_restore_checkpoint(&req, &ctx);
+        assert!(!response.success, "{response:?}");
+        assert_eq!(response.data["code"], "invalid_request");
+        assert!(response.data["message"]
+            .as_str()
+            .unwrap()
+            .contains("too_large"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"new");
+        assert_eq!(std::fs::read(&second).unwrap(), b"too large");
+        assert_eq!(
+            ctx.checkpoint().lock().list(req.session()).unwrap().len(),
+            1
+        );
     }
 }

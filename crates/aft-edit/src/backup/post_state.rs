@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::thread::ThreadId;
 
 use super::{
-    latency, BackupEntry, BackupEntryKind, BackupStore, DbMirrorPlan, ExternalChangeSaver,
-    PathFingerprint, RestoredLatest,
+    latency, BackupEntry, BackupEntryKind, BackupSkippedReason, BackupStore, DbMirrorPlan,
+    ExternalChangeSaver, PathFingerprint, RestoredLatest, SnapshotDecision,
 };
 use crate::durability::{atomic_write, AtomicWriteDurability};
 use crate::error::AftError;
@@ -187,6 +187,32 @@ impl Left {
 }
 
 impl BackupStore {
+    /// Refuse to overwrite live content that the backup policy won't preserve.
+    pub(crate) fn require_preservable_snapshot(
+        &self,
+        path: &Path,
+        refusal: impl FnOnce(BackupSkippedReason) -> String,
+    ) -> Result<(), AftError> {
+        match self.should_snapshot_path(path, false)? {
+            SnapshotDecision::Capture => Ok(()),
+            SnapshotDecision::Skip(reason) => Err(AftError::InvalidRequest {
+                message: refusal(reason),
+            }),
+        }
+    }
+
+    pub(super) fn ensure_preservable(&self, path: &Path) -> Result<(), AftError> {
+        self.require_preservable_snapshot(path, |reason| {
+            format!(
+                "undo refused: {} changed outside AFT since AFT last wrote it, and that \
+                 content cannot be preserved before the restore ({}); copy it elsewhere \
+                 and retry",
+                path.display(),
+                reason.as_str()
+            )
+        })
+    }
+
     /// Undo the newest backup of `path`. Content the file gained outside AFT
     /// since AFT last wrote it is first handed to `save_external` (a
     /// checkpoint), so the restore never destroys it, and it does not become

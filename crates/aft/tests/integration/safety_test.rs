@@ -156,6 +156,23 @@ fn checkpoint_restore_honors_one_file_scope() {
     assert_eq!(response["file_count"], 1);
     assert_eq!(response["paths"], serde_json::json!([file_a]));
 
+    let saved = response["pre_restore_checkpoint"].as_str().unwrap();
+    let preview = aft.send(
+        &serde_json::json!({"id": "saved-paths", "command": "checkpoint_paths", "name": saved})
+            .to_string(),
+    );
+    assert_eq!(preview["success"], true, "{preview:?}");
+    assert_eq!(preview["paths"], serde_json::json!([file_a]));
+    let response = aft.send(
+        &serde_json::json!({
+            "id": "restore-saved", "command": "restore_checkpoint", "name": saved,
+            "files": [file_a],
+        })
+        .to_string(),
+    );
+    assert_eq!(response["success"], true, "{response:?}");
+    assert_eq!(fs::read_to_string(&file_a).unwrap(), "modified-a");
+
     assert!(aft.shutdown().success());
 }
 
@@ -2298,6 +2315,8 @@ fn restricted_checkpoint_restore_replaces_in_root_symlink_without_changing_its_t
 #[cfg(unix)]
 #[test]
 fn force_restricted_checkpoint_restore_replaces_external_target_symlink() {
+    use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::NamedTempFile::new().unwrap();
     fs::write(outside.path(), "outside-unchanged").unwrap();
@@ -2313,6 +2332,7 @@ fn force_restricted_checkpoint_restore_replaces_external_target_symlink() {
         }),
     )
     .with_test_checkpoint_store();
+    ctx.backup().lock().permit_temp_path_snapshots_for_test();
     let create: RawRequest = serde_json::from_value(serde_json::json!({
         "id": "force-checkpoint-external-target",
         "command": "checkpoint",

@@ -151,6 +151,9 @@ export function runSafetySuite(
       expect(restore).toContain("checkpoint restored safe-point");
       expect(restore).toMatch(/^files 1$/m);
       expect(restore).toContain("safety-toolcall.txt");
+      expect(restore).toMatch(
+        /^the content before the restore is saved as checkpoint 'external-change-safety-toolcall\.txt-\d+'$/m,
+      );
       expect(await readTextFile(filePath)).toBe("v1\n");
 
       const list = toolResultText(await tool.execute({ op: "list" }, runtime(h)));
