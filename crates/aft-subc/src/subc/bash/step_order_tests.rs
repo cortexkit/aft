@@ -55,6 +55,15 @@ fn track_foreground(
 
 #[tokio::test(start_paused = true)]
 async fn step_order_held_bash_cancel_does_not_finish_a_detached_task() {
+    check_held_bash_handback(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_order_person_message_yield_releases_the_read_not_the_command() {
+    check_held_bash_handback(true).await;
+}
+
+async fn check_held_bash_handback(yielded: bool) {
     let (dir, registry, task) = aft_engine::test_bridge::bash_remote::remote_support::captured_task_after_losing_replay_for_test();
     let root = ProjectRootId::from_path(dir.path()).unwrap();
     let metrics = Arc::new(DispatchPathMetrics::new());
@@ -69,7 +78,7 @@ async fn step_order_held_bash_cancel_does_not_finish_a_detached_task() {
         1,
         drain::BashDetachTarget {
             reply_cache: registry.drain_reply_cache(&task.task_id(), &task.session_id()),
-            run_scoped: true,
+            run_scoped: !yielded,
             task_id: task.task_id().to_owned(),
             session_id: task.session_id().to_owned(),
             wait_mode: false,
@@ -83,26 +92,38 @@ async fn step_order_held_bash_cancel_does_not_finish_a_detached_task() {
             format_context: Default::default(),
         },
     );
-    assert!(metrics.held_bash_calls.request_cancel(route, 1));
     let (edge, _ready) = tool_provider::LedgerEdge::new();
     let (out, mut replies) = mpsc::channel(4);
     let (writer, proxy) = edge.proxy(out, Arc::new(Executor::new()), metrics.clone());
-    assert_eq!(
-        answer_held_bash_calls_from_module_loop(
-            &writer,
-            &HashMap::from([(route, owner)]),
-            &metrics,
-            false
-        )
-        .await
-        .unwrap(),
-        1
-    );
-    let terminal = replies.recv().await.unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&terminal.frame.body).unwrap()["code"],
-        "cancelled"
-    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    if yielded {
+        let target = metrics
+            .held_bash_calls
+            .claim_for_yield(route, 1, false)
+            .unwrap();
+        answer_yielded_bash_call(&writer, &owner, &metrics, route, 1, target, false)
+            .await
+            .unwrap();
+        assert_eq!(replies.recv().await.unwrap().header.ty, FrameType::Response);
+    } else {
+        assert!(metrics.held_bash_calls.request_cancel(route, 1));
+        assert_eq!(
+            answer_held_bash_calls_from_module_loop(
+                &writer,
+                &HashMap::from([(route, owner)]),
+                &metrics,
+                false
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        let terminal = replies.recv().await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&terminal.frame.body).unwrap()["code"],
+            "cancelled"
+        );
+    }
     assert!(!task
         .test_state()
         .lock()
@@ -115,19 +136,13 @@ async fn step_order_held_bash_cancel_does_not_finish_a_detached_task() {
             .poll(&mut Context::from_waker(Waker::noop()))
             .map(|decoded| decoded.frame.header.corr)
     };
-    assert_eq!(
-        poll(),
-        Poll::Pending,
-        "a cancellation reply is not proof the shell stopped"
-    );
-    tokio::time::advance(Duration::from_secs(2)).await;
     assert_eq!(poll(), Poll::Ready(2));
     drop(writer);
     proxy.await.unwrap();
 }
 
 #[tokio::test]
-async fn step_order_normal_foreground_promotion_does_not_release_a_running_shell() {
+async fn step_order_normal_foreground_promotion_releases_the_reader_on_reply() {
     use aft_engine::test_bridge::bash_remote::remote_support::accepted_task_past_runner_timeout_for_test;
 
     let (_root_dir, root) = super::super::test_support::test_root("step-order-promote");
@@ -203,12 +218,5 @@ async fn step_order_normal_foreground_promotion_does_not_release_a_running_shell
             .poll(&mut Context::from_waker(Waker::noop()))
             .map(|decoded| decoded.frame.header.corr)
     };
-    assert_eq!(
-        poll(),
-        Poll::Pending,
-        "a promoted foreground child can still change files"
-    );
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(2)).await;
     assert_eq!(poll(), Poll::Ready(2));
 }

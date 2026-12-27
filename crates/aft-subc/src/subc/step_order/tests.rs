@@ -93,6 +93,7 @@ fn owner_census_step_order_counts_active_maps_and_custody_payload() {
             touched: now,
             handoff: Handoff::default(),
             tool: Tool::default(),
+            writes: false,
         },
     );
     r.waiters.insert(
@@ -107,6 +108,7 @@ fn owner_census_step_order_counts_active_maps_and_custody_payload() {
             since: now,
             keepalive_at: now,
             job: false,
+            reads_only: false,
             owner: owner.clone(),
             ledger: None,
             log: None,
@@ -139,7 +141,7 @@ fn owner_census_step_order_counts_active_maps_and_custody_payload() {
     assert!(filled.counts["frame_buffer_bytes"] >= 3 * 7);
     let mut log = WaitLog::begin(now, &[0, 1], &[1]).unwrap();
     assert!(log.add_blocker(&[0], 0).is_some());
-    log.observe_tools(&r, &r.calls[&at(1)].step, true);
+    log.observe_tools(&r, &r.calls[&at(1)].step, FileAccess::Write);
     r.waiters.get_mut(&at(3)).unwrap().log = Some(log);
     let with_log = census::registry_memory(&r);
     assert!(with_log.estimated_bytes > filled.estimated_bytes);
@@ -173,24 +175,25 @@ fn every_catalog_tool_has_a_step_order_classification() {
             for entry in catalog["tools"].as_array().unwrap() {
                 let name = entry["name"].as_str().unwrap();
                 assert!(
-                    changes_files(name, &Value::Null).is_some(),
+                    file_access(name, &Value::Null).is_some(),
                     "classify catalog tool {name}"
                 );
             }
         }
     }
-    for (name, args, writes) in [
-        ("apply_patch", json!({}), true),
-        ("patch", json!({}), true),
-        ("ast_grep_replace", json!({"dryRun":true}), false),
-        ("ast_replace", json!({"dryRun":false}), true),
-        ("aft_safety", json!({"op":"undo"}), true),
-        ("safety", json!({"op":"restore"}), true),
-        ("safety", json!({"op":"checkpoint"}), false),
-        ("bash_watch", json!({}), false),
-        ("bash", json!({"background":true}), true),
+    use FileAccess::{Other, Read, Write};
+    for (name, args, expected) in [
+        ("apply_patch", json!({}), Write),
+        ("patch", json!({}), Write),
+        ("ast_grep_replace", json!({"dryRun":true}), Read),
+        ("ast_replace", json!({"dryRun":false}), Write),
+        ("aft_safety", json!({"op":"undo"}), Write),
+        ("safety", json!({"op":"restore"}), Write),
+        ("safety", json!({"op":"checkpoint"}), Other),
+        ("bash_watch", json!({}), Other),
+        ("bash", json!({"background":true}), Write),
     ] {
-        assert_eq!(changes_files(name, &args), Some(writes), "{name} {args}");
+        assert_eq!(file_access(name, &args), Some(expected), "{name} {args}");
     }
 }
 
@@ -397,7 +400,7 @@ async fn done_skips_even_an_active_writer_and_no_step_bypasses_the_gate() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn bound_releases_a_read_missing_an_earlier_position_while_a_write_overlaps() {
+async fn a_read_released_by_a_handoff_still_warns_about_an_overlapping_write() {
     use crate::bash_background::task_identity_scope;
     use crate::context::AppContext;
     use crate::run_tool_call::{run_tool_call, ToolCallContext, ToolCallOutcome};
@@ -442,7 +445,8 @@ async fn bound_releases_a_read_missing_an_earlier_position_while_a_write_overlap
 
     let order = StepOrder::default();
     let (dir, root) = test_support::test_root("step-order-timeout");
-    let owner = test_support::route_identity(&root, "runner");
+    let mut owner = test_support::route_identity(&root, "runner");
+    Arc::get_mut(&mut owner.0).unwrap().role = RouteRole::ToolProviderV1;
     let path = root.as_path().join("overlap.txt");
     std::fs::write(&path, "old text\n").unwrap();
     let ctx = Arc::new(crate::test_context(
@@ -456,31 +460,25 @@ async fn bound_releases_a_read_missing_an_earlier_position_while_a_write_overlap
             ..Default::default()
         },
     ));
-    let writer = frame(1, json!({}));
     assert!(matches!(
-        StepOrder::register(
-            &mut order.registry.lock().unwrap(),
-            writer,
+        admit(
+            &order,
             &owner,
+            1,
+            "edit",
+            json!({}),
             CallStep::new("msg", 0, vec![], vec![]),
-            true,
-            false,
-            None,
-            true
         ),
         Admission::Ready(_)
     ));
-    let reader = frame(3, json!({}));
     assert!(matches!(
-        StepOrder::register(
-            &mut order.registry.lock().unwrap(),
-            reader,
+        admit(
+            &order,
             &owner,
+            3,
+            "read",
+            json!({}),
             CallStep::new("msg", 2, vec![0, 1], vec![]),
-            false,
-            false,
-            None,
-            true
         ),
         Admission::Wait
     ));
@@ -505,6 +503,12 @@ async fn bound_releases_a_read_missing_an_earlier_position_while_a_write_overlap
     tokio::time::advance(MAX_WAIT - Duration::from_millis(1)).await;
     assert!(poll_ready(&order).is_pending());
     tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(
+        poll_ready(&order).is_pending(),
+        "the missing position does not waive the arrived writer"
+    );
+    assert!(order.handoff(route_key(1, 1), 1));
+    order.terminal_reply(route_key(1, 1), 1);
     assert_eq!(poll_ready(&order), Poll::Ready(3));
     let result = run(&owner, &ctx, "read", json!({"path":"overlap.txt"}), || {});
     resume_tx.send(()).unwrap();
@@ -698,7 +702,7 @@ async fn pty_releases_followers_at_shell_start() {
 async fn step_order_overflow_runs_without_tracking_at_session_and_global_caps() {
     let owner = identity("busy");
     let order = StepOrder::default();
-    for corr in 0..=16 {
+    for corr in 0..=32 {
         let outcome = admit(
             &order,
             &owner,
@@ -709,7 +713,7 @@ async fn step_order_overflow_runs_without_tracking_at_session_and_global_caps() 
         );
         assert_eq!(
             matches!(outcome, Admission::Wait),
-            corr < 16,
+            corr < 32,
             "waiter {corr}"
         );
     }
@@ -1043,12 +1047,16 @@ fn checked_edit(order: &StepOrder, owner: &RouteIdentity, corr: u64) -> Arc<KeyC
 }
 
 fn queued_follower(order: &StepOrder, owner: &RouteIdentity) {
+    queue_follower(order, owner, "read");
+}
+
+fn queue_follower(order: &StepOrder, owner: &RouteIdentity, tool: &str) {
     assert!(matches!(
         admit(
             order,
             owner,
             2,
-            "read",
+            tool,
             json!({}),
             CallStep::new("msg", 1, vec![0], vec![])
         ),
@@ -1117,7 +1125,7 @@ async fn step_order_custody_claim_retains_its_waiter_budget() {
             &order,
             &owner,
             corr,
-            "read",
+            "bash_status",
             json!({}),
             CallStep::new("overflow", 1, vec![0], vec![]),
         )
@@ -1276,6 +1284,9 @@ async fn a_timed_out_wait_reports_missing_positions_and_running_writers() {
         Admission::Wait
     ));
     tokio::time::advance(MAX_WAIT).await;
+    assert!(poll_ready(&order).is_pending());
+    tokio::time::advance(MAX_WAIT).await;
+    order.terminal_reply(route_key(1, 1), 1);
     assert_eq!(poll_ready(&order), Poll::Ready(3));
     let report = only_wait_log();
     assert!(
@@ -1283,7 +1294,7 @@ async fn a_timed_out_wait_reports_missing_positions_and_running_writers() {
         "{report}"
     );
     assert!(
-        report.contains("waited_ms=2000 release=deadline "),
+        report.contains("waited_ms=4000 release=missing_earlier "),
         "{report}"
     );
     assert!(
@@ -1292,7 +1303,7 @@ async fn a_timed_out_wait_reports_missing_positions_and_running_writers() {
         "{report}"
     );
     assert!(
-        report.contains("1:missing:unknown:tools_cut=0:release=deadline@2000ms"),
+        report.contains("1:missing:unknown:tools_cut=0:release=missing_earlier@4000ms"),
         "{report}"
     );
 }
@@ -1319,7 +1330,7 @@ async fn a_timed_out_wait_reports_queued_calls_apart_from_running_ones() {
             &order,
             &owner,
             2,
-            "read",
+            "bash_status",
             json!({}),
             CallStep::new("msg", 2, vec![0, 1], vec![])
         ),
@@ -1333,7 +1344,7 @@ async fn a_timed_out_wait_reports_queued_calls_apart_from_running_ones() {
     let lines = wait_log::take_logs();
     let report = lines
         .iter()
-        .find(|line| line.contains("tool=read "))
+        .find(|line| line.contains("tool=bash_status "))
         .unwrap();
     assert!(report.contains("0:missing:unknown:"), "{report}");
     assert!(report.contains("1:edit:writes:gate=queued:"), "{report}");
@@ -1345,7 +1356,7 @@ async fn a_timed_out_wait_reports_a_running_untracked_writer_as_running_not_miss
     let owner = identity("runner");
     // The writer at position 0 goes on untracked and outlasts the wait.
     untracked_writer(&order, &owner, 100);
-    queued_follower(&order, &owner);
+    queue_follower(&order, &owner, "bash_status");
     tokio::time::advance(MAX_WAIT).await;
     assert_eq!(poll_ready(&order), Poll::Ready(2));
     let report = only_wait_log();
@@ -1367,9 +1378,10 @@ async fn a_timed_out_wait_reports_an_unchecked_keyed_call_as_queued_not_missing(
         0,
         Instant::now(),
         Tool::from_body(&json!({"name":"edit"})),
+        true,
     );
     let _check = checked_edit(&order, &owner, 1);
-    queued_follower(&order, &owner);
+    queue_follower(&order, &owner, "bash_status");
     tokio::time::advance(MAX_WAIT).await;
     assert!(poll_ready(&order).is_ready());
     assert!(poll_ready(&order).is_ready());
@@ -1528,13 +1540,15 @@ async fn step_wait_log_records_a_position_reopened_during_the_wait() {
     order.terminal_reply(route_key(1, 1), 2);
     assert!(poll_ready(&order).is_pending());
     tokio::time::advance(MAX_WAIT - Duration::from_millis(300)).await;
+    assert!(poll_ready(&order).is_pending());
+    order.terminal_reply(route_key(1, 1), 4);
     assert_eq!(poll_ready(&order), Poll::Ready(3));
     let report = only_wait_log();
     assert!(
         report.contains("1:edit:writes:tools_cut=0:release=terminal@300ms"),
         "{report}"
     );
-    assert!(report.contains("0:bash:writes:foreground:local:return_paths=false:phase=starting->running:task=bash-4:arrived_at=100ms:tools_cut=0:release=deadline@2000ms"), "{report}");
+    assert!(report.contains("0:bash:writes:foreground:local:return_paths=false:phase=starting->running:task=bash-4:arrived_at=100ms:tools_cut=0:release=terminal@2000ms"), "{report}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1690,15 +1704,17 @@ async fn a_cancelled_writer_past_the_tracking_limit_settles_only_when_it_stops()
     // The client cancels the writer: the frame loop hands its reply off and
     // answers the cancellation while the worker is still stopping.
     let handed_off = order.handoff(route_key(1, 1), writer);
-    order.terminal_reply(route_key(1, 1), writer);
+    assert!(handed_off);
     assert!(
         poll_ready(&order).is_pending(),
-        "the read must not start while the cancelled writer may still change files"
+        "the reply has not been sent"
     );
-    // The frame loop reports a handoff it tracks, so the stop gets observed.
-    assert!(handed_off);
-    order.stopped_after_handoff(route_key(1, 1), writer);
+    order.terminal_reply(route_key(1, 1), writer);
     assert_eq!(poll_ready(&order), Poll::Ready(2));
+    let key = StepKey(SessionKey::of(&owner), "msg".into());
+    assert!(!order.registry.lock().unwrap().position_finished(&key, 0));
+    order.stopped_after_handoff(route_key(1, 1), writer);
+    assert!(order.registry.lock().unwrap().position_finished(&key, 0));
 }
 
 /// Admit an edit at position 0 of step `msg` after filling the session's step
@@ -1783,7 +1799,7 @@ async fn a_tracked_call_does_not_settle_a_position_whose_untracked_writer_still_
         ),
         Admission::Ready(_)
     ));
-    queued_follower(&order, &owner);
+    queue_follower(&order, &owner, "bash_status");
     order.terminal_reply(route_key(1, 1), 3);
     assert!(
         poll_ready(&order).is_pending(),
@@ -1984,6 +2000,7 @@ async fn drive(order: &StepOrder, owner: &RouteIdentity, model: &mut PositionMod
                             touched: Instant::now(),
                             handoff: Handoff::default(),
                             tool: Tool::default(),
+                            writes: false,
                         },
                     );
                 }
