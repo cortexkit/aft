@@ -46,7 +46,9 @@ pub(super) fn is_request(body: &Value) -> bool {
         && body.get("method").is_none()
 }
 
-fn local_harness(harness: &str) -> bool {
+/// Whether a route's harness label belongs to this computer and not to an MCP
+/// client.
+pub(super) fn local_harness(harness: &str) -> bool {
     !harness_forces_untrusted(harness)
         && !harness.starts_with("fed-")
         && !harness.starts_with("mcp:")
