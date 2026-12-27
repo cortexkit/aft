@@ -6,6 +6,7 @@ import {
   beginMessageCall,
   isPlaceholderTaskId,
   noteMessageTask,
+  waitForEarlierWrites,
   withMessageTask,
 } from "../message-calls.js";
 
@@ -142,4 +143,16 @@ test("names ten tasks and counts the others", async () => {
   expect(lines).toHaveLength(13);
   expect(lines.at(-3)).toBe("- bash-9: `make`");
   expect(lines.at(-2)).toBe("- and 3 more");
+});
+
+test("a stop of the turn ends the wait of a read while the command still runs", async () => {
+  const endCommand = beginMessageCall("bash", at("m"));
+  const turn = new AbortController();
+  const wait = waitForEarlierWrites("read", at("m"), turn.signal).then(
+    () => "reads",
+    (error: Error) => error.message,
+  );
+  turn.abort(new Error("stopped"));
+  expect(await Promise.race([wait, Bun.sleep(200).then(() => "still waits")])).toBe("stopped");
+  endCommand();
 });
