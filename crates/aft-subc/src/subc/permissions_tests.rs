@@ -3,6 +3,72 @@ use super::super::{
     RouteTarget, HELLO_CORR,
 };
 use super::*;
+
+#[test]
+fn permissions_app_wire_keeps_legacy_refusals() {
+    for operation in [LIST_OPERATION, REVOKE_OPERATION] {
+        let request = Request {
+            operation,
+            params: Map::new(),
+            needs_confirmation: false,
+        };
+        let error = answer(None, &request, |_| unreachable!()).unwrap_err();
+        assert_eq!(error.code, "grants_unavailable");
+        assert_eq!(
+            error.message,
+            "saved grants unavailable: aft.db is not open"
+        );
+        let detail = error.detail.unwrap();
+        let cause = &detail["causes"][0];
+        assert_eq!(cause["code"], "database_unavailable");
+        assert_eq!(cause["module"], "cortexkit-store");
+        assert_eq!(cause["values"], json!({"module":{"id":"aft"}}));
+        assert_eq!(
+            cause["started"].as_str(),
+            (operation == REVOKE_OPERATION).then_some("no")
+        );
+    }
+    let reply = not_found();
+    assert_eq!(reply["outcome"], "not_found");
+    assert_eq!(
+        reply["causes"],
+        json!([{"code":"permission_gone","group":"not_found","started":"no"}])
+    );
+    let error = confirmation_unavailable();
+    assert_eq!(error.code, "permissions_confirm_unavailable");
+    assert_eq!(
+        error.message,
+        "Couldn't confirm the removal. No access was removed."
+    );
+}
+
+#[test]
+fn permissions_app_wire_keeps_db_certainty_at_the_call_site() {
+    let sqlite = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+    for (error, code, started) in [
+        (
+            revoke_failure(sqlite(rusqlite::ffi::SQLITE_FULL)),
+            "disk_full",
+            Some("unknown"),
+        ),
+        (
+            before_revoke_failure(sqlite(rusqlite::ffi::SQLITE_CORRUPT)),
+            "database_damaged",
+            Some("no"),
+        ),
+        (
+            read_failure(sqlite(rusqlite::ffi::SQLITE_BUSY)),
+            "database_in_use",
+            None,
+        ),
+    ] {
+        let detail = error.detail.unwrap();
+        let cause = &detail["causes"][0];
+        assert_eq!(cause["code"], code);
+        assert_eq!(cause["module"], "cortexkit-store");
+        assert_eq!(cause["started"].as_str(), started);
+    }
+}
 use crate::access_policy::{AccessDecision, AccessGrant};
 use crate::config::Config;
 use crate::db::access_grants::{self as store, ScopeKey};
@@ -353,7 +419,7 @@ fn permissions_program_rows_have_card_provenance_and_revoke_without_stopping() {
         .unwrap()
     };
     assert_eq!(revoke_once(), json!({"outcome": "revoked"}));
-    assert_eq!(revoke_once(), json!({"outcome": "not_found"}));
+    assert_eq!(revoke_once()["outcome"], "not_found");
     assert!(list_all(&db).is_empty());
 }
 
@@ -567,7 +633,7 @@ fn permissions_list_drops_grants_whose_scope_ended() {
     // the worker ended, so the row drops out and its id is unknown.
     store::end_scope_grants(&db.lock().unwrap(), &worker()).unwrap();
     assert!(list_all(&db).is_empty());
-    assert_eq!(revoke(&db, &id, 0), json!({"outcome": "not_found"}));
+    assert_eq!(revoke(&db, &id, 0)["outcome"], "not_found");
 }
 
 #[test]
@@ -734,8 +800,8 @@ fn permissions_revoke_makes_the_scope_ask_again_and_answers_not_found_twice() {
     assert_eq!(stopped_for, vec![(worker(), outside.clone())]);
     assert_eq!(decide(), AccessDecision::Ask, "the next call asks again");
     assert!(list_all(&db).is_empty());
-    assert_eq!(revoke(&db, &id, 0), json!({"outcome": "not_found"}));
-    assert_eq!(revoke(&db, "grt_99", 0), json!({"outcome": "not_found"}));
+    assert_eq!(revoke(&db, &id, 0)["outcome"], "not_found");
+    assert_eq!(revoke(&db, "grt_99", 0)["outcome"], "not_found");
 }
 
 #[test]
@@ -1375,8 +1441,8 @@ async fn permissions_cingulate_route_serves_only_permissions_operations() {
         json!({"outcome": "revoked"})
     );
     assert_eq!(
-        result(&call(daemon, 41, 5, revoke_body).await),
-        json!({"outcome": "not_found"})
+        result(&call(daemon, 41, 5, revoke_body).await)["outcome"],
+        "not_found"
     );
     assert!(store::list(&harness.db.lock().unwrap(), &head())
         .unwrap()

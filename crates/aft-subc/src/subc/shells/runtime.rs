@@ -522,7 +522,11 @@ impl Service {
                 let response_guard = super::super::ResponseTaskGuard::new(&metrics);
                 tokio::spawn(async move {
                     let _response = response_guard;
-                    let reply = service.stop_task(params.task_id).await;
+                    let (reply, cause) = service.stop_task(params.task_id).await;
+                    let mut reply = json!(reply);
+                    if let Some(cause) = cause {
+                        reply = cortexkit_causes::Causes::from(cause).add_to_object(Some(reply));
+                    }
                     if let Err(error) = send(
                         &tx,
                         &metrics,
@@ -836,7 +840,19 @@ impl Service {
 }
 
 impl Service {
-    async fn stop_task(&self, task_id: String) -> StopReply {
+    async fn stop_task(&self, task_id: String) -> (StopReply, Option<cortexkit_causes::Cause>) {
+        use crate::subc::app_causes::{
+            self, COMMAND_LOOKUP_UNCONFIRMED, COMMAND_RECORD_GONE, COMMAND_STOP_UNCONFIRMED,
+        };
+        use cortexkit_causes::Started;
+        let not_found = |definition, started| {
+            (
+                StopReply::NotFound {
+                    task_id: task_id.clone(),
+                },
+                Some(app_causes::make(definition).with_started(started)),
+            )
+        };
         self.refresh(true).await;
         let (initial, reader) = {
             let state = self.state.read().await;
@@ -845,19 +861,19 @@ impl Service {
             (row, reader)
         };
         let Some(initial) = initial else {
-            return StopReply::NotFound { task_id };
+            return not_found(COMMAND_RECORD_GONE, Started::NO);
         };
         if initial.state == "ended" {
-            return StopReply::AlreadyFinished { row: initial };
+            return (StopReply::AlreadyFinished { row: initial }, None);
         }
         let Some(reader) = reader.filter(|reader| !reader.is_persisted()) else {
-            return StopReply::NotFound { task_id };
+            return not_found(COMMAND_LOOKUP_UNCONFIRMED, Started::NO);
         };
         let kill_reader = reader.clone();
         let Ok(Some(outcome)) =
             tokio::task::spawn_blocking(move || kill_reader.stop_by_person()).await
         else {
-            return StopReply::NotFound { task_id };
+            return not_found(COMMAND_STOP_UNCONFIRMED, Started::UNKNOWN);
         };
 
         // Publish the reply row through the same journal as watch. Sampling
@@ -880,7 +896,7 @@ impl Service {
         })
         .await
         else {
-            return StopReply::NotFound { task_id };
+            return not_found(COMMAND_STOP_UNCONFIRMED, Started::UNKNOWN);
         };
         let mut state = self.state.write().await;
         let before = state.sequence;
@@ -888,7 +904,7 @@ impl Service {
         if state.sequence != before {
             self.changed.send_replace(state.sequence);
         }
-        match outcome {
+        let reply = match outcome {
             ShellStop::AlreadyFinished => StopReply::AlreadyFinished { row },
             _ => match row.end_reason.as_deref() {
                 Some("killed" | "cancelled" | "folder_access_revoked") => {
@@ -898,7 +914,10 @@ impl Service {
                 Some(_) => StopReply::AlreadyFinished { row },
                 None => StopReply::StopPending { row },
             },
-        }
+        };
+        let cause = matches!(reply, StopReply::StopUnconfirmed { .. })
+            .then(|| app_causes::make(COMMAND_STOP_UNCONFIRMED).with_started(Started::UNKNOWN));
+        (reply, cause)
     }
 
     async fn output(
@@ -916,7 +935,10 @@ impl Service {
         operation.mark_startup("output_sources_read");
         let reader = self.sources.read().await.get(&params.task_id).cloned();
         let (Some(row), Some(reader)) = (initial, reader) else {
+            use crate::subc::app_causes;
             let error = subc_protocol::ErrorBody::new("shell_not_found", "shell is not listed");
+            let error =
+                app_causes::with_error(error, app_causes::make(app_causes::COMMAND_RECORD_GONE));
             admission::log_refusal(operation.op, &error);
             send_provider_error(tx, metrics, frame, error).await?;
             return Ok(None);

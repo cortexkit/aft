@@ -123,7 +123,9 @@ mod flow_read;
 mod fork_call;
 mod gh_shim_session;
 use gh_shim_session::speech_launch_seed;
+mod app_causes;
 mod health;
+pub use health::causes::{cause_list, index_from_newer_version, low_disk_space};
 mod installed_routes;
 mod memory_owners;
 #[cfg(test)]

@@ -30,6 +30,7 @@ APP_MEMBERS = (
 # The page about AFT on docs.cortexkit.io. The site takes it from the release.
 PAGE = Path(__file__).resolve().parents[1] / "docs/module/aft.md"
 PAGE_ASSET = "module-aft.md"
+CAUSES = PAGE.parents[2] / "causes-aft.json"
 PAGE_MARKER = "[//]: # (settings:"
 # The oldest CortexKit core whose daemon runs this build as it should.
 # Daemons before 0.25.12 refuse the safety marks in AFT's settings declaration
@@ -234,6 +235,9 @@ def assemble(directory: Path, output: Path, tag: str | None, macos_app: bool = F
         check_reported_version(reports, tag)
 
     versions = read_formats(output / "aft-linux-x64")
+    causes = CAUSES.read_bytes()
+    if subprocess.check_output([output / "aft-linux-x64", "--causes"], timeout=15) != causes:
+        raise ValueError(f"{CAUSES.name} differs from the tested program's --causes output")
 
     path = output / "release-manifest.json"
     manifest = {"requires_core": REQUIRES_CORE, "binaries": {"ck-aft": {"reports": reports}}, **versions}
@@ -242,11 +246,12 @@ def assemble(directory: Path, output: Path, tag: str | None, macos_app: bool = F
     for asset in assets:
         shutil.copyfile(asset, output / asset.name)
     write_notices(directory, output)
-    (output / PAGE_ASSET).write_bytes(page)
-    (output / f"{PAGE_ASSET}.sha256").write_bytes(
-        f"{hashlib.sha256(page).hexdigest()}  {PAGE_ASSET}\n".encode("ascii")
-    )
-    print(f"Verified {len(assets) // 2} installer ZIPs and their sidecars; wrote {path} and {PAGE_ASSET}")
+    for name, contents in ((PAGE_ASSET, page), (CAUSES.name, causes)):
+        (output / name).write_bytes(contents)
+        (output / f"{name}.sha256").write_bytes(
+            f"{hashlib.sha256(contents).hexdigest()}  {name}\n".encode("ascii")
+        )
+    print(f"Verified {len(assets) // 2} installer ZIPs and their sidecars; wrote {path}, {PAGE_ASSET}, and {CAUSES.name}")
 
 
 def main() -> None:

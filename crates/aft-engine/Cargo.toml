@@ -168,15 +168,15 @@ cortexkit-bus-client = "=0.6.2"
 cortexkit-bus-naming = "=0.5.34"
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "ring"] }
 schemars = "1"
-subc-protocol = "=0.40.14"
-subc-control = "=0.52.23"
-subc-transport = "=0.20.3"
-subc-client-rs = ">=0.52.32, <0.53"
-subc-config = "=0.2.18"
+subc-protocol = "=0.40.19"
+subc-control = "=0.52.28"
+subc-transport = "=0.20.4"
+subc-client-rs = ">=0.52.35, <0.53"
+subc-config = "=0.2.19"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
-subc-os = { version = "=0.1.93", features = ["tokio"] }
+subc-os = { version = "=0.1.95", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 vt100 = "0.16"
 vte = "0.15"

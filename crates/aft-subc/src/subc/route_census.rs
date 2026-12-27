@@ -526,7 +526,8 @@ mod tests {
             &HashMap::new(),
             &metrics,
             &crate::test_app(),
-        );
+        )
+        .into();
         health::with_route_ownership_summary(
             &mut report,
             fixture.snapshot(&executor, &metrics, later).summary(),

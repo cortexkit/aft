@@ -1,0 +1,466 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "aft",
+  "causes": [
+    {
+      "code": "bubblewrap_blocked",
+      "group": "permission",
+      "about": "Linux does not let bubblewrap work here. Commands are less protected."
+    },
+    {
+      "code": "bubblewrap_install_apt",
+      "group": "not_found",
+      "about": "Install bubblewrap using the apt package manager."
+    },
+    {
+      "code": "bubblewrap_install_dnf",
+      "group": "not_found",
+      "about": "Install bubblewrap using the dnf package manager."
+    },
+    {
+      "code": "bubblewrap_missing",
+      "group": "not_found",
+      "about": "The program bubblewrap is missing and commands are less protected. Install bubblewrap."
+    },
+    {
+      "code": "bubblewrap_needs_ubuntu_setup",
+      "group": "settings",
+      "about": "Ubuntu needs extra setup for bubblewrap. Until then, commands are less protected."
+    },
+    {
+      "code": "bubblewrap_needs_update",
+      "group": "update",
+      "about": "The installed bubblewrap is too old for Code Tools. A later main version of Linux should bring a newer one."
+    },
+    {
+      "code": "call_graph_late",
+      "group": "defect",
+      "about": "The call graph has not been ready for over an hour. Function lookups can be incomplete."
+    },
+    {
+      "code": "card_check_moved",
+      "group": "settings",
+      "about": "Identity checks for approvals are now configured in Approvals."
+    },
+    {
+      "code": "chat_busy",
+      "group": "wait",
+      "about": "Session history is busy; retry the copy."
+    },
+    {
+      "code": "command_lookup_unconfirmed",
+      "group": "defect",
+      "about": "Code Tools could not find a live command to stop. Check the command’s state."
+    },
+    {
+      "code": "command_message_check",
+      "group": "wait",
+      "about": "Code Tools is checking for a missed command message. No action is needed."
+    },
+    {
+      "code": "command_message_missed",
+      "group": "defect",
+      "about": "A command message may have been missed. Check the command’s output directly."
+    },
+    {
+      "code": "command_record_gone",
+      "group": "not_found",
+      "about": "The command is not listed here. Refresh the list of commands."
+    },
+    {
+      "code": "command_results_delayed",
+      "group": "connection",
+      "about": "Some background command results cannot be delivered yet. Code Tools keeps trying."
+    },
+    {
+      "code": "command_stop_unconfirmed",
+      "group": "defect",
+      "about": "Code Tools could not confirm that the command stopped. Check its state before trying again."
+    },
+    {
+      "code": "data_folder_unusable",
+      "group": "disk",
+      "about": "Code Tools cannot use its data folder. Check that the disk is available and writable."
+    },
+    {
+      "code": "data_format_file_unreadable",
+      "group": "disk",
+      "about": "The data format file cannot be read, so Code Tools cannot start.",
+      "values": [
+        {
+          "name": "path",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "data_format_needs_update",
+      "group": "update",
+      "about": "Some data needs a newer Code Tools. Install the newest release."
+    },
+    {
+      "code": "disk_almost_full",
+      "group": "disk",
+      "about": "Little space is left on the disk that holds Code Tools data. Free some space.",
+      "values": [
+        {
+          "name": "free",
+          "type": "size"
+        }
+      ]
+    },
+    {
+      "code": "disk_check_unavailable",
+      "group": "disk",
+      "about": "Could not check free disk space."
+    },
+    {
+      "code": "first_check_pending",
+      "group": "wait",
+      "about": "The first health check is not ready yet. Look again in a few minutes."
+    },
+    {
+      "code": "first_settings_wait_for_approval",
+      "group": "settings",
+      "about": "Code Tools cannot start until its settings are approved."
+    },
+    {
+      "code": "github_bot_unconfirmed",
+      "group": "connection",
+      "about": "Service Connections cannot confirm your GitHub bot. Agents cannot write as that bot yet."
+    },
+    {
+      "code": "index_from_newer_version",
+      "group": "update",
+      "about": "An index was made by a newer version of Code Tools. Update Code Tools."
+    },
+    {
+      "code": "index_update_failed",
+      "group": "defect",
+      "about": "Code Tools couldn’t update its indexes for this many projects. Searches can be slower or miss newer changes.",
+      "values": [
+        {
+          "name": "projects",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "indexes_preparing",
+      "group": "wait",
+      "about": "Code Tools is preparing indexes. Its tools can still be used."
+    },
+    {
+      "code": "landlock_unavailable",
+      "group": "update",
+      "about": "Workers cannot run commands because Linux lacks Landlock support. A Linux system with Landlock is needed."
+    },
+    {
+      "code": "meaning_engine_missing",
+      "group": "not_found",
+      "about": "Search by meaning needs the Local AI Engine installed. Text search still works.",
+      "values": [
+        {
+          "name": "module",
+          "type": "thing",
+          "of": "module"
+        }
+      ]
+    },
+    {
+      "code": "meaning_graphics_unsupported",
+      "group": "other",
+      "about": "This computer’s graphics cannot run search by meaning. Text search still works."
+    },
+    {
+      "code": "meaning_index_late",
+      "group": "defect",
+      "about": "Search by meaning has not been ready for over an hour. Searches can be slower or find less."
+    },
+    {
+      "code": "meaning_model_missing",
+      "group": "not_found",
+      "about": "Search by meaning needs its model installed. Text search still works.",
+      "values": [
+        {
+          "name": "download",
+          "type": "size"
+        },
+        {
+          "name": "model",
+          "type": "thing",
+          "of": "model"
+        }
+      ]
+    },
+    {
+      "code": "page_file_closed",
+      "group": "permission",
+      "about": "The read rules did not allow Code Tools to open this page file.",
+      "values": [
+        {
+          "name": "file",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "page_file_missing",
+      "group": "not_found",
+      "about": "The page file was not found. Check that the selected file exists.",
+      "values": [
+        {
+          "name": "file",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "page_file_unconfirmed",
+      "group": "other",
+      "about": "Code Tools could not find out why it could not read this page file. Check that the file is available.",
+      "values": [
+        {
+          "name": "file",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "page_too_big",
+      "group": "limit",
+      "about": "The page file exceeds the read limit. Choose a smaller page.",
+      "values": [
+        {
+          "name": "limit",
+          "type": "size"
+        }
+      ]
+    },
+    {
+      "code": "permission_gone",
+      "group": "not_found",
+      "about": "This saved permission is no longer listed. Refresh the list of permissions."
+    },
+    {
+      "code": "plugin_needs_update",
+      "group": "update",
+      "about": "This Code Tools plugin can no longer edit files or run commands. Update the plugin.",
+      "values": [
+        {
+          "name": "plugin",
+          "type": "thing",
+          "of": "plugin"
+        }
+      ]
+    },
+    {
+      "code": "sandbox_sockets_open",
+      "group": "permission",
+      "about": "Commands can start programs outside their limits and reach saved keys, passwords and CortexKit files."
+    },
+    {
+      "code": "sandbox_sockets_restricted",
+      "group": "permission",
+      "about": "Commands can change most files and read CortexKit files, but cannot use programs like Docker or the SSH agent."
+    },
+    {
+      "code": "saved_folder_moved",
+      "group": "not_found",
+      "about": "A saved folder now points elsewhere, so its index is no longer updated."
+    },
+    {
+      "code": "saved_keys_memory_unsupported",
+      "group": "other",
+      "about": "Saved keys are closed because this Linux system cannot protect program memory."
+    },
+    {
+      "code": "saved_keys_need_memory_protection",
+      "group": "permission",
+      "about": "Saved keys are closed because Linux lets programs read each other’s memory. Turn on memory protection."
+    },
+    {
+      "code": "search_paused_disk_full",
+      "group": "disk",
+      "about": "The disk is full; search can miss the newest changes until space is freed."
+    },
+    {
+      "code": "service_setup_unfinished",
+      "group": "connection",
+      "about": "Setup between Code Tools and CortexKit has not finished. Code Tools keeps trying."
+    },
+    {
+      "code": "service_too_old",
+      "group": "update",
+      "about": "Some parts of Code Tools need a newer CortexKit. Update CortexKit."
+    },
+    {
+      "code": "settings_disagree",
+      "group": "settings",
+      "about": "Code Tools and CortexKit do not agree about the settings. Check the settings and update CortexKit."
+    },
+    {
+      "code": "settings_file_could_not_read",
+      "group": "settings",
+      "about": "The settings file could not be read. Check that the file is available and readable.",
+      "values": [
+        {
+          "name": "path",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "settings_file_not_utf8",
+      "group": "settings",
+      "about": "The settings file is not UTF-8. Save it as UTF-8.",
+      "values": [
+        {
+          "name": "path",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "settings_file_too_large",
+      "group": "limit",
+      "about": "The settings file is too large to read. Reduce its size.",
+      "values": [
+        {
+          "name": "path",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "settings_file_unusable",
+      "group": "settings",
+      "about": "Code Tools cannot use the settings file and is using standard settings. Check the file."
+    },
+    {
+      "code": "settings_invalid_jsonc",
+      "group": "settings",
+      "about": "The settings file has invalid JSONC. Correct its syntax.",
+      "values": [
+        {
+          "name": "line",
+          "type": "count",
+          "optional": true
+        },
+        {
+          "name": "path",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "settings_retired_keys",
+      "group": "settings",
+      "about": "The settings file uses old setting names. Back up the file and replace or remove the old settings.",
+      "values": [
+        {
+          "name": "settings",
+          "type": "names"
+        }
+      ]
+    },
+    {
+      "code": "settings_skipped",
+      "group": "settings",
+      "about": "Code Tools cannot use some settings. Correct or remove those settings.",
+      "values": [
+        {
+          "name": "settings",
+          "type": "names"
+        }
+      ]
+    },
+    {
+      "code": "settings_wait_for_approval",
+      "group": "settings",
+      "about": "New settings are waiting for approval. Code Tools still uses the approved settings."
+    },
+    {
+      "code": "starting",
+      "group": "wait",
+      "about": "Code Tools is starting and its tools are not ready."
+    },
+    {
+      "code": "stop_not_allowed_here",
+      "group": "permission",
+      "about": "This route can show commands but cannot stop them. Use a route that can stop commands."
+    },
+    {
+      "code": "text_index_late",
+      "group": "defect",
+      "about": "The text index has not been ready for over an hour. Searches can be slower or find less."
+    },
+    {
+      "code": "too_busy_to_check",
+      "group": "wait",
+      "about": "Code Tools is too busy to check itself. Look again in a few minutes."
+    },
+    {
+      "code": "tools_not_ready",
+      "group": "defect",
+      "about": "Code Tools could not get its tools ready. Restart CortexKit and run its doctor if the problem persists."
+    },
+    {
+      "code": "undo_history_exists",
+      "group": "input",
+      "about": "The target session already has history. Choose a session without undo history."
+    },
+    {
+      "code": "undo_history_of_another_fonso",
+      "group": "permission",
+      "about": "The undo history cannot be copied across Fonso boundaries."
+    },
+    {
+      "code": "undo_history_unconfirmed",
+      "group": "defect",
+      "about": "Session history could not be copied. Check the destination before trying again."
+    },
+    {
+      "code": "windows_sandbox_launcher_invalid",
+      "group": "defect",
+      "about": "Code Tools could not verify its Windows sandbox launcher. Install a matching release.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "windows_sandbox_launcher_missing",
+      "group": "not_found",
+      "about": "The Windows sandbox launcher is missing. Install Code Tools from a release package.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "windows_sandbox_needs_shell",
+      "group": "not_found",
+      "about": "The Windows sandbox needs PowerShell 7 or Git Bash. Install a supported shell."
+    },
+    {
+      "code": "windows_sandbox_needs_update",
+      "group": "update",
+      "about": "The Windows sandbox needs a newer Windows 11 build. Run Windows Update and restart."
+    }
+  ]
+}

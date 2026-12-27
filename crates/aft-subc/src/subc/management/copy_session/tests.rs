@@ -163,6 +163,11 @@ fn copy_session_refusals_log_safe_messages_and_preserve_error_bodies() {
             "Session history is busy; retry the copy.",
         ),
         (
+            Error::AgentBoundary,
+            "agent_boundary",
+            "Cannot copy history across agent namespaces.",
+        ),
+        (
             Error::TargetNotEmpty,
             "target_not_empty",
             "The target session already has history.",
@@ -175,10 +180,22 @@ fn copy_session_refusals_log_safe_messages_and_preserve_error_bodies() {
     ];
     for (error, code, message) in cases {
         let (actual, logs) = crate::logging::capture_log_lines(|| refusal(error));
-        assert_eq!(
-            serde_json::to_value(actual).unwrap(),
-            serde_json::to_value(ErrorBody::new(code, message)).unwrap()
-        );
+        assert_eq!(actual.code, code);
+        assert_eq!(actual.message, message);
+        let expected = match code {
+            "busy" => Some(("chat_busy", "no")),
+            "agent_boundary" => Some(("undo_history_of_another_fonso", "no")),
+            "target_not_empty" => Some(("undo_history_exists", "no")),
+            "unavailable" => Some(("undo_history_unconfirmed", "unknown")),
+            _ => None,
+        };
+        if let Some((code, started)) = expected {
+            let detail = actual.detail.unwrap();
+            assert_eq!(detail["causes"][0]["code"], code);
+            assert_eq!(detail["causes"][0]["started"], started);
+        } else {
+            assert!(actual.detail.is_none());
+        }
         let line = logs
             .iter()
             .find(|line| line.contains("agent_data.copy_session:"))
@@ -195,14 +212,9 @@ fn copy_session_refusals_log_safe_messages_and_preserve_error_bodies() {
         })
     });
     let denied = denied.unwrap_err();
-    assert_eq!(
-        serde_json::to_value(denied).unwrap(),
-        serde_json::to_value(ErrorBody::new(
-            "not_allowed",
-            "Only prefrontal may copy session history."
-        ))
-        .unwrap()
-    );
+    assert_eq!(denied.code, "not_allowed");
+    assert_eq!(denied.message, "Only prefrontal may copy session history.");
+    assert!(denied.detail.is_none());
     assert!(logs.iter().any(|line| line.contains(
         "agent_data.copy_session: not_allowed: Only prefrontal may copy session history."
     )));

@@ -218,6 +218,12 @@ jobs:
             cat "$output"
             exit 1
           fi
+
+      - name: Check causes against the previous public release
+        run: |
+          export AFT_PREVIOUS_CAUSES="$RUNNER_TEMP/previous-causes-aft.json"
+          python3 scripts/lib/previous_causes.py "$AFT_PREVIOUS_CAUSES"
+          cargo test --locked -p agent-file-tools --bin aft -- cause_catalog_tests::cause_catalog_is_compatible_with_the_public_release --ignored --exact
           cat "$output"
           if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$output"; then
             echo '::error::No engine source or registration guard tests ran'

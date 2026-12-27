@@ -123,7 +123,9 @@ impl AgentHistory {
             .lock()
             .map_err(|error| EnterError::Unavailable(string(error)))?;
         let current = binding(&conn, route.agent).map_err(EnterError::Unavailable)?;
-        let alias = bound_agent(&conn, &route.native).map_err(EnterError::Unavailable)?;
+        let alias = bound_agent(&conn, &route.native)
+            .map_err(string)
+            .map_err(EnterError::Unavailable)?;
         if current.as_ref().is_some_and(|active| active.matches(route)) {
             return exact_binding_admitted(alias.as_deref(), route);
         }
@@ -146,7 +148,7 @@ impl AgentHistory {
             else {
                 return Ok(Ok(false));
             };
-            if bound_agent(tx, &route.native)?.as_deref() != Some(route.agent) {
+            if bound_agent(tx, &route.native).map_err(string)?.as_deref() != Some(route.agent) {
                 return Ok(Ok(false));
             }
             if active.epoch > route.epoch {
@@ -179,7 +181,9 @@ impl AgentHistory {
         if is_stale(current.as_ref(), seen, route) {
             return Err(EnterError::Stale);
         }
-        let alias = bound_agent(&conn, &route.native).map_err(EnterError::Unavailable)?;
+        let alias = bound_agent(&conn, &route.native)
+            .map_err(string)
+            .map_err(EnterError::Unavailable)?;
         if current.as_ref().is_some_and(|active| active.matches(route))
             && exact_binding_admitted(alias.as_deref(), route)?
         {
@@ -379,8 +383,11 @@ fn alias_key(native: &Namespace) -> String {
     format!("undo.alias.{}:{}", native.segment, native.session)
 }
 
-pub(crate) fn bound_agent(conn: &Connection, native: &Namespace) -> Result<Option<String>, String> {
-    state::get_harness_state(conn, AGENT_SEGMENT, &alias_key(native)).map_err(string)
+pub(crate) fn bound_agent(
+    conn: &Connection,
+    native: &Namespace,
+) -> rusqlite::Result<Option<String>> {
+    state::get_harness_state(conn, AGENT_SEGMENT, &alias_key(native))
 }
 
 pub(super) fn agents_matching(

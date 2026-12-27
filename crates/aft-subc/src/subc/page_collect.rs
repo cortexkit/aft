@@ -11,10 +11,11 @@
 //! check `read` itself makes. A question the policy would ask the user is
 //! never asked here; such a path counts as denied.
 
+use super::app_causes;
 use super::*;
 use crate::file_read_exact::{self, OpenedFile, ReadExactRefusal};
 use crate::page_collect::snapshot::{BeginError, SnapshotOwner, SnapshotStore};
-use crate::page_collect::{self as page, Limits, PageSource, ReadFailure};
+use crate::page_collect::{self as page, EntryReadRefusal, Limits, PageSource, ReadFailure};
 
 pub(super) const SESSION_NOT_BOUND: &str = "session_not_bound";
 pub(super) const SESSION_ROUTE_AMBIGUOUS: &str = "session_route_ambiguous";
@@ -41,6 +42,49 @@ fn refusal(operation: &str, error: subc_protocol::ErrorBody) -> Response {
         &error.code,
         error.message,
         json!({ "detail": detail }),
+    )
+}
+
+fn collect_refusal(error: page::CollectRefusal, entry: &Path) -> Response {
+    use cortexkit_causes::Value;
+    let cause = match &error {
+        page::CollectRefusal::EntryUnreadable { reason } => {
+            let definition = match reason {
+                EntryReadRefusal::Missing => app_causes::PAGE_FILE_MISSING,
+                EntryReadRefusal::Denied | EntryReadRefusal::Disabled => {
+                    app_causes::PAGE_FILE_CLOSED
+                }
+                EntryReadRefusal::MissingUnconfirmed
+                | EntryReadRefusal::DeniedUnconfirmed
+                | EntryReadRefusal::Deadline => app_causes::PAGE_FILE_UNCONFIRMED,
+            };
+            let cause = app_causes::make(definition);
+            Some(
+                if let Some(name) = entry.file_name().and_then(|name| name.to_str()) {
+                    let with_name = cause.clone().with_value("file", Value::name(name));
+                    if with_name.check().is_ok() {
+                        with_name
+                    } else {
+                        cause
+                    }
+                } else {
+                    cause
+                },
+            )
+        }
+        page::CollectRefusal::EntryTooLarge { limit, .. } => Some(
+            app_causes::make(app_causes::PAGE_TOO_BIG).with_value("limit", Value::size(*limit)),
+        ),
+        page::CollectRefusal::EntryNotHtml { .. } | page::CollectRefusal::Storage(_) => None,
+    };
+    let error = error.into_error();
+    refusal(
+        page::COLLECT_OPERATION,
+        if let Some(cause) = cause {
+            app_causes::with_error(error, cause)
+        } else {
+            error
+        },
     )
 }
 
@@ -260,7 +304,7 @@ impl PageSource for SessionReader<'_> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(unless_late(deadline, ReadFailure::Missing))
             }
-            Err(_) => return Err(unless_late(deadline, ReadFailure::Denied)),
+            Err(_) => return Err(unless_late(deadline, ReadFailure::DeniedUnconfirmed)),
         };
         // The spelled-path floor check above cannot see where a re-pointed
         // symlink now leads; this one guards the open itself.
@@ -286,10 +330,10 @@ impl PageSource for SessionReader<'_> {
                 Ok(file) => file,
                 Err(ReadExactRefusal::NotFound) => return Ok(Err(ReadFailure::Missing)),
                 Err(ReadExactRefusal::AccessDenied) => return Ok(Err(ReadFailure::Denied)),
-                Err(_) => return Ok(Err(ReadFailure::Missing)),
+                Err(_) => return Ok(Err(ReadFailure::MissingUnconfirmed)),
             };
             let Ok(metadata) = file.metadata() else {
-                return Ok(Err(ReadFailure::Missing));
+                return Ok(Err(ReadFailure::MissingUnconfirmed));
             };
             if crate::db::file_identity::is_live_sqlite_handle(&metadata) {
                 return Ok(Err(ReadFailure::Denied));
@@ -299,7 +343,7 @@ impl PageSource for SessionReader<'_> {
             }
             // Where the handle really is, judged below on the caller's thread.
             let Ok(opened) = file_read_exact::opened_location_as(&file, &resolved) else {
-                return Ok(Err(ReadFailure::Denied));
+                return Ok(Err(ReadFailure::DeniedUnconfirmed));
             };
             let opened = crate::path_identity::normalize_path(&opened);
             Ok(Ok::<Opened, ReadFailure>((file, metadata, opened)))
@@ -329,7 +373,7 @@ impl PageSource for SessionReader<'_> {
                 .take(limit + 1)
                 .read_to_end(&mut bytes)
                 .map(|_| bytes)
-                .map_err(|_| ReadFailure::Missing))
+                .map_err(|_| ReadFailure::MissingUnconfirmed))
         })
         .map_err(|_| ReadFailure::Deadline)??;
         if bytes.len() as u64 > limit {
@@ -427,12 +471,11 @@ pub(super) fn collect_with_hooks(call: CollectCall, hooks: ReadHooks<'_>) -> Res
         );
     };
     if !crate::tool_gate::catalog_keeps("read", &identity.disabled_tools) {
-        return refusal(
-            OP,
+        return collect_refusal(
             page::CollectRefusal::EntryUnreadable {
-                reason: "read_disabled",
-            }
-            .into_error(),
+                reason: EntryReadRefusal::Disabled,
+            },
+            &entry_spelling,
         );
     }
     let entry = crate::path_identity::lexical_normalize(&if entry_spelling.is_absolute() {
@@ -510,11 +553,13 @@ pub(super) fn collect_with_hooks(call: CollectCall, hooks: ReadHooks<'_>) -> Res
                 response.data["message"].as_str().unwrap_or_default(),
             ),
         ),
-        Err(_) => refusal(
-            OP,
-            page::CollectRefusal::EntryUnreadable { reason: "denied" }.into_error(),
+        Err(_) => collect_refusal(
+            page::CollectRefusal::EntryUnreadable {
+                reason: EntryReadRefusal::DeniedUnconfirmed,
+            },
+            &entry,
         ),
-        Ok(Err(error)) => refusal(OP, error.into_error()),
+        Ok(Err(error)) => collect_refusal(error, &entry),
         Ok(Ok(collected)) => {
             let (snapshot, expires_at_ms) = builder.commit();
             Response::success(response_id(OP), collected.reply(&snapshot, expires_at_ms))

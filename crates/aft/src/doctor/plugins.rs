@@ -1,6 +1,6 @@
 //! Read host registrations and npm manifests without running either host.
 
-use super::{finding, home_path, Finding, Severity};
+use super::{causes, finding, home_path, Finding, Severity};
 use aft_base::{
     bounded_io::open_content_file, jsonc::strip_jsonc, subc_config::read_bounded_config,
 };
@@ -45,6 +45,7 @@ fn check_at(
             Severity::Warning,
             format!("AFT's plugin in {host} is older than CortexKit's AFT and can no longer edit files or run commands. Update it: npx @cortexkit/aft@latest doctor --fix"),
             Vec::new(),
+            causes::make(causes::PLUGIN_NEEDS_UPDATE).with_value("plugin", cortexkit_causes::Value::thing(if id == "opencode" { OPENCODE } else { PI })),
         )
     })
 }

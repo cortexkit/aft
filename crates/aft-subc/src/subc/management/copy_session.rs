@@ -11,6 +11,8 @@ use super::super::{
 use crate::agent_data::copy_session::{copy, Error};
 use crate::agent_data::native::NativeStores;
 use crate::agent_data::transport::EntorhinalRegistry;
+use crate::subc::app_causes;
+use cortexkit_causes::{Cause, Started};
 
 fn handle(
     principal: Option<&Principal>,
@@ -46,32 +48,79 @@ fn handle(
 }
 
 fn refusal(error: Error) -> ErrorBody {
+    let before_copy = |body, definition| {
+        app_causes::with_error(body, app_causes::make(definition).with_started(Started::NO))
+    };
     let body = match error {
         Error::Invalid(message) => ErrorBody::new("invalid_params", message),
         Error::Conflict => ErrorBody::new(
             "request_key_conflict",
             "This request key was used for a different copy.",
         ),
-        Error::Busy => ErrorBody::new("busy", "Session history is busy; retry the copy."),
-        Error::AgentBoundary => ErrorBody::new(
-            "agent_boundary",
-            "Cannot copy history across agent namespaces.",
+        Error::Busy => before_copy(
+            ErrorBody::new("busy", "Session history is busy; retry the copy."),
+            app_causes::CHAT_BUSY,
         ),
-        Error::TargetNotEmpty => ErrorBody::new(
-            "target_not_empty",
-            "The target session already has history.",
+        Error::AgentBoundary => before_copy(
+            ErrorBody::new(
+                "agent_boundary",
+                "Cannot copy history across agent namespaces.",
+            ),
+            app_causes::UNDO_HISTORY_OF_ANOTHER_FONSO,
+        ),
+        Error::TargetNotEmpty => before_copy(
+            ErrorBody::new(
+                "target_not_empty",
+                "The target session already has history.",
+            ),
+            app_causes::UNDO_HISTORY_EXISTS,
         ),
         Error::Unavailable(detail) => {
-            let body = ErrorBody::new("unavailable", "Session history could not be copied.");
-            crate::slog_warn!(
-                "agent_data.copy_session: {}: {}: {detail}",
-                body.code,
-                body.message
-            );
-            return body;
+            return unavailable(
+                detail,
+                app_causes::make(app_causes::UNDO_HISTORY_UNCONFIRMED)
+                    .with_started(Started::UNKNOWN),
+            )
+        }
+        Error::UnavailableBeforeCopy(detail) => {
+            return unavailable(
+                detail,
+                app_causes::make(app_causes::UNDO_HISTORY_UNCONFIRMED).with_started(Started::NO),
+            )
+        }
+        Error::Database(error) => {
+            return unavailable(
+                &error,
+                cortexkit_store::sqlite_error_cause(&error, "aft").with_started(Started::NO),
+            )
+        }
+        Error::DatabaseLock(detail) => {
+            return unavailable(
+                &detail,
+                cortexkit_store::StoreError::Backend(detail.clone())
+                    .cause("aft")
+                    .with_started(Started::NO),
+            )
+        }
+        Error::SessionOwnedByAnotherAgent(detail) => {
+            return unavailable(
+                detail,
+                app_causes::make(app_causes::UNDO_HISTORY_OF_ANOTHER_FONSO)
+                    .with_started(Started::NO),
+            )
         }
     };
     log_refusal(body)
+}
+
+fn unavailable(detail: impl std::fmt::Display, cause: Cause) -> ErrorBody {
+    let body = ErrorBody::new("unavailable", "Session history could not be copied.");
+    crate::slog_warn!(
+        "agent_data.copy_session: {}: {}: {detail}",
+        body.code,
+        body.message
+    );
+    app_causes::with_error(body, cause)
 }
 
 fn log_refusal(body: ErrorBody) -> ErrorBody {
@@ -132,9 +181,9 @@ pub(in crate::subc) fn spawn(
         let _guard = guard;
         let result = tokio::task::spawn_blocking(move || {
             handle(principal.as_ref(), body, || {
-                let connection = app
-                    .subc_connection_file()
-                    .ok_or_else(|| Error::Unavailable("missing daemon connection".into()))?;
+                let connection = app.subc_connection_file().ok_or_else(|| {
+                    Error::UnavailableBeforeCopy("missing daemon connection".into())
+                })?;
                 Ok(NativeStores {
                     storage_root,
                     registry: Arc::new(EntorhinalRegistry::for_aft(connection)),

@@ -54,6 +54,7 @@ pub(super) struct OwnView {
 pub(super) struct FileNotice {
     pub(super) detail: String,
     pub(super) reason: Reason,
+    pub(super) skipped: Option<cortexkit_causes::Value>,
 }
 
 impl FileNotice {
@@ -61,6 +62,7 @@ impl FileNotice {
         Self {
             detail: detail.into(),
             reason: Reason::SettingsFileUnread,
+            skipped: None,
         }
     }
 }
@@ -153,17 +155,40 @@ fn own_view(schema: &Schema, path: &Path) -> OwnView {
         );
     };
     let (view, left_out) = accepted_part(schema, value);
+    let whole_file = left_out.iter().any(|entry| entry == "/");
     OwnView {
         view,
         notice: FileNotice {
             detail: notice(&left_out),
-            reason: if left_out.iter().any(|entry| entry == "/") {
+            reason: if whole_file {
                 Reason::SettingsFileUnread
             } else {
                 Reason::SettingsEntriesSkipped
             },
+            skipped: (!whole_file).then(|| skipped_names(&left_out)),
         },
     }
+}
+
+fn skipped_names(left_out: &[String]) -> cortexkit_causes::Value {
+    let names = left_out
+        .iter()
+        .filter_map(|pointer| {
+            let name = pointer.trim_start_matches('/').replace('/', ".");
+            // A refused key may be arbitrary text. Relaying only dotted identifiers
+            // keeps escaped paths, control characters and long strings out of health.
+            (!name.is_empty()
+                && name.len() <= 128
+                && name.split('.').all(|segment| {
+                    !segment.is_empty()
+                        && segment
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                }))
+            .then_some(name)
+        })
+        .take(cortexkit_causes::MAX_NAMES);
+    cortexkit_causes::Value::names(names, left_out.len() as u64)
 }
 
 fn notice(left_out: &[String]) -> String {

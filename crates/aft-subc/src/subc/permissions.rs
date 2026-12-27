@@ -21,6 +21,7 @@
 //! for a single file. A `programs` row records one sandbox escape approval and
 //! lasts until revoked, even when its holder ends. `scope_label` is the
 //! sentence the page shows as given.
+use super::app_causes;
 use super::{
     management_wait,
     readiness::{ConfirmError, DaemonControl},
@@ -33,6 +34,7 @@ use crate::db::access_grants::ScopeKey;
 use crate::db::{program_grants, remote_grant_rows};
 use crate::executor::Executor;
 use crate::late_result_bus::grant_revokes::{self, Outcome};
+use cortexkit_causes::{Causes, Started};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -435,13 +437,13 @@ pub fn list(
     agent_id: Option<&str>,
     homes: &[PathBuf],
 ) -> Result<Value, ErrorBody> {
-    let rows = crate::db::access_grant_rows::live_rows(conn).map_err(unavailable)?;
+    let rows = crate::db::access_grant_rows::live_rows(conn).map_err(read_failure)?;
     let mut grants: Vec<Value> = rows
         .iter()
         .filter(|row| agent_id.is_none_or(|agent| row.holder.agent_id() == Some(agent)))
         .map(|row| row_json(row, homes))
         .collect();
-    for row in remote_grant_rows::list(conn, agent_id).map_err(unavailable)? {
+    for row in remote_grant_rows::list(conn, agent_id).map_err(read_failure)? {
         grants.push(json!({
             "id": row.id,
             "holder": { "kind": "agent", "agent_id": row.caller_id },
@@ -458,7 +460,7 @@ pub fn list(
     if agent_id.is_none() {
         grants.extend(
             program_grants::list(conn, None)
-                .map_err(unavailable)?
+                .map_err(read_failure)?
                 .into_iter()
                 .map(program_row_json),
         );
@@ -471,6 +473,32 @@ pub(super) fn unavailable(error: impl std::fmt::Display) -> ErrorBody {
         "grants_unavailable",
         format!("saved grants unavailable: {error}"),
     )
+}
+
+fn database_unavailable(detail: &str, started: Option<&str>) -> ErrorBody {
+    let mut cause = cortexkit_store::StoreError::Backend(detail.into()).cause(MODULE_ID);
+    if let Some(started) = started {
+        cause = cause.with_started(started);
+    }
+    app_causes::with_error(unavailable(detail), cause)
+}
+
+fn read_failure(error: rusqlite::Error) -> ErrorBody {
+    let cause = cortexkit_store::sqlite_error_cause(&error, MODULE_ID);
+    app_causes::with_error(unavailable(error), cause)
+}
+
+fn before_revoke_failure(error: rusqlite::Error) -> ErrorBody {
+    let cause = cortexkit_store::sqlite_error_cause(&error, MODULE_ID).with_started(Started::NO);
+    app_causes::with_error(unavailable(error), cause)
+}
+
+fn revoke_failure(error: rusqlite::Error) -> ErrorBody {
+    // The failed database call may have reached DELETE or COMMIT. It does not
+    // tell us whether the grant is still there.
+    let cause =
+        cortexkit_store::sqlite_error_cause(&error, MODULE_ID).with_started(Started::UNKNOWN);
+    app_causes::with_error(unavailable(error), cause)
 }
 
 fn confirmation_unavailable() -> ErrorBody {
@@ -498,18 +526,20 @@ fn confirm_refusal(error: ConfirmError) -> ErrorBody {
 fn confirmation_summary(db: Option<&GrantDb>, id: &str) -> Result<Option<String>, ErrorBody> {
     // Take only the path out of the database; a prompt can wait minutes for a person.
     let path = {
-        let db = db.ok_or_else(|| unavailable("aft.db is not open"))?;
+        let db = db.ok_or_else(|| database_unavailable("aft.db is not open", Some(Started::NO)))?;
         let conn = db
             .lock()
-            .map_err(|_| unavailable("grant database lock poisoned"))?;
+            .map_err(|_| database_unavailable("grant database lock poisoned", Some(Started::NO)))?;
         // The desktop confirmation names an agent's folder. Project program
         // grants are revoked through Cingulate, which confirms on its own route.
-        if program_grants::exists(&conn, id).map_err(unavailable)? {
+        if program_grants::exists(&conn, id).map_err(before_revoke_failure)? {
             return Err(confirmation_unavailable());
         }
-        match remote_grant_rows::folder(&conn, id).map_err(unavailable)? {
+        match remote_grant_rows::folder(&conn, id).map_err(before_revoke_failure)? {
             Some(folder) => Some(PathBuf::from(folder)),
-            None => crate::db::access_grant_rows::live_path(&conn, id).map_err(unavailable)?,
+            None => {
+                crate::db::access_grant_rows::live_path(&conn, id).map_err(before_revoke_failure)?
+            }
         }
     };
     Ok(path.map(|path| {
@@ -531,7 +561,8 @@ pub(super) fn revoked(stopped: usize) -> Value {
 }
 
 pub(super) fn not_found() -> Value {
-    json!({"outcome": "not_found"})
+    let cause = app_causes::make(app_causes::PERMISSION_GONE).with_started(Started::NO);
+    Causes::from(cause).add_to_object(Some(json!({"outcome": "not_found"})))
 }
 
 /// Stop the running commands whose sandbox was built with the revoked grant
@@ -631,11 +662,12 @@ pub fn answer(
     request: &Request,
     stop: impl FnOnce(RevokedGrant<'_>) -> usize,
 ) -> Result<Value, ErrorBody> {
-    let db = db.ok_or_else(|| unavailable("aft.db is not open"))?;
+    let started = (request.operation() == REVOKE_OPERATION).then_some(Started::NO);
+    let db = db.ok_or_else(|| database_unavailable("aft.db is not open", started))?;
     if request.operation() == LIST_OPERATION {
         let conn = db
             .lock()
-            .map_err(|_| unavailable("grant database lock poisoned"))?;
+            .map_err(|_| database_unavailable("grant database lock poisoned", started))?;
         return list(&conn, request.agent_id(), &home_folders());
     }
     let (outcome, stopped) = apply_revoke(db, request.grant_id(), None, stop)?;
@@ -654,13 +686,13 @@ pub fn apply_revoke(
 ) -> Result<(Outcome, usize), ErrorBody> {
     let conn = db
         .lock()
-        .map_err(|_| unavailable("grant database lock poisoned"))?;
-    match program_grants::revoke_through(&conn, id, requested_at_ms).map_err(unavailable)? {
+        .map_err(|_| database_unavailable("grant database lock poisoned", Some(Started::NO)))?;
+    match program_grants::revoke_through(&conn, id, requested_at_ms).map_err(revoke_failure)? {
         Revoke::Revoked(()) => return Ok((Outcome::Revoked, 0)),
         Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
         Revoke::NotFound => {}
     }
-    match remote_grant_rows::revoke_through(&conn, id, requested_at_ms).map_err(unavailable)? {
+    match remote_grant_rows::revoke_through(&conn, id, requested_at_ms).map_err(revoke_failure)? {
         Revoke::Revoked(()) => {
             drop(conn);
             return Ok((Outcome::Revoked, stop(RevokedGrant::Remote(id))));
@@ -668,8 +700,8 @@ pub fn apply_revoke(
         Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
         Revoke::NotFound => {}
     }
-    let revoked =
-        access_grant_rows::revoke_live_through(&conn, id, requested_at_ms).map_err(unavailable)?;
+    let revoked = access_grant_rows::revoke_live_through(&conn, id, requested_at_ms)
+        .map_err(revoke_failure)?;
     drop(conn);
     Ok(match revoked {
         Revoke::NotFound => (Outcome::NotFound, 0),

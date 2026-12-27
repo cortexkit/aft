@@ -548,6 +548,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         shutil.copy(self.script, self.workdir / "scripts")
         (self.workdir / "docs/module").mkdir(parents=True)
         shutil.copy(self.root / "docs/module/aft.md", self.workdir / "docs/module")
+        shutil.copy(self.root / "causes-aft.json", self.workdir)
         def assemble_for(event: str, ref: str) -> subprocess.CompletedProcess:
             return subprocess.run(
                 ["bash", "-e", "-c", steps[assemble]["run"]],
@@ -561,7 +562,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         # publishes these files promises a version, so its run compares the two.
         for event, ref in (("workflow_dispatch", "main"), ("schedule", "main")):
             with self.subTest(event=event):
-                for name in ("release-manifest.json", "module-aft.md", "module-aft.md.sha256"):
+                for name in ("release-manifest.json", "module-aft.md", "module-aft.md.sha256", "causes-aft.json", "causes-aft.json.sha256"):
                     (self.output / name).unlink(missing_ok=True)
                 result = assemble_for(event, ref)
                 self.assertEqual(result.returncode, 0, result)
@@ -606,6 +607,10 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         self.assertEqual(manifest["stores"], {"aft.db": 41})
         self.assertEqual(manifest["formats"], {"backup_meta": 6, "bash_task": 7})
         self.check_page()
+        causes = (self.root / "causes-aft.json").read_bytes()
+        self.assertEqual((self.output / "causes-aft.json").read_bytes(), causes)
+        digest = hashlib.sha256(causes).hexdigest()
+        self.assertEqual((self.output / "causes-aft.json.sha256").read_text(), f"{digest}  causes-aft.json\n")
 
     def check_page(self) -> None:
         source = (self.root / "docs/module/aft.md").read_text(encoding="utf-8").splitlines()
@@ -669,6 +674,8 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             "release-assets/ck-aft-*",
             "release-assets/module-aft.md",
             "release-assets/module-aft.md.sha256",
+            "release-assets/causes-aft.json",
+            "release-assets/causes-aft.json.sha256",
             "release-assets/release-manifest.json",
             "release-assets/THIRD-PARTY-NOTICES-*.md",
         ])
@@ -698,12 +705,13 @@ class InstallerReleaseAssetTests(unittest.TestCase):
                     self.assertNotIn(self.NOTICE_ACTION, text)
 
     def write_program(self, path: Path, stores: object) -> None:
-        """A stand-in for the shipped program that answers only the two flags the release asks."""
+        """A stand-in for the shipped program that answers only the flags the release asks."""
         formats = json.dumps({"formats_schema": 1, "stores": stores})
         path.write_text(
             "#!/bin/sh\ncase \"$1\" in\n"
             "  --version) echo 'aft 99.8.7-rc.1' ;;\n"
             f"  --formats) echo '{formats}' ;;\n"
+            f'  --causes) cat "{self.root / "causes-aft.json"}" ;;\n'
             "  *) exit 2 ;;\nesac\n"
         )
         path.chmod(0o755)
