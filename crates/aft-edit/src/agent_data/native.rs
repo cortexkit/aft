@@ -21,6 +21,23 @@ pub struct NativeStores {
     pub database: Option<Arc<crate::db::DbMutex>>,
 }
 
+#[derive(Debug)]
+pub(super) enum ResolveError {
+    Database(rusqlite::Error),
+    Lock(String),
+    OtherAgent,
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => std::fmt::Display::fmt(error, f),
+            Self::Lock(text) => f.write_str(text),
+            Self::OtherAgent => f.write_str("native session belongs to another agent"),
+        }
+    }
+}
+
 impl NativeStores {
     pub(super) fn lock_native_sessions(
         &self,
@@ -55,35 +72,37 @@ impl NativeStores {
         ),
         String,
     > {
-        let ns = self.resolve(session)?;
+        let ns = self.resolve(session).map_err(|error| error.to_string())?;
         let agent = (ns.segment == AGENT_SEGMENT)
             .then(|| AgentHistory::for_alias(&self.storage_root, &ns.session, exclusive))
             .transpose()?;
         let native = self.lock_native_sessions(&[session])?;
-        if self.resolve(session)? != ns {
+        if self.resolve(session).map_err(|error| error.to_string())? != ns {
             return Err("history namespace changed; retry".into());
         }
         Ok((ns, agent, native))
     }
 
-    pub(super) fn resolve(&self, session: &ResolvedSession) -> Result<Namespace, String> {
+    pub(super) fn resolve(&self, session: &ResolvedSession) -> Result<Namespace, ResolveError> {
         let native = Namespace::native(&session.storage_harness, &session.session);
         let Some(agent) = session.agent_id.as_deref().filter(|id| !id.is_empty()) else {
             return self.resolve_native(native);
         };
         namespace::attested(self.bound_agent(&native)?.as_deref(), agent)
-            .ok_or_else(|| "native session belongs to another agent".into())
+            .ok_or(ResolveError::OtherAgent)
     }
 
-    fn bound_agent(&self, native: &Namespace) -> Result<Option<String>, String> {
+    fn bound_agent(&self, native: &Namespace) -> Result<Option<String>, ResolveError> {
         let Some(db) = &self.database else {
             return Ok(None);
         };
-        let conn = db.lock().map_err(|error| error.to_string())?;
-        namespace::bound_agent(&conn, native)
+        let conn = db
+            .lock()
+            .map_err(|error| ResolveError::Lock(error.to_string()))?;
+        namespace::bound_agent(&conn, native).map_err(ResolveError::Database)
     }
 
-    pub(super) fn resolve_native(&self, native: Namespace) -> Result<Namespace, String> {
+    pub(super) fn resolve_native(&self, native: Namespace) -> Result<Namespace, ResolveError> {
         Ok(self
             .bound_agent(&native)?
             .map_or(native, |agent| Namespace::agent(&agent)))

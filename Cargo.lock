@@ -752,6 +752,7 @@ dependencies = [
  "cortexkit-role-llm-runner",
  "cortexkit-role-tool-display",
  "cortexkit-role-tool-provider",
+ "cortexkit-store",
  "cortexkit-test-support",
  "crossbeam-channel",
  "filetime",
@@ -2365,6 +2366,19 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "cortexkit-store"
+version = "0.5.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3250d9eaa39d93adfbc25d9068c123ffbc550d7a4c2941d85943cc137f5ee15"
+dependencies = [
+ "cortexkit-causes",
+ "cortexkit-lease",
+ "cortexkit-store-types",
+ "rusqlite",
+ "serde_json",
 ]
 
 [[package]]

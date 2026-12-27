@@ -201,7 +201,7 @@ fn health_summary_checks_every_reason_against_the_catalog_and_prioritizes_the_wi
         MeaningNeedsEngine,
         PreparingIndexes,
     ];
-    let list = super::super::causes::cause_list();
+    let list = super::super::causes::HEALTH_CAUSES.to_list();
     let values = ReasonValues {
         projects: 2,
         free: 4096,

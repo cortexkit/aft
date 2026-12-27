@@ -4,7 +4,9 @@ use cortexkit_causes::{
 };
 
 pub fn cause_list() -> CauseList {
-    HEALTH_CAUSES.to_list()
+    HEALTH_CAUSES
+        .to_list()
+        .with_causes(super::super::app_causes::DEFINITIONS.iter().map(Into::into))
 }
 
 pub fn low_disk_space(free: u64) -> Cause {
@@ -43,7 +45,7 @@ pub(super) fn definition(reason: super::summary::Reason) -> Definition {
     }
 }
 
-const HEALTH_CAUSES: StaticCauseList = StaticCauseList::new(
+pub(super) const HEALTH_CAUSES: StaticCauseList = StaticCauseList::new(
     "aft",
     &[
         DISK_FULL,

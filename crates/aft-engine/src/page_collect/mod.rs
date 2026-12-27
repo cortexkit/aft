@@ -383,13 +383,37 @@ pub(crate) fn sniff_html(bytes: &[u8]) -> bool {
 #[doc(hidden)]
 pub enum ReadFailure {
     Denied,
+    DeniedUnconfirmed,
     Missing,
+    MissingUnconfirmed,
     /// Larger than the limit the read was given; `size` is at least the
     /// file's size as far as it was seen (its length, or the bytes read).
     TooLarge {
         size: u64,
     },
     Deadline,
+}
+
+/// A read refusal can keep its old wire reason even when I/O did not prove why it failed.
+#[derive(Clone, Copy, Debug)]
+pub enum EntryReadRefusal {
+    Denied,
+    DeniedUnconfirmed,
+    Missing,
+    MissingUnconfirmed,
+    Deadline,
+    Disabled,
+}
+
+impl EntryReadRefusal {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Denied | Self::DeniedUnconfirmed => "denied",
+            Self::Missing | Self::MissingUnconfirmed => "missing",
+            Self::Deadline => "deadline",
+            Self::Disabled => "read_disabled",
+        }
+    }
 }
 
 /// Reads files for a collection. The session-policy implementation checks
@@ -407,10 +431,9 @@ pub trait PageSource {
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum CollectRefusal {
-    /// The page is missing or the policy denies it. `reason` is `missing`
-    /// or `denied`; nothing about a denied file's contents is reported.
+    /// The page could not be opened; no contents are reported.
     EntryUnreadable {
-        reason: &'static str,
+        reason: EntryReadRefusal,
     },
     EntryTooLarge {
         size: u64,
@@ -441,7 +464,10 @@ impl CollectRefusal {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::EntryUnreadable { reason } => {
-                format!("the page cannot be read under this session's read policy ({reason})")
+                format!(
+                    "the page cannot be read under this session's read policy ({})",
+                    reason.reason()
+                )
             }
             Self::EntryTooLarge { size, limit } => {
                 format!("the page is {size} bytes, over the {limit}-byte limit")
@@ -453,7 +479,7 @@ impl CollectRefusal {
 
     pub(crate) fn detail(&self) -> Value {
         match self {
-            Self::EntryUnreadable { reason } => json!({ "reason": reason }),
+            Self::EntryUnreadable { reason } => json!({ "reason": reason.reason() }),
             Self::EntryTooLarge { size, limit } => json!({ "size": size, "limit": limit }),
             Self::EntryNotHtml { reason } => json!({ "reason": reason }),
             Self::Storage(_) => json!({}),
@@ -664,13 +690,29 @@ pub fn collect(
     let html = match source.read(entry, entry_limit, entry_deadline) {
         Ok(bytes) => bytes,
         Err(ReadFailure::Denied) => {
-            return Err(CollectRefusal::EntryUnreadable { reason: "denied" })
+            return Err(CollectRefusal::EntryUnreadable {
+                reason: EntryReadRefusal::Denied,
+            })
+        }
+        Err(ReadFailure::DeniedUnconfirmed) => {
+            return Err(CollectRefusal::EntryUnreadable {
+                reason: EntryReadRefusal::DeniedUnconfirmed,
+            })
         }
         Err(ReadFailure::Missing) => {
-            return Err(CollectRefusal::EntryUnreadable { reason: "missing" })
+            return Err(CollectRefusal::EntryUnreadable {
+                reason: EntryReadRefusal::Missing,
+            })
+        }
+        Err(ReadFailure::MissingUnconfirmed) => {
+            return Err(CollectRefusal::EntryUnreadable {
+                reason: EntryReadRefusal::MissingUnconfirmed,
+            })
         }
         Err(ReadFailure::Deadline) => {
-            return Err(CollectRefusal::EntryUnreadable { reason: "deadline" })
+            return Err(CollectRefusal::EntryUnreadable {
+                reason: EntryReadRefusal::Deadline,
+            })
         }
         Err(ReadFailure::TooLarge { size }) => {
             return Err(CollectRefusal::EntryTooLarge {
@@ -812,8 +854,8 @@ pub fn collect(
             Ok(bytes) => bytes,
             Err(failure) => {
                 let reason = match failure {
-                    ReadFailure::Denied => OmitReason::Denied,
-                    ReadFailure::Missing => OmitReason::Missing,
+                    ReadFailure::Denied | ReadFailure::DeniedUnconfirmed => OmitReason::Denied,
+                    ReadFailure::Missing | ReadFailure::MissingUnconfirmed => OmitReason::Missing,
                     ReadFailure::Deadline => OmitReason::Deadline,
                     ReadFailure::TooLarge { size } if size > limits.max_file_bytes => {
                         OmitReason::OverFileLimit

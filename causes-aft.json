@@ -8,6 +8,16 @@
       "about": "The call graph has not been ready for over an hour. Function lookups can be incomplete."
     },
     {
+      "code": "chat_busy",
+      "group": "wait",
+      "about": "Session history is busy; retry the copy."
+    },
+    {
+      "code": "command_lookup_unconfirmed",
+      "group": "defect",
+      "about": "Code Tools could not find a live command to stop. Check the command’s state."
+    },
+    {
       "code": "command_message_check",
       "group": "wait",
       "about": "Code Tools is checking for a missed command message. No action is needed."
@@ -18,9 +28,19 @@
       "about": "A command message may have been missed. Check the command’s output directly."
     },
     {
+      "code": "command_record_gone",
+      "group": "not_found",
+      "about": "The command is not listed here. Refresh the list of commands."
+    },
+    {
       "code": "command_results_delayed",
       "group": "connection",
       "about": "Some background command results cannot be delivered yet. Code Tools keeps trying."
+    },
+    {
+      "code": "command_stop_unconfirmed",
+      "group": "defect",
+      "about": "Code Tools could not confirm that the command stopped. Check its state before trying again."
     },
     {
       "code": "data_folder_unusable",
@@ -113,6 +133,58 @@
       ]
     },
     {
+      "code": "page_file_closed",
+      "group": "permission",
+      "about": "The read rules did not allow Code Tools to open this page file.",
+      "values": [
+        {
+          "name": "file",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "page_file_missing",
+      "group": "not_found",
+      "about": "The page file was not found. Check that the selected file exists.",
+      "values": [
+        {
+          "name": "file",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "page_file_unconfirmed",
+      "group": "other",
+      "about": "Code Tools could not find out why it could not read this page file. Check that the file is available.",
+      "values": [
+        {
+          "name": "file",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "page_too_big",
+      "group": "limit",
+      "about": "The page file exceeds the read limit. Choose a smaller page.",
+      "values": [
+        {
+          "name": "limit",
+          "type": "size"
+        }
+      ]
+    },
+    {
+      "code": "permission_gone",
+      "group": "not_found",
+      "about": "This saved permission is no longer listed. Refresh the list of permissions."
+    },
+    {
       "code": "saved_folder_moved",
       "group": "not_found",
       "about": "A saved folder now points elsewhere, so its index is no longer updated."
@@ -164,6 +236,11 @@
       "about": "Code Tools is starting and its tools are not ready."
     },
     {
+      "code": "stop_not_allowed_here",
+      "group": "permission",
+      "about": "This route can show commands but cannot stop them. Use a route that can stop commands."
+    },
+    {
       "code": "text_index_late",
       "group": "defect",
       "about": "The text index has not been ready for over an hour. Searches can be slower or find less."
@@ -177,6 +254,21 @@
       "code": "tools_not_ready",
       "group": "defect",
       "about": "Code Tools could not get its tools ready. Restart CortexKit and run its doctor if the problem persists."
+    },
+    {
+      "code": "undo_history_exists",
+      "group": "input",
+      "about": "The target session already has history. Choose a session without undo history."
+    },
+    {
+      "code": "undo_history_of_another_fonso",
+      "group": "permission",
+      "about": "The undo history cannot be copied across Fonso boundaries."
+    },
+    {
+      "code": "undo_history_unconfirmed",
+      "group": "defect",
+      "about": "Session history could not be copied. Check the destination before trying again."
     }
   ]
 }

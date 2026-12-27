@@ -155,12 +155,12 @@ async fn assert_person_stop(identity: ManagementIdentity) {
     assert!(row.revision > initial.revision);
     assert_eq!(service.state.read().await.rows[&task_id], row);
     assert_eq!(
-        service.stop_task(task_id).await,
+        service.stop_task(task_id).await.0,
         StopReply::AlreadyFinished { row }
     );
     let absent = "bash-0123456789abcdef".to_owned();
     assert_eq!(
-        service.stop_task(absent.clone()).await,
+        service.stop_task(absent.clone()).await.0,
         StopReply::NotFound { task_id: absent }
     );
 }
@@ -1811,11 +1811,19 @@ async fn shells_v1_real_routes_cover_stop_refusals_unknown_agent_watch_cancel_an
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(body["result"]["result"], "not_found");
         assert_eq!(body["result"]["task_id"], task_id);
+        assert_eq!(
+            body["result"]["causes"],
+            json!([{"code":"command_record_gone","group":"not_found","started":"no"}])
+        );
     }
     let read_only = request(&mut daemon, 42, 8, stop.clone()).await;
     assert_eq!(read_only.header.ty, FrameType::Error);
     let body: Value = serde_json::from_slice(&read_only.body).unwrap();
     assert_eq!(body["code"], "shells_read_only");
+    assert_eq!(
+        body["detail"]["causes"],
+        json!([{"code":"stop_not_allowed_here","group":"permission","started":"no"}])
+    );
     assert_eq!(
         body["message"],
         "this operator route can view but not stop shells"
@@ -1990,6 +1998,10 @@ async fn shells_v1_real_routes_cover_stop_refusals_unknown_agent_watch_cancel_an
         assert_eq!(output.header.ty, FrameType::Error);
         let body: Value = serde_json::from_slice(&output.body).unwrap();
         assert_eq!(body["code"], "shell_not_found");
+        assert_eq!(
+            body["detail"]["causes"],
+            json!([{"code":"command_record_gone","group":"not_found"}])
+        );
         assert_eq!(body["message"], "shell is not listed");
     }
     let app_list = request(
