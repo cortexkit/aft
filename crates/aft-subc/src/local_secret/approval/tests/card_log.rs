@@ -330,10 +330,14 @@ fn each_failed_read_of_a_card_is_logged_with_its_own_reason() {
             "secret_card_unreadable",
         ),
         (
-            vec![Err(ConsentError::Unavailable("fake-password".into()))],
-            "The approval card closed before an answer (AFT stopped or lost its connection); run the command again.",
-            "route_closed",
-            "secret_card_lost",
+            // Only the second read ends the wait: the card outlives a lost one.
+            vec![
+                Err(ConsentError::Unavailable("fake-password".into())),
+                Err(refused()),
+            ],
+            not_shown,
+            "card_unreadable",
+            "secret_card_unreadable",
         ),
         (
             vec![Err(ConsentError::ScopeGone("fake-password".into()))],
