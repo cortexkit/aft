@@ -47,9 +47,7 @@ impl Replay {
             }
             Err(error) => {
                 static WARNED: Once = Once::new();
-                WARNED.call_once(|| {
-                    crate::slog_warn!("project trust recovery journal is unreadable")
-                });
+                WARNED.call_once(|| tracing::warn!("project trust recovery journal is unreadable"));
                 Err(error)
             }
         }
