@@ -2546,6 +2546,40 @@ fn runner_notices_are_offered_again_after_every_account_refusal() {
     }
 }
 
+/// A message that waits for a free account is still the runner's to deliver:
+/// AFT keeps asking about the same send and never sends the words again.
+#[test]
+fn runner_notices_wait_with_the_runner_for_a_free_account() {
+    let samples = Path::new(crate::test_support::manifest_dir())
+        .join("../aft/tests/fixtures/llm-runner/broca-account-wait-v1");
+    // The recordings hold the bare answers, without the reply's envelope.
+    let read = |name: &str| {
+        let answer = std::fs::read(samples.join(format!("{name}.json"))).unwrap();
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        serde_json::to_vec(&json!({ "result": answer })).unwrap()
+    };
+    for name in [
+        "01-pending",
+        "02-repeat",
+        "03-status-before",
+        "05-reopened",
+        "06-due-before-drain",
+    ] {
+        let decoded = decode_send_reply_with_ack(&read(name), true);
+        assert!(
+            matches!(decoded, (Outcome::Pending, None)),
+            "{name}: {decoded:?}"
+        );
+    }
+    for name in ["07-finished", "09-finished-reopened"] {
+        let decoded = decode_send_reply_with_ack(&read(name), true);
+        assert!(
+            matches!(decoded, (Outcome::Accepted, Some(SendAck::Delivered))),
+            "{name}: {decoded:?}"
+        );
+    }
+}
+
 #[test]
 fn runner_notices_not_delivered_reminder_drops_once_without_resend() {
     let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
