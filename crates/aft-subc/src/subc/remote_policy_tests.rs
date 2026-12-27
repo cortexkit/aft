@@ -1475,7 +1475,7 @@ fn catalog_before_runon_diagnostics(
         );
     let config = ctx.config();
     let mut head = tool_provider::HeadSettings::from_config(&crate::config::Config::default());
-    head.saved_outputs = route.saved_output_route().is_some();
+    head.saved_outputs = route.catalog_marks_saved_outputs();
     tool_provider::catalog_for_route_with_override(
         request,
         preset,
