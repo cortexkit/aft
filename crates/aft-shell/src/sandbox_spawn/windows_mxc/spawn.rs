@@ -130,10 +130,20 @@ fn launch(
         );
         if let Some(client) = ssh_client {
             ssh_folder = client.bash_path_entry();
+            if let Some((_, path)) = environment
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+            {
+                client.prepend_to(path);
+            }
             if let Some((name, value)) = client
                 .git_variable(|name| environment.keys().any(|key| key.eq_ignore_ascii_case(name)))
             {
                 environment.insert(name.into(), value.into());
+                if let Some((name, value)) = client.git_variant() {
+                    environment.retain(|key, _| !key.eq_ignore_ascii_case(name));
+                    environment.insert(name.into(), value.into());
+                }
             }
         }
     }
@@ -275,7 +285,7 @@ pub(super) fn prepare_temp(profile: &mut SandboxProfile, paths: &TaskPaths) -> i
 }
 
 pub(super) fn prepare_temp_in(profile: &mut SandboxProfile, parent: &Path) -> io::Result<()> {
-    let temp = parent.canonicalize()?.join("mxc-temp");
+    let temp = parent.canonicalize()?.join(TASK_TEMP);
     if profile.temp_dir != temp {
         std::fs::create_dir(&temp)?;
         profile.temp_dir = temp.clone();

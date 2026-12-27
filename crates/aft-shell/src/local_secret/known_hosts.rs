@@ -65,7 +65,6 @@ impl KnownHosts {
     /// were left out, completely or in part.
     ///
     /// ssh can't hash a pattern, so a pattern would name the servers in plain text.
-    #[cfg(unix)]
     pub(crate) fn scrambled_copy(&self) -> std::io::Result<(String, usize)> {
         let mut copy = String::new();
         let mut left_out = 0;
@@ -96,7 +95,6 @@ impl KnownHosts {
 struct Entry<'a> {
     marker: &'a str,
     hosts: &'a str,
-    #[cfg_attr(not(unix), allow(dead_code))] // Only the Unix copy writes it.
     algorithm: &'a str,
     key: Vec<u8>,
 }
@@ -134,7 +132,6 @@ impl<'a> Entry<'a> {
 
     /// The host fields for the scrambled copy, and whether they cover this entry
     /// completely.
-    #[cfg(unix)]
     fn scrambled_hosts(&self) -> std::io::Result<(Vec<String>, bool)> {
         // Refuse the key everywhere. Leaving out the line, for example because its
         // host is a pattern, would make ssh accept a key that the person revoked.
@@ -161,10 +158,8 @@ impl<'a> Entry<'a> {
 }
 
 /// OpenSSH hashes a name with HMAC-SHA1 and a salt of the same length.
-#[cfg(unix)]
 const HOST_HASH_BYTES: usize = 20;
 
-#[cfg(unix)]
 fn is_hashed_host(host: &str) -> bool {
     let is_hash = |text| {
         STANDARD
@@ -178,7 +173,6 @@ fn is_hashed_host(host: &str) -> bool {
 
 /// Writes a name or `[host]:port` the way `ssh-keygen -H` does. Each call uses a new
 /// salt, so equal names can't be recognized by equal hashes.
-#[cfg(unix)]
 fn hashed_host(host: &str) -> std::io::Result<String> {
     let mut salt = [0; HOST_HASH_BYTES];
     getrandom::fill(&mut salt).map_err(std::io::Error::other)?;
@@ -795,7 +789,6 @@ mod tests {
     }
 
     /// One line for each kind of host field, with what a copy must not repeat.
-    #[cfg(unix)]
     fn servers(key: &[u8], revoked: &[u8]) -> String {
         let salt = [7; HOST_HASH_BYTES];
         let hash = hmac::sign(
@@ -824,7 +817,6 @@ mod tests {
         .concat()
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_scrambled_copy_has_no_name_pattern_or_comment() {
         let ((_, key), (_, revoked)) = (test_key(1), test_key(2));

@@ -2583,6 +2583,16 @@ fn remove_windows_directory_task(
         io_dir.remove_self()?;
     }
     if let Some(control) = control {
+        for folder in crate::local_secret::ssh_starter::FOLDERS {
+            match control.open_dir_at(OsStr::new(folder)) {
+                Ok(directory) => {
+                    remove_tree_contents(&directory)?;
+                    directory.remove_self()?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         let mut names = control.list_names()?;
         names.sort_by_key(|name| name == OsStr::new(METADATA_FILE));
         for name in names {

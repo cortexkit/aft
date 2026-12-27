@@ -8,12 +8,9 @@ pub mod helper;
 pub mod known_hosts;
 pub mod scrub;
 pub mod ssh_agent;
-#[cfg(unix)]
 pub(crate) mod ssh_host_failure;
-#[cfg(unix)]
 pub(crate) mod ssh_key_copies;
 pub mod ssh_sources;
-#[cfg(unix)]
 pub mod ssh_starter;
 pub mod sudo;
 #[cfg(unix)]

@@ -82,18 +82,17 @@ impl SpawnPlan {
     }
 
     /// Every level except Off closes the credential folders, with `~/.ssh` among them.
-    #[cfg(unix)]
     pub(crate) fn local_secret_closes_ssh_folder(&self) -> bool {
         matches!(self.policy(), Self::Launcher { profile, .. } if profile.mode != SandboxMode::Off)
     }
 
     /// Let the call read these files of its control folder, but not change them.
-    #[cfg(unix)]
     pub(crate) fn enable_local_secret_files<'a>(
         &mut self,
         files: impl IntoIterator<Item = &'a Path>,
     ) -> Result<(), ()> {
         let profile = match self {
+            #[cfg(unix)]
             Self::Prepared { plan, .. } => return plan.enable_local_secret_files(files),
             Self::Launcher { profile, .. } => profile,
             _ => return Ok(()),
@@ -106,6 +105,7 @@ impl SpawnPlan {
             // Bubblewrap ignores nested write denies. The other levels hide AFT's
             // storage and show these files in it read-only. Credentials leaves the
             // storage open, so there each file needs its own read-only mount.
+            #[cfg(unix)]
             if profile.mode == SandboxMode::Credentials {
                 if let Some(mounts) = &mut profile.linux_mounts {
                     mounts.read_only.push(file.clone());

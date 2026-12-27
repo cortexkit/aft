@@ -10,8 +10,11 @@
 use super::known_hosts::is_writable_for_call;
 use crate::sandbox_spawn::SpawnPlan;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+#[cfg_attr(unix, path = "ssh_key_copies/unix.rs")]
+#[cfg_attr(windows, path = "ssh_key_copies/windows.rs")]
+mod platform;
 
 /// Every name costs a look at the disk before the command starts.
 const MAX_NAMES: usize = 8;
@@ -66,11 +69,20 @@ pub(crate) fn named_in(command: &str, home: &Path, plan: &SpawnPlan) -> Vec<Name
 /// characters, such as a pattern or a variable, is not one that the call spelled out.
 fn names(command: &str) -> Vec<String> {
     let mut names = Vec::new();
-    for (at, folder) in command.match_indices(".ssh/") {
+    for (at, folder) in command.match_indices(".ssh") {
         if command[..at].ends_with(is_name_char) {
             continue;
         }
         let rest = &command[at + folder.len()..];
+        let Some(rest) = rest.strip_prefix('/').or_else(|| {
+            if cfg!(windows) {
+                rest.strip_prefix('\\')
+            } else {
+                None
+            }
+        }) else {
+            continue;
+        };
         let end = rest.find(|c| !is_name_char(c)).unwrap_or(rest.len());
         let (name, after) = rest.split_at(end);
         let ends_here = after.is_empty()
@@ -93,14 +105,7 @@ fn is_name_char(c: char) -> bool {
 }
 
 fn read_public_key(path: &Path) -> io::Result<String> {
-    // Opening a FIFO must not block AFT, and a link could lead to any file.
-    let file = std::fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a regular file"));
-    }
+    let file = platform::open_regular(path)?;
     let text = aft_base::subc_config::read_bounded_config(file, MAX_FILE_BYTES)?;
     let mut lines = text
         .lines()
@@ -144,6 +149,11 @@ mod tests {
         ] {
             assert_eq!(names(command), expected, "{command}");
         }
+        #[cfg(windows)]
+        assert_eq!(
+            names(r#"ssh -i "$env:USERPROFILE\.ssh\work" host"#),
+            ["work"]
+        );
         let many = (0..20).map(|n| format!("~/.ssh/k{n} ")).collect::<String>();
         assert_eq!(names(&many).len(), MAX_NAMES);
     }
@@ -167,10 +177,13 @@ mod tests {
         ] {
             std::fs::write(folder.join(format!("{name}.pub")), text).unwrap();
         }
-        std::os::unix::fs::symlink(folder.join("good.pub"), folder.join("link.pub")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(folder.join("good.pub"), folder.join("link.pub")).unwrap();
+            let fifo = std::ffi::CString::new(folder.join("fifo.pub").to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        }
         std::fs::create_dir(folder.join("dir.pub")).unwrap();
-        let fifo = std::ffi::CString::new(folder.join("fifo.pub").to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         let good = NamedKey {
             name: "good".into(),
             file: folder.join("good"),
@@ -185,10 +198,13 @@ mod tests {
             assert_eq!(found, std::slice::from_ref(&good), "{command}");
         }
         assert!(named_in("~/.ssh/good", Path::new("relative"), &plan).is_empty());
-        let strict = super::super::trusted_binary::plan_for_test(
-            crate::config::SandboxMode::Strict,
-            home.path(),
-        );
-        assert!(named_in("~/.ssh/good", home.path(), &strict).is_empty());
+        #[cfg(unix)]
+        {
+            let strict = super::super::trusted_binary::plan_for_test(
+                crate::config::SandboxMode::Strict,
+                home.path(),
+            );
+            assert!(named_in("~/.ssh/good", home.path(), &strict).is_empty());
+        }
     }
 }

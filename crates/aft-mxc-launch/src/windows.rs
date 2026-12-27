@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 mod memory;
+mod ssh_starter;
 mod task_child;
 
 const PROTOCOL: u32 = 1;
@@ -27,6 +28,9 @@ struct Launch {
 }
 
 pub(super) fn main() -> i32 {
+    if let Some(code) = ssh_starter::run_if_starter() {
+        return code;
+    }
     match std::env::args_os()
         .nth(1)
         .as_deref()

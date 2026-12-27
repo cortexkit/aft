@@ -20,6 +20,12 @@ mod spawn;
 pub use spawn::quote as quote_command_arg;
 pub(crate) use spawn::{cancel, spawn};
 
+const TASK_TEMP: &str = "mxc-temp";
+
+pub(crate) fn task_temp_path(paths: &crate::bash_background::persistence::TaskPaths) -> PathBuf {
+    paths.io_dir.join(TASK_TEMP)
+}
+
 const PROTOCOL: u32 = 1;
 const NO_WINDOW: u32 = 0x0800_0000;
 pub const SHELL_MISSING: &str = "The command didn't run, because AFT needs PowerShell 7 for commands on Windows. Ask the user to install it with `winget install --id Microsoft.PowerShell --source winget`, then run the command again. AFT doesn't need a restart.";
