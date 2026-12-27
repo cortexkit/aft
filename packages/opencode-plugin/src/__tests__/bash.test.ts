@@ -2348,6 +2348,19 @@ describe("bash_status tool", () => {
     }
   });
 
+  test("remote bash_watch keeps the warning next to the exit", async () => {
+    const warning = "Some job output is missing. Do not rely on the result.";
+    const { watchTool } = makeCtx(() => ({
+      success: true,
+      status: "completed",
+      exit_code: 0,
+      remote_result_warning: warning,
+      output_preview: "done",
+    }));
+    const result = await watchTool.execute({ taskId: "bash-remote" }, createMockSdkContext());
+    expect(result).toContain(`Task bash-remote: completed (exit 0)\n${warning}`);
+  });
+
   test("bash_watch on already-terminal task returns immediately with reason exited", async () => {
     const { calls, watchTool } = makeCtx(() => ({
       success: true,
