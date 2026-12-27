@@ -22,9 +22,9 @@ base64 = "0.22"
 blake3 = "1"
 content_inspector = "0.2.4"
 cortexkit-agent-identity = "=0.2.1"
-cortexkit-paths = "0.1"
-cortexkit-project-identity = "=0.1.6"
-cortexkit-role-agent-data = "=0.4.2"
+cortexkit-paths = "=0.1.3"
+cortexkit-project-identity = "=0.1.7"
+cortexkit-role-agent-data = "=0.5.4"
 getrandom = "0.3"
 ignore = "0.4"
 libc = "0.2"
@@ -36,8 +36,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = { version = "0.10", features = ["compress"] }
 similar = "2"
-subc-client-rs = ">=0.52.35, <0.53"
-subc-protocol = "=0.40.19"
+subc-client-rs = "=0.52.38"
+subc-protocol = "=0.40.20"
 tempfile = { version = "3.27.0", optional = true }
 tokio = { version = "1", features = ["rt"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
@@ -58,7 +58,7 @@ windows-sys = { version = "0.61", features = [
 aft-base = { path = "../aft-base", version = "0.76.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.76.0", features = ["test-support"] }
 aft-parse = { path = "../aft-parse", version = "0.76.0", features = ["test-support"] }
-cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
+cortexkit-role-agent-data = { version = "=0.5.4", features = ["test-vectors"] }
 filetime = "0.2"
 tempfile = "3"
 tree-sitter-python = "0.25"

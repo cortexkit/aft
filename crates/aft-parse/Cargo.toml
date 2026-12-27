@@ -54,7 +54,7 @@ tree-sitter-pascal = "0.10.2"
 tree-sitter-r = "1.2.0"
 tree-sitter-objc = "3.0.2"
 tree-sitter-yaml = "0.7"
-tree-sitter-scss = { package = "cortexkit-tree-sitter-scss", version = "1.0.1" }
+tree-sitter-scss = { package = "cortexkit-tree-sitter-scss", version = "=1.0.1" }
 dekobon-tree-sitter-groovy = "0.2.2"
 ast-grep-core = "0.41"
 streaming-iterator = "0.1"

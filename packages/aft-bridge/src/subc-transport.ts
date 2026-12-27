@@ -701,8 +701,9 @@ export class SubcRootDemandRequiredError extends Error {
 
 declare const identityKeyBrand: unique symbol;
 export type IdentityKey = string & { readonly [identityKeyBrand]: "IdentityKey" };
+type AftBindIdentity = BindIdentity & { project_root: string };
 
-function identityKey(identity: BindIdentity): IdentityKey {
+function identityKey(identity: AftBindIdentity): IdentityKey {
   return `${identity.project_root}\u0000${identity.harness}\u0000${identity.session}` as IdentityKey;
 }
 
@@ -732,7 +733,7 @@ class BgSubscription {
   private nudgeReceiptLogState: { lastEmittedAt: number; count: number } | null = null;
 
   constructor(
-    private readonly identity: BindIdentity,
+    private readonly identity: AftBindIdentity,
     private readonly acquireClient: () => Promise<SubcClientLike>,
     private readonly dropClient: (client: SubcClientLike, cause: ClientDropCause) => void,
     private readonly openRoute: (client: SubcClientLike) => Promise<RouteHandle>,
@@ -1146,7 +1147,7 @@ export function __dispatchProbeCountForTests(): number {
 /** Per-identity session lifecycle state, independent from transient route churn. */
 interface SessionRecord {
   /** Complete identity is retained; the opaque map key is never parsed. */
-  readonly identity: BindIdentity;
+  readonly identity: AftBindIdentity;
   readonly identityKey: IdentityKey;
   readonly canonicalRoot: CanonicalRootPath;
   readonly generation?: RootGeneration;
@@ -1364,7 +1365,7 @@ class SubcTransport implements AftProjectTransport {
     this.connectionTokenEpoch = 0;
   }
 
-  private identityFor(session: string | undefined): BindIdentity {
+  private identityFor(session: string | undefined): AftBindIdentity {
     return {
       project_root: this.projectRoot,
       harness: this.pool.harness,
@@ -2046,7 +2047,7 @@ export class SubcTransportPool implements AftTransportPool {
     return this.getBridge(projectRoot).toolCall(runtime.sessionID, name, rawArgs, options);
   }
 
-  private getOrCreateSession(identity: BindIdentity, generation?: RootGeneration): SessionRecord {
+  private getOrCreateSession(identity: AftBindIdentity, generation?: RootGeneration): SessionRecord {
     const key = identityKey(identity);
     const root = asCanonicalRootPath(identity.project_root);
     let record = this.sessions.get(key);
@@ -2327,7 +2328,7 @@ export class SubcTransportPool implements AftTransportPool {
     return this.sessions.get(key) === record && !record.closed;
   }
 
-  private currentSessionForNudge(identity: BindIdentity): SessionRecord | null {
+  private currentSessionForNudge(identity: AftBindIdentity): SessionRecord | null {
     const current = this.sessions.get(identityKey(identity));
     return current && !current.closed ? current : null;
   }
@@ -2482,7 +2483,7 @@ export class SubcTransportPool implements AftTransportPool {
 
   /** Open or reuse a route while guarding every lifecycle boundary. */
   async routeRequest(
-    identity: BindIdentity,
+    identity: AftBindIdentity,
     body: Record<string, unknown>,
     timeoutMs?: number,
     onProgress?: RequestOptions["onProgress"],
@@ -2957,7 +2958,7 @@ export class SubcTransportPool implements AftTransportPool {
 
   private async routeHandle(
     client: SubcClientLike,
-    identity: BindIdentity,
+    identity: AftBindIdentity,
     record: SessionRecord,
   ): Promise<{ route: RouteHandle; entry: RouteEntry }> {
     const existing = record.routeEntry;
@@ -3019,7 +3020,7 @@ export class SubcTransportPool implements AftTransportPool {
     return { route: await opening, entry };
   }
 
-  private openHostToolRoute(client: SubcClientLike, identity: BindIdentity): Promise<RouteHandle> {
+  private openHostToolRoute(client: SubcClientLike, identity: AftBindIdentity): Promise<RouteHandle> {
     return client.routeOpen({ kind: "tool_provider", module_id: AFT_MODULE_ID }, identity, {
       consumerIdentity: this.consumerIdentity,
     });
@@ -3039,7 +3040,7 @@ export class SubcTransportPool implements AftTransportPool {
     }
   }
 
-  private ensureBgSubscription(identity: BindIdentity, record: SessionRecord): void {
+  private ensureBgSubscription(identity: AftBindIdentity, record: SessionRecord): void {
     if (this.shuttingDown || (!this.onBgEventsNudge && !this.onBgEventsNudgeRef)) return;
     if (!this.isCurrentSession(record.identityKey, record)) return;
     if (record.bgSub) return;
@@ -3406,7 +3407,7 @@ export class SubcTransportPool implements AftTransportPool {
   }
 
   async closeSession(projectRoot: string, session: string): Promise<void> {
-    const identity: BindIdentity = {
+    const identity: AftBindIdentity = {
       project_root: canonicalizeProjectRoot(projectRoot),
       harness: this.harness,
       session: session && session.length > 0 ? session : DEFAULT_SESSION_ID,
