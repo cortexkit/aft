@@ -24,7 +24,7 @@ pub(super) fn run_captured_protected(
                     &format!(
                         "{}: {}",
                         Code::PolicyDenied.as_str(),
-                        command_list::texts::undeclared_bot_write()
+                        command_list::texts::undeclared_bot_write(args)
                     ),
                 );
             }
