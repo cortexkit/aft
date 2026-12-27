@@ -12,6 +12,7 @@ struct Cingulate {
     cards: mpsc::UnboundedSender<(consent::ConsentCall, Answer)>,
     answers: StdMutex<HashMap<String, oneshot::Receiver<Value>>>,
     owns_card_check_setting: Arc<AtomicBool>,
+    withdrawal: Arc<StdMutex<Option<Value>>>,
 }
 
 impl consent::ConsentTransport for Cingulate {
@@ -58,7 +59,10 @@ impl consent::ConsentTransport for Cingulate {
                 })
             }
             "consent.withdraw" => {
-                Box::pin(async { Ok(json!({"state":"refused:access_withdrawn"})) })
+                let reply = self.withdrawal.lock().unwrap().take();
+                Box::pin(
+                    async move { Ok(reply.unwrap_or(json!({"state":"refused:access_withdrawn"}))) },
+                )
             }
             method => panic!("unexpected request: {method}"),
         }
@@ -84,6 +88,7 @@ struct Fixture {
     auth: Authorizer,
     cards: mpsc::UnboundedReceiver<(consent::ConsentCall, Answer)>,
     owns_card_check_setting: Arc<AtomicBool>,
+    withdrawal: Arc<StdMutex<Option<Value>>>,
 }
 
 impl Fixture {
@@ -95,10 +100,12 @@ impl Fixture {
         let mut auth = Authorizer::new(Some(db.clone()), dir.path().join("connection.json"));
         let (send, cards) = mpsc::unbounded_channel();
         let owns_card_check_setting = Arc::new(AtomicBool::new(false));
+        let withdrawal = Arc::new(StdMutex::new(None));
         auth.transport = Some(Arc::new(Cingulate {
             cards: send,
             answers: Default::default(),
             owns_card_check_setting: owns_card_check_setting.clone(),
+            withdrawal: withdrawal.clone(),
         }));
         let registry = Arc::new(StdMutex::new(crate::subc::remote_calls::tests::registry(
             root.as_path(),
@@ -113,6 +120,7 @@ impl Fixture {
             auth,
             cards,
             owns_card_check_setting,
+            withdrawal,
         };
         f.local(1, &root);
         f
@@ -217,6 +225,49 @@ async fn refusal(result: oneshot::Receiver<Decision>) -> ErrorBody {
     match result.await.unwrap() {
         Err(error) => error,
         Ok(_) => panic!("unauthorized call was released"),
+    }
+}
+
+#[tokio::test]
+async fn withdrawal_keeps_only_a_persons_lasting_remote_allow_with_a_live_bind() {
+    for (outcome, by, worker, bound, saved) in [
+        ("allow_scope", "user", false, true, true),
+        ("allow_once", "user", false, true, false),
+        ("deny", "user", false, true, false),
+        ("allow_scope", "system", false, true, false),
+        ("allow_scope", "user", true, true, false),
+        ("allow_scope", "user", false, false, false),
+    ] {
+        let mut f = Fixture::new();
+        let call = if worker {
+            f.worker("worker", Mode::Read)
+        } else {
+            f.call("read", Mode::Read)
+        };
+        let stamp = call.scope.clone();
+        let result = f.request(call).await;
+        let (card, _await_reply) = f.card().await;
+        *f.withdrawal.lock().unwrap() = Some(json!({
+            "state": "settled", "answered_by": by, "outcome": outcome,
+        }));
+        f.auth.end_scope(PAIRING, &stamp);
+        assert_eq!(refusal(result).await.code, "remote_access_denied");
+        if !bound {
+            f.channels.clear();
+        }
+        f.finish().await;
+        let rows = f.list(Some(CALLER));
+        assert_eq!(
+            rows.len(),
+            usize::from(saved),
+            "{outcome}, {by}, worker={worker}, bound={bound}"
+        );
+        if saved {
+            assert_eq!(
+                rows[0]["card_ref"],
+                format!("acc_{}", card.params["call_key"].as_str().unwrap())
+            );
+        }
     }
 }
 

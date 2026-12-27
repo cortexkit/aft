@@ -391,10 +391,15 @@ impl HeldEntry {
         self.admitted(self.open_with(access, 0)?)
     }
 
-    /// Open the file at this name for appending, creating it if it is missing.
-    pub fn open_append(&self, read: bool) -> io::Result<File> {
+    /// Open an existing file for appending, or exclusively create a new one.
+    pub fn open_append(&self, read: bool, create_new: bool) -> io::Result<File> {
         let access = if read { libc::O_RDWR } else { libc::O_WRONLY };
-        self.admitted(self.open_with(access | libc::O_APPEND | libc::O_CREAT, 0o666)?)
+        let create = if create_new {
+            libc::O_CREAT | libc::O_EXCL
+        } else {
+            0
+        };
+        self.admitted(self.open_with(access | libc::O_APPEND | create, 0o666)?)
     }
 
     /// Create a file at this name and open it for writing. Fails if anything
@@ -543,14 +548,14 @@ impl HeldEntry {
         self.admitted(file)
     }
 
-    /// Open the file at this name for appending, creating it if it is missing.
-    pub fn open_append(&self, read: bool) -> io::Result<File> {
+    /// Open an existing file for appending, or exclusively create a new one.
+    pub fn open_append(&self, read: bool, create_new: bool) -> io::Result<File> {
         if self.kind()? == Some(EntryKind::Link) {
             return Err(refused(&self.shown));
         }
         self.checked(
             std::fs::OpenOptions::new()
-                .create(true)
+                .create_new(create_new)
                 .read(read)
                 .append(true)
                 .open(self.location())?,

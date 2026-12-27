@@ -113,7 +113,11 @@ fn the_steps_of_a_write_work_in_one_folder() {
     assert_eq!(fs::read(copy.location()).unwrap(), b"second");
     overwrite(&path, b"3").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"3");
-    entry.open_append(true).unwrap().write_all(b"4").unwrap();
+    entry
+        .open_append(true, false)
+        .unwrap()
+        .write_all(b"4")
+        .unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"34");
     entry.remove_file().unwrap();
     copy.remove_file().unwrap();

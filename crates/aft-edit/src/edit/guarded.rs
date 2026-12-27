@@ -54,10 +54,28 @@ pub(crate) fn replace_seen(
     content: &[u8],
     seen: &mutation::Version,
 ) -> Result<SourceWriteOutcome, ReplaceError> {
-    write_if(path, content, || {
-        mutation::before_last_look(path);
-        seen.check_without_reading(path)
-    })
+    write_if(path, content, None, || check_seen(path, seen))
+}
+
+/// Compare at the point of mutation, without rereading the file's contents.
+/// An in-place append uses this after opening the file, or before creating it.
+pub fn check_seen(path: &Path, seen: &mutation::Version) -> Result<(), AftError> {
+    last_look(path, || seen.check_without_reading(path))
+}
+
+pub(crate) fn last_look<T>(path: &Path, look: impl FnOnce() -> T) -> T {
+    mutation::before_last_look(path);
+    look()
+}
+
+/// Restore bytes and their saved mode only while the rollback still owns the file.
+pub(crate) fn restore_if(
+    path: &Path,
+    content: &[u8],
+    mode: Option<u32>,
+    look: &dyn Fn() -> Result<(), AftError>,
+) -> Result<SourceWriteOutcome, ReplaceError> {
+    write_if(path, content, mode, || last_look(path, look))
 }
 
 /// Remove the file or link at `path` if it is still the version `seen`, for
@@ -66,6 +84,7 @@ pub fn remove_seen(path: &Path, seen: &mutation::Version) -> Result<(), ReplaceE
     let changed = Cell::new(None);
     let still_seen = || {
         mutation::before_check(path);
+        mutation::before_last_look(path);
         match seen.check(path) {
             // Removing a file that is gone reports that by itself.
             Err(error) if std::fs::symlink_metadata(path).is_ok() => {
@@ -87,6 +106,7 @@ pub fn remove_seen(path: &Path, seen: &mutation::Version) -> Result<(), ReplaceE
 fn write_if(
     path: &Path,
     content: &[u8],
+    mode: Option<u32>,
     look: impl Fn() -> Result<(), AftError>,
 ) -> Result<SourceWriteOutcome, ReplaceError> {
     let changed = Cell::new(None);
@@ -97,7 +117,7 @@ fn write_if(
         })
     };
     let target = SourceWriteTarget::ReplaceIf(&still_expected);
-    let written = write_source_and_log(path, content, None, target);
+    let written = write_source_and_log(path, content, mode, target);
     match changed.take() {
         Some(error) => Err(ReplaceError::Changed(error)),
         None => written.map_err(ReplaceError::Failed),
@@ -171,7 +191,7 @@ impl<'a> ReplacedFiles<'a> {
         content: &[u8],
         seen: &mutation::Version,
     ) -> Result<SourceWriteOutcome, ReplaceError> {
-        let written = write_if(path, content, || {
+        let written = write_if(path, content, None, || {
             mutation::before_check(path);
             seen.check(path).or_else(|error| {
                 if self.wrote_through_another_name(path) {
