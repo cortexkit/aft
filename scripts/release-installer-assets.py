@@ -38,7 +38,9 @@ PAGE_MARKER = "[//]: # (settings:"
 # AFT as CortexKit's own, so AFT gets none of the vault permissions in its
 # manifest: no bots and no saved keys. Before 0.25.37, a daemon installs the
 # macOS app but doesn't recognise the program in it as CortexKit's own.
-REQUIRES_CORE = "0.25.37"
+# From 0.25.47 on, an update may change the app folder's name ("Code Tools.app"
+# until AFT 0.77.0) and leaves no second folder behind.
+REQUIRES_CORE = "0.25.47"
 # What `ck upgrade --undo` needs to know about AFT's data. Stores are databases
 # that it copies before an upgrade and puts back; the key is the file's path in
 # AFT's data folder. Formats are files that it leaves as they are, so it must
@@ -47,6 +49,12 @@ REQUIRES_CORE = "0.25.37"
 STORES = ("aft.db",)
 FORMATS = ("backup_meta", "bash_task")
 MAX_FORMAT = 2**31 - 1
+# `ck restore` puts a lost computer's backup onto a new one. Nothing of AFT's
+# comes back with it: what the backup holds are saved permissions for the old
+# computer's folders and records of its commands. A permission must not count
+# for a folder that only has the same path, so AFT starts empty and asks again.
+# The person's AFT settings come back with the other settings.
+RESTORE = {"how": "nothing"}
 
 
 def find_app(archive: ZipFile) -> str | None:
@@ -136,7 +144,7 @@ def check_manifest(path: Path) -> None:
     manifest = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
     if not isinstance(manifest, dict):
         raise ValueError("manifest must be a JSON object")
-    unknown = manifest.keys() - {"requires_core", "binaries", "stores", "formats"}
+    unknown = manifest.keys() - {"requires_core", "binaries", "stores", "formats", "restore"}
     if unknown:
         raise ValueError(f"unknown manifest keys: {', '.join(sorted(unknown))}")
     floor = manifest.get("requires_core")
@@ -163,6 +171,8 @@ def check_manifest(path: Path) -> None:
     both = stores.keys() & formats.keys()
     if both:
         raise ValueError(f"names in both stores and formats: {', '.join(sorted(both))}")
+    if manifest.get("restore", RESTORE) != RESTORE:
+        raise ValueError(f"restore must be {json.dumps(RESTORE)}")
 
 
 def read_formats(binary: Path) -> dict:
@@ -240,7 +250,7 @@ def assemble(directory: Path, output: Path, tag: str | None, macos_app: bool = F
         raise ValueError(f"{CAUSES.name} differs from the tested program's --causes output")
 
     path = output / "release-manifest.json"
-    manifest = {"requires_core": REQUIRES_CORE, "binaries": {"ck-aft": {"reports": reports}}, **versions}
+    manifest = {"requires_core": REQUIRES_CORE, "binaries": {"ck-aft": {"reports": reports}}, **versions, "restore": RESTORE}
     path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     check_manifest(path)
     for asset in assets:

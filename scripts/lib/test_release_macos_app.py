@@ -25,7 +25,7 @@ parser = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(parser)
 
 NOTICE = "THIRD-PARTY-NOTICES.md"
-APP = "Code Tools.app"
+APP = "Agent Foundational Toolkit.app"
 APP_ACTION = "./.github/actions/macos-app"
 SWITCH_ON = "env.AFT_MACOS_APP == 'true'"
 TARGETS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-arm64", "windows-x64")
@@ -223,7 +223,7 @@ class InstallerAssetTests(unittest.TestCase):
             return [entry for entry in self.app() if entry[0] != f"{APP}/{name}"]
 
         program = f"{APP}/{self.PROGRAM}"
-        files = "expected only these nonempty files in Code Tools.app"
+        files = "expected only these nonempty files in Agent Foundational Toolkit.app"
         cases = {
             "program beside the app": ([*self.app(), ("ck-aft", b"program", 0o100755)], "expected one app folder and nothing beside it"),
             "no notarization ticket": (without("Contents/CodeResources"), files),

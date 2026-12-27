@@ -216,14 +216,10 @@ pub fn handle_db_set_host_state(req: &RawRequest, ctx: &AppContext) -> Response 
         }
     }
 
-    if let Some(path) = legacy_host_path(ctx, &params.key) {
-        if let Err(error) = atomic_write(&path, value.as_bytes()) {
-            log::warn!(
-                "db_set_host_state legacy write failed for {}: {}",
-                path.display(),
-                error
-            );
-        }
+    if legacy_host_path(ctx, &params.key).is_some()
+        && crate::compress::trust::write_legacy_state(&ctx.storage_dir(), &value).is_err()
+    {
+        log::warn!("db_set_host_state legacy write failed");
     }
 
     Response::success(&req.id, json!({ "ok": true }))
@@ -274,7 +270,7 @@ fn write_legacy_host_state(request_id: &str, ctx: &AppContext, key: &str, value:
         return db_unavailable_without_fallback(request_id, "db_set_host_state", key);
     };
 
-    match atomic_write(&path, value.as_bytes()) {
+    match crate::compress::trust::write_legacy_state(&ctx.storage_dir(), value) {
         Ok(()) => Response::success(request_id, json!({ "ok": true })),
         Err(error) => Response::error(
             request_id,
@@ -652,6 +648,31 @@ mod tests {
         assert!(set_response.success);
         let path = temp.path().join("trusted-filter-projects.json");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+    }
+
+    #[test]
+    fn project_trust_legacy_mirror_records_removals_but_cannot_lift_them() {
+        let storage = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let ctx = test_context();
+        ctx.update_config(|config| config.storage_dir = Some(storage.path().to_path_buf()));
+        crate::compress::trust::trust_project(storage.path(), project.path()).unwrap();
+        let path = storage.path().join("trusted-filter-projects.json");
+        let backup = std::fs::read_to_string(&path).unwrap();
+        let set = |value: &str| {
+            let req = state_request(
+                "db_set_host_state",
+                json!({ "key": "trusted_filter_projects", "value": value }),
+            );
+            assert!(handle_db_set_host_state(&req, &ctx).success);
+        };
+        set(r#"{"trusted_projects":[]}"#);
+        set(&backup);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), backup);
+        assert!(!crate::compress::trust::is_project_trusted(
+            Some(storage.path()),
+            project.path()
+        ));
     }
 
     #[test]

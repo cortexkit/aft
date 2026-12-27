@@ -537,7 +537,8 @@ mod tests {
         // AFT remembers that the task ended, so it needs no saved record.
         std::fs::write(&paths.json, "not task metadata").unwrap();
         let (reply, record, _) = registered_kill(&ctx, root, TASK, SESSION, "kill-damaged");
-        write_task(&paths.json, &metadata).unwrap();
+        // The registry can have moved the damaged task's folder away already.
+        let _ = write_task(&paths.json, &metadata);
         assert!(reply.response.success, "{:?}", reply.response.data);
         assert_eq!(record["outcome"], "success", "{record}");
         assert_eq!(record["taskId"], TASK);

@@ -323,6 +323,9 @@ pub(crate) fn release_memory_file_gate(exit_path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) -> String {
+    // PowerShell holds objects back for a moment to work out their columns, and
+    // everything after them, too. An `exit` or an error throws away what still
+    // waits, so AFT owns the last step of the output and always ends it first.
     // Invoke-Expression can report success after a command-not-found error.
     // Catch invocation errors even if an earlier native command set LASTEXITCODE.
     // When cmd cannot safely host the invocation, preserve the original direct
@@ -336,15 +339,19 @@ pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) 
     ), path=powershell_single_quote(&path.display().to_string()))).unwrap_or_default();
     format!(
         concat!(
-        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); ",
-        "$OutputEncoding = [Console]::OutputEncoding; ",
-        "$global:LASTEXITCODE = $null; ",
-        "try {{ Invoke-Expression {command}; $success = $?; $nativeCode = $global:LASTEXITCODE; ",
-        "if ($null -ne $nativeCode) {{ $code = [int]$nativeCode }} ",
-        "elseif ($success) {{ $code = 0 }} else {{ $code = 1 }} ",
-        "}} catch {{ [Console]::Error.WriteLine($_.ToString()); $code = 1 }}; ",
-        "{marker}exit $code"
-    ),
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); ",
+            "$OutputEncoding = [Console]::OutputEncoding; ",
+            "$global:LASTEXITCODE = $null; $aftError = $null; ",
+            "$aftOut = {{ Out-Default }}.GetSteppablePipeline(); $aftOut.Begin($true); ",
+            "try {{ Invoke-Expression {command} | & {{ process {{ $aftOut.Process($_) }} }}; ",
+            "$success = $?; $nativeCode = $global:LASTEXITCODE; ",
+            "if ($null -ne $nativeCode) {{ $code = [int]$nativeCode }} ",
+            "elseif ($success) {{ $code = 0 }} else {{ $code = 1 }} ",
+            "}} catch {{ $aftError = $_.ToString(); $code = 1 }} ",
+            "finally {{ $aftOut.End() }}; ",
+            "if ($null -ne $aftError) {{ [Console]::Error.WriteLine($aftError) }}; ",
+            "{marker}exit $code"
+        ),
         command = powershell_single_quote(command),
         marker = marker
     )
@@ -389,8 +396,19 @@ pub(crate) fn shell_candidates() -> Vec<WindowsShell> {
             || std::env::var_os("SHELL").map(PathBuf::from),
         ))
     };
-    let Ok(shells) = chosen::for_call(|call| &mut call.usual, || FOUND.get(find));
+    let Ok(shells) = chosen::for_call(
+        |call| &mut call.usual,
+        || FOUND.get(|shells| best_so_far(&shells[0]), find),
+    );
     shells
+}
+
+/// Whether nothing better than `shell` has been installed. A Store app, such as
+/// PowerShell 7 from `winget`, comes into a folder that is on the search path
+/// already, so the path alone doesn't tell.
+fn best_so_far(shell: &WindowsShell) -> bool {
+    !matches!(shell, WindowsShell::Powershell | WindowsShell::Cmd)
+        || crate::effective_path::which_installed("pwsh.exe").is_err()
 }
 
 pub(crate) fn shell_candidates_with<W, S>(which_for: W, shell_env: S) -> Vec<WindowsShell>
@@ -854,6 +872,7 @@ mod tests {
             .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
             .env("AFT_EXIT_TEST_VALUE", "héllo ! '")
             .env("AFT_EXPECTED_CWD", &cwd)
+            .env("NO_COLOR", "1")
             .env("ERRORLEVEL", "999")
             .current_dir(&cwd)
             .output()
@@ -874,9 +893,13 @@ mod tests {
             code.to_string()
         );
         assert_eq!(
+            // PowerShell 5.1 and 7 pad tables differently.
             String::from_utf8_lossy(&output.stdout)
-                .replace("\r\n", "\n")
-                .trim(),
+                .lines()
+                .map(str::trim_end)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
             stdout
         );
         if command.contains("aft_missing_command_7961") {
@@ -1393,6 +1416,31 @@ mod tests {
             ("throw 'boom'", 1, ""),
         ] {
             assert_powershell_wrapper(WindowsShell::Powershell, command, code, stdout);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_wrapper_keeps_output_that_waits_for_its_columns() {
+        for (command, code) in [
+            ("[pscustomobject]@{Name='first'} ; echo later", 0),
+            ("[pscustomobject]@{Name='first'} ; echo later; exit 3", 3),
+            (
+                "[pscustomobject]@{Name='first'} ; echo later; throw 'boom'",
+                1,
+            ),
+            (
+                "[pscustomobject]@{Name='first'} ; echo later; aft_missing_command_7961",
+                1,
+            ),
+            (
+                "[pscustomobject]@{Name='first'} ; echo later; cmd.exe /D /C exit /B 5",
+                5,
+            ),
+        ] {
+            for shell in [WindowsShell::Pwsh, WindowsShell::Powershell] {
+                assert_powershell_wrapper(shell, command, code, "Name\n----\nfirst\nlater");
+            }
         }
     }
 

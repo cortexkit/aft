@@ -74,7 +74,7 @@
               "label": "Don't run"
             }
           ],
-          "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+          "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
           "requesterLabel": "reserved:aft",
           "requesterName": "Agent Foundational Toolkit",
           "requirePresence": false,
@@ -100,7 +100,40 @@
             "label": "Shell command"
           },
           "title": "Run one command outside the sandbox?",
-          "urgency": "normal"
+          "urgency": "normal",
+          "words": {
+            "options": {
+              "decline": {
+                "label": {
+                  "code": "do_not_run",
+                  "module": "cingulate"
+                }
+              },
+              "run_once": {
+                "label": {
+                  "code": "run_once",
+                  "module": "cingulate"
+                }
+              }
+            },
+            "prompt": {
+              "code": "runs_outside_sandbox_level",
+              "module": "cingulate",
+              "values": {
+                "level": "standard"
+              }
+            },
+            "target": {
+              "label": {
+                "code": "shell_command",
+                "module": "cingulate"
+              }
+            },
+            "title": {
+              "code": "run_one_command_outside_sandbox",
+              "module": "cingulate"
+            }
+          }
         },
         "ok": true
       }
@@ -153,7 +186,7 @@
             "label": "Don't run"
           }
         ],
-        "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+        "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
         "requesterLabel": "reserved:aft",
         "requesterName": "Agent Foundational Toolkit",
         "sandboxEscape": {
@@ -179,7 +212,40 @@
           "label": "Shell command"
         },
         "title": "Run one command outside the sandbox?",
-        "urgency": "normal"
+        "urgency": "normal",
+        "words": {
+          "options": {
+            "decline": {
+              "label": {
+                "code": "do_not_run",
+                "module": "cingulate"
+              }
+            },
+            "run_once": {
+              "label": {
+                "code": "run_once",
+                "module": "cingulate"
+              }
+            }
+          },
+          "prompt": {
+            "code": "runs_outside_sandbox_level",
+            "module": "cingulate",
+            "values": {
+              "level": "standard"
+            }
+          },
+          "target": {
+            "label": {
+              "code": "shell_command",
+              "module": "cingulate"
+            }
+          },
+          "title": {
+            "code": "run_one_command_outside_sandbox",
+            "module": "cingulate"
+          }
+        }
       }
     }
   },
@@ -317,7 +383,7 @@
             "label": "Don't run"
           }
         ],
-        "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+        "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
         "requesterLabel": "reserved:aft",
         "requesterName": "Agent Foundational Toolkit",
         "requirePresence": false,
@@ -344,7 +410,40 @@
           "label": "Shell command"
         },
         "title": "Run one command outside the sandbox?",
-        "urgency": "normal"
+        "urgency": "normal",
+        "words": {
+          "options": {
+            "decline": {
+              "label": {
+                "code": "do_not_run",
+                "module": "cingulate"
+              }
+            },
+            "run_once": {
+              "label": {
+                "code": "run_once",
+                "module": "cingulate"
+              }
+            }
+          },
+          "prompt": {
+            "code": "runs_outside_sandbox_level",
+            "module": "cingulate",
+            "values": {
+              "level": "standard"
+            }
+          },
+          "target": {
+            "label": {
+              "code": "shell_command",
+              "module": "cingulate"
+            }
+          },
+          "title": {
+            "code": "run_one_command_outside_sandbox",
+            "module": "cingulate"
+          }
+        }
       }
     }
   },
@@ -424,7 +523,7 @@
             "label": "Don't run"
           }
         ],
-        "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+        "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
         "requester_label": "reserved:aft",
         "sandbox_escape": {
           "background": true,
@@ -483,7 +582,7 @@
             "label": "Don't run"
           }
         ],
-        "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+        "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
         "requester_label": "reserved:aft",
         "sandbox_escape": {
           "background": true,
@@ -548,7 +647,7 @@
               "label": "Don't run"
             }
           ],
-          "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+          "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
           "requesterLabel": "reserved:aft",
           "requesterName": "Agent Foundational Toolkit",
           "requirePresence": false,
@@ -575,7 +674,40 @@
             "label": "Shell command"
           },
           "title": "Run one command outside the sandbox?",
-          "urgency": "normal"
+          "urgency": "normal",
+          "words": {
+            "options": {
+              "decline": {
+                "label": {
+                  "code": "do_not_run",
+                  "module": "cingulate"
+                }
+              },
+              "run_once": {
+                "label": {
+                  "code": "run_once",
+                  "module": "cingulate"
+                }
+              }
+            },
+            "prompt": {
+              "code": "runs_outside_sandbox_level",
+              "module": "cingulate",
+              "values": {
+                "level": "standard"
+              }
+            },
+            "target": {
+              "label": {
+                "code": "shell_command",
+                "module": "cingulate"
+              }
+            },
+            "title": {
+              "code": "run_one_command_outside_sandbox",
+              "module": "cingulate"
+            }
+          }
         },
         "ok": true
       }
@@ -683,7 +815,7 @@
             "label": "Don't run"
           }
         ],
-        "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+        "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
         "requester_label": "reserved:aft",
         "sandbox_escape": {
           "background": true,

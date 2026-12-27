@@ -1,8 +1,10 @@
 use std::any::Any;
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
+use super::AppContext;
 use crate::bash_changed_files::{Journal, WatcherRules};
 use crate::lsp::manager::LspManager;
 use crate::lsp::pending_changes::send_or_queue_lsp_change;
@@ -151,5 +153,62 @@ impl super::AppContext {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+}
+
+impl AppContext {
+    /// Resync a watcher-stale diagnosed file with the active LSP server.
+    ///
+    /// `workspace/didChangeWatchedFiles` tells servers that the filesystem
+    /// changed, but it does not update an already-open document's in-memory text.
+    /// Sending the normal didOpen/didChange path gives push-only servers a chance
+    /// to publish fresh diagnostics and keeps pull-capable servers' document state
+    /// current for the next diagnostic request. It starts no server: nobody asked
+    /// for one, and the next edit or inspection starts what it needs.
+    pub fn lsp_resync_changed_file_for_diagnostics(&self, file_path: &Path) -> bool {
+        if !file_path.is_file() {
+            return false;
+        }
+
+        let captured_at = Instant::now();
+        let content = match std::fs::read_to_string(file_path) {
+            Ok(content) => content,
+            Err(err) => {
+                crate::slog_warn!(
+                    "skipping LSP resync for {} after external edit: {}",
+                    file_path.display(),
+                    err
+                );
+                return false;
+            }
+        };
+
+        let config = self.config();
+        let mut sent = true;
+        // A busy manager queues the resync (delivered with the file's
+        // contents at that time) instead of dropping it.
+        send_or_queue_lsp_change(
+            &self.lsp_manager,
+            &self.lsp_pending_change_slot,
+            Arc::clone(&config),
+            |lsp| {
+                if let Err(err) = lsp.notify_captured_file_change(
+                    file_path,
+                    &content,
+                    &config,
+                    captured_at,
+                    false,
+                ) {
+                    crate::slog_warn!(
+                        "LSP resync failed for {} after external edit: {}",
+                        file_path.display(),
+                        err
+                    );
+                    sent = false;
+                }
+            },
+            |pending| pending.queue_document(file_path, false),
+        );
+        sent
     }
 }

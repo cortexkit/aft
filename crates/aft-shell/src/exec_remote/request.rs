@@ -1,5 +1,8 @@
 use super::{types::RunRequest, Error};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path},
+};
 
 /// Scheduling and sibling data supplied by the frozen worker preset, not read
 /// from config files. The caller does not build snapshots or transfer bundles.
@@ -331,9 +334,12 @@ pub fn build_request(
             .map(wire_path)
             .ok_or_else(|| Error::Protocol("path is not Unicode".into()))
     }
-    let key = absolute(worktree_root)?;
+    // The build server refuses a path with `..`, which a relative `workdir`
+    // can leave in the middle. Both paths then go in their resolved form, so
+    // that the folder still lies below the checkout.
+    let has_parent = |path: &Path| path.components().any(|part| part == Component::ParentDir);
+    let resolve = has_parent(cwd) || has_parent(worktree_root);
     let repository = absolute(repository_root)?;
-    let cwd_string = absolute(cwd)?;
     let resolved_key = super::DirectoryKind::ProjectFolder.canonicalize(worktree_root)?;
     let resolved_cwd = super::DirectoryKind::WorkingDirectory.canonicalize(cwd)?;
     if !resolved_cwd.starts_with(&resolved_key) {
@@ -341,6 +347,11 @@ pub fn build_request(
             "cwd resolves outside the workspace key".into(),
         ));
     }
+    let (key, cwd_string) = if resolve {
+        (absolute(&resolved_key)?, absolute(&resolved_cwd)?)
+    } else {
+        (absolute(worktree_root)?, absolute(cwd)?)
+    };
     let siblings = preset
         .siblings
         .iter()

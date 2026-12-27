@@ -97,4 +97,47 @@ async fn settings_notes_come_from_file_tools_and_commands_of_a_route() {
     assert_eq!(expected[0].1, expected[1].0);
     assert_eq!(expected[1].1, expected[2].0);
     assert_eq!(expected[2].1, None);
+
+    let (writer, mut requests) = mpsc::channel(16);
+    let control = Arc::new(readiness::DaemonControl::new(
+        writer,
+        Arc::new(DispatchPathMetrics::new()),
+        PROTOCOL_VERSION,
+        vec!["config.edit_note".into()],
+        vec![],
+        readiness::PendingControlReplies::default(),
+        2,
+    ));
+    let _edit_notes = settings::EditNotes::start(&ctx.app(), &control);
+    let project_file = root.as_path().join(".cortexkit/aft.jsonc");
+    let answer = call_tool(
+        &case.executor,
+        &case.routes,
+        4,
+        "write",
+        json!({"path": project_file, "content": "{}\n"}),
+        |request, ctx| crate::commands::write::handle_write(&request, ctx),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(&project_file).unwrap(),
+        "{}\n",
+        "{answer:?}"
+    );
+    let frame = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .expect("the project write sends a config.edit_note")
+        .unwrap();
+    let body: Value = serde_json::from_slice(&frame.frame.body).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "op": "config.edit_note",
+            "path": project_file,
+            "before": null,
+            "after": "sha256:ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+            "by": "tool",
+            "worker": false,
+        })
+    );
 }

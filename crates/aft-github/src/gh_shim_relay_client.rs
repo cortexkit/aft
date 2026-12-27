@@ -217,6 +217,8 @@ pub(super) fn classify_code(code: &str) -> CodeClass {
         | "comment_author_mismatch"
         | "issue_author_mismatch"
         | "issue_edit_not_own"
+        | "label_not_found"
+        | "labels_not_readable"
         | "not_present"
         | "vendor_rejected"
         | "nonce_payload_mismatch"

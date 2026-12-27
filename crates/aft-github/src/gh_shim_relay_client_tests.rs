@@ -687,6 +687,29 @@ fn a_bot_whose_app_lacks_the_repository_is_told_in_the_services_words() {
     );
 }
 
+/// The answers about labels as Plexus recorded them (`github-issue-labels-v1`).
+#[test]
+fn a_refused_label_is_told_in_the_services_words_and_never_repeated() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../fixtures/gh_shim/github-issue-labels-v1/issue-label-replies.json"
+    ))
+    .unwrap();
+    for (case, code) in [
+        ("issue-label-not-found", "label_not_found"),
+        ("issue-labels-not-readable", "labels_not_readable"),
+        ("issue-label-edit-not-own", "issue_edit_not_own"),
+        ("issue-label-pr-not-own", "issue_edit_not_own"),
+    ] {
+        let reply = &recorded[case]["reply"];
+        assert_eq!(reply["result"]["code"], code, "{case}");
+        let sentence = reply["result"]["detail"]["message"].as_str().unwrap();
+        let shown = refusal_explanation(reply.clone());
+        assert!(shown.contains(sentence), "{case}: {shown}");
+        assert!(!shown.contains("does not recognize"), "{case}: {shown}");
+        assert!(matches!(classify_code(code), CodeClass::Terminal), "{case}");
+    }
+}
+
 #[test]
 fn refusal_explanation_names_already_sent_steps() {
     assert_eq!(refusal_explanation(json!({"result": {

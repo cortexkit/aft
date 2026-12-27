@@ -606,6 +606,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         self.assertEqual(manifest["binaries"], {"ck-aft": {"reports": expected}})
         self.assertEqual(manifest["stores"], {"aft.db": 41})
         self.assertEqual(manifest["formats"], {"backup_meta": 6, "bash_task": 7})
+        self.assertEqual(manifest["restore"], {"how": "nothing"})
         self.check_page()
         causes = (self.root / "causes-aft.json").read_bytes()
         self.assertEqual((self.output / "causes-aft.json").read_bytes(), causes)
@@ -920,6 +921,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
                 ('"formats": {"": 1}', "formats name '' must be 1 to 64 of"),
                 ('"formats": {"a": 1, "a": 1}', "duplicate JSON keys"),
                 ('"stores": {"a.db": 1}, "formats": {"a.db": 1}', "names in both stores and formats: a.db"),
+                ('"restore": {"how": "copy"}', "restore must be"),
             )),
         ):
             with self.subTest(manifest=raw):
@@ -930,7 +932,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result)
                 self.assertIn(diagnostic, result.stderr)
 
-        path.write_text('{"requires_core": "1.2.3", "stores": {"db/a.db": 2147483647}, "formats": {"a.b_c-1": 1}}')
+        path.write_text('{"requires_core": "1.2.3", "stores": {"db/a.db": 2147483647}, "formats": {"a.b_c-1": 1}, "restore": {"how": "nothing"}}')
         result = subprocess.run([sys.executable, self.script, "check-manifest", path], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result)
 

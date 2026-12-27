@@ -55,7 +55,7 @@ fn vector_cases(directory: &str) -> Vec<(String, serde_json::Value)> {
         .filter(|package| package["name"].as_str() == Some("cortexkit-exec-remote-types"))
         .map(|package| package["version"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(versions, ["0.2.24"], "exactly one caller contract version");
+    assert_eq!(versions, ["0.2.26"], "exactly one caller contract version");
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../fixtures/exec-remote/published-v0.2.0.json"
     ))
@@ -886,6 +886,29 @@ fn cwd_symlink_escape_is_rejected() {
         &PresetParams::default()
     )
     .is_err());
+}
+
+#[test]
+fn a_working_folder_with_parent_steps_is_sent_in_its_resolved_form() {
+    let root = tempfile::tempdir().unwrap();
+    let worktree = root.path().real_path().unwrap();
+    std::fs::create_dir_all(worktree.join("a/b")).unwrap();
+    let request = build_request(
+        &worktree.join("a").join(".."),
+        &worktree,
+        &worktree.join("a").join("..").join("a/b"),
+        "cargo test",
+        Default::default(),
+        None,
+        &PresetParams::default(),
+    )
+    .unwrap();
+    for path in [&request.workspace_key, &request.cwd] {
+        assert!(!path.contains(".."), "{path}");
+    }
+    let resolved = std::path::Path::new(&request.cwd).real_path().unwrap();
+    assert_eq!(resolved, worktree.join("a").join("b"));
+    assert!(std::path::Path::new(&request.cwd).starts_with(&request.workspace_key));
 }
 
 #[test]

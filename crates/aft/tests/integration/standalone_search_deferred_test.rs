@@ -1899,8 +1899,11 @@ fn standalone_inspect_runs_cargo_check_while_the_analyzer_warms() {
     crate::test_helpers::executable_cache::write_executable(
         &slow_cargo,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = check ]; then sleep 9; fi\nunset CARGO\nexec '{}' \"$@\"\n",
-            Path::new(&real_cargo).display()
+            // The real check runs beside the delay, so a busy machine that
+            // needs a few seconds for it doesn't add them to the nine.
+            "#!/bin/sh\nif [ \"$1\" = check ]; then sleep 9 & fi\nunset CARGO\n'{}' \"$@\" > '{out}'.$$\ncode=$?\nwait\ncat '{out}'.$$\nexit $code\n",
+            Path::new(&real_cargo).display(),
+            out = temp.path().join("slow-cargo.out").display()
         )
         .as_bytes(),
     )

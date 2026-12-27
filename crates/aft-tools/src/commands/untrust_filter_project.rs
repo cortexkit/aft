@@ -33,11 +33,11 @@ pub fn handle_untrust_filter_project(req: &RawRequest, ctx: &AppContext) -> Resp
         }
     };
 
-    match crate::compress::trust::untrust_project(&storage_dir, &project_root) {
-        Ok(()) => {
-            ctx.reset_filter_registry();
-            Response::success(&req.id, serde_json::json!({ "trusted": false }))
-        }
+    let result = crate::compress::trust::untrust_project(&storage_dir, &project_root);
+    // The journal can already veto the grant even when saving the file failed.
+    ctx.reset_filter_registry();
+    match result {
+        Ok(()) => Response::success(&req.id, serde_json::json!({ "trusted": false })),
         Err(error) => Response::error(&req.id, "untrust_failed", error),
     }
 }

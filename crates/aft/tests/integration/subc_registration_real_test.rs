@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -129,7 +129,12 @@ fn launch() -> Daemon {
     env["PATH"] = json!("/usr/bin:/bin");
     env["RUST_LOG"] = json!("info");
     env["AFT_STORAGE_DIR"] = json!(root.join("data/aft"));
-    let module = crate::test_helpers::aft_binary::aft_binary();
+    let module = root.join("ck-aft");
+    let binary = crate::test_helpers::aft_binary::aft_binary();
+    // The build output can lie on another disk than the temporary folder.
+    if fs::hard_link(&binary, &module).is_err() {
+        fs::copy(&binary, &module).unwrap();
+    }
     // The supervisor appends the connection-file arguments. Use a launcher
     // so the libtest child receives only its own harness arguments.
     let launcher = root.join("peer");
@@ -234,4 +239,20 @@ async fn registration_real_daemon_binds_vault_and_bus() {
             daemon.diagnostics()
         );
     }
+
+    // The connection path uniquely identifies this fixture's supervised AFT.
+    let pids: Vec<_> = fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_string_lossy().parse::<u32>().ok()?;
+            let args = fs::read(entry.path().join("cmdline")).ok()?;
+            args.split(|byte| *byte == 0)
+                .any(|arg| arg == path.as_os_str().as_bytes())
+                .then_some(pid)
+        })
+        .collect();
+    assert_eq!(pids.len(), 1, "expected one AFT process, found {pids:?}");
+    let comm = fs::read_to_string(format!("/proc/{}/comm", pids[0])).unwrap();
+    assert_eq!(comm.trim_end(), "ck-aft");
 }

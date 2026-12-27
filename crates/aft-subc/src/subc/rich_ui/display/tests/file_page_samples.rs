@@ -119,6 +119,7 @@ fn component(node: &TreeNode) -> Value {
             name,
             props,
             children,
+            ..
         } => {
             assert!(
                 children.is_empty(),

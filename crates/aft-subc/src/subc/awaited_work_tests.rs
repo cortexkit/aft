@@ -1201,10 +1201,7 @@ mod bash_background {
             assert_eq!(finish.key, key);
             assert_eq!(
                 finish.notice_record,
-                notice.map(|id| NoticeRecord {
-                    writer: "aft".into(),
-                    id: id.into()
-                })
+                notice.map(|id| NoticeRecord::new("aft", id))
             );
         }
         no_more(&mut calls).await;
@@ -1621,10 +1618,7 @@ mod bash_background {
         assert!(
             matches!(call(&mut calls).await, (Request::Sync(sync), None) if sync.open == [key.clone()])
         );
-        let cancel = Request::Cancel(CancelParams {
-            instance: service.instance.clone(),
-            key: key.clone(),
-        });
+        let cancel = Request::Cancel(CancelParams::new(service.instance.clone(), key.clone()));
         // Observe the first attempt and a retry while the route is still down.
         // A queued failed attempt must not count as the cancel after recovery.
         for _ in 0..2 {

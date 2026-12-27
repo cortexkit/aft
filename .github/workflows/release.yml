@@ -29,7 +29,7 @@ permissions:
 
 env:
   # The switch for ck-aft-darwin-arm64.zip. "false": the bare ck-aft program.
-  # "true": the app folder "Code Tools.app" around it, so that macOS's permission
+  # "true": the app folder "Agent Foundational Toolkit.app" around it, so that macOS's permission
   # windows show a readable name and a reason. All other files stay the same.
   # Turn it on only when released CortexKit services can install apps, and raise
   # REQUIRES_CORE in scripts/release-installer-assets.py to the first of them.

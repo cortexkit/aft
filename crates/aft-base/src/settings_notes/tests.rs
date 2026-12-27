@@ -268,6 +268,46 @@ fn settings_notes_name_the_link_when_the_target_has_another_extension() {
     assert_eq!(notes, [f.note("subc.jsonc", sum("old"), sum("new"))]);
 }
 
+#[cfg(unix)]
+#[test]
+fn settings_notes_spell_project_paths_by_resolved_root_but_keep_the_file_link() {
+    let f = Fixture::new();
+    let project = f.elsewhere.join("project");
+    let folder = project.join(".cortexkit");
+    std::fs::create_dir_all(&folder).unwrap();
+    let alias = f.elsewhere.join("alias");
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let data = project.join("settings.conf");
+    std::fs::write(&data, "old").unwrap();
+    std::os::unix::fs::symlink(&data, folder.join("aft.jsonc")).unwrap();
+
+    let notes = f.call(|| write(&alias.join(".cortexkit/aft.jsonc"), "new"));
+    assert_eq!(std::fs::read_to_string(data).unwrap(), "new");
+    assert_eq!(
+        notes,
+        [Note {
+            path: real(&folder).unwrap().join("aft.jsonc"),
+            before: sum("old"),
+            after: sum("new"),
+            by: By::Tool,
+            description: None,
+        }]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_notes_use_the_personal_spelling_when_both_folders_match() {
+    let f = Fixture::new();
+    std::fs::remove_dir(&f.folder).unwrap();
+    let project_settings = f.elsewhere.join(".cortexkit");
+    std::fs::create_dir(&project_settings).unwrap();
+    std::os::unix::fs::symlink(&project_settings, &f.folder).unwrap();
+    f.file("aft.jsonc", "old");
+    let notes = f.call(|| write(&project_settings.join("aft.jsonc"), "new"));
+    assert_eq!(notes, [f.note("aft.jsonc", sum("old"), sum("new"))]);
+}
+
 /// Run a command that works on the places `used`.
 fn run(
     f: &Fixture,
@@ -276,7 +316,7 @@ fn run(
     command: impl FnOnce(),
 ) -> Vec<Note> {
     let recording = f.record();
-    expect_command(used, &[], Some("Tidy up"));
+    expect_command(used, &[], &[], Some("Tidy up"));
     let watch = take_command().unwrap();
     assert!(take_command().is_none(), "it belongs to one command");
     drop(recording);

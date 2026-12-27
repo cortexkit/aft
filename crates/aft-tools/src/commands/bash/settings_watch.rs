@@ -1,6 +1,6 @@
 //! Which commands get a look at the CortexKit settings files before they start
-//! and after they have ended (see `aft_base::settings_notes`): those whose own
-//! text names the settings folder or a file in it.
+//! and after they have ended (see `aft_base::settings_notes`). Only paths in
+//! the command's own text can name a project settings file.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use aft_base::network_share::withheld;
 use aft_base::settings_notes;
 
 use super::BashParams;
-use crate::bash_permissions::scan::written_path_targets;
+use crate::bash_permissions::scan::{project_note_paths, written_path_targets};
 use crate::bash_permissions::scan_report::{self, Shell};
 use crate::context::AppContext;
 
@@ -24,9 +24,9 @@ thread_local! {
 }
 
 /// Run the permission scan of a command, and keep the places it finds if the
-/// command may name a settings file.
+/// command may name personal settings.
 pub(super) fn listen<T>(command: &str, workdir: &Path, scan: impl FnOnce() -> T) -> T {
-    if !settings_notes::may_be_named(command, workdir) {
+    if !settings_notes::may_name_personal(command, workdir) {
         return scan();
     }
     let (result, places) = scan_report::places_of(scan);
@@ -45,6 +45,26 @@ pub(super) fn expect(ctx: &AppContext, params: &BashParams, command: &str, workd
     let project = project.as_deref().unwrap_or(workdir);
     // Nobody is asked here about a network folder, so none is looked at.
     let _shares = scan_report::network_share_scope(project);
+    let (used, personal) = if settings_notes::may_name_personal(command, workdir) {
+        personal_paths(params, command, project, workdir, found)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let project = if settings_notes::may_name_project(command, workdir) {
+        project_note_paths(command, workdir)
+    } else {
+        Vec::new()
+    };
+    settings_notes::expect_command(&used, &personal, &project, params.description.as_deref());
+}
+
+fn personal_paths(
+    params: &BashParams,
+    command: &str,
+    project: &Path,
+    workdir: &Path,
+    found: Option<(String, Vec<PathBuf>)>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let used = match found {
         Some((read, places)) if read == command => places,
         _ => scan(params, command, project, workdir),
@@ -59,7 +79,7 @@ pub(super) fn expect(ctx: &AppContext, params: &BashParams, command: &str, workd
     let mut in_text: Vec<PathBuf> = written(None).collect();
     // Any word can be a relative path, so only a file that exists counts.
     in_text.extend(written(Some(workdir)).filter(|path| !withheld(path) && path.exists()));
-    settings_notes::expect_command(&used, &in_text, params.description.as_deref());
+    (used, in_text)
 }
 
 /// The places that a command names when no permission scan has read it.

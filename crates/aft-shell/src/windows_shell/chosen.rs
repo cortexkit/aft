@@ -20,12 +20,19 @@ impl<T: Clone> Remembered<T> {
         Self(Mutex::new(None))
     }
 
-    /// What `find` answered while the search path was the same as now. An
-    /// error is not remembered.
-    pub(super) fn get<E>(&self, find: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    /// What `find` answered while the search path was the same as now, as long
+    /// as `holds` agrees. An error is not remembered.
+    pub(super) fn get<E>(
+        &self,
+        holds: impl FnOnce(&T) -> bool,
+        find: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let path = crate::effective_path::installed_search_path();
         let mut known = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some((_, found)) = known.as_ref().filter(|(seen, _)| *seen == path) {
+        if let Some((_, found)) = known
+            .as_ref()
+            .filter(|(seen, found)| *seen == path && holds(found))
+        {
             return Ok(found.clone());
         }
         let found = find()?;
@@ -126,15 +133,27 @@ mod tests {
         let call = same_shell_for_call();
         assert_eq!(shell_candidates(), [WindowsShell::Cmd]);
 
+        // A folder on the search path from the start, and one that comes later.
+        let on_path = folder.join("before");
         let installed = folder.join("installed");
+        std::fs::create_dir(&on_path).unwrap();
         std::fs::create_dir(&installed).unwrap();
-        let shell = installed.join("pwsh.exe");
-        std::fs::write(&shell, "").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::env::set_var("PATH", &installed);
+        let install = |shell: std::path::PathBuf| {
+            std::fs::write(&shell, "").unwrap();
+            std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+            shell
+        };
+        install(installed.join("powershell.exe"));
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths([&on_path, &installed]).unwrap(),
+        );
 
         assert_eq!(shell_candidates(), [WindowsShell::Cmd]);
         drop(call);
-        assert_eq!(shell_candidates(), [WindowsShell::Pwsh, WindowsShell::Cmd]);
+        let old = [WindowsShell::Powershell, WindowsShell::Cmd];
+        assert_eq!(shell_candidates(), old);
+        install(on_path.join("pwsh.exe"));
+        assert_eq!(shell_candidates()[0], WindowsShell::Pwsh);
     }
 }

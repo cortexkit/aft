@@ -81,7 +81,7 @@ codesign --remove-signature "$work/aft"
 reject 'unsigned binary is forbidden' 'signature invalid' ck_aft_check_build_signature "$work/aft" test
 
 # An app folder is signed and checked whole, under its own identifier.
-app="$work/Code Tools.app"
+app="$work/Agent Foundational Toolkit.app"
 new_app() {
   rm -rf "$app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

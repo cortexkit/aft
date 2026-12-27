@@ -1,6 +1,7 @@
 //! Lossless and JPEG encoders for scaled `read` images.
 
 use std::borrow::Cow;
+use std::time::{Duration, Instant};
 
 use image::codecs::gif::GifEncoder;
 use image::codecs::jpeg::JpegEncoder;
@@ -8,7 +9,7 @@ use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncode
 use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder};
 
-use super::ImageKind;
+use super::{image_webp, ImageKind};
 
 /// PNG compression level for resized non-JPEG images. Measured in a release
 /// build on 1024x640 screenshots: level 9 (`Best`) took 155 ms on a textured
@@ -95,17 +96,39 @@ fn encode_webp_lossless_native(image: &DynamicImage) -> Result<Vec<u8>, String> 
     Ok(output)
 }
 
+fn encode_webp_lossless_libwebp(image: &DynamicImage, deadline: Instant) -> Option<Vec<u8>> {
+    // Leave room for the older encoder if libwebp aborts. The caller's receive
+    // timeout still bounds its wait between libwebp's progress callbacks.
+    if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(300) {
+        return None;
+    }
+    let stop_at = deadline - Duration::from_millis(30);
+    let (bytes, width, height, color) = lossless_pixels(image);
+    let (bytes, alpha) = match color {
+        ExtendedColorType::Rgb8 => (bytes, false),
+        ExtendedColorType::Rgba8 => (bytes, true),
+        ExtendedColorType::L8 => (Cow::Owned(image.to_rgb8().into_raw()), false),
+        ExtendedColorType::La8 => (Cow::Owned(image.to_rgba8().into_raw()), true),
+        _ => return None,
+    };
+    image_webp::encode(&bytes, width, height, alpha, stop_at)
+}
+
 /// Encode a non-JPEG scaled image without losing pixels. Broca's providers take
 /// WebP, so Broca gets the smaller of lossless WebP and PNG; every other caller
 /// gets PNG with no unneeded alpha channel and stronger compression.
 pub(super) fn encode_webp_or_png(
     image: &DynamicImage,
     allow_webp: bool,
+    deadline: Instant,
 ) -> Result<(Vec<u8>, &'static str), String> {
+    let png = encode_png(image);
     if !allow_webp {
-        return encode_png(image).map(|bytes| (bytes, ImageKind::Png.mime()));
+        return png.map(|bytes| (bytes, ImageKind::Png.mime()));
     }
-    match (encode_webp_lossless_native(image), encode_png(image)) {
+    let webp = encode_webp_lossless_libwebp(image, deadline)
+        .map_or_else(|| encode_webp_lossless_native(image), Ok);
+    match (webp, png) {
         (Ok(webp), Ok(png)) => {
             if webp.len() < png.len() {
                 Ok((webp, ImageKind::WebP.mime()))
@@ -124,19 +147,21 @@ pub(super) fn encode_fitted_image(
     kind: ImageKind,
     allow_lossy: bool,
     allow_webp: bool,
+    deadline: Instant,
 ) -> Result<(Vec<u8>, &'static str), String> {
     if kind == ImageKind::Jpeg && allow_lossy {
         return encode_jpeg(image).map(|bytes| (bytes, ImageKind::Jpeg.mime()));
     }
     // Lossless encoding retains alpha on transparent images and full precision
     // on 16-bit images; JPEG stays the last-resort fallback in the fit loop.
-    encode_webp_or_png(image, allow_webp)
+    encode_webp_or_png(image, allow_webp, deadline)
 }
 
 pub(super) fn encode_resized_image(
     image: &DynamicImage,
     kind: ImageKind,
     allow_webp: bool,
+    deadline: Instant,
 ) -> Result<(Vec<u8>, &'static str), String> {
     match kind {
         ImageKind::Jpeg => encode_jpeg(image).map(|bytes| (bytes, ImageKind::Jpeg.mime())),
@@ -159,7 +184,7 @@ pub(super) fn encode_resized_image(
                 .min_by_key(|(bytes, _)| bytes.len())
                 .ok_or_else(|| "image encode failed: no WebP resize encoder succeeded".to_string())
         }
-        _ => encode_webp_or_png(image, allow_webp),
+        _ => encode_webp_or_png(image, allow_webp, deadline),
     }
 }
 
@@ -1093,45 +1118,58 @@ mod tests {
 
     #[test]
     fn smaller_of_lossless_webp_and_png_wins_for_broca_only() {
-        // WebP-favorable fixture: WebP beats level-6 PNG.
-        let webp_fixture = webp_smaller_screenshot(1024, 640);
-        let webp = encode_webp_lossless_native(&webp_fixture).unwrap();
-        let png = encode_png(&webp_fixture).unwrap();
-        assert!(
-            webp.len() < png.len(),
-            "fixture should favor WebP: webp={} png={}",
-            webp.len(),
-            png.len()
-        );
-        let (chosen, mime) = encode_webp_or_png(&webp_fixture, true).unwrap();
+        let fixture = DynamicImage::ImageRgb8(screenshot_like_rgb(1024, 640));
+        let deadline = Instant::now() + super::super::IMAGE_PROCESS_TIMEOUT;
+        let old_webp = encode_webp_lossless_native(&fixture).unwrap();
+        let png = encode_png(&fixture).unwrap();
+        let (chosen, mime) = encode_webp_or_png(&fixture, true, deadline).unwrap();
         assert_eq!(mime, "image/webp");
-        assert_eq!(chosen, webp);
+        assert!(chosen.len() < png.len());
+        assert!(
+            chosen.len() * 4 <= old_webp.len() * 3,
+            "expected at least 25% savings: {} vs {} bytes",
+            chosen.len(),
+            old_webp.len()
+        );
         assert_eq!(
             image::load_from_memory(&chosen).unwrap().to_rgb8(),
-            webp_fixture.to_rgb8()
+            fixture.to_rgb8()
         );
 
-        // Non-Broca never receives WebP even when WebP is smaller.
-        let (non_broca, non_broca_mime) = encode_webp_or_png(&webp_fixture, false).unwrap();
+        let (non_broca, non_broca_mime) = encode_webp_or_png(&fixture, false, deadline).unwrap();
         assert_eq!(non_broca_mime, "image/png");
         assert_eq!(non_broca, png);
+    }
 
-        // PNG-favorable flat UI fixture: PNG is smaller, so Broca also gets PNG.
-        let png_fixture = DynamicImage::ImageRgb8(screenshot_like_rgb(1024, 640));
-        let p_png = encode_png(&png_fixture).unwrap();
-        let p_webp = encode_webp_lossless_native(&png_fixture).unwrap();
-        assert!(
-            p_png.len() < p_webp.len(),
-            "png={} webp={}",
-            p_png.len(),
-            p_webp.len()
-        );
-        let (chosen, mime) = encode_webp_or_png(&png_fixture, true).unwrap();
-        assert_eq!(mime, "image/png", "PNG is smaller so Broca must get PNG");
-        assert_eq!(chosen, p_png);
+    #[test]
+    fn short_deadline_keeps_the_existing_smaller_of_webp_and_png() {
+        let ui = DynamicImage::ImageRgb8(screenshot_like_rgb(1024, 640));
+        let textured = webp_smaller_screenshot(1024, 640);
+        let png = encode_png(&ui).unwrap();
+        let webp = encode_webp_lossless_native(&textured).unwrap();
         assert_eq!(
-            image::load_from_memory(&chosen).unwrap().to_rgb8(),
-            png_fixture.to_rgb8()
+            encode_webp_or_png(&ui, true, Instant::now()).unwrap(),
+            (png, "image/png")
+        );
+        assert_eq!(
+            encode_webp_or_png(&textured, true, Instant::now()).unwrap(),
+            (webp, "image/webp")
+        );
+    }
+
+    #[test]
+    fn libwebp_keeps_rgb_under_zero_alpha() {
+        let pixels = image::RgbaImage::from_fn(64, 32, |x, y| {
+            image::Rgba([217, x as u8, y as u8, [0, 100, 255][(x % 3) as usize]])
+        });
+        let fixture = DynamicImage::ImageRgba8(pixels.clone());
+        let deadline = Instant::now() + super::super::IMAGE_PROCESS_TIMEOUT;
+        let webp = encode_webp_lossless_libwebp(&fixture, deadline).unwrap();
+        assert_eq!(
+            image::load_from_memory_with_format(&webp, image::ImageFormat::WebP)
+                .unwrap()
+                .to_rgba8(),
+            pixels
         );
     }
 
