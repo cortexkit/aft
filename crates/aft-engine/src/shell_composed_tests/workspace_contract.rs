@@ -1,4 +1,4 @@
-const LOCKED_EXEC_REMOTE_CONTRACT: &str = "0.2.24";
+const LOCKED_EXEC_REMOTE_CONTRACT: &str = "0.2.26";
 
 #[test]
 fn accepted_021_vector_and_single_locked_contract_are_pinned() {

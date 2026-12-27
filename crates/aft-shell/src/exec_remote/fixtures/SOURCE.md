@@ -29,12 +29,12 @@ The matching upstream `SHA256SUMS` entries are:
 | `frames/accepted.jcs` | `7ee77dd3db1fb24f5c4bf7af02ba1c8af39c9d5ecfcbb55dcf68f62954705d4c` |
 | `frames/accepted.sha256` | `26a2ee885f7b0a9e2ad59451bd41c3768b363af9ebe0e2e9853a96fc3b6f2d43` |
 
-The `.worktreeinclude` caller uses `cortexkit-exec-remote-types` 0.2.24 (crate
-archive SHA-256 `ec87edea5bdc865e66a6d39bbb90c1c09cd8bfdd01a63ee93af41629bd6897d7`,
-Commons source revision `964cd087092114812301f8f2af8c63e0d0b988d9`). That archive
+The `.worktreeinclude` caller uses `cortexkit-exec-remote-types` 0.2.26 (crate
+archive SHA-256 `8662f12bdaf241b28bfcb1325fabc27ac8f5b824870c2afb62089d22f659851a`,
+Commons source revision `a80e547bd3caddd955dc0b4990b692c3007f514b`). That archive
 does not ship `frames/accepted.*`. The frozen Prefrontal vectors above keep
 their original bytes and provenance: the tests pin all three published hashes,
-check JCS equivalence, and decode them with the single locked 0.2.24 caller.
+check JCS equivalence, and decode them with the single locked 0.2.26 caller.
 
 `reports/crate-local-server-reports-{all,unchanged,older-runner,detached-head,truncated-untracked}.{jcs,sha256}`
 were copied byte-for-byte from the published `cortexkit-exec-remote-types` 0.2.2
