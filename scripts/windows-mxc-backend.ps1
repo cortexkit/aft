@@ -223,9 +223,10 @@ $log = Join-Path $proof 'log.txt'
 if (Test-Path $log) { Get-Content $log }
 $endToEndExit = if (Test-Path $exitPath) { (Get-Content $exitPath).Trim() } else { 'none' }
 Write-Host "MXC end-to-end secret tests as a standard user: exit $endToEndExit"
-# Every test must have run; a filter that matches nothing also exits 0.
+# Every test must have run; a filter that matches nothing also exits 0. Change
+# the number together with the tests.
 $endToEndPassed = $endToEndExit -eq '0' -and
-    (Select-String -Quiet -LiteralPath $log -Pattern 'test result: ok\. 6 passed')
+    (Select-String -Quiet -LiteralPath $log -Pattern 'test result: ok\. 8 passed')
 # Report every group before failing, so one run shows all of them.
 if ($suiteExit -ne 0 -or $failures -ne 0 -or -not $endToEndPassed) {
     # Windows may record a process crash shortly after the test runner sees the exit.
