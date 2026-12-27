@@ -1542,9 +1542,9 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "commands/glob.rs",
-        enclosing_item: "exact_file_glob_with_ready_index_matches_basename_without_widening_scope, exact_file_glob_fallback_matches_basename_without_widening_scope, outside_project_glob_keeps_shallow_matches_at_the_entry_cap",
+        enclosing_item: "exact_file_glob_with_ready_index_matches_basename_without_widening_scope, exact_file_glob_fallback_matches_basename_without_widening_scope",
         location_or_primitive: "test walk_truncated assertions",
-        reason: "test-only assertions on walk_truncated for exact-file discovery and for direct matches kept at the entry cap; they do not cut a list or produce a tool response",
+        reason: "test-only assertions on walk_truncated for indexed and fallback exact-file discovery; they do not cut a list or produce a tool response",
     },
     // Checkpoint and restore results name their first files and then say how
     // many more there are; the checkpoint itself always covers every file.
