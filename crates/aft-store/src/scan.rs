@@ -616,8 +616,8 @@ fn record_file(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(_) => return Some(unreadable(relative, StatEvidence::default(), counters)),
     };
-    let mode = file_mode(path);
-    // Unchanged bytes are reused, but whether a file is read and indexed is
+    // Unchanged bytes are reused, and so is the mode, whose change would show in
+    // the file's change time. But whether a file is read and indexed is
     // this scan's policy: a limit raised or lowered since the earlier scan
     // reclassifies the file, and an unread file may now have to be read.
     let class = policy.class(&relative, stat.size);
@@ -626,11 +626,9 @@ fn record_file(
         && policy.class_of(previous) == class
     {
         counters.reused.fetch_add(1, Ordering::Relaxed);
-        return Some(PathRecord {
-            mode,
-            ..previous.clone()
-        });
+        return Some(previous.clone());
     }
+    let mode = file_mode(path);
     if class == SizeClass::Unread {
         counters.oversize.fetch_add(1, Ordering::Relaxed);
         let content = ContentKey::stand_in(&relative, &evidence_bytes(&stat));
@@ -1005,6 +1003,28 @@ mod tests {
         assert_eq!(paths(&state), vec!["src/kept.txt".to_string()]);
         assert_eq!(sink.calls.load(Ordering::Relaxed), 1);
         assert!(state.skipped_directories().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_file_keeps_its_record_and_a_changed_mode_is_seen() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("run.sh");
+        std::fs::write(&file, "echo").unwrap();
+        let again = |previous: Option<&CheckoutState>| {
+            let sink = Collect::default();
+            let state = scan(dir.path(), &ScanPolicy::default(), previous, &sink)
+                .unwrap()
+                .state;
+            (aged(&state), sink.calls.load(Ordering::Relaxed))
+        };
+        let (first, _) = again(None);
+        assert_eq!(first.paths()[0].mode, 0o100_644);
+        let (same, read) = again(Some(&first));
+        assert_eq!((same.paths()[0].mode, read), (0o100_644, 0));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(again(Some(&same)).0.paths()[0].mode, 0o100_755);
     }
 
     #[cfg(unix)]
