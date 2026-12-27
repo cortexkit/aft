@@ -1112,6 +1112,18 @@ fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
         .filter(|&index| index < earliest_later_start)
         .count();
 
+    // Cargo announces each binary on stderr, which can be captured apart from
+    // the tests' own lines, so a start then has no header beside it. If every
+    // announced binary reported, a start left over is a test's own child.
+    let announced = lines
+        .iter()
+        .zip(successes)
+        .filter(|(line, success)| !**success && cargo_test_binary_header(line).is_some())
+        .count();
+    if announced == binaries {
+        cut_off_binaries = 0;
+    }
+
     if binaries == 0 || binaries + cut_off_binaries < 2 {
         return None;
     }
@@ -2102,6 +2114,32 @@ error: could not compile `demo` (lib test) due to 1 previous error
             "{}",
             result.text
         );
+    }
+
+    #[test]
+    fn cargo_test_total_counts_announced_binaries_when_stderr_comes_apart() {
+        let tests = "\nrunning 3 tests\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\nrunning 1 test\n\nrunning 1 test\ntest reads_the_stopped_store ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s\n";
+        let headers = "     Running unittests src/lib.rs (target/debug/deps/vault-123)\n     Running tests/doctor.rs (target/debug/deps/doctor-456)\n";
+        let total = "cargo test total: 4 passed, 0 failed, 0 ignored across 2 binaries";
+        for (output, expected) in [
+            (format!("{tests}{headers}"), total.to_string()),
+            (format!("{headers}{tests}"), total.to_string()),
+            (
+                format!(
+                    "{tests}{headers}     Running tests/lost.rs (target/debug/deps/lost-789)\n"
+                ),
+                format!(
+                    "{total} (incomplete: 1 test binary was cut off before reporting a result)"
+                ),
+            ),
+        ] {
+            let result = compress_test(&output, Some(0));
+            assert!(
+                result.text.lines().any(|line| line == expected),
+                "{}",
+                result.text
+            );
+        }
     }
 
     #[test]
