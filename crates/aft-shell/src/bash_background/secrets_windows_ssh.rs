@@ -1,11 +1,13 @@
 //! On Windows, make a call and its Git run the ssh client that AFT serves. Git for
 //! Windows puts its own ssh first, and that one can't open AFT's agent pipe.
 
+use std::ffi::OsString;
 use std::path::Path;
 
 /// The verified ssh client of one admitted call.
 pub(crate) struct SshClient {
     path: String,
+    starter: bool,
 }
 
 impl SshClient {
@@ -13,11 +15,35 @@ impl SshClient {
         let path = crate::windows_path::normalize_windows_path(path);
         Some(Self {
             path: path.to_str()?.to_owned(),
+            starter: false,
         })
     }
 
-    /// The variable that names this client for Git's remotes, unless the call
-    /// already chooses one. `is_set` must ignore case, as Windows does.
+    pub(crate) fn for_starter(path: &Path) -> Option<Self> {
+        Some(Self {
+            starter: true,
+            ..Self::new(path)?
+        })
+    }
+
+    pub(crate) fn prepend_to(&self, path: &mut OsString) {
+        if self.starter {
+            if let Some(folder) = Path::new(&self.path).parent() {
+                if let Ok(joined) = std::env::join_paths(
+                    std::iter::once(folder.to_path_buf()).chain(std::env::split_paths(path)),
+                ) {
+                    *path = joined;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn git_variant(&self) -> Option<(&'static str, &'static str)> {
+        self.starter.then_some(("GIT_SSH_VARIANT", "ssh"))
+    }
+
+    /// Git for Windows prepends its own `bin` folders, so `PATH` alone cannot
+    /// select the starter for Git. `is_set` must ignore case, as Windows does.
     ///
     /// Git lets `core.sshCommand` win over `GIT_SSH`, but not over
     /// `GIT_SSH_COMMAND`, so this keeps the user's own configuration working.
@@ -71,5 +97,24 @@ mod tests {
         );
         let network = SshClient::new(Path::new(r"\\server\share\ssh.exe")).unwrap();
         assert_eq!(network.bash_path_entry(), None);
+    }
+
+    #[test]
+    fn local_secret_ssh_starter_selects_the_git_ssh_variant() {
+        let client = SshClient::for_starter(Path::new(r"C:\AFT state\bin\ssh.exe")).unwrap();
+        assert_eq!(client.git_variant(), Some(("GIT_SSH_VARIANT", "ssh")));
+        assert_eq!(
+            client.git_variable(|_| false).unwrap().1,
+            r"C:\AFT state\bin\ssh.exe"
+        );
+        assert!(client
+            .git_variable(|name| name == "GIT_SSH_COMMAND")
+            .is_none());
+        let mut path = OsString::from(r"C:\Program Files\Git\usr\bin");
+        client.prepend_to(&mut path);
+        assert_eq!(
+            std::env::split_paths(&path).next().unwrap(),
+            Path::new(r"C:\AFT state\bin")
+        );
     }
 }

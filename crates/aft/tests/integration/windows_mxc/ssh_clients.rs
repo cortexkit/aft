@@ -311,9 +311,13 @@ fn windows_mxc_secrets_end_to_end_only_a_verified_ssh_changes_the_calls_environm
         };
         failures.check(
             &format!("verified ssh.exe in {launch:?}"),
-            verified[0].eq_ignore_ascii_case(&path)
-                && verified[1].eq_ignore_ascii_case(&ssh)
-                && verified[2].is_empty(),
+            if launch.sandbox.is_some() {
+                starter_on_path(launch.shell, &verified) && verified[2].is_empty()
+            } else {
+                verified[0].eq_ignore_ascii_case(&path)
+                    && verified[1].eq_ignore_ascii_case(&ssh)
+                    && verified[2].is_empty()
+            },
             (&verified, &path),
         );
 
@@ -325,7 +329,13 @@ fn windows_mxc_secrets_end_to_end_only_a_verified_ssh_changes_the_calls_environm
         let (ordinary, admitted) = (seen(launch, false), seen(launch, true));
         failures.check(
             &format!("unverified ssh.exe in {launch:?}"),
-            admitted == ordinary && admitted[1].is_empty(),
+            if launch.sandbox.is_some() {
+                // Sandboxed calls select trusted System32 OpenSSH before even
+                // looking at the writable PATH entry. Host calls keep first-match refusal.
+                starter_on_path(launch.shell, &admitted) && admitted[2].is_empty()
+            } else {
+                admitted == ordinary && admitted[1].is_empty()
+            },
             (&admitted, &ordinary),
         );
 
@@ -344,6 +354,24 @@ fn windows_mxc_secrets_end_to_end_only_a_verified_ssh_changes_the_calls_environm
         }
     }
     failures.finish(String::new);
+}
+
+fn starter_on_path(shell: BashShell, seen: &[String; 3]) -> bool {
+    let [path, git_ssh, _] = seen;
+    let program = Path::new(git_ssh);
+    if !program.is_absolute() || !git_ssh.ends_with(r"\control\bin\ssh.exe") {
+        return false;
+    }
+    let folder = program.parent().unwrap();
+    if shell == BashShell::Powershell {
+        std::env::split_paths(path).any(|entry| entry == folder)
+    } else {
+        let folder = folder.to_str().unwrap().replace('\\', "/");
+        let (drive, tail) = folder.split_once(':').unwrap();
+        path.split(':')
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case(&format!("/{drive}{tail}")))
+    }
 }
 
 #[test]

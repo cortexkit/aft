@@ -1,8 +1,9 @@
 //! Lets ssh in a sandbox that closes `~/.ssh` find the servers the person knows.
 //!
 //! The call gets a scrambled copy of the known servers, and a folder at the front of
-//! its `PATH` with an `ssh` that points the real ssh to the copy. Git and rsync start
-//! ssh through `PATH`, so they use it too.
+//! its `PATH` with an `ssh` that points the real ssh to the copy. Programs that
+//! start ssh through `PATH` use it too. AFT also sets `GIT_SSH` on Windows if the
+//! call hasn't chosen a client, because Git for Windows puts its own programs first.
 //!
 //! For each key of `~/.ssh` that the call names, the starter also points ssh to a copy
 //! of the public half. ssh then finds the key among those that AFT's agent offers.
@@ -15,11 +16,18 @@ use super::caller::ProcessIdentity;
 use super::known_hosts::KnownHosts;
 use super::ssh_key_copies::NamedKey;
 use super::trusted_binary::TrustedBinary;
+#[cfg(unix)]
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+#[cfg_attr(unix, path = "ssh_starter/unix.rs")]
+#[cfg_attr(windows, path = "ssh_starter/windows.rs")]
+mod platform;
+#[cfg(any(windows, test))]
+#[path = "ssh_starter/windows_paths.rs"]
+mod windows_paths;
 
 /// The folder with the starters, inside the call's control folder.
 const PROGRAMS: &str = "bin";
@@ -61,19 +69,24 @@ struct KeyCopy {
 impl KeyCopy {
     /// `None` if ssh can't read one of the paths back. ssh looks for the file after `-i`
     /// before it expands `%`, so a path with `%` has no spelling that works there.
-    fn new(control: &Path, key: &NamedKey) -> Option<Self> {
+    fn new(control: &Path, key: &NamedKey, style: &PathStyle) -> Option<Self> {
         let copy = control.join(KEYS).join(format!("{}.pub", key.name));
-        path_option("IdentityFile", &copy)?;
-        let argument = copy.to_str().filter(|path| !path.contains('%'))?.to_owned();
+        let argument = style.spell(&copy)?;
+        option_text("IdentityFile", &argument)?;
+        if argument.contains('%') {
+            return None;
+        }
         Some(Self {
             name: key.name.clone(),
             argument,
-            real: path_option("IdentityFile", &key.file)?,
+            real: style.identity_option(key)?,
             copy,
         })
     }
 
     fn is_named_in(&self, argument: &str) -> bool {
+        #[cfg(windows)]
+        let argument = &argument.replace('\\', "/");
         argument
             .strip_suffix(".pub")
             .unwrap_or(argument)
@@ -95,50 +108,59 @@ impl Starter {
         ssh: &TrustedBinary,
         copying: &[(&str, TrustedBinary)],
         keys: &[NamedKey],
+        #[cfg(windows)] launcher: &Path,
     ) -> Option<Self> {
         let control = control.canonicalize().ok()?;
         let folder = control.join(PROGRAMS);
         std::env::join_paths([&folder]).ok()?;
         let copy = control.join("known_hosts");
+        let style = PathStyle::for_ssh(ssh.path());
         let programs = std::iter::once(("ssh", ssh))
             .chain(copying.iter().map(|(name, binary)| (*name, binary)))
-            .map(|(name, binary)| Some((folder.join(name), binary.path().to_str()?)))
+            .map(|(name, binary)| {
+                Some((
+                    platform::executable(&folder, name),
+                    platform::program_text(binary.path())?,
+                ))
+            })
             .collect::<Option<Vec<_>>>()?;
         let keys = keys
             .iter()
-            .filter_map(|key| Some((KeyCopy::new(&control, key)?, key.public.as_str())))
+            .filter_map(|key| Some((KeyCopy::new(&control, key, &style)?, key.public.as_str())))
             .collect::<Vec<_>>();
         let (keys, public_keys): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
         let starter = Self {
-            option: path_option("UserKnownHostsFile", &copy)?,
+            option: option_text("UserKnownHostsFile", &style.spell(&copy)?)?,
             keys,
-            programs: programs.iter().map(|(path, _)| path.clone()).collect(),
-            ssh: ssh.path().to_str()?.to_owned(),
+            programs: programs
+                .iter()
+                .flat_map(|(path, _)| platform::program_files(path))
+                .collect(),
+            ssh: platform::program_text(ssh.path())?,
             starts: temp.join(STARTS),
             at_agent: Mutex::default(),
             folder,
             copy,
         };
-        let starts = starter.starts.to_str()?;
+        let starts = platform::program_text(&starter.starts)?;
         let install = || -> io::Result<()> {
             let (copy, left_out) = known_hosts.scrambled_copy()?;
             if left_out > 0 {
                 crate::slog_debug!("{left_out} known-hosts lines are not in the sandboxed copy");
             }
-            crate::private_storage::write(&starter.copy, copy)?;
-            set_mode(&starter.copy, 0o400)?;
+            platform::write_data(&starter.copy, &copy)?;
             if !starter.keys.is_empty() {
                 crate::private_storage::create_dir(&control.join(KEYS))?;
             }
             for (key, public) in starter.keys.iter().zip(&public_keys) {
-                crate::private_storage::write(&key.copy, public)?;
-                set_mode(&key.copy, 0o400)?;
+                platform::write_data(&key.copy, public)?;
             }
             crate::private_storage::create_dir(&starter.folder)?;
             for (path, program) in &programs {
-                let script = script(program, &starter.option, starts, &starter.keys);
-                crate::private_storage::write_executable(path, script.as_bytes())?;
-                set_mode(path, 0o500)?;
+                #[cfg(unix)]
+                platform::install(path, program, &starter.option, &starts, &starter.keys)?;
+                #[cfg(windows)]
+                platform::install(path, program, &starter, &starts, launcher)?;
             }
             Ok(())
         };
@@ -159,9 +181,25 @@ impl Starter {
     }
 
     /// `path` with the starters before every other program.
+    #[cfg(unix)]
     pub(crate) fn first_on(&self, path: &OsStr) -> Option<OsString> {
         let entries = std::iter::once(self.folder.clone()).chain(std::env::split_paths(path));
         std::env::join_paths(entries).ok()
+    }
+
+    /// The sandbox can traverse and execute the starter directory without being
+    /// able to change its options or add a new program there.
+    #[cfg(windows)]
+    pub(crate) fn grants(&self) -> impl Iterator<Item = &Path> {
+        [&self.folder, &self.copy]
+            .into_iter()
+            .map(PathBuf::as_path)
+            .chain(self.keys.first().and_then(|key| key.copy.parent()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn executable(&self) -> PathBuf {
+        platform::executable(&self.folder, "ssh")
     }
 
     /// Undoes what the starter did to an ssh command line, so that an approval shows
@@ -239,16 +277,40 @@ impl Starter {
     }
 }
 
-fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+struct PathStyle(#[cfg(windows)] windows_paths::Ssh);
+
+impl PathStyle {
+    fn for_ssh(_path: &Path) -> Self {
+        Self(
+            #[cfg(windows)]
+            windows_paths::Ssh::for_program(_path.to_str().unwrap_or_default()),
+        )
+    }
+
+    fn spell(&self, path: &Path) -> Option<String> {
+        #[cfg(unix)]
+        return Some(path.to_str()?.to_owned());
+        #[cfg(windows)]
+        return self.0.spell(path.to_str()?);
+    }
+
+    fn identity_option(&self, key: &NamedKey) -> Option<String> {
+        #[cfg(unix)]
+        return option_text("IdentityFile", &self.spell(&key.file)?);
+        #[cfg(windows)]
+        // AFT resolves this against the real home, not Git Bash's or MXC's.
+        return option_text(
+            "IdentityFile",
+            &format!("~/.ssh/{}", key.file.file_name()?.to_str()?),
+        );
+    }
 }
 
 /// The option that names a file, or `None` if ssh can't read this path back.
 ///
 /// ssh splits the value into words, then expands `%` and `${`. It has no escape for
 /// `${`.
-fn path_option(option: &str, path: &Path) -> Option<String> {
-    let path = path.to_str()?;
+fn option_text(option: &str, path: &str) -> Option<String> {
     if path.contains("${") || path.contains(char::is_control) {
         return None;
     }
@@ -259,113 +321,11 @@ fn path_option(option: &str, path: &Path) -> Option<String> {
     Some(format!("{option}=\"{path}\""))
 }
 
-/// ssh's options without and with a value. scp and sftp use some of them differently,
-/// which can only make the starter overlook a key.
-const FLAGS: &str = "46AaCfGgKkMNnqsTtVvXxYy";
-const WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
-
-/// A call that names its own list or configuration file keeps it, because the option
-/// with the copy would win over that configuration file. The patterns may match too
-/// much: then the program doesn't get the copy of the known servers.
-///
-/// For a jump host, ssh starts a second ssh without the copy, so a failure there says
-/// nothing about the person's list. Such a start isn't counted in `starts`.
-///
-/// An `-i` doesn't replace the `IdentityFile` lines of a configuration file, so every
-/// call gets the copies of its `keys`.
-///
-/// `exec` keeps the process id and makes the process the real program, which is what
-/// AFT's agent checks.
-fn script(program: &str, option: &str, starts: &str, keys: &[KeyCopy]) -> String {
-    let any_case = |name: &str| {
-        name.chars()
-            .map(|c| format!("[{}{}]", c.to_ascii_uppercase(), c.to_ascii_lowercase()))
-            .collect::<String>()
-    };
-    let mut script = format!(
-        "#!/bin/sh\n\
-         _aft_own=\n\
-         _aft_jump=\n\
-         {init}\
-         for _aft_argument do\n\
-         case $_aft_argument in\n\
-         -F*|-[!o-]*F*|*{own_list}*) _aft_own=1 ;;\n\
-         -J*|-[!o-]*J*|*{jump}*) _aft_jump=1 ;;\n\
-         esac\n",
-        init = if keys.is_empty() {
-            String::new()
-        } else {
-            let keys = (0..keys.len()).map(|n| format!("_aft_key{n}=\n"));
-            keys.collect::<String>() + "_aft_option=\n_aft_operands=\n"
-        },
-        own_list = any_case("UserKnownHostsFile"),
-        jump = any_case("ProxyJump"),
-    );
-    if !keys.is_empty() {
-        // Join an option with its value. After the server's name comes the remote
-        // command, whose options are not ssh's.
-        script.push_str(&format!(
-            "case $_aft_option in\n\
-             -[{WITH_VALUE}]|-[{FLAGS}]*[{WITH_VALUE}])\n\
-             _aft_word=$_aft_option$_aft_argument\n\
-             _aft_option= ;;\n\
-             *)\n\
-             _aft_word=$_aft_argument\n\
-             _aft_option=$_aft_argument\n\
-             case $_aft_argument in\n\
-             -*) ;;\n\
-             *) _aft_operands=.$_aft_operands ;;\n\
-             esac ;;\n\
-             esac\n\
-             case $_aft_operands in ..*) continue ;; esac\n"
-        ));
-    }
-    let identity = any_case("IdentityFile");
-    for (number, key) in keys.iter().enumerate() {
-        let private = quote(&format!(".ssh/{}", key.name));
-        let public = quote(&format!(".ssh/{}.pub", key.name));
-        let patterns = [private, public]
-            .iter()
-            .flat_map(|file| {
-                [
-                    format!("-i*{file}"),
-                    format!("-[{FLAGS}]*i*{file}"),
-                    format!("-o{identity}[!A-Za-z]*{file}"),
-                ]
-            })
-            .collect::<Vec<_>>()
-            .join("|");
-        script.push_str(&format!(
-            "case $_aft_word in {patterns}) _aft_key{number}=1 ;; esac\n"
-        ));
-    }
-    script.push_str("done\n");
-    // The last one added is the first argument.
-    for (number, key) in keys.iter().enumerate().rev() {
-        script.push_str(&format!(
-            "[ \"$_aft_key{number}\" ] && set -- -i {} \"$@\"\n",
-            quote(&key.argument)
-        ));
-    }
-    script.push_str(&format!(
-        "[ \"$_aft_own\" ] && exec {program} \"$@\"\n\
-         [ \"$_aft_jump\" ] || printf . 2>/dev/null >>{starts}\n\
-         exec {program} -o {option} \"$@\"\n",
-        program = quote(program),
-        starts = quote(starts),
-        option = quote(option),
-    ));
-    script
-}
-
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::known_hosts::{test_key, KnownHosts};
     use super::super::statement::quote_argv;
+    use super::platform::{quote, script, set_mode};
     use super::*;
     use base64::Engine;
     use std::process::Command;
@@ -488,7 +448,7 @@ mod tests {
         let root = scratch();
         let keys = named(root.path(), &["id_x", "b"])
             .iter()
-            .map(|key| KeyCopy::new(root.path(), key).unwrap())
+            .map(|key| KeyCopy::new(root.path(), key, &PathStyle()).unwrap())
             .collect::<Vec<_>>();
         let [x, b] = [0, 1].map(|n| keys[n].argument.as_str());
         let option = ["-o", "OPTION=\"a b\""];
@@ -536,7 +496,8 @@ mod tests {
     fn a_name_in_the_script_is_only_text() {
         let root = scratch();
         for name in ["$(touch planted)", "a'b", "*", "a b;c"] {
-            let key = KeyCopy::new(root.path(), &named(root.path(), &[name])[0]).unwrap();
+            let key =
+                KeyCopy::new(root.path(), &named(root.path(), &[name])[0], &PathStyle()).unwrap();
             let copy = key.argument.clone();
             let keys = [key];
             let file = format!("/h/.ssh/{name}");
