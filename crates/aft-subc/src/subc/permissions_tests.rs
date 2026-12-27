@@ -388,7 +388,12 @@ fn permissions_program_rows_have_card_provenance_and_revoke_without_stopping() {
         "card_ref": "el_escape",
         "source": "person"
     });
-    assert_eq!(list_all(&db), [expected]);
+    let rows = list_all(&db);
+    assert!(rows[0].get("words").is_some());
+    assert_eq!(
+        rows.into_iter().map(without_words).collect::<Vec<_>>(),
+        [expected]
+    );
     let filtered = |agent_id| {
         answer(
             Some(&db),
@@ -476,7 +481,7 @@ fn permissions_program_table_is_optional_for_readonly_listing() {
 }
 
 /// The fields a `permissions/v1` row may carry, and those it must.
-const ROW_FIELDS: [&str; 15] = [
+const ROW_FIELDS: [&str; 16] = [
     "id",
     "agent_id",
     "holder",
@@ -492,6 +497,7 @@ const ROW_FIELDS: [&str; 15] = [
     "source",
     "granted_at_bound",
     "ends_with_holder",
+    "words",
 ];
 const REQUIRED_ROW_FIELDS: [&str; 7] = [
     "id",
@@ -539,6 +545,11 @@ fn assert_contract_row(row: &Value) {
         }
         other => panic!("AFT never holds a grant as {other:?}: {row}"),
     }
+}
+
+fn without_words(mut row: Value) -> Value {
+    row.as_object_mut().unwrap().remove("words");
+    row
 }
 
 #[test]
@@ -1011,13 +1022,16 @@ fn permissions_list_matches_the_published_sample() {
     }
     assert_eq!(sample["method"], LIST_OPERATION);
     assert_eq!(sample["route"]["principal"], "reserved:cingulate");
-    let reply = list(&db.lock().unwrap(), None, &[home]).unwrap();
-    reply["grants"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .for_each(assert_contract_row);
-    assert_eq!(reply, sample["reply"]);
+    let mut reply = list(&db.lock().unwrap(), None, &[home]).unwrap();
+    for row in reply["grants"].as_array_mut().unwrap() {
+        assert_contract_row(row);
+        assert!(row.as_object_mut().unwrap().remove("words").is_some());
+    }
+    // A reader that ignores the new member gets exactly the published reply.
+    assert_eq!(
+        serde_json::to_vec(&reply).unwrap(),
+        serde_json::to_vec(&sample["reply"]).unwrap()
+    );
 }
 
 /// Pin provenance to Cingulate's tagged cross-provider sample. Its app-specific
@@ -1102,6 +1116,7 @@ fn permissions_list_matches_published_grant_sources_sample() {
         // worker's, so each carries it. The ends-with-holder sample pins it.
         assert_eq!(actual["ends_with_holder"], true);
         actual.as_object_mut().unwrap().remove("ends_with_holder");
+        actual.as_object_mut().unwrap().remove("words");
         for field in ["module", "scope", "subject_label", "scope_label"] {
             actual.as_object_mut().unwrap().remove(field);
             expected.as_object_mut().unwrap().remove(field);
@@ -1186,6 +1201,7 @@ fn permissions_list_matches_published_ends_with_holder_sample() {
     by_id(&mut expected);
     for (actual, expected) in actual.iter_mut().zip(expected.iter_mut()) {
         assert_contract_row(actual);
+        actual.as_object_mut().unwrap().remove("words");
         for field in ["module", "scope", "subject_label", "scope_label"] {
             actual.as_object_mut().unwrap().remove(field);
             expected.as_object_mut().unwrap().remove(field);

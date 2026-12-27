@@ -17,6 +17,10 @@ static RECORDINGS: LazyLock<Value> = LazyLock::new(|| {
 const ENGLISH: &str = include_str!("../../../../../test-vectors/aft-card-words-v1/en.ftl");
 
 pub(crate) fn check_text(english: &Value, words: &Value) {
+    check_text_with_english(english, words, ENGLISH);
+}
+
+pub(crate) fn check_text_with_english(english: &Value, words: &Value, catalog: &str) {
     if english.as_str().is_none_or(str::is_empty) {
         assert!(words.is_null(), "extra words for {english}: {words}");
         return;
@@ -31,7 +35,7 @@ pub(crate) fn check_text(english: &Value, words: &Value) {
     assert!(phrase.module.is_none(), "AFT owns this phrase: {words}");
     let list = cortexkit_causes::CauseList::new("aft").with_phrases(definitions());
     list.allows_phrase(&phrase).unwrap();
-    let mut pattern = ENGLISH
+    let mut pattern = catalog
         .lines()
         .filter_map(|line| line.split_once(" = "))
         .find_map(|(id, pattern)| (id == phrase.code).then_some(pattern))
@@ -41,10 +45,19 @@ pub(crate) fn check_text(english: &Value, words: &Value) {
     while let Some((before, after)) = pattern.split_once("{ $") {
         english_from_phrase.push_str(before);
         let (name, rest) = after.split_once(" }").unwrap();
-        let value = phrase.values[name].to_json();
-        match value.as_str() {
-            Some(text) => english_from_phrase.push_str(text),
-            None => english_from_phrase.push_str(&value.as_u64().unwrap().to_string()),
+        match &phrase.values[name] {
+            cortexkit_causes::Value::String(text) => english_from_phrase.push_str(text),
+            cortexkit_causes::Value::Integer(count) => {
+                english_from_phrase.push_str(&count.to_string())
+            }
+            cortexkit_causes::Value::Thing {
+                name: Some(name), ..
+            } => english_from_phrase.push_str(name),
+            cortexkit_causes::Value::Names { names, total } => {
+                assert_eq!(*total, names.len() as u64, "a row must list all its names");
+                english_from_phrase.push_str(&names.join(", "));
+            }
+            value => panic!("unsupported sample value {value:?}"),
         }
         pattern = rest;
         used += 1;

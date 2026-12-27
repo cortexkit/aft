@@ -93,7 +93,7 @@ impl Wording {
         self.text([(count.to_string(), cortexkit_causes::Value::count(count))])
     }
 
-    fn text(
+    pub(crate) fn text(
         &self,
         values: impl IntoIterator<Item = (String, cortexkit_causes::Value)>,
     ) -> CardText {
@@ -138,6 +138,14 @@ wordings! {
     WRITE_TREE: "permission_write_tree", "sentence", "Reason for permission to read and change a folder tree.", ["Covers reading and changing everything in this folder, except places that are always closed, such as saved logins."], [];
     WRITE_FILE: "permission_write_file", "sentence", "Reason for permission to read and change one file.", ["Covers reading and changing this file only."], [];
     SHELL: "permission_bash", "sentence", "Reason for permission to run a shell command.", ["bash command requires permission"], [];
+    ROW_READ_FILE: "permission_row_read_file", "label", "Line below the path of a read-only file grant on the Permissions page.", ["read the file ", ""], [name("file")];
+    ROW_READ_TREE: "permission_row_read_tree", "label", "Line below the path of a read-only folder grant on the Permissions page.", ["read files in ", ""], [name("folder")];
+    ROW_WRITE_FILE: "permission_row_write_file", "label", "Line below the path of a read-and-write file grant on the Permissions page.", ["read and change the file ", ""], [name("file")];
+    ROW_WRITE_TREE: "permission_row_write_tree", "label", "Line below the path of a read-and-write folder grant on the Permissions page.", ["read and change files in ", ""], [name("folder")];
+    ROW_PROGRAMS: "permission_row_programs", "label", "Line below the project name of a program grant on the Permissions page.", ["Can run outside the sandbox: ", ""], [StaticValueSpec::new("programs", cortexkit_causes::ValueType::Names)];
+    ROW_PROGRAMS_WITH_CHECKOUTS: "permission_row_programs_with_checkouts", "label", "Line below the project name of a program grant that also covers checkouts on the Permissions page.", ["Can run outside the sandbox: ", ". Also in these checkouts: ", ""], [StaticValueSpec::new("programs", cortexkit_causes::ValueType::Names), StaticValueSpec::new("checkouts", cortexkit_causes::ValueType::Names)];
+    ROW_REMOTE_READ: "permission_row_remote_read", "label", "Line below the path of a remote read-only folder grant on the Permissions page; names the Fonso and its computer.", ["", " on ", ""], [StaticValueSpec::thing("agent", "fonso"), name("computer")];
+    ROW_REMOTE_WRITE: "permission_row_remote_write", "label", "Line below the path of a remote read-and-write folder grant on the Permissions page; names the Fonso and its computer.", ["", " on ", ""], [StaticValueSpec::thing("agent", "fonso"), name("computer")];
     REMOTE_READ: "permission_remote_read", "sentence", "Reason for a Fonso on another computer to read a folder.", ["", " on ", " wants to read files in ", "."], [name("agent"), name("computer"), name("folder")];
     REMOTE_WRITE: "permission_remote_write", "sentence", "Reason for a Fonso on another computer to read and edit a folder.", ["", " on ", " wants to read and edit files in ", "."], [name("agent"), name("computer"), name("folder")];
     MACOS_STEPS: "permission_macos_steps", "sentence", "Instructions for allowing a program to read a folder in macOS System Settings.", ["System Settings → Privacy & Security → Files and Folders: allow ", " access to this folder, then retry."], [name("program")];
