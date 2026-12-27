@@ -1,13 +1,17 @@
 /**
- * The shell calls of each assistant message, and the background tasks they
- * started.
+ * The shell calls of each assistant message, the background tasks they
+ * started, and the calls in progress that can change files.
  *
  * A model can send a command and the watch on it in one message. OpenCode 2
  * starts each call when it arrives in the stream, so the watch can run before
- * the command is started, or before it arrives.
+ * the command is started, or before it arrives. In the same way, a read can
+ * run before the command that writes its file has ended.
  */
 
 const SHELL_TOOLS = new Set(["bash", "aft_bash"]);
+/** Names without the `aft_` prefix, which a tool has beside the host's own tool. */
+const WRITING_TOOLS = new Set(["bash", "write", "edit", "apply_patch"]);
+const READING_TOOLS = new Set(["read", "grep", "glob", "search", "outline", "zoom"]);
 
 /** Longest wait for shell calls of the same message that are still in progress. */
 const SIBLING_WAIT_MS = 10_000;
@@ -43,6 +47,12 @@ interface MessageContext {
 }
 
 const notes = new Map<string, MessageNote>();
+/** For each message, the ends of its calls in progress that can change files. */
+const writers = new Map<string, Set<Promise<void>>>();
+
+function bareName(tool: string): string {
+  return tool.startsWith("aft_") ? tool.slice(4) : tool;
+}
 
 function noteKey(context: MessageContext): string | undefined {
   const { sessionID, messageID } = context;
@@ -76,16 +86,62 @@ function openNote(key: string, sessionID: string): MessageNote {
   return note;
 }
 
+function beginWrite(key: string): () => void {
+  let resolve = () => {};
+  const ended = new Promise<void>((done) => {
+    resolve = done;
+  });
+  const running = writers.get(key) ?? new Set();
+  writers.set(key, running.add(ended));
+  return () => {
+    running.delete(ended);
+    if (running.size === 0 && writers.get(key) === running) writers.delete(key);
+    resolve();
+  };
+}
+
 /** Note that a call of `tool` started. The caller runs the result when the call ends. */
 export function beginMessageCall(tool: string, context: MessageContext): () => void {
   const key = noteKey(context);
-  if (key === undefined || !SHELL_TOOLS.has(tool)) return () => {};
+  if (key === undefined || !WRITING_TOOLS.has(bareName(tool))) return () => {};
+  const endWrite = beginWrite(key);
+  if (!SHELL_TOOLS.has(tool)) return endWrite;
   const note = openNote(key, context.sessionID as string);
   note.shells++;
   note.shellsSeen++;
   return () => {
     note.shells--;
+    endWrite();
   };
+}
+
+/**
+ * Before a call that only reads files: wait until the calls of its message that
+ * started before it and can change files have ended. Without this, the read
+ * finds no file yet, or a content that is about to change. The model gets the
+ * results of a message together, so the wait has no limit and costs no time.
+ * A command that moves to the background ends its call. An abort of `signal`
+ * ends the wait with its reason.
+ */
+export async function waitForEarlierWrites(
+  tool: string,
+  context: MessageContext,
+  signal: AbortSignal,
+): Promise<void> {
+  const key = noteKey(context);
+  const running = key !== undefined && READING_TOOLS.has(bareName(tool)) && writers.get(key);
+  if (!running) return;
+  let stop = () => {};
+  const stopped = new Promise<void>((resolve) => {
+    stop = resolve;
+  });
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    if (!signal.aborted) await Promise.race([Promise.all(running), stopped]);
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
+  signal.throwIfAborted();
 }
 
 /** Note a background task that a shell call of this message started. */
@@ -256,4 +312,5 @@ export function __messageNoteCountForTests(): number {
 /** Test-only: drop all notes. */
 export function __resetMessageCallsForTests(): void {
   notes.clear();
+  writers.clear();
 }
