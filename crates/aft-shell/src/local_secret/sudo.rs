@@ -272,34 +272,59 @@ impl ProcessObserver for SystemObserver {
     }
 }
 
+/// `struct proc_bsdshortinfo` of `sys/proc_info.h`, which `libc` doesn't declare.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Default)]
+struct ShortInfo {
+    pid: u32,
+    parent: u32,
+    group: u32,
+    status: u32,
+    name: [u8; 16],
+    flags: u32,
+    uid: u32,
+    gid: u32,
+    real_uid: u32,
+    real_gid: u32,
+    saved_uid: u32,
+    saved_gid: u32,
+    reserved: u32,
+}
+
+/// The IDs of any process. `PROC_PIDTBSDINFO` is refused for a process of
+/// another user, and sudo runs as root, so only the short record can prove it.
+#[cfg(target_os = "macos")]
+fn short_info(pid: i32) -> Option<ShortInfo> {
+    const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+    let mut info = ShortInfo::default();
+    let size = std::mem::size_of::<ShortInfo>() as libc::c_int;
+    // SAFETY: the kernel writes at most `size` bytes of plain integers.
+    let read =
+        unsafe { libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (read == size).then_some(info)
+}
+
 #[cfg(target_os = "macos")]
 impl ProcessObserver for SystemObserver {
     fn observe(&self, pid: u32) -> Option<Observation> {
-        use libproc::libproc::bsd_info::BSDInfo;
-        use libproc::libproc::proc_pid::pidinfo;
+        let process = aft_base::fs_lock::macos_kinfo(pid)?;
         let pid = i32::try_from(pid).ok()?;
-        let info = pidinfo::<BSDInfo>(pid, 0).ok()?;
-        let children =
-            libproc::processes::pids_by_type(libproc::processes::ProcFilter::All).ok()?;
-        let has_children = children.into_iter().any(|child| {
-            pidinfo::<BSDInfo>(child as i32, 0).is_ok_and(|child| child.pbi_ppid == pid as u32)
-        });
-        let name: Vec<u8> = info
-            .pbi_comm
-            .iter()
-            .map(|b| *b as u8)
-            .take_while(|b| *b != 0)
-            .collect();
+        let info = short_info(pid)?;
+        // The short record is readable for every user's processes, so one that
+        // can't be read has ended since the list was made.
+        let has_children = libproc::processes::pids_by_type(libproc::processes::ProcFilter::All)
+            .ok()?
+            .into_iter()
+            .filter_map(|child| short_info(i32::try_from(child).ok()?))
+            .any(|child| child.parent == pid as u32);
         Some(Observation {
-            start: info
-                .pbi_start_tvsec
-                .checked_mul(1_000_000)?
-                .checked_add(info.pbi_start_tvusec)?,
+            start: process.started_at_us?,
             session: u32::try_from(unsafe { libc::getsid(pid) }).ok()?,
-            real_uid: info.pbi_ruid,
-            effective_uid: info.pbi_uid,
-            saved_uid: info.pbi_svuid,
-            name: String::from_utf8(name).ok()?,
+            real_uid: info.real_uid,
+            effective_uid: info.uid,
+            saved_uid: info.saved_uid,
+            name: process.comm,
             children: has_children,
             // macOS exposes no reaped-child counter to an unprivileged caller.
             // A child that appears and exits between polls cannot be observed.
@@ -1327,6 +1352,21 @@ mod tests {
         assert!(!failure.marker_seen);
         assert_eq!(failure.writes, 0);
         assert!(diagnostics.first_observation.is_some());
+    }
+
+    /// sudo runs as root. A reader that fails for other users' processes would
+    /// refuse every password on a Mac.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_ordinary_user_can_observe_a_root_process_and_its_children() {
+        let launchd = SystemObserver.observe(1).expect("launchd is readable");
+        assert_eq!(launchd.name, "launchd");
+        assert_eq!(
+            (launchd.real_uid, launchd.effective_uid, launchd.saved_uid),
+            (0, 0, 0)
+        );
+        assert!(launchd.start > 0);
+        assert!(launchd.children);
     }
 
     #[cfg(target_os = "linux")]

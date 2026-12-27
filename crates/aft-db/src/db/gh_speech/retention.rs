@@ -38,6 +38,9 @@ pub(crate) const REVOKED_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// deleted while it is held.
 pub(crate) const BATCH_ROWS: i64 = 64;
 
+/// Each tick checks at most this many authority records for a missed revocation.
+const ORPHAN_BATCH_ROWS: i64 = 16;
+
 /// Wall-clock budget for all batches of one retention tick. A batch starts only
 /// while the budget lasts, so one tick can overrun it by at most one batch.
 pub(crate) const TICK_BUDGET: Duration = Duration::from_millis(100);
@@ -157,6 +160,7 @@ pub(crate) struct Progress {
     /// Set once the full pass has ended: every revocation up to this rowid has
     /// been examined, and ticks walk only the revocations after it.
     revocations_through: Option<i64>,
+    orphan_rowid: i64,
 }
 
 impl Progress {
@@ -165,6 +169,7 @@ impl Progress {
             cursor: String::new(),
             resume_after_full: None,
             revocations_through: None,
+            orphan_rowid: 0,
         }
     }
 }
@@ -595,11 +600,40 @@ fn incremental_vacuum(db: &DbMutex, pages: i64) -> Result<Option<i64>, String> {
 }
 
 /// The retention tick's entry point: one bounded tick, logged.
-pub(crate) fn run_tick(db: &Arc<DbMutex>, now_ms: i64) {
+pub(crate) fn run_tick(db: &Arc<DbMutex>, now_ms: i64, age_allowed: bool) {
     let mut slot = PROGRESS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let progress = progress_for(&mut slot, db);
+    if age_allowed {
+        run_authority_tick(db, progress, now_ms);
+    }
+    match crate::db::maintenance_write(db, BUSY_WAIT, |conn| prune_command_lists(conn)) {
+        Ok(0) => {}
+        Ok(deleted) => tracing::info!(deleted, "deleted old speech command lists"),
+        Err(error) => {
+            if let Err(error) = contention(error) {
+                tracing::warn!(error = %error, "could not delete old speech command lists");
+            }
+        }
+    }
+}
+
+fn run_authority_tick(db: &DbMutex, progress: &mut Progress, now_ms: i64) {
+    if let Some(storage) = db.storage_dir() {
+        if let Err(error) = super::orphaned::run_batch(
+            db,
+            storage,
+            &mut progress.orphan_rowid,
+            now_ms,
+            cutoff(now_ms),
+            ORPHAN_BATCH_ROWS,
+        ) {
+            if let Err(error) = contention(error) {
+                tracing::warn!(error = %error, "could not clean up GitHub tickets of ended commands");
+            }
+        }
+    }
     match tick(db, progress, now_ms, TICK_BUDGET, BATCH_ROWS) {
         Ok(sweep) => {
             let message = format!(
@@ -621,15 +655,6 @@ pub(crate) fn run_tick(db: &Arc<DbMutex>, now_ms: i64) {
             }
         }
         Err(error) => crate::slog_warn!("{error}"),
-    }
-    match crate::db::maintenance_write(db, BUSY_WAIT, |conn| prune_command_lists(conn)) {
-        Ok(0) => {}
-        Ok(deleted) => crate::slog_info!("speech command lists: deleted={deleted}"),
-        Err(error) => {
-            if let Err(error) = contention(error) {
-                crate::slog_warn!("speech command lists: {error}");
-            }
-        }
     }
 }
 

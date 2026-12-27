@@ -256,6 +256,9 @@ When the last route leaves, maintenance is cancelled and builders retire;
 warm artifacts remain until `idle.root_ttl_minutes` expires. SQLite state lives
 in `aft.db` under `~/.local/share/cortexkit/aft/` by default; set
 `AFT_STORAGE_DIR` to use a different directory.
+The provider keeps a recovery journal beside `aft.db`, outside database
+backups. Before it opens the restored database to callers, it reapplies
+permission revocations and one-time approval claims and recovers lost call admissions.
 
 ## Code map
 

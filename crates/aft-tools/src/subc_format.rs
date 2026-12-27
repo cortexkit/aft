@@ -952,6 +952,11 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
             if let Some(durability) = json_string_field(response, "durability") {
                 lines.push(durability);
             }
+            if let Some(saved) = json_string_field(response, "pre_restore_checkpoint") {
+                lines.push(format!(
+                    "the content before the restore is saved as checkpoint '{saved}'"
+                ));
+            }
             lines.join("\n")
         }
         Some("list") => {
@@ -1220,6 +1225,10 @@ fn format_bash_status(
         data.get("exit_code").and_then(Value::as_i64),
         status_reason,
     );
+    if let Some(warning) = data.get("remote_result_warning").and_then(Value::as_str) {
+        text.push('\n');
+        text.push_str(warning);
+    }
     let person_note = person.filter(|_| status == "fate_unknown");
     let mut paged = false;
     for (stream, cursor) in [

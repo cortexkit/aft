@@ -107,7 +107,10 @@ fn cache_root_change_is_fresh_and_doctor_reclaims_only_marked_inactive_domains()
         "aft.db-shm",
         "engram-catalog.json",
         "trusted-filter-projects.json",
-    ] {
+    ]
+    .into_iter()
+    .chain(crate::db::store_journal::FILE_NAMES.iter().copied())
+    {
         fs::write(storage.join(name), "durable").unwrap();
     }
     for domain in [
@@ -155,6 +158,9 @@ fn cache_root_change_is_fresh_and_doctor_reclaims_only_marked_inactive_domains()
     );
     assert!(storage.join("opencode/backups/canary").is_file());
     assert!(storage.join("artifact-owners/canary").is_file());
+    for name in crate::db::store_journal::FILE_NAMES {
+        assert_eq!(fs::read(storage.join(name)).unwrap(), b"durable");
+    }
     assert!(old.is_dir());
     assert!(storage.is_dir());
 }

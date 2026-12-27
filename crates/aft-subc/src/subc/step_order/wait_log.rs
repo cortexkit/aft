@@ -1,6 +1,6 @@
 //! Bounded observations of positions that prevent a same-step call from starting.
 
-use super::{Registry, Request, StepKey};
+use super::{FileAccess, ReaderPosition, Registry, Request, StepKey};
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -124,6 +124,7 @@ impl Tool {
 pub(super) enum Reason {
     Ready,
     Deadline,
+    MissingEarlier,
     Cancelled,
     Withdrawn,
     RouteClosed,
@@ -135,6 +136,7 @@ pub(super) enum Reason {
     Refusal,
     ShellStart,
     Handoff,
+    HandoffReply,
     ClassifiedRead,
     Forgotten,
 }
@@ -144,6 +146,7 @@ impl Reason {
         match self {
             Self::Ready => "ready",
             Self::Deadline => "deadline",
+            Self::MissingEarlier => "missing_earlier",
             Self::Cancelled => "cancelled",
             Self::Withdrawn => "withdrawn",
             Self::RouteClosed => "route_closed",
@@ -155,6 +158,7 @@ impl Reason {
             Self::Refusal => "refusal",
             Self::ShellStart => "shell_start",
             Self::Handoff => "handoff",
+            Self::HandoffReply => "handoff_reply",
             Self::ClassifiedRead => "classified_read",
             Self::Forgotten => "forgotten",
         }
@@ -308,9 +312,19 @@ impl WaitLog {
         }
     }
 
-    pub(super) fn observe_tools(&mut self, registry: &Registry, step: &StepKey, writes: bool) {
+    pub(super) fn observe_tools(
+        &mut self,
+        registry: &Registry,
+        step: &StepKey,
+        access: FileAccess,
+    ) {
         for (request, earlier) in &registry.calls {
-            if &earlier.step == step && (writes || earlier.writes) {
+            let blocks = match access {
+                FileAccess::Read => earlier.writes && !earlier.handoff.answered,
+                FileAccess::Write => true,
+                FileAccess::Other => earlier.writes,
+            };
+            if &earlier.step == step && blocks {
                 if let Some(blocker) = self.blocker_mut(earlier.index) {
                     blocker.add_tool(
                         &ToolAtPosition {
@@ -326,7 +340,9 @@ impl WaitLog {
             }
         }
         for (request, earlier) in &registry.unrecorded {
-            if &earlier.step == step {
+            if &earlier.step == step
+                && (access != FileAccess::Read || (earlier.writes && !earlier.handoff.answered))
+            {
                 if let Some(blocker) = self.blocker_mut(earlier.index) {
                     blocker.add_tool(
                         &ToolAtPosition {
@@ -562,6 +578,7 @@ impl Registry {
         }
         let read_ready = self.position_ready(step, index, false);
         let write_ready = self.position_ready(step, index, true);
+        let reader_ready = self.reader_position(step, index) == ReaderPosition::Ready;
         let arriving_tool = arrival.and_then(|(request, new_request)| {
             let entry = if let Some(call) = self.calls.get(&request) {
                 ToolAtPosition {
@@ -590,7 +607,9 @@ impl Registry {
             let Ok(offset) = waiter.earlier.binary_search(&index) else {
                 continue;
             };
-            let ready = if self.calls[request].writes {
+            let ready = if waiter.reads_only {
+                reader_ready
+            } else if self.calls[request].writes {
                 write_ready
             } else {
                 read_ready

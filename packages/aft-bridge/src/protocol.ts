@@ -100,6 +100,7 @@ export interface BashCompletedFrame {
   status_reason?: string;
   /** Capture was incomplete; status and exit_code still describe the command. */
   output_incomplete?: boolean;
+  remote_result_warning?: string;
   live_descendants?: LiveDescendant[] | null;
   live_descendants_omitted?: number;
   /**
@@ -181,6 +182,7 @@ export interface BgCompletion {
   status_reason?: string;
   /** Capture was incomplete; status and exit_code still describe the command. */
   output_incomplete?: boolean;
+  remote_result_warning?: string;
   live_descendants?: LiveDescendant[] | null;
   live_descendants_omitted?: number;
   /**

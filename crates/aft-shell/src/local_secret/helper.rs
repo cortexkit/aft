@@ -1613,10 +1613,10 @@ mod tests {
             return;
         };
         let mut stream = UnixStream::connect(path).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        if let Err(error) = stream.write_all(b"ping") {
+        // macOS refuses to set a time limit once the other side has closed the
+        // connection, which a denied one can be already.
+        let limited = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        if let Err(error) = limited.and_then(|()| stream.write_all(b"ping")) {
             assert!(
                 std::env::var_os("AFT_HELPER_TEST_DENIED").is_some(),
                 "{error}"

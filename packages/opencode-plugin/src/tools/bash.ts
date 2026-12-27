@@ -902,6 +902,7 @@ async function formatBashStatusText(
   if (typeof data.remote_phase_note === "string") {
     text += ` · ${data.remote_phase_note}`;
   }
+  if (typeof data.remote_result_warning === "string") text += `\n${data.remote_result_warning}`;
   if (status === "fate_unknown" && personStopped) text += "\n[stopped by the person]";
   if (data.output_incomplete === true || (status === "failed" && data.status_reason)) {
     const reason =

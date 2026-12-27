@@ -159,6 +159,8 @@ use crate::db::bash_tasks::BashTaskRow;
 use crate::db::bash_watches::BashPatternWatchRow;
 mod composition;
 mod git_blob;
+mod journal_tasks;
+pub use journal_tasks::find_journal_tasks;
 mod recovered_output;
 mod saved_delivery;
 mod saved_task_file;
@@ -770,6 +772,8 @@ pub struct BgTaskSnapshot {
     /// The build server's memory-kill cause and measurements, when reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_oom_kill: Option<remote::RemoteOomKill>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_result_warning: Option<String>,
     /// Whether the runner confirmed input capture, retained through disk recovery.
     #[serde(skip)]
     pub remote_inputs_captured: Option<bool>,

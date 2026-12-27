@@ -48,7 +48,7 @@ fn record_cancelled(
     retry_busy(RELEASE_BOUND, || {
         let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
         let now = ledger_db::now_ms();
-        ledger_db::admit_not_started(
+        let write = ledger_db::admit_not_started_committed(
             &conn,
             &call.key,
             &call.digest,
@@ -56,7 +56,9 @@ fn record_cancelled(
             "cancelled",
             include_body,
             now,
-        )
+        )?;
+        drop(conn);
+        Ok(write.finish())
     })
     .map_err(|error| error.to_string())
 }

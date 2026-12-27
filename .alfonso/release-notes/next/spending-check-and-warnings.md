@@ -1,2 +1,0 @@
-- A finished command's result still reaches a Fonso after the spending limits couldn't be checked for a while.
-- `runon` no longer warns about a concurrent `date`, `sleep`, `pwd` or `id`.

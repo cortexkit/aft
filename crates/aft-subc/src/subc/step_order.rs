@@ -23,12 +23,16 @@ mod census;
 mod program_job;
 #[cfg(test)]
 mod program_job_tests;
+mod reader;
+#[cfg(test)]
+mod reader_tests;
 #[cfg(test)]
 mod tests;
 mod wait_log;
 use build_job::{Limits, Overtaken, Runon};
 pub(super) use census::retained_memory;
 use program_job::Writer;
+use reader::ReaderPosition;
 pub(super) use wait_log::BashPhase;
 use wait_log::{Reason, Tool, WaitLog};
 
@@ -41,6 +45,8 @@ const ACTIVE_STEPS: usize = 512;
 const ACTIVE_CALLS_PER_SESSION: usize = 256;
 const ACTIVE_CALLS: usize = 2048;
 const WAITERS_PER_SESSION: usize = 16;
+// Let a session hold a batch of file reads without increasing the byte budget.
+const READER_WAITERS_PER_SESSION: usize = 32;
 const WAITERS: usize = 128;
 const WAITER_BYTES_PER_SESSION: usize = 8 * 1024 * 1024;
 const WAITER_BYTES: usize = 32 * 1024 * 1024;
@@ -50,20 +56,44 @@ const RECENT_POSITIONS: usize = 1024;
 // Calls that carry a step but reached dispatch without taking a position.
 const UNRECORDED: usize = ACTIVE_CALLS;
 
-fn changes_files(name: &str, args: &Value) -> Option<bool> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FileAccess {
+    Read,
+    Write,
+    Other,
+}
+
+fn file_access(name: &str, args: &Value) -> Option<FileAccess> {
+    use FileAccess::{Other, Read, Write};
     Some(match crate::tool_gate::canonical_tool_name(name)? {
-        "edit" | "write" | "apply_patch" | "aft_delete" | "aft_move" | "powershell" => true,
-        "bash" => Runon::of(args).changes_local_files(),
-        "ast_grep_replace" => args.get("dryRun").and_then(Value::as_bool) != Some(true),
-        "aft_safety" => matches!(
-            args.get("op").and_then(Value::as_str),
-            Some("undo" | "restore")
-        ),
+        "edit" | "write" | "apply_patch" | "aft_delete" | "aft_move" | "powershell" => Write,
+        "bash" if Runon::of(args).changes_local_files() => Write,
+        "ast_grep_replace" if args.get("dryRun").and_then(Value::as_bool) == Some(true) => Read,
+        "ast_grep_replace" => Write,
+        "aft_safety"
+            if matches!(
+                args.get("op").and_then(Value::as_str),
+                Some("undo" | "restore")
+            ) =>
+        {
+            Write
+        }
         "read" | "grep" | "glob" | "aft_search" | "aft_outline" | "aft_zoom" | "aft_callgraph"
-        | "aft_inspect" | "aft_conflicts" | "ast_grep_search" | "bash_status" | "bash_watch"
-        | "bash_kill" | "bash_write" => false,
+        | "aft_inspect" | "aft_conflicts" | "ast_grep_search" => Read,
+        "bash" | "bash_status" | "bash_watch" | "bash_kill" | "bash_write" | "aft_safety" => Other,
         _ => return None,
     })
+}
+
+fn frame_access(frame: &DecodedFrame) -> FileAccess {
+    let Ok(body) = frame.body() else {
+        return FileAccess::Other;
+    };
+    file_access(
+        body["name"].as_str().unwrap_or_default(),
+        body.get("arguments").unwrap_or(&Value::Null),
+    )
+    .unwrap_or(FileAccess::Other)
 }
 
 pub(super) fn shell_starts_in_background(args: &Value) -> bool {
@@ -107,6 +137,8 @@ struct StepKey(SessionKey, String);
 struct Position {
     calls: usize,
     writers: usize,
+    // A reply releases readers even if the writer still holds its position for other calls.
+    answered_writers: usize,
 }
 
 struct Step {
@@ -145,6 +177,7 @@ struct Call {
 struct Handoff {
     handed_off: bool,
     stopped: bool,
+    answered: bool,
 }
 
 /// The position of a call that carries a step but went on without taking a
@@ -160,6 +193,7 @@ struct Unrecorded {
     touched: Instant,
     handoff: Handoff,
     tool: Tool,
+    writes: bool,
 }
 
 struct Waiter {
@@ -170,6 +204,7 @@ struct Waiter {
     keepalive_at: Instant,
     /// See `Call::job`.
     job: bool,
+    reads_only: bool,
     owner: RouteIdentity,
     ledger: Option<LedgerCall>,
     log: Option<WaitLog>,
@@ -405,9 +440,11 @@ impl Registry {
     /// wait much longer than other calls, so they are counted apart: they never
     /// use up the room of the others, and each one the registry can track may
     /// wait.
-    fn can_wait(&self, session: &SessionKey, size: usize, job: bool) -> bool {
+    fn can_wait(&self, session: &SessionKey, size: usize, job: bool, reads_only: bool) -> bool {
         let (session_limit, limit) = if job {
             (ACTIVE_CALLS_PER_SESSION, ACTIVE_CALLS)
+        } else if reads_only {
+            (READER_WAITERS_PER_SESSION, WAITERS)
         } else {
             (WAITERS_PER_SESSION, WAITERS)
         };
@@ -525,6 +562,7 @@ impl Registry {
             .expect("registered position");
         position.calls -= 1;
         position.writers -= usize::from(call.writes);
+        position.answered_writers -= usize::from(call.writes && call.handoff.answered);
         if position.calls == 0 {
             step.active.remove(&call.index);
         }
@@ -556,6 +594,7 @@ impl Registry {
         index: u32,
         now: Instant,
         tool: Tool,
+        writes: bool,
     ) {
         // The new request withdraws any earlier settlement of its position,
         // even when it cannot be held below.
@@ -572,6 +611,7 @@ impl Registry {
                     touched: now,
                     handoff: Handoff::default(),
                     tool,
+                    writes,
                 },
             );
         }
@@ -726,7 +766,7 @@ impl StepOrder {
             return Admission::Ready(frame);
         }
         let args = body.get("arguments").unwrap_or(&Value::Null);
-        let writes = changes_files(name, args).unwrap_or(false);
+        let writes = file_access(name, args) == Some(FileAccess::Write);
         if writes {
             self.registry.lock().unwrap().note_writer(&frame, owner);
         }
@@ -743,6 +783,7 @@ impl StepOrder {
                         index,
                         Instant::now(),
                         Tool::from_body(body),
+                        writes,
                     );
                 }
                 return Admission::Invalid(frame, error);
@@ -761,7 +802,9 @@ impl StepOrder {
                 step.index,
                 Instant::now(),
                 Tool::from_body(body),
+                writes,
             );
+            self.changed.notify_one();
             return Admission::Ready(frame);
         }
         let admission = Self::register(
@@ -769,7 +812,6 @@ impl StepOrder {
             frame,
             owner,
             step,
-            writes,
             background_shell,
             None,
             true,
@@ -783,7 +825,6 @@ impl StepOrder {
         mut frame: DecodedFrame,
         owner: &RouteIdentity,
         step: CallStep,
-        writes: bool,
         background_shell: bool,
         ledger: Option<LedgerCall>,
         gate: bool,
@@ -792,6 +833,9 @@ impl StepOrder {
         let now = Instant::now();
         let limits = Limits::of(&frame);
         let job = build_job::is_job(&frame);
+        let access = frame_access(&frame);
+        let writes = access == FileAccess::Write;
+        let reads_only = access == FileAccess::Read;
         registry.expire(now);
         let existing = registry.calls.get(&request);
         if existing.is_some_and(|call| call.gate_checked || !gate) {
@@ -804,12 +848,14 @@ impl StepOrder {
             .copied()
             .filter(|index| step.done.binary_search(index).is_err())
             .collect();
-        let settled = !gate || registry.ready(&key, &earlier, writes);
-        let ready = settled || registry.limit_reached(&key, &earlier, limits, now);
+        let release = registry.release_reason(&key, &earlier, access, limits, now);
+        let ready = !gate || release.is_some();
         let existing = existing.is_some();
         let untracked = !existing && !registry.can_track(&key);
-        let goes_on = ready || untracked || !registry.can_wait(&key.0, frame.frame.body.len(), job);
-        if job && goes_on && !settled {
+        let goes_on = ready
+            || untracked
+            || !registry.can_wait(&key.0, frame.frame.body.len(), job, reads_only);
+        if job && gate && goes_on && !matches!(release, Some(Reason::Ready)) {
             registry.note_overtaken(request, &key, &earlier);
         }
         if untracked || (goes_on && !ready) {
@@ -818,7 +864,7 @@ impl StepOrder {
                     .body()
                     .ok()
                     .map_or_else(Tool::default, Tool::from_body);
-                registry.note_unrecorded(request, key, step.index, now, tool);
+                registry.note_unrecorded(request, key, step.index, now, tool, writes);
             }
             return Admission::Ready(frame);
         }
@@ -876,11 +922,16 @@ impl StepOrder {
             frame.phase_trace.begin_pre_dispatch_wait("step_order");
             let log = WaitLog::begin(Instant::now(), &step.earlier, &step.done).map(|mut log| {
                 for (offset, &index) in earlier.iter().enumerate() {
-                    if !registry.position_ready(&key, index, writes) {
+                    let ready = if reads_only {
+                        registry.reader_position(&key, index) == ReaderPosition::Ready
+                    } else {
+                        registry.position_ready(&key, index, writes)
+                    };
+                    if !ready {
                         let _ = log.add_blocker(&earlier, offset);
                     }
                 }
-                log.observe_tools(registry, &key, writes);
+                log.observe_tools(registry, &key, access);
                 log
             });
             let keepalive_at = build_job::first_keepalive(&frame);
@@ -893,6 +944,7 @@ impl StepOrder {
                     since: now,
                     keepalive_at,
                     job,
+                    reads_only,
                     owner: owner.clone(),
                     ledger,
                     log,
@@ -914,7 +966,6 @@ impl StepOrder {
             .unwrap_or_else(|| registry.program_step(&check.frame, &check.owner));
         let name = body["name"].as_str().unwrap_or_default();
         let args = body.get("arguments").unwrap_or(&Value::Null);
-        let writes = changes_files(name, args).unwrap_or(false);
         let background =
             gate && matches!(name, "bash" | "powershell") && shell_starts_in_background(args);
         Self::register(
@@ -922,7 +973,6 @@ impl StepOrder {
             check.frame,
             &check.owner,
             step,
-            writes,
             background,
             Some(check.ledger),
             gate,
@@ -946,8 +996,14 @@ impl StepOrder {
     ) -> Result<Arc<KeyCheckResult>, DecodedFrame> {
         let until = Instant::from_std(frame.phase_trace.received_at()) + MAX_WAIT;
         let job = build_job::is_job(&frame);
+        let reads_only = frame_access(&frame) == FileAccess::Read;
         let mut registry = self.registry.lock().unwrap();
-        if !registry.can_wait(&SessionKey::of(owner), frame.frame.body.len(), job) {
+        if !registry.can_wait(
+            &SessionKey::of(owner),
+            frame.frame.body.len(),
+            job,
+            reads_only,
+        ) {
             return Err(frame);
         }
         let outcome = Arc::new(KeyCheckResult::default());
@@ -1056,17 +1112,18 @@ impl StepOrder {
                 }
                 let ready = registry.waiters.iter().find_map(|(&request, waiter)| {
                     let call = &registry.calls[&request];
-                    let settled = registry.ready(&call.step, &waiter.earlier, call.writes);
-                    let goes_on = settled
-                        || registry.limit_reached(&call.step, &waiter.earlier, waiter.limits, now);
-                    goes_on.then_some((request, !settled))
-                });
-                if let Some((request, timed_out)) = ready {
-                    let why = if timed_out {
-                        Reason::Deadline
+                    let access = if waiter.reads_only {
+                        FileAccess::Read
+                    } else if call.writes {
+                        FileAccess::Write
                     } else {
-                        Reason::Ready
+                        FileAccess::Other
                     };
+                    registry
+                        .release_reason(&call.step, &waiter.earlier, access, waiter.limits, now)
+                        .map(|why| (request, why))
+                });
+                if let Some((request, why)) = ready {
                     // This is the dispatch boundary of the gate. A competing
                     // withdraw can claim only a waiter that is still in the map.
                     let mut waiter = registry
@@ -1075,12 +1132,14 @@ impl StepOrder {
                     registry.calls[&request].tool.phase(BashPhase::Starting);
                     if waiter.job {
                         let key = registry.calls[&request].step.clone();
-                        if timed_out {
+                        if matches!(why, Reason::Deadline) {
                             registry.note_overtaken(request, &key, &waiter.earlier);
                         }
                         // The step may have been idle for the whole wait. Keep
                         // it, so the calls the job overtook are still followed.
                         registry.steps.get_mut(&key).expect("waiting step").touched = now;
+                    }
+                    if waiter.job || waiter.reads_only {
                         let held = now.saturating_duration_since(waiter.since);
                         waiter.frame.phase_trace.note_step_wait(held);
                     }
@@ -1093,7 +1152,13 @@ impl StepOrder {
                 registry
                     .waiters
                     .values()
-                    .map(|waiter| waiter.limits.next(now))
+                    .filter_map(|waiter| {
+                        if waiter.reads_only {
+                            (now < waiter.limits.other).then_some(waiter.limits.other)
+                        } else {
+                            Some(waiter.limits.next(now))
+                        }
+                    })
                     .chain(registry.checks.values().map(|check| check.until))
                     .chain(
                         registry
@@ -1105,8 +1170,11 @@ impl StepOrder {
                         registry
                             .steps
                             .values()
-                            .map(|step| step.touched + RECENT_IDLE),
+                            .map(|step| step.touched + RECENT_IDLE)
+                            // An active step can be kept for a waiting reader past its idle time.
+                            .filter(|&until| now < until),
                     )
+                    .chain(registry.reader_expiry())
                     .min()
             };
             if let Some(until) = until {
@@ -1164,8 +1232,12 @@ impl StepOrder {
         if let Some((_, record)) = registry.overtaken.get_mut(&request) {
             record.answered();
         }
-        let settled = !handed_off && registry.settle(request, now, why);
-        if settled {
+        let changed = if handed_off {
+            registry.answer_handoff(request, now)
+        } else {
+            registry.settle(request, now, why)
+        };
+        if changed {
             self.changed.notify_one();
         }
     }

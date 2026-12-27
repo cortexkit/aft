@@ -1,10 +1,28 @@
 import { expect, test } from "bun:test";
 import {
+  formatBashOutputPages,
   formatWatchLineBatch,
   mergeWatchLineBatches,
   WATCH_EACH_LINE_NEEDS_BACKGROUND,
 } from "../bash-watch-lines.js";
 import type { BashWatchLineBatch } from "../bridge.js";
+
+test("paged status shows a remote result warning beside the exit", () => {
+  const warning = "Some job output is missing. Do not rely on the result.";
+  for (const camelCase of [true, false]) {
+    const text = formatBashOutputPages(
+      {
+        exit_code: 0,
+        remote_result_warning: warning,
+        output_page_text: "output",
+        output_next_offset: 6,
+        output_has_more: false,
+      },
+      camelCase,
+    );
+    expect(text).toContain(`[exit code: 0]\n${warning}\noutput page`);
+  }
+});
 
 function batch(): BashWatchLineBatch {
   return {

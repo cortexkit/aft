@@ -2962,6 +2962,7 @@ mod tests {
             "foreground_wait.rs",
             "garbage_collection.rs",
             "git_blob.rs",
+            "journal_tasks.rs",
             "kill.rs",
             "kill_state.rs",
             "launch.rs",

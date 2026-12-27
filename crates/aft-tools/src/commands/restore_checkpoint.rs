@@ -10,7 +10,8 @@ use std::path::PathBuf;
 ///
 /// Params: `name` (string, required), plus optional `file`/`files` restore scope.
 /// Returns: `{ name, file_count, changed_count, paths, unchanged, created_at,
-/// storage_path, durability }` on success. `paths` lists every file written;
+/// storage_path, durability }` on success, plus `pre_restore_checkpoint` when
+/// a checkpoint keeps the overwritten content. `paths` lists every file written;
 /// `unchanged` lists those that already matched the checkpoint, and
 /// `changed_count` counts the rest. Naming a link also restores the file it led
 /// to, if the checkpoint holds that file. A restore is all or nothing: if any file
@@ -94,19 +95,20 @@ fn handle_restore_checkpoint_impl(
                 .iter()
                 .map(|path| path.display().to_string())
                 .collect::<Vec<_>>();
-            Ok(Response::success(
-                &req.id,
-                serde_json::json!({
-                    "name": info.name,
-                    "file_count": restore_paths.len(),
-                    "changed_count": restore_paths.len().saturating_sub(unchanged.len()),
-                    "paths": restored_path_strings,
-                    "unchanged": unchanged,
-                    "created_at": info.created_at,
-                    "storage_path": storage_path,
-                    "durability": checkpoint_durability(std::path::Path::new(&storage_path)),
-                }),
-            ))
+            let mut data = serde_json::json!({
+                "name": info.name,
+                "file_count": restore_paths.len(),
+                "changed_count": restore_paths.len().saturating_sub(unchanged.len()),
+                "paths": restored_path_strings,
+                "unchanged": unchanged,
+                "created_at": info.created_at,
+                "storage_path": storage_path,
+                "durability": checkpoint_durability(std::path::Path::new(&storage_path)),
+            });
+            if let Some(name) = info.pre_restore_checkpoint {
+                data["pre_restore_checkpoint"] = name.into();
+            }
+            Ok(Response::success(&req.id, data))
         }
         Err(e) => Ok(Response::error(&req.id, e.code(), e.to_string())),
     }
@@ -284,5 +286,70 @@ mod tests {
         assert!(response.success, "{response:?}");
         assert!(checked.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(std::fs::read(path).unwrap(), b"before");
+    }
+
+    #[test]
+    fn restore_checkpoint_preserves_content_that_undo_would_skip() {
+        use crate::backup::BackupSkippedReason;
+
+        let Some(root) = crate::upper_test_context::isolated_test_fixture(
+            concat!(
+                module_path!(),
+                "::restore_checkpoint_preserves_content_that_undo_would_skip"
+            ),
+            |_, command| {
+                command.env_remove("AFT_TEST_ALLOW_TEMP_BACKUPS");
+            },
+        ) else {
+            return;
+        };
+        for reason in [
+            BackupSkippedReason::TempPath,
+            BackupSkippedReason::Disabled,
+            BackupSkippedReason::TooLarge,
+        ] {
+            let file = root.join(format!("{}.txt", reason.as_str()));
+            let ctx = crate::test_context(
+                Box::new(crate::parser::TreeSitterProvider::new()),
+                crate::config::Config::default(),
+            );
+            {
+                let mut backup = ctx.backup().lock();
+                backup.set_temp_path_policy_for_tests(reason == BackupSkippedReason::TempPath);
+                let mut policy = backup.policy();
+                match reason {
+                    BackupSkippedReason::TempPath => {}
+                    BackupSkippedReason::Disabled => policy.enabled = false,
+                    BackupSkippedReason::TooLarge => policy.max_file_size = Some(3),
+                }
+                backup.set_policy(policy);
+                assert_eq!(
+                    backup.whole_tree_skip_reason(&root),
+                    (reason != BackupSkippedReason::TooLarge).then_some(reason)
+                );
+            }
+            let restore = |name| {
+                let req = serde_json::from_value(serde_json::json!({
+                    "id": "restore-skipped-undo", "command": "restore_checkpoint", "name": name,
+                }))
+                .unwrap();
+                handle_restore_checkpoint(&req, &ctx)
+            };
+            std::fs::write(&file, b"old").unwrap();
+            let create = serde_json::from_value(serde_json::json!({
+                "id": "keep-old", "command": "checkpoint", "name": "before", "files": [file],
+            }))
+            .unwrap();
+            let created = super::super::checkpoint::handle_checkpoint(&create, &ctx);
+            assert!(created.success, "{reason:?}: {created:?}");
+            std::fs::write(&file, b"newer").unwrap();
+            let restored = restore("before");
+            assert!(restored.success, "{reason:?}: {restored:?}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"old");
+            let saved = restored.data["pre_restore_checkpoint"].as_str().unwrap();
+            let recovered = restore(saved);
+            assert!(recovered.success, "{reason:?}: {recovered:?}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"newer");
+        }
     }
 }

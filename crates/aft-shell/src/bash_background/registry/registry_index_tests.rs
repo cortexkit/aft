@@ -60,6 +60,7 @@ fn bash_memory_estimate_is_zero_when_empty_and_nonzero_for_completion_cache() {
             tokens_skipped: false,
             status_reason: None,
             remote_oom_kill: None,
+            remote_result_warning: None,
             output_incomplete: false,
             live_descendants: Some(Vec::new()),
             live_descendants_omitted: 0,

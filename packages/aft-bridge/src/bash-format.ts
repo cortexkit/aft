@@ -38,8 +38,11 @@ export function formatForegroundResult(data: Record<string, unknown>): string {
       rendered += ` ${data.status_reason}`;
     }
   }
-  if (typeof exit === "number" && exit !== 0) {
+  if (typeof exit === "number" && (exit !== 0 || typeof data.remote_result_warning === "string")) {
     rendered += `\n[exit code: ${exit}]`;
+  }
+  if (typeof data.remote_result_warning === "string") {
+    rendered += `\n${data.remote_result_warning}`;
   }
   return rendered;
 }

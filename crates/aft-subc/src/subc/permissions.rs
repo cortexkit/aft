@@ -21,8 +21,9 @@
 //! for a single file. A `programs` row records one sandbox escape approval and
 //! lasts until revoked, even when its holder ends. `scope_label` is the
 //! sentence the page shows as given.
-use super::app_causes;
 use super::{
+    app_causes,
+    card_words::{self, CardText},
     management_wait,
     readiness::{ConfirmError, DaemonControl},
     remote_calls, send_provider_error, send_reliable_writer_frame, App, DispatchPathMetrics,
@@ -34,7 +35,7 @@ use crate::db::access_grants::ScopeKey;
 use crate::db::{program_grants, remote_grant_rows};
 use crate::executor::Executor;
 use crate::late_result_bus::grant_revokes::{self, Outcome};
-use cortexkit_causes::{Causes, Started};
+use cortexkit_causes::{Causes, Started, Text, Value as PhraseValue};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -324,17 +325,14 @@ fn scope_token(row: &GrantRow) -> &'static str {
     }
 }
 
-fn scope_label(row: &GrantRow, subject: &str) -> String {
-    match (row.kind, row.operation) {
-        (GrantKind::Subtree, AccessOperation::Read) => format!("read files in {subject}"),
-        (GrantKind::Subtree, AccessOperation::Write) => {
-            format!("read and change files in {subject}")
-        }
-        (GrantKind::File, AccessOperation::Read) => format!("read the file {subject}"),
-        (GrantKind::File, AccessOperation::Write) => {
-            format!("read and change the file {subject}")
-        }
-    }
+fn scope_label(row: &GrantRow, subject: &str) -> CardText {
+    let wording = match (row.kind, row.operation) {
+        (GrantKind::Subtree, AccessOperation::Read) => card_words::ROW_READ_TREE,
+        (GrantKind::Subtree, AccessOperation::Write) => card_words::ROW_WRITE_TREE,
+        (GrantKind::File, AccessOperation::Read) => card_words::ROW_READ_FILE,
+        (GrantKind::File, AccessOperation::Write) => card_words::ROW_WRITE_FILE,
+    };
+    wording.names(&[subject])
 }
 
 /// A holder whose agent AFT could not determine
@@ -365,6 +363,7 @@ fn holder_json(grant_holder: &GrantHolder) -> Map<String, Value> {
 
 pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
     let subject = display_path(&row.path, homes);
+    let scope_label = scope_label(row, &subject);
     let ends_with_holder = matches!(row.holder, GrantHolder::Worker { .. });
     let mut value = json!({
         "id": row.grant_id,
@@ -372,7 +371,7 @@ pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
         "module": MODULE_ID,
         "subject_label": subject,
         "scope": scope_token(row),
-        "scope_label": scope_label(row, &subject),
+        "scope_label": scope_label.english,
         "granted_at_ms": row.granted_at_ms,
     });
     let object = value.as_object_mut().expect("row is an object");
@@ -394,6 +393,7 @@ pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
     if let Some(card_ref) = &row.card_ref {
         object.insert("card_ref".into(), json!(card_ref));
     }
+    add_row_words(&mut value, scope_label.words);
     value
 }
 
@@ -404,31 +404,111 @@ fn program_row_json(row: program_grants::Row) -> Value {
         .project_root
         .file_name()
         .unwrap_or(row.project_root.as_os_str());
-    let paths = |paths: &[PathBuf]| {
-        paths
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+    let programs = paths_value(&row.programs);
+    let scope_label = if row.worktrees.is_empty() {
+        card_words::ROW_PROGRAMS.text([programs])
+    } else {
+        card_words::ROW_PROGRAMS_WITH_CHECKOUTS.text([programs, paths_value(&row.worktrees)])
     };
-    let mut scope_label = format!("Can run outside the sandbox: {}", paths(&row.programs));
-    if !row.worktrees.is_empty() {
-        scope_label.push_str(&format!(
-            ". Also in these checkouts: {}",
-            paths(&row.worktrees)
-        ));
-    }
-    json!({
+    let mut value = json!({
         "id": row.id,
         "holder": {"kind": "project", "project_root": row.project_root},
         "module": MODULE_ID,
         "subject_label": subject.to_string_lossy(),
         "scope": PROGRAM_SCOPE,
-        "scope_label": scope_label,
+        "scope_label": scope_label.english,
         "granted_at_ms": row.granted_at_ms,
         "source": "person",
         "card_ref": row.card_ref,
-    })
+    });
+    add_row_words(
+        &mut value,
+        scope_label.words.filter(|_| !row.programs.is_empty()),
+    );
+    value
+}
+
+fn paths_value(paths: &[PathBuf]) -> (String, PhraseValue) {
+    let names: Vec<_> = paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    (
+        names.join(", "),
+        PhraseValue::names(names, paths.len() as u64),
+    )
+}
+
+fn remote_scope_words(row: &remote_grant_rows::Row) -> Option<Text> {
+    // Saved rows store only the display label, not separate names. If more
+    // than one split is possible, we don't know which computer name to send.
+    let (agent, computer) = row.label.split_once(" on ")?;
+    if row.label.rfind(" on ") != Some(agent.len()) {
+        return None;
+    }
+    let wording = match row.mode {
+        remote_grant_rows::Mode::Read => card_words::ROW_REMOTE_READ,
+        remote_grant_rows::Mode::ReadWrite => card_words::ROW_REMOTE_WRITE,
+    };
+    let label = wording.text([
+        (
+            agent.into(),
+            PhraseValue::thing_named(&row.caller_id, agent),
+        ),
+        (computer.into(), PhraseValue::name(computer)),
+    ]);
+    (label.english == row.label)
+        .then_some(label.words)
+        .flatten()
+}
+
+fn remote_row_json(row: remote_grant_rows::Row, homes: &[PathBuf]) -> Value {
+    let mut value = json!({
+        "id": row.id,
+        "holder": { "kind": "agent", "agent_id": row.caller_id },
+        "agent_id": row.caller_id,
+        "module": MODULE_ID,
+        "subject_label": display_path(Path::new(&row.folder), homes),
+        "scope": row.mode.as_str(),
+        "scope_label": row.label,
+        "granted_at_ms": row.granted_at_ms,
+        "source": "person",
+        "card_ref": row.card_ref,
+    });
+    add_row_words(&mut value, remote_scope_words(&row));
+    value
+}
+
+const MAX_ROW_WORDS_BYTES: usize = 1024;
+const MAX_WORDED_LIST_BYTES: usize = 1024 * 1024;
+
+fn add_row_words(row: &mut Value, scope_words: Option<Text>) {
+    if let Some(scope_words) = scope_words {
+        let words = json!({"subject_label": Text::AsWritten, "scope_label": scope_words});
+        if fits_json_budget(&words, MAX_ROW_WORDS_BYTES) {
+            row["words"] = words;
+        }
+    }
+}
+
+fn fits_json_budget(value: &Value, bytes: usize) -> bool {
+    // Measure the wire bytes, including JSON escaping, without keeping a
+    // second copy of the permission list or serializing beyond the limit.
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(data.len())
+                .ok_or(std::io::ErrorKind::FileTooLarge)?;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Budget(bytes), value).is_ok()
 }
 
 /// `permissions.list`: every live saved grant, or one agent's.
@@ -443,20 +523,12 @@ pub fn list(
         .filter(|row| agent_id.is_none_or(|agent| row.holder.agent_id() == Some(agent)))
         .map(|row| row_json(row, homes))
         .collect();
-    for row in remote_grant_rows::list(conn, agent_id).map_err(read_failure)? {
-        grants.push(json!({
-            "id": row.id,
-            "holder": { "kind": "agent", "agent_id": row.caller_id },
-            "agent_id": row.caller_id,
-            "module": MODULE_ID,
-            "subject_label": display_path(Path::new(&row.folder), homes),
-            "scope": row.mode.as_str(),
-            "scope_label": row.label,
-            "granted_at_ms": row.granted_at_ms,
-            "source": "person",
-            "card_ref": row.card_ref,
-        }));
-    }
+    grants.extend(
+        remote_grant_rows::list(conn, agent_id)
+            .map_err(read_failure)?
+            .into_iter()
+            .map(|row| remote_row_json(row, homes)),
+    );
     if agent_id.is_none() {
         grants.extend(
             program_grants::list(conn, None)
@@ -465,7 +537,15 @@ pub fn list(
                 .map(program_row_json),
         );
     }
-    Ok(json!({ "grants": grants }))
+    let mut result = json!({ "grants": grants });
+    if !fits_json_budget(&result, MAX_WORDED_LIST_BYTES) {
+        for row in result["grants"].as_array_mut().expect("grants is an array") {
+            row.as_object_mut()
+                .expect("row is an object")
+                .remove("words");
+        }
+    }
+    Ok(result)
 }
 
 pub(super) fn unavailable(error: impl std::fmt::Display) -> ErrorBody {
@@ -687,22 +767,31 @@ pub fn apply_revoke(
     let conn = db
         .lock()
         .map_err(|_| database_unavailable("grant database lock poisoned", Some(Started::NO)))?;
-    match program_grants::revoke_through(&conn, id, requested_at_ms).map_err(revoke_failure)? {
-        Revoke::Revoked(()) => return Ok((Outcome::Revoked, 0)),
+    let (program, journal) = program_grants::revoke_committed(&conn, id).map_err(revoke_failure)?;
+    match program {
+        Revoke::Revoked(()) => {
+            drop(conn);
+            crate::db::store_journal::append(journal);
+            return Ok((Outcome::Revoked, 0));
+        }
         Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
         Revoke::NotFound => {}
     }
-    match remote_grant_rows::revoke_through(&conn, id, requested_at_ms).map_err(revoke_failure)? {
+    let (remote, journal) =
+        remote_grant_rows::revoke_committed(&conn, id, requested_at_ms).map_err(revoke_failure)?;
+    match remote {
         Revoke::Revoked(()) => {
             drop(conn);
+            crate::db::store_journal::append(journal);
             return Ok((Outcome::Revoked, stop(RevokedGrant::Remote(id))));
         }
         Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
         Revoke::NotFound => {}
     }
-    let revoked = access_grant_rows::revoke_live_through(&conn, id, requested_at_ms)
+    let (revoked, journal) = access_grant_rows::revoke_live_committed(&conn, id, requested_at_ms)
         .map_err(revoke_failure)?;
     drop(conn);
+    crate::db::store_journal::append(journal);
     Ok(match revoked {
         Revoke::NotFound => (Outcome::NotFound, 0),
         Revoke::KeptRegranted => (Outcome::KeptRegranted, 0),
@@ -713,3 +802,7 @@ pub fn apply_revoke(
 #[cfg(test)]
 #[path = "permissions_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "permission_words_tests.rs"]
+mod permission_words_tests;

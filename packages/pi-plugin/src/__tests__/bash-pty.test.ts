@@ -90,6 +90,24 @@ function text(result: unknown): string {
 }
 
 describe("Pi bash PTY layer", () => {
+  test("remote status keeps the result warning next to the exit", async () => {
+    const warning = "Some job output is missing. Do not rely on the result.";
+    const tools = new Map<string, MockToolDef>();
+    const { ctx: pluginCtx } = ctx(() => ({
+      success: true,
+      status: "completed",
+      exit_code: 0,
+      mode: "pipes",
+      remote_result_warning: warning,
+      output_preview: "output",
+    }));
+    registerBashTool(api(tools), pluginCtx);
+    const result = await tools
+      .get("bash_status")!
+      .execute("call", { task_id: "bash-remote" }, undefined, undefined, { cwd: process.cwd() });
+    expect(text(result)).toContain(`Task bash-remote: completed (exit 0)\n${warning}`);
+  });
+
   test("PTY incomplete capture status preserves command outcome and shows warning", async () => {
     const reason = "PTY output may be incomplete: output capture failed before EOF";
     for (const exitCode of [0, 17]) {

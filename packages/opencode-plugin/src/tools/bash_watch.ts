@@ -375,6 +375,7 @@ function formatWatchResultText(
   const dur =
     typeof data.duration_ms === "number" ? ` ${Math.round(data.duration_ms / 1000)}s` : "";
   let text = `Task ${taskId}: ${status}${exit}${dur}`;
+  if (typeof data.remote_result_warning === "string") text += `\n${data.remote_result_warning}`;
   if (waited) {
     const completionOnlyTimeout =
       waited.reason === "timeout" && !hasPattern && !isTerminalStatus(data.status);

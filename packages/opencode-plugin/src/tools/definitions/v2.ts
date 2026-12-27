@@ -4,7 +4,7 @@ import { tool } from "@opencode-ai/plugin";
 import { Effect } from "effect";
 import type { ZodType } from "zod";
 
-import { beginMessageCall } from "../../message-calls.js";
+import { beginMessageCall, waitForEarlierWrites } from "../../message-calls.js";
 import type { HostPermissionRule } from "../../permissions/bash-policy.js";
 import { PermissionStepAbort } from "../../permissions/v2.js";
 import { renameV2ToolReferences, v2HostToolName } from "../../v2-host-tool-names.js";
@@ -546,8 +546,9 @@ export function projectV2Tool(
           };
           signal.addEventListener("abort", onAbort, { once: true });
           let stepAbort: { error: unknown } | undefined;
-          const endMessageCall = beginMessageCall(name, context);
+          const endMessageCall = beginMessageCall(name, context, rawInput);
           try {
+            await waitForEarlierWrites(name, context, signal);
             if (name === "bash_status" || name === "bash_watch") {
               consumers.registerSession?.(context.sessionID);
             }

@@ -5,6 +5,7 @@
     "success": true,
     "name": "pre-edit",
     "file_count": 2,
+    "pre_restore_checkpoint": "external-change-file.txt-and-1-more-1700000000000000000",
     "storage_path": "<STORAGE_PATH>/opencode/checkpoints/session/pre-edit",
     "durability": "durable on disk at <STORAGE_PATH>/opencode/checkpoints/session/pre-edit; survives restarts"
   },

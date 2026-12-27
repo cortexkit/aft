@@ -333,9 +333,17 @@ pub fn claim(
     holder: &str,
 ) -> rusqlite::Result<Option<Vec<Permission>>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let approved = claim_in_transaction(&tx, key, call_key, holder)?;
+    let claimed = claim_in_transaction(&tx, key, call_key, holder)?;
     tx.commit()?;
-    Ok(approved)
+    Ok(claimed.map(|claimed| {
+        super::store_journal::append(claimed.journal);
+        claimed.approved
+    }))
+}
+
+pub struct ClaimedApproval {
+    pub approved: Vec<Permission>,
+    pub journal: Option<super::store_journal::CommittedLine>,
 }
 
 /// The caller serializes origin-scope checks and grant insertion in this transaction.
@@ -344,7 +352,7 @@ pub fn claim_in_transaction(
     key: &AskKey,
     call_key: &str,
     holder: &str,
-) -> rusqlite::Result<Option<Vec<Permission>>> {
+) -> rusqlite::Result<Option<ClaimedApproval>> {
     debug_assert!(!conn.is_autocommit());
     let Some(record) = get(conn, key)? else {
         return Ok(None);
@@ -371,12 +379,30 @@ pub fn claim_in_transaction(
             holder
         ],
     )?;
-    Ok((changed == 1).then_some(approved))
+    if changed == 1 {
+        Ok(Some(ClaimedApproval {
+            approved,
+            journal: super::store_journal::claim(conn, key)?,
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
 /// The holder's call finished without asking again: its approvals are used up.
 pub fn consume(conn: &Connection, key: &AskKey, holder: &str) -> rusqlite::Result<bool> {
-    Ok(conn.execute(
+    let (deleted, journal) = consume_committed(conn, key, holder)?;
+    super::store_journal::append(journal);
+    Ok(deleted)
+}
+
+pub fn consume_committed(
+    conn: &Connection,
+    key: &AskKey,
+    holder: &str,
+) -> rusqlite::Result<(bool, Option<super::store_journal::CommittedLine>)> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let deleted = tx.execute(
         "DELETE FROM access_asks WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND args_hash=?4 AND holder=?5 AND call_key IS NULL",
         params![
             key.scope.owner,
@@ -385,7 +411,14 @@ pub fn consume(conn: &Connection, key: &AskKey, holder: &str) -> rusqlite::Resul
             key.args_hash,
             holder
         ],
-    )? == 1)
+    )? == 1;
+    let journal = if deleted {
+        super::store_journal::claim(&tx, key)?
+    } else {
+        None
+    };
+    tx.commit()?;
+    Ok((deleted, journal))
 }
 
 /// Make an unused, answered approval claimable again after a hold deadline.

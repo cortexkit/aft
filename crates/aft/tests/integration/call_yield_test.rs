@@ -722,6 +722,59 @@ fn assert_bash_watch_handoff(test_name: &'static str, reason: &'static str) {
     );
 }
 
+/// One request is enough, however early it comes: here right behind the calls,
+/// before the command has started and the watch has begun.
+#[test]
+fn one_early_yield_hands_back_a_bash_and_a_bash_watch() {
+    run_subc_bridge_test_with_dispatch(
+        "one_early_yield_hands_back_a_bash_and_a_bash_watch",
+        Duration::from_secs(90),
+        move |input| async move {
+            let (mut daemon, _) = open_fake_daemon_session_with_ops(input, &[]).await;
+            let root = daemon.root1.clone();
+            write_config(&root);
+            let stream = &mut daemon.stream;
+            bind_head(
+                stream,
+                &root,
+                1,
+                SESSION,
+                Principal::Direct,
+                &YIELD_CONSUMER,
+            )
+            .await;
+            let mut inbox = Inbox::default();
+            wait_for_ledger(stream, &mut inbox, 1, 900).await;
+            let release = root.join("early-yield.release");
+            let command = held_command(&root.join("early-yield.pid"), &release);
+            let bash_key = unique("early-yield-bash");
+            let bash =
+                json!({"description":"Hold until released", "command": command, "timeout": 80_000});
+            call(stream, 1, 100, "bash", &bash_key, bash).await;
+            send_yield(stream, 1, 200, &bash_key).await;
+            let within = Duration::from_secs(20);
+            let reply = inbox
+                .reply(stream, 1, 100, within, "handed-back bash")
+                .await;
+            let task = handed_back_task(&result_text(&reply));
+
+            let watch_key = unique("early-yield-watch");
+            let watch = json!({"taskId": task, "timeoutMs": 80_000});
+            call(stream, 1, 400, "bash_watch", &watch_key, watch).await;
+            send_yield(stream, 1, 500, &watch_key).await;
+            let reply = inbox
+                .reply(stream, 1, 400, within, "handed-back watch")
+                .await;
+            let text = result_text(&reply);
+            assert!(text.contains("Still running after"), "{text}");
+            std::fs::write(&release, "").unwrap();
+            send_connection_goodbye(stream).await;
+        },
+        |_, _, _| {},
+        yield_dispatch,
+    );
+}
+
 /// Calls that cannot hand back say so and are left alone: a call of another
 /// tool and a call on a route whose consumer did not opt in answer
 /// `not_yieldable`, and a call that already finished, or a key never used,

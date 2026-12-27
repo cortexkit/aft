@@ -38,6 +38,7 @@ use super::checkout::{
     WriteClass,
 };
 use super::meaning::{Meaning, MeaningState, Round};
+use super::status::MeaningOff;
 use super::vectors::VectorPlane;
 use crate::executor::{JobCancellation, Lane, RootMaintenanceExecutor};
 #[cfg(any(test, feature = "test-support"))]
@@ -1763,7 +1764,18 @@ impl Work {
             retry.timer.take();
             wait
         };
-        if let Some(error) = error {
+        if let Some(off) = error.and_then(MeaningOff::from_text) {
+            // Nothing is broken: this computer has no model or engine for it.
+            // Every project keeps looking for one, so tell it once per process.
+            static TOLD: [AtomicBool; MeaningOff::ALL.len()] =
+                [const { AtomicBool::new(false) }; MeaningOff::ALL.len()];
+            if !TOLD[off as usize].swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    cause = off.code(),
+                    "search by meaning is off on this computer"
+                );
+            }
+        } else if let Some(error) = error {
             crate::slog_warn!(
                 "data layer meaning fill failed for {} (checking again in {} s): {error}",
                 self.checkout.root().display(),

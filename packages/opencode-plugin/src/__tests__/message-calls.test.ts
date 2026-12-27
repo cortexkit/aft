@@ -6,6 +6,7 @@ import {
   beginMessageCall,
   isPlaceholderTaskId,
   noteMessageTask,
+  waitForEarlierWrites,
   withMessageTask,
 } from "../message-calls.js";
 
@@ -142,4 +143,37 @@ test("names ten tasks and counts the others", async () => {
   expect(lines).toHaveLength(13);
   expect(lines.at(-3)).toBe("- bash-9: `make`");
   expect(lines.at(-2)).toBe("- and 3 more");
+});
+
+test("a stop of the turn ends the wait of a read while the command still runs", async () => {
+  const endCommand = beginMessageCall("bash", at("m"));
+  const turn = new AbortController();
+  const wait = waitForEarlierWrites("read", at("m"), turn.signal).then(
+    () => "reads",
+    (error: Error) => error.message,
+  );
+  turn.abort(new Error("stopped"));
+  expect(await Promise.race([wait, Bun.sleep(200).then(() => "still waits")])).toBe("stopped");
+  endCommand();
+});
+
+test("a read waits for a replacement and a restore, not for their previews", async () => {
+  const signal = new AbortController().signal;
+  const waits = async (tool: string, input: unknown): Promise<boolean> => {
+    const end = beginMessageCall(tool, at("m"), input);
+    let read = false;
+    const wait = waitForEarlierWrites("read", at("m"), signal).then(() => {
+      read = true;
+    });
+    await Bun.sleep(5);
+    const waited = !read;
+    end();
+    await wait;
+    return waited;
+  };
+  expect(await waits("ast_grep_replace", { pattern: "a", rewrite: "b" })).toBe(true);
+  expect(await waits("ast_grep_replace", { dryRun: true })).toBe(false);
+  expect(await waits("aft_safety", { op: "restore", name: "before" })).toBe(true);
+  expect(await waits("aft_safety", { op: "list" })).toBe(false);
+  expect(await waits("aft_move", { path: "a", destination: "b" })).toBe(true);
 });

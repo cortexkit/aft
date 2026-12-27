@@ -1752,6 +1752,32 @@ pub(super) fn note_native_outcome(
 /// waits up to this long for the call to become live before it is answered.
 const YIELD_ADMISSION_WAIT: Duration = Duration::from_secs(1);
 
+/// How often a kept yield looks whether its call has begun to wait: often while
+/// the runner still waits for the answer, then less often.
+const KEPT_YIELD_POLL: Duration = Duration::from_millis(50);
+const KEPT_YIELD_LATE_POLL: Duration = Duration::from_millis(250);
+
+/// A kept yield ends with its call. This only bounds one whose call is never
+/// removed.
+const KEPT_YIELD_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// A yield's decision, and the call it took over to answer.
+struct TriedYield {
+    answer: super::call_yield::YieldAnswer,
+    handed_back: Option<(u64, super::drain::BashDetachTarget)>,
+    held_watch: Option<(
+        u64,
+        std::sync::Arc<crate::commands::bash_watch::YieldSignal>,
+    )>,
+}
+
+impl TriedYield {
+    fn not_waiting(&self) -> bool {
+        use super::call_yield::{NotYieldable, YieldAnswer};
+        self.answer == YieldAnswer::NotYieldable(NotYieldable::NotWaiting)
+    }
+}
+
 pub struct LedgerEdge {
     calls: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerCall>>,
     call_log: call_log::CallLog,
@@ -1761,6 +1787,10 @@ pub struct LedgerEdge {
     ready: tokio::sync::mpsc::UnboundedSender<super::DecodedFrame>,
     // How long a yield waits for its call's admission before it is answered.
     yield_admission_wait: Duration,
+    /// Calls whose yield came before they waited; each is let go once it does.
+    kept_yields: std::sync::Mutex<
+        std::collections::HashSet<(super::RouteChannel, crate::db::call_ledger::Key)>,
+    >,
     attachers: attach::Attachers,
     #[cfg(test)]
     handoff_gate: Option<std::sync::Arc<AdmissionHandoffGate>>,
@@ -2302,6 +2332,7 @@ impl LedgerEdge {
                 authorizing: Default::default(),
                 ready,
                 yield_admission_wait,
+                kept_yields: Default::default(),
                 attachers: Default::default(),
                 #[cfg(test)]
                 handoff_gate: TEST_ADMISSION_HANDOFF.try_with(Clone::clone).ok(),
@@ -3312,72 +3343,26 @@ impl LedgerEdge {
         });
     }
 
-    fn admission_for_yield(
+    /// Hands the call `key` back if it is waiting right now.
+    #[allow(clippy::too_many_arguments)]
+    fn try_yield(
         &self,
+        identity: &super::RouteIdentity,
+        metrics: &super::DispatchPathMetrics,
         route: super::RouteChannel,
         key: &crate::db::call_ledger::Key,
-    ) -> Option<tokio::sync::watch::Receiver<bool>> {
-        if self
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|((call_route, _), call)| *call_route == route && call.key == *key)
-        {
-            return None;
-        }
-        // The watch retains transitions even when admission finishes before
-        // the new waiter is first polled. Do not hold calls and received together.
-        self.received
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|((call_route, _), wait)| {
-                (*call_route == route && wait.key == *key && !*wait.live.borrow())
-                    .then(|| wait.live.subscribe())
-            })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn call_yield_ready(
-        self: &std::sync::Arc<Self>,
-        decoded: super::DecodedFrame,
-        body: &Value,
-        identity: &super::RouteIdentity,
-        executor: &std::sync::Arc<crate::context::Executor>,
-        writer: &super::WriterSender,
-        metrics: &std::sync::Arc<super::DispatchPathMetrics>,
+        restart: bool,
+        handoff: bool,
         received_during_admission: bool,
-    ) {
+    ) -> TriedYield {
         use super::call_yield::{NotYieldable, YieldAnswer, YieldableTool};
-        let request = decoded.frame;
-        let writer = writer.clone();
-        let metrics = metrics.clone();
-        let yielded = match super::call_yield::parse_request(body) {
-            Ok(yielded) => yielded,
-            Err(error) => {
-                tokio::spawn(async move {
-                    let _ = super::send_provider_error(&writer, &metrics, &request, error).await;
-                });
-                return;
-            }
-        };
-        let route = super::route_key(request.header.channel, request.header.epoch);
-        // Calls are recorded under the route's attested carrier, so this key
-        // finds only the caller's own calls.
-        let key = Self::key(identity, &yielded.call_key);
-        let restart = yielded.reason == super::call_yield::RUNNER_RESTART;
-        let handoff = matches!(
-            yielded.reason.as_str(),
-            super::call_yield::PERSON_MESSAGE | super::call_yield::URGENT_NOTICE
-        );
         let mut handed_back = None;
         let mut held_watch = None;
         let answer = {
             let mut calls = self.calls.lock().unwrap();
             match calls.iter_mut().find(|((call_route, _), call)| {
                 *call_route == route
-                    && call.key == key
+                    && call.key == *key
                     && !call.detached
                     && call.withdrawn.is_none()
             }) {
@@ -3429,10 +3414,199 @@ impl LedgerEdge {
                 }
             }
         };
+        TriedYield {
+            answer,
+            handed_back,
+            held_watch,
+        }
+    }
+
+    /// Whether the call is still to be answered on this route: admitted, or
+    /// received and on its way there.
+    fn call_is_open(&self, route: super::RouteChannel, key: &crate::db::call_ledger::Key) -> bool {
+        let admitted = self
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|((call_route, _), call)| {
+                *call_route == route
+                    && call.key == *key
+                    && !call.detached
+                    && !call.yielded
+                    && call.withdrawn.is_none()
+            });
+        admitted
+            || self
+                .received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|((call_route, _), call)| *call_route == route && call.key == *key)
+    }
+
+    /// Tries a hand-back again until the call begins to wait, ends, or `until`
+    /// has passed. A call can be there without waiting: behind an earlier call
+    /// of the same step, or while its command starts.
+    async fn yield_once_waiting(
+        &self,
+        identity: &super::RouteIdentity,
+        metrics: &super::DispatchPathMetrics,
+        route: super::RouteChannel,
+        key: &crate::db::call_ledger::Key,
+        mut tried: TriedYield,
+        until: tokio::time::Instant,
+    ) -> TriedYield {
+        let started = tokio::time::Instant::now();
+        while tried.not_waiting() && tokio::time::Instant::now() < until {
+            // Asked before the next try, so that a call which is admitted in
+            // between counts as open.
+            if !self.call_is_open(route, key) {
+                break;
+            }
+            let poll = if started.elapsed() < Duration::from_secs(5) {
+                KEPT_YIELD_POLL
+            } else {
+                KEPT_YIELD_LATE_POLL
+            };
+            tokio::time::sleep(poll).await;
+            tried = self.try_yield(identity, metrics, route, key, false, true, true);
+        }
+        tried
+    }
+
+    /// Lets the call go as soon as it waits, although its yield has been
+    /// answered `not_waiting`. The message or notice that asked for it still
+    /// waits for this call: a runner can deliver it only after the step's last
+    /// reply.
+    fn keep_yield(
+        self: &std::sync::Arc<Self>,
+        identity: &super::RouteIdentity,
+        writer: &super::WriterSender,
+        metrics: &std::sync::Arc<super::DispatchPathMetrics>,
+        route: super::RouteChannel,
+        key: &crate::db::call_ledger::Key,
+    ) {
+        let kept = (route, key.clone());
+        if !self.call_is_open(route, key) || !self.kept_yields.lock().unwrap().insert(kept.clone())
+        {
+            return;
+        }
+        let (edge, identity) = (self.clone(), identity.clone());
+        let (writer, metrics) = (writer.clone(), metrics.clone());
+        tokio::spawn(async move {
+            let (route, key) = &kept;
+            let until = tokio::time::Instant::now() + KEPT_YIELD_LIMIT;
+            let tried = edge.try_yield(&identity, &metrics, *route, key, false, true, true);
+            let tried = edge
+                .yield_once_waiting(&identity, &metrics, *route, key, tried, until)
+                .await;
+            edge.kept_yields.lock().unwrap().remove(&kept);
+            if tried.answer == super::call_yield::YieldAnswer::Accepted {
+                tracing::info!(
+                    route = %route, call_key = ?key.call_key,
+                    "a call began to wait and was handed back"
+                );
+            }
+            if let Some((corr, target)) = tried.handed_back {
+                if let Err(error) = super::bash::answer_yielded_bash_call(
+                    &writer, &identity, &metrics, *route, corr, target, false,
+                )
+                .await
+                {
+                    tracing::warn!(error = %error, "a handed-back bash call could not be answered");
+                }
+            }
+        });
+    }
+
+    fn admission_for_yield(
+        &self,
+        route: super::RouteChannel,
+        key: &crate::db::call_ledger::Key,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        if self
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|((call_route, _), call)| *call_route == route && call.key == *key)
+        {
+            return None;
+        }
+        // The watch retains transitions even when admission finishes before
+        // the new waiter is first polled. Do not hold calls and received together.
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|((call_route, _), wait)| {
+                (*call_route == route && wait.key == *key && !*wait.live.borrow())
+                    .then(|| wait.live.subscribe())
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_yield_ready(
+        self: &std::sync::Arc<Self>,
+        decoded: super::DecodedFrame,
+        body: &Value,
+        identity: &super::RouteIdentity,
+        executor: &std::sync::Arc<crate::context::Executor>,
+        writer: &super::WriterSender,
+        metrics: &std::sync::Arc<super::DispatchPathMetrics>,
+        received_during_admission: bool,
+    ) {
+        use super::call_yield::{NotYieldable, YieldAnswer};
+        let request = decoded.frame;
+        let writer = writer.clone();
+        let metrics = metrics.clone();
+        let yielded = match super::call_yield::parse_request(body) {
+            Ok(yielded) => yielded,
+            Err(error) => {
+                tokio::spawn(async move {
+                    let _ = super::send_provider_error(&writer, &metrics, &request, error).await;
+                });
+                return;
+            }
+        };
+        let route = super::route_key(request.header.channel, request.header.epoch);
+        // Calls are recorded under the route's attested carrier, so this key
+        // finds only the caller's own calls.
+        let key = Self::key(identity, &yielded.call_key);
+        let restart = yielded.reason == super::call_yield::RUNNER_RESTART;
+        let handoff = matches!(
+            yielded.reason.as_str(),
+            super::call_yield::PERSON_MESSAGE | super::call_yield::URGENT_NOTICE
+        );
+        let tried = self.try_yield(
+            identity,
+            metrics.as_ref(),
+            route,
+            &key,
+            restart,
+            handoff,
+            received_during_admission,
+        );
+        let edge = self.clone();
         let identity = identity.clone();
         let executor = executor.clone();
         tokio::spawn(async move {
-            let mut answer = answer;
+            let mut tried = tried;
+            if handoff && tried.not_waiting() {
+                let answer_by = tokio::time::Instant::now() + edge.yield_admission_wait;
+                tried = edge
+                    .yield_once_waiting(&identity, &metrics, route, &key, tried, answer_by)
+                    .await;
+                if tried.not_waiting() {
+                    edge.keep_yield(&identity, &writer, &metrics, route, &key);
+                }
+            }
+            let TriedYield {
+                mut answer,
+                handed_back,
+                held_watch,
+            } = tried;
             if answer == YieldAnswer::UnknownCall && identity.held_release && !restart {
                 answer = super::held_release::try_release(
                     executor,
@@ -3480,7 +3654,7 @@ impl LedgerEdge {
                 )
                 .await
                 {
-                    log::warn!("subc attach: handed-back bash call could not be answered: {error}");
+                    tracing::warn!(error = %error, "a handed-back bash call could not be answered");
                 }
             }
             log::info!(
@@ -13056,6 +13230,90 @@ mod ledger_terminal_tests {
                 .state,
             crate::db::call_ledger::State::Settled
         );
+    }
+
+    /// A runner may ask while a call still stands behind another one of its
+    /// step. AFT answers `not_waiting`, but the message goes on waiting for
+    /// this call, so the call has to end as soon as it waits.
+    #[tokio::test]
+    async fn a_yield_that_came_too_early_lets_the_call_go_once_it_waits() {
+        use crate::subc::*;
+        let (_dir, root) = test_support::test_root("early-yield");
+        let route = route_key(42, 1);
+        for ends_instead in [false, true] {
+            let mut identity = test_support::route_identity(&root, "session");
+            let data = std::sync::Arc::get_mut(&mut identity.0).unwrap();
+            data.role = RouteRole::ToolProviderV1;
+            data.call_yield = true;
+            data.scope = Some(
+                subc_protocol::scope::ScopeStamp::new(
+                    subc_protocol::Principal::Direct,
+                    "scope",
+                    1,
+                    subc_protocol::scope::ScopeKind::Head,
+                )
+                .with_owner_authorized(true),
+            );
+            let key = LedgerEdge::key(&identity, "early");
+            let (edge, _ready) =
+                LedgerEdge::new_with_yield_admission_wait(Duration::from_millis(20));
+            edge.calls.lock().unwrap().insert(
+                (route, 7),
+                LedgerCall {
+                    root: root.clone(),
+                    key: key.clone(),
+                    shell: false,
+                    detached: false,
+                    detach_ready: None,
+                    expires_at: Instant::now() + Duration::from_secs(60),
+                    withdrawn: None,
+                    yieldable: Some(crate::subc::call_yield::YieldableTool::BashWatch),
+                    yielded: false,
+                    custody_identity: None,
+                },
+            );
+            let metrics = std::sync::Arc::new(DispatchPathMetrics::new());
+            let executor = std::sync::Arc::new(crate::context::Executor::new());
+            let (writer, mut receiver) = tokio::sync::mpsc::channel(10);
+            let body = json!({"name":"tool.yield", "arguments":{"call_key":key.call_key, "reason":"person_message"}});
+            edge.call_yield(
+                yield_admission_request(8, body.clone()),
+                &body,
+                &identity,
+                &executor,
+                &writer,
+                &metrics,
+            );
+            let reply = tokio::time::timeout(Duration::from_secs(20), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&reply.body).unwrap(),
+                json!({"answer":"not_yieldable", "reason":"not_waiting"})
+            );
+            let _signal;
+            if ends_instead {
+                edge.calls.lock().unwrap().clear();
+            } else {
+                assert_eq!(edge.kept_yields.lock().unwrap().len(), 1);
+                _signal = metrics.watch_yields.register(route, 7, None);
+            }
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !edge.kept_yields.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("a kept yield ends with its call or its wait");
+            let yielded = edge
+                .calls
+                .lock()
+                .unwrap()
+                .get(&(route, 7))
+                .map(|call| call.yielded);
+            assert_eq!(yielded, (!ends_instead).then_some(true));
+        }
     }
 
     #[tokio::test]

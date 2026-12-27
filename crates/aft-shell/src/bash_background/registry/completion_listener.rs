@@ -114,6 +114,8 @@ pub struct BgCompletion {
     /// The build server's memory-kill cause and measurements, when reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_oom_kill: Option<remote::RemoteOomKill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_result_warning: Option<String>,
     /// Output capture was incomplete, without changing the command's outcome.
     #[serde(default, skip_serializing_if = "is_false")]
     pub output_incomplete: bool,
@@ -149,6 +151,7 @@ impl BgCompletion {
         frame.changed_files = self.changed_files;
         frame.status_reason = self.status_reason;
         frame.remote_oom_kill = self.remote_oom_kill;
+        frame.remote_result_warning = self.remote_result_warning;
         frame.output_incomplete = self.output_incomplete;
         frame.live_descendants = self.live_descendants;
         frame.live_descendants_omitted = self.live_descendants_omitted;

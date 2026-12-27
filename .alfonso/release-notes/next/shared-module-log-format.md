@@ -1,1 +1,0 @@
-- AFT's process logs now use the shared CortexKit format; plugin logs are unchanged.

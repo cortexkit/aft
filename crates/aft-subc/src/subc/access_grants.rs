@@ -399,10 +399,10 @@ pub fn operation(
             }
             let listed = Path::new(raw);
             let revoke = |conn: &rusqlite::Connection, path: &Path| {
-                store::revoke(conn, &target, path)
+                store::revoke_committed(conn, &target, path)
                     .map_err(|e| refusal("grants_unavailable", e.to_string()))
             };
-            let exact = revoke(&conn, listed)?;
+            let (exact, mut journal) = revoke(&conn, listed)?;
             drop(conn);
             let (path, removed) = if exact > 0 {
                 (listed.to_path_buf(), exact)
@@ -412,18 +412,24 @@ pub fn operation(
                 let resolved = policy_path(listed);
                 let conn = lock()?;
                 authorize(&conn)?;
-                let exact = revoke(&conn, listed)?;
+                let (exact, lines) = revoke(&conn, listed)?;
+                journal.extend(lines);
                 if exact > 0 {
                     (listed.to_path_buf(), exact)
                 } else {
                     let removed = if resolved.as_os_str() == listed.as_os_str() {
                         0
                     } else {
-                        revoke(&conn, &resolved)?
+                        let (removed, lines) = revoke(&conn, &resolved)?;
+                        journal.extend(lines);
+                        removed
                     };
                     (resolved, removed)
                 }
             };
+            for line in journal {
+                line.append();
+            }
             if removed > 0 {
                 // All grant kinds for this key are gone. Tasks record a grant
                 // by scope and path, so they need only one stop scan.

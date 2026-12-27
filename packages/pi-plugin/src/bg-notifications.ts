@@ -45,6 +45,7 @@ export interface BgCompletion {
   tokens_skipped?: boolean;
   status_reason?: string;
   output_incomplete?: boolean;
+  remote_result_warning?: string;
   live_descendants?: import("@cortexkit/aft-bridge").LiveDescendant[] | null;
   live_descendants_omitted?: number;
   live_descendants_unavailable?: import("@cortexkit/aft-bridge").LiveDescendantsUnavailable;
@@ -1541,6 +1542,7 @@ function formatCompletion(completion: BgCompletion): string {
       : "";
   return [
     header,
+    completion.remote_result_warning ? `    ${completion.remote_result_warning}` : "",
     captureWarning,
     previewBlock,
     descendantWarning,
@@ -1570,6 +1572,12 @@ function formatOutputPreview(completion: BgCompletion): string {
 }
 
 function formatStatus(completion: BgCompletion): string {
+  if (completion.remote_result_warning && completion.exit_code !== null) {
+    if (completion.status === "killed") return `killed, exit ${completion.exit_code}`;
+    if (completion.status === "timed_out" || completion.status === "timeout")
+      return `timed out, exit ${completion.exit_code}`;
+    return `exit ${completion.exit_code}`;
+  }
   if (completion.status === "timed_out" || completion.status === "timeout") return "timed out";
   if (completion.status === "killed" && completion.status_reason === "stopped_by_person") {
     return "killed, stopped by the person";

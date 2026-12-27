@@ -155,7 +155,7 @@ pub(super) fn run(
             "Call ledger database mutex is poisoned",
         )
     })?;
-    ledger::admit_or_probe(
+    let write = ledger::admit_or_probe_committed(
         &conn,
         &call.key,
         &call.digest,
@@ -164,17 +164,16 @@ pub(super) fn run(
         include_body,
         ledger::now_ms(),
     )
-    .map(|result| {
-        result.map(|(admission, event_id)| {
-            (
-                admission,
-                event_id.map(|event_id| Undispatched {
-                    db: db.clone(),
-                    key: call.key,
-                    event_id,
-                }),
-            )
-        })
-    })
-    .map_err(|error| unavailable(error.to_string()))
+    .map_err(|error| unavailable(error.to_string()))?;
+    drop(conn);
+    Ok(write.finish().map(|(admission, event_id)| {
+        (
+            admission,
+            event_id.map(|event_id| Undispatched {
+                db: db.clone(),
+                key: call.key,
+                event_id,
+            }),
+        )
+    }))
 }

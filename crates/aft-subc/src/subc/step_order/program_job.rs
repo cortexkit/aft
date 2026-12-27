@@ -208,19 +208,9 @@ impl StepOrder {
         let mut registry = self.registry.lock().unwrap();
         let args = frame.body().ok().and_then(|body| body.get("arguments"));
         let args = args.unwrap_or(&Value::Null);
-        let writes = Runon::of(args).changes_local_files();
         let background = shell_starts_in_background(args);
         let step = registry.program_step(&frame, owner);
-        let admission = Self::register(
-            &mut registry,
-            frame,
-            owner,
-            step,
-            writes,
-            background,
-            None,
-            true,
-        );
+        let admission = Self::register(&mut registry, frame, owner, step, background, None, true);
         self.changed.notify_one();
         match admission {
             Admission::Wait => Ok(()),

@@ -12,11 +12,14 @@ const OTHER_SESSION: &str = "This output was saved for another part of this chat
 const GONE: &str = "This saved output isn't there any more. Run the tool again to get its output.";
 const WORKER: u16 = 1;
 const HEAD: u16 = 2;
+/// The harness as a runner writes it. AFT files the tasks of these sessions
+/// under its own label `runner`, which the folder's name must not be made from.
+const HEAD_HARNESS: &str = "broca";
 
 async fn start(profile: &str) -> Jail {
     let mut jail = start_with(profile, true).await;
     let main = jail.main.clone();
-    jail.bind_grant_head_at(main).await;
+    jail.bind_head_for_harness(main, HEAD_HARNESS).await;
     jail
 }
 
@@ -36,7 +39,11 @@ fn outputs(jail: &Jail) -> PathBuf {
 
 fn save(jail: &Jail, session: &str, call: &str) -> PathBuf {
     let data = jail.data.join("cortexkit");
-    let folder = saved_output::folder(&data, "broca", "runner", session).unwrap();
+    let harness = match session {
+        "head-session" => HEAD_HARNESS,
+        _ => "runner",
+    };
+    let folder = saved_output::folder(&data, "broca", harness, session).unwrap();
     std::fs::create_dir_all(&folder).unwrap();
     let file = folder.join(saved_output::file_name(call));
     let lines: String = (1..=40)
@@ -161,7 +168,7 @@ async fn nothing_changes_lists_or_finds_a_saved_output() {
         std::fs::write(module.join("module.txt"), "saved module line 1\n").unwrap();
         std::fs::write(jail.data.join("beside.txt"), "saved beside line 1\n").unwrap();
         let root = jail.data.clone();
-        jail.bind_grant_head_at(root).await;
+        jail.bind_head_for_harness(root, HEAD_HARNESS).await;
         assert_closed_to_other_tools(jail, own, close_data).await;
     }
 }

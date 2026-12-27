@@ -394,6 +394,7 @@ struct EmptiedDatabase {
 
 impl ConsentTransport for EmptiedDatabase {
     fn call(&self, call: ConsentCall) -> ConsentFuture {
+        #[allow(deprecated)] // try_update from Rust 1.99; the MSRV (1.92) lacks it
         let empties = call.method == "consent.await"
             && self
                 .times

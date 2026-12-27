@@ -51,6 +51,7 @@ pub mod sandbox_escape_records;
 pub mod saved_authority;
 pub mod standing_roots;
 pub mod state;
+pub mod store_journal;
 
 #[cfg(test)]
 mod local_secret_tables_tests;

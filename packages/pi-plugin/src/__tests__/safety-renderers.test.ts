@@ -75,6 +75,20 @@ describe("safety renderer", () => {
     expect(list).toContain("cp1");
   });
 
+  test("renderSafetyResult names the checkpoint that kept the overwritten content", () => {
+    const args = { op: "restore", name: "before" };
+    const saved = "external-change-a.ts-1700000000000000000";
+    const output = renderToString(
+      renderSafetyResult(
+        makeResult("", { name: "before", file_count: 1, pre_restore_checkpoint: saved }),
+        args,
+        mockTheme,
+        makeContext(args),
+      ),
+    );
+    expect(output).toContain(`the content before the restore is saved as checkpoint '${saved}'`);
+  });
+
   test("renderSafetyResult handles error and empty payloads", () => {
     const error = renderToString(
       renderSafetyResult(
