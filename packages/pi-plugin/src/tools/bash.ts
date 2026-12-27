@@ -202,6 +202,7 @@ interface BgCompletion {
   task_id: string;
   status: "completed" | "failed" | "cancelled";
   exit_code?: number;
+  remote_result_warning?: string;
   command?: string;
 }
 
