@@ -38,7 +38,9 @@ PAGE_MARKER = "[//]: # (settings:"
 # AFT as CortexKit's own, so AFT gets none of the vault permissions in its
 # manifest: no bots and no saved keys. Before 0.25.37, a daemon installs the
 # macOS app but doesn't recognise the program in it as CortexKit's own.
-REQUIRES_CORE = "0.25.37"
+# From 0.25.47 on, an update may change the app folder's name ("Code Tools.app"
+# until AFT 0.77.0) and leaves no second folder behind.
+REQUIRES_CORE = "0.25.47"
 # What `ck upgrade --undo` needs to know about AFT's data. Stores are databases
 # that it copies before an upgrade and puts back; the key is the file's path in
 # AFT's data folder. Formats are files that it leaves as they are, so it must
