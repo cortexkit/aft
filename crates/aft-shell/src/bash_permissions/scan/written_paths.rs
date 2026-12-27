@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use super::escape_arguments::{expand_short_names, resolve_bash_path};
+use super::escape_arguments::{expand_short_names, join_bash_path, resolve_bash_path};
 use super::{scan_limit, AccessGrant, AccessOperation, GrantKind, Path};
 
 /// Stands in for a home-folder spelling while the text is split, so that the
@@ -49,12 +49,31 @@ pub fn written_path_targets(text: &str, cwd: Option<&Path>) -> Vec<AccessGrant> 
     targets
 }
 
+/// File spellings for project settings notes, not for permission checks. Keep
+/// relative patterns even when the path as written doesn't exist on disk.
+pub fn project_note_paths(text: &str, cwd: &Path) -> Vec<std::path::PathBuf> {
+    let find = || {
+        let home = std::env::home_dir().filter(|home| home.is_absolute());
+        written_paths(text, home.as_deref().and_then(Path::to_str), false)
+            .into_iter()
+            .filter(|text| !skipped(text))
+            .filter_map(|text| join_bash_path(&text, Some(cwd)))
+            .collect()
+    };
+    let (paths, stopped) = scan_limit::within(text, find);
+    if stopped {
+        Vec::new()
+    } else {
+        paths
+    }
+}
+
 /// Every relative path written in `text`, for text whose working folder nobody
 /// knows. Any word can be one. [`written_path_targets`] reads the absolute
 /// paths and those in the home folder in any case.
 pub fn relative_written_paths(text: &str) -> BTreeSet<String> {
     let find = || {
-        let mut written = written_paths(text, None);
+        let mut written = written_paths(text, None, true);
         written.retain(|path| {
             let drive = path.as_bytes().get(1) == Some(&b':');
             !path.starts_with('/') && !(cfg!(windows) && (path.starts_with('\\') || drive))
@@ -68,7 +87,7 @@ pub fn relative_written_paths(text: &str) -> BTreeSet<String> {
 fn find_targets(text: &str, cwd: Option<&Path>) -> Vec<AccessGrant> {
     let home = std::env::home_dir().filter(|home| home.is_absolute());
     let mut targets = Vec::new();
-    for written in written_paths(text, home.as_deref().and_then(Path::to_str)) {
+    for written in written_paths(text, home.as_deref().and_then(Path::to_str), true) {
         if skipped(&written) {
             continue;
         }
@@ -124,12 +143,12 @@ pub fn assigned_credential_env_name(text: &str) -> Option<String> {
 /// keeps a quoted path with spaces whole, and also at spaces, brackets and
 /// list separators. Colon-joined parts, `file:` URLs and doubled backslashes
 /// (as written in many code strings) add more readings.
-fn written_paths(text: &str, home: Option<&str>) -> BTreeSet<String> {
+fn written_paths(text: &str, home: Option<&str>, split_lists: bool) -> BTreeSet<String> {
     let marked = mark_home(text);
     let mut found = BTreeSet::new();
     for fine in [false, true] {
         for piece in pieces(&marked, fine) {
-            readings(piece, &mut found);
+            readings(piece, &mut found, split_lists);
         }
     }
     found
@@ -207,7 +226,7 @@ fn boundary(c: char, fine: bool) -> bool {
         || (fine && (c.is_whitespace() || "()[]{}<>,;|&=@".contains(c)))
 }
 
-fn readings(piece: &str, found: &mut BTreeSet<String>) {
+fn readings(piece: &str, found: &mut BTreeSet<String>, split_lists: bool) {
     let mut add = |text: &str| {
         if !text.is_empty() {
             found.insert(text.to_owned());
@@ -236,7 +255,7 @@ fn readings(piece: &str, found: &mut BTreeSet<String>) {
             }
         }
     }
-    if piece.contains(':') {
+    if split_lists && piece.contains(':') {
         for part in colon_parts(piece) {
             add(part);
         }

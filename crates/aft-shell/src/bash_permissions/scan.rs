@@ -78,7 +78,7 @@ pub use escape_arguments::{
 #[cfg(unix)]
 pub use list_arguments::capture_list_argument_targets;
 pub use written_paths::{
-    assigned_credential_env_name, relative_written_paths, written_path_targets,
+    assigned_credential_env_name, project_note_paths, relative_written_paths, written_path_targets,
 };
 mod named_directories;
 pub(super) mod recursive_operands;

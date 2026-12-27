@@ -147,6 +147,109 @@ fn settings_watch_gives_one_note_for_a_command_that_names_the_file_and_changes_i
 }
 
 #[test]
+fn settings_watch_project_command_names_files_patterns_and_variables() {
+    let f = Fixture::new();
+    let folder = f.project.join(".cortexkit");
+    std::fs::create_dir(&folder).unwrap();
+    let aft = folder.join("aft.jsonc");
+    for (command, workdir) in [
+        (
+            "sed -i.bak 's/{}/changed/' .cortexkit/aft.jsonc",
+            &f.project,
+        ),
+        ("sed -i.bak 's/{}/changed/' .cortexkit/*.jsonc", &f.project),
+        (
+            "name=aft.jsonc; echo changed > .cortexkit/$name",
+            &f.project,
+        ),
+        ("echo changed > aft.jsonc", &folder),
+    ] {
+        std::fs::write(&aft, "{}\n").unwrap();
+        let task = f.start(command, json!({"workdir": workdir}));
+        f.wait(&task);
+        assert_eq!(
+            std::fs::read_to_string(&aft).unwrap(),
+            "changed\n",
+            "{command}"
+        );
+        let notes = f.take();
+        assert_eq!(notes.len(), 1, "{command}: {notes:?}");
+        assert_eq!(
+            notes[0].path,
+            crate::path_identity::canonicalize_normalized(&aft)
+        );
+        assert_eq!(notes[0].by, By::Command);
+        assert_eq!(notes[0].description.as_deref(), Some("Tidy the settings"));
+    }
+}
+
+#[test]
+fn settings_watch_project_directory_or_wrong_pattern_do_not_name_settings() {
+    let f = Fixture::new();
+    let folder = f.project.join(".cortexkit");
+    std::fs::create_dir(&folder).unwrap();
+    let aft = folder.join("aft.jsonc");
+    std::fs::write(folder.join("notes.txt"), "not a settings file").unwrap();
+    std::fs::write(
+        f.project.join("update.sh"),
+        "echo changed > .cortexkit/aft.jsonc\n",
+    )
+    .unwrap();
+
+    for command in [
+        "sh update.sh .",
+        "sh update.sh .cortexkit",
+        "sh update.sh .cortexkit/*.txt",
+    ] {
+        std::fs::write(&aft, "{}\n").unwrap();
+        let task = f.start(command, json!({"workdir": f.project}));
+        f.wait(&task);
+        assert_eq!(
+            std::fs::read_to_string(&aft).unwrap(),
+            "changed\n",
+            "{command}"
+        );
+        assert_eq!(f.take(), [], "{command}");
+    }
+}
+
+#[test]
+fn settings_watch_project_git_checkout_does_not_name_the_file_it_changes() {
+    let f = Fixture::new();
+    let folder = f.project.join(".cortexkit");
+    std::fs::create_dir(&folder).unwrap();
+    let aft = folder.join("aft.jsonc");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&f.project)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", f.home.join("gitconfig"))
+            .args([
+                "-c",
+                "user.name=AFT",
+                "-c",
+                "user.email=aft@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    git(&["init", "-b", "earlier"]);
+    std::fs::write(&aft, "{}\n").unwrap();
+    git(&["add", ".cortexkit/aft.jsonc"]);
+    git(&["commit", "-m", "Earlier settings"]);
+    git(&["checkout", "-b", "later"]);
+    std::fs::write(&aft, "{\"a\":1}\n").unwrap();
+    git(&["commit", "-am", "Later settings"]);
+
+    let task = f.start("git checkout earlier", json!({"workdir": folder}));
+    f.wait(&task);
+    assert_eq!(std::fs::read_to_string(&aft).unwrap(), "{}\n");
+    assert_eq!(f.take(), []);
+}
+
+#[test]
 fn settings_watch_uses_the_places_that_the_permission_scan_found() {
     let f = Fixture::new();
     f.ctx.update_config(|config| config.bash_permissions = true);

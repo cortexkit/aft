@@ -27,6 +27,7 @@ struct Fixture {
     ctx: Arc<AppContext>,
     notes: Arc<Notes>,
     settings: PathBuf,
+    personal_settings: PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -40,10 +41,24 @@ fn sum(text: &str) -> Option<String> {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_project_settings(false)
+    }
+
+    fn project() -> Self {
+        Self::with_project_settings(true)
+    }
+
+    fn with_project_settings(project: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::path_identity::canonicalize_normalized(dir.path());
-        let settings = root.join("config").join("cortexkit");
+        let personal_settings = root.join("config").join("cortexkit");
+        let settings = if project {
+            root.join(".cortexkit")
+        } else {
+            personal_settings.clone()
+        };
         std::fs::create_dir_all(&settings).unwrap();
+        std::fs::create_dir_all(&personal_settings).unwrap();
         let ctx = crate::test_context(
             Box::new(crate::parser::TreeSitterProvider::new()),
             Config {
@@ -56,6 +71,7 @@ impl Fixture {
             ctx: Arc::new(ctx),
             notes: Arc::default(),
             settings,
+            personal_settings,
             _dir: dir,
         }
     }
@@ -67,7 +83,7 @@ impl Fixture {
     }
 
     fn record(&self) -> Recording {
-        Recording::start(self.notes.clone(), self.settings.clone())
+        Recording::start(self.notes.clone(), self.personal_settings.clone())
     }
 
     fn take(&self) -> Vec<Note> {
@@ -119,7 +135,15 @@ fn read(path: &Path) -> String {
 
 #[test]
 fn settings_notes_of_write_edit_and_undo_chain() {
-    let f = Fixture::new();
+    assert_write_edit_append_and_undo(Fixture::new());
+}
+
+#[test]
+fn settings_notes_of_project_write_edit_append_and_undo() {
+    assert_write_edit_append_and_undo(Fixture::project());
+}
+
+fn assert_write_edit_append_and_undo(f: Fixture) {
     let path = f.settings.join("aft.jsonc");
     let a = "{\"a\": 1}\n";
     let b = "{\"a\": 2}\n";
@@ -235,8 +259,51 @@ fn settings_notes_of_move_and_delete() {
 }
 
 #[test]
+fn settings_notes_of_project_move_across_folder_boundary_and_delete() {
+    let f = Fixture::project();
+    let outside = f.settings.parent().unwrap().join("aft.jsonc");
+    let inside = f.settings.join("aft.jsonc");
+    let bytes = "{}\n";
+    std::fs::write(&outside, bytes).unwrap();
+    let moved_in = f.done("move_file", json!({"file": outside, "destination": inside}));
+    assert_eq!(moved_in, [f.note("aft.jsonc", None, Some(bytes))]);
+    assert!(!outside.exists());
+    let moved_out = f.done("move_file", json!({"file": inside, "destination": outside}));
+    assert_eq!(moved_out, [f.note("aft.jsonc", Some(bytes), None)]);
+    assert_eq!(read(&outside), bytes);
+    let inside = f.file("aft.jsonc", bytes);
+    let deleted = f.done("delete_file", json!({"file": inside}));
+    assert_eq!(deleted, [f.note("aft.jsonc", Some(bytes), None)]);
+    assert!(!inside.exists());
+}
+
+#[test]
+fn settings_notes_ignore_other_project_paths() {
+    let f = Fixture::project();
+    let project = f.settings.parent().unwrap();
+    for path in [
+        f.settings.join("sub/aft.jsonc"),
+        f.settings.join("aft.json"),
+        project.join("x.cortexkit/aft.jsonc"),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let notes = f.done("write", json!({"file": path, "content": "{}\n"}));
+        assert_eq!(read(&path), "{}\n");
+        assert!(notes.is_empty(), "{path:?}: {notes:?}");
+    }
+}
+
+#[test]
 fn settings_notes_of_a_restored_checkpoint() {
-    let f = Fixture::new();
+    assert_checkpoint_restore(Fixture::new());
+}
+
+#[test]
+fn settings_notes_of_a_project_checkpoint_restore() {
+    assert_checkpoint_restore(Fixture::project());
+}
+
+fn assert_checkpoint_restore(f: Fixture) {
     let path = f.file("aft.jsonc", "{\"a\": 1}\n");
     let saved = f.done("checkpoint", json!({"name": "before", "files": [path]}));
     assert_eq!(saved, []);
