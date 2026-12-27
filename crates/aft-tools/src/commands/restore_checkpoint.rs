@@ -79,14 +79,11 @@ fn handle_restore_checkpoint_impl(
         ctx,
         restore_paths.iter().map(|path| path.as_path()),
     );
-    let restored = {
-        // Undo takes the backup lock before the checkpoint lock as well.
-        let backup = ctx.backup().lock();
-        ctx.checkpoint()
-            .lock()
-            .restore_validated(req.session(), name, &restore_paths, &backup)
-    };
-    match restored {
+    match ctx
+        .checkpoint()
+        .lock()
+        .restore_validated(req.session(), name, &restore_paths)
+    {
         Ok(info) => {
             let storage_path = info
                 .storage_path
@@ -254,8 +251,6 @@ mod tests {
 
     #[test]
     fn edit_review_opus_9_checkpoint_restore_probes_without_checkpoint_mutex() {
-        use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
-
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("original.txt");
         let ctx = std::sync::Arc::new(crate::test_context(
@@ -267,7 +262,6 @@ mod tests {
         }))
         .unwrap();
         std::fs::write(&path, b"before").unwrap();
-        ctx.backup().lock().permit_temp_path_snapshots_for_test();
         {
             let mut store = ctx.checkpoint().lock();
             store.set_storage_dir_for_harness(
@@ -295,49 +289,67 @@ mod tests {
     }
 
     #[test]
-    fn restore_refuses_overwriting_a_file_past_the_undo_size_limit() {
-        use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+    fn restore_checkpoint_preserves_content_that_undo_would_skip() {
+        use crate::backup::BackupSkippedReason;
 
-        let root = tempfile::tempdir().unwrap();
-        let first = root.path().join("a.txt");
-        let second = root.path().join("b.txt");
-        let ctx = crate::test_context(
-            Box::new(crate::parser::TreeSitterProvider::new()),
-            crate::config::Config::default(),
-        );
-        let req: RawRequest = serde_json::from_value(serde_json::json!({
-            "id": "restore-over-limit", "command": "restore_checkpoint", "name": "before",
-        }))
-        .unwrap();
-        {
-            let mut backup = ctx.backup().lock();
-            backup.permit_temp_path_snapshots_for_test();
-            let mut policy = backup.policy();
-            policy.max_file_size = Some(5);
-            backup.set_policy(policy);
-        }
-        for path in [&first, &second] {
-            std::fs::write(path, b"old").unwrap();
-        }
-        ctx.checkpoint()
-            .lock()
-            .create_for_files(req.session(), "before", vec![first.clone(), second.clone()])
+        let Some(root) = crate::upper_test_context::isolated_test_fixture(
+            concat!(
+                module_path!(),
+                "::restore_checkpoint_preserves_content_that_undo_would_skip"
+            ),
+            |_, command| {
+                command.env_remove("AFT_TEST_ALLOW_TEMP_BACKUPS");
+            },
+        ) else {
+            return;
+        };
+        for reason in [
+            BackupSkippedReason::TempPath,
+            BackupSkippedReason::Disabled,
+            BackupSkippedReason::TooLarge,
+        ] {
+            let file = root.join(format!("{}.txt", reason.as_str()));
+            let ctx = crate::test_context(
+                Box::new(crate::parser::TreeSitterProvider::new()),
+                crate::config::Config::default(),
+            );
+            {
+                let mut backup = ctx.backup().lock();
+                backup.set_temp_path_policy_for_tests(reason == BackupSkippedReason::TempPath);
+                let mut policy = backup.policy();
+                match reason {
+                    BackupSkippedReason::TempPath => {}
+                    BackupSkippedReason::Disabled => policy.enabled = false,
+                    BackupSkippedReason::TooLarge => policy.max_file_size = Some(3),
+                }
+                backup.set_policy(policy);
+                assert_eq!(
+                    backup.whole_tree_skip_reason(&root),
+                    (reason != BackupSkippedReason::TooLarge).then_some(reason)
+                );
+            }
+            let restore = |name| {
+                let req = serde_json::from_value(serde_json::json!({
+                    "id": "restore-skipped-undo", "command": "restore_checkpoint", "name": name,
+                }))
+                .unwrap();
+                handle_restore_checkpoint(&req, &ctx)
+            };
+            std::fs::write(&file, b"old").unwrap();
+            let create = serde_json::from_value(serde_json::json!({
+                "id": "keep-old", "command": "checkpoint", "name": "before", "files": [file],
+            }))
             .unwrap();
-        std::fs::write(&first, b"new").unwrap();
-        std::fs::write(&second, b"too large").unwrap();
-
-        let response = handle_restore_checkpoint(&req, &ctx);
-        assert!(!response.success, "{response:?}");
-        assert_eq!(response.data["code"], "invalid_request");
-        assert!(response.data["message"]
-            .as_str()
-            .unwrap()
-            .contains("too_large"));
-        assert_eq!(std::fs::read(&first).unwrap(), b"new");
-        assert_eq!(std::fs::read(&second).unwrap(), b"too large");
-        assert_eq!(
-            ctx.checkpoint().lock().list(req.session()).unwrap().len(),
-            1
-        );
+            let created = super::super::checkpoint::handle_checkpoint(&create, &ctx);
+            assert!(created.success, "{reason:?}: {created:?}");
+            std::fs::write(&file, b"newer").unwrap();
+            let restored = restore("before");
+            assert!(restored.success, "{reason:?}: {restored:?}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"old");
+            let saved = restored.data["pre_restore_checkpoint"].as_str().unwrap();
+            let recovered = restore(saved);
+            assert!(recovered.success, "{reason:?}: {recovered:?}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"newer");
+        }
     }
 }

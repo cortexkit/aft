@@ -1198,7 +1198,7 @@ impl CheckpointStore {
         let mut paths = checkpoint.file_contents.keys().cloned().collect::<Vec<_>>();
         paths.sort();
 
-        self.restore_loaded(session, name, paths, &BackupStore::new())
+        self.restore_loaded(session, name, paths)
     }
 
     /// Restore a checkpoint using a caller-validated path list.
@@ -1207,7 +1207,6 @@ impl CheckpointStore {
         session: &str,
         name: &str,
         validated_paths: &[PathBuf],
-        backup: &BackupStore,
     ) -> Result<CheckpointInfo, AftError> {
         let session = &*crate::backup::namespace::request_session(session)?;
         let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
@@ -1231,7 +1230,7 @@ impl CheckpointStore {
                 message: "imported checkpoint must restore as a complete group".into(),
             });
         }
-        self.restore_loaded(session, name, validated_paths.to_vec(), backup)
+        self.restore_loaded(session, name, validated_paths.to_vec())
     }
 
     fn restore_loaded(
@@ -1239,7 +1238,6 @@ impl CheckpointStore {
         session: &str,
         name: &str,
         paths: Vec<PathBuf>,
-        backup: &BackupStore,
     ) -> Result<CheckpointInfo, AftError> {
         let storage_path = self.durable_checkpoint_dir(session, name);
         let checkpoint = self.get(session, name)?.clone();
@@ -1250,7 +1248,7 @@ impl CheckpointStore {
         let unchanged = restore_paths_atomically(&checkpoint, &paths, |preimages| {
             if checkpoint.imported_guards.is_empty() {
                 pre_restore_checkpoint =
-                    self.save_before_restore_locked(session, name, &paths, preimages, backup)?;
+                    self.save_before_restore_locked(session, name, &paths, preimages)?;
                 // Publishing to disk takes time. Refuse rather than write over
                 // content that wasn't in the snapshots we just saved.
                 for (path, before) in preimages {
@@ -1290,8 +1288,9 @@ impl CheckpointStore {
         source: &str,
         paths: &[PathBuf],
         preimages: &HashMap<PathBuf, Option<CheckpointFile>>,
-        backup: &BackupStore,
     ) -> Result<Option<String>, AftError> {
+        // Named checkpoints accept files that undo would not snapshot.
+        // Reuse the preimages already read for rollback without applying undo's policy.
         let mut files = HashMap::new();
         let mut saved_paths = Vec::new();
         for path in paths {
@@ -1299,14 +1298,6 @@ impl CheckpointStore {
                 // There is nothing to preserve if the path didn't exist or already matched.
                 continue;
             };
-            backup.require_preservable_snapshot(path, |reason| {
-                format!(
-                    "restore refused: the content at {} cannot be preserved before the restore \
-                     ({}); copy it elsewhere and retry",
-                    path.display(),
-                    reason.as_str()
-                )
-            })?;
             files.insert(path.clone(), file.clone());
             saved_paths.push(path.clone());
         }
@@ -3648,7 +3639,7 @@ mod tests {
             .expect("owner checkpoint_paths in fresh actor");
             assert_eq!(paths, vec![file.clone()]);
             with_request_harness(&owner.wire_label(), || {
-                restarted.restore_validated(session, "proof", &paths, &BackupStore::new())
+                restarted.restore_validated(session, "proof", &paths)
             })
             .unwrap();
             assert_eq!(fs::read_to_string(&file).unwrap(), "original");

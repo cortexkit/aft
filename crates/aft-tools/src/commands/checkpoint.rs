@@ -149,8 +149,6 @@ mod tests {
 
     #[test]
     fn backup_checkpoint_command_reports_discovery_errors_without_replacing_history() {
-        use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
-
         for released in [false, true] {
             for expired in [false, true] {
                 let root = tempfile::tempdir().unwrap();
@@ -203,16 +201,9 @@ mod tests {
                 assert!(!response.success, "{response:?}");
                 assert_eq!(response.data["code"], "io_error", "{response:?}");
                 assert!(response.data.get("file_count").is_none(), "{response:?}");
-                let mut backup = ctx.backup().lock();
-                backup.permit_temp_path_snapshots_for_test();
                 ctx.checkpoint()
                     .lock()
-                    .restore_validated(
-                        original.session(),
-                        "useful",
-                        std::slice::from_ref(&path),
-                        &backup,
-                    )
+                    .restore(original.session(), "useful")
                     .unwrap();
                 assert_eq!(std::fs::read(&path).unwrap(), b"restore me");
             }
