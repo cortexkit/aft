@@ -1841,6 +1841,61 @@ fn fallback_target_walk_builder(
     ))
 }
 
+fn bounded_target_walk_entries<'a>(
+    search_root: &'a Path,
+    coverage: WalkCoverage,
+    ignored_target: bool,
+    ignore_ancestors: bool,
+    filter_root: &'a Path,
+    filters: &'a PathFilters,
+    shallow_first: bool,
+) -> Option<impl Iterator<Item = Option<Result<ignore::DirEntry, ignore::Error>>> + 'a> {
+    if !crate::data_layer::read_fence::admits_walk_root(search_root) {
+        return None;
+    }
+    let passes = [shallow_first.then_some(true), Some(false)];
+    let entries = passes.into_iter().flatten().flat_map(move |shallow| {
+        let walker = target_walk_builder(
+            search_root,
+            coverage.clone(),
+            ignored_target,
+            ignore_ancestors,
+            Some(filter_root),
+            shallow.then_some(1),
+            filters,
+        )
+        .build();
+        // Give the caller a chance to check its deadline before starting the
+        // next walker, even if the first pass ended with ignored entries.
+        walker
+            .map(move |entry| (shallow, Some(entry)))
+            .chain(std::iter::once((shallow, None)))
+    });
+    // Both passes start at the requested root so the recursive pass gets the
+    // same ignore context. Publish depth-zero and depth-one entries only once.
+    Some(
+        entries.scan(HashMap::new(), move |shallow_errors, (shallow, entry)| {
+            Some(entry.filter(|entry| match entry {
+                Ok(entry) => shallow || !shallow_first || entry.depth() > 1,
+                Err(error) if shallow => {
+                    *shallow_errors.entry(error.to_string()).or_insert(0usize) += 1;
+                    true
+                }
+                Err(error) if shallow_first && error.depth().is_none_or(|depth| depth <= 1) => {
+                    match shallow_errors.get_mut(&error.to_string()) {
+                        Some(count) if *count > 0 => {
+                            *count -= 1;
+                            false
+                        }
+                        _ => true,
+                    }
+                }
+                Err(_) => true,
+            }))
+        }),
+    )
+}
+
 /// The grep/glob directory walker for `search_root`; a confined walk checks
 /// every entry below the starting path, but not the starting path itself.
 fn target_walk_builder(
@@ -2467,6 +2522,7 @@ pub fn bounded_fallback_walk_files(
         fallback_walk_budget(),
         false,
         false,
+        true,
         "index_unavailable",
         tool,
     )
@@ -2488,6 +2544,7 @@ pub fn bounded_fallback_walk_files_for_target(
         fallback_walk_budget(),
         ignored_target,
         false,
+        true,
         "target",
         tool,
     )
@@ -2505,6 +2562,7 @@ pub fn bounded_glob_walk_in_named_ignored_folder(
         filters,
         fallback_walk_limit(),
         fallback_walk_budget(),
+        true,
         true,
         true,
         "named_ignored",
@@ -2598,6 +2656,9 @@ pub fn bounded_fallback_walk_files_with_limits(
         budget,
         false,
         false,
+        // Search can consume the bounded candidate set in walk order when
+        // the deadline expires. Keep that traversal unchanged.
+        false,
         "bounded",
         "unknown",
     )
@@ -2611,6 +2672,7 @@ fn bounded_fallback_walk_files_with_limits_target(
     budget: Duration,
     ignored_target: bool,
     ignore_ancestors: bool,
+    shallow_first: bool,
     reason: &'static str,
     tool: &'static str,
 ) -> FallbackWalkOutcome {
@@ -2650,6 +2712,7 @@ fn bounded_fallback_walk_files_with_limits_target(
                 deadline,
                 ignored_target,
                 ignore_ancestors,
+                shallow_first,
                 entry_delay,
                 #[cfg(test)]
                 deadline_at_sort,
@@ -2695,20 +2758,22 @@ fn walk_files_unbounded(
     deadline: Instant,
     ignored_target: bool,
     ignore_ancestors: bool,
+    shallow_first: bool,
     entry_delay: Duration,
     #[cfg(test)] deadline_at_sort: bool,
     #[cfg(any(test, feature = "test-support"))] deadline_after_matches: Option<usize>,
     progress: &crate::bounded_io::WalkProgress<FallbackWalkOutcome>,
 ) -> std::io::Result<FallbackWalkOutcome> {
     let coverage = WalkCoverage::default();
-    // Built before the file test below, which would stat the starting path.
-    let Some(builder) = fallback_target_walk_builder(
+    // Check admission before the file test below stats the starting path.
+    let Some(mut walker) = bounded_target_walk_entries(
         search_root,
         coverage.clone(),
         ignored_target,
         ignore_ancestors,
-        Some(filter_root),
+        filter_root,
         filters,
+        shallow_first,
     ) else {
         return Ok(FallbackWalkOutcome {
             error: Some(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string()),
@@ -2730,7 +2795,6 @@ fn walk_files_unbounded(
     let mut walk_time_limit_reached = false;
     let mut walk_entry_limit_reached = false;
     let mut entries_visited = 0usize;
-    let mut walker = builder.build();
 
     loop {
         // A test can end the walk here after a number of matches, standing in
@@ -2749,6 +2813,7 @@ fn walk_files_unbounded(
         let Some(entry) = walker.next() else {
             break;
         };
+        let Some(entry) = entry else { continue };
         entries_visited += 1;
         progress.update(|snapshot| {
             snapshot.entries_visited = entries_visited;
@@ -2830,6 +2895,7 @@ fn for_each_bounded_fallback_walk_file_with_limits<F>(
     on_file: &mut F,
     ignored_target: bool,
     classify_members: bool,
+    shallow_first: bool,
 ) -> FallbackWalkProgress
 where
     F: FnMut(&PathBuf, bool),
@@ -2872,6 +2938,7 @@ where
                     }
                 },
                 ignored_target,
+                shallow_first,
                 cancellation.as_ref(),
                 &snapshot,
             );
@@ -2909,6 +2976,7 @@ fn walk_each_file_unbounded<F: FnMut(&PathBuf)>(
     budget: Duration,
     on_file: &mut F,
     ignored_target: bool,
+    shallow_first: bool,
     cancellation: Option<&crate::executor::JobCancellation>,
     snapshot: &crate::bounded_io::WalkProgress<(Vec<(PathBuf, bool)>, FallbackWalkProgress)>,
 ) -> FallbackWalkProgress {
@@ -2916,21 +2984,20 @@ fn walk_each_file_unbounded<F: FnMut(&PathBuf)>(
     let mut files_seen = 0usize;
     let mut counts = ScopeFileCounts::default();
     let coverage = WalkCoverage::default();
-    let Some(builder) = fallback_target_walk_builder(
+    let Some(mut walker) = bounded_target_walk_entries(
         search_root,
         coverage.clone(),
         ignored_target,
         false,
-        Some(filter_root),
+        filter_root,
         filters,
+        shallow_first,
     ) else {
         return FallbackWalkProgress {
             error: Some(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string()),
             ..Default::default()
         };
     };
-    let mut walker = builder.build();
-
     loop {
         if snapshot.stopped() {
             return FallbackWalkProgress {
@@ -2943,6 +3010,7 @@ fn walk_each_file_unbounded<F: FnMut(&PathBuf)>(
         let Some(entry) = walker.next() else {
             break;
         };
+        let Some(entry) = entry else { continue };
         counts.entries_visited += 1;
         snapshot.update(|state| {
             state.1.counts = counts;
@@ -3263,6 +3331,9 @@ fn fallback_grep_with_limits_counted(
         },
         ignored_target,
         can_read.is_some(),
+        // Search uses arrival order to select candidates. Grep orders its
+        // scan by path and can safely discover shallow files first.
+        order == GrepScanOrder::Path,
     );
     flush_batch(&mut batch, &mut matches);
     // A path-ordered scan searches the walked files sorted by path, in
@@ -4797,6 +4868,87 @@ mod tests {
         let outcome = bounded_fallback_walk_files(root, root, &filters, "grep");
         assert!(!outcome.walk_truncated);
         assert_eq!(outcome.files.len(), 2);
+    }
+
+    #[test]
+    fn path_ordered_fallback_grep_keeps_shallow_files_at_the_file_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let nested = root.join("checkout");
+        std::fs::create_dir(&nested).unwrap();
+        for i in 0..16 {
+            std::fs::write(nested.join(format!("nested-{i}.txt")), "needle\n").unwrap();
+        }
+        let direct = [root.join("one.txt"), root.join("two.txt")];
+        for path in &direct {
+            std::fs::write(path, "needle\n").unwrap();
+        }
+        let mut counts = ScopeFileCounts::default();
+        let result = fallback_grep_with_limits_counted(
+            root,
+            root,
+            root,
+            &literal("needle"),
+            &PathFilters::default(),
+            20,
+            IndexStatus::Fallback,
+            None,
+            direct.len(),
+            Duration::from_secs(60),
+            &mut counts,
+            false,
+            GrepScanOrder::Path,
+            None,
+        );
+        assert_eq!(result.walk_bound, Some(WalkBound::FileLimit(direct.len())));
+        assert_eq!(result.matches.len(), direct.len());
+        assert!(result.matches.iter().all(|row| direct.contains(&row.file)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shallow_first_fallback_walk_preserves_complete_results_and_order() {
+        use std::time::SystemTime;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("scope");
+        std::fs::create_dir_all(root.join("nested/deep")).unwrap();
+        std::fs::create_dir(dir.path().join("elsewhere")).unwrap();
+        std::fs::write(dir.path().join("elsewhere/linked.log"), "not searched").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), root.join("link")).unwrap();
+        for (file, contents) in [
+            (".gitignore", "root-skip.log\n"),
+            ("nested/.gitignore", "git-skip.log\n"),
+            ("nested/deep/.ignore", "ignore-skip.log\n"),
+            ("root-skip.log", "ignored"),
+            ("nested/git-skip.log", "ignored"),
+            ("nested/deep/ignore-skip.log", "ignored"),
+            ("nested/excluded.log", "excluded by request"),
+        ] {
+            std::fs::write(root.join(file), contents).unwrap();
+        }
+        let expected = [root.join("nested/deep/deep.log"), root.join("direct.log")];
+        for (path, seconds) in expected.iter().zip([200, 100]) {
+            std::fs::File::create(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        }
+        // A slashless wildcard still matches files below subdirectories.
+        let filters = build_path_filters(&["*.log".into()], &["**/excluded.log".into()]).unwrap();
+        let legacy = bounded_fallback_walk_files_with_limits(
+            &root,
+            &root,
+            &filters,
+            fallback_walk_limit(),
+            fallback_walk_budget(),
+        );
+        let shallow = bounded_fallback_walk_files(&root, &root, &filters, "glob");
+        assert!(!legacy.walk_truncated && !shallow.walk_truncated);
+        assert!(legacy.error.is_none() && shallow.error.is_none());
+        assert_eq!(shallow.entries_visited, legacy.entries_visited);
+        assert_eq!(shallow.files, legacy.files);
+        assert_eq!(shallow.files, expected);
     }
 
     #[test]
