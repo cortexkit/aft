@@ -147,6 +147,21 @@ impl BgTaskRegistry {
             }
         }
         drop(conn);
+        if persisted.is_ok()
+            && metadata.is_terminal()
+            && metadata.status != BgTaskStatus::FateUnknown
+            && !metadata
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.cancel_pending)
+        {
+            crate::db::gh_speech::revoke_finished_task(
+                &pool,
+                harness,
+                &metadata.session_id,
+                &metadata.task_id,
+            );
+        }
         self.settle_recovered_call(metadata, paths, row);
     }
 }

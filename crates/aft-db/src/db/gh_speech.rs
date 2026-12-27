@@ -7,7 +7,10 @@ use rusqlite::{params, OptionalExtension};
 
 use super::{SqliteStore, TrackedConnection};
 
+mod orphaned;
 pub(crate) mod retention;
+
+pub use orphaned::revoke_finished_task;
 
 pub const BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 

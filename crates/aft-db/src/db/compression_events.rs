@@ -1696,6 +1696,7 @@ pub fn maybe_spawn_retention(
             let pass = aft_base::clock_pass::Pass::CommandRows;
             let clock = db.storage_dir().map(|storage| aft_base::clock_pass::begin_age_pass(storage, pass, wall));
             let can_prune = clock.as_ref().is_none_or(|clock| clock.may_delete);
+            let speech_age_allowed = clock.as_ref().is_some_and(|clock| clock.may_delete && clock.error.is_none());
             let mut first_error = clock.and_then(|clock| clock.error).map(|error| error.to_string());
             if can_prune && heavy_retention_due(&db, now_ms) {
                 match prune_retention_sweep(&db, now_ms, &guard) {
@@ -1733,8 +1734,7 @@ pub fn maybe_spawn_retention(
                 if can_prune && first_error.is_none() { pass.succeeded(wall); }
             }
             if let Some(error) = first_error { pass.failed(error); }
-            // Revoked bot-write authorities: bounded by its own time budget.
-            crate::db::gh_speech::retention::run_tick(&db, now_ms);
+            crate::db::gh_speech::retention::run_tick(&db, now_ms, speech_age_allowed);
             // These sweeps write, so they take the same short busy budget as the
             // other maintenance writes: under another process's write lock they
             // defer to the next run instead of holding the connection mutex for

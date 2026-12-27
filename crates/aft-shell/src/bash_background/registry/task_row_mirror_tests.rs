@@ -5,6 +5,37 @@ use super::tests::{
 use super::*;
 
 #[test]
+fn mirroring_completion_revokes_the_exact_ticket_left_by_a_previous_daemon() {
+    let (_storage, registry, db, task) = scope_task_store_fixture();
+    let metadata = task.lock_state().unwrap().metadata.clone();
+    let harness = metadata.harness.as_deref().unwrap();
+    {
+        let conn = db.lock().unwrap();
+        for (incarnation, owner) in [("ended", metadata.session_id.as_str()), ("other", "other")] {
+            conn.execute(
+                "INSERT INTO gh_speech_authorities(incarnation, minting_run, harness, session_id, task_id, record_json, record_digest, phase)
+                 VALUES (?1, 'previous-daemon', ?2, ?3, ?4, '{}', zeroblob(32), 'active')",
+                rusqlite::params![incarnation, harness, owner, metadata.task_id],
+            ).unwrap();
+        }
+    }
+
+    registry.dual_write_task(&task.paths, &metadata);
+
+    let conn = db.lock().unwrap();
+    let row = |id: &str| {
+        conn.query_row(
+        "SELECT phase, EXISTS(SELECT 1 FROM gh_speech_task_revocations r WHERE r.incarnation = a.incarnation)
+         FROM gh_speech_authorities a WHERE a.incarnation = ?1",
+        [id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+    ).unwrap()
+    };
+    assert_eq!(row("ended"), ("revoked".into(), true));
+    assert_eq!(row("other"), ("active".into(), false));
+}
+
+#[test]
 fn scope_background_tasks_store_no_ticket_for_unconfigured_registry_even_with_task_harness() {
     let (storage, _, _, task) = scope_task_store_fixture();
     let metadata = task.lock_state().unwrap().metadata.clone();
