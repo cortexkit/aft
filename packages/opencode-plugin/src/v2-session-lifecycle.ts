@@ -1,4 +1,3 @@
-import { isTerminalStatus } from "@cortexkit/aft-bridge";
 import type { ToolDomain } from "@opencode/plugin/effect/tool";
 import { Cause, Effect, Stream } from "effect";
 import {
@@ -100,11 +99,6 @@ function rememberDeleted(client: object, sessionID: string): void {
 /** Test-only visibility into retained session entries, including task-kill closures. */
 export function _v2SessionCountForTest(client: object): number {
   return locations.get(client)?.sessions.size ?? 0;
-}
-
-/** Test-only count of the background tasks that a session still owns. */
-export function _v2TaskCountForTest(client: object, sessionID: string): number {
-  return locations.get(client)?.sessions.get(sessionID)?.tasks.size ?? 0;
 }
 
 function newSessionWatches(): SessionWatches {
@@ -247,30 +241,6 @@ export async function trackV2BackgroundTask(
   if (state.revertEpoch !== startedRevertEpoch && ctx.client && typeof ctx.client === "object")
     locations.get(ctx.client)?.launches.silence(call.sessionID, taskId);
   state.tasks.set(taskId, kill);
-}
-
-/**
- * Ends the ownership of a task whose end the agent got from bash_status,
- * bash_watch or bash_kill, because a stop has nothing to kill. Its completion
- * may never be delivered, so nothing else would. Wakes and watches stay.
- * A task stays while a process that it started still runs, or while AFT can't
- * tell, because a stop must kill that process.
- */
-export function noteV2TaskStatus(
-  client: unknown,
-  sessionID: string,
-  taskId: string,
-  data: Record<string, unknown>,
-): void {
-  const { status, live_descendants: left, live_descendants_unavailable: unchecked } = data;
-  if (!isTerminalStatus(status) || status === "fate_unknown") return;
-  if (!Array.isArray(left) || left.length > 0 || unchecked) return;
-  const state = stateFor(client, sessionID, false);
-  if (!state) return;
-  state.tasks.delete(taskId);
-  // The agent can name a remote task by its job ID.
-  if (typeof data.task_id === "string") state.tasks.delete(data.task_id);
-  if (typeof client === "object" && client) pruneLaunch(client, sessionID, state);
 }
 
 async function killStoppedBackgroundTasks(

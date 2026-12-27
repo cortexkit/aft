@@ -48,7 +48,6 @@ import type { PluginContext } from "../types.js";
 import {
   allowV2WatchWake,
   awaitV2ExecutionSettlement,
-  noteV2TaskStatus,
   trackV2Watch,
   v2SubagentStopped,
 } from "../v2-session-lifecycle.js";
@@ -452,7 +451,6 @@ async function bashStatusSnapshot(
   );
   if (data.success === false)
     throw new Error((data.message as string | undefined) ?? "bash_status failed");
-  noteV2TaskStatus(ctx.client, runtime.sessionID, taskId, data);
   return data;
 }
 
