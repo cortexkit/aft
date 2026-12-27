@@ -334,7 +334,7 @@ mod bash_background {
             "/bin/bash".into(),
             None,
             None,
-            crate::bash_background::HardKill::from_timeout_ms(Some(12_000)),
+            crate::bash_background::HardKill::from_timeout_ms(Some(60_000)),
             ctx,
             false,
             req.params["background"] == true || req.params["pty"] == true,

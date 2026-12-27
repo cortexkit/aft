@@ -570,7 +570,7 @@ pub fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
                 let transport = super::transport();
                 let awake = process_elapsed();
                 if let Err(error) = orphaned_escapes.run(db, transport.as_deref(), awake).await {
-                    log::warn!("orphaned escape sweep failed: {error}");
+                    tracing::warn!(detail = %error, "could not close the approval cards of commands that ended with a restart");
                 }
                 if let Err(error) = sweep
                     .run(
