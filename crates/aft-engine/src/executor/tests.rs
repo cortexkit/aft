@@ -4632,10 +4632,7 @@ fn binds_first_dispatch_preserves_the_general_worker_pool() {
         .map(|i| test_root(&format!("binds-first-{i}")))
         .collect();
     for (_, root) in &roots {
-        state.actor_order.push(root.clone());
-        state
-            .actors
-            .insert(root.clone(), ActorState::new(test_ctx()));
+        state.insert_actor(root.clone(), test_ctx());
     }
     let queued_at = Instant::now();
     for (index, lane, id) in [
@@ -4645,25 +4642,29 @@ fn binds_first_dispatch_preserves_the_general_worker_pool() {
         (3, Lane::HeavyInit, "general-index"),
     ] {
         let (completion, _) = crossbeam_channel::bounded(1);
-        state.actors.get_mut(&roots[index].1).unwrap().push_job(
-            JobClass::Interactive,
-            lane,
-            QueuedJob {
-                job: Box::new(move |_| ok(id)),
-                completion: CompletionSender::Sync(completion),
-                request_id: id.into(),
-                command: id.into(),
-                queued_at: queued_at + Duration::from_nanos(index as u64),
-                cancellation: None,
-                maintenance_coalesce_key: None,
-                rerun: None,
-                force_exclusive: false,
-                not_before: None,
-                exclusive_attempts: 0,
-                passed_since: None,
-                provider_generation: None,
-            },
-        );
+        state
+            .update_actor_queue(&roots[index].1, |actor| {
+                actor.push_job(
+                    JobClass::Interactive,
+                    lane,
+                    QueuedJob {
+                        job: Box::new(move |_| ok(id)),
+                        completion: CompletionSender::Sync(completion),
+                        request_id: id.into(),
+                        command: id.into(),
+                        queued_at: queued_at + Duration::from_nanos(index as u64),
+                        cancellation: None,
+                        maintenance_coalesce_key: None,
+                        rerun: None,
+                        force_exclusive: false,
+                        not_before: None,
+                        exclusive_attempts: 0,
+                        passed_since: None,
+                        provider_generation: None,
+                    },
+                )
+            })
+            .unwrap();
     }
     let (run_tx, run_rx) = crossbeam_channel::unbounded();
     let (event_tx, event_rx) = crossbeam_channel::unbounded();

@@ -96,10 +96,7 @@ impl<C: ExecutorContext> Executor<C> {
             if state.actors.contains_key(&root_id) {
                 false
             } else {
-                state.actor_order.push(root_id.clone());
-                state
-                    .actors
-                    .insert(root_id, ActorState::<C>::new(Arc::clone(&ctx)));
+                state.insert_actor(root_id, Arc::clone(&ctx));
                 true
             }
         };
@@ -124,8 +121,7 @@ impl<C: ExecutorContext> Executor<C> {
     pub fn remove_actor(&self, root_id: &ProjectRootId) {
         let removed = {
             let mut state = self.inner.state.lock();
-            state.actor_order.retain(|actor_root| actor_root != root_id);
-            state.actors.remove(root_id)
+            state.remove_registered_actor(root_id)
         };
         if let Some(actor) = removed.as_ref() {
             let app = actor.ctx.app();
@@ -176,8 +172,7 @@ impl<C: ExecutorContext> Executor<C> {
             {
                 return false;
             }
-            state.actor_order.retain(|actor_root| actor_root != root_id);
-            state.actors.remove(root_id)
+            state.remove_registered_actor(root_id)
         };
         self.finish_idle_actor_retirement(root_id, removed)
     }
@@ -195,8 +190,7 @@ impl<C: ExecutorContext> Executor<C> {
             {
                 return Some(false);
             }
-            state.actor_order.retain(|actor_root| actor_root != root_id);
-            state.actors.remove(root_id)
+            state.remove_registered_actor(root_id)
         };
         Some(self.finish_idle_actor_retirement(root_id, removed))
     }
@@ -233,9 +227,7 @@ impl<C: ExecutorContext> Executor<C> {
         let cancelled = {
             let mut state = self.inner.state.lock();
             state
-                .actors
-                .get_mut(root_id)
-                .map(|actor| actor.maintenance.cancel_queued_jobs())
+                .update_actor_queue(root_id, |actor| actor.maintenance.cancel_queued_jobs())
                 .unwrap_or(0)
         };
         if cancelled > 0 {
@@ -252,9 +244,7 @@ impl<C: ExecutorContext> Executor<C> {
             .inner
             .state
             .lock()
-            .actors
-            .get_mut(root_id)
-            .map(ActorState::<C>::cancel_queued_root_work)
+            .update_actor_queue(root_id, ActorState::<C>::cancel_queued_root_work)
             .unwrap_or(0);
         self.wake_scheduler();
         cancelled
@@ -265,9 +255,7 @@ impl<C: ExecutorContext> Executor<C> {
     pub fn cancel_root_maintenance(&self, root_id: &ProjectRootId) -> usize {
         let mut state = self.inner.state.lock();
         let mut cancelled = state
-            .actors
-            .get_mut(root_id)
-            .map(ActorState::<C>::cancel_queued_root_work)
+            .update_actor_queue(root_id, ActorState::<C>::cancel_queued_root_work)
             .unwrap_or(0);
         if let Some(actor) = state.actors.get_mut(root_id) {
             for lane in ALL_LANES {
@@ -583,7 +571,9 @@ impl<C: ExecutorContext> Executor<C> {
         let observed = token.signal_cancel();
         let (outcome, settled) = {
             let mut state = self.inner.state.lock();
-            let Some(actor) = state.actors.get_mut(root_id) else {
+            let Some(settled) =
+                state.update_actor_queue(root_id, |actor| actor.remove_queued_cancellable(token))
+            else {
                 return match observed {
                     JOB_CANCEL_STATE_COMMITTED => JobCancelOutcome::RunningCommitted,
                     JOB_CANCEL_STATE_RUNNING | JOB_CANCEL_STATE_PENDING => {
@@ -592,7 +582,7 @@ impl<C: ExecutorContext> Executor<C> {
                     _ => JobCancelOutcome::NotFound,
                 };
             };
-            match actor.remove_queued_cancellable(token) {
+            match settled {
                 Some(queued) => (JobCancelOutcome::QueuedRemoved, Some(queued)),
                 None => match observed {
                     // The seal won the race: the job commits and finishes.
@@ -637,9 +627,8 @@ impl<C: ExecutorContext> Executor<C> {
                 return PreExecutionCancelOutcome::AlreadyStarted;
             }
             let settled = state
-                .actors
-                .get_mut(root_id)
-                .and_then(|actor| actor.remove_queued_cancellable(token));
+                .update_actor_queue(root_id, |actor| actor.remove_queued_cancellable(token))
+                .flatten();
             let outcome = if settled.is_some() {
                 PreExecutionCancelOutcome::QueuedRemoved
             } else {
@@ -835,11 +824,12 @@ impl<C: ExecutorContext> Executor<C> {
         let maintenance_root_exists =
             job_class != JobClass::Maintenance || self.maintenance_root_is_dir(&root_id);
         let response = {
-            let mut state = self.inner.state.lock();
+            let mut guard = self.inner.state.lock();
+            let state = &mut *guard;
             let worker_pool_full = job_class == JobClass::Interactive
                 && !matches!(lane, Lane::ProviderMetadata | Lane::CallLedger)
                 && !is_configure_request(&request_id)
-                && !can_dispatch_class(&state, job_class);
+                && !can_dispatch_class(state, job_class);
             match state.actors.get_mut(&root_id) {
                 Some(actor) if actor.fatal => Some(actor_fatal_response(request_id.clone())),
                 Some(actor) => {
@@ -950,6 +940,7 @@ impl<C: ExecutorContext> Executor<C> {
                                 provider_generation,
                             },
                         );
+                        state.dispatch_work.sync(&root_id, actor);
                     }
                     admission_error
                 }

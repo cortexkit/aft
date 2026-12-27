@@ -1,0 +1,1 @@
+- AFT's job scheduler skips idle checkouts, reducing background CPU use when many checkouts are open.
