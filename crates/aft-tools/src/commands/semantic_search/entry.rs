@@ -36,10 +36,29 @@ pub fn handle_semantic_search(req: &RawRequest, ctx: &AppContext) -> Response {
     ctx.with_read_policy_snapshot(&req.id, || {
         crate::bounded_io::with_skip_disclosure(|| {
             crate::context::confinement::with_floor_disclosure(|| {
-                handle_semantic_search_with_disclosure(req, ctx)
+                count_closed_files(req, ctx);
+                let response = handle_semantic_search_with_disclosure(req, ctx);
+                if response.data["unindexed_scan"]["walk_complete"] == false {
+                    crate::context::confinement::note_incomplete_floor_walk();
+                }
+                response
             })
         })
     })
+}
+
+/// As in grep: the reply counts the files that AFT keeps closed and names only
+/// one that the request itself names. A query never names a file.
+fn count_closed_files(req: &RawRequest, ctx: &AppContext) {
+    let Some(root) = ctx.config().project_root.clone() else {
+        return;
+    };
+    let named = req.params["path"]
+        .as_str()
+        .map(|path| root.join(path))
+        .into_iter()
+        .collect();
+    crate::context::confinement::set_floor_name_filter(&root, &Default::default(), named);
 }
 
 fn handle_semantic_search_with_disclosure(req: &RawRequest, ctx: &AppContext) -> Response {
