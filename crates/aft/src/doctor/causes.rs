@@ -91,18 +91,18 @@ pub(super) const SETTINGS_FILE_COULD_NOT_READ: Definition = Definition::new(
 pub(super) const DATA_FORMAT_FILE_UNREADABLE: Definition = Definition::new(
     "data_format_file_unreadable",
     Group::DISK,
-    "The data format file cannot be read, so Code Tools cannot start.",
+    "The data format file cannot be read, so Agent Foundational Toolkit cannot start.",
 )
 .with_values(&[Spec::new("path", ValueType::Name).optional()]);
 pub(super) const DATA_FORMAT_NEEDS_UPDATE: Definition = Definition::new(
     "data_format_needs_update",
     Group::UPDATE,
-    "Some data needs a newer Code Tools. Install the newest release.",
+    "Some data needs a newer Agent Foundational Toolkit. Install the newest release.",
 );
 pub(super) const PLUGIN_NEEDS_UPDATE: Definition = Definition::new(
     "plugin_needs_update",
     Group::UPDATE,
-    "This Code Tools plugin can no longer edit files or run commands. Update the plugin.",
+    "This Agent Foundational Toolkit plugin can no longer edit files or run commands. Update the plugin.",
 )
 .with_values(&[Spec::thing("plugin", "plugin")]);
 pub(super) const SAVED_KEYS_NEED_MEMORY_PROTECTION: Definition = Definition::new("saved_keys_need_memory_protection", Group::PERMISSION, "Saved keys are closed because Linux lets programs read each other’s memory. Turn on memory protection.");
@@ -127,7 +127,7 @@ pub(super) const BUBBLEWRAP_NEEDS_UBUNTU_SETUP: Definition = Definition::new(
     Group::SETTINGS,
     "Ubuntu needs extra setup for bubblewrap. Until then, commands are less protected.",
 );
-pub(super) const BUBBLEWRAP_NEEDS_UPDATE: Definition = Definition::new("bubblewrap_needs_update", Group::UPDATE, "The installed bubblewrap is too old for Code Tools. A later main version of Linux should bring a newer one.");
+pub(super) const BUBBLEWRAP_NEEDS_UPDATE: Definition = Definition::new("bubblewrap_needs_update", Group::UPDATE, "The installed bubblewrap is too old for Agent Foundational Toolkit. A later main version of Linux should bring a newer one.");
 pub(super) const SANDBOX_SOCKETS_OPEN: Definition = Definition::new("sandbox_sockets_open", Group::PERMISSION, "Commands can start programs outside their limits and reach saved keys, passwords and CortexKit files.");
 pub(super) const SANDBOX_SOCKETS_RESTRICTED: Definition = Definition::new("sandbox_sockets_restricted", Group::PERMISSION, "Commands can change most files and read CortexKit files, but cannot use programs like Docker or the SSH agent.");
 pub(super) const BUBBLEWRAP_INSTALL_APT: Definition = Definition::new(
@@ -153,12 +153,12 @@ pub(super) const WINDOWS_SANDBOX_NEEDS_UPDATE: Definition = Definition::new(
 pub(super) const WINDOWS_SANDBOX_LAUNCHER_MISSING: Definition = Definition::new(
     "windows_sandbox_launcher_missing",
     Group::NOT_FOUND,
-    "The Windows sandbox launcher is missing. Install Code Tools from a release package.",
+    "The Windows sandbox launcher is missing. Install Agent Foundational Toolkit from a release package.",
 )
 .with_values(&[Spec::thing("program", "program")]);
 pub(super) const WINDOWS_SANDBOX_LAUNCHER_INVALID: Definition = Definition::new(
     "windows_sandbox_launcher_invalid",
     Group::DEFECT,
-    "Code Tools could not verify its Windows sandbox launcher. Install a matching release.",
+    "Agent Foundational Toolkit could not verify its Windows sandbox launcher. Install a matching release.",
 )
 .with_values(&[Spec::thing("program", "program")]);

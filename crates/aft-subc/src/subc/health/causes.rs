@@ -100,12 +100,12 @@ const WATCH_GAP: Definition = Definition::new(
 const WATCH_GAP_UNCONFIRMED: Definition = Definition::new(
     "command_message_check",
     Group::WAIT,
-    "Code Tools is checking for a missed command message. No action is needed.",
+    "Agent Foundational Toolkit is checking for a missed command message. No action is needed.",
 );
 const BUS_UNAVAILABLE: Definition = Definition::new(
     "command_results_delayed",
     Group::CONNECTION,
-    "Some background command results cannot be delivered yet. Code Tools keeps trying.",
+    "Some background command results cannot be delivered yet. Agent Foundational Toolkit keeps trying.",
 );
 const SAVED_FOLDER_MOVED: Definition = Definition::new(
     "saved_folder_moved",
@@ -115,13 +115,13 @@ const SAVED_FOLDER_MOVED: Definition = Definition::new(
 const INDEX_NEEDS_UPDATE: Definition = Definition::new(
     "index_from_newer_version",
     Group::UPDATE,
-    "An index was made by a newer version of Code Tools. Update Code Tools.",
+    "An index was made by a newer version of Agent Foundational Toolkit. Update Agent Foundational Toolkit.",
 );
-const INDEX_FAILED: Definition = Definition::new("index_update_failed", Group::DEFECT, "Code Tools couldn’t update its indexes for this many projects. Searches can be slower or miss newer changes.").with_values(&[Spec::new("projects", ValueType::Count)]);
+const INDEX_FAILED: Definition = Definition::new("index_update_failed", Group::DEFECT, "Agent Foundational Toolkit couldn’t update its indexes for this many projects. Searches can be slower or miss newer changes.").with_values(&[Spec::new("projects", ValueType::Count)]);
 const CORTEX_KIT_TOO_OLD: Definition = Definition::new(
     "service_too_old",
     Group::UPDATE,
-    "Some parts of Code Tools need a newer CortexKit. Update CortexKit.",
+    "Some parts of Agent Foundational Toolkit need a newer CortexKit. Update CortexKit.",
 );
 const TEXT_INDEX_OUTAGE: Definition = Definition::new(
     "text_index_late",
@@ -141,7 +141,7 @@ const CALL_GRAPH_OUTAGE: Definition = Definition::new(
 const LOW_DISK_SPACE: Definition = Definition::new(
     "disk_almost_full",
     Group::DISK,
-    "Little space is left on the disk that holds Code Tools data. Free some space.",
+    "Little space is left on the disk that holds Agent Foundational Toolkit data. Free some space.",
 )
 .with_values(&[Spec::new("free", ValueType::Size)]);
 const FIRST_HEALTH_CHECK: Definition = Definition::new(
@@ -152,17 +152,17 @@ const FIRST_HEALTH_CHECK: Definition = Definition::new(
 const BUSY_HEALTH_CHECK: Definition = Definition::new(
     "too_busy_to_check",
     Group::WAIT,
-    "Code Tools is too busy to check itself. Look again in a few minutes.",
+    "Agent Foundational Toolkit is too busy to check itself. Look again in a few minutes.",
 );
 const SETTINGS_FILE_UNREAD: Definition = Definition::new(
     "settings_file_unusable",
     Group::SETTINGS,
-    "Code Tools cannot use the settings file and is using standard settings. Check the file.",
+    "Agent Foundational Toolkit cannot use the settings file and is using standard settings. Check the file.",
 );
 const SETTINGS_ENTRIES_SKIPPED: Definition = Definition::new(
     "settings_skipped",
     Group::SETTINGS,
-    "Code Tools cannot use some settings. Correct or remove those settings.",
+    "Agent Foundational Toolkit cannot use some settings. Correct or remove those settings.",
 )
 .with_values(&[Spec::new("settings", ValueType::Names)]);
 const GIT_HUB_BOTS_UNAVAILABLE: Definition = Definition::new(
@@ -173,7 +173,7 @@ const GIT_HUB_BOTS_UNAVAILABLE: Definition = Definition::new(
 const SETTINGS_APPROVAL_PENDING: Definition = Definition::new(
     "settings_wait_for_approval",
     Group::SETTINGS,
-    "New settings are waiting for approval. Code Tools still uses the approved settings.",
+    "New settings are waiting for approval. Agent Foundational Toolkit still uses the approved settings.",
 );
 const MEANING_NEEDS_MODEL: Definition = Definition::new(
     "meaning_model_missing",
@@ -198,27 +198,27 @@ const MEANING_NEEDS_ENGINE: Definition = Definition::new(
 const PREPARING_INDEXES: Definition = Definition::new(
     "indexes_preparing",
     Group::WAIT,
-    "Code Tools is preparing indexes. Its tools can still be used.",
+    "Agent Foundational Toolkit is preparing indexes. Its tools can still be used.",
 );
 pub(crate) const STARTING: Definition = Definition::new(
     "starting",
     Group::WAIT,
-    "Code Tools is starting and its tools are not ready.",
+    "Agent Foundational Toolkit is starting and its tools are not ready.",
 );
 pub(crate) const SERVICE_SETUP_UNFINISHED: Definition = Definition::new(
     "service_setup_unfinished",
     Group::CONNECTION,
-    "Setup between Code Tools and CortexKit has not finished. Code Tools keeps trying.",
+    "Setup between Agent Foundational Toolkit and CortexKit has not finished. Agent Foundational Toolkit keeps trying.",
 );
 pub(crate) const FIRST_SETTINGS_WAIT_FOR_APPROVAL: Definition = Definition::new(
     "first_settings_wait_for_approval",
     Group::SETTINGS,
-    "Code Tools cannot start until its settings are approved.",
+    "Agent Foundational Toolkit cannot start until its settings are approved.",
 );
-pub(crate) const SETTINGS_DISAGREE: Definition = Definition::new("settings_disagree", Group::SETTINGS, "Code Tools and CortexKit do not agree about the settings. Check the settings and update CortexKit.");
+pub(crate) const SETTINGS_DISAGREE: Definition = Definition::new("settings_disagree", Group::SETTINGS, "Agent Foundational Toolkit and CortexKit do not agree about the settings. Check the settings and update CortexKit.");
 pub(crate) const DATA_FOLDER_UNUSABLE: Definition = Definition::new(
     "data_folder_unusable",
     Group::DISK,
-    "Code Tools cannot use its data folder. Check that the disk is available and writable.",
+    "Agent Foundational Toolkit cannot use its data folder. Check that the disk is available and writable.",
 );
-pub(crate) const TOOLS_NOT_READY: Definition = Definition::new("tools_not_ready", Group::DEFECT, "Code Tools could not get its tools ready. Restart CortexKit and run its doctor if the problem persists.");
+pub(crate) const TOOLS_NOT_READY: Definition = Definition::new("tools_not_ready", Group::DEFECT, "Agent Foundational Toolkit could not get its tools ready. Restart CortexKit and run its doctor if the problem persists.");

@@ -704,7 +704,7 @@ async fn exercise_bootstrap() {
             let (_, health) = next(&mut written).await;
             assert_eq!(health["detail"], WAITING_HEALTH);
             assert_eq!(health["status"], "degraded");
-            assert_eq!(health["summary"], "Code Tools waits for you: review and approve its settings in CortexKit, then its tools start.");
+            assert_eq!(health["summary"], "Agent Foundational Toolkit waits for you: review and approve its settings in CortexKit, then its tools start.");
             assert_eq!(
                 health["metrics"]["settings"]["reason"],
                 "no_approved_config"

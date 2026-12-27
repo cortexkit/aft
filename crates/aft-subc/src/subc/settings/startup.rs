@@ -68,17 +68,17 @@ impl FirstViewError {
     fn health_summary(&self) -> (&'static str, StaticCauseDefinition) {
         match self {
             Self::Waiting(Waiting::ForSettings | Waiting::CatalogStarting) =>
-                ("Code Tools is starting. Its tools aren't ready yet.", causes::STARTING),
+                ("Agent Foundational Toolkit is starting. Its tools aren't ready yet.", causes::STARTING),
             Self::Waiting(Waiting::RequestFailed | Waiting::CatalogUnavailable) =>
-                ("Code Tools can't start its tools because setup with the CortexKit service hasn't finished. It goes on trying by itself.", causes::SERVICE_SETUP_UNFINISHED),
+                ("Agent Foundational Toolkit can't start its tools because setup with the CortexKit service hasn't finished. It goes on trying by itself.", causes::SERVICE_SETUP_UNFINISHED),
             Self::Waiting(Waiting::NoApprovedConfig) =>
-                ("Code Tools waits for you: review and approve its settings in CortexKit, then its tools start.", causes::FIRST_SETTINGS_WAIT_FOR_APPROVAL),
+                ("Agent Foundational Toolkit waits for you: review and approve its settings in CortexKit, then its tools start.", causes::FIRST_SETTINGS_WAIT_FOR_APPROVAL),
             Self::Refused(_) | Self::Waiting(Waiting::InvalidSettingsView | Waiting::UnknownProject) =>
-                ("Code Tools can't start because it and CortexKit don't agree about its settings. Check its settings page, then update CortexKit: `ck upgrade`", causes::SETTINGS_DISAGREE),
+                ("Agent Foundational Toolkit can't start because it and CortexKit don't agree about its settings. Check its settings page, then update CortexKit: `ck upgrade`", causes::SETTINGS_DISAGREE),
             Self::Waiting(Waiting::StorageUnavailable) =>
-                ("Code Tools can't start because it can't use its data folder. Check that the disk is there and not write-protected.", causes::DATA_FOLDER_UNUSABLE),
+                ("Agent Foundational Toolkit can't start because it can't use its data folder. Check that the disk is there and not write-protected.", causes::DATA_FOLDER_UNUSABLE),
             Self::Waiting(Waiting::DeclarationUnavailable | Waiting::ApplyFailed) =>
-                ("Code Tools couldn't get its tools ready. Restart CortexKit; if that doesn't help: `ck doctor`", causes::TOOLS_NOT_READY),
+                ("Agent Foundational Toolkit couldn't get its tools ready. Restart CortexKit; if that doesn't help: `ck doctor`", causes::TOOLS_NOT_READY),
         }
     }
 }

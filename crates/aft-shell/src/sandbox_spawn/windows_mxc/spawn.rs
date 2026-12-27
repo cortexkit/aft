@@ -89,7 +89,7 @@ fn launch(
                 copy
             }
             Err(error) => {
-                crate::slog_warn!("PowerShell's Store package could not be copied: {error}");
+                tracing::warn!(error = %error, "could not copy PowerShell's Store package");
                 executable
             }
         }

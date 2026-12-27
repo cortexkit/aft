@@ -39,12 +39,12 @@ pub(super) const COMMAND_RECORD_GONE: Definition = Definition::new(
 pub(super) const COMMAND_STOP_UNCONFIRMED: Definition = Definition::new(
     "command_stop_unconfirmed",
     Group::DEFECT,
-    "Code Tools could not confirm that the command stopped. Check its state before trying again.",
+    "Agent Foundational Toolkit could not confirm that the command stopped. Check its state before trying again.",
 );
 pub(super) const COMMAND_LOOKUP_UNCONFIRMED: Definition = Definition::new(
     "command_lookup_unconfirmed",
     Group::DEFECT,
-    "Code Tools could not find a live command to stop. Check the command’s state.",
+    "Agent Foundational Toolkit could not find a live command to stop. Check the command’s state.",
 );
 pub(super) const PERMISSION_GONE: Definition = Definition::new(
     "permission_gone",
@@ -80,10 +80,10 @@ pub(super) const PAGE_FILE_MISSING: Definition = Definition::new(
 pub(super) const PAGE_FILE_CLOSED: Definition = Definition::new(
     "page_file_closed",
     Group::PERMISSION,
-    "The read rules did not allow Code Tools to open this page file.",
+    "The read rules did not allow Agent Foundational Toolkit to open this page file.",
 )
 .with_values(&[Spec::new("file", ValueType::Name).optional()]);
-pub(super) const PAGE_FILE_UNCONFIRMED: Definition = Definition::new("page_file_unconfirmed", Group::OTHER, "Code Tools could not find out why it could not read this page file. Check that the file is available.").with_values(&[Spec::new("file", ValueType::Name).optional()]);
+pub(super) const PAGE_FILE_UNCONFIRMED: Definition = Definition::new("page_file_unconfirmed", Group::OTHER, "Agent Foundational Toolkit could not find out why it could not read this page file. Check that the file is available.").with_values(&[Spec::new("file", ValueType::Name).optional()]);
 pub(super) const PAGE_TOO_BIG: Definition = Definition::new(
     "page_too_big",
     Group::LIMIT,

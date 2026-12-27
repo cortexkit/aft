@@ -11,7 +11,7 @@ fn windows_shows_the_programs_name_version_and_icon() {
         &aft_binary::aft_binary(),
         &Program {
             file: "aft",
-            description: "Code Tools",
+            description: "Agent Foundational Toolkit",
             version: env!("CARGO_PKG_VERSION"),
         },
     )

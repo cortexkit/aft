@@ -1,1 +1,1 @@
-- Code Tools sends the facts behind its health, its errors and its approval cards next to the English text, so that the apps can show them in your language.
+- Agent Foundational Toolkit sends the facts behind its health, its errors and its approval cards next to the English text, so that the apps can show them in your language.

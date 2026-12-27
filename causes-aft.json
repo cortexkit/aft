@@ -30,7 +30,7 @@
     {
       "code": "bubblewrap_needs_update",
       "group": "update",
-      "about": "The installed bubblewrap is too old for Code Tools. A later main version of Linux should bring a newer one."
+      "about": "The installed bubblewrap is too old for Agent Foundational Toolkit. A later main version of Linux should bring a newer one."
     },
     {
       "code": "call_graph_late",
@@ -50,12 +50,12 @@
     {
       "code": "command_lookup_unconfirmed",
       "group": "defect",
-      "about": "Code Tools could not find a live command to stop. Check the command’s state."
+      "about": "Agent Foundational Toolkit could not find a live command to stop. Check the command’s state."
     },
     {
       "code": "command_message_check",
       "group": "wait",
-      "about": "Code Tools is checking for a missed command message. No action is needed."
+      "about": "Agent Foundational Toolkit is checking for a missed command message. No action is needed."
     },
     {
       "code": "command_message_missed",
@@ -70,22 +70,22 @@
     {
       "code": "command_results_delayed",
       "group": "connection",
-      "about": "Some background command results cannot be delivered yet. Code Tools keeps trying."
+      "about": "Some background command results cannot be delivered yet. Agent Foundational Toolkit keeps trying."
     },
     {
       "code": "command_stop_unconfirmed",
       "group": "defect",
-      "about": "Code Tools could not confirm that the command stopped. Check its state before trying again."
+      "about": "Agent Foundational Toolkit could not confirm that the command stopped. Check its state before trying again."
     },
     {
       "code": "data_folder_unusable",
       "group": "disk",
-      "about": "Code Tools cannot use its data folder. Check that the disk is available and writable."
+      "about": "Agent Foundational Toolkit cannot use its data folder. Check that the disk is available and writable."
     },
     {
       "code": "data_format_file_unreadable",
       "group": "disk",
-      "about": "The data format file cannot be read, so Code Tools cannot start.",
+      "about": "The data format file cannot be read, so Agent Foundational Toolkit cannot start.",
       "values": [
         {
           "name": "path",
@@ -97,12 +97,12 @@
     {
       "code": "data_format_needs_update",
       "group": "update",
-      "about": "Some data needs a newer Code Tools. Install the newest release."
+      "about": "Some data needs a newer Agent Foundational Toolkit. Install the newest release."
     },
     {
       "code": "disk_almost_full",
       "group": "disk",
-      "about": "Little space is left on the disk that holds Code Tools data. Free some space.",
+      "about": "Little space is left on the disk that holds Agent Foundational Toolkit data. Free some space.",
       "values": [
         {
           "name": "free",
@@ -123,7 +123,7 @@
     {
       "code": "first_settings_wait_for_approval",
       "group": "settings",
-      "about": "Code Tools cannot start until its settings are approved."
+      "about": "Agent Foundational Toolkit cannot start until its settings are approved."
     },
     {
       "code": "github_bot_unconfirmed",
@@ -133,12 +133,12 @@
     {
       "code": "index_from_newer_version",
       "group": "update",
-      "about": "An index was made by a newer version of Code Tools. Update Code Tools."
+      "about": "An index was made by a newer version of Agent Foundational Toolkit. Update Agent Foundational Toolkit."
     },
     {
       "code": "index_update_failed",
       "group": "defect",
-      "about": "Code Tools couldn’t update its indexes for this many projects. Searches can be slower or miss newer changes.",
+      "about": "Agent Foundational Toolkit couldn’t update its indexes for this many projects. Searches can be slower or miss newer changes.",
       "values": [
         {
           "name": "projects",
@@ -149,7 +149,7 @@
     {
       "code": "indexes_preparing",
       "group": "wait",
-      "about": "Code Tools is preparing indexes. Its tools can still be used."
+      "about": "Agent Foundational Toolkit is preparing indexes. Its tools can still be used."
     },
     {
       "code": "landlock_unavailable",
@@ -197,7 +197,7 @@
     {
       "code": "page_file_closed",
       "group": "permission",
-      "about": "The read rules did not allow Code Tools to open this page file.",
+      "about": "The read rules did not allow Agent Foundational Toolkit to open this page file.",
       "values": [
         {
           "name": "file",
@@ -221,7 +221,7 @@
     {
       "code": "page_file_unconfirmed",
       "group": "other",
-      "about": "Code Tools could not find out why it could not read this page file. Check that the file is available.",
+      "about": "Agent Foundational Toolkit could not find out why it could not read this page file. Check that the file is available.",
       "values": [
         {
           "name": "file",
@@ -249,7 +249,7 @@
     {
       "code": "plugin_needs_update",
       "group": "update",
-      "about": "This Code Tools plugin can no longer edit files or run commands. Update the plugin.",
+      "about": "This Agent Foundational Toolkit plugin can no longer edit files or run commands. Update the plugin.",
       "values": [
         {
           "name": "plugin",
@@ -291,17 +291,17 @@
     {
       "code": "service_setup_unfinished",
       "group": "connection",
-      "about": "Setup between Code Tools and CortexKit has not finished. Code Tools keeps trying."
+      "about": "Setup between Agent Foundational Toolkit and CortexKit has not finished. Agent Foundational Toolkit keeps trying."
     },
     {
       "code": "service_too_old",
       "group": "update",
-      "about": "Some parts of Code Tools need a newer CortexKit. Update CortexKit."
+      "about": "Some parts of Agent Foundational Toolkit need a newer CortexKit. Update CortexKit."
     },
     {
       "code": "settings_disagree",
       "group": "settings",
-      "about": "Code Tools and CortexKit do not agree about the settings. Check the settings and update CortexKit."
+      "about": "Agent Foundational Toolkit and CortexKit do not agree about the settings. Check the settings and update CortexKit."
     },
     {
       "code": "settings_file_could_not_read",
@@ -342,7 +342,7 @@
     {
       "code": "settings_file_unusable",
       "group": "settings",
-      "about": "Code Tools cannot use the settings file and is using standard settings. Check the file."
+      "about": "Agent Foundational Toolkit cannot use the settings file and is using standard settings. Check the file."
     },
     {
       "code": "settings_invalid_jsonc",
@@ -375,7 +375,7 @@
     {
       "code": "settings_skipped",
       "group": "settings",
-      "about": "Code Tools cannot use some settings. Correct or remove those settings.",
+      "about": "Agent Foundational Toolkit cannot use some settings. Correct or remove those settings.",
       "values": [
         {
           "name": "settings",
@@ -386,12 +386,12 @@
     {
       "code": "settings_wait_for_approval",
       "group": "settings",
-      "about": "New settings are waiting for approval. Code Tools still uses the approved settings."
+      "about": "New settings are waiting for approval. Agent Foundational Toolkit still uses the approved settings."
     },
     {
       "code": "starting",
       "group": "wait",
-      "about": "Code Tools is starting and its tools are not ready."
+      "about": "Agent Foundational Toolkit is starting and its tools are not ready."
     },
     {
       "code": "stop_not_allowed_here",
@@ -406,12 +406,12 @@
     {
       "code": "too_busy_to_check",
       "group": "wait",
-      "about": "Code Tools is too busy to check itself. Look again in a few minutes."
+      "about": "Agent Foundational Toolkit is too busy to check itself. Look again in a few minutes."
     },
     {
       "code": "tools_not_ready",
       "group": "defect",
-      "about": "Code Tools could not get its tools ready. Restart CortexKit and run its doctor if the problem persists."
+      "about": "Agent Foundational Toolkit could not get its tools ready. Restart CortexKit and run its doctor if the problem persists."
     },
     {
       "code": "undo_history_exists",
@@ -431,7 +431,7 @@
     {
       "code": "windows_sandbox_launcher_invalid",
       "group": "defect",
-      "about": "Code Tools could not verify its Windows sandbox launcher. Install a matching release.",
+      "about": "Agent Foundational Toolkit could not verify its Windows sandbox launcher. Install a matching release.",
       "values": [
         {
           "name": "program",
@@ -443,7 +443,7 @@
     {
       "code": "windows_sandbox_launcher_missing",
       "group": "not_found",
-      "about": "The Windows sandbox launcher is missing. Install Code Tools from a release package.",
+      "about": "The Windows sandbox launcher is missing. Install Agent Foundational Toolkit from a release package.",
       "values": [
         {
           "name": "program",
