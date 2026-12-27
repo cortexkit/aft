@@ -8,7 +8,8 @@ fn current() -> CauseList {
 
 #[test]
 fn cause_catalog_matches_the_repository_file() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../causes-aft.json");
+    let crate_dir = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    let path = std::path::Path::new(&crate_dir).join("../../causes-aft.json");
     assert_eq!(current().to_json(), std::fs::read_to_string(path).unwrap());
 }
 
