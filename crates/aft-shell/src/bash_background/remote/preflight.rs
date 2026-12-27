@@ -152,6 +152,11 @@ pub(super) fn persist(
 fn start_staged_probe(task: &BgTask, checkout: &std::path::Path) {
     let checkout = checkout.to_owned();
     let (sender, receiver) = std::sync::mpsc::channel();
+    let mut probe = task
+        .staged_probe
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *probe = None;
     if std::thread::Builder::new()
         .name("runon-staged-probe".into())
         .spawn(move || {
@@ -165,9 +170,6 @@ fn start_staged_probe(task: &BgTask, checkout: &std::path::Path) {
         })
         .is_ok()
     {
-        *task
-            .staged_probe
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receiver);
+        *probe = Some(receiver);
     }
 }
