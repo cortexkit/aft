@@ -686,13 +686,21 @@ export function registerHoistedTools(
           if (typeof pathArg !== "string") {
             throw new Error("read: missing required parameter `path`");
           }
+          // Models also write the range in snake case; ignoring it would start
+          // the file over without a word.
+          const spelled = params as Record<string, unknown>;
           const startLine = coerceOptionalInt(
-            params.startLine,
+            params.startLine ?? spelled.start_line,
             "startLine",
             1,
             Number.MAX_SAFE_INTEGER,
           );
-          const endLine = coerceOptionalInt(params.endLine, "endLine", 1, Number.MAX_SAFE_INTEGER);
+          const endLine = coerceOptionalInt(
+            params.endLine ?? spelled.end_line,
+            "endLine",
+            1,
+            Number.MAX_SAFE_INTEGER,
+          );
           const offset = coerceOptionalInt(params.offset, "offset", 1, Number.MAX_SAFE_INTEGER);
           const limit = coerceOptionalInt(params.limit, "limit", 1, Number.MAX_SAFE_INTEGER);
           // Resolve ~ / relative once and use the same value for the permission

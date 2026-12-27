@@ -1270,7 +1270,7 @@ mod tests {
         let response = Response::success(
             "id",
             json!({
-                "content":"1: first\n... (output truncated at 50KB, use start_line/end_line to read sections)\n",
+                "content":"1: first\n... (output truncated at 50KB, use startLine/endLine to read sections)\n",
                 "read_output_tail":9,"lines_read":1,"start_line":1,"end_line":1,
                 "total_lines":2000,"truncated":true
             }),
@@ -1282,7 +1282,7 @@ mod tests {
             cap(&ctx, "owner", "read", &response, &mut text);
             assert!(text.len() <= TEXT_LIMIT);
             assert!(text.starts_with(
-                "1: first\n... (output truncated at 50KB, use start_line/end_line to read sections)\n"
+                "1: first\n... (output truncated at 50KB, use startLine/endLine to read sections)\n"
             ));
             assert!(text.contains("Use startLine/endLine or offset/limit to read other sections."));
             assert!(text.ends_with("\nstatus bar"));
@@ -1372,7 +1372,7 @@ mod tests {
             assert!(!shown.is_empty());
             let omitted: Vec<_> = (1..=2000).filter(|line| !shown.contains(line)).collect();
             assert!(!omitted.is_empty());
-            let footer = format!("... (output truncated at 50KB, use start_line/end_line to read sections; lines {}-{} are not addressable)\n", omitted.first().unwrap(), omitted.last().unwrap());
+            let footer = format!("... (output truncated at 50KB, use startLine/endLine to read sections; lines {}-{} are not addressable)\n", omitted.first().unwrap(), omitted.last().unwrap());
             assert!(content.ends_with(&footer));
             assert!(text.contains(&footer));
             let guard = ctx

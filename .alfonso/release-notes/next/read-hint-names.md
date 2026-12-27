@@ -1,0 +1,1 @@
+- Reading a long file in parts: the hint at a cut names the parameters that `read` really has (`startLine`, `endLine`). In Pi, `start_line` and `end_line` work, too; before, the file started over without a word (#2342).

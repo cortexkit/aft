@@ -340,7 +340,7 @@ fn tool_output_cap_hashline_read_of_short_lines_elides_rows_past_the_line_limit(
     assert_eq!(shown, (1..=last).collect());
     assert!(last < 2000, "{last}");
     let notice = format!(
-        "... (output cut at 2,000 lines, use start_line/end_line to read sections; lines {}-",
+        "... (output cut at 2,000 lines, use startLine/endLine to read sections; lines {}-",
         last + 1
     );
     assert!(

@@ -278,6 +278,14 @@ describe("hoisted tool adapters", () => {
     });
     expect(ranged.content[0].text).not.toContain("Use offset/limit");
 
+    await executeTool(tools.get("read")!, { path: "src/app.ts", start_line: 1899, end_line: 1901 });
+    expect(toolArgs(calls[1])).toEqual({
+      filePath: "src/app.ts",
+      startLine: 1899,
+      endLine: 1901,
+      raw_text: true,
+    });
+
     const unbounded = (await executeTool(tools.get("read")!, { path: "src/app.ts" })) as {
       content: Array<{ text: string }>;
     };

@@ -965,7 +965,7 @@ fn select(canonical_text: &str, selector: GithubReadSelector) -> (String, bool) 
                 };
                 if page.len().saturating_add(shown.len()) > MAX_PAGE_BYTES {
                     page.push_str(&format!(
-                        "... (output truncated at {}KB, use start_line/end_line to read sections)\n",
+                        "... (output truncated at {}KB, use startLine/endLine to read sections)\n",
                         MAX_PAGE_BYTES / 1024
                     ));
                     return (page, true);
