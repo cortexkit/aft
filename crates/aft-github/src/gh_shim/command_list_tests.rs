@@ -612,9 +612,27 @@ fn the_texts_of_the_list_are_exact() {
         format!("environment secret deletion is not in {place}")
     );
     assert_eq!(
-        texts::undeclared_bot_write(),
+        texts::undeclared_bot_write(&args),
         format!("this GitHub command is not in {place} (not_governed).")
     );
+    let comment = "repos/example/garden/issues/45/comments";
+    assert_eq!(
+        texts::undeclared_bot_write(&os(&["api", "-X", "POST", comment, "-f", "body=Hi", "--jq", ".html_url"])),
+        format!("this GitHub command is not in {place} (not_governed). To comment, use `gh issue comment 45 -R example/garden --body-file FILE`.")
+    );
+    for other in [
+        &["api", "-X", "PUT", comment][..],
+        &["api", comment],
+        &[
+            "api",
+            "-X",
+            "POST",
+            "repos/exa$(x)mple/garden/issues/45/comments",
+        ],
+        &["api", "-X", "POST", "repos/example/garden/issues/45/labels"],
+    ] {
+        assert!(!texts::undeclared_bot_write(&os(other)).contains("To comment"));
+    }
     assert_eq!(
         texts::no_bot_route("label create", "ROW"),
         "verb \"label create\" has no bot-speech route; ROW"
