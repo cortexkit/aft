@@ -81,6 +81,7 @@ mod tests {
             "user.service.d.ts",
             "declaration.js",
             "declaration.d.ts",
+            "only-declared.d.ts",
             "esm.mjs",
             "esm.mts",
             "esm.ts",
@@ -101,7 +102,8 @@ mod tests {
         };
         for (request, expected) in [
             ("./user.service.js", "user.service.ts"),
-            ("./declaration.js", "declaration.d.ts"),
+            ("./declaration.js", "declaration.js"),
+            ("./only-declared.js", "only-declared.d.ts"),
             ("./esm.mjs", "esm.mts"),
             ("./common.cjs", "common.cts"),
             ("./view.jsx", "view.tsx"),
@@ -109,6 +111,9 @@ mod tests {
         ] {
             let ts = ModuleBinding::resolve(&root, "entry.ts", LangId::TypeScript, request, &facts);
             assert_eq!(ts.target.as_deref(), Some(expected), "{request}");
+            if expected == "only-declared.d.ts" {
+                continue;
+            }
             let js = ModuleBinding::resolve(&root, "entry.js", LangId::JavaScript, request, &facts);
             assert_eq!(
                 js.target.as_deref(),

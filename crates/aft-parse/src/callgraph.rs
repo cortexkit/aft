@@ -2212,12 +2212,15 @@ fn resolve_file_like_path(
         })
 }
 
+/// The files that a written JavaScript ending can mean in TypeScript, best first.
+/// The compiler takes a declaration file before the JavaScript beside it; the
+/// call graph wants the code that runs, so declarations come last.
 fn typescript_replacements(path: &Path) -> &'static [&'static str] {
     match path.extension().and_then(|extension| extension.to_str()) {
-        Some("js") => &["ts", "tsx", "d.ts", "js"],
-        Some("jsx") => &["tsx", "ts", "d.ts", "jsx", "js"],
-        Some("mjs") => &["mts", "d.mts", "mjs"],
-        Some("cjs") => &["cts", "d.cts", "cjs"],
+        Some("js") => &["ts", "tsx", "js", "d.ts"],
+        Some("jsx") => &["tsx", "ts", "jsx", "js", "d.ts"],
+        Some("mjs") => &["mts", "mjs", "d.mts"],
+        Some("cjs") => &["cts", "cjs", "d.cts"],
         _ => &[],
     }
 }
