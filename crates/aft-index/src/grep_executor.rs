@@ -327,8 +327,8 @@ fn log_fallback_walk(log: WalkLog) {
     }
 }
 
-/// Counts are updated before include/exclude filtering. Empty-scope probes count
-/// rejected directories once, without enumerating their contents.
+/// Counts describe what a walk actually visited. The empty-scope explanation
+/// uses a separate walk that counts ignored directories once, not their contents.
 #[derive(Clone, Copy, Debug, Default)]
 #[doc(hidden)]
 pub struct ScopeFileCounts {
@@ -340,6 +340,7 @@ pub struct ScopeFileCounts {
 }
 
 pub(crate) const MAX_IGNORE_PROBE_ENTRIES: usize = 4096;
+const MAX_SCOPE_DIAGNOSTIC_ENTRIES: usize = 20_000;
 pub(crate) use crate::list_surfaces::grep::MAX_IGNORED_SCOPE_NAMES;
 
 #[derive(Debug, Default)]
@@ -1074,7 +1075,7 @@ fn scope_has_files_unbounded(
         coverage.clone(),
         ignored_target,
         false,
-        Some(filter_root),
+        WalkPaths::Matches(filter_root),
         filters,
     ) else {
         return Some(false);
@@ -1808,10 +1809,15 @@ pub fn fallback_project_walk_builder(
         coverage,
         false,
         false,
-        Some(search_root),
+        WalkPaths::Unpruned(search_root),
         None,
         filters,
     )
+}
+
+enum WalkPaths<'a> {
+    Matches(&'a Path),
+    Unpruned(&'a Path),
 }
 
 /// The grep/glob directory walker for `search_root`, or `None` when a
@@ -1824,7 +1830,7 @@ fn fallback_target_walk_builder(
     coverage: WalkCoverage,
     ignored_target: bool,
     ignore_ancestors: bool,
-    filter_root: Option<&Path>,
+    paths: WalkPaths<'_>,
     filters: &PathFilters,
 ) -> Option<WalkBuilder> {
     if !crate::data_layer::read_fence::admits_walk_root(search_root) {
@@ -1835,7 +1841,7 @@ fn fallback_target_walk_builder(
         coverage,
         ignored_target,
         ignore_ancestors,
-        filter_root,
+        paths,
         None,
         filters,
     ))
@@ -1860,7 +1866,7 @@ fn bounded_target_walk_entries<'a>(
             coverage.clone(),
             ignored_target,
             ignore_ancestors,
-            Some(filter_root),
+            WalkPaths::Matches(filter_root),
             shallow.then_some(1),
             filters,
         )
@@ -1903,7 +1909,7 @@ fn target_walk_builder(
     coverage: WalkCoverage,
     ignored_target: bool,
     ignore_ancestors: bool,
-    filter_root: Option<&Path>,
+    paths: WalkPaths<'_>,
     max_depth: Option<usize>,
     filters: &PathFilters,
 ) -> WalkBuilder {
@@ -1920,9 +1926,12 @@ fn target_walk_builder(
         crate::data_layer::read_fence::SEARCH_IGNORE_FILES,
     );
     let ignore_root = ignore_ancestors.then(|| search_root.to_path_buf());
-    let floor_disclosure = filter_root
-        .map(|root| crate::data_layer::read_fence::capture().for_floor_filter_root(root, filters))
-        .unwrap_or_default();
+    let (filter_root, directory_filter) = match paths {
+        WalkPaths::Matches(root) => (root, filters.fallback_walk_directory_filter(root)),
+        WalkPaths::Unpruned(root) => (root, None),
+    };
+    let floor_disclosure =
+        crate::data_layer::read_fence::capture().for_floor_filter_root(filter_root, filters);
     let read_deny = crate::data_layer::read_fence::read_deny::current()
         .filter(|deny| confined.is_none() && !deny.below(search_root).is_empty());
     // A disappearing child mount can make ReadDir::drop panic on ENXIO and abort
@@ -1959,10 +1968,14 @@ fn target_walk_builder(
     )
     .filter_entry(move |entry| {
         let file_type = entry.file_type();
-        if !filters.admits_walk_entry(
-            entry.path(),
-            file_type.as_ref().is_some_and(std::fs::FileType::is_dir),
-        ) {
+        let is_dir = file_type.as_ref().is_some_and(std::fs::FileType::is_dir);
+        if !filters.admits_walk_entry(entry.path(), is_dir)
+            || (is_dir
+                && entry.depth() > 0
+                && directory_filter
+                    .as_ref()
+                    .is_some_and(|keep| !keep(entry.path())))
+        {
             return false;
         }
         if !crate::bounded_io::walk_path(entry.path()) {
@@ -1979,7 +1992,6 @@ fn target_walk_builder(
         if !aft_base::task_entry::safe_task_entry(entry.path()) {
             return false;
         }
-        let is_dir = file_type.as_ref().is_some_and(std::fs::FileType::is_dir);
         if entry.depth() > 0
             && bounded_ignores
                 .as_ref()
@@ -2289,7 +2301,7 @@ fn ignored_entries_in_folder(
         coverage.clone(),
         false,
         false,
-        Some(filter_root),
+        WalkPaths::Unpruned(filter_root),
         Some(1),
         &PathFilters::default(),
     );
@@ -2375,9 +2387,8 @@ fn target_is_ignored_unbounded(path: &Path) -> bool {
 /// then compare each accepted directory with its immediate on-disk entries.
 /// One walker shares ignore state instead of reloading ancestor rules for
 /// every directory. No ignored directory is opened to count its contents. The
-/// walk stops at the caller's deadline (with a margin to return), so an
-/// oversized scope reports unknown instead of keeping a filesystem helper
-/// occupied after the caller has given up.
+/// explanation has a smaller budget than the result walk. Omit the counts
+/// rather than report partial numbers when the scope exceeds that budget.
 #[doc(hidden)]
 pub fn diagnose_scope_counts(
     filter_root: &Path,
@@ -2389,20 +2400,34 @@ pub fn diagnose_scope_counts(
     let filter_root = filter_root.to_path_buf();
     let deadline = crate::bounded_io::deadline_before_io_timeout(
         search_root,
-        fallback_walk_budget(),
+        fallback_walk_budget().min(Duration::from_secs(1)),
         FALLBACK_WALK_RETURN_MARGIN,
     );
-    crate::bounded_io::run(search_root, None, move |search_root| {
-        Ok(diagnose_scope_counts_unbounded(
-            &filter_root,
-            &search_root,
-            &filters,
-            ignored_target,
-            deadline,
-        ))
+    if Instant::now() >= deadline {
+        return None;
+    }
+    // The explanation can fail in a folder that cannot affect the answer.
+    // Keep failures and permission observations from the explanation out of the reply.
+    let fence = aft_db::read_fence::capture().without_floor_disclosure();
+    let budget = crate::bounded_io::with_budget(None, || {
+        crate::bounded_io::Budget::after(deadline.saturating_duration_since(Instant::now()))
+            .capped(deadline)
+    });
+    aft_db::read_fence::inherit(fence, || {
+        crate::bounded_io::with_budget(Some(budget), || {
+            crate::bounded_io::run(search_root, Some(deadline), move |search_root| {
+                Ok(diagnose_scope_counts_unbounded(
+                    &filter_root,
+                    &search_root,
+                    &filters,
+                    ignored_target,
+                    deadline,
+                ))
+            })
+            .ok()
+            .flatten()
+        })
     })
-    .ok()
-    .flatten()
 }
 
 fn diagnose_scope_counts_unbounded(
@@ -2415,7 +2440,7 @@ fn diagnose_scope_counts_unbounded(
     let coverage = WalkCoverage::default();
     let mut counts = ScopeFileCounts::default();
     let within_budget = |visited: usize| {
-        visited < MAX_FALLBACK_WALK_FILES.saturating_mul(8)
+        visited < MAX_SCOPE_DIAGNOSTIC_ENTRIES
             && Instant::now() < deadline
             && !crate::executor::current_job_cancelled()
     };
@@ -2438,7 +2463,7 @@ fn diagnose_scope_counts_unbounded(
         coverage.clone(),
         ignored_target,
         false,
-        Some(filter_root),
+        WalkPaths::Unpruned(filter_root),
         filters,
     ) else {
         return Some(counts);
@@ -2590,7 +2615,7 @@ pub fn source_first_fallback_walk_files(
         coverage.clone(),
         false,
         false,
-        Some(root),
+        WalkPaths::Unpruned(root),
         None,
         filters,
     );
@@ -4296,6 +4321,158 @@ mod tests {
 
     use super::*;
     use crate::pattern_compile::LiteralSearch;
+
+    #[test]
+    fn path_pruning_preserves_matches_and_walk_order() {
+        // A fixed seed makes a counterexample reproducible without another dependency.
+        let mut seed = 0x6cf8_21e9_u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as usize
+        };
+        for _ in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let search = root.join("search");
+            let other = root.join("other");
+            std::fs::create_dir(&other).unwrap();
+            for name in [
+                "src/a/top.rs",
+                "src/a/generated/script.rs",
+                "src/b/tmp/script.rs",
+                "src/b/top.rs",
+                "src/top.rs",
+                "other/top.rs",
+            ] {
+                let path = search.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "fixture").unwrap();
+            }
+            let names = ["src", "src2", "code", "a", "tmp", "generated", "other"];
+            for n in 0..28 {
+                let mut path = search.clone();
+                for _ in 0..=next() % 3 {
+                    path.push(names[next() % names.len()]);
+                }
+                std::fs::create_dir_all(&path).unwrap();
+                path.push(format!("file{n}.{}", ["rs", "txt"][next() % 2]));
+                std::fs::write(path, "fixture").unwrap();
+            }
+            #[cfg(unix)]
+            {
+                // The path matcher treats literal backslashes in names as slashes.
+                let path = search.join("src\\a");
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("top.rs"), "fixture").unwrap();
+            }
+            let absolute = format!("{}/src/a*rs", aft_db::path_filters::to_glob_path(&search));
+            // A Windows canonical path may have a verbatim prefix, which the matcher removes.
+            let absolute = absolute.strip_prefix("//?/").unwrap_or(&absolute);
+            let patterns = [
+                "src/a/top.rs",
+                "src/a*rs",
+                "src*/**/top.rs",
+                "**/top.rs",
+                "**",
+                "src/{a,b}/**",
+                "src/?/top.rs",
+                "src/[ab]/*.rs",
+                "src/[ab,]/*.rs",
+                "./src/**",
+                "src/a\\*/**",
+                "search/src/a*rs",
+                "missing/*.rs",
+                "!src/a/**",
+                "!**/generated/**",
+                "!**/tmp/**",
+                absolute,
+            ];
+            for (relative_to, secondary) in [
+                (&search, Some(&root)),
+                (&other, None),
+                (&root, Some(&search)),
+                (&search.join("src"), None),
+            ] {
+                for list in
+                    patterns
+                        .iter()
+                        .map(|pattern| (*pattern).to_string())
+                        .chain((0..32).map(|_| {
+                            (0..=next() % 3)
+                                .map(|_| patterns[next() % patterns.len()])
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        }))
+                {
+                    let (_, mut filters) = glob_path_filters(&list).unwrap();
+                    filters = filters.with_filter_root(relative_to);
+                    if let Some(secondary) = secondary {
+                        filters = filters.with_secondary_filter_root(secondary);
+                    }
+                    let paths = |mode| {
+                        fallback_target_walk_builder(
+                            &search,
+                            WalkCoverage::default(),
+                            false,
+                            false,
+                            mode,
+                            &filters,
+                        )
+                        .unwrap()
+                        .build()
+                        .map(|entry| entry.unwrap())
+                        .filter(|entry| {
+                            entry.file_type().is_some_and(|kind| kind.is_file())
+                                && filters.matches(&search, entry.path())
+                        })
+                        .map(ignore::DirEntry::into_path)
+                        .collect::<Vec<_>>()
+                    };
+                    assert_eq!(
+                        paths(WalkPaths::Matches(&search)),
+                        paths(WalkPaths::Unpruned(&search)),
+                        "patterns={list:?} root={relative_to:?} other={secondary:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn path_pruning_skips_directory_probe_and_avoids_entry_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let irrelevant = root.join("irrelevant");
+        std::fs::create_dir(&irrelevant).unwrap();
+        std::fs::create_dir(root.join("wanted")).unwrap();
+        let wanted = root.join("wanted/needle.rs");
+        std::fs::write(&wanted, "needle").unwrap();
+        for n in 0..1_030 {
+            std::fs::write(irrelevant.join(format!("f{n}.rs")), "other").unwrap();
+        }
+        let walk = |pattern| {
+            let (_, filters) = glob_path_filters(pattern).unwrap();
+            bounded_fallback_walk_files_with_limits(
+                &root,
+                &root,
+                &filters,
+                1,
+                Duration::from_secs(30),
+            )
+        };
+        assert!(walk("**/wanted/needle.rs").walk_entry_limit_reached);
+        #[cfg(unix)]
+        let probe = crate::bounded_io::tests::block_directory_probe(&irrelevant, &wanted);
+        // The literal prefix and the exact subtree exclusion independently reject the folder.
+        for pattern in ["wanted/needle.rs", "**/wanted/needle.rs,!**/irrelevant/**"] {
+            let pruned = walk(pattern);
+            assert!(!pruned.walk_truncated, "{pruned:?}");
+            assert_eq!(pruned.entries_visited, 3);
+            assert_eq!(pruned.files, [wanted.clone()]);
+        }
+        #[cfg(unix)]
+        assert_eq!(probe.fired.load(Ordering::Relaxed), 0);
+    }
 
     fn audit10_fallback_matches(bytes: &[u8], pattern: CompiledPattern) -> Vec<GrepMatch> {
         let dir = tempfile::tempdir().unwrap();

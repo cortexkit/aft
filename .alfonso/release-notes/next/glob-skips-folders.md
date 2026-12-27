@@ -1,0 +1,1 @@
+- When no index is available, `glob` and `grep` skip folders that cannot contain a matching path, so narrow patterns finish faster on large trees.

@@ -13,5 +13,5 @@
     "crates/aft-tools/src/commands/semantic_search/entry.rs",
     "crates/aft-tools/src/commands/semantic_search/first_text_wait.rs"
   ],
-  "note": "Eleventh batch: failures are logged as structured lines, and closed files are counted instead of named unless the caller's own pattern or path names them. No candidate, score or order changes; ranked rows must stay byte-identical to the committed reference."
+  "note": "Eleventh batch: failures are logged as structured lines, and closed files are counted instead of named unless the caller's own pattern or path names them. Literal path-prefix pruning is confined to unindexed glob and grep walks; ranked candidates, scores and order are unchanged, and ranked rows must stay byte-identical to the committed reference."
 }

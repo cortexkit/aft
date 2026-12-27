@@ -3,6 +3,7 @@
 pub struct PathFilters {
     includes: Option<Arc<GlobSet>>,
     excludes: Option<Arc<GlobSet>>,
+    walk_globs: WalkGlobs,
     directory: Option<PathBuf>,
     file: Option<PathBuf>,
     filter_root: Option<PathBuf>,
@@ -54,6 +55,7 @@ pub fn build_path_filters(include: &[String], exclude: &[String]) -> Result<Path
     Ok(PathFilters {
         includes: build_globset(include)?.map(Arc::new),
         excludes: build_globset(exclude)?.map(Arc::new),
+        walk_globs: WalkGlobs::new(include, exclude),
         ..PathFilters::default()
     })
 }
@@ -141,6 +143,39 @@ impl PathFilters {
         })
     }
 
+    /// Keep a directory only if its descendants could pass the glob filters.
+    /// Semantic search candidate walks and whole-scope counts stay unpruned.
+    #[doc(hidden)]
+    pub fn fallback_walk_directory_filter(
+        &self,
+        root: &Path,
+    ) -> Option<impl Fn(&Path) -> bool + use<>> {
+        let globs = self.walk_globs.clone();
+        if globs.include_prefixes.is_empty() && globs.subtree_excludes.is_empty() {
+            return None;
+        }
+        let root = self
+            .filter_root
+            .clone()
+            .unwrap_or_else(|| normalize_path(root));
+        let other = self
+            .secondary_filter_root
+            .clone()
+            .filter(|other| other != &root);
+        Some(move |path: &Path| {
+            let path = normalize_path(path);
+            let primary = globs.directory_match(&root, &path);
+            let secondary = other.as_ref().and_then(|other| {
+                // Unlike the primary form, the second is only matched for paths below its root.
+                (path.starts_with(other) || other.starts_with(&path))
+                    .then(|| globs.directory_match(other, &path))
+            });
+            !primary.excluded
+                && !secondary.is_some_and(|form| form.excluded)
+                && (primary.could_include || secondary.is_some_and(|form| form.could_include))
+        })
+    }
+
     #[doc(hidden)]
     pub fn matches(&self, root: &Path, path: &Path) -> bool {
         if !self.admits_walk_entry(path, false) || !crate::task_entry::safe_task_entry(path) {
@@ -201,6 +236,107 @@ impl PathFilters {
         (included || includes.is_some_and(|set| set.is_match(&*relative)))
             && !excludes.is_some_and(|set| set.is_match(&*relative))
     }
+}
+
+#[derive(Clone, Debug, Default)]
+struct WalkGlobs {
+    include_prefixes: Arc<[String]>,
+    subtree_excludes: Arc<[SubtreeExclude]>,
+}
+
+#[derive(Debug)]
+struct SubtreeExclude {
+    directory: String,
+    any_depth: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryMatch {
+    could_include: bool,
+    excluded: bool,
+}
+
+impl WalkGlobs {
+    fn new(includes: &[String], excludes: &[String]) -> Self {
+        Self {
+            // A single positive pattern without a literal start can reach any directory.
+            include_prefixes: includes
+                .iter()
+                .map(|pattern| {
+                    let literal = literal_glob_start(pattern);
+                    (!literal.is_empty()).then(|| literal.to_owned())
+                })
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default()
+                .into(),
+            subtree_excludes: excludes
+                .iter()
+                .filter_map(|pattern| {
+                    let directory = pattern.strip_suffix("/**")?;
+                    let (directory, any_depth) = directory
+                        .strip_prefix("**/")
+                        .map_or((directory, false), |dir| (dir, true));
+                    (!directory.is_empty() && literal_glob_start(directory) == directory).then(
+                        || SubtreeExclude {
+                            directory: directory.to_owned(),
+                            any_depth,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn directory_match(&self, root: &Path, path: &Path) -> DirectoryMatch {
+        if root.starts_with(path) {
+            // Descendants can have an empty prefix relative to this root, or
+            // can fall outside it and be matched using their full path.
+            return DirectoryMatch {
+                could_include: true,
+                excluded: false,
+            };
+        }
+        let directory = glob_path(path.strip_prefix(root).unwrap_or(path));
+        let could_include = self.include_prefixes.is_empty()
+            || self.include_prefixes.iter().any(|prefix| {
+                // Compare the literal with `directory/` in both directions. The
+                // default globset `*` can cross `/`, so nothing after it is fixed.
+                directory.starts_with(prefix)
+                    || prefix
+                        .strip_prefix(directory.as_ref())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+        let excluded = self.subtree_excludes.iter().any(|exclude| {
+            if exclude.any_depth {
+                directory
+                    .match_indices(&exclude.directory)
+                    .any(|(start, name)| {
+                        (start == 0 || directory.as_bytes()[start - 1] == b'/')
+                            && directory
+                                .as_bytes()
+                                .get(start + name.len())
+                                .is_none_or(|&byte| byte == b'/')
+                    })
+            } else {
+                directory
+                    .strip_prefix(&exclude.directory)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            }
+        });
+        DirectoryMatch {
+            could_include,
+            excluded,
+        }
+    }
+}
+
+fn literal_glob_start(pattern: &str) -> &str {
+    // On Windows a backslash can separate components; elsewhere it can escape
+    // a metacharacter. In either case use only what precedes it.
+    pattern
+        .split(['*', '?', '[', '{', '\\'])
+        .next()
+        .unwrap_or_default()
 }
 
 fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>, String> {

@@ -569,23 +569,18 @@ fn handle_glob_inner(
                 },
             )
         };
-        // Say in the text itself that nothing was searched, so an empty scope
-        // never reads as a searched directory with zero files.
-        body["text"] = serde_json::Value::String(format!(
-            "{}\n\n{}",
-            body["text"].as_str().unwrap_or_default(),
-            counts.map(|counts| counts.empty_glob_note()).unwrap_or_else(|| {
-                "(0 files searched: the bounded walk could not determine why no files matched the scope; nothing was searched.)".to_string()
-            })
-        ));
         if let Some(counts) = counts {
+            // Explain a proven empty scope only when its diagnostic counts are known.
+            body["text"] = serde_json::Value::String(format!(
+                "{}\n\n{}",
+                body["text"].as_str().unwrap_or_default(),
+                counts.empty_glob_note(),
+            ));
             body["files_examined"] = serde_json::json!(counts.examined);
             if listed.is_none() {
                 body["ignored_items"] = serde_json::json!(counts.ignored);
             }
             body["files_excluded_by_patterns"] = serde_json::json!(counts.filtered);
-        } else {
-            body["complete"] = serde_json::json!(false);
         }
         // The index lists no ignored files. Name the ones directly in the
         // folder, unless the note below names the folder the caller asked for.
@@ -1362,6 +1357,47 @@ mod tests {
                 .collect();
             names.sort_unstable();
             assert_eq!(names, ["keep.ts", "keep.tsx", "keep.txt"][..expected]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn glob_and_grep_empty_replies_stay_complete_when_explanation_cannot_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap();
+        let unrelated = project.join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("notes.rs"), "needle").unwrap();
+        let _denied = crate::bounded_io::tests::deny_macos_directory(&unrelated);
+        let mut config = crate::config::Config {
+            project_root: Some(project),
+            ..Default::default()
+        };
+        config.indexes.trigram = false;
+        let ctx = crate::test_context(crate::context::default_language_provider_factory(), config);
+        for request in [
+            serde_json::json!({"id":"glob", "command":"glob", "pattern":"want*.rs"}),
+            serde_json::json!({"id":"grep", "command":"grep", "pattern":"needle", "include":"want*.rs"}),
+        ] {
+            let glob = request["command"] == "glob";
+            let req = serde_json::from_value(request).unwrap();
+            let budget = crate::bounded_io::Budget::after(Duration::from_secs(30));
+            let reply = crate::bounded_io::with_budget(Some(budget), || {
+                let reply = if glob {
+                    handle_glob(&req, &ctx)
+                } else {
+                    super::super::grep::handle_grep(&req, &ctx)
+                };
+                crate::bounded_io::finish_response(reply)
+            });
+            assert!(reply.success, "{reply:?}");
+            assert_eq!(reply.data["no_files_matched_scope"], true, "{reply:?}");
+            assert_eq!(reply.data["complete"], true, "{reply:?}");
+            assert!(
+                reply.data.get("files_excluded_by_patterns").is_none(),
+                "{reply:?}"
+            );
+            assert!(!reply.data.to_string().contains("unrelated"), "{reply:?}");
         }
     }
 

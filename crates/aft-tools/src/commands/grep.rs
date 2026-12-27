@@ -423,7 +423,6 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut body = serde_json::json!({
         "text": text,
         "complete": missing_roots.is_empty() && scope_presence.is_some() && !result.walk_truncated
-            && (scope_has_files || empty_counts.is_some())
             && !result.scan_deadline_reached
             && result.skipped_foreign_mounts == 0
             && result.missing_on_disk == 0
@@ -498,20 +497,17 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             body["text"].as_str().unwrap_or_default()
         ));
     }
-    if !scope_has_files {
+    if let Some(counts) = empty_counts {
         // Say in the text itself that nothing was searched, so an empty scope
         // never reads as a searched directory with zero matches.
         body["text"] = serde_json::Value::String(format!(
             "{}\n\n{}",
             body["text"].as_str().unwrap_or_default(),
-            empty_counts.map(|counts| counts.empty_note(!params.include.is_empty() && params.exclude.is_empty()))
-                .unwrap_or_else(|| "(0 files searched: the bounded walk could not determine why no files matched the scope; nothing was searched.)".to_string())
+            counts.empty_note(!params.include.is_empty() && params.exclude.is_empty())
         ));
-        if let Some(counts) = empty_counts {
-            body["files_examined"] = serde_json::json!(counts.examined);
-            body["ignored_items"] = serde_json::json!(counts.ignored);
-            body["files_excluded_by_patterns"] = serde_json::json!(counts.filtered);
-        }
+        body["files_examined"] = serde_json::json!(counts.examined);
+        body["ignored_items"] = serde_json::json!(counts.ignored);
+        body["files_excluded_by_patterns"] = serde_json::json!(counts.filtered);
     }
     if result.skipped_foreign_mounts > 0 {
         body["text"] = serde_json::Value::String(format!(
