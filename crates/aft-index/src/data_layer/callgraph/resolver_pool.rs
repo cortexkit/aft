@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use aft_base::give_way::{indexing_requested, lower_indexing_thread};
+use aft_base::give_way::lower_indexing_thread;
 
 use crate::callgraph_store::join::ManifestJoinError;
 
@@ -110,25 +110,12 @@ impl BuildPool {
         requested: usize,
         waiters: &Arc<Waiters>,
     ) -> Result<Self, ManifestJoinError> {
-        Self::with_priority(requested, waiters, indexing_requested())
-    }
-
-    fn with_priority(
-        requested: usize,
-        waiters: &Arc<Waiters>,
-        give_way: bool,
-    ) -> Result<Self, ManifestJoinError> {
         let priority = waiters.pool_priority();
-        let lowered = give_way && priority == Priority::Background;
-        let first = build(priority.thread_count(requested), lowered)?;
+        let first = pool(requested, priority)?;
         let lift = (priority == Priority::Background).then(|| {
             // Linux workers inherit the creator's nice value. Start the
             // awaited pool here while the coordinator is still normal.
-            let pool = if lowered {
-                OnceLock::from(pool(requested, Priority::Awaited).ok())
-            } else {
-                OnceLock::new()
-            };
+            let pool = OnceLock::from(pool(requested, Priority::Awaited).ok());
             Lift {
                 requested,
                 waiters: Arc::clone(waiters),
@@ -180,7 +167,7 @@ pub(crate) fn pool(
 ) -> Result<rayon::ThreadPool, ManifestJoinError> {
     build(
         priority.thread_count(requested),
-        priority == Priority::Background && indexing_requested(),
+        priority == Priority::Background,
     )
 }
 
@@ -213,7 +200,7 @@ pub(crate) fn engine_pool(
     cached_pool(
         cache,
         priority.thread_count(requested),
-        priority == Priority::Background && indexing_requested(),
+        priority == Priority::Background,
     )
 }
 
@@ -274,7 +261,7 @@ mod tests {
     #[test]
     fn a_running_build_is_lifted_while_a_call_waits() {
         let waiters = Arc::new(Waiters::default());
-        let build = BuildPool::with_priority(2, &waiters, false).unwrap();
+        let build = BuildPool::new(2, &waiters).unwrap();
         build.install(|| {
             let own = std::thread::current().id();
             let batch = || build.batch(|| std::thread::current().id());
@@ -320,7 +307,7 @@ mod tests {
         assert_eq!(low.install(priority), LOWERED, "old workers stay lowered");
 
         let waiters = Arc::new(Waiters::default());
-        let build = BuildPool::with_priority(2, &waiters, true).unwrap();
+        let build = BuildPool::new(2, &waiters).unwrap();
         build.install(|| {
             assert_eq!(build.batch(priority), LOWERED);
             let waiting = waiters.enter();
@@ -329,7 +316,7 @@ mod tests {
             assert_eq!(build.batch(priority), LOWERED);
         });
         let _waiting = waiters.enter();
-        let awaited = BuildPool::with_priority(2, &waiters, true).unwrap();
+        let awaited = BuildPool::new(2, &waiters).unwrap();
         assert_eq!(awaited.install(|| awaited.batch(priority)), normal);
     }
 }
