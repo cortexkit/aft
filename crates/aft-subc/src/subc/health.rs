@@ -4842,7 +4842,7 @@ fn assemble_health_report_with_settings(
         &gap_health,
         scheduler_degraded,
         indexing_active,
-        dependency,
+        &dependency,
         settings,
     );
     subc_protocol::session::HealthAnswer::new(report).with_causes(causes)

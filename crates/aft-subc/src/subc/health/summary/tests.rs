@@ -83,7 +83,7 @@ fn health_summary_prefers_outages_to_notices_and_leaves_the_report_verdict_alone
     let mut report = HealthReport::ok();
     report.status = snapshot.status.clone();
     report.detail = Some("operator-only /project/private".into());
-    let causes = finish(&mut report, &snapshot, &ok, false, true, None, None).unwrap();
+    let causes = finish(&mut report, &snapshot, &ok, false, true, &[], None).unwrap();
     let codes: Vec<_> = causes
         .as_slice()
         .iter()
@@ -101,9 +101,16 @@ fn health_summary_prefers_outages_to_notices_and_leaves_the_report_verdict_alone
 
     snapshot.summary_reasons.clear();
     snapshot.status = HealthStatus::Ok;
-    let both = |gap: &serde_json::Value, dependency, settings| {
+    let both = |gap: &serde_json::Value, dependency: Option<Reason>, settings| {
         current_reasons(
-            &snapshot, gap, false, true, dependency, settings, false, true,
+            &snapshot,
+            gap,
+            false,
+            true,
+            dependency.as_slice(),
+            settings,
+            false,
+            true,
         )
         .first()
         .unwrap()
@@ -144,13 +151,13 @@ fn health_summary_prefers_outages_to_notices_and_leaves_the_report_verdict_alone
         assert!(actual.contains(expected), "{actual}");
         assert_valid_text(actual);
     }
-    assert!(current_reasons(&snapshot, &ok, false, false, None, None, false, false).is_empty());
+    assert!(current_reasons(&snapshot, &ok, false, false, &[], None, false, false).is_empty());
     let pending = current_reasons(
         &snapshot,
         &ok,
         false,
         true,
-        None,
+        &[],
         Some(Reason::SettingsApprovalPending),
         true,
         false,
@@ -166,7 +173,7 @@ fn health_summary_prefers_outages_to_notices_and_leaves_the_report_verdict_alone
         state: storage_disk::State::Low(0),
     }]
     .into();
-    let low = current_reasons(&snapshot, &ok, true, true, None, None, false, true)
+    let low = current_reasons(&snapshot, &ok, true, true, &[], None, false, true)
         .first()
         .unwrap()
         .text();
@@ -240,7 +247,7 @@ fn health_summary_checks_every_reason_against_the_catalog_and_prioritizes_the_wi
         &gap,
         true,
         true,
-        Some(BusUnavailable),
+        &[BusUnavailable, CortexKitTooOld],
         None,
     )
     .unwrap();
@@ -261,8 +268,8 @@ fn health_summary_checks_every_reason_against_the_catalog_and_prioritizes_the_wi
             "saved_folder_moved",
             "index_from_newer_version",
             "index_update_failed",
+            "service_too_old",
             "text_index_late",
-            "meaning_index_late"
         ]
     );
     assert_eq!(wire["causes"][5]["values"], json!({"projects":2}));

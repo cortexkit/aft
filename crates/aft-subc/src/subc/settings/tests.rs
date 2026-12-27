@@ -762,7 +762,7 @@ async fn exercise_bootstrap() {
     let session = boot.unwrap().ok().unwrap();
     assert!(session.pending());
     let mut report = subc_protocol::session::HealthReport::ok();
-    let reason = note_health(&mut report, Some(&session)).unwrap();
+    let reason = note_health(&mut report, Some(&session)).reason.unwrap();
     assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
     assert!(reason.text().contains("wait for your approval"));
     assert_eq!(report.detail.as_deref(), Some(PENDING_HEALTH));
@@ -970,7 +970,7 @@ async fn permanent_startup_refusal(op: &str, code: &str) {
         let session = boot.unwrap().ok().expect("startup resumed on config.changed");
         assert!(ctx.config_unpinned().format_on_edit);
         let mut report = subc_protocol::session::HealthReport::ok();
-        assert_eq!(note_health(&mut report, Some(&session)), None);
+        assert_eq!(note_health(&mut report, Some(&session)).reason, None);
         assert_eq!(report.detail, None);
     })
     .await

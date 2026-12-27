@@ -12,6 +12,23 @@ use crate::test_helpers::aft_binary;
 
 const FIX_ID: &str = "config.retired_keys";
 
+#[test]
+fn cause_catalog_cli_is_offline_and_byte_exact() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new(aft_binary::source_binary())
+        .env_clear()
+        .env("XDG_DATA_HOME", home.path().join("data"))
+        .env("XDG_CONFIG_HOME", home.path().join("config"))
+        .current_dir(home.path())
+        .arg("--causes")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, include_bytes!("../../../../causes-aft.json"));
+    assert!(home.path().read_dir().unwrap().next().is_none());
+}
+
 struct DoctorAdapter {
     fixable_id: FindingId,
     program: PathBuf,

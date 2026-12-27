@@ -2,7 +2,7 @@
 """Read the AFT cause catalog from the last public release in this history."""
 
 import argparse
-import json
+from http.client import HTTPException
 from pathlib import Path
 import subprocess
 import sys
@@ -17,10 +17,12 @@ def git(*args: str) -> bytes:
     return subprocess.check_output(["git", *args])
 
 
-def previous_tag(releases: list, candidate: str, refs: dict[bytes, bytes], ancestors: set[bytes]) -> str:
+def previous_tag(releases: list, refs: dict[bytes, bytes], ancestors: set[bytes]) -> str:
     remaining = list(releases)
     while True:
-        release = previous_release(remaining, candidate)
+        # A development checkout can still name the last published version.
+        # Only commit ancestry, not the package version, excludes a public tag.
+        release = previous_release(remaining, "")
         tag = release["tag_name"]
         ref = f"refs/tags/{tag}".encode()
         commit = refs.get(ref + b"^{}", refs.get(ref))
@@ -46,16 +48,15 @@ def main() -> int:
     try:
         if git("rev-parse", "--is-shallow-repository").strip() == b"true":
             git("fetch", "--unshallow", "--no-tags", "origin", git("rev-parse", "HEAD").decode().strip())
-        candidate = "v" + json.loads(Path("packages/aft-bridge/package.json").read_bytes())["version"]
         refs = {ref: oid for oid, ref in (line.split() for line in git("ls-remote", "--tags", "origin").splitlines())}
-        tag = previous_tag(list(list_releases()), candidate, refs, set(git("rev-list", "HEAD").splitlines()))
+        tag = previous_tag(list(list_releases()), refs, set(git("rev-list", "HEAD").splitlines()))
         ref = f"refs/tags/{tag}"
         git("fetch", "--no-tags", "origin", f"{ref}:{ref}")
         git("merge-base", "--is-ancestor", f"{ref}^{{commit}}", "HEAD")
         args.destination.write_bytes(catalog_at(tag))
         print(f"Read the cause catalog for public release {tag}")
         return 0
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+    except (OSError, HTTPException, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"cause compatibility: couldn't look: {error}", file=sys.stderr)
         return 2
 

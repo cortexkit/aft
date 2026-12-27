@@ -107,7 +107,7 @@ pub(super) fn finish(
     gap_health: &serde_json::Value,
     scheduler_degraded: bool,
     indexing: bool,
-    dependency: Option<Reason>,
+    dependencies: &[Reason],
     settings: Option<&super::super::settings::Session>,
 ) -> Option<Causes> {
     let settings_health = super::super::settings::note_health(report, settings);
@@ -116,7 +116,7 @@ pub(super) fn finish(
         gap_health,
         scheduler_degraded,
         indexing,
-        dependency,
+        dependencies,
         settings_health.reason,
         settings_health.approval_pending,
         aft_github::gh_shim::live_owners::bot_writes_unavailable(),
@@ -194,7 +194,7 @@ fn current_reasons(
     gap_health: &serde_json::Value,
     scheduler_degraded: bool,
     indexing: bool,
-    dependency: Option<Reason>,
+    dependencies: &[Reason],
     settings: Option<Reason>,
     approval_pending: bool,
     github_bots_unavailable: bool,
@@ -210,7 +210,6 @@ fn current_reasons(
             }),
             scheduler_degraded.then_some(Reason::BusyHealthCheck),
             indexing.then_some(Reason::PreparingIndexes),
-            dependency,
             low_disk_bytes(rollup).map(|_| Reason::LowDiskSpace),
             settings,
             approval_pending.then_some(Reason::SettingsApprovalPending),
@@ -218,6 +217,7 @@ fn current_reasons(
         ]
         .into_iter()
         .flatten()
+        .chain(dependencies.iter().copied())
         .chain(rollup.summary_reasons.iter().copied()),
     )
 }

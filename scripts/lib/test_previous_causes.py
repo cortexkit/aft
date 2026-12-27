@@ -12,14 +12,14 @@ def release(tag, date, **kw):
 
 
 class PreviousCausesTests(unittest.TestCase):
-    def test_selects_public_ancestor_and_skips_candidate_and_prereleases(self):
+    def test_selects_public_ancestor_and_skips_prereleases(self):
         releases = [release("v0.1.0", "2026-01-01"), release("v0.2.0", "2026-01-03"),
-                    release("v0.3.0", "2026-01-04", prerelease=True), release("v0.4.0", "2026-01-05")]
+                    release("v0.3.0", "2026-01-04", prerelease=True)]
         refs = {b"refs/tags/v0.1.0": b"tag", b"refs/tags/v0.1.0^{}": b"ancestor", b"refs/tags/v0.2.0": b"other"}
-        self.assertEqual(previous_causes.previous_tag(releases, "v0.4.0", refs, {b"ancestor"}), "v0.1.0")
+        self.assertEqual(previous_causes.previous_tag(releases, refs, {b"ancestor"}), "v0.1.0")
         del refs[b"refs/tags/v0.2.0"]
         with self.assertRaisesRegex(ValueError, "v0.2.0 has no Git tag"):
-            previous_causes.previous_tag(releases, "v0.4.0", refs, {b"ancestor"})
+            previous_causes.previous_tag(releases, refs, {b"ancestor"})
 
     def test_reads_tagged_bytes_with_empty_list_only_for_an_existing_old_tag(self):
         scratch = Path(__file__).resolve().parents[2] / "target/scratch"
