@@ -249,13 +249,7 @@ async fn answer_describes_until_one(
 ) {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
-        inbox.collect_for(stream, Duration::from_millis(50)).await;
-        let asked = inbox
-            .frames
-            .iter()
-            .any(|frame| frame.header.channel == 0 && body(frame)["op"] == "scope.describe");
-        answer_describes(stream, inbox, &[&head_at(epoch)]).await;
-        if asked {
+        if answer_describes(stream, inbox, &[&head_at(epoch)]).await {
             return;
         }
         assert!(Instant::now() < until, "AFT never asked for the live epoch");

@@ -178,3 +178,49 @@ fn runon_cd_sequential_command_after_setup_is_allowed() {
     let command = "printf setup; cd packages/plugin && bun test src/__tests__; cd ../e2e-tests && bun test src/__tests__";
     assert_eq!(runon_cd_refusal(command, &request).unwrap(), None);
 }
+
+/// The folder a command makes for itself on the build server isn't the
+/// checkout, however the command names it.
+#[test]
+fn runon_cwd_chains_know_a_named_temporary_folder() {
+    let (_dir, mut request) = runon_cd_snapshot_fixture();
+    request.platform = Some(Platform::Linux);
+    fs::write(
+        Path::new(&request.workspace_key).join("Cargo.toml"),
+        "# snapshot\n",
+    )
+    .unwrap();
+    let command = |made: &str| {
+        format!("set -e; root={made}; cd \"$root\"; git init -q; mkdir src; printf x > Cargo.toml")
+    };
+    for made in [
+        "$(mktemp -d)",
+        "$(mktemp -d \"$TMPDIR/compare.XXXXXX\")",
+        "\"$(mktemp -d ${TMPDIR:-/tmp}/compare.XXXXXX)\"",
+        "$(mktemp -d /tmp/compare.XXXXXX)",
+        "$(mktemp -d -t compare.XXXXXX)",
+    ] {
+        assert_eq!(
+            runon_write_refusal(&command(made), &request),
+            None,
+            "{made}"
+        );
+        assert_eq!(
+            runon_cd_refusal(&command(made), &request).unwrap(),
+            None,
+            "{made}"
+        );
+    }
+    for made in [
+        "$(mktemp -d ./compare.XXXXXX)",
+        "$(mktemp -d compare.XXXXXX)",
+        "$(mktemp -d \"$TMPDIR/../compare.XXXXXX\")",
+        "$(mktemp -d \"$ELSEWHERE/compare.XXXXXX\")",
+        "$(mktemp -d /tmp/x; pwd)",
+    ] {
+        assert!(
+            runon_write_refusal(&command(made), &request).is_some(),
+            "{made}"
+        );
+    }
+}

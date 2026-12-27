@@ -208,7 +208,7 @@ pub(super) fn spawn_detached_child(
                 )
                 .map(Into::into)
                 .map_err(|error| {
-                    crate::slog_warn!("could not start approved host supervisor: {error}");
+                    tracing::warn!(error = %error, "could not start the approved host supervisor");
                     crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned()
                 });
             }

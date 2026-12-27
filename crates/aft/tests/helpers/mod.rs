@@ -1801,6 +1801,76 @@ impl log::Log for ThreadLocalTestLogger {
     fn flush(&self) {}
 }
 
+/// The product writes some lines through `log` and others as `tracing` events.
+/// Both reach the same buffer, so a test for a missing line can't pass only
+/// because it listened to the other one.
+struct ThreadLocalTestEvents;
+
+impl tracing::Subscriber for ThreadLocalTestEvents {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event()
+    }
+
+    fn register_callsite(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        // The level is a thread's own choice, so it is checked per event.
+        if metadata.is_event() {
+            tracing::subscriber::Interest::always()
+        } else {
+            tracing::subscriber::Interest::never()
+        }
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Line {
+            message: String,
+            fields: String,
+        }
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                if field.name() == "message" {
+                    let _ = write!(self.message, "{value:?}");
+                } else {
+                    let _ = write!(self.fields, " {}={value:?}", field.name());
+                }
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.record_debug(field, &format_args!("{value}"));
+            }
+        }
+
+        let level = match *event.metadata().level() {
+            tracing::Level::ERROR => log::LevelFilter::Error,
+            tracing::Level::WARN => log::LevelFilter::Warn,
+            tracing::Level::INFO => log::LevelFilter::Info,
+            tracing::Level::DEBUG => log::LevelFilter::Debug,
+            tracing::Level::TRACE => log::LevelFilter::Trace,
+        };
+        if THREAD_LOG_LEVEL.with(|captured| level > captured.get()) {
+            return;
+        }
+        let mut line = Line {
+            message: String::new(),
+            fields: String::new(),
+        };
+        event.record(&mut line);
+        THREAD_LOGS.with(|logs| logs.borrow_mut().push(line.message + &line.fields));
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 /// Install the shared thread-local-capturing logger (once per process) and
 /// clear the CURRENT thread's captured logs so each test starts clean.
 pub fn init_test_logger() {
@@ -1815,6 +1885,7 @@ pub fn init_test_logger_with_level(level: log::LevelFilter) {
         // logger. Keep using it if that happened. Debug is the global ceiling so
         // a thread can request lower-severity capture without widening another buffer.
         let _ = log::set_boxed_logger(Box::new(ThreadLocalTestLogger));
+        let _ = tracing::subscriber::set_global_default(ThreadLocalTestEvents);
         log::set_max_level(log::LevelFilter::Debug);
     });
     THREAD_LOG_LEVEL.with(|thread_level| thread_level.set(level));
@@ -1920,7 +1991,10 @@ mod exit_timeout_forensics_tests {
         );
         assert!(message.contains("child pid"), "missing pid: {message}");
         assert!(message.contains("stderr tail"), "missing stderr: {message}");
-        assert!(message.contains("[aft]"), "missing child stderr: {message}");
+        assert!(
+            message.contains("INFO  aft: standalone bridge started"),
+            "missing child stderr: {message}"
+        );
         assert!(
             message.contains("stack capture"),
             "missing stacks: {message}"
@@ -1947,7 +2021,7 @@ mod exit_timeout_forensics_tests {
     /// context string.
     ///
     /// We spawn `aft`, drive a ping round-trip so the child has emitted its
-    /// `[aft] ... started` stderr banner, then call `wait_for_child_exit` with
+    /// `INFO  aft: standalone bridge started` stderr banner, then call `wait_for_child_exit` with
     /// a 50 ms timeout. The child is still waiting on stdin, so the deadline
     /// elapses and the panic fires. `catch_unwind` lets us inspect the message
     /// without failing the test.
@@ -1955,7 +2029,7 @@ mod exit_timeout_forensics_tests {
     fn exit_timeout_panic_carries_stderr_tail_and_context() {
         let mut aft = AftProcess::spawn();
         // Drive the child through a request so it has fully initialized its
-        // logger and emitted the `[aft] ... started` banner to stderr. A ping
+        // logger and emitted the `INFO  aft: standalone bridge started` banner to stderr. A ping
         // round-trip proves the dispatch loop is live and the stderr drain
         // thread has had time to read the startup line into the tail buffer.
         let pong = aft.send(r#"{"id":"forensics-ping","command":"ping"}"#);
@@ -1984,8 +2058,8 @@ mod exit_timeout_forensics_tests {
             "panic message should label the stderr tail section; got: {message}"
         );
         assert!(
-            message.contains("[aft]"),
-            "panic message should carry the child's stderr tail marker `[aft]`; \
+            message.contains("INFO  aft: standalone bridge started"),
+            "panic message should carry the child's stderr startup record; \
              got: {message}"
         );
         assert!(

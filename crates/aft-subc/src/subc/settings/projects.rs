@@ -184,18 +184,18 @@ impl Project {
             ViewState::Project { refused_codes, .. } => {
                 // Falling back could undo a stricter sandbox or a project-specific limit.
                 if refused_codes.insert(code.clone()) {
-                    crate::slog_warn!(
-                        "project settings refused for {} ({code}); keeping the current project view",
-                        self.id
+                    tracing::warn!(
+                        project_id = %self.id, refusal_code = %code,
+                        "project settings were refused; keeping the current project view"
                     );
                 }
             }
             ViewState::UnknownProject => {}
             ViewState::User(Some(last)) if last == &code => {}
             ViewState::Unloaded | ViewState::User(_) => {
-                crate::slog_warn!(
-                    "project settings refused for {} ({code}); using the user view",
-                    self.id
+                tracing::warn!(
+                    project_id = %self.id, refusal_code = %code,
+                    "project settings were refused; using the user view"
                 );
                 self.settings.use_user_view();
                 *current = ViewState::User(Some(code));
@@ -205,9 +205,9 @@ impl Project {
     }
 
     fn keep_after_invalid_reply(&self, current: &mut ViewState, reason: &'static str) {
-        log::warn!(
-            "project settings reply for {} was not applied: {reason}",
-            self.id
+        tracing::warn!(
+            project_id = %self.id, reason,
+            "project settings reply was not applied"
         );
         current.keep_or_use_user();
     }
@@ -219,9 +219,9 @@ impl Project {
         outcome: Result<(), &'static str>,
     ) {
         if let Err(reason) = report(control, view, outcome).await {
-            log::warn!(
-                "project settings apply report for {} failed: {reason}",
-                self.id
+            tracing::warn!(
+                project_id = %self.id, reason,
+                "sending the project settings apply report failed"
             );
         }
     }
@@ -483,9 +483,9 @@ pub(super) async fn refresh_changed(
 ) -> bool {
     let answered = project.fetch(control, executor, false).await == Ok(Fetched::Answered);
     if !answered {
-        log::warn!(
-            "project settings refresh for {} got no answer and will be tried again",
-            project.id
+        tracing::warn!(
+            project_id = %project.id,
+            "project settings refresh got no answer and will be tried again"
         );
     }
     answered

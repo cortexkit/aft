@@ -43,7 +43,7 @@ pub struct PendingBind {
     /// Session that requested this bind. Periodic warnings about the bind run
     /// on the frame loop, which serves every session, so they log inside this
     /// session's scope to carry the right session tag.
-    pub(super) session: Option<String>,
+    pub(super) session: Option<log_ctx::SessionContext>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -243,9 +243,10 @@ pub(super) async fn handle_route_bind_completion(
     }
     a0.retire(route_id);
     let Some(pending) = pending_binds.remove(&route_id) else {
-        log::warn!(
-            "subc attach: dropping RouteBind completion for non-pending route {}",
-            completion.route
+        tracing::warn!(
+            route = %completion.route,
+            reason = "not_pending",
+            "subc dropped a route bind completion"
         );
         rollback_pending_bind_actor(
             executor,
@@ -266,11 +267,11 @@ pub(super) async fn handle_route_bind_completion(
     };
 
     if pending.bind_root_id != completion.bind_root_id {
-        log::warn!(
-            "subc attach: pending RouteBind root mismatch for route {} (pending {} completion {})",
-            completion.route,
-            pending.bind_root_id.as_path().display(),
-            completion.bind_root_id.as_path().display()
+        tracing::warn!(
+            route = %completion.route,
+            pending_path = %pending.bind_root_id.as_path().display(),
+            completion_path = %completion.bind_root_id.as_path().display(),
+            "subc route bind completed for a different root than expected"
         );
     }
 
@@ -627,13 +628,13 @@ pub(super) async fn expire_overdue_route_binds(
         if !reserved {
             send_route_bind_error_body_parts(tx, ver, corr, flags, &refusal, metrics).await?;
         }
-        log::warn!(
-            "subc attach: route {} bind for root {} exceeded {}ms deadline (configure_request_id={}, code={})",
-            route,
-            root_id.as_path().display(),
+        tracing::warn!(
+            route = %route,
+            path = %root_id.as_path().display(),
             deadline_ms,
-            configure_request_id,
-            refusal.code
+            configure_request_id = %configure_request_id,
+            code = %refusal.code,
+            "subc route bind exceeded its deadline"
         );
     }
 
@@ -1339,7 +1340,10 @@ pub(super) async fn handle_control_request(
             if let Some(project) = project {
                 root_channels.remember_project(&bind_root_id, project);
             }
-            let bind_session = configure_session.clone();
+            let bind_session = log_ctx::SessionContext::new(
+                configure_session.clone(),
+                Some(&route_identity.harness),
+            );
             let root_was_live = live_roots.contains_key(&bind_root_id);
             metrics.mark_frame_loop_wait(
                 "executor.scheduler/register_actor",
@@ -1433,9 +1437,11 @@ pub(super) async fn handle_control_request(
                             }
                             response
                         };
-                        log_ctx::with_session(Some(configure_session.clone()), || {
-                            crate::root_identity::key::bind_git::foreground(configure)
-                        })
+                        log_ctx::with_issuer(
+                            configure_session.clone(),
+                            &output_identity.harness,
+                            || crate::root_identity::key::bind_git::foreground(configure),
+                        )
                     })
                 },
             );

@@ -232,7 +232,7 @@ impl Fixture {
                 "read".into(),
                 crate::logging::ToolCallCaller::Agent,
                 identity.project_root.clone(),
-                identity.session.clone(),
+                identity.log_session(),
                 route.channel,
                 corr,
             ),

@@ -678,6 +678,8 @@ fn flag_spec(tuple: &str, flag: &str) -> Option<(&'static str, bool)> {
         ("api", "--paginate") => Some(("paginate", false)),
         ("api", "--slurp") => Some(("slurp", false)),
         ("api", "--silent") => Some(("silent", false)),
+        // Says how gh prints a reply; worker reads come without escape codes.
+        ("api", "--allow-escape-sequences") => Some(("allow-escape-sequences", false)),
         ("run view", "--job" | "-j") => Some(("job", true)),
         ("run view", "--attempt" | "-a") => Some(("attempt", true)),
         ("run view", "--log") => Some(("log", false)),

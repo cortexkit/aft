@@ -150,7 +150,7 @@ transport contribution is negligible relative to the borrowed path.
 ### M1 measurement
 
 Host: `tests-MacBook-Pro.local`, Apple M1 Max, 10 logical CPUs. The AFT
-measurement lock contained `bg_282cadfb` for the build and all timed runs. Runs
+measurement lock contained `bg_a3084b1d` for the build and all timed runs. Runs
 were serial. The final drift run's one-minute load remained 1.58-1.80; the
 five-minute value was 3.21 and the fifteen-minute value was 3.64-3.65, retaining
 history from the preceding release build. Every timed sample and its load is
@@ -300,7 +300,7 @@ owner control. Residual growth for N=250 and N=1,000 comes from bounded
 current-disk verification of the stale posting candidates selected by those
 queries, not from a corpus-wide drift census. The raw fixed-build output was
 retained on the M1 and copied locally as
-`/tmp/bg_282cadfb-final-benchmark.ndjson`.
+`/tmp/bg_a3084b1d-final-benchmark.ndjson`.
 
 ## Generation-reload follow-up
 

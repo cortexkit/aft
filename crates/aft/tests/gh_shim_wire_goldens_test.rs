@@ -504,6 +504,18 @@ impl CapturingHolder {
         reply: Option<Vec<u8>>,
         bindings_reply: Option<Vec<u8>>,
     ) -> Self {
+        Self::spawn_configured(reply, bindings_reply, false)
+    }
+
+    fn spawn_raw_bot_reply(reply: Option<Vec<u8>>, bindings_reply: Vec<u8>) -> Self {
+        Self::spawn_configured(reply, Some(bindings_reply), true)
+    }
+
+    fn spawn_configured(
+        reply: Option<Vec<u8>>,
+        bindings_reply: Option<Vec<u8>>,
+        raw_bot_reply: bool,
+    ) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake holder");
         listener
             .set_nonblocking(true)
@@ -536,6 +548,7 @@ impl CapturingHolder {
                                 Arc::clone(&server_captured),
                                 reply.clone(),
                                 bindings_reply.clone(),
+                                raw_bot_reply,
                             ));
                         }
                     }
@@ -593,6 +606,7 @@ async fn serve_connection(
     captured: Arc<Mutex<Vec<CapturedFrame>>>,
     reply: Option<Vec<u8>>,
     bindings_reply: Option<Vec<u8>>,
+    raw_bot_reply: bool,
 ) {
     if subc_transport::authenticate_server(
         &mut stream,
@@ -702,6 +716,9 @@ async fn serve_connection(
                                 .unwrap_or_else(|| relay_bindings_reply(agent)),
                         ))
                     }
+                    _ if bot_write && raw_bot_reply => reply
+                        .as_deref()
+                        .map(|bytes| response_frame(&frame, relay_reply(bytes))),
                     _ if bot_write => {
                         // The captured frame body above holds these same bytes;
                         // read the request from the decoded frame because that
@@ -2987,5 +3004,360 @@ fn command_body_file_wire_goldens_read_paths_and_stdin_not_api_fields() {
             "{}",
             run.stderr
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comment deletion: bot speech, operator bypass and recorded service replies
+// ---------------------------------------------------------------------------
+
+struct CommentDeleteRun {
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    upstream: Option<String>,
+    /// `params.request` of every `gh_shim.bot_request` the stand-in received.
+    bot_requests: Vec<Value>,
+    nonces: Vec<Value>,
+    audit: Vec<Value>,
+}
+
+/// Drive the real `aft gh-shim` binary for a comment deletion against the
+/// loopback stand-in, which answers `gh_shim.bot_request` with `reply` verbatim.
+fn run_comment_delete_case(
+    argv: &[&str],
+    reply: Option<&Value>,
+    bypass: bool,
+    worker: bool,
+) -> CommentDeleteRun {
+    let bindings = serde_json::to_vec(&json!({
+        "op": "gh_shim.bindings_read",
+        "status": "ok",
+        "data": plexus_bindings_contract::agent_reply(REPOSITORY, "alfonso-aft", "h1", 3)["result"],
+    }))
+    .expect("bindings reply");
+    let reply_bytes = reply.map(|value| serde_json::to_vec(value).expect("reply json"));
+    let holder = CapturingHolder::spawn_raw_bot_reply(reply_bytes, bindings);
+    let temp = tempfile::tempdir().expect("temp root");
+    let config_home = temp.path().join("config");
+    let state_home = temp.path().join("state");
+    let state_dir = state_home.join("cortexkit/aft/gh-shim");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).expect("create HOME");
+    let project = write_project_repo(temp.path());
+    let connection_file = temp.path().join("subc-connection.json");
+    holder.write_connection_file(&connection_file);
+    write_user_config(&config_home, &connection_file);
+    let upstream_bin = temp.path().join("upstream-bin");
+    let recorder = temp.path().join("upstream-invocations.txt");
+    write_upstream_gh(&upstream_bin);
+    let now = unix_seconds();
+    connect_both_bots(&state_dir);
+    write_fresh_r3_cache(&state_dir, now);
+
+    let inherited_path = std::env::var_os("PATH").expect("test PATH");
+    let path = std::env::join_paths(
+        std::iter::once(upstream_bin).chain(std::env::split_paths(&inherited_path)),
+    )
+    .expect("build PATH");
+    let mut command = Command::new(aft_binary());
+    command
+        .arg("gh-shim")
+        .args(argv)
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_STATE_HOME", &state_home)
+        .env("AFT_GH_SHIM_STATE_DIR", &state_dir)
+        .env("AFT_STORAGE_DIR", state_home.join("aft-test-storage"))
+        .env("PATH", path)
+        .env("GH_SHIM_TEST_RECORD", &recorder)
+        .env("AFT_GH_SHIM_TICKET", TEST_GH_SHIM_TICKET)
+        .env("AFT_GH_SHIM_RELAY_TIMEOUT_MS", "5000")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_ENTERPRISE_TOKEN")
+        .env_remove("GH_SHIM_BYPASS")
+        .env_remove("GH_REPO")
+        .env_remove("AFT_GH_SHIM_ENABLED")
+        .env_remove("AFT_GH_SHIM_AUTOMATIC")
+        .env_remove("AFT_GH_WORKER_WRITE_POLICY")
+        .env_remove("AFT_GH_SPEECH_PROVISIONED")
+        .env_remove("AFT_GH_SPEECH_START_VIEW")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for name in WORKER_BROKER_ENV {
+        command.env_remove(name);
+    }
+    if bypass {
+        command.env("GH_SHIM_BYPASS", "operator");
+    }
+    if worker {
+        command.env("AFT_GH_SHIM_WORKER", "1");
+    }
+    let output = command.output().expect("run gh shim");
+    let captured = holder.captured();
+    let bot_requests = captured
+        .iter()
+        .filter(|frame| frame.on_route)
+        .map(|frame| serde_json::from_slice::<Value>(&frame.body).expect("request JSON"))
+        .collect();
+    let nonces = captured
+        .iter()
+        .filter_map(|frame| frame.request_nonce.clone())
+        .collect();
+    let audit = fs::read_to_string(state_dir.join("operator-bypass.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("audit line JSON"))
+        .collect();
+    CommentDeleteRun {
+        exit_code: output.status.code(),
+        stdout: String::from_utf8(output.stdout).expect("stdout utf8"),
+        stderr: String::from_utf8(output.stderr).expect("stderr utf8"),
+        upstream: fs::read_to_string(&recorder).ok(),
+        bot_requests,
+        nonces,
+        audit,
+    }
+}
+
+fn comment_delete_samples() -> Vec<Value> {
+    [
+        include_str!("fixtures/gh_shim/comment-delete-samples/delete-issue-comment-deleted.json"),
+        include_str!("fixtures/gh_shim/comment-delete-samples/delete-review-comment-deleted.json"),
+        include_str!("fixtures/gh_shim/comment-delete-samples/delete-comment-author-has-ties.json"),
+        include_str!("fixtures/gh_shim/comment-delete-samples/delete-comment-limit-reached.json"),
+        include_str!("fixtures/gh_shim/comment-delete-samples/delete-comment-not-present.json"),
+        include_str!("fixtures/gh_shim/comment-delete-samples/delete-comment-outcome-unknown.json"),
+    ]
+    .into_iter()
+    .map(|text| serde_json::from_str(text).expect("sample JSON"))
+    .collect()
+}
+
+/// All six recorded Service Connections replies, replayed through the real
+/// shim binary as bot commands (no `GH_SHIM_BYPASS`).
+#[test]
+fn gh_shim_bot_comment_delete_replays_all_six_service_samples() {
+    let samples = comment_delete_samples();
+    assert_eq!(samples.len(), 6);
+    for sample in &samples {
+        let name = sample["name"].as_str().unwrap();
+        let action = sample["request"]["action"].as_str().unwrap();
+        let target = &sample["request"]["target"];
+        let comment_id = target["comment_id"].as_str().unwrap();
+        let segment = if action == "api:DELETE:/repos/*/*/issues/comments/*" {
+            "issues"
+        } else {
+            "pulls"
+        };
+        let endpoint = format!("repos/{REPOSITORY}/{segment}/comments/{comment_id}");
+        let slashed = format!("/{endpoint}");
+        let argv: Vec<&str> = if name == "delete-review-comment-deleted" {
+            vec!["api", "--method", "DELETE", &slashed]
+        } else {
+            vec!["api", "-X", "DELETE", &endpoint]
+        };
+        let run = run_comment_delete_case(&argv, Some(&sample["reply"]), false, false);
+        assert_eq!(run.upstream, None, "{name} reached upstream gh");
+        assert_eq!(run.bot_requests.len(), 1, "{name} bot request count");
+        assert_eq!(run.nonces.len(), 1, "{name} relay request count");
+        let sent = &run.bot_requests[0];
+        assert_eq!(sent["operation"], "gh.route", "{name} operation");
+        assert_eq!(sent["gh_route_schema"], 1, "{name} schema");
+        assert_eq!(sent["action"], action, "{name} action tuple");
+        assert_eq!(sent["repository"], REPOSITORY, "{name} repository");
+        assert_eq!(sent["target"], sample["request"]["target"], "{name} target");
+        // Closed shape: target has only comment_id, and the wire carries no body.
+        assert_eq!(
+            sent["target"].as_object().map(|map| map.len()),
+            Some(1),
+            "{name} target fields"
+        );
+        assert!(sent.get("body").is_none(), "{name} sent a body: {sent}");
+        assert!(
+            sent.get("author_scope").is_none(),
+            "{name} sent author_scope"
+        );
+        assert!(sent.get("verb").is_none(), "{name} sent verb");
+        assert_eq!(
+            sent["manifest_version"],
+            json!(LIST_VERSION),
+            "{name} manifest_version"
+        );
+        assert!(run.audit.is_empty(), "{name} wrote operator audit");
+
+        let result = &sample["reply"]["result"];
+        match result["status"].as_str().unwrap() {
+            "completed" => {
+                assert_eq!(run.exit_code, Some(0), "{name}: {}", run.stderr);
+                assert_eq!(run.stderr, "", "{name} stderr");
+                assert_eq!(run.stdout.lines().count(), 1, "{name} one JSON line");
+                let printed: Value = serde_json::from_str(run.stdout.trim()).unwrap();
+                assert_eq!(
+                    printed,
+                    json!({
+                        "deleted": result["result"]["deleted"],
+                        "comment": result["result"]["comment"],
+                    }),
+                    "{name} printed deletion JSON"
+                );
+                assert_eq!(printed["deleted"], true, "{name} deleted flag");
+            }
+            "refused" => {
+                assert_eq!(run.exit_code, Some(86), "{name}: {}", run.stderr);
+                assert_eq!(run.stdout, "", "{name} refusal stdout");
+                let code = result["refusal_code"].as_str().unwrap();
+                if let Some(message) = result.pointer("/detail/message").and_then(Value::as_str) {
+                    assert_eq!(
+                        run.stderr,
+                        format!(
+                            "gh-shim: gh_shim_seam_refusal: Plexus refused the bot write: {code}. {message} Nothing reached GitHub.\n"
+                        ),
+                        "{name} exact service sentence"
+                    );
+                } else {
+                    assert!(
+                        run.stderr.starts_with(&format!(
+                            "gh-shim: gh_shim_seam_refusal: Plexus refused the bot write: {code}. "
+                        )),
+                        "{name}: {}",
+                        run.stderr
+                    );
+                    assert!(
+                        run.stderr.contains("Nothing reached GitHub."),
+                        "{name} not_sent"
+                    );
+                }
+            }
+            "outcome_unknown" => {
+                assert_eq!(run.exit_code, Some(87), "{name}: {}", run.stderr);
+                assert!(
+                    run.stderr.contains("gh_shim_outcome_unknown")
+                        && run
+                            .stderr
+                            .contains("nobody knows whether the comment is gone"),
+                    "{name}: {}",
+                    run.stderr
+                );
+                assert_eq!(run.stdout.lines().count(), 1, "{name} stdout JSON line");
+                let printed: Value = serde_json::from_str(run.stdout.trim()).unwrap();
+                assert_eq!(
+                    printed,
+                    json!({"comment": result["comment"]}),
+                    "{name} saved comment on unknown outcome"
+                );
+            }
+            other => panic!("unexpected sample status {other} in {name}"),
+        }
+    }
+}
+
+#[test]
+fn gh_shim_comment_delete_permission_and_unknown_action_keep_today_sentences() {
+    let endpoint = format!("repos/{REPOSITORY}/issues/comments/123");
+    let argv = ["api", "-X", "DELETE", endpoint.as_str()];
+    let permission: Value = serde_json::from_str(include_str!(
+        "fixtures/gh_shim/bot-permission-not-given-v1/bot-request.json"
+    ))
+    .unwrap();
+    let run = run_comment_delete_case(&argv, Some(&permission["reply"]), false, false);
+    assert_eq!(run.exit_code, Some(86), "{}", run.stderr);
+    assert_eq!(run.upstream, None);
+    assert_eq!(
+        run.stderr,
+        "gh-shim: gh_shim_seam_refusal: Plexus refused the bot write: bot_permission_not_given. Your GitHub bot doesn't have the permission for this yet (github.actions.run.rerun on org/repo). The person gives it on an approval card. Nothing reached GitHub.\n"
+    );
+
+    for code in ["action_digest_unsupported", "request_kind_unmapped"] {
+        let reply = json!({
+            "repo_binding_generation": 1,
+            "result": {
+                "status": "refused",
+                "refusal_code": code,
+                "transmission": "not_sent",
+                "retry_same_nonce": false,
+            }
+        });
+        let run = run_comment_delete_case(&argv, Some(&reply), false, false);
+        assert_eq!(run.exit_code, Some(86), "{code}: {}", run.stderr);
+        assert_eq!(run.upstream, None);
+        assert!(run.stderr.contains(code), "{code}: {}", run.stderr);
+        assert!(
+            run.stderr
+                .contains("This request action or shape is not supported."),
+            "{code} keeps today's unknown-action sentence: {}",
+            run.stderr
+        );
+    }
+}
+
+#[test]
+fn gh_shim_comment_delete_operator_bypass_worker_and_unbound_rules() {
+    let bound_endpoint = format!("repos/{REPOSITORY}/pulls/comments/123");
+    let unbound_endpoint = format!("repos/{UNBOUND_REPOSITORY}/issues/comments/123");
+    let sample_reply: Value = serde_json::from_str(include_str!(
+        "fixtures/gh_shim/comment-delete-samples/delete-issue-comment-deleted.json"
+    ))
+    .unwrap();
+    let reply = &sample_reply["reply"];
+
+    // With the bypass on a bot-bound repository: operator's own gh runs, audited.
+    for (endpoint, expected_tuple, expected_repo) in [
+        (
+            bound_endpoint.as_str(),
+            "api:DELETE:/repos/*/*/pulls/comments/*",
+            REPOSITORY,
+        ),
+        (
+            unbound_endpoint.as_str(),
+            "api:DELETE:/repos/*/*/issues/comments/*",
+            UNBOUND_REPOSITORY,
+        ),
+    ] {
+        let argv = ["api", "-X", "DELETE", endpoint];
+        let run = run_comment_delete_case(&argv, Some(reply), true, false);
+        assert_eq!(run.bot_requests.len(), 0, "operator run must not use relay");
+        assert_eq!(run.audit.len(), 1, "operator audit line");
+        assert_eq!(run.audit[0]["tuple"], expected_tuple);
+        assert_eq!(run.audit[0]["repository"], expected_repo);
+        // Recording stand-in exits 73 after recording its argv.
+        assert_eq!(run.exit_code, Some(73), "{endpoint}: {}", run.stderr);
+        let upstream = run.upstream.expect("operator gh ran");
+        assert!(
+            upstream.contains(endpoint) && upstream.contains("--hostname github.com"),
+            "{endpoint}: forwarded {upstream}"
+        );
+    }
+
+    // Without a bot and without the variable: refused, naming the operator way out.
+    let argv = ["api", "-X", "DELETE", unbound_endpoint.as_str()];
+    let run = run_comment_delete_case(&argv, Some(reply), false, false);
+    assert_eq!(run.exit_code, Some(86));
+    assert_eq!(run.bot_requests.len(), 0);
+    assert_eq!(run.upstream, None);
+    assert!(run.audit.is_empty());
+    assert!(
+        run.stderr.contains("gh_shim_unbound_target")
+            && run.stderr.contains("GH_SHIM_BYPASS=operator"),
+        "{}",
+        run.stderr
+    );
+
+    // Workers never delete, with or without the variable, bound or unbound.
+    for bypass in [false, true] {
+        for endpoint in [bound_endpoint.as_str(), unbound_endpoint.as_str()] {
+            let argv = ["api", "-X", "DELETE", endpoint];
+            let run = run_comment_delete_case(&argv, Some(reply), bypass, true);
+            assert_eq!(run.exit_code, Some(86), "worker {bypass} {endpoint}");
+            assert_eq!(run.bot_requests.len(), 0);
+            assert_eq!(run.upstream, None);
+            assert!(run.audit.is_empty());
+            assert!(run.stderr.contains("gh_shim_worker"), "{}", run.stderr);
+        }
     }
 }

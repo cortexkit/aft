@@ -85,6 +85,7 @@ export class V2SessionDelivery {
   constructor(
     private readonly session: V2SessionAdmission,
     private readonly retainedWakeLimit = MAX_ADMITTED_WAKES,
+    private readonly wakeBlocked?: (input: CompletionWake) => boolean,
   ) {}
 
   completion(input: CompletionWake): Effect.Effect<WakeAdmission, unknown> {
@@ -159,7 +160,9 @@ export class V2SessionDelivery {
       return Effect.suspend(() =>
         this.session.get({ sessionID: input.sessionID }).pipe(
           Effect.flatMap((session) => {
-            if (this.disposed) return Effect.succeed("not-delivered" as const);
+            // The session lookup can outlast a stop or a parent revert.
+            if (this.disposed || this.wakeBlocked?.(input))
+              return Effect.succeed("not-delivered" as const);
             // A staged revert can later delete synthetic input after its
             // boundary. Keep the wake unacknowledged and retryable instead.
             if (session.revert) {

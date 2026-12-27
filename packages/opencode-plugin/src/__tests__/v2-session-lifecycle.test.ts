@@ -1,4 +1,5 @@
 import { expect, mock, spyOn, test } from "bun:test";
+import type { ToolHooks } from "@opencode/plugin/effect/tool";
 import { Effect, Exit, PubSub, Scope, Stream } from "effect";
 
 import { sessionBgStates, trackBgTask } from "../bg-notifications.js";
@@ -24,6 +25,7 @@ import {
   v2SessionDeleted,
   v2StopEpoch,
   v2SubagentStopped,
+  v2SubagentWakeBlocked,
   v2WatchWakeAllowed,
 } from "../v2-session-lifecycle.js";
 import { __resetV2WakeRoutesForTests, createV2RuntimeConsumer } from "../wakes/runtime-consumer.js";
@@ -57,15 +59,23 @@ async function rig(parentID: string | undefined = "parent", persistedTaskIds?: s
     PubSub.unbounded<{
       type: string;
       location?: { directory: string };
-      data: { sessionID: string; reason?: string };
+      durable?: { seq: number };
+      data: Record<string, unknown>;
     }>(),
   );
   const scope = await Effect.runPromise(Scope.make());
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  let afterTool: ((event: ToolHooks["execute.after"]) => Effect.Effect<void>) | undefined;
   const host = {
     location: { directory: process.cwd() },
     event: { subscribe: () => Stream.fromPubSub(bus) },
     session: { get: () => Effect.succeed({ parentID, location: { directory: process.cwd() } }) },
+    tool: {
+      hook: (_name: string, callback: NonNullable<typeof afterTool>) =>
+        Effect.sync(() => {
+          afterTool = callback;
+        }),
+    },
   };
   const bridge = {
     send: async (name: string, args: Record<string, unknown>) => {
@@ -85,25 +95,117 @@ async function rig(parentID: string | undefined = "parent", persistedTaskIds?: s
       Effect.provideService(Scope.Scope, scope),
     ),
   );
+  const publish = async (type: string, data: Record<string, unknown>, seq?: number) => {
+    await Effect.runPromise(
+      PubSub.publish(bus, {
+        type,
+        location: host.location,
+        data,
+        durable: seq === undefined ? undefined : { seq },
+      }),
+    );
+    await Bun.sleep(10);
+  };
   return {
     host,
     ctx,
     calls,
     async event(type: string, reason?: string) {
-      await Effect.runPromise(
-        PubSub.publish(bus, {
-          type,
-          location: host.location,
-          data: { sessionID: "child", reason },
-        }),
+      await publish(type, { sessionID: "child", reason });
+    },
+    publish,
+    async launch(childID: string, messageID: string, seq: number) {
+      await publish(
+        "session.step.started",
+        { sessionID: "parent", assistantMessageID: messageID },
+        seq,
       );
-      await Bun.sleep(10);
+      // The completed native subagent result identifies the child, not the caller.
+      if (!afterTool) throw new Error("missing native tool observer");
+      await Effect.runPromise(
+        afterTool({
+          tool: "subagent",
+          status: "completed",
+          input: {},
+          sessionID: "parent",
+          messageID,
+          result: { output: { sessionID: childID }, metadata: { sessionID: childID } },
+        } as never),
+      );
     },
     async close() {
       await Effect.runPromise(Scope.close(scope, Exit.succeed(undefined)));
     },
   };
 }
+
+test("V2 cancelled subagent job kills idle child tasks, not the parent's tasks", async () => {
+  const r = await rig();
+  try {
+    await r.event("session.execution.started");
+    await trackV2BackgroundTask(
+      r.ctx,
+      { sessionID: "child", directory: process.cwd() },
+      "bash-child",
+      0,
+    );
+    await trackV2BackgroundTask(
+      r.ctx,
+      { sessionID: "parent", directory: process.cwd() },
+      "bash-parent",
+      0,
+    );
+    await r.event("session.execution.succeeded");
+    const info = { kind: "subagent", sessionID: "parent", childSessionID: "child" };
+    await r.publish("experimental.job.updated", { info: { ...info, status: "completed" } });
+    expect(r.calls).toEqual([]);
+    await r.publish("experimental.job.updated", { info: { ...info, status: "cancelled" } });
+    expect(v2SubagentStopped(r.host, "child")).toBe(true);
+    expect(r.calls.map((call) => call.args.task_id)).toEqual(["bash-child"]);
+    await r.event("session.execution.started");
+    expect(v2SubagentStopped(r.host, "child")).toBe(false);
+  } finally {
+    await r.close();
+  }
+});
+
+test("V2 staged undo ends no command and holds only the affected child's wake", async () => {
+  const r = await rig();
+  try {
+    await r.launch("retained", "msg_first", 3);
+    await r.publish(
+      "session.inbox.delivered",
+      { sessionID: "parent", inboxID: "msg_z_boundary" },
+      9,
+    );
+    await r.launch("child", "msg_a_later_launch", 11);
+    for (const sessionID of ["retained", "child"]) {
+      await r.publish("session.execution.started", { sessionID });
+      await trackV2BackgroundTask(
+        r.ctx,
+        { sessionID, directory: process.cwd() },
+        `bash-${sessionID}`,
+        0,
+      );
+      await r.publish("session.execution.succeeded", { sessionID });
+    }
+    await r.publish("session.revert.staged", {
+      sessionID: "parent",
+      revert: { messageID: "msg_z_boundary" },
+    });
+    expect(v2SubagentWakeBlocked(r.host, "child", "bash-child")).toBe(true);
+    expect(v2SubagentWakeBlocked(r.host, "retained", "bash-retained")).toBe(false);
+    expect(v2SubagentStopped(r.host, "child")).toBe(false);
+    expect(v2SubagentStopped(r.host, "retained")).toBe(false);
+    expect(v2StopEpoch(r.host, "child")).toBe(0);
+    await r.publish("session.revert.committed", { sessionID: "parent", to: "msg_z_boundary" });
+    expect(v2SubagentWakeBlocked(r.host, "child", "bash-child")).toBe(true);
+    expect(v2SubagentWakeBlocked(r.host, "retained", "bash-retained")).toBe(false);
+    expect(r.calls).toEqual([]);
+  } finally {
+    await r.close();
+  }
+});
 
 for (const reason of ["user", "inactivity"] as const) {
   test(`V2 deliberate ${reason} stop cancels registered and late subagent watches`, async () => {
@@ -866,5 +968,49 @@ test("V2 subc drain for a deleted session acknowledges its completion and watch 
     __resetV2WakeRoutesForTests();
     await Effect.runPromise(Scope.close(scope, Exit.void));
     sessionBgStates.clear();
+  }
+});
+
+/** A call like the host's: its functions hold the chat that the step works on. */
+function callContext(sessionID: string, chat = { messages: ["message"] }) {
+  const abort = new AbortController();
+  return {
+    sessionID,
+    directory: process.cwd(),
+    worktree: process.cwd(),
+    directoryIsSessionRoot: true,
+    hostVersion: 2 as const,
+    abort: abort.signal,
+    effectAbort: abort.signal,
+    metadata: () => chat.messages.length,
+  };
+}
+
+test("V2 a kept task or watch does not keep the call that started it", async () => {
+  const r = await rig();
+  try {
+    const start = async () => {
+      const chat = { messages: ["message"] };
+      const task = callContext("child", chat);
+      const watch = callContext("child", chat);
+      await trackV2BackgroundTask(r.ctx, task, "bash-kept", v2StopEpoch(r.host, "child"));
+      await trackV2Watch(r.ctx, watch, "bash-kept", "watch-kept");
+      return [chat, task, watch, task.abort, watch.abort].map(
+        (value) => new WeakRef<object>(value),
+      );
+    };
+    const refs = await start();
+    for (let turn = 0; turn < 20 && refs.some((ref) => ref.deref()); turn++) {
+      await Bun.sleep(5);
+      Bun.gc(true);
+    }
+    expect(refs.filter((ref) => ref.deref()).length).toBe(0);
+
+    // The stop of the subagent still ends both, for the right session.
+    await r.event("session.execution.interrupted", "user");
+    const sent = r.calls.map(({ name, args }) => `${name} ${args.task_id} ${args.session_id}`);
+    expect(sent.sort()).toEqual(["bash_kill bash-kept child", "bash_unnotify bash-kept child"]);
+  } finally {
+    await r.close();
   }
 });

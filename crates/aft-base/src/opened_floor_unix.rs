@@ -51,7 +51,7 @@ pub(super) fn register(
                 })
             {
                 worker.stop();
-                log::warn!("[aft] could not start the protected-file index worker: {error}");
+                log::warn!("could not start the protected-file index worker: {error}");
             }
             worker
         })
@@ -281,13 +281,13 @@ impl IndexWorker {
 
         match stopped {
             Some(WalkStop::Interrupted) => log::debug!(
-                "[aft] protected-file index walk interrupted after admitting {examined} entries across {root_count} roots in {elapsed:?}"
+                "protected-file index walk interrupted after admitting {examined} entries across {root_count} roots in {elapsed:?}"
             ),
             Some(reason) => log::warn!(
-                "[aft] protected-file index stopped ({reason}) after admitting {examined} entries across {root_count} roots in {elapsed:?} with a time limit of {time_limit:?}; unknown multi-link files are refused until a complete walk"
+                "protected-file index stopped ({reason}) after admitting {examined} entries across {root_count} roots in {elapsed:?} with a time limit of {time_limit:?}; unknown multi-link files are refused until a complete walk"
             ),
             None => log::debug!(
-                "[aft] protected-file index recorded {entries} file identities after admitting {examined} entries across {root_count} roots in {elapsed:?}"
+                "protected-file index recorded {entries} file identities after admitting {examined} entries across {root_count} roots in {elapsed:?}"
             ),
         }
     }

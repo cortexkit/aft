@@ -55,11 +55,10 @@ pub(super) fn log_spawn_failure(
         }
         last_log.insert(key.root.clone(), now);
         drop(last_log);
-        slog_info!(
-            "rust-analyzer admission deferred root={} cap={} current={}; retry after another worker analyzer stops",
-            key.root.display(),
-            capacity.cap,
-            capacity.current
+        tracing::info!(
+            path = %key.root.display(), limit_count = capacity.cap, server_count = capacity.current,
+            reason = "capacity",
+            "rust-analyzer startup was deferred until another worker analyzer stops"
         );
     } else if durability == FailureDurability::Environment
         || matches!(error, LspError::TypeScriptSdkUnavailable(_))
@@ -67,13 +66,18 @@ pub(super) fn log_spawn_failure(
         || (durability == FailureDurability::Permanent
             && typescript_sdk_error(&error.to_string(), ""))
     {
-        slog_warn!(
-            "language server not started (project environment): {}: {}",
-            def.name,
-            error
+        tracing::warn!(
+            path = %key.root.display(), server = %def.name, reason = "project_environment", error = %error,
+            "language server did not start because of the project environment"
         );
     } else {
-        slog_error!("failed to spawn {}: {}", def.name, error);
+        let code = match error {
+            LspError::Io(error) => Some(error.kind()),
+            _ => None,
+        };
+        tracing::error!(path = %key.root.display(), server = %def.name,
+            reason = ?durability, code = code.map(tracing::field::debug), error = %error,
+            "language server process failed to start");
     }
 }
 

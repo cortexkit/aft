@@ -18,6 +18,55 @@ fn earliest_settle(current: Option<Instant>, candidate: Option<Instant>) -> Opti
 }
 
 impl LspManager {
+    /// The most recent server-exit log lines, oldest first.
+    #[doc(hidden)]
+    pub fn recent_server_exit_log_lines(&self) -> Vec<String> {
+        self.recent_exit_log_lines.iter().cloned().collect()
+    }
+
+    pub(super) fn record_exit_log_line(&mut self, line: String) {
+        if self.recent_exit_log_lines.len() == RECENT_EXIT_LOG_LINES {
+            self.recent_exit_log_lines.pop_front();
+        }
+        self.recent_exit_log_lines.push_back(line);
+    }
+
+    /// Keep a stopped server's report until its exit event is drained.
+    pub(super) fn remember_exit_report(
+        &mut self,
+        instance: ServerInstanceId,
+        report: ServerExitReport,
+    ) {
+        if self.pending_exit_reports.len() >= PENDING_EXIT_REPORTS_CAP {
+            // Each report is consumed by its server's exit event. If the
+            // buffer fills before then, log directly rather than growing it.
+            report.log_exit("exit_event_pending", "exit event not yet seen");
+            self.record_exit_log_line(report.log_line("exit event not yet seen"));
+            return;
+        }
+        self.pending_exit_reports
+            .insert((instance, report.pid), report);
+    }
+
+    /// Retiring a server's stdout reader must not lose its saved failure details. Removing only
+    /// its instance/PID pair also protects a replacement's report if the OS has
+    /// reused the PID; this cleanup never changes live clients or diagnostics.
+    pub(super) fn consume_pending_exit_report(&mut self, receipt: &ReceivedLspEvent) -> bool {
+        let LspEvent::ServerExited { pid, reason, .. } = &receipt.event else {
+            return false;
+        };
+        let Some(instance) = receipt.instance else {
+            return false;
+        };
+        let Some(report) = self.pending_exit_reports.remove(&(instance, *pid)) else {
+            return false;
+        };
+        let detail = reason.to_string();
+        report.log_exit(reason.code(), &detail);
+        self.record_exit_log_line(report.log_line(&detail));
+        true
+    }
+
     pub(crate) fn scoped_report_lease(&self) -> ScopedReportLease {
         self.event_tx.scoped_report_lease()
     }
@@ -469,8 +518,9 @@ impl LspManager {
                     } else if key.kind == ServerKind::Rust {
                         client.lose_flycheck_progress(through);
                     }
-                    slog_warn!(
-                        "discarded language server events for {key:?}: event queue overflow"
+                    tracing::warn!(
+                        server = ?key.kind, path = %key.root.display(), reason = "queue_overflow",
+                        "language server events were discarded"
                     );
                     self.invalidate_server_diagnostics(&key);
                     if let Some(store) = self.documents.get_mut(&key) {
@@ -493,8 +543,9 @@ impl LspManager {
                     self.queue_open_document_pulls(&key);
                 }
                 IngressOverflow::ProgressLimit => {
-                    slog_warn!(
-                        "retiring language server {key:?}: exceeded the limit of {ANALYSIS_TOKEN_LIMIT} unfinished analysis progress tokens"
+                    tracing::warn!(
+                        server = ?key.kind, path = %key.root.display(), limit_count = ANALYSIS_TOKEN_LIMIT,
+                        reason = "progress_token_limit", "language server exceeded the limit for unfinished analysis and will be stopped"
                     );
                     retired.push((key.clone(), self.detach_idle_client(&key)));
                 }

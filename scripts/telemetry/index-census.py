@@ -40,7 +40,7 @@ SUPERSEDED_RE = re.compile(r"callgraph cold build superseded, stopping after (?P
 COLD_START_RE = re.compile(r"callgraph cold build (?:started|start|begin|beginning)(?:\b|:)", re.IGNORECASE)
 # No match in the input corpus sampled on 2026-09-02; retained so absence is counted rather than hidden.
 COLD_PUBLISH_RE = re.compile(r"callgraph cold build .*?(?:published|publish|ready|completed|finished)(?:\b|:)", re.IGNORECASE)
-# Exact sample: 2026-09-02T18:14:56Z [aft] [ses_019de471-4fdc-762d-9286-624dfad0b5fe] perf callgraph_store bounded cold_build: files=186 nodes=2897 refs=40671 edges=21460 committed_extracted_bytes=3523048 ms=230300
+# Exact sample: 2026-09-02T18:14:56Z [aft] [ses_9924a47a-71d9-bd7f-0578-33f9c3ed9926] perf callgraph_store bounded cold_build: files=186 nodes=2897 refs=40671 edges=21460 committed_extracted_bytes=3523048 ms=230300
 COLD_REPORTED_DURATION_RE = re.compile(
     r"perf callgraph_store bounded cold_build: files=(?P<files>\d+) nodes=(?P<nodes>\d+) refs=(?P<refs>\d+) edges=(?P<edges>\d+) committed_extracted_bytes=(?P<bytes>\d+) ms=(?P<ms>\d+)"
 )
@@ -58,7 +58,7 @@ SEMANTIC_PHASES_RE = re.compile(r"semantic collect phases: sched=(?P<sched>\d+)m
 SEMANTIC_EMBED_RE = re.compile(r"semantic index build: embedding backend unavailable .*?; retrying in (?P<seconds>\d+)s")
 # Exact sample: 2026-09-02T04:23:54Z [aft] [ses___default__] search index cold streaming build: 772 files, 99711 trigrams, 267 ms (pool=8)
 SEARCH_BUILD_RE = re.compile(r"search index cold streaming build: (?P<files>\d+) files, (?P<trigrams>\d+) trigrams, (?P<ms>\d+) ms \(pool=(?P<pool>\d+)\)")
-# Exact sample: 2026-09-02T04:36:31Z [aft] [ses_13ae8f525ffeCnx9aTNmVDRBdR] slow tool_call name=bash_drain_completions channel=31 corr=14 total=5670ms queue=0 translate=0 exec=5670 format=0 finalize=0 egress=0 egress_enqueue=0 egress_queue=0 egress_prepare=0 egress_write=0 frame_bytes=285 writer_queue_depth=1 writer_active=false writer_queue_full=false reserve_timeouts=0 root=/Users/ufukaltinok/Work/OSS/pi-mono
+# Exact sample: 2026-09-02T04:36:31Z [aft] [ses_6c35c3504f97c96471973fe3f2] slow tool_call name=bash_drain_completions channel=31 corr=14 total=5670ms queue=0 translate=0 exec=5670 format=0 finalize=0 egress=0 egress_enqueue=0 egress_queue=0 egress_prepare=0 egress_write=0 frame_bytes=285 writer_queue_depth=1 writer_active=false writer_queue_full=false reserve_timeouts=0 root=/Users/ufukaltinok/Work/OSS/pi-mono
 # The daemon added `session=` after `name=`; older logs lack it, so it is optional.
 # New phase fields pair fractional wall milliseconds with CPU, e.g.
 # queue=300.123ms/cpu=?; also accept the older integer queue=<ms> form.
@@ -67,11 +67,11 @@ SLOW_WAITING_ON_RE = re.compile(r"\bwaiting_on=(?P<waiting_on>\S+)")
 # Causal waiting is a gate metric only for calls long enough to affect users.
 SLOW_WAITING_THRESHOLD_MS = 2_000
 INDEX_EVENT_RE = re.compile(r"\bindex_event(?P<body>(?: [a-z_]+=[^ =]+)+)")
-# Exact sample: 2026-09-02T05:06:29Z [aft] inspect-triggered cold-build request queued behind concurrency cap (2): request=inspect:/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/8f93aad09f2535d0/bg_1d190f2f615098f5:1 kind=explicit inspect Tier-2 run
+# Exact sample: 2026-09-02T05:06:29Z [aft] inspect-triggered cold-build request queued behind concurrency cap (2): request=inspect:/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/8f93aad09f2535d0/bg_1cb7a686aff97598:1 kind=explicit inspect Tier-2 run
 LIMITER_QUEUED_RE = re.compile(r"inspect-triggered cold-build request queued behind concurrency cap \(2\): request=inspect:(?P<root>.+):(?P<request>\d+) kind=explicit inspect Tier-2 run")
-# Exact sample: 2026-09-02T05:06:30Z [aft] inspect-triggered cold-build slot acquired after 832ms wait: request=inspect:/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/8f93aad09f2535d0/bg_1d190f2f615098f5:5 kind=explicit inspect Tier-2 run
+# Exact sample: 2026-09-02T05:06:30Z [aft] inspect-triggered cold-build slot acquired after 832ms wait: request=inspect:/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/8f93aad09f2535d0/bg_1cb7a686aff97598:5 kind=explicit inspect Tier-2 run
 LIMITER_ACQUIRED_RE = re.compile(r"inspect-triggered cold-build slot acquired after (?P<ms>\d+)ms wait: request=inspect:(?P<root>.+):(?P<request>\d+) kind=explicit inspect Tier-2 run")
-# Exact sample: 2026-09-02T16:21:24Z [aft] [ses_110d87916ffeDbfbAjhUgyL8Ps] tier2 refresh deferred by cold build limit: categories=["dead_code", "unused_exports", "duplicates", "cycles", "complexity"]
+# Exact sample: 2026-09-02T16:21:24Z [aft] [ses_1adfafad9716641c0cd2fe1d95] tier2 refresh deferred by cold build limit: categories=["dead_code", "unused_exports", "duplicates", "cycles", "complexity"]
 DEFERRED_RE = re.compile(r"tier2 refresh deferred by cold build limit: categories=(?P<categories>\[.*\])")
 # No match in the input corpus sampled on 2026-09-02; retained so breaker/suspension absence is counted rather than hidden.
 BREAKER_RE = re.compile(r"BuildDeathBreaker|\bSuspended\b|\bsuspension\b")
@@ -80,7 +80,9 @@ ROOT_SESSION_RE = re.compile(r"\broot=(?P<root>\S+)\s+session=(?P<session>\S+)")
 # Exact sample: 2026-09-02T04:08:47Z [aft] [ses___default__] project root set: /Users/ufukaltinok/Work/Projects/CortexKit/anthropic-auth
 PROJECT_ROOT_RE = re.compile(r"project root set: (?P<root>\S+)")
 SESSION_RE = re.compile(r"\[(?P<session>ses_[^\]]+)\]")
-TIMESTAMP_RE = re.compile(r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)")
+FLEET_HEAD_RE = re.compile(r"^\S+ (?:TRACE|DEBUG|INFO|WARN|ERROR) {1,2}aft(?:\.lsp)?: ")
+FLEET_SESSION_RE = re.compile(r"\[session=(?P<session>[^\s\]]+:[^\s\]]+)\]")
+TIMESTAMP_RE = re.compile(r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z)")
 
 PATTERN_NAMES = (
     "cold_build_decision",
@@ -227,6 +229,15 @@ def normalized_session(raw: str) -> str:
     return raw if raw.startswith("ses_") else f"ses_{raw}"
 
 
+def session_key(line: str) -> str | None:
+    # Keep issuers distinct even when two harnesses use the same session id.
+    if head := FLEET_HEAD_RE.match(line):
+        match = FLEET_SESSION_RE.match(line, head.end())
+    else:
+        match = SESSION_RE.search(line)
+    return match.group("session") if match else None
+
+
 def parse_index_event_fields(line: str) -> dict[str, str] | None:
     match = INDEX_EVENT_RE.search(line)
     if not match:
@@ -287,10 +298,7 @@ def root_from_session_line(line: str, session_roots: dict[str, str]) -> str | No
     direct = re.search(r"\broot=(\S+)", line)
     if direct:
         return clean_root(direct.group(1))
-    session = SESSION_RE.search(line)
-    if session:
-        return session_roots.get(session.group("session"))
-    return None
+    return session_roots.get(session_key(line))
 
 
 def read_paths_from_git(root: Path) -> list[str] | None:
@@ -435,13 +443,13 @@ def build_session_roots(log_files: list[Path]) -> dict[str, str]:
     for path in log_files:
         with path.open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
+                session = session_key(line)
                 match = ROOT_SESSION_RE.search(line)
                 if match:
-                    observed[normalized_session(match.group("session"))][clean_root(match.group("root"))] += 1
+                    observed[session or normalized_session(match.group("session"))][clean_root(match.group("root"))] += 1
                 project = PROJECT_ROOT_RE.search(line)
-                session = SESSION_RE.search(line)
                 if project and session:
-                    observed[session.group("session")][clean_root(project.group("root"))] += 1
+                    observed[session][clean_root(project.group("root"))] += 1
     resolved: dict[str, str] = {}
     for session, roots in observed.items():
         if len(roots) == 1:
@@ -845,6 +853,9 @@ def main() -> int:
 
 
 def self_test() -> None:
+    shared = "2026-09-03T00:00:00.123Z INFO  aft: [session=pi:fixture] semantic collect"
+    assert parse_timestamp(shared).microsecond == 123000
+    assert root_from_session_line(shared, {"pi:fixture": "/repo", "opencode:fixture": "/other"}) == "/repo"
     lines = [
         "2026-09-03T00:00:00Z [aft] index_event kind=build_started plane=search build_id=b-1-1 root=/tmp/proj key=abc",
         "2026-09-03T00:00:01Z [aft] index_event kind=build_progress plane=search build_id=b-1-1 root=/tmp/proj key=abc stage=streaming completed=1 total=1 elapsed_ms=12",

@@ -10,7 +10,7 @@
 //! these endpoints is refused, whatever method it uses. That includes a request
 //! for a CVE number, which GitHub can't take back.
 
-use super::api_rules::with_path_segments;
+use super::api_rules::{api_args, with_path_segments, Invocation};
 use super::repo_scope::valid_repository_component;
 use super::*;
 
@@ -19,20 +19,6 @@ pub(super) const VERSION: u64 = 34;
 pub(super) const LIST_GLOB: &str = "/repos/*/*/security-advisories";
 pub(super) const REPORT_GLOB: &str = "/repos/*/*/security-advisories/*";
 const HOST: &str = "github.com";
-
-/// The flags that change only what `gh` prints. The second group takes a value.
-const OUTPUT_SWITCHES: &[&str] = &[
-    "--include",
-    "-i",
-    "--paginate",
-    "--slurp",
-    "--silent",
-    "--verbose",
-];
-const OUTPUT_VALUES: &[&str] = &["--jq", "-q", "--template", "-t"];
-const FIELDS: &[&str] = &["--field", "-F", "--raw-field", "-f", "--input"];
-/// Headers that change neither the method nor the login of the request.
-const HEADERS: &[&str] = &["accept", "x-github-api-version"];
 
 /// One admitted request.
 struct Request {
@@ -47,116 +33,36 @@ impl Request {
     }
 }
 
-/// `args` from `api` on, as far as every flag in it is known.
-struct Invocation<'a> {
-    method: Option<String>,
-    endpoint: &'a str,
-    has_fields: bool,
-}
-
-impl<'a> Invocation<'a> {
-    fn parse(args: &'a [OsString]) -> Option<Self> {
-        let mut method = None;
-        let mut endpoint = None;
-        let mut has_fields = false;
-        let mut words = args[1..].iter();
-        while let Some(word) = words.next() {
-            let word = word.to_str()?;
-            if OUTPUT_SWITCHES.contains(&word) {
-                continue;
-            }
-            if !word.starts_with('-') {
-                if endpoint.replace(word).is_some() {
-                    return None;
-                }
-                continue;
-            }
-            let (flag, joined) = split_flag(word);
-            let value = match joined {
-                Some(value) => value,
-                None => words.next()?.to_str()?,
-            };
-            match flag {
-                "--method" | "-X" => {
-                    if method.replace(value.to_ascii_uppercase()).is_some() {
-                        return None;
-                    }
-                }
-                "--header" | "-H" => {
-                    let (name, _) = value.split_once(':')?;
-                    if !HEADERS.contains(&name.trim().to_ascii_lowercase().as_str()) {
-                        return None;
-                    }
-                }
-                flag if FIELDS.contains(&flag) => has_fields = true,
-                flag if OUTPUT_VALUES.contains(&flag) => {}
-                _ => return None,
-            }
+fn admitted(invocation: &Invocation) -> Option<Request> {
+    let method = match invocation.effective_method() {
+        "GET" => "GET",
+        "PATCH" => "PATCH",
+        _ => return None,
+    };
+    let (path, query) = match invocation.endpoint.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (invocation.endpoint, None),
+    };
+    // A query only filters a read. A `#` would hide the rest from GitHub.
+    if query.is_some_and(|query| method != "GET" || query.contains('#')) {
+        return None;
+    }
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let segments: Vec<_> = path.split('/').collect();
+    let (owner, name, glob) = match segments.as_slice() {
+        ["repos", owner, name, "security-advisories"] if method == "GET" => {
+            (owner, name, LIST_GLOB)
         }
-        Some(Self {
-            method,
-            endpoint: endpoint?,
-            has_fields,
-        })
-    }
-
-    /// The method `gh` sends: the named one, else POST with a body.
-    fn effective_method(&self) -> &str {
-        match &self.method {
-            Some(method) => method,
-            None if self.has_fields => "POST",
-            None => "GET",
+        ["repos", owner, name, "security-advisories", id] if is_report_id(id) => {
+            (owner, name, REPORT_GLOB)
         }
-    }
-
-    fn admitted(&self) -> Option<Request> {
-        let method = match self.effective_method() {
-            "GET" => "GET",
-            "PATCH" => "PATCH",
-            _ => return None,
-        };
-        let (path, query) = match self.endpoint.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (self.endpoint, None),
-        };
-        // A query only filters a read. A `#` would hide the rest from GitHub.
-        if query.is_some_and(|query| method != "GET" || query.contains('#')) {
-            return None;
-        }
-        let path = path.strip_prefix('/').unwrap_or(path);
-        let segments: Vec<_> = path.split('/').collect();
-        let (owner, name, glob) = match segments.as_slice() {
-            ["repos", owner, name, "security-advisories"] if method == "GET" => {
-                (owner, name, LIST_GLOB)
-            }
-            ["repos", owner, name, "security-advisories", id] if is_report_id(id) => {
-                (owner, name, REPORT_GLOB)
-            }
-            _ => return None,
-        };
-        (valid_repository_component(owner) && valid_repository_component(name)).then(|| Request {
-            repository: format!("{owner}/{name}").to_ascii_lowercase(),
-            method,
-            glob,
-        })
-    }
-}
-
-/// A flag and the value joined to it: `--method=PATCH`, `-XPATCH`, `-X=PATCH`.
-fn split_flag(word: &str) -> (&str, Option<&str>) {
-    if word.starts_with("--") {
-        return match word.split_once('=') {
-            Some((flag, value)) => (flag, Some(value)),
-            None => (word, None),
-        };
-    }
-    match word.char_indices().nth(2) {
-        Some((end, _)) => {
-            let (flag, value) = word.split_at(end);
-            (flag, Some(value.strip_prefix('=').unwrap_or(value)))
-        }
-        None => (word, None),
-    }
+        _ => return None,
+    };
+    (valid_repository_component(owner) && valid_repository_component(name)).then(|| Request {
+        repository: format!("{owner}/{name}").to_ascii_lowercase(),
+        method,
+        glob,
+    })
 }
 
 /// `GHSA-xxxx-xxxx-xxxx` in the letters and digits that GitHub uses.
@@ -198,19 +104,13 @@ fn names_reports(endpoint: &str) -> bool {
     })
 }
 
-/// `args` from the word `api` on, or `None` for another command.
-fn api_args(args: &[OsString]) -> Option<&[OsString]> {
-    let (verb, _, index) = command_head(args)?;
-    (verb == "api").then(|| &args[index..])
-}
-
 /// How a call that names security reports is judged. `None` for any other call.
 fn judge(args: &[OsString]) -> Option<Option<Request>> {
     let api = api_args(args)?;
     match Invocation::parse(api) {
         Some(invocation) if names_reports(invocation.endpoint) => {
             // A flag in front of `api` isn't part of an admitted request.
-            Some(invocation.admitted().filter(|_| api.len() == args.len()))
+            Some(admitted(&invocation).filter(|_| api.len() == args.len()))
         }
         Some(_) => None,
         // A flag that isn't known can hide which word is the endpoint.

@@ -135,7 +135,7 @@ fn glob_both(
     pattern: &str,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let listed = |snapshot: &SearchIndexSnapshot| {
-        let (mut files, _, _) = snapshot.glob_profiled(pattern, scope, false);
+        let (mut files, _, _) = snapshot.glob_profiled(pattern, scope, Some(root), false);
         let mtimes = files
             .iter()
             .filter_map(|path| {

@@ -9,7 +9,7 @@ use crate::protocol::Response;
 pub(super) fn text(error: String, foreground: bool) -> String {
     if names_no_file_handles(&error) {
         if error != NO_FILE_HANDLES {
-            crate::slog_warn!("a command didn't start for lack of file handles: {error}");
+            tracing::warn!(code = NO_FILE_HANDLES_CODE, error = %error, "a command could not start for lack of file handles");
         }
         return NO_FILE_HANDLES.to_owned();
     }
@@ -35,7 +35,7 @@ pub fn reply(request_id: &str, code: &str, error: impl Into<String>) -> Response
     let error = error.into();
     if names_no_file_handles(&error) {
         if error != NO_FILE_HANDLES {
-            crate::slog_warn!("a command didn't start for lack of file handles: {error}");
+            tracing::warn!(code = NO_FILE_HANDLES_CODE, error = %error, "a command could not start for lack of file handles");
         }
         return Response::error_with_data(
             request_id,

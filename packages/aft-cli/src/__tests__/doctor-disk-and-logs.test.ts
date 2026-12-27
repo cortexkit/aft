@@ -70,9 +70,9 @@ test("doctor counts all recent WARN and ERROR lines and redacts the newest five 
     writeFileSync(
       join(dir, "aft-41.log"),
       [
-        "2026-10-19T10:40:00.000Z [aft] WARN engine warning",
-        "2026-10-19T11:30:00.000Z [aft-lsp] WARN read /home/alice/cache",
-        "2026-10-19T11:59:00.000Z [aft] ERROR Authorization: Bearer sk-longsecret123",
+        "2026-10-19T10:40:00.000Z WARN  aft: [session=pi:fixture] engine warning",
+        "2026-10-19T11:30:00.000Z WARN  aft.lsp: read /home/alice/cache",
+        "2026-10-19T11:59:00.000Z ERROR aft: Authorization: Bearer sk-longsecret123",
       ].join("\n"),
     );
     writeFileSync(join(dir, "other.log"), "2026-10-19T12:00:00Z [aft] ERROR wrong file");
@@ -87,10 +87,10 @@ test("doctor counts all recent WARN and ERROR lines and redacts the newest five 
       "  1 × ERROR Authorization: Bearer <REDACTED_SECRET>",
       "  1 × ERROR request failed in <PROJECT>/src",
       "  1 × WARN engine warning",
-      "2026-10-19T11:59:00.000Z [aft] ERROR Authorization: Bearer <REDACTED_SECRET>",
-      "2026-10-19T11:30:00.000Z [aft-lsp] WARN read ~/cache",
+      "2026-10-19T11:59:00.000Z ERROR aft: Authorization: Bearer <REDACTED_SECRET>",
+      "2026-10-19T11:30:00.000Z WARN  aft.lsp: read ~/cache",
       "[2026-10-19T11:00:00.000Z] ERROR [aft-plugin] request failed in <PROJECT>/src",
-      "2026-10-19T10:40:00.000Z [aft] WARN engine warning",
+      "2026-10-19T10:40:00.000Z WARN  aft: [session=pi:fixture] engine warning",
       "2026-10-19T10:30:00Z [aft] WARN older engine warning",
     ]);
   } finally {

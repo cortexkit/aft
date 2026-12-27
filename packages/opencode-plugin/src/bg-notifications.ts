@@ -537,6 +537,25 @@ export function markHeldBgCompletions(sessionID: string): void {
   stateFor(sessionID).heldWorkerCompletions = true;
 }
 
+/** Park a watch match for a tool result without requesting another turn. */
+export function holdBgPatternMatch(match: PatternMatchEntry): void {
+  const state = stateFor(match.session_id);
+  state.heldWorkerCompletions = true;
+  queuePendingPatternMatch(state, match);
+}
+
+export function retireHeldBgPatternMatch(match: PatternMatchEntry): void {
+  const state = sessionBgStates.get(match.session_id);
+  if (!state?.heldWorkerCompletions) return;
+  state.pendingPatternMatches = state.pendingPatternMatches.filter(
+    (pending) =>
+      pending.task_id !== match.task_id ||
+      pending.watch_id !== match.watch_id ||
+      pending.match_offset !== match.match_offset ||
+      pending.reason !== match.reason,
+  );
+}
+
 function queuePendingPatternMatch(state: SessionBgState, entry: PatternMatchEntry): void {
   if (entry.reason === "task_exit" || entry.batch?.terminal_summary) {
     state.reminderFreshness.rememberTerminal(entry.task_id);
@@ -1733,7 +1752,10 @@ export function formatLongRunningReminder(reminders: readonly BgLongRunningRemin
         `- ${reminder.task_id} still running after ${formatDurationMs(reminder.elapsed_ms)}${formatBashRemoteTiming(reminder.remote_timing, formatDurationMs)}: ${shorten(reminder.command, 120)}`,
     )
     .join("\n");
-  return `<system-reminder>\n[BACKGROUND BASH STILL RUNNING]\n${bullets}\nUse bash_status({ taskId: "..." }) to inspect output or bash_kill({ taskId: "..." }) to terminate.\n</system-reminder>`;
+  const wait = reminders.some((reminder) => reminder.waiting_for_server)
+    ? "\nWaiting in line doesn't use up the job's time limit."
+    : "";
+  return `<system-reminder>\n[BACKGROUND BASH STILL RUNNING]\n${bullets}\nUse bash_status({ taskId: "..." }) to inspect output or bash_kill({ taskId: "..." }) to terminate.${wait}\n</system-reminder>`;
 }
 
 export function formatPatternMatchReminder(matches: readonly PatternMatchEntry[]): string {

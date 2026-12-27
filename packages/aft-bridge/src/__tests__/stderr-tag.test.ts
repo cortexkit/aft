@@ -41,6 +41,19 @@ describe("engine stderr flush severity", () => {
     });
   }
 
+  test("keeps shared log records intact and routes TRACE as DEBUG", () => {
+    const { calls, bridge } = capture();
+    const stamp = "2026-10-23T21:26:36.123Z";
+    const warn = `${stamp} WARN  aft.lsp: [session=opencode:ses_probe] message`;
+    const trace = `${stamp} TRACE aft: detail`;
+    bridge.onStderrData(`${warn}\n${trace}\n`);
+    expect(calls).toEqual([
+      ["WARN", warn],
+      ["DEBUG", trace],
+    ]);
+    expect(bridge.formatStderrTail()).toContain(warn);
+  });
+
   test("sends DEBUG to log when the host logger has no debug method", () => {
     const calls: [string, string][] = [];
     const bridge = new BinaryBridge("/unused/aft", process.cwd(), {
@@ -115,7 +128,7 @@ describe("tagStderrLine — never doubles the [aft] prefix", () => {
     // Reproduces the exact line shape that produced
     // `[aft-plugin] [aft] [aft-lsp] [aft] ...` before the fix.
     const line =
-      "[aft-lsp] [ses_313660571ffeZTsf4koSJwk50Q] failed to spawn TypeScript Language Server: server error -32603: Could not find a valid TypeScript installation";
+      "[aft-lsp] [ses_f969347bc50ee39b678c3d22d3] failed to spawn TypeScript Language Server: server error -32603: Could not find a valid TypeScript installation";
     const tagged = tagStderrLine(line);
     // Must NOT start with `[aft] [aft-lsp]` — that's the bug.
     expect(tagged.startsWith("[aft] [aft-lsp]")).toBe(false);

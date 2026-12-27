@@ -8,7 +8,7 @@ use sha2::Digest as _;
 macro_rules! fixture_path {
     ($name:literal) => {
         concat!(
-            "../../../../../src/subc/fixtures/sandbox-escape-v1.4-pretag/",
+            "../../../../../src/subc/fixtures/sandbox-escape-v1.4/",
             $name
         )
     };
@@ -172,7 +172,7 @@ fn partly_read_sample_roundtrips_and_our_readers_accept_both_booleans() {
 }
 
 #[test]
-fn v14_pretag_cases_and_development_and_always_vectors_roundtrip() {
+fn v14_cases_and_development_and_always_vectors_roundtrip() {
     let cases = sample("cases.json");
     let valid = [
         "file-worker",

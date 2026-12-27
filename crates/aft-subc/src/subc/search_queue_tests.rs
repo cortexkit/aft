@@ -110,18 +110,20 @@ fn warm_search_burst_does_not_wait_for_cold_root_heavy_permits() {
         config.project_root = Some(cold_root.as_path().to_path_buf());
         config.indexes.trigram = true;
     });
-    let mut cold_actor = ActorState::new(cold_ctx.clone());
-    for call in 0..HEAVY_PERMITS {
-        let lane = lane_for("search", &args, || Some(cold_ctx.clone()));
-        assert_eq!(lane, Lane::HeavyInit);
-        queue(&mut cold_actor, lane, format!("cold-{call}"), enqueued_at);
-    }
+    state.insert_actor(cold_root.clone(), cold_ctx.clone());
+    state
+        .update_actor_queue(&cold_root, |actor| {
+            for call in 0..HEAVY_PERMITS {
+                let lane = lane_for("search", &args, || Some(cold_ctx.clone()));
+                assert_eq!(lane, Lane::HeavyInit);
+                queue(actor, lane, format!("cold-{call}"), enqueued_at);
+            }
+        })
+        .unwrap();
     assert!(matches!(
         cold_ctx.probe_data_checkout(),
         Some(crate::data_layer::surfaces::DataCheckoutProbe::NotBound)
     ));
-    state.actor_order.push(cold_root.clone());
-    state.actors.insert(cold_root, cold_actor);
     dispatch(&mut state);
     let cold_jobs: Vec<_> = admitted.try_iter().collect();
     assert_eq!(cold_jobs.len(), HEAVY_PERMITS);
@@ -133,18 +135,15 @@ fn warm_search_burst_does_not_wait_for_cold_root_heavy_permits() {
     for index in 0..WARM_ROOTS {
         let (dir, root) = test_support::test_root("warm-search-root");
         let ctx = warm_context(&root);
-        let mut actor = ActorState::new(ctx.clone());
-        for call in 0..CALLS_PER_ROOT {
-            let lane = lane_for("search", &args, || Some(ctx.clone()));
-            queue(
-                &mut actor,
-                lane,
-                format!("warm-{index}-{call}"),
-                enqueued_at,
-            );
-        }
-        state.actor_order.push(root.clone());
-        state.actors.insert(root, actor);
+        state.insert_actor(root.clone(), ctx.clone());
+        state
+            .update_actor_queue(&root, |actor| {
+                for call in 0..CALLS_PER_ROOT {
+                    let lane = lane_for("search", &args, || Some(ctx.clone()));
+                    queue(actor, lane, format!("warm-{index}-{call}"), enqueued_at);
+                }
+            })
+            .unwrap();
         warm_dirs.push(dir);
     }
 

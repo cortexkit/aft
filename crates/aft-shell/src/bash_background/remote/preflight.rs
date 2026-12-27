@@ -15,6 +15,7 @@ pub(super) enum Request {
 }
 
 pub(super) struct RequestBuilder {
+    pub(super) task: std::sync::Arc<BgTask>,
     pub(super) root: PathBuf,
     pub(super) workdir: PathBuf,
     pub(super) command: String,
@@ -37,6 +38,7 @@ impl RequestBuilder {
             Ok(workspace) => workspace,
             Err(error) => return Request::Ready(Err(RemoteRequestError::Build(error))),
         };
+        start_staged_probe(&self.task, workspace.worktree());
         let published = if self.explicit_runon { published } else { &[] };
         if workspace.admits(published) {
             return Request::Ready(self.finish(workspace, timings, new_files));
@@ -105,6 +107,9 @@ impl PendingRequest {
             // Either checkout could have changed while the registry answered.
             let workspace = Workspace::resolve(&self.builder.root, &self.builder.workdir)
                 .and_then(|workspace| workspace.require_approval(&self.builder.workdir, &fresh));
+            if let Ok(workspace) = &workspace {
+                start_staged_probe(&self.builder.task, workspace.worktree());
+            }
             let mut new_files = Vec::new();
             let request = workspace
                 .map_err(RemoteRequestError::Build)
@@ -142,4 +147,29 @@ pub(super) fn persist(
     registry
         .persist_task_locked(task, &state.metadata, &mut db)
         .map_err(|e| e.to_string())
+}
+
+fn start_staged_probe(task: &BgTask, checkout: &std::path::Path) {
+    let checkout = checkout.to_owned();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut probe = task
+        .staged_probe
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *probe = None;
+    if std::thread::Builder::new()
+        .name("runon-staged-probe".into())
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let staged = super::snapshot_paths::staged_changes(
+                &checkout,
+                std::path::Path::new("git"),
+                deadline,
+            );
+            let _ = sender.send(staged);
+        })
+        .is_ok()
+    {
+        *probe = Some(receiver);
+    }
 }

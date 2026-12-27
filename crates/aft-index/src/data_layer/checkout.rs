@@ -94,6 +94,7 @@ mod storage_upkeep;
 pub use storage_upkeep::{StorageUpkeep, UpkeepReport, UpkeepRequest};
 mod stored_records;
 use stored_records::StoredRecords;
+mod indexing_scan;
 mod text_build;
 mod text_query;
 mod unread_graph;
@@ -264,6 +265,21 @@ impl std::fmt::Display for DataError {
 impl std::error::Error for DataError {}
 
 impl DataError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Store(_) => "store",
+            Self::NewerFormat(_) => "newer_format",
+            Self::Scan(_) => "scan",
+            Self::Resolve(_) => "resolve",
+            Self::Busy(_) => "busy",
+            Self::Damaged(_) => "damaged",
+            Self::Cancelled => "cancelled",
+            Self::DiskFull => "disk_full",
+            Self::DiskFullWaiting => "disk_full_waiting",
+            Self::Identity(_) => "identity",
+        }
+    }
+
     /// A store failure. A family-store file a newer build wrote stays typed
     /// as [`Self::NewerFormat`], whichever store error carries it, so every
     /// path that reaches the store reports the refusal by name.
@@ -1486,7 +1502,8 @@ impl Checkout {
         };
         #[cfg(feature = "test-hooks")]
         super::refresh_probe::stage("extraction");
-        let scanned = scan(&self.root, &self.layer.policy, None, &sink)
+        let scanned = self
+            .scan_index_build(&sink)
             .map_err(|error| DataError::Scan(error.to_string()))?;
         let mut collected = sink.finish()?;
         #[cfg(all(
@@ -1876,7 +1893,8 @@ impl Checkout {
             text_only: true,
             ..BuildSink::new(TextBuild::new(Arc::clone(scratch), self.family.id()))
         };
-        let scanned = scan(&self.root, &self.layer.policy, None, &sink)
+        let scanned = self
+            .scan_index_build(&sink)
             .map_err(|error| DataError::Scan(error.to_string()))?;
         let mut collected = sink.finish()?;
         for record in scanned.state.paths() {
@@ -2728,9 +2746,9 @@ impl Checkout {
             Ok(Some(state)) => state,
             Ok(None) => return Ok(None),
             Err(error) if error.is_unusable_file() => {
-                crate::slog_warn!(
-                    "data layer: {} has a published state this build cannot use; building again: {error}",
-                    self.root.display()
+                tracing::warn!(
+                    path = %self.root.display(), error = %error,
+                    "data layer will rebuild an unusable index publication"
                 );
                 return Ok(None);
             }
@@ -2761,11 +2779,10 @@ impl Checkout {
         match published {
             Ok(published) if published.membership.missing() == 0 => Ok(Some(published)),
             outcome => {
-                crate::slog_warn!(
-                    "data layer: {} needs data in segments this build cannot use ({}); building again{}",
-                    self.root.display(),
-                    unusable.join("; "),
-                    outcome.err().map(|error| format!(": {error}")).unwrap_or_default()
+                tracing::warn!(
+                    path = %self.root.display(), segment_detail = %unusable.join("; "),
+                    error = %outcome.err().map(|error| error.to_string()).unwrap_or_default(),
+                    "data layer will rebuild an index that needs unusable segments"
                 );
                 Ok(None)
             }

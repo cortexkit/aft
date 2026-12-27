@@ -14,18 +14,23 @@ Declare `secret-use-fleet/v1` in `capabilities.provides`. A vault moves to fleet
 when `aft`, and `cerebellum` where it is installed, declare it.
 
 1. A use without a permission replies `{"status": "approval_required", "request_id",
-   "expires_at_ms"}`. Keep the `request_id`. There is no `statement_b64url`: that member
-   belongs to the reply of forwarded mode, where the module files the card.
+   "expires_at_ms"}`. Keep both members of the latest reply. There is no
+   `statement_b64url`: that member belongs to the reply of forwarded mode, where the module
+   files the card.
 2. Repeat the same call, with the same parameters, about every 2 seconds. A repeat files no
    second card and names the same `request_id` for as long as the card is open.
-3. Stop at the first of these:
+3. When a repeat names another `request_id`, the earlier card is over and this call has
+   already filed the next one. Compare the time of the call with the last `expires_at_ms`
+   that you got for the earlier card:
+   - Before that end: go on and wait for the new card, which the person sees. For example,
+     two commands of one chat waited for the same card, the person said "once", and the other
+     command used that permission up.
+   - At or after that end: the request ran out. Stop, and say so.
+4. Stop also at the first of these:
    - `released` (or `signed` for `secret.ssh_sign`): the person said yes, and this is the
      answer to the use.
    - `pending_limit` with `reason: "declined"`: the person said no. The vault files no card
      for this Fonso and secret for 60 seconds.
-   - another `request_id`: the earlier card is over without a yes, and this call has already
-     filed the next one. Don't wait for the new card as if it were the old one; say that
-     the request ran out.
 
 `expires_at_ms` is when the open card ends. While an answer is being checked it can move to
 a later time, because a signed answer may arrive later than the card's own end. The

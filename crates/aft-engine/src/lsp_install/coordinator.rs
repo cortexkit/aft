@@ -70,7 +70,7 @@ pub(super) async fn run(
                 match found.expect("pending relevance walk") {
                     Ok((path, discovery)) => coordinator.discovered(path, discovery),
                     Err(error) => {
-                        log::warn!("[lsp] relevance walk failed: {error}");
+                        log::warn!("LSP relevance walk failed: {error}");
                         break;
                     }
                 }
@@ -79,7 +79,7 @@ pub(super) async fn run(
                 match event.expect("pending installer task") {
                     Ok(event) => coordinator.complete(event),
                     Err(error) => {
-                        log::warn!("[lsp] installer task failed: {error}");
+                        log::warn!("LSP installer task failed: {error}");
                         break;
                     }
                 }
@@ -510,7 +510,7 @@ impl Coordinator {
         if let Some(path_program) = path_program {
             if self.on_path.insert(spec.id, path_program).is_none() {
                 log::info!(
-                    "[lsp] {} on PATH is used; AFT doesn't download its own",
+                    "LSP {} on PATH is used; AFT doesn't download its own",
                     spec.binary
                 );
             }
@@ -530,7 +530,7 @@ impl Coordinator {
                 None
             }
             Err(error) => {
-                log::warn!("[lsp] {}: cache validation failed: {error}", spec.id);
+                log::warn!("LSP {}: cache validation failed: {error}", spec.id);
                 None
             }
         };
@@ -813,7 +813,7 @@ impl Coordinator {
                 });
             }
             Err(error) => {
-                log::warn!("[lsp] could not claim install pass: {error}");
+                log::warn!("LSP installer: could not claim install pass: {error}");
                 let at = now + TimeDelta::from_std(self.window).expect("bounded lease window");
                 self.lease_retry = Some(LeaseRetry { at, roots });
             }

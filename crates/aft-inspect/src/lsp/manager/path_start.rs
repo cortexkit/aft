@@ -183,9 +183,12 @@ impl PreparedSpawn {
             return first;
         };
         match failure {
-            SpawnFailure::NotStarted { exit_log_line, .. } => slog_info!("{exit_log_line}"),
+            SpawnFailure::NotStarted { exit_log_line, .. } => {
+                tracing::info!(error = %exit_log_line,
+                "language server on PATH could not start; trying the fallback")
+            }
             SpawnFailure::Initialize { report, .. } => {
-                slog_info!("{}", report.log_line("initialize failed"))
+                report.log_exit("initialize_failed", "initialize failed");
             }
         }
         // Keep the reservation but give the fallback its own reader identity.

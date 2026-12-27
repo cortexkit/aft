@@ -516,9 +516,9 @@ impl CacheValidator {
                 verdict,
             );
             if let Err(error) = certified.write(&install_dir) {
-                log::warn!(
-                    "[lsp] could not rewrite installed metadata in {}: {error}",
-                    install_dir.display()
+                tracing::warn!(
+                    path = %install_dir.display(), code = ?error.kind(), error = %error,
+                    "LSP installer could not rewrite the installed server metadata"
                 );
             }
         }
@@ -638,7 +638,10 @@ async fn smoke_github_binary_with_timeout(
     let mut child = match spawn {
         Ok(child) => child,
         Err(error) => {
-            log::warn!("[lsp] could not smoke-check {}: {error}", binary.display());
+            tracing::warn!(
+                path = %binary.display(), code = ?error.kind(), error = %error,
+                "LSP installer could not launch the server for a smoke check"
+            );
             return Ok(None);
         }
     };
@@ -666,9 +669,9 @@ async fn smoke_github_binary_with_timeout(
             status = child.wait() => return Ok(status?.success().then_some(SmokeVerdict::Passed)),
         }
         if output_size > SMOKE_OUTPUT_LIMIT {
-            log::warn!(
-                "[lsp] runtime smoke at {} exceeded 64 KiB output limit",
-                binary.display()
+            tracing::warn!(
+                path = %binary.display(), limit_bytes = SMOKE_OUTPUT_LIMIT, output_bytes = output_size,
+                "LSP runtime smoke check exceeded its output limit"
             );
             return Ok(None);
         }

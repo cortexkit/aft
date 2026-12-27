@@ -757,7 +757,7 @@ impl Attempts {
 fn log_attempts_failure(what: &str, error: &io::Error) {
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| {
-        log::warn!("callgraph build resume: could not {what} the attempts record: {error}");
+        tracing::warn!(operation = %what, error = %error, "callgraph build could not update its resume record");
     });
 }
 

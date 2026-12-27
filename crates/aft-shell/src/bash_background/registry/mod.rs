@@ -429,7 +429,7 @@ fn close_pty_master_off_thread(master: Option<Box<dyn portable_pty::MasterPty + 
         .name("aft-pty-close".to_owned())
         .spawn(move || drop(master));
     if let Err(error) = spawned {
-        crate::slog_warn!("[pty-close] could not close the pseudoconsole off-thread: {error}");
+        crate::slog_warn!("pty-close: could not close the pseudoconsole off-thread: {error}");
     }
 }
 

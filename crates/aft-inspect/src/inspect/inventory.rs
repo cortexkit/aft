@@ -444,6 +444,7 @@ impl InspectInventory {
                 .view()
                 .and_then(|view| Self::from_checkout(root, &view));
         }
+        let _waiting = reader.demand_index_build();
         loop {
             if cancelled() || Instant::now() >= deadline {
                 return None;

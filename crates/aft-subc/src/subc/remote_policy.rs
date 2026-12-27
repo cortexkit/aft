@@ -556,7 +556,7 @@ fn catalog_inner(
         Some(value) if value.get("enabled") == Some(&Value::Bool(true)) => "enabled",
         Some(_) => "disabled",
     };
-    crate::log_ctx::with_session(Some(identity.session.clone()), || {
+    crate::log_ctx::with_issuer(identity.session.clone(), &identity.harness, || {
         crate::slog_info!(
             "catalog runon: session={:?} preset={} remote_exec_param={} key={} bind={} remote_exec={} project_off={} bash_in_catalog={} offered={} first_failed={}",
             identity.session,

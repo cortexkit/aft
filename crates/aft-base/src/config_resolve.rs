@@ -709,7 +709,7 @@ pub struct RawBashFeatures {
     )]
     pub worker_wait_max_ms: Option<u64>,
     #[schemars(
-        description = "Choose Give way to your apps if builds, tests and other commands of your Fonsos slow your own apps down. Those then stay quick, but large builds take longer, on a Mac several times as long."
+        description = "Choose Give way to your apps if builds, tests and other commands of your Fonsos, or the indexing of a new project, slow your own apps down. Those then stay quick, but large builds and the first index take longer, on a Mac several times as long."
     )]
     pub priority: Option<crate::config::CommandPriority>,
     #[schemars(

@@ -71,7 +71,7 @@ mod tests {
                 epoch: 1,
                 canonical_cache_root: dir.path().into(),
                 storage_root: dir.path().into(),
-                session_id: "session".into(),
+                session: crate::log_ctx::SessionContext::new("session".into(), None),
                 committed_at: Instant::now(),
                 dispatched_at: None,
             });
@@ -101,7 +101,7 @@ pub(crate) struct DatabaseOpenRequest {
     pub(crate) epoch: u64,
     pub(crate) canonical_cache_root: PathBuf,
     pub(crate) storage_root: PathBuf,
-    pub(crate) session_id: String,
+    pub(crate) session: crate::log_ctx::SessionContext,
     /// When the configure committed and marked persistence as initializing.
     pub(crate) committed_at: Instant,
     /// When the bind acknowledgement was sent and the open was handed to the
@@ -209,12 +209,14 @@ pub fn dispatch(ctx: &Arc<AppContext>) {
     match lane_sender() {
         Some(sender) => {
             if sender.send(Arc::downgrade(ctx)).is_err() {
-                log::warn!(
+                tracing::warn!(
+                    reason = "worker_closed",
                     "database-open thread is gone; the configure tail will open aft.db instead"
                 );
             }
         }
-        None => log::warn!(
+        None => tracing::warn!(
+            reason = "worker_unavailable",
             "database-open thread could not start; the configure tail will open aft.db instead"
         ),
     }
@@ -250,7 +252,7 @@ pub fn run_staged_open(ctx: &AppContext, runner: DatabaseOpenRunner, wait_for_in
         let started_at = Instant::now();
         #[cfg(feature = "test-support")]
         let recorded = record_open_started_for_test(&request, runner, started_at);
-        crate::log_ctx::with_session(Some(request.session_id.clone()), || {
+        crate::log_ctx::with_context(Some(request.session.clone()), || {
             let open = crate::runtime_drain::configure::command_hooks()
                 .and_then(|hooks| hooks.database_open);
             let report = match open {
@@ -329,7 +331,8 @@ fn lane_sender() -> Option<&'static crossbeam_channel::Sender<Weak<AppContext>>>
                         run_staged_open(&ctx, DatabaseOpenRunner::Lane, false);
                     }));
                     if result.is_err() {
-                        log::error!(
+                        tracing::error!(
+                            reason = "worker_panicked",
                             "aft.db open panicked on the database-open thread; tools for this root \
                              stay refused until the next bind"
                         );
@@ -397,13 +400,29 @@ fn log_database_ready(
     let root = request.canonical_cache_root.display();
     match &report.outcome {
         DatabaseOpenOutcome::Ready if total >= TOOL_WAIT_BUDGET => {
-            crate::slog_warn!("aft.db ready for {root}: {detail}; delay: {reason}")
+            tracing::warn!(
+                path = %root, elapsed_ms = millis(total), bind_reply_ms = millis(phases.bind_reply),
+                queued_ms = millis(phases.queued), floor_check_ms = millis(report.floor_check), open_ms = millis(report.open),
+                handle, runner = runner.label(), floor_detail, delay_detail = reason,
+                "aft.db open took longer than a tool can wait"
+            )
         }
         DatabaseOpenOutcome::Ready => {
             crate::slog_info!("aft.db ready for {root}: {detail}; delay: {reason}")
         }
         DatabaseOpenOutcome::Refused(error) | DatabaseOpenOutcome::Failed(error) => {
-            crate::slog_warn!("aft.db not ready for {root}: {error}; {detail}; delay: {reason}")
+            let code = if matches!(report.outcome, DatabaseOpenOutcome::Refused(_)) {
+                "open_refused"
+            } else {
+                "open_failed"
+            };
+            tracing::warn!(
+                path = %root, code, error = %error, elapsed_ms = millis(total),
+                bind_reply_ms = millis(phases.bind_reply), queued_ms = millis(phases.queued),
+                floor_check_ms = millis(report.floor_check), open_ms = millis(report.open),
+                handle, runner = runner.label(), floor_detail, delay_detail = reason,
+                "aft.db is not ready after a route bind"
+            )
         }
         DatabaseOpenOutcome::Superseded => {
             crate::slog_info!("aft.db open for {root} superseded by a newer configure; {detail}")

@@ -282,10 +282,10 @@ impl BgTaskRegistry {
                 }
                 let launcher_output = captures.rewind();
                 if !exited {
-                    crate::slog_warn!("task scope creation failed before payload release: {error}; launcher output: {launcher_output:?}");
+                    tracing::warn!(error = %error, launcher_output = ?launcher_output, "task scope creation failed before payload release");
                     return Err(error);
                 }
-                crate::slog_warn!("task scope creation failed before payload release; spawning without a scope: {error}; launcher output: {launcher_output:?}");
+                tracing::warn!(error = %error, launcher_output = ?launcher_output, "task scope creation failed before payload release; spawning without a scope");
                 Ok(true)
             }
         }
@@ -333,10 +333,10 @@ impl BgTaskRegistry {
                 let _ = scope.stop();
                 let launcher_output = launcher_output();
                 if !exited {
-                    crate::slog_warn!("task scope creation failed before PTY payload release: {error}; launcher output: {launcher_output:?}");
+                    tracing::warn!(error = %error, launcher_output = ?launcher_output, "task scope creation failed before PTY payload release");
                     return Err(error);
                 }
-                crate::slog_warn!("task scope creation failed before PTY payload release; spawning without a scope: {error}; launcher output: {launcher_output:?}");
+                tracing::warn!(error = %error, launcher_output = ?launcher_output, "task scope creation failed before PTY payload release; spawning without a scope");
                 Err(super::super::pty_process::PTY_SCOPE_RETRY.into())
             }
         }

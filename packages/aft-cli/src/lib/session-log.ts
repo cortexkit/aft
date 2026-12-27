@@ -1,4 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { engineLogLine } from "./engine-log-line.js";
 import { isErrorLogLine } from "./issue-body.js";
 import type { RecentSession } from "./sessions.js";
 
@@ -28,21 +29,34 @@ export function readLogHistory(
   files: string[],
   session: RecentSession | null,
   maxBytes = MAX_SCAN_BYTES,
+  issuer?: string,
 ): SessionLogResult {
   const lines: string[] = [];
   const errors: string[] = [];
   const bareId = session?.id.replace(/^ses_/, "");
   const selectedTags = [`[ses_${bareId}]`, `[${bareId}]`];
   const tagPattern = /\[ses_[^\]\s]+\]|\[[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\]/;
+  // The shared renderer escapes backslashes in a sentence. Match the root in
+  // either spelling without decoding line breaks in the exported log text.
+  const escapedRoot = session?.projectRoot?.replaceAll("\\", "\\\\");
 
   const accept = (line: string) => {
     if (!line) return;
-    const tag = tagPattern.exec(line)?.[0];
-    if (session && tag && !selectedTags.includes(tag)) return;
-    if (session && !tag) {
-      const stamp =
-        /^\[([^\]]+)\]/.exec(line)?.[1] ??
-        /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z) \[aft(?:-lsp)?\] /.exec(line)?.[1];
+    const engine = engineLogLine(line);
+    const tag = engine?.fleet ? undefined : tagPattern.exec(line)?.[0];
+    const bound = engine?.session;
+    if (session && bound) {
+      if (
+        issuer !== undefined
+          ? bound !== `${issuer}:${session.id}`
+          : !bound.endsWith(`:${session.id}`)
+      ) {
+        return;
+      }
+    } else if (session && tag) {
+      if (!selectedTags.includes(tag)) return;
+    } else if (session) {
+      const stamp = engine?.stamp ?? /^\[([^\]]+)\]/.exec(line)?.[1];
       const time = stamp ? Date.parse(stamp) : NaN;
       const inWindow =
         Number.isFinite(time) &&
@@ -51,13 +65,18 @@ export function readLogHistory(
       if (session.projectRoot) {
         // When timestamps are available, a root mention outside the session's lifetime is not enough.
         if (Number.isFinite(time) && session.startedAt !== undefined && !inWindow) return;
-        if (!line.includes(session.projectRoot) && (!inWindow || PROJECT_PATH.test(line))) return;
+        const mentionsRoot =
+          line.includes(session.projectRoot) ||
+          (engine?.fleet && escapedRoot && line.includes(escapedRoot));
+        if (!mentionsRoot && (!inWindow || PROJECT_PATH.test(line))) return;
       } else if (!inWindow) {
         return;
       }
     }
     if (lines.length < 200) lines.push(line);
-    if (errors.length < 20 && isErrorLogLine(line)) errors.push(line);
+    if (errors.length < 20 && (engine?.level === "ERROR" || isErrorLogLine(line))) {
+      errors.push(line);
+    }
   };
 
   const { boundHit } = scanLogLines(

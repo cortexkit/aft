@@ -1142,6 +1142,7 @@ pub fn note_route_closed(route: RouteChannel) {
 pub struct LiveCoverable {
     key: AskKey,
     session: String,
+    harness: String,
     grant_scope: crate::db::access_grants::ScopeKey,
     operation: AccessOperation,
     path: PathBuf,
@@ -1212,6 +1213,7 @@ fn track_live_coverable(call: &HeldCall, prep: &Prepared) -> LiveCoverGuard {
         .or_insert_with(|| LiveCoverable {
             key: prep.key.clone(),
             session: call.identity.session.clone(),
+            harness: call.identity.harness.clone(),
             grant_scope: access_grants::policy_scope_key(&call.identity),
             operation: grant.operation,
             path: grant.path.clone(),
@@ -1229,6 +1231,7 @@ fn track_live_coverable(call: &HeldCall, prep: &Prepared) -> LiveCoverGuard {
 /// line, so no raw path leaves the daemon in logs.
 pub fn log_covered_withdrawn(
     session: &str,
+    harness: &str,
     withdrawn: &str,
     covering_ask: &str,
     grant: &AccessGrant,
@@ -1242,7 +1245,7 @@ pub fn log_covered_withdrawn(
         GrantKind::File => "file",
         GrantKind::Subtree => "subtree",
     };
-    crate::log_ctx::with_session(Some(session.to_owned()), || {
+    crate::log_ctx::with_issuer(session.to_owned(), harness, || {
         crate::slog_info!("consent covering grant withdrew covered ask ask={withdrawn} covered_by={covering_ask} kind={kind} path_hash={path_hash:.12}");
     });
 }
@@ -1338,6 +1341,7 @@ async fn withdraw_covered_ask(covered: &LiveCoverable, covering: &CoveringGrant)
             Ok(Settlement::Refused(code)) if code == "access_withdrawn" => {
                 log_covered_withdrawn(
                     &covered.session,
+                    &covered.harness,
                     elicitation,
                     &covering.elicitation,
                     &covering.grant,
@@ -1462,6 +1466,7 @@ async fn try_apply_covering_grant(
     });
     log_consent(
         &call.identity.session,
+        &call.identity.harness,
         ConsentEvent::CoveredByGrant,
         elicitation,
         &prep.grant,
@@ -1721,9 +1726,13 @@ impl SettlementGroup {
                 reply.text,
             )),
             _ => {
-                crate::log_ctx::with_session(Some(call.identity.session.clone()), || {
-                    crate::slog_warn!("consent settled result wait ended without completion");
-                });
+                crate::log_ctx::with_issuer(
+                    call.identity.session.clone(),
+                    &call.identity.harness,
+                    || {
+                        crate::slog_warn!("consent settled result wait ended without completion");
+                    },
+                );
                 Some((retry_answer(call, grant), None))
             }
         }
@@ -2586,7 +2595,13 @@ pub enum ConsentEvent<'a> {
     CoveredByGrant,
 }
 
-pub fn log_consent(session: &str, event: ConsentEvent<'_>, ask: &str, grant: &Permission) {
+pub fn log_consent(
+    session: &str,
+    harness: &str,
+    event: ConsentEvent<'_>,
+    ask: &str,
+    grant: &Permission,
+) {
     if !crate::logging::slog_info_enabled(module_path!()) {
         return;
     }
@@ -2605,7 +2620,7 @@ pub fn log_consent(session: &str, event: ConsentEvent<'_>, ask: &str, grant: &Pe
     };
     // Attribute only this emission; consent work may run on async or blocking
     // workers whose thread-local logging context belongs to an earlier call.
-    crate::log_ctx::with_session(Some(session.to_owned()), || match event {
+    crate::log_ctx::with_issuer(session.to_owned(), harness, || match event {
         ConsentEvent::Filed { tool, epoch } => {
             crate::slog_info!("consent ask filed ask={ask} tool={tool} kind={kind} scope_epoch={epoch} path_hash={path_hash:.12}");
         }
@@ -2935,6 +2950,7 @@ async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
                     if let Ok(settled) = decode_record(&record) {
                         log_consent(
                             &call.identity.session,
+                            &call.identity.harness,
                             ConsentEvent::Settled(&settled),
                             &id,
                             &prep.grant,
@@ -3162,6 +3178,7 @@ pub async fn hold(
     };
     log_consent(
         &call.identity.session,
+        &call.identity.harness,
         ConsentEvent::Filed {
             tool: &call.tool,
             epoch: prep.key.scope.epoch,
@@ -3247,6 +3264,7 @@ pub async fn hold(
                             }
                             log_consent(
                                 &receipt_call.identity.session,
+                                &receipt_call.identity.harness,
                                 ConsentEvent::Settled(&decoded.0),
                                 &ask_id,
                                 &receipt_prep.grant,
@@ -3311,7 +3329,7 @@ pub async fn hold(
                                     continue;
                                 }
                                 retry_after_deadline.store(true, Ordering::SeqCst);
-                                crate::log_ctx::with_session(Some(call.identity.session.clone()), || {
+                                crate::log_ctx::with_issuer(call.identity.session.clone(), &call.identity.harness, || {
                                     crate::slog_warn!("consent settled application exceeded local wait bound ask={elicitation}");
                                 });
                                 return Hold::Answer(retry_answer(call, &prep.grant));
@@ -3747,6 +3765,7 @@ pub fn apply_allow(
     if let (Ok(Applied::Run(_)), Some(card)) = (&result, granted_card) {
         log_consent(
             &identity.session,
+            &identity.harness,
             ConsentEvent::Granted {
                 epoch: key.scope.epoch,
             },
@@ -3960,6 +3979,7 @@ async fn save_scope_answer(
 ) -> Option<String> {
     log_consent(
         &identity.session,
+        &identity.harness,
         ConsentEvent::Settled(&Settlement::Allow {
             scope: true,
             by_user,

@@ -15,11 +15,11 @@ Baseline: the AFT 0.58.2 binary built from `13dd9cb71`, compared with the final 
 | typeorm | typescript | dead_code | scored | 75 | 1 | 0 (+4) | 0.05 | 0.00 | 8 | 75 | 0 |
 | typeorm | typescript | todos | scored | 10 | 10 | 10 (+0) | 1.00 | 1.00 | 0 | 0 | 10 |
 
-- outline raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_3d31a16af35b713d5e481bcb/.inspect-truth-ts-liveness/corpus/_results/outline/13dd9cb71` (corpus `d410db1b24594d71b766212282804d79ca18e5c1`).
+- outline raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_08137896_9c23a158ffce415a1a584f1c/.inspect-truth-ts-liveness/corpus/_results/outline/13dd9cb71` (corpus `d410db1b24594d71b766212282804d79ca18e5c1`).
 - outline baseline_aft_truncated_scopes (excluded from comparison): []
 - outline judgments_unapplied: {"harness.json": 0, "ts-liveness.json": 0, "dead-code-scanner.json": 0}
 
-- typeorm raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_3d31a16af35b713d5e481bcb/.inspect-truth-ts-liveness/corpus/_results/typeorm/13dd9cb71` (corpus `17e858da8d2becab1ca47826f670a4660da70142`).
+- typeorm raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_08137896_9c23a158ffce415a1a584f1c/.inspect-truth-ts-liveness/corpus/_results/typeorm/13dd9cb71` (corpus `17e858da8d2becab1ca47826f670a4660da70142`).
 - typeorm baseline_aft_truncated_scopes (excluded from comparison): [{"category": "unused_exports", "path": "packages/typeorm/src/driver/mongodb/typings.ts", "count": 134, "returned": 100}]
 - typeorm judgments_unapplied: {"harness.json": 0, "ts-liveness.json": 0, "dead-code-scanner.json": 0}
 
@@ -39,15 +39,15 @@ Baseline: the AFT 0.58.2 binary built from `13dd9cb71`, compared with the final 
 | aft | typescript | dead_code | unknown | n/a | 38 | n/a (+n/a) | n/a | n/a | 0 | 0 | 0 |
 | aft | typescript | todos | scored | 0 | 0 | 0 (+0) | n/a | n/a | 0 | 0 | 0 |
 
-- outline raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_3d31a16af35b713d5e481bcb/.inspect-truth-ts-liveness/corpus/_results/outline/9f382ddf1` (corpus `d410db1b24594d71b766212282804d79ca18e5c1`).
+- outline raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_08137896_9c23a158ffce415a1a584f1c/.inspect-truth-ts-liveness/corpus/_results/outline/9f382ddf1` (corpus `d410db1b24594d71b766212282804d79ca18e5c1`).
 - outline baseline_aft_truncated_scopes (excluded from comparison): []
 - outline judgments_unapplied: {"harness.json": 0, "ts-liveness.json": 15, "dead-code-scanner.json": 0}
 
-- typeorm raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_3d31a16af35b713d5e481bcb/.inspect-truth-ts-liveness/corpus/_results/typeorm/9f382ddf1` (corpus `17e858da8d2becab1ca47826f670a4660da70142`).
+- typeorm raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_08137896_9c23a158ffce415a1a584f1c/.inspect-truth-ts-liveness/corpus/_results/typeorm/9f382ddf1` (corpus `17e858da8d2becab1ca47826f670a4660da70142`).
 - typeorm baseline_aft_truncated_scopes (excluded from comparison): [{"category": "unused_exports", "path": "packages/typeorm/src/driver/mongodb/typings.ts", "count": 134, "returned": 100}]
 - typeorm judgments_unapplied: {"harness.json": 0, "ts-liveness.json": 193, "dead-code-scanner.json": 0}
 
-- aft raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_3d31a16af35b713d5e481bcb/.inspect-truth-ts-liveness/corpus/_results/aft/9f382ddf1` (corpus `9f382ddf14a4a9c8f1a8a094caf01c9ad78884f6`).
+- aft raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_08137896_9c23a158ffce415a1a584f1c/.inspect-truth-ts-liveness/corpus/_results/aft/9f382ddf1` (corpus `9f382ddf14a4a9c8f1a8a094caf01c9ad78884f6`).
 - aft baseline_aft_truncated_scopes (excluded from comparison): []
 - aft judgments_unapplied: {"harness.json": 0, "ts-liveness.json": 0, "dead-code-scanner.json": 0}
 - aft/rust/dead_code unknown: {"unavailable": true, "complete": false, "gaps": [{"kind": "analysis_incomplete", "reason": "last attempt failed: tier2 reuse worker exited without publishing a result (attempt 8, first at 1791569040); progress: checking cache for 3506 source files; estimate unavailable (no completed build in this session)"}], "building": {"state": "queued_behind_cold_builds", "started_at": 1791569052, "elapsed_ms": 0, "progress": "checking cache for 3506 source files", "estimated_remaining_ms": null, "estimate_basis": "last completed build in this session; unavailable on cold start"}}

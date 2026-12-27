@@ -112,11 +112,16 @@ function rig() {
       options.signal ? { signal: options.signal } : undefined,
     ).then((result) => String(result.content));
   /** A background shell call that starts `taskId` when `release` opens. */
-  const background = (command: string, taskId: string, release?: Promise<void>) => {
+  const background = (
+    command: string,
+    taskId: string,
+    release?: Promise<void>,
+    keepsRunning = false,
+  ) => {
     shells.set(command, async () => {
       await release;
       known.set(taskId, "running");
-      setTimeout(() => known.set(taskId, "completed"), 20);
+      if (!keepsRunning) setTimeout(() => known.set(taskId, "completed"), 20);
       return { success: true, status: "running", task_id: taskId, output: `started ${taskId}` };
     });
     return () => call("bash", { command, background: true, description: "Run it" });
@@ -261,15 +266,12 @@ describe("a watch in the message that starts its task", () => {
   test("a user message during the wait for the shell call still ends the watch", async () => {
     const f = rig();
     const release = gate();
-    const shell = f.background("make", REAL, release.opened)();
+    const shell = f.background("make", REAL, release.opened, true)();
     const watch = f.call("bash_watch", { taskId: "placeholder", timeoutMs: 20_000 });
     await Bun.sleep(60);
     signalSyncWatchAbort("ses_same");
     release.open();
     await shell;
-    f.known.set(REAL, "running");
-    // The stub would complete the task after 20 ms; keep it running past that.
-    setTimeout(() => f.known.set(REAL, "running"), 21);
     expect(await watch).toContain("was interrupted because you sent a message");
   });
 

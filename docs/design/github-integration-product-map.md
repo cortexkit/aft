@@ -1,6 +1,6 @@
 # GitHub Integration Product Map — v8 (final: room-settled, probe-executed, verdict-closed)
 
-Room rm_toolu_01Wz1a8EKNJAF98Pys3G8sDC, 2026-08-27: five questions settled in
+Room rm_toolu_aa512ca2c7099e313c81b812, 2026-08-27: five questions settled in
 round one (seq 10-12), three structural additions in round two (seq 16-18),
 PLEX deliverables + CKCRED's third status specimen folded (seq 20-21).
 

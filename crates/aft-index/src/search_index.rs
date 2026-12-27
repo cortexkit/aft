@@ -1802,7 +1802,8 @@ impl SearchIndexSnapshot {
         let deadline = make_deadline();
         let io_budget = crate::bounded_io::capture();
         let alloc_label = crate::alloc_trace::carry();
-        let floor_disclosure = aft_db::read_fence::capture();
+        let floor_disclosure = aft_db::read_fence::capture()
+            .for_indexed_floor_filter_root(&self.project_root, filters);
         let judged = aft_db::read_fence::judged_call();
         let verification_claims = AtomicUsize::new(0);
         let claim_verification = || {
@@ -2198,7 +2199,8 @@ impl SearchIndexSnapshot {
     }
 
     pub fn glob(&self, pattern: &str, search_root: &Path) -> Vec<PathBuf> {
-        self.glob_profiled(pattern, search_root, true).0
+        self.glob_profiled(pattern, search_root, Some(&self.project_root), true)
+            .0
     }
 
     #[doc(hidden)]
@@ -2206,9 +2208,10 @@ impl SearchIndexSnapshot {
         &self,
         pattern: &str,
         search_root: &Path,
+        secondary_root: Option<&Path>,
         sort_by_mtime: bool,
     ) -> (Vec<PathBuf>, bool, usize) {
-        let Some(matcher) = IndexedGlobMatcher::new(pattern, search_root) else {
+        let Some(matcher) = IndexedGlobMatcher::new(pattern, search_root, secondary_root) else {
             return (Vec::new(), false, 0);
         };
         let entries_visited = self.files.len();
@@ -3059,7 +3062,7 @@ pub fn read_request_corpus_file(
     let Some(files) = files else {
         #[cfg(any(test, feature = "test-support"))]
         crate::search_state::request_files::record_disk_read(path);
-        return match read_search_corpus_file(path, max_file_size) {
+        return match read_admitted_corpus_file(path, max_file_size, true) {
             SearchCorpusEligibility::Eligible(file) => RequestCorpusFile::Eligible {
                 generated: file.generated,
                 file: Arc::new(RequestFile::unshared(file.bytes, None)),
@@ -3072,6 +3075,10 @@ pub fn read_request_corpus_file(
     let fetched = match files.kept(path) {
         Some(file) => Fetched { file, fresh: false },
         None => {
+            #[cfg(any(test, feature = "test-support"))]
+            crate::bounded_io::content_calls::record(
+                crate::bounded_io::content_calls::Call::PathStat,
+            );
             let metadata = match fs::metadata(path) {
                 Ok(metadata) if metadata.is_file() => metadata,
                 _ => return RequestCorpusFile::Skipped,
@@ -3082,8 +3089,8 @@ pub fn read_request_corpus_file(
             let read = files.read(path, |path| {
                 #[cfg(any(test, feature = "test-support"))]
                 crate::search_test_counts::record_file_read_path(path);
-                let file = crate::project_content::open(path)?;
-                let stat = FileStat::of(&file.metadata()?);
+                let (file, metadata) = crate::project_content::open_with_metadata(path)?;
+                let stat = FileStat::of(&metadata);
                 if stat.size > max_file_size {
                     return Err(std::io::Error::other(CutAtSizeBound));
                 }
@@ -3154,6 +3161,16 @@ fn read_search_corpus_file_inner(
     if crate::project_content::is_excluded(path) {
         return SearchCorpusEligibility::Skipped;
     }
+    read_admitted_corpus_file(path, max_file_size, classify_generated)
+}
+
+fn read_admitted_corpus_file(
+    path: &Path,
+    max_file_size: u64,
+    classify_generated: bool,
+) -> SearchCorpusEligibility {
+    #[cfg(any(test, feature = "test-support"))]
+    crate::bounded_io::content_calls::record(crate::bounded_io::content_calls::Call::PathStat);
     let metadata = match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => search_file_metadata(&metadata),
         _ => return SearchCorpusEligibility::Skipped,
@@ -3187,8 +3204,8 @@ fn read_search_corpus_file_with_metadata(
     let mut bytes = Vec::new();
     #[cfg(any(test, feature = "test-support"))]
     audit_record(|work| work.corpus_opens += 1);
-    let read = crate::project_content::open(path).and_then(|file| {
-        let size = file.metadata()?.len();
+    let read = crate::project_content::open_with_metadata(path).and_then(|(file, metadata)| {
+        let size = metadata.len();
         if size > max_file_size {
             return Err(std::io::Error::other(CutAtSizeBound));
         }
@@ -3213,13 +3230,19 @@ fn read_search_corpus_file_with_metadata(
         return SearchCorpusEligibility::Unindexed(metadata);
     }
 
-    #[cfg(test)]
-    if classify_generated {
-        audit_record(|work| work.corpus_opens += 1);
-    }
+    let generated = classify_generated
+        && if path.is_absolute() {
+            crate::file_kind::relative_shape_is_generated(path, path)
+                || crate::file_kind::head_has_generated_marker(&bytes)
+        } else {
+            // The relative-path reader resolves its header against its supplied root.
+            #[cfg(test)]
+            audit_record(|work| work.corpus_opens += 1);
+            crate::file_kind::generated::is_generated_file(path, path)
+        };
     SearchCorpusEligibility::Eligible(SearchCorpusFile {
         metadata,
-        generated: classify_generated && crate::file_kind::generated::is_generated_file(path, path),
+        generated,
         bytes,
     })
 }
@@ -3817,6 +3840,96 @@ fn open_grep_file_after_open(
 #[cfg(test)]
 mod grep_binary_prefix_tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn ordinary_candidates_have_a_per_file_open_and_stat_budget() {
+        use crate::bounded_io::content_calls;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let _work = aft_base::call_places::project_work(&root).enter();
+        let _budget = crate::bounded_io::enter_if_absent(Duration::from_secs(30));
+        let files = RequestFiles::default();
+        let source = b"// Code generated by fixture. DO NOT EDIT.\nfn example() {}\n";
+        // macOS checks the link count because the descriptor can report one of
+        // the file's other names when it has more than one hard link.
+        let handle_stats = 1 + usize::from(cfg!(target_os = "macos"));
+        let paths = (0..1_000)
+            .map(|i| {
+                let path = root.join(format!("source_{i:04}.rs"));
+                fs::write(&path, source).unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        for path in paths {
+            let grep = content_calls::count(|| {
+                let result = open_grep_file(
+                    &path,
+                    None,
+                    false,
+                    crate::large_read::Site::GrepIndexed,
+                    || false,
+                )
+                .unwrap();
+                assert!(matches!(result, GrepFileRead::Whole(bytes) if bytes == source));
+            });
+            assert_eq!(grep, [1, 2, handle_stats], "grep: {path:?}");
+            for request in [Some(&files), None] {
+                let corpus = content_calls::count(|| {
+                    let RequestCorpusFile::Eligible {
+                        file,
+                        generated: true,
+                        fresh: true,
+                    } = read_request_corpus_file(request, &path, DEFAULT_MAX_FILE_SIZE)
+                    else {
+                        panic!("expected a fresh generated file: {path:?}");
+                    };
+                    assert_eq!(file.bytes(), source);
+                });
+                assert_eq!(corpus, [1, 3, handle_stats], "corpus: {path:?}");
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn grep_refuses_a_parent_replaced_after_the_directory_check() {
+        use aft_base::call_places::{project_work, test_hook};
+
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        let folder = project.join("folder");
+        let outside = directory.path().join("outside");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let path = folder.join("source.txt");
+        fs::write(&path, "inside\n").unwrap();
+        fs::write(outside.join("source.txt"), "outside\n").unwrap();
+
+        let _work = project_work(&project).enter();
+        let _budget = crate::bounded_io::enter_if_absent(Duration::from_secs(30));
+        let read = || {
+            open_grep_file(
+                &path,
+                None,
+                false,
+                crate::large_read::Site::GrepIndexed,
+                || false,
+            )
+        };
+        assert!(matches!(read().unwrap(), GrepFileRead::Whole(bytes) if bytes == b"inside\n"));
+
+        test_hook::before(test_hook::Step::Open, &path, move || {
+            fs::rename(&folder, project.join("previous-folder")).unwrap();
+            std::os::unix::fs::symlink(&outside, &folder).unwrap();
+        });
+        let error = read()
+            .err()
+            .expect("the opened file is outside the project");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!test_hook::is_waiting(test_hook::Step::Open, &path));
+    }
 
     #[test]
     fn audit1432_corpus_readers_enforce_ceiling_with_a_larger_configured_limit() {
@@ -5110,7 +5223,7 @@ mod tests {
         let _token = crate::executor::install_job_cancellation(token);
         let snapshot = super::SearchIndexSnapshot::from_verified_rows(root.path(), 1024, rows);
         assert_eq!(sent.load(Ordering::SeqCst), 3);
-        let (files, has_files, visited) = snapshot.glob_profiled("*.rs", root.path(), false);
+        let (files, has_files, visited) = snapshot.glob_profiled("*.rs", root.path(), None, false);
         assert!(has_files);
         assert_eq!((files.len(), visited), (3, 3));
         assert_eq!(sent.load(Ordering::SeqCst), 6);

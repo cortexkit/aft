@@ -101,6 +101,8 @@ The daemon maintainer must supply the `module.draining` handler independently. T
 
 `bash.memory_limit_mib` optionally caps aggregate memory for each local command, including foreground, background, and PTY commands. It is off by default; set a positive integer in MiB (for example, `4096` for 4 GiB; maximum `4294967295`) in user config. Projects may tighten the cap, never raise or remove it. Changes affect future commands; there is no per-call override. Remote `runon` jobs use the build server's own limits and are not covered.
 
+`bash.priority` (user tier only) defaults to `"normal"`. Choose Give way to your apps (`"low"`) if builds, tests and other commands of your Fonsos, or the indexing of a new project, slow your own apps down. Those then stay quick, but large builds and the first index take longer, on a Mac several times as long. Searches and index work that a call is waiting for run at normal priority. Changes take effect for new work without restarting AFT.
+
 On Linux, local agent shells always raise their `oom_score_adj` to `1000` before running the command, so the kernel prefers them and their descendants over AFT and desktop processes during an out-of-memory event; this has no setting and does not change AFT's own value. If the adjustment cannot be verified, the command still runs, AFT logs one warning per process, and the `bash_oom_priority_failures` health counter records the failures.
 
 - **Linux:** cgroup v2 `memory.max` in the task's own scope when daemon scopes apply. This limit includes descendants in different process groups. The `memory.swap.max` and `memory.oom.group` controls apply to that cgroup. AFT refuses a scoped launch if it cannot set the necessary memory controls. Other local tasks use a delegated cgroup when available. If the delegated cgroup is unavailable, the result names the process-group RSS watcher fallback.
@@ -1516,12 +1518,16 @@ on Windows). See [Uninstall paths](#uninstall-paths) for the complete fallback o
 
 - Rust module processes write `aft-<pid>.log`. Each process file rolls at 32 MiB
   into one `.1` backup; files from dead PIDs are removed after 24 hours, and the
-  log folder is kept under 200 MiB.
+  log folder is kept under 200 MiB. Module records use the CortexKit log format,
+  for example `2026-12-26T17:35:00.000Z WARN  aft.lsp: server exited`. When the
+  harness is known, the record can bind a session after the logger name, such
+  as `[session=opencode:ses_abc]`.
 - OpenCode and Pi plugin messages share `aft-plugin.log`, which also rolls at
   32 MiB into one `.1` backup. The `[aft-plugin]` and `[aft-pi]` tags identify
   the source.
 - Module lines continue to go to stderr as well, so daemon capture remains
-  available while the durable files provide a module-owned history.
+  available while the durable files provide a module-owned history. The plugins
+  do not copy these records into `aft-plugin.log`.
 
 When AFT is active, the module emits a `perf tick:` line at most once per minute.
 It summarizes watcher and drain activity, Tier-2 and semantic work, callgraph

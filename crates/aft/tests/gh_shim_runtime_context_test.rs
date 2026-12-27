@@ -452,7 +452,7 @@ fn gh_shim_child_override_leaves_operator_state_canary_untouched() {
 
 #[test]
 fn gh_shim_s2_one_agent_many_repos_exercises_binding_and_failure_arms() {
-    const AGENT_ID: &str = "agent_d444250e2d503c07";
+    const AGENT_ID: &str = "agent_342872cf8097307b";
     const BOUND_REPOS: [&str; 3] = [
         "cortexkit/cortexkit-e2e",
         "cortexkit/cortexkit-account",

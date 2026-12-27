@@ -646,6 +646,24 @@ fn a_read_without_the_persons_permission_says_who_gives_it() {
     );
 }
 
+/// As Plexus recorded it: the bot's App can't use the repository at GitHub.
+#[test]
+fn a_read_the_bots_app_cannot_make_shows_the_services_own_sentence() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../fixtures/gh_shim/bot-permission-not-given-v1/scope-unavailable-github-read.json"
+    ))
+    .unwrap();
+    let sentence = recorded["reply"]["error"]["outcome"]["message"]
+        .as_str()
+        .unwrap();
+    let error = decode(&recorded["reply"]).unwrap_err();
+    assert_eq!(error.status(), REFUSAL_EXIT_STATUS);
+    assert_eq!(
+        error.message("bot"),
+        format!("read_dispatch_failed: {sentence}")
+    );
+}
+
 #[test]
 fn actions_log_invalid_response_needs_no_transmission() {
     let value = br#"{"error":{"code":"read_response_invalid","message":"invalid response body"}}"#;

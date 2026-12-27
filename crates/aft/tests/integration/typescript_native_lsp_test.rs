@@ -219,6 +219,13 @@ fn is_typescript_startup_timeout(cause: &Value) -> bool {
         && cause["reason"] == "startup wait budget exhausted; retry aft_inspect"
 }
 
+/// The server took the file, but its answer came too late for this inspect.
+fn is_typescript_late_answer(cause: &Value) -> bool {
+    cause["producer"] == "typescript"
+        && cause["reason"]
+            == "no diagnostics for the current file content arrived in time; retry aft_inspect"
+}
+
 impl TypeScriptInspectReadiness {
     fn still_pending(&mut self, report: &Value, sdk_majors: &[&str]) -> bool {
         let Some(gaps) = report["gaps"].as_array() else {
@@ -250,7 +257,12 @@ impl TypeScriptInspectReadiness {
                 // On a busy machine the server can need longer to start than
                 // one inspect waits. The next inspect starts it again.
                 Some("failed_producer") if is_typescript_startup_timeout(gap) => true,
-                Some("uncovered_file") if is_typescript_startup_timeout(&gap["cause"]) => true,
+                Some("uncovered_file")
+                    if is_typescript_startup_timeout(&gap["cause"])
+                        || is_typescript_late_answer(&gap["cause"]) =>
+                {
+                    true
+                }
                 Some("failed_producer") => {
                     gap["producer"] == "typescript"
                         && gap["reason"] == "server not responding"
@@ -383,6 +395,10 @@ fn typescript_mixed_inspect_waits_for_both_sdks_on_the_same_root() {
     };
     let complete = json!({ "complete": true });
     let mut reports = [
+        report(
+            "no diagnostics for the current file content arrived in time; retry aft_inspect",
+            "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"5.9.3\")); retry aft_inspect",
+        ),
         report(
             "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"4.9.5\")); retry aft_inspect",
             "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"5.9.3\")); retry aft_inspect",

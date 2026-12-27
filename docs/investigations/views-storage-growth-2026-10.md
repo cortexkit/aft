@@ -140,8 +140,8 @@ history is not evidence that deletion is safe: unknown keys get a fresh grace.
 
 Two attributed roots existed but their `.git` files pointed to absent gitdirs:
 
-- `.../alfonso/worktrees/e7c3d96c39df7bf6/bg_e4e37234134c08e2`
-- `.../alfonso/worktrees/c0c39eea197fcc68/9e09c29b1299fe1375199f0556d08a60e3160822e6787a583c0054270883aec9/bg_2230b983de066dc3`
+- `.../alfonso/worktrees/e7c3d96c39df7bf6/bg_a5c99c34babd2eb5`
+- `.../alfonso/worktrees/c0c39eea197fcc68/9e09c29b1299fe1375199f0556d08a60e3160822e6787a583c0054270883aec9/bg_f708f29028fc2062`
 
 Neither had a `derived-*.sqlite` in its corresponding view directory. Retention
 uses **root-path existence**, not Git registration; an existing folder with a

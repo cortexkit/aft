@@ -149,7 +149,7 @@ fn timer() -> Option<&'static Timer> {
         {
             Ok(_) => Some(timer),
             Err(error) => {
-                crate::slog_warn!("failed to start bash hard-kill timer: {error}");
+                tracing::warn!(code = ?error.kind(), error = %error, "failed to start the bash hard-kill timer");
                 None
             }
         }

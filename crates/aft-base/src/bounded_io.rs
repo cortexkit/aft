@@ -42,6 +42,45 @@ pub struct Measurements {
     pub traversal_probes: AtomicUsize,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod content_calls {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    pub enum Call {
+        Open,
+        PathStat,
+        HandleStat,
+    }
+
+    thread_local! {
+        static COUNTS: Cell<Option<[usize; 3]>> = const { Cell::new(None) };
+    }
+
+    pub fn record(call: Call) {
+        COUNTS.with(|slot| {
+            if let Some(mut counts) = slot.get() {
+                counts[call as usize] += 1;
+                slot.set(Some(counts));
+            }
+        });
+    }
+
+    /// Count file opens, path stats and handle stats on this thread.
+    pub fn count(run: impl FnOnce()) -> [usize; 3] {
+        struct Reset(Option<[usize; 3]>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                COUNTS.set(self.0);
+            }
+        }
+        let _reset = Reset(COUNTS.replace(Some([0; 3])));
+        run();
+        COUNTS.get().unwrap()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Failure {
     code: &'static str,
@@ -777,7 +816,7 @@ pub(crate) fn disclose_large_read_skips(response: &mut Response) {
             }
         }
     }
-    if files.is_empty() {
+    if files.is_empty() && response.data.get("closed_paths_left_out").is_none() {
         return;
     }
     let total = files.len();
@@ -848,6 +887,29 @@ fn skipped_files_text(data: &serde_json::Value) -> String {
         .map(|(reason, names)| format!("{reason}\n{}", names.join("\n")))
         .collect::<Vec<_>>()
         .join("\n\n");
+    let closed = &data["closed_paths_left_out"];
+    if let Some(count) = closed["count"].as_u64().filter(|count| *count > 0) {
+        let prefix = if closed["at_least"] == true {
+            "At least "
+        } else {
+            ""
+        };
+        let what = if count == 1 {
+            "1 file or folder that AFT keeps closed was left out."
+        } else {
+            "files and folders that AFT keeps closed were left out."
+        };
+        let note = if count == 1 {
+            format!("{prefix}{what}")
+        } else {
+            format!("{prefix}{count} {what}")
+        };
+        gap = if gap.is_empty() {
+            note
+        } else {
+            format!("{note}\n\n{gap}")
+        };
+    }
     let trailer =
         crate::ndjson_text::build_ndjson_text("", data, Some("payload.skipped_files"), false);
     if !trailer.is_empty() {
@@ -2582,7 +2644,11 @@ pub fn reader(path: &Path, at: Option<Instant>) -> io::Result<Reader> {
     let access = parent(path, at)?;
     let metadata = access
         .direct
-        .then(|| std::fs::symlink_metadata(path))
+        .then(|| {
+            #[cfg(any(test, feature = "test-support"))]
+            content_calls::record(content_calls::Call::PathStat);
+            std::fs::symlink_metadata(path)
+        })
         .transpose()?;
     let direct = metadata
         .as_ref()
@@ -2708,13 +2774,14 @@ impl Reader {
 /// cannot bypass the regular-file check.
 pub fn open_content_file(path: &Path) -> io::Result<std::fs::File> {
     crate::call_places::for_itself(|| open_content_file_with_observation(path, false, false))
+        .map(|(file, _)| file)
 }
 
 /// Open content after a successful stat of a regular file. On Windows this
 /// lets the open wait out a POSIX replacement that briefly removes the name.
 #[doc(hidden)]
 pub fn open_observed_content_file(path: &Path) -> io::Result<std::fs::File> {
-    open_content_file_with_observation(path, false, true)
+    open_content_file_with_observation(path, false, true).map(|(file, _)| file)
 }
 
 /// Read a UTF-8 file that AFT reads for itself, like [`open_content_file`].
@@ -2728,8 +2795,8 @@ pub(crate) fn open_content_file_with_observation(
     path: &Path,
     no_follow: bool,
     observed_file: bool,
-) -> io::Result<std::fs::File> {
-    open_content_file_opened(path, no_follow, no_follow, observed_file, None).map(|(file, _)| file)
+) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    open_content_file_opened(path, no_follow, no_follow, observed_file, None)
 }
 
 /// `reparse_point` is Windows-only: open a final reparse point itself rather
@@ -2741,7 +2808,7 @@ fn open_content_file_opened(
     _reparse_point: bool,
     _observed_file: bool,
     at: Option<Instant>,
-) -> io::Result<(std::fs::File, u64)> {
+) -> io::Result<(std::fs::File, std::fs::Metadata)> {
     if crate::network_share::withheld(path) {
         return Err(crate::network_share::withheld_error());
     }
@@ -2762,10 +2829,18 @@ fn open_content_file_opened(
     #[cfg(windows)]
     let file =
         crate::windows_open_retry::retry_read_open(_observed_file, request_deadline(at), || {
+            #[cfg(any(test, feature = "test-support"))]
+            content_calls::record(content_calls::Call::Open);
             options.open(path)
         })?;
     #[cfg(not(windows))]
-    let file = options.open(path)?;
+    let file = {
+        #[cfg(any(test, feature = "test-support"))]
+        content_calls::record(content_calls::Call::Open);
+        options.open(path)?
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    content_calls::record(content_calls::Call::HandleStat);
     let metadata = file.metadata()?;
     // A checked read refuses a final link with its usual refusal, the same
     // answer it gave before the link itself was opened instead of followed.
@@ -2785,7 +2860,7 @@ fn open_content_file_opened(
     // A folder on the way can have been replaced since the running call's
     // check, so compare where the opened file really is with what was judged.
     crate::call_places::check_opened(path, &file)?;
-    Ok((file, metadata.len()))
+    Ok((file, metadata))
 }
 
 /// Open a regular file and return the opened descriptor's size.
@@ -2794,11 +2869,15 @@ fn regular_open_sized(
     _no_follow: bool,
     at: Option<Instant>,
 ) -> io::Result<(std::fs::File, u64)> {
-    if !_no_follow && !std::fs::metadata(path)?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
+    if !_no_follow {
+        #[cfg(any(test, feature = "test-support"))]
+        content_calls::record(content_calls::Call::PathStat);
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
     }
     #[cfg(all(any(test, feature = "test-support"), unix))]
     tests::before_regular_open(path)?;
@@ -2808,10 +2887,10 @@ fn regular_open_sized(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // The direct callers already checked symlink metadata; the other callers
     // just checked the target with metadata above.
-    let (file, size) =
+    let (file, metadata) =
         open_content_file_opened(path, _no_follow, scratch_check.is_some(), true, at)?;
     crate::task_temp_reads::check_opened(path, scratch_check.as_ref(), &file)?;
-    Ok((file, size))
+    Ok((file, metadata.len()))
 }
 
 fn regular_read(path: &Path, no_follow: bool, at: Option<Instant>) -> io::Result<Vec<u8>> {

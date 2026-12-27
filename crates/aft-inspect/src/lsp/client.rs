@@ -729,6 +729,14 @@ impl std::fmt::Display for ServerExitReason {
 }
 
 impl ServerExitReason {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Eof => "eof",
+            Self::ReadError(_) => "read_error",
+            Self::PendingLockPoisoned => "pending_lock_poisoned",
+        }
+    }
+
     /// Map a terminal `read_message` result onto the reason the reader stopped.
     pub(crate) fn from_read_result(
         result: io::Result<Option<crate::lsp::jsonrpc::ServerMessage>>,
@@ -857,6 +865,16 @@ impl ServerExitReport {
             self.command,
             stderr_tail_for_log(&self.stderr_tail),
         )
+    }
+
+    pub(super) fn log_exit(&self, reason: &'static str, detail: &str) {
+        tracing::info!(
+            server = ?self.kind, path = %self.root.display(), reason, detail,
+            pid = self.pid, state = %self.phase, status = %self.status_text(),
+            elapsed_ms = self.elapsed.as_millis(), command = ?self.command,
+            stderr_tail = %stderr_tail_for_log(&self.stderr_tail),
+            "language server exited"
+        );
     }
 }
 
@@ -3405,19 +3423,17 @@ impl LspClient {
 
     /// Stop the timed-out child before publishing a failure that can be retried.
     pub(super) fn stop_after_initialize_timeout(&mut self) -> bool {
-        crate::slog_info!(
-            "lsp initialize cancelled server={} root={} reason=initialize handshake timeout",
-            self.kind.id_str(),
-            self.root.display()
+        tracing::info!(
+            server = self.kind.id_str(), path = %self.root.display(), reason = "timeout",
+            "language server initialization was cancelled after the handshake timed out"
         );
         // A shared daemon may be a descendant of the proxy. Use the same
         // stdin disconnect and proxy-only fallback as shutdown, not a tree kill.
         if self.teardown == TeardownMode::DisconnectOnly {
             if let Err(err) = self.disconnect_proxy() {
-                crate::slog_warn!(
-                    "lsp initialize timeout teardown for {} pid={}: {err}; using crash retry backoff",
-                    self.kind.id_str(),
-                    self.child_pid,
+                tracing::warn!(
+                    server = self.kind.id_str(), pid = self.child_pid, error = %err,
+                    "timed-out language server proxy could not be disconnected; using crash retry backoff"
                 );
                 return false;
             }
@@ -3427,11 +3443,9 @@ impl LspClient {
         if self.child_exited() {
             return true;
         }
-        crate::slog_warn!(
-            "lsp initialize timeout teardown could not confirm reap of pid={} server={} root={}; using crash retry backoff",
-            self.child_pid,
-            self.kind.id_str(),
-            self.root.display()
+        tracing::warn!(
+            pid = self.child_pid, server = self.kind.id_str(), path = %self.root.display(),
+            "timed-out language server could not be confirmed stopped; using crash retry backoff"
         );
         false
     }
@@ -3793,9 +3807,9 @@ impl PendingLspRequest {
         if startup.is_some_and(|s| s.deadline().is_some()) {
             self.remove_pending();
             if matches!(response, Err(RecvTimeoutError::Timeout)) {
-                crate::slog_warn!(
-                    "lsp initialize cancellation server={}: timed out waiting for the reply; an uninitialized shared daemon may remain",
-                    self.kind.id_str()
+                tracing::warn!(
+                    server = self.kind.id_str(), reason = "timeout",
+                    "language server initialization cancellation got no reply; a shared daemon may remain"
                 );
             }
             return Err(LspError::ProjectClosed);
@@ -3863,10 +3877,9 @@ impl Drop for LspClient {
         if self.teardown == TeardownMode::DisconnectOnly {
             if self.state != ServerState::Exited {
                 if let Err(err) = self.disconnect_proxy() {
-                    crate::slog_warn!(
-                        "lsp disconnect-only teardown server={} root={}: {err}",
-                        self.kind.id_str(),
-                        self.root.display(),
+                    tracing::warn!(
+                        server = self.kind.id_str(), path = %self.root.display(), error = %err,
+                        "language server proxy could not be disconnected during teardown"
                     );
                 }
             }

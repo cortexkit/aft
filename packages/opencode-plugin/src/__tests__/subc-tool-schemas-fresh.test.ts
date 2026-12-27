@@ -122,7 +122,11 @@ describe("subc tool schemas artifact", () => {
     ]);
     for (const [tool, schema] of Object.entries(presets.worker)) {
       if (tool === "bash_watch") continue;
-      const text = JSON.stringify(schema).toLowerCase();
+      // A worker is told that a result reaches it after its turn only for
+      // hosts that really wake it.
+      const text = JSON.stringify(schema, (_, value) =>
+        value?.needs_capability === "awaited-work/v1" ? value.else : value,
+      ).toLowerCase();
       for (const phrase of ["completion reminder", "end the turn", "end your turn", "remind you"]) {
         expect(text.includes(phrase), `${tool}: ${phrase}`).toBe(false);
       }

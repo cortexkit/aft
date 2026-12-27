@@ -94,8 +94,8 @@ where
                         write_timing.write_started_cpu,
                     ),
                 ) {
-                    let session = completed.session.clone();
-                    log_ctx::with_session(Some(session.clone()), || {
+                    let session = completed.session.id().to_owned();
+                    log_ctx::with_context(Some(completed.session), || {
                         crate::logging::note_tool_call_trace(
                             &completed.name,
                             &session,

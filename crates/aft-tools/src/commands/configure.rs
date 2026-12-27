@@ -2070,7 +2070,7 @@ fn register_hashline_for_configure(
 /// configured path.
 ///
 /// Stderr log: `[aft] project root set: <path>`
-/// Stderr log: `[aft] watcher started: <path>`
+/// Stderr log: `INFO  aft: watcher started: <path>`
 pub fn handle_configure(req: &RawRequest, ctx: &AppContext) -> Response {
     handle_configure_prepared(req, ctx, None)
 }
@@ -3489,8 +3489,9 @@ fn handle_configure_inner(
             index_wait: warning_index_wait(),
         };
         let discovery = warning_discovery::slot(&work, ctx);
+        let session_for_bg = log_ctx::current_context();
         let run_deferred_walk = move || {
-            log_ctx::with_session(session_id_for_bg, || {
+            log_ctx::with_context(session_for_bg, || {
                 delay_configure_deferred_walk_for_test();
                 if let Some(held) = work.run_with_discovery(Some(discovery), |_| {}) {
                     app.observe_lsp_install(held.deliver(warning_route));
@@ -4150,8 +4151,8 @@ fn run_configure_maintenance_unit(
     // that thread's log session is left over from its last request. Tag every
     // line this unit logs with the session whose configure queued the job, so
     // a callgraph rebuild is never attributed to an unrelated session.
-    let session = Some(continuation.job.session_id.clone());
-    let result = log_ctx::with_session(session, || {
+    let session = continuation.job.session_id.clone();
+    let result = log_ctx::with_issuer(session, &continuation.job.harness.wire_label(), || {
         run_configure_maintenance_unit_inner(ctx, continuation)
     });
     ctx.note_configure_tail_stage(None);

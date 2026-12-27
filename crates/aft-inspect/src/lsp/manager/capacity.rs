@@ -91,10 +91,10 @@ fn warn_at_capacity(key: &ServerKey, limit: usize, local_full: bool, mut holders
         .collect::<Vec<_>>()
         .join(", ");
     let scope = if local_full { "project" } else { "process" };
-    slog_warn!(
-        "language server limit reached (lsp.max_servers={limit}); deferred {} root={} scope={scope}; slot holders: [{holders}]",
-        key.kind.id_str(),
-        key.root.display(),
+    tracing::warn!(
+        reason = scope, limit_count = limit, server = key.kind.id_str(), path = %key.root.display(),
+        slot_holders = %holders,
+        "language server limit reached; startup was deferred"
     );
 }
 
@@ -113,7 +113,10 @@ impl LspManager {
             Some(ServerStart::Refused) => Err(crate::lsp::server_start::NOT_FOR_THIS_CALLER_REASON),
             Some(caller) => Ok(caller),
             None if self.callers_named => {
-                slog_warn!("a language server start came from a thread without a named caller");
+                tracing::warn!(
+                    reason = "unknown_caller",
+                    "a language server start came from a thread without a named caller"
+                );
                 Err(crate::lsp::server_start::UNKNOWN_CALLER_REASON)
             }
             None => Ok(ServerStart::Person),

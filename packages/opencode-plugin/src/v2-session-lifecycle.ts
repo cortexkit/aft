@@ -1,5 +1,10 @@
+import type { ToolDomain } from "@opencode/plugin/effect/tool";
 import { Cause, Effect, Stream } from "effect";
-import { bgCompletionConsumed, markHeldBgCompletions } from "./bg-notifications.js";
+import {
+  bgCompletionConsumed,
+  markHeldBgCompletions,
+  sessionBgStates,
+} from "./bg-notifications.js";
 import { error as logError, warn } from "./logger.js";
 import { releaseSessionState } from "./shared/session-cleanup.js";
 import {
@@ -13,12 +18,16 @@ import { resolveSubagentStatus } from "./shared/subagent-detect.js";
 import { v2HostReportsEverySubagentTurn, v2SubagentIsUnreported } from "./shared/v2-context.js";
 import { callBashBridge } from "./tools/_shared.js";
 import type { PluginContext } from "./types.js";
+import { V2SubagentLaunches } from "./v2-subagent-launches.js";
 
 interface SessionWatches {
   stopped: boolean;
   stopEpoch: number;
+  revertEpoch: number;
   /** A turn is running, as far as the host's execution events have said. */
   running: boolean;
+  /** The launch was undone while a turn ran, so what that turn still starts wakes nobody. */
+  undoneTurn: boolean;
   /** AFT started the current or next turn with a background result. */
   woken: boolean;
   /**
@@ -49,7 +58,10 @@ export async function awaitV2ExecutionSettlement(
 ): Promise<void> {
   await stateFor(client, sessionID, false)?.settling?.promise;
 }
-const locations = new WeakMap<object, Map<string, SessionWatches>>();
+const locations = new WeakMap<
+  object,
+  { sessions: Map<string, SessionWatches>; launches: V2SubagentLaunches }
+>();
 /**
  * Sessions the host has deleted, per Location. A background spawn or watch
  * registration can answer after the delete event; without this record that
@@ -88,14 +100,16 @@ function rememberDeleted(client: object, sessionID: string): void {
 
 /** Test-only visibility into retained session entries, including task-kill closures. */
 export function _v2SessionCountForTest(client: object): number {
-  return locations.get(client)?.size ?? 0;
+  return locations.get(client)?.sessions.size ?? 0;
 }
 
 function newSessionWatches(): SessionWatches {
   return {
     stopped: false,
     stopEpoch: 0,
+    revertEpoch: 0,
     running: false,
+    undoneTurn: false,
     woken: false,
     stoppedTasks: new Set(),
     tasks: new Map(),
@@ -106,7 +120,7 @@ function newSessionWatches(): SessionWatches {
 
 function stateFor(client: unknown, sessionID: string, create = true): SessionWatches | undefined {
   if (!client || typeof client !== "object") return;
-  const sessions = locations.get(client);
+  const sessions = locations.get(client)?.sessions;
   if (!sessions) return;
   let state = sessions.get(sessionID);
   if (!state && sessionDeleted(client, sessionID)) {
@@ -126,13 +140,63 @@ export function v2SubagentStopped(client: unknown, sessionID: string): boolean {
   return stateFor(client, sessionID, false)?.stopped === true;
 }
 
+export function v2LaunchRevertStaged(client: unknown, sessionID: string): boolean {
+  return (
+    !!client &&
+    typeof client === "object" &&
+    locations.get(client)?.launches.staged(sessionID) === true
+  );
+}
+
+export function v2RevertHoldsWake(client: unknown, sessionID: string, taskId: string): boolean {
+  if (!client || typeof client !== "object") return false;
+  const launches = locations.get(client)?.launches;
+  return launches?.staged(sessionID) === true || launches?.silenced(sessionID, taskId) === true;
+}
+
+export function v2SubagentWakeBlocked(client: unknown, sessionID: string, taskId: string): boolean {
+  if (v2RevertHoldsWake(client, sessionID, taskId)) return true;
+  const state = stateFor(client, sessionID, false);
+  if (!state) return sessionDeleted(client, sessionID);
+  if (!state.stopped && state.wakes.has(taskId)) return false;
+  if (state.stopped) state.stoppedTasks.add(taskId);
+  return state.stoppedTasks.has(taskId);
+}
+
 export function v2StopEpoch(client: unknown, sessionID: string): number {
   return stateFor(client, sessionID)?.stopEpoch ?? 0;
 }
 
+export function v2RevertEpoch(client: unknown, sessionID: string): number {
+  return stateFor(client, sessionID)?.revertEpoch ?? 0;
+}
+
+/** The parts of a tool call that a later request for its session needs. */
+interface SessionRuntime {
+  hostVersion?: 2;
+  sessionID: string;
+  directory: string;
+  worktree?: string;
+  directoryIsSessionRoot?: boolean;
+}
+
+/**
+ * A copy to keep after the call. The host's context of a call also holds its
+ * signal and the chat of its step, so to keep the context keeps all of these
+ * in memory for as long as the task or the watch.
+ *
+ * Make a function to keep only in a function that never gets the context, as
+ * `killLater` and `cancelLater` do. In Bun, a function made in an async
+ * function keeps all parameters of that function, also those it doesn't use.
+ */
+function runtimeToKeep(call: SessionRuntime): SessionRuntime {
+  const { hostVersion, sessionID, directory, worktree, directoryIsSessionRoot } = call;
+  return { hostVersion, sessionID, directory, worktree, directoryIsSessionRoot };
+}
+
 async function killBackgroundTask(
   ctx: PluginContext,
-  runtime: { sessionID: string; directory: string },
+  runtime: SessionRuntime,
   taskId: string,
 ): Promise<void> {
   stateFor(ctx.client, runtime.sessionID, false)?.stoppedTasks.add(taskId);
@@ -155,22 +219,35 @@ async function killBackgroundTask(
   markHeldBgCompletions(runtime.sessionID);
 }
 
+function killLater(ctx: PluginContext, runtime: SessionRuntime, taskId: string) {
+  return () => killBackgroundTask(ctx, runtime, taskId);
+}
+
+function silenceIfUndone(client: unknown, sessionID: string, taskId: string, undone = false): void {
+  if (!client || typeof client !== "object") return;
+  if (undone || stateFor(client, sessionID, false)?.undoneTurn)
+    locations.get(client)?.launches.silence(sessionID, taskId);
+}
+
 /** Only a command's spawning call records ownership; watching another session's task does not. */
 export async function trackV2BackgroundTask(
   ctx: PluginContext,
-  runtime: { sessionID: string; directory: string },
+  call: SessionRuntime,
   taskId: string,
   startedEpoch: number,
+  startedRevertEpoch = v2RevertEpoch(ctx.client, call.sessionID),
 ): Promise<void> {
-  const state = stateFor(ctx.client, runtime.sessionID);
+  const state = stateFor(ctx.client, call.sessionID);
   if (!state) return;
-  const kill = () => killBackgroundTask(ctx, runtime, taskId);
+  const kill = killLater(ctx, runtimeToKeep(call), taskId);
   // A background spawn can answer after its tool was interrupted, even after
   // a new execution started. A deliberate stop still owns that late task.
   if (state.stopped || state.stopEpoch !== startedEpoch) {
     await kill();
     return;
   }
+  // The host can commit the launch revert while a spawn reply is still on its way.
+  silenceIfUndone(ctx.client, call.sessionID, taskId, state.revertEpoch !== startedRevertEpoch);
   state.tasks.set(taskId, kill);
 }
 
@@ -194,8 +271,8 @@ async function killStoppedBackgroundTasks(
       }),
     );
   };
-  for (const [owner, state] of locations.get(client) ?? []) {
-    if (owner !== sessionID) continue;
+  const state = stateFor(client, sessionID, false);
+  if (state) {
     const tasks = [...state.tasks];
     state.tasks.clear();
     for (const [taskId, kill] of tasks) {
@@ -242,9 +319,46 @@ async function killStoppedBackgroundTasks(
   await Promise.all(kills);
 }
 
+function stopSubagent(
+  client: object,
+  sessionID: string,
+  ctx?: PluginContext,
+  stoppedAt?: number,
+): void {
+  const state = stateFor(client, sessionID);
+  if (!state || state.stopped) return;
+  state.running = false;
+  state.woken = false;
+  state.stopped = true;
+  state.stopEpoch += 1;
+  state.wakes.clear();
+  state.settling?.resolve();
+  state.settling = undefined;
+  // A result held during the turn may have already left the live task map.
+  // It can still be replayed after a prompt clears the session's stopped flag.
+  const pending = sessionBgStates.get(sessionID);
+  for (const result of pending?.pendingCompletions ?? []) state.stoppedTasks.add(result.task_id);
+  for (const match of pending?.pendingPatternMatches ?? []) state.stoppedTasks.add(match.task_id);
+  locations.get(client)?.launches.forget(sessionID);
+  const watches = [...state.watches.values()];
+  state.watches.clear();
+  // Capture the targets, but do not delay lifecycle events for a resumed turn.
+  void Promise.all([
+    killStoppedBackgroundTasks(client, sessionID, ctx, stoppedAt),
+    ...watches.map((watch) =>
+      watch.cancel().catch((error) => {
+        warn(
+          `[bash_watch] failed to cancel stopped session ${sessionID}'s watch on ${watch.taskId}: ${String(error)}`,
+        );
+      }),
+    ),
+  ]);
+}
+
 export function allowV2WatchWake(client: unknown, sessionID: string, taskId: string): void {
   const state = stateFor(client, sessionID);
   if (state && !state.stopped) state.wakes.add(taskId);
+  silenceIfUndone(client, sessionID, taskId);
 }
 
 export function v2WatchWakeAllowed(client: unknown, sessionID: string, taskId: string): boolean {
@@ -272,14 +386,14 @@ export async function decideV2SubagentNotice(
   // a restart, so it can't tell whether the subagent was stopped on purpose.
   const state = stateFor(client, sessionID, false);
   if (!state) return "hold";
+  if (v2RevertHoldsWake(client, sessionID, taskId)) return "hold";
   if (v2WatchWakeAllowed(client, sessionID, taskId)) {
     if (!state.running) state.woken = true;
     return "wake";
   }
   if (!v2HostReportsEverySubagentTurn(client)) return "hold";
   const decide = () => {
-    if (state.stopped) state.stoppedTasks.add(taskId);
-    if (state.stoppedTasks.has(taskId)) return "hold";
+    if (v2SubagentWakeBlocked(client, sessionID, taskId)) return "hold";
     // While a turn runs, a consumed task can also be one a watch still waits for.
     if (bgCompletionConsumed(sessionID, taskId)) return state.running ? "hold" : "read";
     // A running turn gets the result with its next tool result. A turn AFT
@@ -321,25 +435,59 @@ export async function v2SubagentIsWoken(client: unknown, sessionID: string): Pro
   );
 }
 
-export function forgetV2Watch(client: unknown, sessionID: string, taskId: string): void {
+export function forgetV2Watch(
+  client: unknown,
+  sessionID: string,
+  taskId: string,
+  keepWakePermission = false,
+): void {
   const state = stateFor(client, sessionID, false);
   if (!state) return;
-  state.wakes.delete(taskId);
+  if (!keepWakePermission) state.wakes.delete(taskId);
   state.tasks.delete(taskId);
   for (const [watchId, watch] of state.watches) {
     if (watch.taskId === taskId) state.watches.delete(watchId);
   }
+  if (typeof client === "object" && client) pruneLaunch(client, sessionID, state);
 }
 
-export async function trackV2Watch(
-  ctx: PluginContext,
-  runtime: { sessionID: string; directory: string },
-  taskId: string,
-  watchId: unknown,
-): Promise<void> {
-  const state = stateFor(ctx.client, runtime.sessionID);
-  if (!state || typeof watchId !== "string") return;
-  const cancel = () =>
+function pruneLaunch(client: object, sessionID: string, state: SessionWatches): void {
+  const pending = sessionBgStates.get(sessionID);
+  if (
+    !state.running &&
+    state.tasks.size === 0 &&
+    state.watches.size === 0 &&
+    !pending?.pendingCompletions.length &&
+    !pending?.pendingPatternMatches.length
+  ) {
+    // A watch may have kept permission to wake after its terminal command was parked.
+    for (const taskId of state.wakes) {
+      if (bgCompletionConsumed(sessionID, taskId)) state.wakes.delete(taskId);
+    }
+    locations.get(client)?.launches.forget(sessionID);
+  }
+}
+
+function finalizeLaunchRevert(
+  launches: V2SubagentLaunches,
+  sessionID: string,
+  state?: SessionWatches,
+): void {
+  if (!state) return;
+  state.revertEpoch += 1;
+  state.undoneTurn = state.running;
+  const pending = sessionBgStates.get(sessionID);
+  for (const taskId of state.tasks.keys()) launches.silence(sessionID, taskId);
+  for (const taskId of state.wakes) launches.silence(sessionID, taskId);
+  for (const watch of state.watches.values()) launches.silence(sessionID, watch.taskId);
+  for (const result of pending?.pendingCompletions ?? [])
+    launches.silence(sessionID, result.task_id);
+  for (const match of pending?.pendingPatternMatches ?? [])
+    launches.silence(sessionID, match.task_id);
+}
+
+function cancelLater(ctx: PluginContext, runtime: SessionRuntime, taskId: string, watchId: string) {
+  return () =>
     callBashBridge(
       ctx,
       runtime,
@@ -347,34 +495,57 @@ export async function trackV2Watch(
       { task_id: taskId, watch_id: watchId },
       { abortSignal: undefined },
     );
+}
+
+export async function trackV2Watch(
+  ctx: PluginContext,
+  call: SessionRuntime,
+  taskId: string,
+  watchId: unknown,
+): Promise<void> {
+  const { sessionID } = call;
+  const state = stateFor(ctx.client, sessionID);
+  if (!state || typeof watchId !== "string") return;
+  const cancel = cancelLater(ctx, runtimeToKeep(call), taskId, watchId);
   // Registration may finish after the execution's stop event was pulled.
   if (state.stopped) {
     await cancel();
-    if (sessionDeleted(ctx.client, runtime.sessionID)) releaseSessionState(runtime.sessionID);
+    if (sessionDeleted(ctx.client, sessionID)) releaseSessionState(sessionID);
     return;
   }
   state.wakes.add(taskId);
+  silenceIfUndone(ctx.client, sessionID, taskId);
   state.watches.set(watchId, { taskId, cancel });
 }
 
 /**
  * Own the lazy host subscription before any tool can register a watch.
  * `onTurnEnd` runs when a session's turn succeeds or fails, on hosts where a
- * subagent can be woken: a result held during the turn may now start a new one.
+ * subagent can be woken. A result can also be retried after a parent revert is cleared.
  */
 export function registerV2SessionLifecycle(
   context: unknown,
   ctx?: PluginContext,
-  onTurnEnd?: (sessionID: string) => Promise<void>,
+  onTurnEnd?: (sessionID: string, releasedRevert?: boolean) => Promise<void>,
 ) {
   const host = context as {
+    tool?: ToolDomain;
     event?: {
       subscribe?: () => Stream.Stream<
         {
           type: string;
           created?: number;
+          durable?: { seq: number };
           location?: { directory: string; workspaceID?: string };
-          data: { sessionID?: string; reason?: string };
+          data: {
+            sessionID?: string;
+            reason?: string;
+            inboxID?: string;
+            assistantMessageID?: string;
+            revert?: { messageID?: string };
+            to?: string;
+            info?: { kind?: string; status?: string; childSessionID?: string };
+          };
         },
         unknown
       >;
@@ -383,7 +554,15 @@ export function registerV2SessionLifecycle(
   return Effect.gen(function* () {
     if (!host.event?.subscribe || !context || typeof context !== "object") return;
     const sessions = new Map<string, SessionWatches>();
-    locations.set(context, sessions);
+    const launches = new V2SubagentLaunches();
+    locations.set(context, { sessions, launches });
+    const retryHeld = (sessionID: string, releasedRevert?: boolean) => {
+      void onTurnEnd?.(sessionID, releasedRevert).catch((error) =>
+        warn(
+          `[bash_completion] delivering held results of session ${sessionID} failed: ${String(error)}`,
+        ),
+      );
+    };
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         for (const state of sessions.values()) state.settling?.resolve();
@@ -393,6 +572,21 @@ export function registerV2SessionLifecycle(
     // toPull acquires the subscription; the scoped consumer starts pulling it
     // before registration returns, rather than merely constructing a Stream.
     const pull = yield* Stream.toPull(host.event.subscribe());
+    if (typeof host.tool?.hook === "function") {
+      yield* host.tool.hook("execute.after", (event) =>
+        Effect.sync(() => {
+          if (event.tool !== "subagent" || event.status !== "completed") return;
+          // Calls supplying a session ID continue an existing child, not launch it.
+          if ((event.input as { sessionID?: unknown } | null)?.sessionID) return;
+          const output = event.result.output as { sessionID?: unknown } | undefined;
+          const childID = output?.sessionID;
+          if (typeof childID !== "string" || childID !== event.result.metadata?.sessionID) return;
+          launches.launched(childID, event.sessionID, event.messageID);
+          const state = sessions.get(childID);
+          if (state) pruneLaunch(context, childID, state);
+        }),
+      );
+    }
     yield* Effect.forkScoped(
       Effect.forever(
         pull.pipe(
@@ -401,13 +595,54 @@ export function registerV2SessionLifecycle(
               events,
               (event) =>
                 Effect.promise(async () => {
+                  if (event.type === "experimental.job.updated") {
+                    // This is the child job, not a shell or another job owned by its parent.
+                    const job = event.data.info;
+                    if (
+                      job?.kind === "subagent" &&
+                      job.status === "cancelled" &&
+                      job.childSessionID
+                    )
+                      stopSubagent(context, job.childSessionID, ctx, event.created);
+                    return;
+                  }
                   const sessionID = event.data.sessionID;
                   if (!sessionID) return;
+                  const messageID =
+                    event.type === "session.inbox.delivered"
+                      ? event.data.inboxID
+                      : event.type === "session.step.started"
+                        ? event.data.assistantMessageID
+                        : undefined;
+                  if (messageID && event.durable) {
+                    launches.message(sessionID, messageID, event.durable.seq);
+                    return;
+                  }
+                  if (
+                    event.type === "session.revert.staged" ||
+                    event.type === "session.revert.cleared" ||
+                    event.type === "session.revert.committed"
+                  ) {
+                    const committed = event.type === "session.revert.committed";
+                    const boundary = committed ? event.data.to : event.data.revert?.messageID;
+                    if (boundary || event.type === "session.revert.cleared") {
+                      const { released, finalized } = launches.revert(
+                        sessionID,
+                        boundary,
+                        committed,
+                      );
+                      for (const childID of finalized)
+                        finalizeLaunchRevert(launches, childID, sessions.get(childID));
+                      for (const childID of released) retryHeld(childID, true);
+                    }
+                    return;
+                  }
                   if (event.type === "session.moved") {
                     clearSessionDirectory(sessionID);
                     return;
                   }
                   if (event.type === "session.deleted") {
+                    launches.deleted(sessionID);
                     const state = sessions.get(sessionID);
                     // Collect the in-memory kill targets before the entry is
                     // dropped; killStoppedBackgroundTasks reads them from it.
@@ -480,6 +715,7 @@ export function registerV2SessionLifecycle(
                   if (event.type === "session.execution.started") {
                     state.stopped = false;
                     state.running = true;
+                    state.undoneTurn = false;
                     return;
                   }
                   const ended =
@@ -495,6 +731,7 @@ export function registerV2SessionLifecycle(
                       state.running = false;
                       state.settling?.resolve();
                       state.settling = undefined;
+                      pruneLaunch(context, sessionID, state);
                     }
                     // Other interruptions mean the host is shutting down or
                     // another turn takes over, so there is no idle session to wake.
@@ -503,11 +740,7 @@ export function registerV2SessionLifecycle(
                       event.type !== "session.execution.interrupted" &&
                       v2HostReportsEverySubagentTurn(context)
                     ) {
-                      void onTurnEnd?.(sessionID).catch((error) =>
-                        warn(
-                          `[bash_completion] delivering held results of session ${sessionID} failed: ${String(error)}`,
-                        ),
-                      );
+                      retryHeld(sessionID);
                     }
                     return;
                   }
@@ -518,28 +751,7 @@ export function registerV2SessionLifecycle(
                     state.settling = undefined;
                     return;
                   }
-                  // Clear `running` only now: while the role lookup above was
-                  // pending, it kept a result from waking the stopped session.
-                  state.running = false;
-                  state.stopped = true;
-                  state.stopEpoch += 1;
-                  state.wakes.clear();
-                  state.settling?.resolve();
-                  state.settling = undefined;
-                  const watches = [...state.watches.values()];
-                  state.watches.clear();
-                  // Cleanup targets are captured now, but do not block later
-                  // lifecycle events for a resumed execution while kills settle.
-                  void Promise.all([
-                    killStoppedBackgroundTasks(context, sessionID, ctx, event.created),
-                    ...watches.map((watch) =>
-                      watch.cancel().catch((error) => {
-                        warn(
-                          `[bash_watch] failed to cancel stopped session ${sessionID}'s watch on ${watch.taskId}: ${String(error)}`,
-                        );
-                      }),
-                    ),
-                  ]);
+                  stopSubagent(context, sessionID, ctx, event.created);
                 }),
               { discard: true },
             ),

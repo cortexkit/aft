@@ -81,7 +81,7 @@ fn release_piped_child(
             .ok_or_else(|| std::io::Error::other("missing approved host supervisor pipe"))
             .and_then(|pipe| invocation.send(pipe, &paths.exit, env))
             .map_err(|error| {
-                crate::slog_warn!("could not send approved host payload: {error}");
+                tracing::warn!(error = %error, "could not send the approved host shell payload");
                 crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned()
             })
     } else if suspended {
@@ -356,7 +356,7 @@ impl BgTaskRegistry {
         ) {
             Ok(child) => child,
             Err(error) => {
-                crate::slog_warn!("failed to spawn background bash task {task_id}: {error}");
+                tracing::warn!(task_id = %task_id, error = %error, "failed to spawn a background bash task");
                 let error = super::super::start_error::text(error, !slot.holds_slot());
                 if spawn_receipt_committed() {
                     metadata.notify_on_completion = true;
@@ -516,6 +516,7 @@ impl BgTaskRegistry {
             remote_control: Default::default(),
             local_capture_command,
             runon_copy_overlaps: Mutex::default(),
+            staged_probe: Mutex::default(),
             earlier_step_calls: Default::default(),
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),

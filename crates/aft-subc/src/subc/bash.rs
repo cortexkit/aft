@@ -17,7 +17,10 @@ pub(super) use retained_handoff::{
     background_handoff_result, person_detach_message, DisplayHandoff,
 };
 
-use super::awaited_work::Promotion as AwaitedPromotion;
+use super::awaited_work::{
+    finalize_timed_promotion_reply, promoted_task, set_awaited_handoff_text,
+    Promotion as AwaitedPromotion,
+};
 use super::*;
 mod finished_reply;
 mod handoff;
@@ -182,7 +185,7 @@ enum BashSpawnControl {
 enum BashPollControl {
     Done,
     HandedOff,
-    TimedHandback,
+    AwaitedHandback,
     Promote,
     Wait,
     /// The module loop already answered the call; the poll changed nothing.
@@ -527,6 +530,7 @@ mod frame_loop_lock_tests {
                 "remote-handback-lock".into(),
                 task.task_id().to_owned(),
                 task.session_id().to_owned(),
+                None,
                 Some(_dir.path().into()),
                 _dir.path().into(),
                 Instant::now(),
@@ -2213,6 +2217,15 @@ fn submit_admitted_bash(
     let scope_stamp = cancel.scope.clone();
     let speech_seed = cancel.speech_seed.clone();
     let secret_identity = super::secret_consent::current_identity();
+    let log_issuer = secret_identity
+        .as_ref()
+        .map(|identity| identity.harness.clone())
+        .or_else(|| match &spawn_principal {
+            crate::sandbox_spawn::AuthenticatedPrincipal::RouteBind { harness, .. } => {
+                Some(harness.clone())
+            }
+            crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty => None,
+        });
     let allow_bg_completions = secret_identity
         .as_ref()
         .is_none_or(|identity| identity.allows_inline_bg_completions());
@@ -2563,6 +2576,7 @@ fn submit_admitted_bash(
     let root_for_spawn = root.clone();
     let request_id_for_spawn = request_id.clone();
     let session_for_spawn = session_id.clone();
+    let spawn_log_session = log_ctx::SessionContext::new(session_id.clone(), log_issuer.as_deref());
     let project_root_for_spawn = project_root.clone();
     // A runner head's rewritten `cat`/`head`/`tail` mints hashline tags like
     // its `read`, so it installs the binding its catalog's recorded edit mode
@@ -2639,7 +2653,7 @@ fn submit_admitted_bash(
                 let _progress = crate::context::progress_origin_guard(
                     &request_id_for_spawn, route.channel, route.epoch, corr,
                 );
-                log_ctx::with_session(Some(session_for_spawn.clone()), || {
+                log_ctx::with_context(Some(spawn_log_session), || {
                     admitted_for_spawn.store(true, Ordering::Relaxed);
                     receipt_for_spawn.enter_startup_step(
                         crate::bash_background::BashStartupStep::Setup,
@@ -3142,6 +3156,7 @@ fn submit_admitted_bash(
         };
         tokio::pin!(spawn_future);
         let mut answered_startup = false;
+        let mut explicit_open_at_startup = false;
         let spawn_response = tokio::select! {
             biased;
             response = &mut spawn_future => response,
@@ -3208,12 +3223,18 @@ fn submit_admitted_bash(
                             foreground_runon_reply(reply, foreground_runon_deadline.map(|at| reply_budget.io_deadline(at)), background_runon, &cancel, foreground_runon_timeout, startup_window, worker_session, format_context.bash_watch_available.unwrap_or(worker_session), format_context.bash_hint_names).0
                         };
                         // This task runs on the shared subc runtime outside any session scope.
-                        crate::log_ctx::with_session(Some(session_id.to_string()), || {
+                        let session = log_ctx::SessionContext::new(session_id.clone(), log_issuer.as_deref());
+                        log_ctx::with_context(Some(session), || {
                             crate::slog_warn!("bash startup reply deadline channel={} corr={corr} elapsed_ms={} admitted={} code={} steps={}", route.channel, received_at.elapsed().as_millis(), admitted.load(Ordering::Relaxed), response.data.get("code").and_then(Value::as_str).unwrap_or("promoted"), startup_steps.format_steps());
                         });
                         let caller_waits = !cancel.connection.is_cancelled() && !cancel.route.is_cancelled() && claim.try_claim_for_wait_task();
                         let mut result = if caller_waits {
-                            let result = bash_result_from_response(response, &format_context);
+                            let mut result = bash_result_from_response(response, &format_context);
+                            if let (Some(candidate), Some(key)) = (&awaited, promoted_task(&result.response)) {
+                                let opened = candidate.open(spawn_ctx.bash_background(), key, Some(reply_budget)).await;
+                                explicit_open_at_startup = true;
+                                set_awaited_handoff_text(&mut result, opened);
+                            }
                             let awaited = awaited_promotion.as_ref().filter(|_| !cancel.drain.is_active());
                             Some(finalize_timed_promotion_reply(result, spawn_ctx.bash_background(), awaited, None, reply_budget).await)
                         } else {
@@ -3236,12 +3257,26 @@ fn submit_admitted_bash(
                 && !claim.claimed_by_module_loop()
                 && !cancel.connection.is_cancelled()
                 && !cancel.route.is_cancelled();
-            if let Some(key) = key {
-                if candidate
-                    .open(spawn_ctx.bash_background(), key, caller_waits)
-                    .await
-                {
-                    let response = match &spawn_control {
+            if let Some(key) = key.filter(|_| !explicit_open_at_startup) {
+                let handing_back = caller_waits && promoted_task(&spawn_response).is_some();
+                let opened = candidate
+                    .open(
+                        spawn_ctx.bash_background(),
+                        key,
+                        handing_back.then_some(reply_budget),
+                    )
+                    .await;
+                // A server-owned call that also asked to block still has an
+                // inline result if registration fails. It has not handed back a task.
+                let stays_held = matches!(
+                    &spawn_control,
+                    Ok(BashSpawnControl::Foreground {
+                        blocking_intent: true,
+                        ..
+                    })
+                );
+                if handing_back && (opened || !stays_held) {
+                    let mut response = match &spawn_control {
                         Ok(BashSpawnControl::Foreground {
                             detach_on_user_message,
                             ..
@@ -3312,6 +3347,9 @@ fn submit_admitted_bash(
                             })
                         }
                     };
+                    if let Some(result) = &mut response {
+                        set_awaited_handoff_text(result, opened);
+                    }
                     send_bash_deferred_completion(
                         &completion_tx,
                         &task_metrics,
@@ -3355,7 +3393,7 @@ fn submit_admitted_bash(
             )
             .await
             {
-                let (response, promoted) = foreground_runon_reply(
+                let (response, _) = foreground_runon_reply(
                     response,
                     foreground_runon_deadline.map(|at| reply_budget.io_deadline(at)),
                     background_runon,
@@ -3370,7 +3408,9 @@ fn submit_admitted_bash(
                 );
                 let mut result = if claim.try_claim_for_wait_task() {
                     let result = bash_result_from_response(response, &format_context);
-                    let awaited = awaited_promotion.as_ref().filter(|_| promoted);
+                    let awaited = awaited_promotion
+                        .as_ref()
+                        .filter(|_| !cancel.drain.is_active());
                     Some(
                         finalize_timed_promotion_reply(
                             result,
@@ -3561,6 +3601,7 @@ fn submit_admitted_bash(
                     request_id.clone(),
                     task_id,
                     session_id,
+                    log_issuer,
                     project_root,
                     storage_dir,
                     deadline,
@@ -3984,6 +4025,7 @@ async fn run_deferred_bash_wait(
     request_id: String,
     task_id: String,
     session_id: String,
+    log_issuer: Option<String>,
     project_root: Option<PathBuf>,
     storage_dir: PathBuf,
     deadline: Instant,
@@ -4262,6 +4304,7 @@ async fn run_deferred_bash_wait(
                 let request_id_for_poll = request_id.clone();
                 let task_id_for_poll = task_id.clone();
                 let session_for_poll = session_id.clone();
+                let poll_log_session = log_ctx::SessionContext::new(session_id.clone(), log_issuer.as_deref());
                 let storage_for_poll = storage_dir.clone();
                 let project_root_for_poll = project_root.clone();
                 let format_context_for_poll = format_context.clone();
@@ -4273,7 +4316,7 @@ async fn run_deferred_bash_wait(
                     Lane::PureRead,
                     request_id.clone(),
                     Box::new(move |ctx| {
-                        log_ctx::with_session(Some(session_for_poll.clone()), || {
+                        log_ctx::with_context(Some(poll_log_session), || {
                             let mut poll_text_tx = Some(poll_text_tx);
                             let mut poll_control_tx = Some(poll_control_tx);
 
@@ -4365,6 +4408,9 @@ async fn run_deferred_bash_wait(
                                 if claim_for_poll.answered_elsewhere() {
                                     return abandon_bash_poll(request_id_for_poll, &mut poll_control_tx);
                                 }
+                                if let Some(awaited) = &awaited_for_poll {
+                                    awaited.prepare(ctx.bash_background(), &task_id_for_poll);
+                                }
                                 let response = crate::commands::bash_orchestrate::detach_wait_mode_bash(
                                     ctx,
                                     &task_id_for_poll,
@@ -4388,7 +4434,7 @@ async fn run_deferred_bash_wait(
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
                                     allow_bg_completions,
-                                    BashPollControl::HandedOff,
+                                    BashPollControl::AwaitedHandback,
 
                                 );
                             }
@@ -4432,7 +4478,7 @@ async fn run_deferred_bash_wait(
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
                                     allow_bg_completions,
-                                    BashPollControl::TimedHandback,
+                                    BashPollControl::AwaitedHandback,
                                 );
                             }
                             match crate::commands::bash_orchestrate::decide_bash_step(
@@ -4539,7 +4585,7 @@ async fn run_deferred_bash_wait(
                 )
                 .await;
                 match poll_control_rx.await.unwrap_or(BashPollControl::Done) {
-                    control @ (BashPollControl::Done | BashPollControl::HandedOff | BashPollControl::TimedHandback) => {
+                    control @ (BashPollControl::Done | BashPollControl::HandedOff | BashPollControl::AwaitedHandback) => {
                         if !matches!(control, BashPollControl::Done) {
                             metrics.step_order.moved_to_background(route, corr);
                         }
@@ -4570,7 +4616,8 @@ async fn run_deferred_bash_wait(
                             &claim,
                             &task_id,
                             &session_id,
-                            awaited_promotion.as_ref().filter(|_| matches!(control, BashPollControl::TimedHandback)),
+                            log_issuer.as_deref(),
+                            awaited_promotion.as_ref().filter(|_| matches!(control, BashPollControl::AwaitedHandback)),
                             reply_budget,
                         )
                         .await;
@@ -4603,6 +4650,7 @@ async fn run_deferred_bash_wait(
                             request_id.clone(),
                             task_id.clone(),
                             session_id.clone(),
+                            log_issuer.as_deref(),
                             timeout,
                             wait_window_ms,
                             wait_limit_caller,
@@ -4628,6 +4676,7 @@ async fn run_deferred_bash_wait(
                             &claim,
                             &task_id,
                             &session_id,
+                            log_issuer.as_deref(),
                             awaited_promotion.as_ref(),
                             reply_budget,
                         )
@@ -4649,6 +4698,7 @@ async fn submit_bash_promote(
     request_id: String,
     task_id: String,
     session_id: String,
+    log_issuer: Option<&str>,
     timeout: Option<u64>,
     wait_window_ms: u64,
     wait_limit_caller: WaitLimitCaller,
@@ -4661,6 +4711,7 @@ async fn submit_bash_promote(
     let request_id_for_promote = request_id.clone();
     let task_id_for_promote = task_id.clone();
     let session_for_promote = session_id.clone();
+    let promote_log_session = log_ctx::SessionContext::new(session_id.clone(), log_issuer);
     let format_context_for_promote = format_context.clone();
     let promote_rx = executor.submit_async(
         root,
@@ -4673,7 +4724,7 @@ async fn submit_bash_promote(
                 &task_id_for_promote,
                 detach_on_user_message,
             );
-            log_ctx::with_session(Some(session_for_promote.clone()), || {
+            log_ctx::with_context(Some(promote_log_session), || {
                 #[cfg(any(test, feature = "test-timing-hooks"))]
                 if let Some(dir) = std::env::var_os("AFT_TEST_SUBC_BASH_PROMOTE_GATE_DIR") {
                     let dir = std::path::PathBuf::from(dir);
@@ -4862,6 +4913,7 @@ async fn send_ready_bash_result(
     claim: &drain::BashCallClaim,
     task_id: &str,
     session_id: &str,
+    log_issuer: Option<&str>,
     awaited_promotion: Option<&AwaitedPromotion>,
     reply_budget: crate::blocking_wait::ReplyBudget,
 ) {
@@ -4902,7 +4954,8 @@ async fn send_ready_bash_result(
             .and_then(Value::as_str)
             .unwrap_or(&result.text);
         // Runs on the shared subc runtime; tag with the task's session.
-        crate::log_ctx::with_session(Some(session_id.to_string()), || {
+        let session = log_ctx::SessionContext::new(session_id.to_owned(), log_issuer);
+        log_ctx::with_context(Some(session), || {
             crate::slog_warn!(
                 "subc attach: late bash result discarded after handoff task_id={task_id:?} session={session_id:?} error={error:?}"
             );
@@ -4949,34 +5002,6 @@ async fn send_ready_bash_result(
         )
         .await;
     }
-}
-
-fn promoted_task(response: &Response) -> Option<&str> {
-    if response.success && crate::commands::bash_orchestrate::reply_announces_live_task(response) {
-        response.data["task_id"].as_str()
-    } else {
-        None
-    }
-}
-
-async fn finalize_timed_promotion_reply(
-    result: ToolCallResult,
-    registry: &crate::bash_background::BgTaskRegistry,
-    awaited: Option<&AwaitedPromotion>,
-    prepared_key: Option<&str>,
-    reply_budget: crate::blocking_wait::ReplyBudget,
-) -> ToolCallResult {
-    let task = promoted_task(&result.response);
-    let key = prepared_key.or(task);
-    if let (Some(awaited), Some(key)) = (awaited, key) {
-        let opened = awaited
-            .before_reply(registry, key, (task == Some(key)).then_some(reply_budget))
-            .await;
-        // The text is unchanged for both outcomes. The Open result, not the
-        // task's running status, tells us how its completion will be delivered.
-        log::debug!("awaited-work promotion for {key}: opened={opened}");
-    }
-    result
 }
 
 #[cfg(all(test, unix))]
@@ -5280,6 +5305,9 @@ pub(super) async fn assert_deferred_wait_entrypoint_for_test(
 ) {
     grant_path_tests::assert_deferred_wait_entrypoint(command, Some(release)).await;
 }
+
+#[cfg(all(test, unix))]
+pub(super) use grant_path_tests::{capture_fixture, remote_runon_stub};
 
 #[cfg(test)]
 mod grant_path_tests {
@@ -5842,6 +5870,7 @@ mod grant_path_tests {
                 "late-task",
                 "late-session",
                 None,
+                None,
                 Instant::now().into(),
             ))
         });
@@ -6007,6 +6036,7 @@ mod grant_path_tests {
             &claim,
             "late-task",
             "late-session",
+            None,
             None,
             Instant::now().into(),
         )
@@ -6900,7 +6930,7 @@ mod grant_path_tests {
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
     /// Runs the bash handler with a remote policy pointing at the fake runner.
-    fn remote_runon_stub(mut req: RawRequest, ctx: &AppContext) -> Response {
+    pub(in crate::subc) fn remote_runon_stub(mut req: RawRequest, ctx: &AppContext) -> Response {
         req.params
             .as_object_mut()
             .unwrap()
@@ -7421,7 +7451,7 @@ mod grant_path_tests {
         }
     }
 
-    async fn capture_fixture(
+    pub(in crate::subc) async fn capture_fixture(
         script: aft_engine::test_bridge::bash_remote::remote_wire::Script,
     ) -> (
         aft_engine::test_bridge::bash_remote::remote_wire::Daemon,

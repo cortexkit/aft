@@ -31,12 +31,13 @@ pub(super) fn render_warning(
         return note;
     };
     let warning = &remote.capture_notes;
-    if !warning.active {
+    if !warning.active && !warning.staged_changes {
         return note;
     }
     // No copied input was used by a command that never started. An unknown
     // outcome, including expired history, does not prove that it never ran.
-    let never_ran = remote.pre_start_refusal.is_some()
+    let never_ran = metadata.local_fallback_started
+        || remote.pre_start_refusal.is_some()
         || match &remote.terminal {
             Some(record) => match exec_remote::grade(record) {
                 Verdict::RunLocally { .. } => true,
@@ -50,6 +51,17 @@ pub(super) fn render_warning(
             }
         };
     if never_ran {
+        return note;
+    }
+    let mut note = note;
+    if warning.staged_changes {
+        let line = "Note: the build server got your working files, not Git's staging area. Run checks of staged changes on this computer.";
+        note = Some(match note {
+            Some(note) => format!("{note}\n{line}"),
+            None => line.to_owned(),
+        });
+    }
+    if !warning.active {
         return note;
     }
     let commands = &warning.commands;
@@ -78,6 +90,19 @@ pub(super) fn capture_notes(
 }
 
 pub(super) fn store_warning(task: &BgTask, remote: &mut RemoteTask) {
+    // The check for staged changes may still run when the job is accepted. Its
+    // answer then comes with the job's end.
+    let mut probe = task
+        .staged_probe
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(answer) = probe.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+        if answer != Err(std::sync::mpsc::TryRecvError::Empty) {
+            *probe = None;
+            remote.capture_notes.staged_changes = answer.unwrap_or(false);
+        }
+    }
+    drop(probe);
     let overlaps = task
         .runon_copy_overlaps
         .lock()

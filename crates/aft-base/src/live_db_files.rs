@@ -128,7 +128,11 @@ impl LiveFileIdentity {
 
 pub(crate) fn candidate_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
     #[cfg(any(test, feature = "test-support"))]
-    stat_probe::record(path);
+    {
+        use crate::bounded_io::content_calls::{record, Call};
+        record(Call::PathStat);
+        stat_probe::record(path);
+    }
     std::fs::symlink_metadata(path)
 }
 

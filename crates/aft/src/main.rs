@@ -106,7 +106,10 @@ fn enable_server_allocator_background_threads() {
         return;
     }
     if let Err(error) = tikv_jemalloc_ctl::background_thread::write(true) {
-        eprintln!("aft: cannot enable jemalloc background threads: {error}");
+        aft::logging::write_stderr_diagnostic(
+            log::Level::Warn,
+            &format!("cannot enable jemalloc background threads: {error}"),
+        );
     }
 }
 
@@ -233,7 +236,10 @@ fn initialize_global_rayon_pool() {
             .thread_name(|index| format!("aft-rayon-{index}"))
             .build_global()
         {
-            eprintln!("aft: Rayon pool already started; its threads stay unnamed: {error}");
+            aft::logging::write_stderr_diagnostic(
+                log::Level::Warn,
+                &format!("Rayon pool already started; its threads stay unnamed: {error}"),
+            );
         }
     });
 }
@@ -405,9 +411,9 @@ fn clear_stdio_inheritance() {
             && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
         {
             let error = io::Error::last_os_error();
-            let _ = writeln!(
-                io::stderr().lock(),
-                "[aft] could not prevent {name} handle inheritance: {error}"
+            aft::logging::write_stderr_diagnostic(
+                log::Level::Warn,
+                &format!("could not prevent {name} handle inheritance: {error}"),
             );
         }
     }
@@ -495,11 +501,13 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     let startup_started = Instant::now();
     let startup_phase = |phase: &str| {
         if trace_subc_startup {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "[aft-startup] pid={} phase={phase} elapsed_ms={}",
-                std::process::id(),
-                startup_started.elapsed().as_millis()
+            aft::logging::write_stderr_diagnostic(
+                log::Level::Info,
+                &format!(
+                    "startup pid={} phase={phase} elapsed_ms={}",
+                    std::process::id(),
+                    startup_started.elapsed().as_millis()
+                ),
             );
         }
     };
@@ -514,7 +522,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         let registration = match aft::subc::AdoptedRegistration::adopt() {
             Ok(registration) => registration,
             Err(error) => {
-                eprintln!("{error}");
+                aft::logging::write_stderr_diagnostic(log::Level::Error, &error.to_string());
                 std::process::exit(1);
             }
         };
@@ -696,7 +704,10 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     if subc_connection_file.is_some() {
         startup_phase("executable_pin_start");
         if let Err(error) = aft::pinned_executable::initialize() {
-            eprintln!("cannot pin the running AFT executable: {error}");
+            aft::logging::write_stderr_diagnostic(
+                log::Level::Error,
+                &format!("cannot pin the running AFT executable: {error}"),
+            );
             std::process::exit(1);
         }
         startup_phase("executable_pin_done");
@@ -784,7 +795,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // Fail-loud on connect/auth failure — never silently downgrade to standalone
     // (split-brain index state).
     if let Some(connection_file) = subc_connection_file {
-        aft::slog_info!("subc mode, pid {}", std::process::id());
+        tracing::info!(pid = std::process::id(), "AFT started in subc mode");
         aft::launch_nonce::log_capture_outcome();
         // The supervised module holds the secret it authenticates to the
         // daemon with, so it loads only an ONNX Runtime it could hash first
@@ -829,7 +840,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
             registration,
         ) {
             Ok(()) => {
-                aft::slog_info!("subc module stopped at the daemon's request; exiting 0");
+                tracing::info!("subc module stopped at the daemon's request; exiting 0");
                 // ORT work persists nothing needed by the next module. Close the
                 // ORT work gate without waiting and skip native teardown if work
                 // is active: waiting would only spend the restart budget.
@@ -877,9 +888,10 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     aft::subc::exit_elapsed().as_millis()
                 );
                 if let Err(error) = aft::logging::write_terminal_log_sync(&terminal) {
-                    aft::logging::write_stderr_diagnostic(&format!(
-                        "[aft] terminal log persistence failed: {error}; {terminal}\n"
-                    ));
+                    aft::logging::write_stderr_diagnostic(
+                        log::Level::Error,
+                        &format!("terminal log persistence failed: {error}; {terminal}"),
+                    );
                 }
                 #[cfg(debug_assertions)]
                 storage_lease_exit_probe();
@@ -896,7 +908,8 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
             // the supervisor respawns any non-zero exit, and a distinct code keeps
             // it separate from attach/auth failures in the supervisor's ledger.
             Err(aft::subc::SubcError::ConnectionLost) => {
-                aft::slog_error!(
+                tracing::error!(
+                    code = "connection_lost",
                     "subc connection lost after attach; exiting for supervisor restart"
                 );
                 aft::ort_lifecycle::exit_process(exit_after_log_flush(
@@ -904,19 +917,20 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                 ));
             }
             Err(aft::subc::SubcError::ActorFatal) => {
-                aft::slog_error!(
+                tracing::error!(
+                    code = "actor_fatal",
                     "executor actor went fatal after attach; exiting for supervisor restart"
                 );
                 aft::ort_lifecycle::exit_process(exit_after_log_flush(SUBC_ACTOR_FATAL_EXIT_CODE));
             }
             Err(error) => {
-                aft::slog_error!("subc attach failed: {error}");
+                log_subc_attach_failure(&connection_file, &error);
                 aft::ort_lifecycle::exit_process(exit_after_log_flush(1));
             }
         }
     }
 
-    aft::slog_info!("started, pid {}", std::process::id());
+    tracing::info!(pid = std::process::id(), "standalone bridge started");
 
     aft::commands::configure::register_runtime_hooks();
     aft::commands::register_shell_handlers();
@@ -952,7 +966,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         .current()
         .set_progress_sender(Some(Arc::new(Box::new(move |frame: PushFrame| {
             let Ok(mut writer) = stdout_writer.lock() else {
-                aft::slog_error!("stdout push frame lock poisoned; shutting down bridge");
+                tracing::error!("stdout push frame lock poisoned; shutting down bridge");
                 shutdown_from_push.store(true, Ordering::SeqCst);
                 return;
             };
@@ -1076,7 +1090,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     // instead of at the next poll. Runtime drains keep their
                     // own schedule (the timeout branches below).
                     if let Err(e) = write_ready_pending(registry.current(), &mut pending) {
-                        aft::slog_error!("stdout write error: {}", e);
+                        tracing::error!(code = ?e.kind(), error = %e, "writing to stdout failed");
                         break;
                     }
                     continue;
@@ -1086,7 +1100,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     // exactly as they were while an edit ran inline; only the
                     // edit's own deferred response is polled.
                     if let Err(e) = write_ready_pending(registry.current(), &mut pending) {
-                        aft::slog_error!("stdout write error: {}", e);
+                        tracing::error!(code = ?e.kind(), error = %e, "writing to stdout failed");
                         break;
                     }
                     continue;
@@ -1096,7 +1110,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     // finish the edit and replay them before shutting down.
                     let _ = deferred_wake_rx.recv_timeout(VALIDATION_GATE_POLL_INTERVAL);
                     if let Err(e) = write_ready_pending(registry.current(), &mut pending) {
-                        aft::slog_error!("stdout write error: {}", e);
+                        tracing::error!(code = ?e.kind(), error = %e, "writing to stdout failed");
                         break;
                     }
                     continue;
@@ -1112,7 +1126,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                         &mut configure_maintenance,
                         &mut collect_queued,
                     ) {
-                        aft::slog_error!("stdout write error: {}", e);
+                        tracing::error!(code = ?e.kind(), error = %e, "writing to stdout failed");
                         break;
                     }
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1128,7 +1142,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                 LoopInput::Disconnected => {
                     // Human-readable reason line; the phase markers below cover the
                     // shutdown sequence itself. protocol_test asserts this banner.
-                    aft::slog_info!("stdin closed, shutting down");
+                    tracing::info!("stdin closed, shutting down");
                     graceful_stdin_shutdown = true;
                     break;
                 }
@@ -1140,12 +1154,12 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
             Err(e) => {
                 if let Some(response) = recoverable_stdin_error(e) {
                     if let Err(error) = write_response(registry.current(), &response) {
-                        aft::slog_error!("stdout write error: {}", error);
+                        tracing::error!(code = ?error.kind(), error = %error, "writing to stdout failed");
                         break;
                     }
                     continue;
                 }
-                aft::slog_error!("stdin read error: {}", e);
+                tracing::error!(code = ?e.kind(), error = %e, "reading from stdin failed");
                 break;
             }
         };
@@ -1177,7 +1191,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                 {
                     let terminal = database_retry.take().unwrap().cancelled();
                     if let Err(error) = write_response(registry.current(), &terminal) {
-                        aft::slog_error!("stdout write error: {error}");
+                        tracing::error!(code = ?error.kind(), error = %error, "writing to stdout failed");
                         break;
                     }
                     Some(Response::success(
@@ -1194,7 +1208,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                                 registry.current(),
                                 &input_queue_full_response(&req.id),
                             ) {
-                                aft::slog_error!("stdout write error: {}", error);
+                                tracing::error!(code = ?error.kind(), error = %error, "writing to stdout failed");
                                 break;
                             }
                         }
@@ -1220,11 +1234,11 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     let session_id = req.session().to_string();
                     let command = req.command.clone();
                     let attach_command = attach_command_for_request(&req);
-                    let session_id_for_log = req.session_id.clone();
                     // Standalone requests share one selected runtime. The envelope
                     // has no separate root selector, so do not infer a runtime from
                     // a file path inside an individual tool's arguments.
                     let runtime = registry.current();
+                    let log_session = standalone_log_session(&req, runtime);
                     if retry_epoch.is_none()
                         && database_retry.is_none()
                         && runtime.claim_database_runtime_retry(
@@ -1244,7 +1258,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     // standalone response finalization.
                     let _request_pin = runtime.pin_config();
                     let dispatch_result = catch_unwind(AssertUnwindSafe(|| {
-                        log_ctx::with_session(session_id_for_log, || {
+                        log_ctx::with_context(log_session, || {
                             dispatch_with_pending_admission(req, runtime, &mut pending)
                         })
                     }));
@@ -1295,10 +1309,11 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                 // with a copy the client kept. The parser error itself is
                 // bounded because serde can quote a mistyped value in it.
                 let error_text = aft::log_redact::aft_redactor(&e.to_string()).into_owned();
-                aft::slog_error!(
-                    "parse error: {} ({})",
-                    aft::log_redact::truncate_for_log(&error_text, PARSE_ERROR_LOG_BYTES),
-                    aft::log_redact::unlogged_input_summary(trimmed)
+                tracing::error!(
+                    code = "parse_error",
+                    error = %aft::log_redact::truncate_for_log(&error_text, PARSE_ERROR_LOG_BYTES),
+                    input_summary = %aft::log_redact::unlogged_input_summary(trimmed),
+                    "bridge refused a malformed request"
                 );
                 Some(Response::error(
                     parse_error_request_id(trimmed),
@@ -1316,7 +1331,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     .clear_request_handles_progress(&request_id);
             }
             if let Err(e) = result {
-                aft::slog_error!("stdout write error: {}", e);
+                tracing::error!(code = ?e.kind(), error = %e, "writing to stdout failed");
                 break;
             }
         }
@@ -1325,7 +1340,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
             drain_configure_warning_events_for_registry(&registry);
         }
         if let Err(e) = write_ready_pending(registry.current(), &mut pending) {
-            aft::slog_error!("stdout write error: {}", e);
+            tracing::error!(code = ?e.kind(), error = %e, "writing to stdout failed");
             break;
         }
         if shutdown_after_response || shutdown_requested.load(Ordering::SeqCst) {
@@ -1364,7 +1379,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     );
     if let Some(retry) = database_retry {
         if let Err(error) = write_response(registry.current(), &retry.cancelled()) {
-            aft::slog_error!("stdout write error while emitting shutdown terminal: {error}");
+            tracing::error!(code = ?error.kind(), error = %error, "writing a shutdown response to stdout failed");
         }
     }
     pending.drain_on_shutdown_delivering(registry.current(), |mut resolved| {
@@ -1375,7 +1390,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
             &resolved.attach_command,
         );
         if let Err(error) = write_response(registry.current(), &resolved.response) {
-            aft::slog_error!("stdout write error while emitting shutdown terminal: {error}");
+            tracing::error!(code = ?error.kind(), error = %error, "writing a shutdown response to stdout failed");
         }
         registry
             .current()
@@ -1638,7 +1653,7 @@ fn install_signal_handler(bg_registries: Vec<BgTaskRegistry>, lsp_children: LspC
     ]);
     let Ok(mut signals) = signals else {
         if let Err(error) = signals {
-            aft::slog_error!("failed to install signal handlers: {error}");
+            tracing::error!(code = ?error.kind(), error = %error, "failed to install signal handlers");
         }
         return;
     };
@@ -1679,7 +1694,7 @@ fn install_subc_signal_handler(
     ]);
     let Ok(mut signals) = signals else {
         if let Err(error) = signals {
-            aft::slog_error!("failed to install subc signal handlers: {error}");
+            tracing::error!(code = ?error.kind(), error = %error, "failed to install subc signal handlers");
         }
         return;
     };
@@ -1775,7 +1790,7 @@ fn install_signal_handler(bg_registries: Vec<BgTaskRegistry>, lsp_children: LspC
         // callback only uses cloneable registries stored in OnceLock.
         let ok = unsafe { SetConsoleCtrlHandler(Some(windows_console_handler), 1) };
         if ok == 0 {
-            aft::slog_error!("failed to install Windows console control handler");
+            tracing::error!("failed to install Windows console control handler");
         }
     }
 
@@ -1785,15 +1800,25 @@ fn install_signal_handler(bg_registries: Vec<BgTaskRegistry>, lsp_children: LspC
     }
 }
 
+fn log_subc_attach_failure(connection_file: &std::path::Path, error: &aft::subc::SubcError) {
+    tracing::error!(
+        code = error.code(),
+        path = %connection_file.display(),
+        error = %error,
+        "subc attach failed"
+    );
+}
+
 fn write_push_frame_or_request_shutdown(
     writer: &mut impl Write,
     frame: &PushFrame,
     shutdown_requested: &AtomicBool,
 ) {
     if let Err(error) = write_push_frame(writer, frame) {
-        aft::slog_error!(
-            "stdout push frame write error: {}; shutting down bridge",
-            error
+        tracing::error!(
+            code = ?error.kind(),
+            error = %error,
+            "writing a push frame failed; shutting down the bridge"
         );
         shutdown_requested.store(true, Ordering::SeqCst);
     }
@@ -1805,10 +1830,10 @@ fn dispatch_panic_response(
     payload: &(dyn std::any::Any + Send),
 ) -> Response {
     let panic_message = panic_payload_message(payload);
-    aft::slog_error!(
-        "command '{}' panicked: {}; shutting down bridge",
-        command,
-        panic_message
+    tracing::error!(
+        command = command,
+        error = %panic_message,
+        "bridge command panicked; shutting down the bridge"
     );
     Response::error(
         request_id,
@@ -2102,6 +2127,22 @@ fn attach_command_for_request(req: &RawRequest) -> String {
     }
 }
 
+fn standalone_log_session(req: &RawRequest, ctx: &AppContext) -> Option<log_ctx::SessionContext> {
+    let session = req.session_id.clone()?;
+    // A standalone client configures its own harness; tool arguments are not
+    // an identity source, and requests before configure may not have one.
+    let harness = if req.command == "configure" {
+        req.params
+            .get("harness")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|label| label.parse::<aft_base::harness::Harness>().ok())
+    } else {
+        ctx.config().harness.clone()
+    };
+    let issuer = harness.map(|harness| harness.wire_label());
+    Some(log_ctx::SessionContext::new(session, issuer.as_deref()))
+}
+
 fn tool_call_name(req: &RawRequest) -> Option<&str> {
     (req.command == "tool_call")
         .then(|| req.params.get("name").and_then(serde_json::Value::as_str))
@@ -2142,7 +2183,7 @@ fn handle_dispatch_deferred(req: RawRequest, ctx: Arc<AppContext>) -> DispatchOu
     let shutdown_command = attach_command.clone();
     let cancellation = aft::executor::JobCancellation::new();
     let worker_cancellation = cancellation.clone();
-    let worker_session_id = req.session_id.clone();
+    let worker_log_session = standalone_log_session(&req, &ctx);
     let disconnected_request_id = request_id.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     let admitted_config = ctx.config();
@@ -2163,7 +2204,7 @@ fn handle_dispatch_deferred(req: RawRequest, ctx: Arc<AppContext>) -> DispatchOu
             &id,
             &command,
             tx,
-            || log_ctx::with_session(worker_session_id, || dispatch(req, &ctx)),
+            || log_ctx::with_context(worker_log_session, || dispatch(req, &ctx)),
             wake_standalone_loop_for_deferred_response,
         );
     });
@@ -2429,7 +2470,7 @@ fn dispatch_with_offloaded_validation(req: RawRequest, ctx: Arc<AppContext>) -> 
     let request_id = req.id.clone();
     let session_id = req.session().to_string();
     let attach_command = attach_command_for_request(&req);
-    let worker_session_id = req.session_id.clone();
+    let worker_log_session = standalone_log_session(&req, &ctx);
     let (tx, rx) = mpsc::channel::<OffloadedEditEvent>();
     let started_tx = tx.clone();
     let admitted_config = ctx.config();
@@ -2444,7 +2485,7 @@ fn dispatch_with_offloaded_validation(req: RawRequest, ctx: Arc<AppContext>) -> 
                 Box::new(move || {
                     let _ = started_tx.send(OffloadedEditEvent::ValidationStarted);
                 }),
-                || log_ctx::with_session(worker_session_id, || dispatch(req, &ctx)),
+                || log_ctx::with_context(worker_log_session, || dispatch(req, &ctx)),
             )
         }));
         let _ = tx.send(OffloadedEditEvent::Finished(result));

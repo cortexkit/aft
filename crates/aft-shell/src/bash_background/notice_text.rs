@@ -214,7 +214,12 @@ pub fn long_running(value: &Value) -> String {
         }
         None => String::new(),
     };
-    wrap("BACKGROUND BASH STILL RUNNING", &format!("- {} still running after {}{timing}: {command}\nUse bash_status({{ taskId: \"...\" }}) to inspect output or bash_kill({{ taskId: \"...\" }}) to terminate.",
+    let wait = if value["waiting_for_server"].as_bool() == Some(true) {
+        "\nWaiting in line doesn't use up the job's time limit."
+    } else {
+        ""
+    };
+    wrap("BACKGROUND BASH STILL RUNNING", &format!("- {} still running after {}{timing}: {command}\nUse bash_status({{ taskId: \"...\" }}) to inspect output or bash_kill({{ taskId: \"...\" }}) to terminate.{wait}",
         string(value, "task_id"), duration(value["elapsed_ms"].as_f64().unwrap_or(0.0))))
 }
 

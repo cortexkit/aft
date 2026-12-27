@@ -3,10 +3,14 @@ mod handle;
 mod queue_trace;
 pub mod root_lifecycle;
 mod single_flight;
+mod work_index;
+#[cfg(test)]
+mod work_index_tests;
 pub use context::{ExecutorApp, ExecutorContext};
 use queue_trace::QueueBlocker;
 pub use queue_trace::{current_queue_observation, QueueObservation};
 pub use root_lifecycle::SubcLifecycleAdmission;
+use work_index::{DispatchSweep, DispatchWork};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -1469,7 +1473,8 @@ impl<C: ExecutorContext> Drop for ExecutorInner<C> {
         // Stop maintenance before joining workers. Queued closures must also
         // release their captured builders instead of surviving a stopped loop.
         {
-            let mut state = self.state.lock();
+            let mut guard = self.state.lock();
+            let state = &mut *guard;
             for job in state.running_jobs.values() {
                 if job.job_class == JobClass::Maintenance {
                     if let Some(token) = &job.cancellation {
@@ -1477,8 +1482,9 @@ impl<C: ExecutorContext> Drop for ExecutorInner<C> {
                     }
                 }
             }
-            for actor in state.actors.values_mut() {
+            for (root, actor) in &mut state.actors {
                 actor.maintenance.cancel_queued_jobs();
+                state.dispatch_work.sync(root, actor);
             }
         }
         let _ = self.event_tx.send(SchedulerEvent::<C>::Shutdown);
@@ -1507,11 +1513,12 @@ struct SchedulerState<C: ExecutorContext> {
     pub actors: HashMap<ProjectRootId, ActorState<C>>,
     #[cfg(not(any(test, feature = "test-support")))]
     actors: HashMap<ProjectRootId, ActorState<C>>,
-    #[cfg(any(test, feature = "test-support"))]
-    pub actor_order: Vec<ProjectRootId>,
-    #[cfg(not(any(test, feature = "test-support")))]
-    actor_order: Vec<ProjectRootId>,
+    dispatch_work: DispatchWork,
     cursor: usize,
+    #[cfg(test)]
+    dense_dispatch: bool,
+    #[cfg(test)]
+    dispatch_roots_examined: usize,
     #[cfg(any(test, feature = "test-support"))]
     pub idle_workers: usize,
     #[cfg(not(any(test, feature = "test-support")))]
@@ -1547,8 +1554,12 @@ impl<C: ExecutorContext> SchedulerState<C> {
     fn new(config: EffectiveConfig) -> Self {
         Self {
             actors: HashMap::new(),
-            actor_order: Vec::new(),
+            dispatch_work: DispatchWork::default(),
             cursor: 0,
+            #[cfg(test)]
+            dense_dispatch: false,
+            #[cfg(test)]
+            dispatch_roots_examined: 0,
             idle_workers: config.total_workers(),
             interactive_inflight: 0,
             maintenance_inflight: 0,
@@ -1569,8 +1580,9 @@ impl<C: ExecutorContext> SchedulerState<C> {
             return None;
         }
         let next = self
-            .actors
-            .values()
+            .dispatch_work
+            .roots()
+            .filter_map(|root| self.actors.get(root))
             .flat_map(|actor| actor.interactive.queue(Lane::Mutating).iter())
             .filter_map(|job| job.not_before)
             .min();
@@ -1602,7 +1614,11 @@ impl<C: ExecutorContext> SchedulerState<C> {
             .max();
         let mut interactive = QueueSnapshotAccumulator::default();
         let mut maintenance = QueueSnapshotAccumulator::default();
-        for actor in self.actors.values() {
+        for actor in self
+            .dispatch_work
+            .roots()
+            .filter_map(|root| self.actors.get(root))
+        {
             interactive.add(actor.class_queues(JobClass::Interactive), now);
             maintenance.add(actor.class_queues(JobClass::Maintenance), now);
         }
@@ -1949,6 +1965,8 @@ fn duration_millis_u64(duration: Duration) -> u64 {
 test_support_visibility! {
 struct ActorState<C: ExecutorContext> {
     ctx: Arc<C>,
+    dispatch_slot: u64,
+    dispatch_indexed: bool,
     #[cfg(any(test, feature = "test-support"))]
     pub epoch: Arc<RwLock<()>>,
     #[cfg(not(any(test, feature = "test-support")))]
@@ -2005,6 +2023,8 @@ impl<C: ExecutorContext> ActorState<C> {
     fn new(ctx: Arc<C>) -> Self {
         Self {
             ctx,
+            dispatch_slot: 0,
+            dispatch_indexed: false,
             epoch: Arc::new(RwLock::new(())),
             read_inflight: 0,
             lsp_inflight: false,
@@ -3086,6 +3106,7 @@ fn complete_job<C: ExecutorContext>(
         if outcome == JobCompletionOutcome::Panicked && lane == Lane::Mutating {
             actor.fatal = true;
             actor.fail_queued_jobs();
+            state.dispatch_work.sync(&root_id, actor);
         }
     }
 
@@ -3114,6 +3135,7 @@ fn complete_job<C: ExecutorContext>(
                 let has_retry_time = queued.not_before.is_some();
                 actor.interactive.requeue_bind_job(queued);
                 actor.sync_waiting_writers();
+                state.dispatch_work.sync(&root_id, actor);
                 state.bind_retry_pending |= has_retry_time;
             }
             Some(_) => queued
@@ -3145,7 +3167,7 @@ fn dispatch_runnable<C: ExecutorContext>(
     event_tx: &Sender<SchedulerEvent<C>>,
     nonrunnable_dispatches: &AtomicUsize,
 ) {
-    while state.idle_workers > 0 && !state.actor_order.is_empty() {
+    while state.idle_workers > 0 && !state.dispatch_work.is_empty() {
         let mut made_progress = false;
         let mut dispatch_failed = false;
 
@@ -3246,23 +3268,13 @@ fn dispatch_runnable_class<C: ExecutorContext>(
     nonrunnable_dispatches: &AtomicUsize,
     dispatch_failed: &mut bool,
 ) -> bool {
-    if !can_dispatch_class(state, job_class) || state.actor_order.is_empty() {
-        return false;
-    }
-
-    let actor_count = state.actor_order.len();
+    let mut sweep = DispatchSweep::new(&state.dispatch_work);
     let mut made_progress = false;
 
-    for _ in 0..actor_count {
-        if !can_dispatch_class(state, job_class) || state.actor_order.is_empty() {
+    while can_dispatch_class(state, job_class) {
+        let Some(root_id) = sweep.next(state, true) else {
             break;
-        }
-
-        if state.cursor >= state.actor_order.len() {
-            state.cursor = 0;
-        }
-        let root_id = state.actor_order[state.cursor].clone();
-        state.cursor = (state.cursor + 1) % state.actor_order.len();
+        };
         let newest_reader_started_at = match job_class {
             JobClass::Interactive => state.newest_in_flight_reader_started_at(&root_id),
             JobClass::Maintenance => None,
@@ -3276,11 +3288,13 @@ fn dispatch_runnable_class<C: ExecutorContext>(
             if actor.fatal {
                 actor.fail_queued_jobs();
                 actor.deficit = 0;
+                state.dispatch_work.sync(&root_id, actor);
                 continue;
             }
 
             if !actor.has_queued_jobs() {
                 actor.deficit = 0;
+                state.dispatch_work.sync(&root_id, actor);
                 continue;
             }
 
@@ -3294,14 +3308,18 @@ fn dispatch_runnable_class<C: ExecutorContext>(
                 continue;
             }
 
-            try_admit_actor(
+            let run_job = try_admit_actor(
                 &root_id,
                 actor,
                 AdmissionPass::Class(job_class),
                 &state.config,
                 heavy,
                 newest_reader_started_at,
-            )
+            );
+            if run_job.is_some() {
+                state.dispatch_work.sync(&root_id, actor);
+            }
+            run_job
         };
 
         if let Some(run_job) = run_job {
@@ -3329,21 +3347,48 @@ fn dispatch_queued_binds<C: ExecutorContext>(
     nonrunnable_dispatches: &AtomicUsize,
     dispatch_failed: &mut bool,
 ) -> bool {
-    let mut candidates = state
-        .actors
-        .iter()
-        .filter(|(_, actor)| !actor.fatal)
-        .filter_map(|(root_id, actor)| {
+    let candidate = |root_id: &ProjectRootId, actor: &ActorState<C>| {
+        if actor.fatal {
+            None
+        } else {
             actor
                 .interactive
                 .oldest_queued_bind_at()
                 .map(|queued_at| (queued_at, root_id.clone()))
-        })
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return false;
+        }
+    };
+    #[cfg(test)]
+    let dense = state.dense_dispatch;
+    #[cfg(not(test))]
+    let dense = false;
+    let mut candidates = if dense {
+        Vec::new()
+    } else {
+        #[cfg(test)]
+        {
+            state.dispatch_roots_examined += state.dispatch_work.roots().len();
+        }
+        state
+            .dispatch_work
+            .roots()
+            .filter_map(|root| candidate(root, state.actors.get(root)?))
+            .collect::<Vec<_>>()
+    };
+    candidates.sort_by_key(|entry| entry.0);
+    // Equal timestamps historically follow the actor map's iteration order.
+    // Recover that tie-break only when it can affect the outcome.
+    if dense || candidates.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        #[cfg(test)]
+        {
+            state.dispatch_roots_examined += state.actors.len();
+        }
+        candidates = state
+            .actors
+            .iter()
+            .filter_map(|(root, actor)| candidate(root, actor))
+            .collect();
+        candidates.sort_by_key(|entry| entry.0);
     }
-    candidates.sort_by(|left, right| left.0.cmp(&right.0));
 
     let mut made_progress = false;
     for (_, root_id) in candidates {
@@ -3359,14 +3404,18 @@ fn dispatch_queued_binds<C: ExecutorContext>(
             let Some(actor) = state.actors.get_mut(&root_id) else {
                 continue;
             };
-            try_admit_actor(
+            let run_job = try_admit_actor(
                 &root_id,
                 actor,
                 AdmissionPass::Bind,
                 &state.config,
                 heavy,
                 None,
-            )
+            );
+            if run_job.is_some() {
+                state.dispatch_work.sync(&root_id, actor);
+            }
+            run_job
         };
         if let Some(run_job) = run_job {
             made_progress = true;
@@ -3390,13 +3439,11 @@ fn dispatch_provider_metadata<C: ExecutorContext>(
     dispatch_failed: &mut bool,
 ) -> bool {
     let mut made_progress = false;
-    for _ in 0..state.actor_order.len() {
-        if state.idle_workers == 0 || state.provider_inflight >= state.config.provider_reserve {
+    let mut sweep = DispatchSweep::new(&state.dispatch_work);
+    while state.idle_workers > 0 && state.provider_inflight < state.config.provider_reserve {
+        let Some(root_id) = sweep.next(state, false) else {
             break;
-        }
-        state.cursor %= state.actor_order.len();
-        let root_id = state.actor_order[state.cursor].clone();
-        state.cursor = (state.cursor + 1) % state.actor_order.len();
+        };
         let Some(actor) = state.actors.get_mut(&root_id).filter(|actor| !actor.fatal) else {
             continue;
         };
@@ -3408,6 +3455,7 @@ fn dispatch_provider_metadata<C: ExecutorContext>(
             heavy,
             None,
         ) {
+            state.dispatch_work.sync(&root_id, actor);
             made_progress = true;
             if !launch_run_job(state, run_job, run_tx, event_tx, nonrunnable_dispatches) {
                 *dispatch_failed = true;
@@ -3436,7 +3484,8 @@ fn dispatch_side_lane<C: ExecutorContext>(
     dispatch_failed: &mut bool,
 ) -> bool {
     let mut made_progress = false;
-    for _ in 0..state.actor_order.len() {
+    let mut sweep = DispatchSweep::new(&state.dispatch_work);
+    loop {
         let can_dispatch = if pass == AdmissionPass::UrlFetch {
             can_dispatch_url_fetch(state)
         } else {
@@ -3445,13 +3494,14 @@ fn dispatch_side_lane<C: ExecutorContext>(
         if !can_dispatch {
             break;
         }
-        state.cursor %= state.actor_order.len();
-        let root_id = state.actor_order[state.cursor].clone();
-        state.cursor = (state.cursor + 1) % state.actor_order.len();
+        let Some(root_id) = sweep.next(state, false) else {
+            break;
+        };
         let Some(actor) = state.actors.get_mut(&root_id).filter(|actor| !actor.fatal) else {
             continue;
         };
         if let Some(run_job) = try_admit_actor(&root_id, actor, pass, &state.config, heavy, None) {
+            state.dispatch_work.sync(&root_id, actor);
             made_progress = true;
             if !launch_run_job(state, run_job, run_tx, event_tx, nonrunnable_dispatches) {
                 *dispatch_failed = true;

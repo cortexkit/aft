@@ -1122,14 +1122,11 @@ impl DispatchPathMetrics {
                 logged.insert(key, now);
                 // One scan covers every session's watches, so log each inside
                 // its own session's scope to tag it with that session.
-                crate::log_ctx::with_session(Some(session.clone()), || {
-                    crate::slog_warn!(
-                        "subc bg wake: pending watch remains unacked root={} session={} task={} watch={} age_ms={}",
-                        root.as_path().display(),
-                        session,
-                        task_id,
-                        watch_id,
-                        age_ms
+                crate::log_ctx::with_issuer(session.clone(), &identity.harness, || {
+                    tracing::warn!(
+                        root_path = %root.as_path().display(), session_id = %session,
+                        task_id = %task_id, watch_id = %watch_id, age_ms,
+                        "subc is still waiting for a watch acknowledgement"
                     );
                 });
             }
@@ -1471,6 +1468,7 @@ pub fn warn_slow_running_interactive_jobs_after(executor: &Executor, minimum_age
         } else {
             "zombie_reader"
         };
+        #[cfg(feature = "test-hooks")]
         let line = format!(
             "executor occupancy census: class=Interactive job={} command={} lane={:?} state={} age_ms={} root={}",
             job.request_id,
@@ -1480,7 +1478,12 @@ pub fn warn_slow_running_interactive_jobs_after(executor: &Executor, minimum_age
             job.age.as_millis(),
             job.root_id,
         );
-        log::warn!("{line}");
+        tracing::warn!(
+            class = "Interactive", job_id = %job.request_id, command = %job.command,
+            lane = ?job.lane, state, age_ms = job.age.as_millis(),
+            root_path = %job.root_id,
+            "an interactive executor job is still occupying its lane"
+        );
         #[cfg(feature = "test-hooks")]
         INTERACTIVE_OCCUPANCY_TEST_LOGS.with(|logs| logs.borrow_mut().push(line));
     }
@@ -1531,7 +1534,7 @@ pub(super) fn warn_slow_pending_binds(
         // The frame loop serves every session, so tag the line with the
         // session that requested this bind rather than whatever scope (if
         // any) the thread happens to be in.
-        crate::log_ctx::with_session(pending.session.clone(), || {
+        crate::log_ctx::with_context(pending.session.clone(), || {
             crate::slog_warn!("{breadcrumb}");
         });
     }

@@ -922,7 +922,7 @@ fn maintain_with_probe(
             Ok(()) => ensure_gh_entry(&shims_dir, &binary)?,
             Err(reason) => {
                 crate::slog_warn!(
-                    "[agent_child_env] refusing gh shim candidate {}: {reason}",
+                    "agent_child_env: refusing gh shim candidate {}: {reason}",
                     binary.display()
                 );
                 if !existing_gh_entry_is_valid(&shims_dir) {
@@ -1850,7 +1850,7 @@ fn refresh_legacy_git_hooks_until(
                     *stamp = legacy_path_stamp(&hook)?;
                     report.rewritten += 1;
                     crate::slog_info!(
-                        "[agent_child_env] upgraded legacy AFT Git hook {}",
+                        "agent_child_env: upgraded legacy AFT Git hook {}",
                         hook.display()
                     );
                 }
@@ -1889,12 +1889,12 @@ fn refresh_legacy_git_hooks_until(
     // a refresh that changed nothing is routine and logged at debug level.
     if report.rewritten > 0 || report.bounded {
         crate::slog_info!(
-            "[agent_child_env] Git hooks refresh {}: entries_examined={} hooks_examined={} rewritten={} bounded={}",
+            "agent_child_env: Git hooks refresh {}: entries_examined={} hooks_examined={} rewritten={} bounded={}",
             root.display(), report.entries_examined, report.hooks_examined, report.rewritten, report.bounded
         );
     } else {
         crate::slog_debug!(
-            "[agent_child_env] Git hooks refresh {}: entries_examined={} hooks_examined={} rewritten={} bounded={}",
+            "agent_child_env: Git hooks refresh {}: entries_examined={} hooks_examined={} rewritten={} bounded={}",
             root.display(), report.entries_examined, report.hooks_examined, report.rewritten, report.bounded
         );
     }
@@ -2181,7 +2181,7 @@ fn log_quarantined_hook_entries(hooks_dir: &Path, moved: &[PathBuf]) {
         .collect::<Vec<_>>()
         .join(", ");
     let message = format!(
-        "[agent_child_env] quarantined foreign content from AFT-owned Git hooks directory {}: {destinations}",
+        "agent_child_env: quarantined foreign content from AFT-owned Git hooks directory {}: {destinations}",
         hooks_dir.display()
     );
     crate::slog_warn!("{message}");

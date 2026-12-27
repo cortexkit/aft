@@ -1282,8 +1282,8 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     ExclusionEntry {
         file: "grep_executor.rs",
         enclosing_item: "diagnose_scope_counts, diagnose_scope_counts_unbounded, bounded_fallback_walk_files_with_limits_target, walk_files_unbounded, walk_each_file_unbounded",
-        location_or_primitive: "MAX_FALLBACK_WALK_FILES / FALLBACK_WALK_BUDGET",
-        reason: "bounded filesystem fallback and empty-scope exclusion probe; ignored directories are pruned and counted once, and an exhausted probe reports unknown/incomplete rather than claiming an empty filesystem",
+        location_or_primitive: "MAX_FALLBACK_WALK_FILES / FALLBACK_WALK_BUDGET / MAX_SCOPE_DIAGNOSTIC_ENTRIES / one-second diagnostic budget",
+        reason: "bounded filesystem fallback and empty-scope explanation; an exhausted explanation omits diagnostic counts without changing result coverage",
     },
     ExclusionEntry {
         file: "inspect/diagnostics_category.rs",

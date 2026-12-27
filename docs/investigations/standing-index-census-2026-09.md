@@ -4,10 +4,10 @@
 
 This is a read-only snapshot of eight `aft-*.log` generations, streamed from `~/.local/share/cortexkit/aft/logs/`, plus `cache-keys.json`. The captured log range is **2026-08-30 05:55:18Z through 2026-09-02 18:45:52Z**.
 
-The reproducible census is [`scripts/telemetry/index-census.py`](../../scripts/telemetry/index-census.py). It wrote these complete artifacts:
+The reproducible census is [`scripts/telemetry/index-census.py`](../../scripts/telemetry/index-census.py). It wrote these complete artifacts, which aren't published:
 
-- [`census-roots.csv`](data/standing-index-census-2026-09/census-roots.csv): one row for each of the 661 cached roots (93 primary checkouts, 568 worktrees; 250 paths still existed when measured).
-- [`census-summary.md`](data/standing-index-census-2026-09/census-summary.md): literal-pattern coverage, the full per-root metric table, shape rollup, and attribution gaps.
+- `census-roots.csv`: one row for each of the 661 cached roots (93 primary checkouts, 568 worktrees; 250 paths still existed when measured).
+- `census-summary.md`: literal-pattern coverage, the full per-root metric table, shape rollup, and attribution gaps.
 
 A worktree's repository label comes from the primary checkout with the same cache key. Git classification is based on the presence of `git_root_commit`, not on whether the path was still present. File shape uses `git ls-files` for git roots and an excluded-directory `find` walk otherwise; all measurements are `n/a` for paths that no longer exist.
 

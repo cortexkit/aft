@@ -1014,6 +1014,16 @@ pub fn reload_log_line(
     line
 }
 
+/// Publish policies shared by all roots. Apply them on configure and reload,
+/// not when an unbound context is created with default settings.
+pub(crate) fn publish_process_settings(config: &Config) {
+    aft_store::sync::set_macos_full_sync(config.durability.macos_full_sync);
+    crate::memory::profile::publish(config.memory);
+    aft_base::give_way::set_indexing_requested(
+        config.bash.priority == crate::config::CommandPriority::Low,
+    );
+}
+
 /// Call the setters that copy a changed live key into a component that keeps
 /// its own copy.
 fn push_live_setters(ctx: &AppContext, before: &Config, after: &Config) {

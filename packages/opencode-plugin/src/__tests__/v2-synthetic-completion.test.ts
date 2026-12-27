@@ -159,3 +159,23 @@ test("V2 completion stays retryable while a staged revert could discard syntheti
     expect(await Effect.runPromise(delivery.completion(wake))).toBe("already-delivered");
   }
 });
+
+test("V2 completion cannot wake a session stopped during the final admission lookup", async () => {
+  const host = inboxHost();
+  let stopped = false;
+  const delivery = new V2SessionDelivery(
+    {
+      ...host.session,
+      get: () =>
+        Effect.sync(() => {
+          stopped = true;
+          return {};
+        }),
+    },
+    undefined,
+    () => stopped,
+  );
+  const wake = { sessionID: "child", taskIDs: ["bash-undone"], text: "completed" };
+  expect(await Effect.runPromise(delivery.completion(wake))).toBe("not-delivered");
+  expect(host.inbox).toEqual([]);
+});

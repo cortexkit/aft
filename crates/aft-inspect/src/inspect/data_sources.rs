@@ -370,6 +370,7 @@ pub fn bound_inventory_within(
             wait_for_bind_change(binds, deadline, &wanted);
             continue;
         };
+        let _waiting = checkout.checkout().demand_index_build();
         loop {
             let mut generation = checkout.checkout().readiness_generation();
             match checkout.view() {

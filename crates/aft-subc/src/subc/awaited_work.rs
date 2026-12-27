@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use subc_client_rs::{CallError, CallOptions, ConsumerOptions, RouteHandle, SubcConsumer};
@@ -30,6 +31,11 @@ const CARD_PREPARATION_LIMIT: Duration = Duration::from_millis(50);
 // Match the foreground handoff's two-poll grace. Unlike the startup watchdog's
 // inline settle wait, a promotion can already answer with a task ID.
 const PROMOTION_REPLY_GRACE: Duration = super::PENDING_POLL_INTERVAL.saturating_mul(2);
+
+mod handoff_text;
+pub(in crate::subc) use handoff_text::{
+    finalize_timed_promotion_reply, promoted_task, set_awaited_handoff_text,
+};
 
 struct RetryLog(Option<tokio::time::Instant>);
 
@@ -219,6 +225,7 @@ pub(crate) struct Service {
     instance: String,
     runtime: tokio::runtime::Handle,
     wire: parking_lot::RwLock<Option<Arc<dyn Wire>>>,
+    advertised: AtomicBool,
     registrations: tokio::sync::Mutex<()>,
     // True for pending cleanups that stay tracked when sync returns unknown.
     terminal: parking_lot::Mutex<HashMap<String, bool>>,
@@ -234,6 +241,7 @@ impl Service {
             instance: instance.into(),
             runtime: tokio::runtime::Handle::current(),
             wire: Default::default(),
+            advertised: AtomicBool::new(false),
             registrations: Default::default(),
             terminal: Default::default(),
             cleanup_wake: tokio::sync::watch::Sender::new(()),
@@ -788,24 +796,11 @@ impl Promotion {
         let Some(budget) = promoted_reply_budget else {
             return self.finish_registration(registry, key, false).await;
         };
-        let deadline = budget.cap(budget.now() + PROMOTION_REPLY_GRACE);
-        let fallback = self.fallback.clone().drop_guard();
-        let expired = budget.now() >= deadline;
-        if expired {
-            self.fallback.cancel();
-        }
         let (promotion, registry, key) = (self.clone(), registry.clone(), key.to_owned());
-        // A blocking prepare or save cannot be stopped. Leave one owner to clear
-        // the opening state once it returns, even if the reply has already gone out.
-        let registration =
-            tokio::spawn(async move { promotion.finish_registration(&registry, &key, true).await });
-        if !expired {
-            if let Ok(Ok(opened)) = budget.timeout_at(deadline, registration).await {
-                fallback.disarm();
-                return opened;
-            }
-        }
-        false
+        bounded_registration(budget, &self.fallback, async move {
+            promotion.finish_registration(&registry, &key, true).await
+        })
+        .await
     }
 
     async fn finish_registration(
@@ -838,6 +833,29 @@ impl Promotion {
     }
 }
 
+async fn bounded_registration(
+    budget: ReplyBudget,
+    cancel: &CancellationToken,
+    registration: impl std::future::Future<Output = bool> + Send + 'static,
+) -> bool {
+    let deadline = budget.cap(budget.now() + PROMOTION_REPLY_GRACE);
+    let guard = cancel.clone().drop_guard();
+    let expired = budget.now() >= deadline;
+    if expired {
+        cancel.cancel();
+    }
+    // A blocking prepare or save cannot be stopped. Leave one owner to clear
+    // the opening state even if the reply has already gone out.
+    let registration = tokio::spawn(registration);
+    if !expired {
+        if let Ok(Ok(opened)) = budget.timeout_at(deadline, registration).await {
+            guard.disarm();
+            return opened;
+        }
+    }
+    false
+}
+
 fn explicit_background(args: &Value) -> bool {
     ["background", "pty"].iter().any(|key| {
         args.get(*key)
@@ -860,7 +878,9 @@ impl Candidate {
     fn for_worker(scope: Option<&ScopeStamp>, session: &str, args: &Value) -> Option<Self> {
         let scope = scope.filter(|scope| scope.kind == ScopeKind::Worker)?;
         let service = current_service()?;
-        service.wire()?;
+        if !service.advertised.load(Ordering::Acquire) && service.wire().is_none() {
+            return None;
+        }
         let label = args
             .get("description")
             .and_then(Value::as_str)
@@ -907,10 +927,20 @@ impl Candidate {
         &self,
         registry: &BgTaskRegistry,
         key: &str,
-        caller_waits: bool,
+        reply_budget: Option<ReplyBudget>,
     ) -> bool {
-        self.open_with_fallback(registry, key, caller_waits, None)
-            .await
+        let Some(budget) = reply_budget else {
+            return self.open_with_fallback(registry, key, false, None).await;
+        };
+        let cancel = CancellationToken::new();
+        let fallback = cancel.clone();
+        let (candidate, registry, key) = (self.clone(), registry.clone(), key.to_owned());
+        bounded_registration(budget, &cancel, async move {
+            candidate
+                .open_with_fallback(&registry, &key, true, Some(fallback))
+                .await
+        })
+        .await
     }
 
     async fn open_with_fallback(
@@ -1012,6 +1042,18 @@ fn current_service() -> Option<Arc<Service>> {
         return Some(service);
     }
     SERVICE.read().clone()
+}
+
+pub(super) fn available() -> bool {
+    current_service().is_some_and(|service| {
+        // A worker can keep this catalog through a coordination restart. Its
+        // later launches still need to report a failed registration.
+        let wire = service.wire.read();
+        if wire.is_some() {
+            service.advertised.store(true, Ordering::Release);
+        }
+        wire.is_some()
+    })
 }
 
 pub(super) fn start(path: &Path, executor: Arc<super::Executor>) {

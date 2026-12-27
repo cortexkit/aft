@@ -1,0 +1,1 @@
+- A Fonso can delete a harmful comment on a public repository: as the repository's bot when a stranger wrote it (at most ten in 24 hours, and the comment's text comes back with the answer), or with your own login.

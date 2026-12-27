@@ -2399,6 +2399,7 @@ impl BgTaskRegistry {
                     .as_secs()
                     .saturating_add(u64::from(limit.subsec_nanos() > 0));
                 preflight::RequestBuilder {
+                    task: Arc::clone(&task),
                     root: root.unwrap_or_else(|| workdir.clone()),
                     workdir,
                     command: command.to_owned(),

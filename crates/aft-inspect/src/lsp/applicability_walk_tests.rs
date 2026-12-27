@@ -45,6 +45,16 @@ fn dotnet_workspace_roots_refresh_when_a_named_solution_appears_or_disappears() 
     };
 
     assert!(lookup().candidates.is_empty());
+    // A walk isn't kept when something that it read outside the project, such
+    // as Git's settings, changed meanwhile or couldn't be read. Without a kept
+    // walk there are no names to match the new file against.
+    for _ in 0..50 {
+        if cache.metrics(&root).hits > 0 {
+            break;
+        }
+        lookup();
+    }
+    assert!(cache.metrics(&root).hits > 0, "no walk was kept");
     let solution = root.join("MyApp.SLNX");
     std::fs::write(&solution, "").unwrap();
     assert_eq!(

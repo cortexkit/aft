@@ -285,8 +285,8 @@ pub(super) fn tools(disabled: &[String], powershell_available: bool) -> Vec<Cata
 pub(crate) enum CatalogPreset {
     /// A primary session: every tool, with the wording the catalog always had.
     Head,
-    /// A delegated worker: the head tools plus `bash_watch`, worded for a
-    /// session that no completion reminder ever wakes.
+    /// A delegated worker: the head tools plus `bash_watch`. The bash text says
+    /// whether a completion can wake the worker when the catalog is fetched.
     Worker,
     /// A read-only session: only the tools that read or search code.
     Reader,
@@ -922,6 +922,7 @@ pub(super) fn catalog_for_route_with_override(
             confined,
             rich_ui: false,
             custody,
+            awaited_work: preset == CatalogPreset::Worker && super::awaited_work::available(),
             head,
         },
         text_override,
@@ -949,6 +950,7 @@ pub(super) fn catalog_for_rich_ui_request(
             confined,
             rich_ui: true,
             custody: false,
+            awaited_work: false,
             head,
         },
         text_override,
@@ -970,6 +972,7 @@ struct RenderOptions {
     confined: bool,
     rich_ui: bool,
     custody: bool,
+    awaited_work: bool,
     /// What a runner head's catalog follows; unused for every other catalog.
     head: HeadSettings,
 }
@@ -1285,6 +1288,7 @@ fn render_catalog_answer(
         confined: options.confined,
         hashline: hashline_enabled,
         worker_watch,
+        awaited_work: options.awaited_work,
     }
     .render(&mut answer.tools);
     let selects_tools = request.params.contains_key("tools");
@@ -1650,14 +1654,16 @@ fn log_scoped_preset_refusal_at(
         return;
     }
     if suppressed > 0 {
-        let line =
-            format!("tool call refusals suppressed={suppressed} session={session} root={root}");
-        crate::slog_warn!("{line}");
+        tracing::warn!(
+            reason = "missing_preset", suppressed_count = suppressed,
+            session_id = session, root_path = %root,
+            "repeated tool call refusals were suppressed"
+        );
     }
-    let line = format!(
-        "tool call refused: scoped route without preset tool={tool} session={session} root={root} channel={channel}"
+    tracing::warn!(
+        reason = "missing_preset", tool, session_id = session, root_path = %root, channel,
+        "tool call refused because the scoped route requires a preset"
     );
-    crate::slog_warn!("{line}");
 }
 
 // A keyed shell may ask an untrusted consumer for permission, but the
@@ -4723,6 +4729,68 @@ mod tests {
     }
 
     #[test]
+    fn worker_awaited_work_catalog_changes_only_bash_text_and_leaves_views_pinned() {
+        for (runon, local_secrets) in [(false, false), (true, false), (false, true), (true, true)] {
+            let render = |awaited_work| {
+                let (request, preset) = validate_catalog_request(preset_request("worker")).unwrap();
+                render_catalog(
+                    request,
+                    preset,
+                    &[],
+                    false,
+                    (runon, false),
+                    crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+                    RenderOptions {
+                        confined: false,
+                        rich_ui: false,
+                        custody: false,
+                        awaited_work,
+                        head: HeadSettings {
+                            local_secrets,
+                            ..HeadSettings::from_config(&crate::config::Config::default())
+                        },
+                    },
+                    None,
+                )
+                .unwrap()
+                .answer
+            };
+            let old = render(false);
+            let mut active = render(true);
+            let old_text = description(&old, "bash");
+            let expected = old_text
+                .replace("One that runs long moves to the background as a task that never wakes you.", "One that runs long moves to the background, and its result reaches you when it ends, even after you end your turn.")
+                .replace(", then wait on it with bash_watch before you report; never poll bash_status in a loop", "; never poll bash_status in a loop");
+            assert_ne!(expected, old_text);
+            assert_eq!(description(&active, "bash"), expected);
+            for catalog in [&old, &active] {
+                let bash = catalog["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["name"] == "bash")
+                    .unwrap();
+                let tool: CatalogTool = serde_json::from_value(bash.clone()).unwrap();
+                let pin = tool.schema_pin().encode().unwrap();
+                let answer = super::super::tool_views::answer(json!({"pins":[pin]})).unwrap();
+                let view: cortexkit_role_tool_provider::views::ViewManifest =
+                    serde_json::from_value(answer["views"][&pin].clone()).unwrap();
+                assert!(view.check_pin(&pin).unwrap());
+            }
+            for field in ["generation", "catalog_digest"] {
+                active[field] = old[field].clone();
+            }
+            active["tools"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|entry| entry["name"] == "bash")
+                .unwrap()["description"] = json!(old_text);
+            assert_eq!(active, old, "runon={runon} local_secrets={local_secrets}");
+        }
+    }
+
+    #[test]
     fn warm_admission_does_not_rebuild_catalog_or_validator() {
         let request = call("read", json!({"filePath": "src/main.rs", "limit": 200}));
         admit(&request, false, &[], true, "session", true).unwrap();
@@ -7707,12 +7775,12 @@ mod tests {
         let root = root.display().to_string();
         assert_eq!(lines.len(), 3, "captured warning lines: {lines:?}");
         let refusal = format!(
-            "tool call refused: scoped route without preset tool=status session={session} root={root} channel={channel}"
+            "tool call refused because the scoped route requires a preset reason=missing_preset tool=status session_id={session} root_path={root} channel={channel}"
         );
         assert!(lines[0].ends_with(&refusal), "{}", lines[0]);
         assert!(
             lines[1].ends_with(&format!(
-                "tool call refusals suppressed=4 session={session} root={root}"
+                "repeated tool call refusals were suppressed reason=missing_preset suppressed_count=4 session_id={session} root_path={root}"
             )),
             "{}",
             lines[1]
@@ -10879,7 +10947,7 @@ pub(in crate::subc) mod route_tests {
         let completed = trace
             .finish(now, now, now, reply.frame.body.len(), None)
             .expect("tool.catalog trace must have executor and writer timings");
-        assert_eq!(completed.session, "catalog-session");
+        assert_eq!(completed.session.id(), "catalog-session");
         assert!(warmup_still_pending);
         assert_eq!(executor.heavy_permits(), 1);
     }
@@ -11555,7 +11623,7 @@ pub(in crate::subc) mod route_tests {
             identity.spawn_principal.clone(),
             || {
                 crate::sandbox_spawn::with_worker_jail(true, || {
-                    crate::log_ctx::with_session(Some(identity.session.clone()), || {
+                    crate::log_ctx::with_issuer(identity.session.clone(), &identity.harness, || {
                         ToolLaunchPolicy::resolve(&ctx)
                     })
                 })

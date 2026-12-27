@@ -15,6 +15,7 @@ use crate::data_layer::host::IndexHost;
 use crate::data_layer::read_fence::read_deny;
 use crate::data_layer::text_scope::CandidatePlan;
 use crate::grep_executor::{GrepExecutionPhaseTimings, GrepParams, GrepScope};
+use crate::path_identity::normalize_path;
 use crate::pattern_compile::CompiledPattern;
 use crate::search_index::{
     GrepMatch, GrepQueryPhaseTimings, GrepResult, IndexStatus, PathFilters, SearchIndexSnapshot,
@@ -674,6 +675,13 @@ pub fn grep_fan_out(
         } else {
             params.max_results
         };
+        let scoped_filters;
+        let filters = if normalize_path(search_root) != normalize_path(session.root()) {
+            scoped_filters = filters.clone().with_secondary_filter_root(search_root);
+            &scoped_filters
+        } else {
+            filters
+        };
         let mut sources = Vec::new();
         for (child, text) in child_texts(ctx, session, search_root) {
             let text = match text {
@@ -944,6 +952,7 @@ pub fn glob_fan_out(
         let index_started = Instant::now();
         let children = child_texts(ctx, session, &search_root);
         answer.index_wait += index_started.elapsed();
+        let scoped = normalize_path(&search_root) != normalize_path(session.root());
         for (child, text) in children {
             let text = match text {
                 Ok(text) => text,
@@ -952,6 +961,7 @@ pub fn glob_fan_out(
                     continue;
                 }
             };
+            let secondary_root = scoped.then_some(child.root.as_path());
             if matches!(text, ChildText::Loading) {
                 let child_root = if search_root.starts_with(&child.root) {
                     &search_root
@@ -959,6 +969,10 @@ pub fn glob_fan_out(
                     &child.root
                 };
                 let walk_started = Instant::now();
+                let filters = secondary_root.map_or_else(
+                    || filters.clone(),
+                    |root| filters.clone().with_secondary_filter_root(root),
+                );
                 let outcome = crate::grep_executor::bounded_fallback_walk_files_for_target(
                     &search_root,
                     child_root,
@@ -988,7 +1002,7 @@ pub fn glob_fan_out(
             }
             let snapshot = text.listing();
             let (files, scope_has_files, visited) =
-                snapshot.glob_profiled(pattern, &search_root, false);
+                snapshot.glob_profiled(pattern, &search_root, secondary_root, false);
             answer.indexed = true;
             answer
                 .indexed_mtimes

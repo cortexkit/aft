@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use aft_base::give_way::{indexing_requested, lower_indexing_thread};
+use ort::environment::ThreadManager;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::RunOptions;
 use ort::session::Session;
@@ -256,6 +258,48 @@ enum InferenceRole {
     Query,
 }
 
+impl InferenceRole {
+    fn gives_way(self) -> bool {
+        // Search calls use their own query session and never wait for indexing to embed files.
+        self == Self::Build && indexing_requested()
+    }
+}
+
+struct LoweredOrtThreads;
+
+impl ThreadManager for LoweredOrtThreads {
+    type Thread = std::thread::JoinHandle<()>;
+
+    fn create(&self, work: impl FnOnce() + Send + 'static) -> ort::Result<Self::Thread> {
+        std::thread::Builder::new()
+            .name("aft-embedding-ort".into())
+            .spawn(move || {
+                lower_indexing_thread();
+                work();
+            })
+            .map_err(|error| ort::Error::new(error.to_string()))
+    }
+
+    fn join(thread: Self::Thread) -> ort::Result<()> {
+        thread
+            .join()
+            .map_err(|_| ort::Error::new("embedding worker panicked"))
+    }
+}
+
+fn inference_caller(lowered: bool) -> Option<Arc<rayon::ThreadPool>> {
+    if !lowered {
+        return None;
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .thread_name(|_| "aft-embedding-caller".into())
+        .start_handler(|_| lower_indexing_thread())
+        .build()
+        .ok()
+        .map(Arc::new)
+}
+
 const MODEL_IDLE_TTL: Duration = Duration::from_secs(60);
 // MiniLM and its lowercase alias are the only accepted model ids. Each role
 // shares one session across every root, rather than allocating per-root copies.
@@ -334,6 +378,12 @@ pub(crate) fn session_memory() -> EmbeddingSessionMemory {
 }
 
 impl ResidentModel {
+    fn needs_session(&self, lowered: bool) -> bool {
+        self.model
+            .as_ref()
+            .is_none_or(|model| model.lowered != lowered)
+    }
+
     fn release_if_idle(&mut self, now: Instant) {
         if self.role == InferenceRole::Build
             && now.saturating_duration_since(self.last_used) >= MODEL_IDLE_TTL
@@ -392,11 +442,16 @@ impl LocalEmbedder {
             .shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if resident.model.is_none() {
+        let lowered = resident.role.gives_way();
+        if resident.needs_session(lowered) {
+            // Native threads keep their original priority. Retire the old
+            // session before loading its replacement so their arenas do not overlap.
+            resident.model.take();
             resident.model = Some(NativeEmbedder::with_cache_dir(
                 "all-MiniLM-L6-v2",
                 resident.role,
                 self.cache_dir.as_deref(),
+                lowered,
             )?);
             if resident.role == InferenceRole::Build {
                 notify_build_model_loaded();
@@ -424,7 +479,12 @@ fn shared_model(
         return Ok(shared);
     }
     let shared = Arc::new(Mutex::new(ResidentModel {
-        model: Some(NativeEmbedder::with_cache_dir(model, role, cache_dir)?),
+        model: Some(NativeEmbedder::with_cache_dir(
+            model,
+            role,
+            cache_dir,
+            role.gives_way(),
+        )?),
         last_used: Instant::now(),
         role,
     }));
@@ -453,6 +513,10 @@ struct NativeEmbedder {
     run_options: ManuallyDrop<RunOptions>,
     model_bytes: u64,
     role: InferenceRole,
+    lowered: bool,
+    // ORT counts its calling thread among the inference threads. Keep that
+    // work off the normal fill coordinator without increasing ORT's cap.
+    caller: Option<Arc<rayon::ThreadPool>>,
     #[cfg(test)]
     model_path: PathBuf,
 }
@@ -462,13 +526,14 @@ impl NativeEmbedder {
     /// supported as the local backend (matches the prior fastembed surface).
     #[cfg(test)]
     fn new(model: &str, role: InferenceRole) -> Result<Self, String> {
-        Self::with_cache_dir(model, role, None)
+        Self::with_cache_dir(model, role, None, role.gives_way())
     }
 
     fn with_cache_dir(
         model: &str,
         role: InferenceRole,
         cache_dir: Option<&Path>,
+        lowered: bool,
     ) -> Result<Self, String> {
         validate_model(model)?;
 
@@ -491,17 +556,32 @@ impl NativeEmbedder {
         let _ort_section = crate::ort_lifecycle::enter().ok_or_else(|| {
             "semantic embedder not started: the process is shutting down".to_string()
         })?;
-        let session = Session::builder()
-            .map_err(|e| format!("failed to create ONNX session builder: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| format!("failed to set ONNX optimization level: {e}"))?
-            .with_intra_threads(threads)
-            .map_err(|e| format!("failed to set ONNX intra-op threads: {e}"))?
-            .commit_from_file(&model_path)
-            // Route through the shared formatter so a missing/incompatible ONNX
-            // Runtime (dlopen failure) yields the actionable install hint rather
-            // than a raw ort error.
-            .map_err(format_embedding_init_error)?;
+        let caller = inference_caller(lowered);
+        let load = || {
+            let builder = Session::builder()
+                .map_err(|e| format!("failed to create ONNX session builder: {e}"))?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| format!("failed to set ONNX optimization level: {e}"))?
+                .with_intra_threads(threads)
+                .map_err(|e| format!("failed to set ONNX intra-op threads: {e}"))?;
+            // Linux pthreads inherit nice, but macOS pthreads don't promise
+            // to copy the creator's requested QoS. Set it explicitly for this
+            // session's native workers, not for the ORT environment.
+            let builder = if lowered {
+                builder
+                    .with_thread_manager(LoweredOrtThreads)
+                    .map_err(|e| format!("failed to set ONNX thread manager: {e}"))?
+            } else {
+                builder
+            };
+            builder
+                .commit_from_file(&model_path)
+                .map_err(format_embedding_init_error)
+        };
+        let session = match &caller {
+            Some(pool) => crate::alloc_trace::install(pool, load),
+            None => load(),
+        }?;
 
         let mut run_options =
             RunOptions::new().map_err(|e| format!("failed to create ONNX run options: {e}"))?;
@@ -559,6 +639,8 @@ impl NativeEmbedder {
             run_options: ManuallyDrop::new(run_options),
             model_bytes,
             role,
+            lowered,
+            caller,
             #[cfg(test)]
             model_path,
         })
@@ -593,6 +675,16 @@ impl NativeEmbedder {
                 .map_err(|e| format!("tokenize batch: {e}"))?
         };
 
+        match self.caller.clone() {
+            Some(pool) => crate::alloc_trace::install(&pool, || self.embed_encodings(&encodings)),
+            None => self.embed_encodings(&encodings),
+        }
+    }
+
+    fn embed_encodings(
+        &mut self,
+        encodings: &[tokenizers::Encoding],
+    ) -> Result<Vec<Vec<f32>>, String> {
         // Greedily partition (order-preserving) into sub-batches bounded by the
         // attention-unit budget. `cost = (count) × max_len²`; flush before
         // adding a row that would exceed the budget.
@@ -849,6 +941,76 @@ mod tests {
     };
     use std::io::Write;
     use tokenizers::Tokenizer;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn indexing_priority_reaches_the_onnx_caller_and_native_worker() {
+        use super::{inference_caller, LoweredOrtThreads, ThreadManager};
+        use crate::data_layer::priority_test::{priority, LOWERED};
+
+        assert!(inference_caller(false).is_none());
+        let caller = inference_caller(true).unwrap();
+        assert_eq!(caller.install(priority), LOWERED);
+        let (report, observed) = std::sync::mpsc::channel();
+        let worker = LoweredOrtThreads
+            .create(move || report.send(priority()).unwrap())
+            .unwrap();
+        LoweredOrtThreads::join(worker).unwrap();
+        assert_eq!(observed.recv().unwrap(), LOWERED);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    #[ignore = "requires cached MiniLM and ONNX Runtime; run explicitly with ORT_DYLIB_PATH"]
+    fn indexing_priority_rebuilds_only_the_native_build_session() {
+        use aft_base::give_way::{indexing_requested, set_indexing_requested};
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_indexing_requested(self.0);
+            }
+        }
+
+        let _serial = native_test();
+        let _restore = Restore(indexing_requested());
+        set_indexing_requested(false);
+        let mut build = super::LocalEmbedder::new("all-minilm-l6-v2").unwrap();
+        let mut query = super::LocalEmbedder::new_for_query("all-MiniLM-L6-v2").unwrap();
+        let corpus = fixture_corpus();
+        let expected = bits(build.embed(&corpus).unwrap());
+        let query_before = bits(query.embed(&corpus).unwrap());
+        let query_caller = || {
+            query
+                .shared
+                .lock()
+                .unwrap()
+                .model
+                .as_ref()
+                .unwrap()
+                .caller
+                .is_none()
+        };
+        assert!(query_caller());
+        for lowered in [true, false] {
+            set_indexing_requested(lowered);
+            assert_eq!(bits(build.embed(&corpus).unwrap()), expected);
+            let resident = build.shared.lock().unwrap();
+            let native = resident.model.as_ref().unwrap();
+            assert_eq!(native.lowered, lowered);
+            assert_eq!(native.caller.is_some(), lowered);
+            drop(resident);
+            assert!(query
+                .shared
+                .lock()
+                .unwrap()
+                .model
+                .as_ref()
+                .unwrap()
+                .caller
+                .is_none());
+            assert_eq!(bits(query.embed(&corpus).unwrap()), query_before);
+        }
+    }
 
     #[test]
     fn idle_embedding_reaper_schedules_no_timed_wakes_without_a_model() {

@@ -55,6 +55,10 @@ impl ConfigureTailLimits {
 #[cfg(test)]
 pub(super) const INITIAL_MAINTENANCE_JOB_COUNT: usize = INITIAL_MAINTENANCE_DRAIN_KINDS.len();
 
+#[cfg(test)]
+#[path = "root_maintenance_order_tests.rs"]
+mod order_tests;
+
 #[derive(Debug)]
 /// Per-root route metadata owned by the subc loop. The `active_bash_waits` field
 /// counts detached bash processes that are still being observed for this root.
@@ -240,26 +244,48 @@ pub(super) fn due_maintenance_jobs_with_tail_limits(
     pending_bind_roots: &HashSet<ProjectRootId>,
     tail_limits: ConfigureTailLimits,
 ) -> (Vec<(ProjectRootId, MaintenanceDrainKind)>, bool) {
-    let mut jobs = Vec::new();
-    let mut deferred = false;
-    let mut tails_in_flight = live_roots
-        .values()
-        .filter(|meta| meta.configure_tail_in_flight)
-        .count();
-    let mut tails_admitted = 0usize;
-    let mut roots = live_roots.keys().cloned().collect::<Vec<_>>();
-    roots.sort_by(|left, right| {
-        let left_last = live_roots
-            .get(left)
-            .and_then(|meta| meta.maintenance_last_submitted);
-        let right_last = live_roots
-            .get(right)
-            .and_then(|meta| meta.maintenance_last_submitted);
+    // Probe in admission order: reaching the budget stops probing later roots.
+    // A probe that cannot acquire a subsystem lock can itself cause a drain,
+    // so probing earlier would change which jobs use the budget.
+    let mut roots = Vec::with_capacity(live_roots.len());
+    let mut tails_in_flight = 0;
+    for (root_id, meta) in live_roots.iter() {
+        tails_in_flight += usize::from(meta.configure_tail_in_flight);
+        roots.push((meta.maintenance_last_submitted, root_id.clone()));
+    }
+    roots.sort_unstable_by(|(left_last, left), (right_last, right)| {
         left_last
-            .cmp(&right_last)
+            .cmp(right_last)
             .then_with(|| left.as_path().cmp(right.as_path()))
     });
+    admit_maintenance_jobs(
+        roots.into_iter().map(|(_, root)| root),
+        live_roots,
+        executor,
+        bg_sub_by_session,
+        bg_wake_pending,
+        budget,
+        pending_bind_roots,
+        tail_limits,
+        tails_in_flight,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn admit_maintenance_jobs(
+    roots: impl IntoIterator<Item = ProjectRootId>,
+    live_roots: &mut HashMap<ProjectRootId, RootMeta>,
+    executor: Option<&Executor>,
+    bg_sub_by_session: &BgSubsBySession,
+    bg_wake_pending: &BgWakePending,
+    budget: usize,
+    pending_bind_roots: &HashSet<ProjectRootId>,
+    tail_limits: ConfigureTailLimits,
+    mut tails_in_flight: usize,
+) -> (Vec<(ProjectRootId, MaintenanceDrainKind)>, bool) {
+    let mut jobs = Vec::new();
+    let mut deferred = false;
+    let mut tails_admitted = 0usize;
     for root_id in roots {
         let Some(meta) = live_roots.get_mut(&root_id) else {
             continue;

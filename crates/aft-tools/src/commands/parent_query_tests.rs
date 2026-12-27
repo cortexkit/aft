@@ -695,6 +695,55 @@ fn parent_path_exclusions_apply_in_loading_and_ready_children() {
     });
 }
 
+#[test]
+fn parent_relative_path_patterns_match_both_bases() {
+    with_loading_child(|parent, root, storage| {
+        let run = |ready: bool| {
+            for exclude in ["!lib.rs", "!src/lib.rs"] {
+                let grep = crate::commands::grep::handle_grep(
+                    &request(json!({
+                        "id": "parent-grep-bases", "command": "grep", "path": "beta/src",
+                        "pattern": COMMON, "include": exclude,
+                    })),
+                    parent,
+                );
+                let glob = crate::commands::glob::handle_glob(
+                    &request(json!({
+                        "id": "parent-glob-bases", "command": "glob", "path": "beta/src",
+                        "pattern": format!("{exclude},**/*"),
+                    })),
+                    parent,
+                );
+                assert!(grep.success, "{grep:?}");
+                assert!(glob.success, "{glob:?}");
+                assert_eq!(grep.data["index_status"] == "Ready", ready, "{grep:?}");
+                assert_eq!(glob.data["fallback"].is_null(), ready, "{glob:?}");
+                let glob_paths = glob.data["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|path| path.as_str().unwrap().replace('\\', "/"))
+                    .collect();
+                assert_eq!(
+                    relative_files(root, matched_files(&grep.data)),
+                    ["beta/src/util.rs"]
+                );
+                assert_eq!(relative_files(root, glob_paths), ["beta/src/util.rs"]);
+            }
+        };
+        run(false);
+        let ready = DataCheckout::open(&root.join("beta"), storage, None).unwrap();
+        parent
+            .data_children()
+            .insert_for_test(root, &root.join("beta"), ready);
+        settled(
+            || grep(parent, COMMON),
+            |reply| reply["index_status"] == "Ready",
+        );
+        run(true);
+    });
+}
+
 /// A ready child's unreadable folder is named in a parent glob even when
 /// another child, still building, is walked instead: walking one child says
 /// nothing about the folders the ready child's index skipped.

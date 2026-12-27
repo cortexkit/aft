@@ -24,7 +24,7 @@ pub(super) struct ToolResponseWriteTrace {
     name: String,
     caller: ToolCallCaller,
     root: PathBuf,
-    session: String,
+    session: crate::log_ctx::SessionContext,
     channel: u16,
     corr: u64,
     enqueued_at: Option<std::time::Instant>,
@@ -40,7 +40,7 @@ impl ToolResponseWriteTrace {
         name: String,
         caller: ToolCallCaller,
         root: PathBuf,
-        session: String,
+        session: crate::log_ctx::SessionContext,
         channel: u16,
         corr: u64,
     ) -> Self {
@@ -65,7 +65,7 @@ impl ToolResponseWriteTrace {
         if self.name == "tool.catalog" {
             log::warn!(
                 "tool.catalog reply could not be sent session={} channel={} corr={} error={}",
-                self.session,
+                self.session.id(),
                 self.channel,
                 self.corr,
                 error
@@ -123,7 +123,7 @@ pub(super) struct CompletedToolResponseTrace {
     pub(super) name: String,
     pub(super) caller: ToolCallCaller,
     pub(super) root: PathBuf,
-    pub(super) session: String,
+    pub(super) session: crate::log_ctx::SessionContext,
     pub(super) channel: u16,
     pub(super) corr: u64,
     pub(super) phases: ToolCallPhaseDurations,
@@ -2279,6 +2279,34 @@ pub enum SubcError {
     UnexpectedFrame {
         ty: FrameType,
     },
+}
+
+impl SubcError {
+    /// Stable error categories for reports that omit the local error text.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::RuntimeThread(_) => "runtime_thread",
+            Self::Runtime(_) => "runtime",
+            Self::Registration(_) => "registration",
+            Self::StorageLease(_) => "storage_lease",
+            Self::ConnectionFile { .. } => "connection_file",
+            Self::NoEndpoint { .. } => "no_endpoint",
+            Self::InvalidEndpoint { .. } => "invalid_endpoint",
+            Self::Connect { .. } => "connect",
+            Self::Auth { .. } => "authentication",
+            Self::FrameIo(_) => "frame_io",
+            Self::FrameBuild(_) => "frame_build",
+            Self::WriterClosed => "writer_closed",
+            Self::WriterBackpressureTimeout => "writer_backpressure_timeout",
+            Self::WriterJoin(_) => "writer_join",
+            Self::Json(_) => "json",
+            Self::ClosedBeforeHelloAck => "closed_before_hello_ack",
+            Self::ConnectionLost => "connection_lost",
+            Self::ActorFatal => "actor_fatal",
+            Self::HelloRejected { .. } => "hello_rejected",
+            Self::UnexpectedFrame { .. } => "unexpected_frame",
+        }
+    }
 }
 
 impl fmt::Display for SubcError {

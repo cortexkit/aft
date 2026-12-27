@@ -114,7 +114,7 @@ pub(crate) struct RemoteAdmissionProgress {
 }
 
 impl RemoteAdmissionProgress {
-    pub(super) fn is_waiting_for_placement(&self) -> bool {
+    pub(crate) fn is_waiting_for_placement(&self) -> bool {
         matches!(
             self.phase,
             ProgressPhase::QueueWait | ProgressPhase::PlacementWait

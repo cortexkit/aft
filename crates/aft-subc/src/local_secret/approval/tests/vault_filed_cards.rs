@@ -483,7 +483,7 @@ async fn the_vaults_recordings_of_sudo_and_ssh_end_with_the_released_secret() {
     use base64::Engine;
     let base64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let cases: Value = serde_json::from_str(include_str!(
-        "../../../../../aft-net/tests/fixtures/secret/secret-use-fleet-v1-pretag/samples.json"
+        "../../../../../aft-net/tests/fixtures/secret/secret-use-fleet-v1/samples.json"
     ))
     .unwrap();
     for (name, program) in [("sudo", Program::Sudo), ("ssh_sign", Program::Ssh)] {

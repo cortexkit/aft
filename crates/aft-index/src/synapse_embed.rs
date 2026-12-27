@@ -817,7 +817,7 @@ impl ModelServability {
         };
         if changed {
             if let Self::Refused(Some(reason)) = self {
-                crate::slog_warn!("[synapse-model-admission] model={model} {reason}");
+                tracing::warn!(model = %model, error = %reason, "Synapse rejected or could not admit the embedding model");
             }
         }
     }
@@ -3423,7 +3423,7 @@ mod tests {
                 format!("synapse_model_not_certified: {MODEL}")
             );
             assert_eq!(logs, vec![format!(
-                "WARN [synapse-model-admission] model={MODEL} serving_admission: disabled; reason: self_check_failed; self_check.state: failed"
+                "WARN Synapse rejected or could not admit the embedding model model={MODEL} error=serving_admission: disabled; reason: self_check_failed; self_check.state: failed"
             )]);
         }
     }
@@ -3446,7 +3446,10 @@ mod tests {
         });
         assert_eq!(logs.len(), 2, "{logs:?}");
         assert_eq!(logs[0], logs[1]);
-        assert!(logs[0].starts_with("WARN [synapse-model-admission] model=model "));
+        assert!(
+            logs[0].contains(" model=model error=serving_admission: disabled"),
+            "{logs:?}"
+        );
     }
 
     #[test]

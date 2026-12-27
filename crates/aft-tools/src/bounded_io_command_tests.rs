@@ -387,6 +387,34 @@ fn audit1432_round2_glob_floor_only_reply_keeps_main_skip_contract_bytes() {
 }
 
 #[test]
+fn closed_paths_are_counted_without_names_in_a_partial_walk() {
+    use crate::context::confinement as floor;
+    let response = crate::bounded_io::with_skip_disclosure(|| {
+        floor::with_floor_disclosure(|| {
+            let root = Path::new("project");
+            let filters = crate::search_index::build_path_filters(&["*.rs".into()], &[]).unwrap();
+            floor::set_floor_name_filter(root, &filters, Vec::new());
+            let fence = floor::capture();
+            for i in 0..21 {
+                let path = root.join(format!("closed-{i:02}.log"));
+                fence.record_matched_floor(&path);
+                fence.record_floor(&path);
+            }
+            floor::note_incomplete_floor_walk();
+            Response::success("partial", serde_json::json!({"text":"visible.rs"}))
+        })
+    });
+    assert_eq!(response.data["skipped_files"], serde_json::json!([]));
+    assert!(!response.data.to_string().contains("closed-"));
+    for tool in ["glob", "grep"] {
+        assert_eq!(
+            crate::subc_format::format_response(tool, &response, false),
+            "visible.rs\n\nAt least 21 files and folders that AFT keeps closed were left out."
+        );
+    }
+}
+
+#[test]
 fn audit1432_round2_nested_dead_code_reply_keeps_main_skip_contract_bytes() {
     let skips = (0..23)
         .rev()

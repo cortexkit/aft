@@ -646,6 +646,100 @@ fn grep_and_glob_files(root: &Path, indexed: bool) -> (Vec<String>, Vec<String>)
 }
 
 #[test]
+fn grep_and_glob_relative_path_patterns_match_both_bases() {
+    let project = setup_project(&[
+        (".git/info/exclude", ""),
+        (".gitignore", "ignored/\n"),
+        ("notes/open.ts", "parser\n"),
+        ("notes/private/a.ts", "parser\n"),
+        ("ignored/open.ts", "parser\n"),
+        ("ignored/private/a.ts", "parser\n"),
+        ("other/open.ts", "parser\n"),
+        ("other/private/a.ts", "parser\n"),
+    ]);
+    let root = project.path();
+    for (indexed, folder) in [(true, "notes"), (false, "notes"), (true, "ignored")] {
+        let mut aft = AftProcess::spawn();
+        if indexed {
+            configure_with_index(&mut aft, root);
+            wait_for_index_ready(
+                &mut aft,
+                || json!({"id": "ready", "command": "grep", "pattern": "parser"}),
+            );
+        } else {
+            configure(&mut aft, root);
+        }
+        let mut query = |path: Value, grep_include: &str, glob_pattern: &str, use_index: bool| {
+            let grep = send(
+                &mut aft,
+                json!({
+                    "id": "grep-bases", "command": "grep", "path": path,
+                    "pattern": "parser", "include": grep_include,
+                }),
+            );
+            let mut glob_request =
+                json!({"id": "glob-bases", "command": "glob", "pattern": glob_pattern});
+            if !path.is_null() {
+                glob_request["path"] = path;
+            }
+            let glob = send(&mut aft, glob_request);
+            assert_eq!(grep["success"], true, "{grep}");
+            assert_eq!(glob["success"], true, "{glob}");
+            assert_eq!(grep["index_status"] == "Ready", use_index, "{grep}");
+            assert_eq!(glob["fallback"].is_null(), use_index, "{glob}");
+            let grepped = grep["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["file"].as_str().unwrap().to_owned());
+            let globbed = glob["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row.as_str().unwrap().to_owned());
+            let files = relative_files(root, grepped);
+            assert_eq!(files, relative_files(root, globbed), "{grep}\n{glob}");
+            files
+        };
+        let use_index = indexed && folder != "ignored";
+        for exclusion in ["!private/**".to_owned(), format!("!{folder}/private/**")] {
+            assert_eq!(
+                query(
+                    json!(folder),
+                    &exclusion,
+                    &format!("{exclusion},**/*"),
+                    use_index
+                ),
+                [format!("{folder}/open.ts")]
+            );
+        }
+        for include in ["private/a.ts".to_owned(), format!("{folder}/private/a.ts")] {
+            assert_eq!(
+                query(json!(folder), &include, &include, use_index),
+                [format!("{folder}/private/a.ts")]
+            );
+        }
+        if use_index {
+            assert_eq!(
+                query(
+                    json!("notes other"),
+                    "!private/**",
+                    "!private/**,**/*",
+                    true
+                ),
+                ["notes/open.ts", "other/open.ts"]
+            );
+            let pattern = "**/*.ts,!notes/private/**,!private/**";
+            assert_eq!(
+                query(Value::Null, pattern, pattern, true),
+                ["notes/open.ts", "other/open.ts", "other/private/a.ts"]
+            );
+        }
+        assert!(aft.shutdown().success());
+    }
+}
+
+#[test]
 fn grep_and_glob_skip_gitignored_paths_in_non_git_root_like_git_root() {
     let plain = ignore_rules_project(false);
     let git = ignore_rules_project(true);

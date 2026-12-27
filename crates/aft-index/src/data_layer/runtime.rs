@@ -837,10 +837,10 @@ impl Work {
             wait
         };
         if !waiting {
-            crate::slog_warn!(
-                "data layer build failed for {} (checking again in {} s): {error}",
-                self.checkout.root().display(),
-                wait.as_secs()
+            tracing::warn!(
+                path = %self.checkout.root().display(), retry_ms = wait.as_millis(),
+                code = error.code(), error = %error,
+                "data layer build failed and will be retried"
             );
         }
         self.arm_build_retry();
@@ -998,9 +998,9 @@ impl Work {
                 match &result {
                     Err(DataError::Cancelled) => return,
                     Err(DataError::DiskFull | DataError::DiskFullWaiting) => {}
-                    Err(error) => crate::slog_warn!(
-                        "data layer call-graph refresh failed for {}: {error}",
-                        work.checkout.root().display()
+                    Err(error) => tracing::warn!(
+                        path = %work.checkout.root().display(), code = error.code(), error = %error,
+                        "data layer call-graph refresh failed"
                     ),
                     Ok(_) => {
                         let publish = std::mem::replace(
@@ -1155,9 +1155,9 @@ impl Work {
             }
             Err(error @ DataError::Damaged(_)) => {
                 if self.start_build(requested) {
-                    crate::slog_warn!(
-                        "data layer could not publish changes for {}: {error}; rebuilding its stored call graph",
-                        self.checkout.root().display()
+                    tracing::warn!(
+                        path = %self.checkout.root().display(), code = "damaged", error = %error,
+                        "data layer could not publish changes; rebuilding the stored call graph"
                     );
                 }
             }
@@ -1171,9 +1171,9 @@ impl Work {
                         settle.changed();
                     }
                 }
-                crate::slog_warn!(
-                    "data layer could not publish changes for {}: {error}",
-                    self.checkout.root().display()
+                tracing::warn!(
+                    path = %self.checkout.root().display(), code = error.code(), error = %error,
+                    "data layer could not publish changes"
                 );
                 return false;
             }
@@ -1354,9 +1354,9 @@ impl Work {
                 Err(DataError::Cancelled | DataError::DiskFullWaiting) => {}
                 // The next publication that leaves too many segments tries
                 // again.
-                Err(error) => crate::slog_warn!(
-                    "data layer could not fold the segments of {}: {error}",
-                    work.checkout.root().display()
+                Err(error) => tracing::warn!(
+                    path = %work.checkout.root().display(), code = error.code(), error = %error,
+                    "data layer could not fold the index segments"
                 ),
             }
         });
@@ -4240,7 +4240,7 @@ pub(crate) mod tests {
             let (files, _, _) = scope
                 .candidates(&pattern)
                 .unwrap()
-                .glob_profiled("**/*.txt", root, false);
+                .glob_profiled("**/*.txt", root, None, false);
             assert_eq!(files, [expected], "grep candidates");
             let rows: Vec<_> = scope
                 .listing_rows()
@@ -4248,7 +4248,7 @@ pub(crate) mod tests {
                 .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
                 .collect();
             assert_eq!(rows, [expected], "bounded glob input");
-            let (files, _, _) = scope.listing().glob_profiled("**/*.txt", root, false);
+            let (files, _, _) = scope.listing().glob_profiled("**/*.txt", root, None, false);
             assert_eq!(files, [expected], "unbounded glob listing");
         };
         assert_listing(fixture.handle.view().unwrap(), &denied);

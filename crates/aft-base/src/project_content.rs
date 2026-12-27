@@ -778,14 +778,18 @@ pub fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
 }
 
 pub fn open(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
-    let path = path.as_ref();
+    open_with_metadata(path.as_ref()).map(|(file, _)| file)
+}
+
+/// Open as [`open`] and return the metadata already checked on the opened file.
+pub fn open_with_metadata(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
     let observed_file = admit(path, None)?;
     #[cfg(any(test, feature = "test-support"))]
     record_open(path);
     crate::io_accounting::WORK
         .content_reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    crate::task_temp_reads::open_with_observation(path, observed_file)
+    crate::task_temp_reads::open_with_metadata(path, observed_file)
 }
 
 // Return whether this check observed a regular file, not just a symlink.

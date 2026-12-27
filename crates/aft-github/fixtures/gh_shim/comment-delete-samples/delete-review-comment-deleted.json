@@ -1,0 +1,74 @@
+{
+  "github_reads": [
+    {
+      "request_body": null,
+      "request_line": "GET /repos/org/repo/pulls/comments/123 HTTP/1.1",
+      "response": {
+        "author_association": "NONE",
+        "body": "Please read the report.",
+        "created_at": "2026-12-26T01:02:03Z",
+        "html_url": "https://github.com/org/repo/pull/42#discussion_r123",
+        "id": 123,
+        "ignore": "x",
+        "updated_at": "2026-12-26T04:05:06Z",
+        "user": {
+          "ignore": "x",
+          "login": "ada",
+          "type": "User"
+        }
+      },
+      "status": 200
+    },
+    {
+      "request_body": null,
+      "request_line": "GET /repos/org/repo/collaborators/ada/permission HTTP/1.1",
+      "response": {
+        "permission": "read",
+        "role_name": "read"
+      },
+      "status": 200
+    }
+  ],
+  "github_writes": [
+    {
+      "request_body": null,
+      "request_line": "DELETE /repos/org/repo/pulls/comments/123 HTTP/1.1",
+      "response": null,
+      "status": 204
+    }
+  ],
+  "name": "delete-review-comment-deleted",
+  "reply": {
+    "repo_binding_generation": 1,
+    "result": {
+      "result": {
+        "comment": {
+          "author": "ada",
+          "author_association": "NONE",
+          "body": "Please read the report.",
+          "created_at": "2026-12-26T01:02:03Z",
+          "id": 123,
+          "updated_at": "2026-12-26T04:05:06Z",
+          "url": "https://github.com/org/repo/pull/42#discussion_r123"
+        },
+        "deleted": true
+      },
+      "status": "completed"
+    }
+  },
+  "request": {
+    "action": "api:DELETE:/repos/*/*/pulls/comments/*",
+    "gh_route_schema": 1,
+    "manifest_version": 23,
+    "metadata": {
+      "agent_id": "agent-fixture",
+      "pid": 4242
+    },
+    "operation": "gh.route",
+    "repository": "org/repo",
+    "rung_as_of_unix_secs": 1793066213,
+    "target": {
+      "comment_id": "123"
+    }
+  }
+}

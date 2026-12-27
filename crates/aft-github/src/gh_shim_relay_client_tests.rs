@@ -673,6 +673,21 @@ fn a_permission_the_person_has_not_given_names_no_operator() {
 }
 
 #[test]
+fn a_bot_whose_app_lacks_the_repository_is_told_in_the_services_words() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../fixtures/gh_shim/bot-permission-not-given-v1/scope-unavailable-bot-request.json"
+    ))
+    .unwrap();
+    let sentence = recorded["reply"]["result"]["detail"]["message"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        refusal_explanation(recorded["reply"].clone()),
+        format!("Plexus refused the bot write: bot_permission_not_given. {sentence} Nothing reached GitHub.")
+    );
+}
+
+#[test]
 fn refusal_explanation_names_already_sent_steps() {
     assert_eq!(refusal_explanation(json!({"result": {
         "status": "refused", "refusal_code": "transport_not_sent", "retry_same_nonce": true,
@@ -1150,6 +1165,7 @@ fn vendored_reply_contract_handles_every_native_plexus_outcome() {
                         .pointer("/detail/message")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
+                    comment: result.get("comment").cloned(),
                 },
             },
             "completed" => Reply::Completed {

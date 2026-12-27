@@ -175,7 +175,7 @@ impl ProjectWatcher {
                     start_tx,
                 );
                 if let Err(error) = result {
-                    crate::slog_warn!("Windows watcher stopped: {error}");
+                    tracing::warn!(error = %error, "Windows watcher stopped");
                 }
                 // Deliberately not closing the port here: the watcher may
                 // still post its shutdown packet to it. The handle closes

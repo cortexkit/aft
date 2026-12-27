@@ -2620,6 +2620,16 @@ async fn exec_remote_catalog_route_fetch_then_call_after_restart_routes() {
     .await;
 }
 
+/// Windows neither renames nor removes a folder while the last job's look at
+/// Git's staging area still runs in it.
+async fn once_folder_is_free(change: impl Fn() -> std::io::Result<()>) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while let Err(error) = change() {
+        assert!(cfg!(windows) && Instant::now() < until, "{error}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn runon_reads_current_head_project_folders_but_worker_is_refused() {
     use aft_base::dir_identity::dir_identity;
@@ -2707,7 +2717,7 @@ async fn runon_reads_current_head_project_folders_but_worker_is_refused() {
     );
 
     let original = external_root.join("original");
-    std::fs::rename(&approved, &original).unwrap();
+    once_folder_is_free(|| std::fs::rename(&approved, &original)).await;
     init_remote_git_fixture(&approved);
     let replaced = terminal(ctx.bash_background(), &submit(&head_source)).await;
     assert!(
@@ -2717,7 +2727,7 @@ async fn runon_reads_current_head_project_folders_but_worker_is_refused() {
         "{replaced:?}"
     );
 
-    std::fs::remove_dir_all(&approved).unwrap();
+    once_folder_is_free(|| std::fs::remove_dir_all(&approved)).await;
     std::fs::rename(original, &approved).unwrap();
     ctx.app()
         .publish_project_folder_readers(ProjectFolderReaders::default());

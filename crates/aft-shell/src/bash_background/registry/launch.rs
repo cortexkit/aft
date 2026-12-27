@@ -624,7 +624,7 @@ impl BgTaskRegistry {
         let mut child = match child_result {
             Ok(child) => child,
             Err(error) => {
-                crate::slog_warn!("failed to spawn background bash task {task_id}: {error}");
+                tracing::warn!(task_id = %task_id, error = %error, "failed to spawn a background bash task");
                 let error = super::super::start_error::text(error, !slot.holds_slot());
                 if super::super::spawn_receipt_committed() {
                     metadata.notify_on_completion = true;
@@ -670,7 +670,7 @@ impl BgTaskRegistry {
             if let Err(kill_error) =
                 self.cleanup_failed_scope_spawn(&task_id, &mut child, scope.as_ref())
             {
-                crate::slog_warn!("failed spawn scope cleanup: {kill_error}");
+                tracing::warn!(error = %kill_error, "could not clean up the task scope after a failed launch");
             }
             return Err(error.into());
         }
@@ -689,7 +689,7 @@ impl BgTaskRegistry {
                 if let Err(kill_error) =
                     self.cleanup_failed_scope_spawn(&task_id, &mut child, scope.as_ref())
                 {
-                    crate::slog_warn!("failed spawn scope cleanup: {kill_error}");
+                    tracing::warn!(error = %kill_error, "could not clean up the task scope after a failed launch");
                 }
                 self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
                 return Err(error.into());
@@ -796,6 +796,7 @@ impl BgTaskRegistry {
             remote_control: Default::default(),
             local_capture_command: Default::default(),
             runon_copy_overlaps: Mutex::default(),
+            staged_probe: Mutex::default(),
             earlier_step_calls: Default::default(),
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),
@@ -1242,7 +1243,7 @@ impl BgTaskRegistry {
                 if let Some(job) = windows_job.as_ref().filter(|_| metadata.windows_job) {
                     let _ = job.terminate();
                 }
-                crate::slog_warn!("failed to spawn PTY background bash task {task_id}: {error}");
+                tracing::warn!(task_id = %task_id, error = %error, "failed to spawn a background bash task with a PTY");
                 let error = if spawned_pgid.is_none() {
                     RegistryError::Operation(super::super::start_error::text(error, false))
                 } else {
@@ -1379,6 +1380,7 @@ impl BgTaskRegistry {
             remote_control: Default::default(),
             local_capture_command: Default::default(),
             runon_copy_overlaps: Mutex::default(),
+            staged_probe: Mutex::default(),
             earlier_step_calls: Default::default(),
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),

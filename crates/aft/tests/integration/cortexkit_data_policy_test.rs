@@ -572,11 +572,15 @@ fn cortexkit_data_walks_skip_protected_entries() {
             hits[0].to_string().contains("open.rs"),
             "{command}: {reply}"
         );
-        let skipped = reply["skipped_files"].as_array().unwrap();
+        // Only glob's pattern matches the closed names, so only glob shows them.
+        assert_eq!(
+            reply["closed_paths_left_out"]["count"], 2,
+            "{command}: {reply}"
+        );
         for name in ["caps.db", "token.rs"] {
-            assert!(
-                skipped.iter().any(|skip| skip["reason"] == "denied_floor"
-                    && skip["file"].as_str().unwrap().ends_with(name)),
+            assert_eq!(
+                reply.to_string().contains(name),
+                command == "glob",
                 "{command}: {reply}"
             );
         }

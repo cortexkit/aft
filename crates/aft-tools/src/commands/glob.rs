@@ -192,7 +192,6 @@ fn handle_glob_inner(
         .clone()
         .unwrap_or_else(|| env::current_dir().unwrap_or_default());
     let project_root = crate::bounded_io::canonicalize(&project_root).unwrap_or(project_root);
-    crate::context::confinement::set_floor_filter(&project_root, &filters);
     let search_roots = match req.params.get("path").and_then(|value| value.as_str()) {
         Some(path) => match resolve_path_or_multi(
             path,
@@ -213,6 +212,12 @@ fn handle_glob_inner(
         },
         None => vec![resolve_search_scope(&project_root, None).root],
     };
+    let explicitly_named = if req.params["path"].is_string() {
+        search_roots.clone()
+    } else {
+        Vec::new()
+    };
+    crate::context::confinement::set_floor_name_filter(&project_root, &filters, explicitly_named);
     // In a confined call, refuse a search root outside the confined root or
     // denied by the read policy before any walk starts there.
     for root in &search_roots {
@@ -486,6 +491,9 @@ fn handle_glob_inner(
     let total = admitted_count;
     let all_candidates_checked = presence.unexamined == 0;
     let result_truncated = presence.unexamined > 0 || presence_budget_exhausted;
+    if walk_failed || walk_truncated || skipped_foreign_mounts > 0 || result_truncated {
+        crate::context::confinement::note_incomplete_floor_walk();
+    }
 
     let total_bound = crate::list_surfaces::glob::glob_total_bound(
         total,
@@ -553,28 +561,26 @@ fn handle_glob_inner(
             search_roots.iter().zip(&ignored_targets).try_fold(
                 ScopeFileCounts::default(),
                 |mut counts, (root, ignored)| {
-                    counts.add(diagnose_scope_counts(root, root, &filters, *ignored)?);
+                    let scoped = filters
+                        .clone()
+                        .with_project_relative_patterns(&project_root, root);
+                    counts.add(diagnose_scope_counts(root, root, &scoped, *ignored)?);
                     Some(counts)
                 },
             )
         };
-        // Say in the text itself that nothing was searched, so an empty scope
-        // never reads as a searched directory with zero files.
-        body["text"] = serde_json::Value::String(format!(
-            "{}\n\n{}",
-            body["text"].as_str().unwrap_or_default(),
-            counts.map(|counts| counts.empty_glob_note()).unwrap_or_else(|| {
-                "(0 files searched: the bounded walk could not determine why no files matched the scope; nothing was searched.)".to_string()
-            })
-        ));
         if let Some(counts) = counts {
+            // Explain a proven empty scope only when its diagnostic counts are known.
+            body["text"] = serde_json::Value::String(format!(
+                "{}\n\n{}",
+                body["text"].as_str().unwrap_or_default(),
+                counts.empty_glob_note(),
+            ));
             body["files_examined"] = serde_json::json!(counts.examined);
             if listed.is_none() {
                 body["ignored_items"] = serde_json::json!(counts.ignored);
             }
             body["files_excluded_by_patterns"] = serde_json::json!(counts.filtered);
-        } else {
-            body["complete"] = serde_json::json!(false);
         }
         // The index lists no ignored files. Name the ones directly in the
         // folder, unless the note below names the folder the caller asked for.
@@ -776,6 +782,7 @@ fn discover_glob_root(
 ) -> Result<GlobDiscovery, String> {
     if let Some(named_root) = named_ignored_root {
         let (_, filters) = glob_path_filters(pattern).unwrap_or_default();
+        let filters = filters.with_project_relative_patterns(project_root, search_root);
         let started = Instant::now();
         let outcome = crate::grep_executor::bounded_glob_walk_in_named_ignored_folder(
             search_root,
@@ -847,6 +854,7 @@ fn glob_root(
             .explicit_task_artifacts(session, search_root)
     }) {
         let (_, filters) = glob_path_filters(pattern).unwrap_or_default();
+        let filters = filters.with_project_relative_patterns(project_root, search_root);
         let filter_root = if search_root.is_file() {
             search_root.parent().unwrap_or(search_root)
         } else {
@@ -949,7 +957,7 @@ fn glob_from_view(
     }
     let snapshot = scope.listing();
     let (files, scope_has_files, entries_visited) =
-        snapshot.glob_profiled(pattern, search_root, false);
+        snapshot.glob_profiled(pattern, search_root, Some(project_root), false);
     let indexed_mtimes = files
         .iter()
         .filter_map(|path| {
@@ -985,7 +993,7 @@ fn bounded_indexed_glob(
     pattern: &str,
     window: usize,
 ) -> GlobDiscovery {
-    let matcher = IndexedGlobMatcher::new(pattern, search_root);
+    let matcher = IndexedGlobMatcher::new(pattern, search_root, Some(project_root));
     let stable_root = crate::path_identity::canonicalize_normalized(project_root);
     let mut newest = BinaryHeap::new();
     let mut entries_visited = 0;
@@ -1084,18 +1092,13 @@ fn merge_glob_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn fallback_glob(
-    _project_root: &std::path::Path,
+    project_root: &std::path::Path,
     search_root: &std::path::Path,
     pattern: &str,
     ignored_target: bool,
 ) -> GlobDiscovery {
     let (_, filters) = glob_path_filters(pattern).unwrap_or_default();
-    // Match the glob pattern relative to the search root so that a bare
-    // filename like `a.rs` matches a file directly under `path` (e.g.
-    // `src/a.rs` when `path` is `src`). Using `project_root` as the filter
-    // root would make the relative path `src/a.rs`, which `a.rs` does not
-    // match. The `ripgrep_glob` path already passes `search_root` as both
-    // arguments, so this keeps the two fallback routes in agreement.
+    let filters = filters.with_project_relative_patterns(project_root, search_root);
     let walk_started = Instant::now();
     let outcome = bounded_fallback_walk_files_for_target(
         search_root,
@@ -1354,6 +1357,47 @@ mod tests {
                 .collect();
             names.sort_unstable();
             assert_eq!(names, ["keep.ts", "keep.tsx", "keep.txt"][..expected]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn glob_and_grep_empty_replies_stay_complete_when_explanation_cannot_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap();
+        let unrelated = project.join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("notes.rs"), "needle").unwrap();
+        let _denied = crate::bounded_io::tests::deny_macos_directory(&unrelated);
+        let mut config = crate::config::Config {
+            project_root: Some(project),
+            ..Default::default()
+        };
+        config.indexes.trigram = false;
+        let ctx = crate::test_context(crate::context::default_language_provider_factory(), config);
+        for request in [
+            serde_json::json!({"id":"glob", "command":"glob", "pattern":"want*.rs"}),
+            serde_json::json!({"id":"grep", "command":"grep", "pattern":"needle", "include":"want*.rs"}),
+        ] {
+            let glob = request["command"] == "glob";
+            let req = serde_json::from_value(request).unwrap();
+            let budget = crate::bounded_io::Budget::after(Duration::from_secs(30));
+            let reply = crate::bounded_io::with_budget(Some(budget), || {
+                let reply = if glob {
+                    handle_glob(&req, &ctx)
+                } else {
+                    super::super::grep::handle_grep(&req, &ctx)
+                };
+                crate::bounded_io::finish_response(reply)
+            });
+            assert!(reply.success, "{reply:?}");
+            assert_eq!(reply.data["no_files_matched_scope"], true, "{reply:?}");
+            assert_eq!(reply.data["complete"], true, "{reply:?}");
+            assert!(
+                reply.data.get("files_excluded_by_patterns").is_none(),
+                "{reply:?}"
+            );
+            assert!(!reply.data.to_string().contains("unrelated"), "{reply:?}");
         }
     }
 
@@ -1640,6 +1684,51 @@ mod tests {
             std::fs::remove_file(path).unwrap();
         }
         compare_refill(exhausted, true);
+    }
+
+    #[test]
+    fn outside_project_glob_keeps_shallow_matches_at_the_entry_cap() {
+        let project = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().canonicalize().unwrap();
+        let checkout = outside.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        for i in 0..1030 {
+            std::fs::write(checkout.join(format!("entry-{i}.txt")), "not a match").unwrap();
+        }
+        let direct: Vec<_> = (0..8)
+            .map(|i| outside.join(format!("report-{i}.log")))
+            .collect();
+        for path in &direct {
+            std::fs::write(path, "match").unwrap();
+        }
+        let ctx = crate::test_context(
+            crate::context::default_language_provider_factory(),
+            crate::config::Config {
+                project_root: Some(project.path().canonicalize().unwrap()),
+                ..Default::default()
+            },
+        );
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "glob-shallow-entry-limit",
+            "command": "glob",
+            "pattern": "*.log",
+            "path": outside,
+        }))
+        .unwrap();
+        // The entire tree has only eight matches, so the file cap cannot
+        // truncate this call. The nested checkout alone exceeds the entry cap.
+        let response = aft_engine::test_bridge::search_misc::grep_executor::with_walk_limit(
+            direct.len(),
+            || handle_glob(&request, &ctx),
+        );
+        let body = serde_json::to_value(response).unwrap();
+        assert_eq!(body["success"], true, "{body}");
+        assert_eq!(body["walk_truncated"], true, "{body}");
+        assert_eq!(body["complete"], false, "{body}");
+        let mut files: Vec<PathBuf> = serde_json::from_value(body["files"].clone()).unwrap();
+        files.sort();
+        assert_eq!(files, direct);
     }
 
     #[test]

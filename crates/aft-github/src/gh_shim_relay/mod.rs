@@ -734,6 +734,8 @@ fn log_action<'a>(operation: &str, request: Option<&'a Value>) -> &'a str {
             | "api:POST:/repos/*/*/stacks/*/add"
             | "api:POST:/repos/*/*/stacks/*/unstack"
             | "api:PATCH:/repos/*/*/issues/comments/*"
+            | "api:DELETE:/repos/*/*/issues/comments/*"
+            | "api:DELETE:/repos/*/*/pulls/comments/*"
             | "issue close"
             | "pr close"
             | "issue reopen"

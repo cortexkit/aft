@@ -229,6 +229,24 @@ fn perf_sweep_accepts_wall_and_cpu_phase_fields() {
 }
 
 #[test]
+fn perf_sweep_groups_legacy_and_shared_warnings_without_session_tags() {
+    let log = concat!(
+        "2025-01-01T00:00:00.000Z [aft] WARN [ses_legacy] retry 7\n",
+        "2025-01-01T00:00:01.000Z WARN  aft.lsp: [session=opencode:ses_current] retry 8\n",
+        "2025-01-01T00:00:02.000Z INFO  aft: [session=pi:fixture] semantic view fill root=/repo elapsed_ms=21\n",
+        "2025-01-01T00:00:03.000Z ERROR aft: panic message contains WARN as text\n",
+    );
+    let result = parse_log(log.as_bytes(), SINCE, u64::MAX, LOG_BYTES, LOG_LINES).unwrap();
+    assert_eq!(result["warn"], 2);
+    assert_eq!(result["error"], 1);
+    assert_eq!(
+        result["warn_shapes"],
+        json!([{ "shape": "retry N", "count": 2 }])
+    );
+    assert_eq!(result["stats"]["semantic_view_fill"]["max"], 21);
+}
+
+#[test]
 fn perf_sweep_log_windows_are_half_open_and_consecutive_windows_cover_each_entry_once() {
     let log = concat!(
         "2025-01-01T00:00:00.000Z [aft] WARN slow tool_call name=window total=10ms queue=1ms exec=9ms\n",

@@ -439,6 +439,22 @@ fn v20_unqualified_search_uses_named_actions_without_adding_repo_in_the_shim() {
 }
 
 #[test]
+fn a_job_log_may_be_asked_for_with_the_escape_sequence_flag() {
+    let args: Vec<OsString> = [
+        "api",
+        "--allow-escape-sequences",
+        "repos/cortexkit/aft/actions/jobs/42/logs",
+    ]
+    .map(Into::into)
+    .into();
+    assert!(api_read_candidate(&args));
+    assert_eq!(
+        plan(&args, "cortexkit/aft").unwrap().api,
+        planned(&["api", "repos/cortexkit/aft/actions/jobs/42/logs"]).api
+    );
+}
+
+#[test]
 fn v20_three_megabyte_job_log_pages_into_one_byte_exact_stream() {
     let mut log = Vec::with_capacity(3 * read_contract::MAX_JOB_LOG_BYTES as usize);
     for index in 0..3 * read_contract::MAX_JOB_LOG_BYTES as usize {

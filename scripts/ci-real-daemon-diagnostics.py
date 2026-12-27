@@ -22,11 +22,11 @@ PHASES = (
     "context_start", "context_done", "module_runtime_start",
 )
 STARTUP = re.compile(
-    r"\[aft-startup\] pid=([0-9]{1,10}) phase=(" + "|".join(PHASES)
+    r"(?:\[aft-startup\]|startup) pid=([0-9]{1,10}) phase=(" + "|".join(PHASES)
     + r") elapsed_ms=([0-9]{1,10})$"
 )
 READINESS = re.compile(r"readiness: flipped ready after ([0-9]{1,10}) ms \(")
-LOG_LEVEL = re.compile(r"\[aft\] (WARN|ERROR) ")
+LOG_HEAD = re.compile(r"(?:\[aft(?:-lsp)?\] (INFO|WARN|ERROR)|(INFO|WARN|ERROR) {1,2}aft(?:\.lsp)?:) ")
 CASE_NAME = re.compile(r"[a-z0-9_]{1,100}")
 CASE_PHASE = re.compile(
     r"([0-9]{13}) (test_start|test_exit [0-9]{1,3}|image_deploy_start|image_deploy_done|"
@@ -108,17 +108,24 @@ def child_log(raw, module, stream):
         # Daemon capture adds a timestamp to AFT's own timestamped log lines.
         if inner := TIMESTAMP.match(message):
             message = message[inner.end():]
-        if module == "aft" and (start := STARTUP.fullmatch(message)):
+        head = LOG_HEAD.match(message)
+        body = message[head.end():] if head else message
+        if module == "aft" and (start := STARTUP.fullmatch(body)):
             pid, phase, elapsed = start.groups()
             yield time, f"aft_{phase} pid={pid} elapsed_ms={elapsed}"
-        elif module == "aft" and message.startswith("[aft] INFO subc attach: authenticated to daemon via "):
-            yield time, "aft_authenticated"
-        elif module == "aft" and message == "[aft] INFO subc attach: registered (HelloAck received)":
-            yield time, "aft_hello_ack"
-        elif module == "aft" and (ready := READINESS.match(message.removeprefix("[aft] INFO "))):
-            yield time, f"aft_ready readiness_ms={ready[1]}"
-        elif level := LOG_LEVEL.match(message):
-            yield time, f"{module}_{stream} {level[1]} (details omitted)"
+        elif head:
+            level = head[1] or head[2]
+            if level in ("WARN", "ERROR"):
+                yield time, f"{module}_{stream} {level} (details omitted)"
+            elif module == "aft" and body.startswith((
+                "subc attach: authenticated to daemon via ",
+                "subc attach authenticated to the daemon path=",
+            )):
+                yield time, "aft_authenticated"
+            elif module == "aft" and body == "subc attach: registered (HelloAck received)":
+                yield time, "aft_hello_ack"
+            elif module == "aft" and (ready := READINESS.match(body)):
+                yield time, f"aft_ready readiness_ms={ready[1]}"
 
 
 def export_case(fixture, output):

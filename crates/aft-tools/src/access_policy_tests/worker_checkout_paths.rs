@@ -29,7 +29,7 @@ impl Fixture {
         let base = crate::path_identity::canonicalize_normalized(&base);
         let checkouts = base.join("home/.local/share/cortexkit/alfonso/worktrees/repo/hash");
         let normalize = crate::path_identity::normalize_path;
-        let root = normalize(&checkouts.join("bg_cc3b13cb526972aa"));
+        let root = normalize(&checkouts.join("bg_f8a17f6e68c5f7e7"));
         let typo = normalize(&checkouts.join("bg_cc3b13cb526172aa/src/file.rs"));
         let sibling = normalize(&checkouts.join("bg_sibling/src/file.rs"));
         let outside = normalize(&base.join("outside/file.rs"));

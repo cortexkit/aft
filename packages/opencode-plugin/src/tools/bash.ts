@@ -54,7 +54,12 @@ import { v1UnreadableResource } from "../permissions/unreadable-v1.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
 import { v2HostReportsEverySubagentTurn } from "../shared/v2-context.js";
 import type { PluginContext } from "../types.js";
-import { trackV2BackgroundTask, v2StopEpoch, v2SubagentIsWoken } from "../v2-session-lifecycle.js";
+import {
+  trackV2BackgroundTask,
+  v2RevertEpoch,
+  v2StopEpoch,
+  v2SubagentIsWoken,
+} from "../v2-session-lifecycle.js";
 import {
   callBashBridge,
   coerceOptionalInt,
@@ -423,6 +428,7 @@ export function createBashTool(
       }
       const bashCfg = resolveBashConfig(ctx.config);
       const startedEpoch = v2StopEpoch(ctx.client, context.sessionID);
+      const startedRevertEpoch = v2RevertEpoch(ctx.client, context.sessionID);
       const ctxAftSearchRegistered =
         (ctx as { aftSearchRegistered?: boolean }).aftSearchRegistered === true;
       const aftSearchRegistered = aftSearchRegisteredOverride ?? ctxAftSearchRegistered;
@@ -674,7 +680,7 @@ export function createBashTool(
         const taskId = data.task_id;
         trackBgTask(context.sessionID, taskId);
         noteMessageTask(context, { taskId, command: shortenCommand(command) });
-        await trackV2BackgroundTask(ctx, context, taskId, startedEpoch);
+        await trackV2BackgroundTask(ctx, context, taskId, startedEpoch, startedRevertEpoch);
         let rendered = (data.output as string | undefined) ?? "";
         // Also when subagent background is off: a blocking call that reached
         // the worker wait limit hands back a still-running task the worker

@@ -183,10 +183,7 @@ pub struct Comparison {
 /// Runs both extractors on every file and compares their output.
 #[must_use]
 pub fn compare(files: &[CorpusFile], threads: usize) -> Comparison {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
-        .build()
-        .expect("a thread pool builds");
+    let pool = extraction_pool(threads, aft_base::give_way::indexing_requested());
     let examples = Mutex::new(Vec::new());
     let outcomes = pool.install(|| {
         files
@@ -280,10 +277,7 @@ pub struct Timing {
 /// reports the CPU time each extraction took, summed per language.
 #[must_use]
 pub fn measure(files: &[CorpusFile], extractor: Extractor, threads: usize) -> Timing {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
-        .build()
-        .expect("a thread pool builds");
+    let pool = extraction_pool(threads, aft_base::give_way::indexing_requested());
     let started = Instant::now();
     let costs = pool.install(|| {
         files
@@ -317,6 +311,31 @@ pub fn measure(files: &[CorpusFile], extractor: Extractor, threads: usize) -> Ti
         wall_ms,
         cpu_ms: languages.values().map(|cost| cost.cpu_ms).sum(),
         languages,
+    }
+}
+
+fn extraction_pool(threads: usize, lowered: bool) -> rayon::ThreadPool {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .start_handler(move |_| {
+            if lowered {
+                aft_base::give_way::lower_indexing_thread();
+            }
+        })
+        .build()
+        .expect("a thread pool builds")
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    #[test]
+    fn indexing_priority_applies_to_extractor_gate_workers() {
+        use crate::data_layer::priority_test::{priority, LOWERED};
+        assert_eq!(
+            super::extraction_pool(1, false).install(priority),
+            priority()
+        );
+        assert_eq!(super::extraction_pool(1, true).install(priority), LOWERED);
     }
 }
 

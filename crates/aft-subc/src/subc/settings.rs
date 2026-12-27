@@ -91,9 +91,9 @@ fn request_failure(error: readiness::ControlError) -> &'static str {
             "unknown_project"
         }
         readiness::ControlError::Refused { code, detail, .. } => {
-            crate::slog_warn!(
-                "daemon refused settings control request ({code}); detail={}",
-                detail.unwrap_or(Value::Null)
+            tracing::warn!(
+                refusal_code = %code, detail = %detail.unwrap_or(serde_json::Value::Null),
+                "daemon refused a settings control request"
             );
             "settings_request_failed"
         }

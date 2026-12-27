@@ -167,7 +167,10 @@ impl TextSectionsBuilder {
     pub fn write(self, writer: &mut SegmentWriter) -> Result<(), SegmentError> {
         let mut table = UnitTableBuilder::new(Digest128::LEN);
         let mut data = Vec::with_capacity(self.units.len() * UNIT_DATA_LEN);
-        let mut lists = BTreeMap::<u32, (Vec<u32>, Vec<u32>)>::new();
+        // One word per posting: trigram (24 bits), ordinal (32), mask (8).
+        // Sorting the words groups them by trigram in ordinal order.
+        let count = self.units.values().map(|(_, list)| list.len()).sum();
+        let mut words = Vec::<u64>::with_capacity(count);
         for (key, (unit, trigrams)) in self.units {
             let ordinal = table.push(
                 key.digest().as_bytes(),
@@ -177,18 +180,24 @@ impl TextSectionsBuilder {
                 },
             );
             push_unit_data(&mut data, unit);
-            for (trigram, mask) in trigrams {
-                let (ordinals, masks) = lists.entry(trigram).or_default();
-                ordinals.push(ordinal);
-                masks.push(u32::from(mask));
-            }
+            words.extend(trigrams.into_iter().map(|(trigram, mask)| {
+                (u64::from(trigram) << 40) | (u64::from(ordinal) << 8) | u64::from(mask)
+            }));
         }
+        words.sort_unstable();
         let mut postings = PostingsBuilder::new(posting_layout());
         let mut lookup = LookupTableBuilder::new();
-        for (trigram, (ordinals, masks)) in lists {
-            let list = postings.add_list(&ordinals, &[&masks]);
-            lookup.push(u64::from(trigram), list);
+        let (mut ordinals, mut masks) = (Vec::new(), Vec::new());
+        for list in words.chunk_by(|left, right| left >> 40 == right >> 40) {
+            ordinals.clear();
+            masks.clear();
+            for word in list {
+                ordinals.push((word >> 8) as u32);
+                masks.push((word & 0xff) as u32);
+            }
+            lookup.push(list[0] >> 40, postings.add_list(&ordinals, &[&masks]));
         }
+        drop(words);
         let (table, units) = table.finish();
         writer.write_section(spec(UNITS), &table, units)?;
         writer.write_section(spec(UNIT_DATA), &data, units)?;

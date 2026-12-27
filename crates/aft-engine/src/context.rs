@@ -4493,7 +4493,7 @@ impl AppContext {
             epoch: slot.epoch,
             canonical_cache_root,
             storage_root,
-            session_id,
+            session: crate::log_ctx::SessionContext::capture_for(session_id),
             committed_at: slot.committed_at,
             dispatched_at: None,
         });
@@ -5002,11 +5002,7 @@ impl AppContext {
                 self.forget_status_bar_counts();
             }
             *guard = Arc::clone(&next);
-            // This policy is process-wide and user-only. Constructors must not
-            // reset it when another root starts with a default config. Before
-            // the first configure publishes, syncs use the plain fsync default.
-            aft_store::sync::set_macos_full_sync(next.durability.macos_full_sync);
-            crate::memory::profile::publish(next.memory);
+            crate::config_live::publish_process_settings(&next);
             (next, changed)
         };
         if replace_pin {
@@ -6570,9 +6566,9 @@ impl AppContext {
         drop(receiver);
 
         let circuit = Arc::clone(&self.semantic_refresh_circuit);
-        let session_id = crate::log_ctx::current_session();
+        let session = crate::log_ctx::current_context();
         std::thread::spawn(move || {
-            crate::log_ctx::with_session(session_id, || {
+            crate::log_ctx::with_context(session, || {
                 std::thread::sleep(delay);
                 if circuit.probe_token.load(Ordering::SeqCst) == probe_token {
                     circuit.probe_ready.store(true, Ordering::SeqCst);

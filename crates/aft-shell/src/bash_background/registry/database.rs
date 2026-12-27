@@ -45,7 +45,7 @@ impl BgTaskRegistry {
         if let Ok(mut slot) = self.inner.db_pool.write() {
             if slot.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &conn)) {
                 if let Err(error) = crate::db::call_ledger::recover_pool_once(&conn) {
-                    crate::slog_warn!("call ledger restart recovery failed: {error}");
+                    tracing::warn!(error = %error, "call ledger recovery failed after restart");
                 }
             }
             *slot = Some(conn);

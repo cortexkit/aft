@@ -34,7 +34,7 @@ Paths below are relative to `crates/aft/src/` unless prefixed otherwise. New mod
 
 Before slice 1 establishes interfaces, compare the following related-work changes with the implementation baseline, land their accepted versions and resolve conflicts:
 
-- Semantic overlay branch `alfonso/task/bg_71b861fe2d252049-semantic-index-shared-base-plus-per-root-deltas-`: reuse its root-relative shared base, per-root replacement/tombstone behavior and residency accounting. It changes `semantic_index.rs` and `commands/configure.rs`; do not independently build a second overlay or remove useful shared storage just because legacy terminology says `shared_base`.
+- Semantic overlay branch `alfonso/task/bg_1e7e5c1285f67437-semantic-index-shared-base-plus-per-root-deltas-`: reuse its root-relative shared base, per-root replacement/tombstone behavior and residency accounting. It changes `semantic_index.rs` and `commands/configure.rs`; do not independently build a second overlay or remove useful shared storage just because legacy terminology says `shared_base`.
 - No-ready-lane branch `alfonso/task/bg_a09505d6657c6b35-aft-search-no-ready-lane-while-indexes-exist-bor`: preserve borrowed-load and warm-reload behavior until view routing replaces it. Its touched files include `search_index.rs`, `semantic_index` consumers in `commands/semantic_search/mod.rs`, `context.rs`, `commands/configure.rs`, `readonly_artifacts.rs`, and `runtime_drain.rs`.
 - Preserve the RAM-overlay default before cutover; do not introduce an interim default regression. Slice 8 deletes the obsolete implementation only after replacement tests pass.
 

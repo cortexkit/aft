@@ -1,0 +1,1 @@
+- A build-server job may write into a temporary folder that it named itself, such as `cd "$(mktemp -d "$TMPDIR/compare.XXXXXX")"`.

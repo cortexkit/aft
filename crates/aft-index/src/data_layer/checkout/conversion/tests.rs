@@ -29,10 +29,10 @@ fn member(path: &str, bytes: &[u8]) -> PathRecord {
 }
 
 fn check_warning(logs: &[String], path: &str, reason: &str) {
-    let expected = format!("WARN call-graph extraction failed for {path}: {reason}");
+    let expected = format!("WARN call-graph extraction failed path={path} error={reason}");
     let warnings: Vec<_> = logs
         .iter()
-        .filter(|line| line.contains("WARN call-graph extraction failed for"))
+        .filter(|line| line.starts_with("WARN call-graph extraction failed"))
         .collect();
     assert_eq!(warnings.len(), 1, "{logs:?}");
     assert!(warnings[0].contains(&expected), "{logs:?}");

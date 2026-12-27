@@ -6,6 +6,7 @@ import { Effect, Exit, PubSub, Scope, Stream } from "effect";
 import {
   __resetBgNotificationStateForTests,
   consumeBgCompletion,
+  type PatternMatchEntry,
   sessionBgStates,
 } from "../bg-notifications.js";
 import { _resetSubagentCacheForTest } from "../shared/subagent-detect.js";
@@ -16,6 +17,8 @@ import {
   allowV2WatchWake,
   decideV2SubagentNotice,
   registerV2SessionLifecycle,
+  trackV2BackgroundTask,
+  v2RevertEpoch,
   v2SubagentIsWoken,
 } from "../v2-session-lifecycle.js";
 import { registerV2ToolHooks } from "../v2-tool-hooks.js";
@@ -47,7 +50,7 @@ async function rig(options: RigOptions = {}) {
   const version = "version" in options ? options.version : "2.3.0";
   const parentID = options.parentID ?? "parent";
   const bus = await Effect.runPromise(
-    PubSub.unbounded<{ type: string; data: { sessionID: string; reason?: string } }>(),
+    PubSub.unbounded<{ type: string; durable?: { seq: number }; data: Record<string, unknown> }>(),
   );
   const scope = await Effect.runPromise(Scope.make());
   const hooks: Array<(event: never) => Effect.Effect<unknown>> = [];
@@ -69,16 +72,30 @@ async function rig(options: RigOptions = {}) {
     },
   };
   const pending = new Map<string, BashCompletedPayload>();
+  let pendingMatch: PatternMatchEntry | undefined;
   const bridge = {
     getCwd: () => directory,
-    send: async (command: string, params: { task_ids?: string[]; task_id?: string }) => {
+    send: async (
+      command: string,
+      params: { task_ids?: string[]; task_id?: string; matches?: Array<{ watch_id: string }> },
+    ) => {
       if (command === "bash_drain_completions")
-        return { success: true, bg_completions: [...pending.values()], pending_matches: [] };
-      if (command === "bash_ack_completions")
+        return {
+          success: true,
+          bg_completions: [...pending.values()],
+          pending_matches: pendingMatch ? [pendingMatch] : [],
+        };
+      if (command === "bash_ack_completions") {
+        const ackedMatches = (params.matches ?? []).filter(
+          (match) => match.watch_id === pendingMatch?.watch_id,
+        );
+        if (ackedMatches.length > 0) pendingMatch = undefined;
         return {
           success: true,
           acked_task_ids: (params.task_ids ?? []).filter((id) => pending.delete(id)),
+          acked_matches: ackedMatches,
         };
+      }
       if (command === "bash_status")
         return { success: true, task_id: params.task_id, status: "completed", exit_code: 0 };
       return { success: true };
@@ -118,7 +135,56 @@ async function rig(options: RigOptions = {}) {
     pending,
     publish,
     event,
+    async hostEvent(type: string, data: Record<string, unknown>, seq?: number) {
+      await Effect.runPromise(
+        PubSub.publish(bus, { type, data, durable: seq === undefined ? undefined : { seq } }),
+      );
+      await Bun.sleep(20);
+    },
+    async launch(taskID: string) {
+      await event("started");
+      await trackV2BackgroundTask(ctx, { sessionID, directory }, taskID, 0);
+      await r.hostEvent(
+        "session.inbox.delivered",
+        { sessionID: parentID, inboxID: "msg_parent" },
+        2,
+      );
+      await r.hostEvent(
+        "session.step.started",
+        { sessionID: parentID, assistantMessageID: "msg_launch" },
+        3,
+      );
+      const call = {
+        tool: "subagent",
+        sessionID: parentID,
+        messageID: "msg_launch",
+        input: {},
+        status: "completed",
+        result: { output: { sessionID }, metadata: { sessionID } },
+      };
+      for (const hook of hooks) await Effect.runPromise(hook(call as never));
+      await event("succeeded");
+    },
     wokenBy: () => wakes.map((wake) => wake.metadata?.task_ids),
+    async match(taskID: string) {
+      allowV2WatchWake(host, sessionID, taskID);
+      pendingMatch = {
+        task_id: taskID,
+        session_id: sessionID,
+        watch_id: "watch-ready",
+        match_text: "ready",
+        match_offset: 1,
+        context: "ready",
+        once: true,
+        reason: "pattern_match",
+      };
+      if (subc) await subc.handlers.onBgEventsNudge?.(directory, sessionID);
+      else
+        await consumer.bridgeOptions.onBashPatternMatch?.(
+          { type: "bash_pattern_match", ...pendingMatch },
+          bridge as never,
+        );
+    },
     async finish(taskID: string) {
       const completion = {
         type: "bash_completed",
@@ -150,6 +216,151 @@ async function rig(options: RigOptions = {}) {
 }
 
 for (const transport of ["standalone", "subc"] as const) {
+  test(`${transport}: cancelling the host job of an idle child suppresses its completion wake`, async () => {
+    const r = await rig({ transport });
+    try {
+      await r.hostEvent("experimental.job.updated", {
+        info: {
+          kind: "subagent",
+          status: "cancelled",
+          sessionID: "parent",
+          childSessionID: "child",
+        },
+      });
+      await r.finish("bash-old");
+      expect(r.wokenBy()).toEqual([]);
+      await r.event("started");
+      await r.event("succeeded");
+      await r.finish("bash-new");
+      expect(r.wokenBy()).toEqual([["bash-new"]]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test(`${transport}: a committed parent revert holds existing commands, not commands from a new prompt`, async () => {
+    const r = await rig({ transport });
+    try {
+      await r.launch("bash-undone");
+      const beforeCommit = v2RevertEpoch(r.host, "child");
+      await r.hostEvent("session.revert.committed", { sessionID: "parent", to: "msg_parent" }, 4);
+      await r.hostEvent("session.execution.started", { sessionID: "parent" }, 5);
+      await r.event("started");
+      await trackV2BackgroundTask(
+        r.ctx,
+        { sessionID: "child", directory },
+        "bash-late-reply",
+        0,
+        beforeCommit,
+      );
+      await trackV2BackgroundTask(r.ctx, { sessionID: "child", directory }, "bash-fresh", 0);
+      await r.event("succeeded");
+      await r.finish("bash-undone");
+      await r.finish("bash-late-reply");
+      expect(r.wokenBy()).toEqual([]);
+      await r.finish("bash-fresh");
+      expect(r.wokenBy()).toEqual([["bash-fresh"]]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test(`${transport}: an undone child that still runs isn't woken by what its turn starts later`, async () => {
+    const r = await rig({ transport });
+    try {
+      await r.launch("bash-undone");
+      await r.event("started");
+      await r.hostEvent("session.revert.committed", { sessionID: "parent", to: "msg_parent" }, 4);
+      const call = { sessionID: "child", directory };
+      await trackV2BackgroundTask(r.ctx, call, "bash-after-undo", 0);
+      allowV2WatchWake(r.host, "child", "bash-after-undo");
+      await r.event("succeeded");
+      await r.finish("bash-after-undo");
+      expect(r.wokenBy()).toEqual([]);
+
+      await r.event("started");
+      await trackV2BackgroundTask(r.ctx, call, "bash-new-prompt", 0);
+      await r.event("succeeded");
+      await r.finish("bash-new-prompt");
+      expect(r.wokenBy()).toEqual([["bash-new-prompt"]]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test(`${transport}: undo that is taken back wakes the idle child for its unread result`, async () => {
+    const r = await rig({ transport });
+    try {
+      await r.launch("bash-temporarily-held");
+      await r.hostEvent("session.revert.staged", {
+        sessionID: "parent",
+        revert: { messageID: "msg_parent" },
+      });
+      await r.finish("bash-temporarily-held");
+      expect(r.wokenBy()).toEqual([]);
+      await r.hostEvent("session.revert.cleared", { sessionID: "parent" });
+      expect(r.wokenBy()).toEqual([["bash-temporarily-held"]]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test(`${transport}: a running child reads its result during staged undo and does not wake on clear`, async () => {
+    const r = await rig({ transport });
+    try {
+      await r.launch("bash-read-during-undo");
+      await r.event("started");
+      await r.hostEvent("session.revert.staged", {
+        sessionID: "parent",
+        revert: { messageID: "msg_parent" },
+      });
+      await r.finish("bash-read-during-undo");
+      expect(r.wokenBy()).toEqual([]);
+      expect(await r.toolResult()).toContain("bash-read-during-undo");
+      await r.hostEvent("session.revert.cleared", { sessionID: "parent" });
+      await r.event("succeeded");
+      expect(r.wokenBy()).toEqual([]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test(`${transport}: a staged undo holds an explicit watch match until clear`, async () => {
+    const r = await rig({ transport });
+    try {
+      await r.launch("bash-watched-during-undo");
+      await r.hostEvent("session.revert.staged", {
+        sessionID: "parent",
+        revert: { messageID: "msg_parent" },
+      });
+      await r.match("bash-watched-during-undo");
+      expect(r.wokenBy()).toEqual([]);
+      await r.hostEvent("session.revert.cleared", { sessionID: "parent" });
+      expect(r.wokenBy()).toEqual([["bash-watched-during-undo"]]);
+      expect(await r.toolResult()).toBe("file");
+    } finally {
+      await r.close();
+    }
+  });
+
+  test(`${transport}: clearing a staged undo restores a completion's explicit watch wake on older hosts`, async () => {
+    const r = await rig({ transport, version: "2.2.7" });
+    try {
+      await r.launch("bash-watched-exit");
+      allowV2WatchWake(r.host, "child", "bash-watched-exit");
+      await r.hostEvent("session.revert.staged", {
+        sessionID: "parent",
+        revert: { messageID: "msg_parent" },
+      });
+      await r.finish("bash-watched-exit");
+      expect(r.wokenBy()).toEqual([]);
+      await r.hostEvent("session.revert.cleared", { sessionID: "parent" });
+      expect(r.wokenBy()).toEqual([["bash-watched-exit"]]);
+    } finally {
+      await r.close();
+    }
+  });
+
   test(`${transport}: OpenCode 2.3.0 wakes an idle subagent once with its result`, async () => {
     const r = await rig({ transport });
     try {

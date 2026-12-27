@@ -26,9 +26,12 @@ import {
   formatSystemReminder,
   handleSubcBgEventsNudge,
   holdBgCompletion,
+  holdBgPatternMatch,
   isPatternMatchEntry,
   markBgCompletionDelivered,
+  markHeldBgCompletions,
   type PatternMatchEntry,
+  retireHeldBgPatternMatch,
 } from "../bg-notifications.js";
 import type { AftConfig } from "../config.js";
 import { warn } from "../logger.js";
@@ -41,10 +44,17 @@ import {
   decideV2SubagentNotice,
   forgetV2Watch,
   noteV2ToolAbort,
+  v2LaunchRevertStaged,
+  v2RevertHoldsWake,
   v2SessionDeleted,
   v2SubagentStopped,
+  v2SubagentWakeBlocked,
 } from "../v2-session-lifecycle.js";
-import { type V2SessionAdmission, V2SessionDelivery } from "./session-delivery.js";
+import {
+  type CompletionWake,
+  type V2SessionAdmission,
+  V2SessionDelivery,
+} from "./session-delivery.js";
 
 export interface V2WakeHostContext {
   readonly session: V2SessionAdmission;
@@ -343,7 +353,7 @@ export interface V2RuntimeConsumer extends V2ToolConsumers {
   readonly bridgeOptions: typeof sharedBridgeOptions;
   readonly transportOptions: typeof sharedTransportOptions;
   /** Decide again about results held while a subagent's turn was running. */
-  onTurnEnd(sessionID: string): Promise<void>;
+  onTurnEnd(sessionID: string, releasedRevert?: boolean): Promise<void>;
   dispose(): void;
   subcWakes(
     getPool: () => AftTransportPool,
@@ -408,13 +418,19 @@ export function createV2RuntimeConsumer(
   getBridge?: (root?: string) => AftProjectTransport,
   options: V2RuntimeConsumerOptions = {},
 ): V2RuntimeConsumer {
-  const delivery = new V2SessionDelivery(context.session);
+  const wakeBlocked = (wake: CompletionWake) =>
+    wake.taskIDs.some((taskID) => v2SubagentWakeBlocked(context, wake.sessionID, taskID));
+  const delivery = new V2SessionDelivery(context.session, undefined, wakeBlocked);
   // SubC owns acknowledgement retries outside admission. Completion and
   // non-batched watch keys are kept until their acknowledgement is confirmed,
   // then for SUBC_ACKED_WAKE_HOLD_MS more to absorb late duplicates, then
   // retired. Batched watch keys clear as soon as an acknowledgement is
   // confirmed or the watch is absent from the pending list.
-  const subcDelivery = new V2SessionDelivery(context.session, Number.POSITIVE_INFINITY);
+  const subcDelivery = new V2SessionDelivery(
+    context.session,
+    Number.POSITIVE_INFINITY,
+    wakeBlocked,
+  );
   const scheduleAckedWakeRetirement = options.scheduleAckedWakeRetirement ?? scheduleUnrefTimer;
   const ackedWakeRetirements = new Map<string, () => void>();
   const retireSubcWakeAfterHold = (wake: {
@@ -606,7 +622,12 @@ export function createV2RuntimeConsumer(
         await awaitV2ExecutionSettlement(context, match.session_id);
         if (disposed) return;
         const notice = await decideV2SubagentNotice(context, match.session_id, match.task_id);
-        if (disposed || notice !== "wake") return;
+        if (disposed) return;
+        if (notice !== "wake") {
+          if (v2RevertHoldsWake(context, match.session_id, match.task_id))
+            holdBgPatternMatch(match);
+          return;
+        }
       }
       let admittedBatch: BashWatchLineBatch | undefined;
       let progress: WatchBatchProgress | undefined;
@@ -646,6 +667,7 @@ export function createV2RuntimeConsumer(
             lineProgress.delete(watch);
           delivery.retirePatternMatch(wake);
           pendingMatches.delete(key);
+          retireHeldBgPatternMatch(match);
           return;
         }
         if (match.batch) {
@@ -670,7 +692,12 @@ export function createV2RuntimeConsumer(
             metadata: { source: "aft", kind: "bash_pattern_match", watch_id: match.watch_id },
           }),
         );
-        if (disposed || admitted === "not-delivered") return;
+        if (disposed) return;
+        if (admitted === "not-delivered") {
+          if (v2RevertHoldsWake(context, match.session_id, match.task_id))
+            holdBgPatternMatch(match);
+          return;
+        }
         pending.admitted = true;
         if (admittedBatch && progress) {
           progress.admit(admittedBatch);
@@ -716,6 +743,7 @@ export function createV2RuntimeConsumer(
         throw new Error("pattern acknowledgement was not confirmed");
       }
       pendingMatches.delete(key);
+      retireHeldBgPatternMatch(match);
       if (match.batch) lineProgress.delete(watch);
       delivery.retirePatternMatch(wake);
     };
@@ -853,7 +881,12 @@ export function createV2RuntimeConsumer(
           completion,
           v2SubagentStopped(context, completion.session_id),
         );
-        forgetV2Watch(context, completion.session_id, completion.task_id);
+        forgetV2Watch(
+          context,
+          completion.session_id,
+          completion.task_id,
+          v2LaunchRevertStaged(context, completion.session_id),
+        );
         return false;
       }
       const text = formatSystemReminder([completion]);
@@ -875,7 +908,12 @@ export function createV2RuntimeConsumer(
             );
       // A wake that was not admitted (a staged revert defers it) reaches the
       // agent later, so it must not end a wait now.
-      if (disposed || admitted === "not-delivered") return false;
+      if (disposed) return false;
+      if (admitted === "not-delivered") {
+        if (v2RevertHoldsWake(context, completion.session_id, completion.task_id))
+          holdBgCompletion(completion.session_id, completion);
+        return false;
+      }
       if (admitted === "delivered")
         detachWaitsForCompletion(completion.session_id, text, bridge, getConfig());
 
@@ -931,7 +969,11 @@ export function createV2RuntimeConsumer(
       if (await resolveIsSubagent(context, match.session_id)) {
         await awaitV2ExecutionSettlement(context, match.session_id);
         const notice = await decideV2SubagentNotice(context, match.session_id, match.task_id);
-        if (notice !== "wake") return false;
+        if (notice !== "wake") {
+          if (v2RevertHoldsWake(context, match.session_id, match.task_id))
+            markHeldBgCompletions(match.session_id);
+          return false;
+        }
       }
       const watch = watchKey(match);
       const batch = match.batch
@@ -961,7 +1003,12 @@ export function createV2RuntimeConsumer(
           },
         }),
       );
-      if (disposed || admitted === "not-delivered") return false;
+      if (disposed) return false;
+      if (admitted === "not-delivered") {
+        if (v2RevertHoldsWake(context, match.session_id, match.task_id))
+          markHeldBgCompletions(match.session_id);
+        return false;
+      }
       if (batch && progress) {
         progress.admit(batch);
         subcLineProgress.set(watch, progress);
@@ -1009,7 +1056,12 @@ export function createV2RuntimeConsumer(
             completion,
             v2SubagentStopped(context, completion.session_id),
           );
-          forgetV2Watch(context, completion.session_id, completion.task_id);
+          forgetV2Watch(
+            context,
+            completion.session_id,
+            completion.task_id,
+            v2LaunchRevertStaged(context, completion.session_id),
+          );
           return;
         }
         // Check the daemon's pending completions before admitting a wake: a
@@ -1028,6 +1080,7 @@ export function createV2RuntimeConsumer(
           )
         ) {
           delivery.retireCompletion(wake);
+          forgetV2Watch(context, completion.session_id, completion.task_id);
           return;
         }
         const text = formatSystemReminder([completion]);
@@ -1047,7 +1100,12 @@ export function createV2RuntimeConsumer(
                   },
                 }),
               );
-        if (disposed || admitted === "not-delivered") return;
+        if (disposed) return;
+        if (admitted === "not-delivered") {
+          if (v2RevertHoldsWake(context, completion.session_id, completion.task_id))
+            holdBgCompletion(completion.session_id, completion);
+          return;
+        }
         // A copy held for a tool result would tell the subagent the same thing again.
         if (isSubagent) consumeBgCompletion(completion.session_id, completion.task_id);
         // An already admitted wake still needs another ACK attempt if its earlier ACK failed.
@@ -1243,12 +1301,15 @@ export function createV2RuntimeConsumer(
       };
     },
     onToolAbort: (sessionID) => noteV2ToolAbort(context, sessionID),
-    onTurnEnd: async (sessionID) => {
+    onTurnEnd: async (sessionID, releasedRevert) => {
       // Every Location sees the event; only the one that runs the session's
       // commands may drain their results.
       if (wakeRouteState().routes.get(sessionID) !== route) return;
       if (!(await resolveIsSubagent(context, sessionID))) return;
-      await (subcDrain ?? route.drainPatterns)?.(sessionID);
+      const drain = subcDrain ?? route.drainPatterns;
+      await drain?.(sessionID);
+      // The first drain can join an in-flight attempt that still saw the staged revert.
+      if (releasedRevert) await drain?.(sessionID);
     },
     executeBash: (execution) => {
       registerSession(execution.context.sessionID);

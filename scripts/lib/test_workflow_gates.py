@@ -2188,9 +2188,10 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
                 {
                   printf '%s [aft-startup] pid=42 phase=nonce_capture_start elapsed_ms=0\n' "$stamp"
                   printf '%s [aft] INFO subc attach: authenticated to daemon via cookie-unseen\n' "$stamp"
-                  printf '%s [aft] INFO readiness: flipped ready after 10 ms (cookie-unseen)\n' "$stamp"
+                  printf '%s INFO  aft: subc attach authenticated to the daemon path=cookie-unseen\n' "$stamp"
+                  printf '%s INFO  aft: readiness: flipped ready after 10 ms (cookie-unseen)\n' "$stamp"
                   for ((i=0; i<3000; i++)); do printf '%s oversized module message cookie-unseen\n' "$stamp"; done
-                  printf '%s [aft] WARN cookie-unseen\n' "$stamp"
+                  printf '%s WARN  aft: cookie-unseen\n' "$stamp"
                 } > "$TMPDIR/.tmpfake/logs/aft.stderr.log"
                 printf "thread 'case' (42) panicked at crates/aft/tests/tool_provider_subc_e2e.rs:1:2:\\nmodule_warming live=false cookie-unseen\\n" >&2
                 printf "thread 'cookie-unseen' (42) panicked at /cookie-unseen/crates/aft/tests/rest/../tool_provider_subc_e2e/hosted_meaning.rs:83:9:\\ncookie-unseen\\n" >&2
@@ -2223,6 +2224,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
                           logs["test.stderr.log"])
             self.assertIn("module_warming", logs["test.stderr.log"])
             self.assertIn("aft_stderr WARN (details omitted)", logs["modules.log"])
+            self.assertEqual(logs["timeline.log"].count("aft_authenticated"), 2)
             for phase in ("test_start", "image_deploy_start", "daemon_connection_published", "aft_authenticated",
                           "aft_ready", "daemon_route_accepted_aft", "test_exit 7"):
                 self.assertIn(phase, logs["timeline.log"])

@@ -4,6 +4,7 @@ export type DescriptionPart =
   | string
   | { tool: string; article?: boolean }
   | { needs: readonly string[]; parts: DescriptionParts; else?: DescriptionParts }
+  | { needs_capability: "awaited-work/v1"; parts: DescriptionParts; else: DescriptionParts }
   | { join: string; before?: string; items: readonly DescriptionParts[] };
 
 /** Maps a stock tool key to its offered spelling, or undefined if not offered. */
@@ -44,6 +45,7 @@ export function renderDescription(parts: DescriptionParts, nameOf: DescriptionNa
           nameOf,
         );
       }
+      if ("needs_capability" in part) return renderDescription(part.else, nameOf);
       const items = part.items.map((item) => renderDescription(item, nameOf)).filter(Boolean);
       return items.length ? `${part.before ?? ""}${items.join(part.join)}` : "";
     })

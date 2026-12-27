@@ -1,6 +1,6 @@
 //! Request-local root fencing for the synchronous, read-only worker surface.
 
-use crate::{protocol::Response, read_policy::ReadPolicy};
+use crate::{path_filters::PathFilters, protocol::Response, read_policy::ReadPolicy};
 #[doc(hidden)]
 pub use aft_base::confined_read::refuses;
 use aft_base::cortexkit_data::AgentWorkspace;
@@ -47,7 +47,7 @@ pub struct Fence {
     remote_mutation: bool,
     gate: Option<Arc<ReadGate>>,
     floor_omissions: Option<Arc<parking_lot::Mutex<FloorOmissions>>>,
-    floor_filter_root: Option<PathBuf>,
+    floor_filter_root: Option<Arc<(PathBuf, PathFilters)>>,
     close_cortexkit_data: bool,
     /// The agent's working folder that belongs to this call's session. The
     /// thread's own value decides; a fence only carries it to other threads.
@@ -67,7 +67,15 @@ pub struct Fence {
 #[derive(Default)]
 struct FloorOmissions {
     paths: BTreeSet<PathBuf>,
-    filter: Option<(PathBuf, crate::path_filters::PathFilters)>,
+    search: Option<SearchFloorOmissions>,
+}
+
+struct SearchFloorOmissions {
+    root: PathBuf,
+    filter: PathFilters,
+    explicitly_named: Vec<PathBuf>,
+    named_omissions: BTreeSet<PathBuf>,
+    walk_incomplete: bool,
 }
 
 impl PartialEq for Fence {
@@ -78,7 +86,11 @@ impl PartialEq for Fence {
             && self.own_workspace == other.own_workspace
             && self.read_deny == other.read_deny
             && self.network_shares == other.network_shares
-            && self.floor_filter_root == other.floor_filter_root
+            && match (&self.floor_filter_root, &other.floor_filter_root) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
             && match (&self.floor_omissions, &other.floor_omissions) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
@@ -131,30 +143,47 @@ impl Fence {
     }
 
     #[doc(hidden)]
-    pub fn for_floor_filter_root(mut self, root: &Path) -> Self {
-        self.floor_filter_root = Some(root.to_path_buf());
+    pub fn for_floor_filter_root(mut self, root: &Path, filters: &PathFilters) -> Self {
+        if self.floor_omissions.is_some() {
+            self.floor_filter_root = Some(Arc::new((root.to_path_buf(), filters.clone())));
+        }
         self
+    }
+
+    /// An indexed read already matched the candidate. Keep the existing name
+    /// check for unscoped calls, but use both forms for a scoped read failure.
+    #[doc(hidden)]
+    pub fn for_indexed_floor_filter_root(self, root: &Path, filters: &PathFilters) -> Self {
+        if filters.has_secondary_filter_root() {
+            self.for_floor_filter_root(root, filters)
+        } else {
+            self
+        }
     }
 
     /// The caller already matched this candidate with its discovery filters.
     #[doc(hidden)]
     pub fn record_matched_floor(&self, path: &Path) {
-        if let Some(omissions) = self.omissions_for(path) {
-            omissions.lock().paths.insert(path.to_path_buf());
-        }
+        self.record_floor(path);
     }
 
     #[doc(hidden)]
     pub fn record_floor(&self, path: &Path) {
         if let Some(omissions) = self.omissions_for(path) {
-            let is_dir = path.is_dir();
             let mut omissions = omissions.lock();
-            if is_dir
-                || omissions.filter.as_ref().is_none_or(|(root, filter)| {
-                    filter.matches(self.floor_filter_root.as_deref().unwrap_or(root), path)
-                })
-            {
-                omissions.paths.insert(path.to_path_buf());
+            omissions.paths.insert(path.to_path_buf());
+            if let Some(search) = &mut omissions.search {
+                let (root, filters) = self
+                    .floor_filter_root
+                    .as_deref()
+                    .map_or((&search.root, &search.filter), |(root, filters)| {
+                        (root, filters)
+                    });
+                if filters.matches_include_name(root, path)
+                    || search.explicitly_named.iter().any(|named| named == path)
+                {
+                    search.named_omissions.insert(path.to_path_buf());
+                }
             }
         }
     }
@@ -262,6 +291,51 @@ mod ignore_probe_tests {
         original.record_matched_floor(&dir.path().join("still-reported"));
         assert_eq!(omissions.lock().paths.len(), 1);
     }
+
+    #[test]
+    fn closed_names_match_relative_path_patterns_in_walk_and_index_scopes() {
+        let root = Path::new("project");
+        let filters = crate::path_filters::build_path_filters(
+            &["notes/project-relative".into(), "folder-relative".into()],
+            &[],
+        )
+        .unwrap();
+        for indexed in [false, true] {
+            with_floor_disclosure(|| {
+                set_floor_name_filter(root, &filters, vec![]);
+                let notes = root.join("notes");
+                let project_relative = notes.join("project-relative");
+                let folder_relative = notes.join("folder-relative");
+                let fence = if indexed {
+                    capture().for_indexed_floor_filter_root(
+                        root,
+                        &filters.clone().with_secondary_filter_root(&notes),
+                    )
+                } else {
+                    capture().for_floor_filter_root(
+                        &notes,
+                        &filters.clone().with_secondary_filter_root(root),
+                    )
+                };
+                fence.record_floor(&project_relative);
+                fence.record_floor(&folder_relative);
+                fence.record_floor(&notes.join("unnamed"));
+                assert_eq!(
+                    fence
+                        .floor_omissions
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .search
+                        .as_ref()
+                        .unwrap()
+                        .named_omissions,
+                    BTreeSet::from([project_relative, folder_relative])
+                );
+                Response::error("test", "test", "test")
+            });
+        }
+    }
 }
 
 /// Carry omission reporting through the same helper-thread scope as read policy.
@@ -274,7 +348,16 @@ pub fn with_floor_disclosure(run: impl FnOnce() -> Response) -> Response {
     let omissions = omissions.lock();
     if !omissions.paths.is_empty() {
         if crate::bounded_io::skip_disclosure_active() {
-            for path in &omissions.paths {
+            let names = if let Some(search) = &omissions.search {
+                response.data["closed_paths_left_out"] = serde_json::json!({
+                    "count": omissions.paths.len(),
+                    "at_least": search.walk_incomplete,
+                });
+                &search.named_omissions
+            } else {
+                &omissions.paths
+            };
+            for path in names {
                 crate::bounded_io::note_skipped_file(path, "denied_floor");
             }
         } else {
@@ -294,10 +377,27 @@ pub fn with_floor_disclosure(run: impl FnOnce() -> Response) -> Response {
 }
 
 #[doc(hidden)]
-pub fn set_floor_filter(root: &Path, filter: &crate::path_filters::PathFilters) {
+pub fn set_floor_name_filter(root: &Path, filter: &PathFilters, explicitly_named: Vec<PathBuf>) {
     FENCE.with(|fence| {
         if let Some(omissions) = &fence.borrow().floor_omissions {
-            omissions.lock().filter = Some((root.to_path_buf(), filter.clone()));
+            omissions.lock().search = Some(SearchFloorOmissions {
+                root: root.to_path_buf(),
+                filter: filter.clone(),
+                explicitly_named,
+                named_omissions: BTreeSet::new(),
+                walk_incomplete: false,
+            });
+        }
+    });
+}
+
+#[doc(hidden)]
+pub fn note_incomplete_floor_walk() {
+    FENCE.with(|fence| {
+        if let Some(omissions) = &fence.borrow().floor_omissions {
+            if let Some(search) = &mut omissions.lock().search {
+                search.walk_incomplete = true;
+            }
         }
     });
 }
@@ -1244,10 +1344,10 @@ mod tests {
                     "gate assignment must outlive with_gate"
                 );
                 assert_helper_fence();
-                let fence = capture().for_floor_filter_root(Path::new("filter-root"));
-                inherit(fence, assert_helper_fence);
-                assert_helper_fence();
                 with_floor_disclosure(|| {
+                    let fence = capture()
+                        .for_floor_filter_root(Path::new("filter-root"), &PathFilters::default());
+                    inherit(fence, assert_helper_fence);
                     assert_helper_fence();
                     Response::error("test", "test", "test")
                 });
