@@ -292,7 +292,7 @@ pub fn worker_only_publication_thresholds_do_not_schedule_follow_up_refreshes(
     assert!(pending(fixture.handle.checkout()));
 }
 
-pub fn worker_only_rescans_refresh_only_when_a_bind_requests_them(
+pub fn worker_only_rescans_leave_the_call_graph_to_its_next_use(
     make_context: &dyn Fn(&PublicationFixture) -> Box<dyn PublicationRouting>,
 ) {
     let quiet = Duration::from_millis(100);
@@ -311,8 +311,17 @@ pub fn worker_only_rescans_refresh_only_when_a_bind_requests_them(
     assert_eq!(fixture.refreshes(), before);
     assert!(pending(fixture.handle.checkout()));
 
+    // A bind's comparison leaves them, too, though the graph was read before.
     fixture.handle.work.start_rescan(true);
-    wait_until(|| !pending(fixture.handle.checkout()) && !fixture.handle.work.running());
+    fixture.wait_for_work();
+    assert_eq!(fixture.refreshes(), before);
+    assert!(pending(fixture.handle.checkout()));
+
+    assert!(matches!(
+        fixture.handle.fresh_view(Duration::from_secs(60)),
+        Fresh::Ready(_)
+    ));
+    fixture.wait_for_work();
     assert_eq!(fixture.refreshes(), before + 1);
     assert!(!pending(fixture.handle.checkout()));
 }

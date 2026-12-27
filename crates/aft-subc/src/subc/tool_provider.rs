@@ -360,10 +360,8 @@ pub(crate) struct HeadSettings {
     pub(crate) bash_rewrite: bool,
     pub(crate) local_secrets: bool,
     pub(crate) escape_sandbox: bool,
-    /// Whether calls on this route open saved tool outputs (see
-    /// `RouteIdentityData::saved_output_route`). It decides a tag in every
-    /// catalog, so that no runner saves a file for a caller whose `read`,
-    /// `grep` and `bash` would refuse to open it.
+    /// Whether the catalog marks the tools that open saved tool outputs (see
+    /// `RouteIdentity::catalog_marks_saved_outputs`).
     pub(crate) saved_outputs: bool,
     /// Whether the catalog is for a code program. A head's program is offered
     /// `bash_watch` like a runner head, although its request names no model.
