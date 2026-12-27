@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "The newest shared libraries, published partner samples, a relative workdir on build servers and steadier tests. Nothing in search changes."
+}
