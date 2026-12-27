@@ -1,1 +1,1 @@
-- With settings protection on, an agent’s changes to a project’s CortexKit settings now get an approval card.
+- With settings protection on, you get a card when an agent changes a project's CortexKit settings (needs CortexKit 0.25.54).
