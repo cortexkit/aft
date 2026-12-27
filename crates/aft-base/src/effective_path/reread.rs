@@ -44,23 +44,25 @@ pub(super) fn start(source: Source) {
     });
 }
 
-/// Start comparing the registry's `Path` with what it is now.
+/// Start comparing the registry's `Path` with what it is now. Gives back the
+/// path with the registry's folders that are missing in `path`: AFT gets its
+/// path from the CortexKit service, which can have started before a program such
+/// as Git was installed.
 #[cfg(windows)]
-pub(super) fn start_from_registry(path: &std::ffi::OsStr) {
-    if let Some(seen) = windows::RegistryPath::read() {
-        start(Source {
-            seen,
-            path: path.to_os_string(),
-        });
-    }
+pub(super) fn start_from_registry(path: &std::ffi::OsStr) -> Option<OsString> {
+    let seen = windows::RegistryPath::read()?;
+    let path = replace_folders(path, &[], &seen.folders()).unwrap_or_else(|| path.to_owned());
+    start(Source {
+        seen,
+        path: path.clone(),
+    });
+    Some(path)
 }
 
 /// The search path as the registry holds it now, without AFT's own additions.
 #[cfg(windows)]
 pub(super) fn registry_path() -> Option<OsString> {
-    // The test seam of `effective_path`: only the given PATH counts.
-    if std::env::var_os("AFT_TEST_RAW_PATH").is_some_and(|value| value != "0" && !value.is_empty())
-    {
+    if super::raw_path_for_tests() {
         return None;
     }
     std::env::join_paths(windows::RegistryPath::read()?.folders()).ok()

@@ -480,7 +480,10 @@ fn windows_mxc_secrets_guest_reaches_its_own_pipe_proxy_and_ca() {
     assert_eq!(held.routes["core.askPass"], "");
     assert!(held.routes["http.proxy"].ends_with(&held.live.proxy().to_string()));
     assert_eq!(held.routes["GIT_ASKPASS"], "");
-    assert_eq!(held.routes["SSH_ASKPASS"], "");
+    assert_eq!(
+        held.routes["SSH_ASKPASS"],
+        "aft-commands-cannot-answer-questions"
+    );
     assert!(in_job(&held.job, held.leaf));
     calls.release("reach");
     calls.finish(&held.task);

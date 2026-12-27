@@ -1,0 +1,3 @@
+- Windows, PowerShell 7 from `winget`: Fonsos can run several commands at once, and also while you have a PowerShell window open. Before, every further command ended with "AFT couldn't start the Windows sandbox". AFT keeps a copy of PowerShell for this (about 330 MB).
+- Windows: a program that you installed while CortexKit was running, such as Git, is found after Code Tools has restarted.
+- Windows: `ssh` ends with an error instead of waiting forever when it wants to ask something.

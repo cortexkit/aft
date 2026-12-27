@@ -2,11 +2,12 @@ use super::*;
 use crate::bash_background::persistence::{TaskArtifact, TaskIoHandles, TaskPaths};
 use crate::bash_background::BashShell;
 use crate::sandbox_profile::SandboxProfile;
+use crate::store_shell;
 use crate::windows_shell::WindowsShell;
 use base64::Engine as _;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 
 /// The call Job and routes of a local-secret call.
@@ -74,8 +75,30 @@ fn launch(
     let executable = crate::windows_path::normalize_windows_path(
         &crate::effective_path::which_installed(shell.binary().as_ref())?,
     );
-    let first_program = is_store_program(&executable);
     let mut profile = profile.clone();
+    let mut copied_shell = None;
+    let executable = if store_shell::is_store_program(&executable) {
+        match store_shell::plain_copy(&crate::storage_path::storage_dir(None), &executable) {
+            Ok(copy) => {
+                let copy = crate::windows_path::normalize_windows_path(&copy);
+                if let Some(folder) = copy.parent() {
+                    profile.data_policy.read_allow.push(folder.to_path_buf());
+                    profile.write_deny.push(folder.to_path_buf());
+                    copied_shell = Some(folder.to_path_buf());
+                }
+                copy
+            }
+            Err(error) => {
+                crate::slog_warn!("PowerShell's Store package could not be copied: {error}");
+                executable
+            }
+        }
+    } else {
+        executable
+    };
+    // From inside a sandbox no program can start a Store package's one, so it has
+    // to be the sandbox's first program instead of a child of AFT's launcher there.
+    let first_program = store_shell::is_store_program(&executable);
     prepare_temp(&mut profile, paths)?;
     let script_path =
         crate::windows_path::normalize_windows_path(&paths.command.with_extension(match shell {
@@ -111,6 +134,26 @@ fn launch(
                 .git_variable(|name| environment.keys().any(|key| key.eq_ignore_ascii_case(name)))
             {
                 environment.insert(name.into(), value.into());
+            }
+        }
+    }
+    for (name, value) in crate::agent_child_env::NO_SSH_QUESTIONS {
+        if environment
+            .get(OsStr::new(name))
+            .is_none_or(|set| set.is_empty())
+        {
+            environment.insert(name.into(), value.into());
+        }
+    }
+    if let Some(folder) = copied_shell {
+        // A script that starts `pwsh` must not find the Store's alias first.
+        let path = environment
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
+        if let Some((_, path)) = path {
+            let folders = std::iter::once(folder).chain(std::env::split_paths(&path));
+            if let Ok(joined) = std::env::join_paths(folders) {
+                *path = joined;
             }
         }
     }
@@ -200,15 +243,6 @@ fn launch(
 /// child restores them for every shell that it starts; a shell that is the first
 /// program does it itself.
 const RESTORE_TEMP: &str = "$env:TEMP = $env:TMP = $env:TMPDIR; ";
-
-/// Whether Windows installed `program` as a Store-style package. From inside a
-/// sandbox no program can start one ("Access is denied"), so it has to be the
-/// sandbox's first program instead of a child of AFT's launcher there.
-fn is_store_program(program: &Path) -> bool {
-    program
-        .components()
-        .any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps"))
-}
 
 fn bash_start_marker() -> io::Result<String> {
     let mut nonce = [0; 16];
@@ -529,21 +563,4 @@ fn windows_mxc_git_bash_marks_before_sourcing_the_script() {
         run(Some("/c/Windows/System32/OpenSSH")),
         format!("/c/Windows/System32/OpenSSH:{ordinary}")
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_store_program_is_recognised_by_its_folder() {
-        let store = r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.1.0_arm64__8wekyb3d8bbwe\pwsh.exe";
-        assert!(is_store_program(Path::new(store)));
-        for ordinary in [
-            r"C:\Program Files\PowerShell\7\pwsh.exe",
-            r"C:\WindowsApps.old\pwsh.exe",
-        ] {
-            assert!(!is_store_program(Path::new(ordinary)), "{ordinary}");
-        }
-    }
 }

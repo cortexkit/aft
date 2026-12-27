@@ -38,6 +38,8 @@ pub mod saved_outputs;
 pub mod secret_proxy;
 #[doc(hidden)]
 pub mod shell_env_provider;
+#[cfg(any(test, windows))]
+mod store_shell;
 pub mod windows_shell;
 
 #[cfg(feature = "test-support")]

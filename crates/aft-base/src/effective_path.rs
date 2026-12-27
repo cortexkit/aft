@@ -122,7 +122,12 @@ fn initialize_path(_refresh_cached_path: bool) -> &'static OsStr {
     }
     #[cfg(windows)]
     if _refresh_cached_path {
-        reread::start_from_registry(path);
+        if !raw_path_for_tests() {
+            if let Some(path) = reread::start_from_registry(path) {
+                publish(path);
+            }
+            return effective_path();
+        }
     }
 
     path
@@ -573,6 +578,12 @@ fn complete_path(current: &OsStr, login: Option<&OsStr>) -> OsString {
     );
     let home = crate::environment::non_empty_os_var("HOME");
     append_missing_standard_dirs(&merged, home.as_deref(), |dir| dir.is_dir())
+}
+
+/// The test seam of [`effective_path`]: only the given PATH counts.
+#[cfg(windows)]
+fn raw_path_for_tests() -> bool {
+    std::env::var_os("AFT_TEST_RAW_PATH").is_some_and(|value| value != "0" && !value.is_empty())
 }
 
 #[cfg(windows)]

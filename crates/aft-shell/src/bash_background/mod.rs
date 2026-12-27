@@ -1454,6 +1454,12 @@ pub fn spawn_with_secrets(
                 &crate::sandbox_spawn::current_authenticated_principal(),
             ),
         );
+        #[cfg(windows)]
+        if !pty && remote.is_none() {
+            for (name, value) in crate::agent_child_env::NO_SSH_QUESTIONS {
+                env.entry(name.to_owned()).or_insert_with(|| value.into());
+            }
+        }
         #[cfg(target_os = "linux")]
         if !pty && config.bash.linux_scope {
             env.insert(registry::LINUX_SCOPE_ENV.to_string(), "1".to_string());
