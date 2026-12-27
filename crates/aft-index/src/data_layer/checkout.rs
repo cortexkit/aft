@@ -94,6 +94,7 @@ mod storage_upkeep;
 pub use storage_upkeep::{StorageUpkeep, UpkeepReport, UpkeepRequest};
 mod stored_records;
 use stored_records::StoredRecords;
+mod indexing_scan;
 mod text_build;
 mod text_query;
 mod unread_graph;
@@ -1501,7 +1502,8 @@ impl Checkout {
         };
         #[cfg(feature = "test-hooks")]
         super::refresh_probe::stage("extraction");
-        let scanned = scan(&self.root, &self.layer.policy, None, &sink)
+        let scanned = self
+            .scan_index_build(&sink)
             .map_err(|error| DataError::Scan(error.to_string()))?;
         let mut collected = sink.finish()?;
         #[cfg(all(
@@ -1891,7 +1893,8 @@ impl Checkout {
             text_only: true,
             ..BuildSink::new(TextBuild::new(Arc::clone(scratch), self.family.id()))
         };
-        let scanned = scan(&self.root, &self.layer.policy, None, &sink)
+        let scanned = self
+            .scan_index_build(&sink)
             .map_err(|error| DataError::Scan(error.to_string()))?;
         let mut collected = sink.finish()?;
         for record in scanned.state.paths() {

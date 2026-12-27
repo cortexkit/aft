@@ -44,6 +44,8 @@ pub mod parent;
 #[doc(hidden)]
 pub mod parent_query;
 pub mod parent_session;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) mod priority_test;
 #[cfg(test)]
 mod publication_tests;
 #[doc(hidden)]

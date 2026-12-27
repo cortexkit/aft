@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use aft_base::give_way::{indexing_requested, lower_indexing_thread};
 
 use crate::callgraph_store::join::ManifestJoinError;
 
@@ -100,7 +102,7 @@ pub(crate) struct BuildPool {
 struct Lift {
     requested: usize,
     waiters: Arc<Waiters>,
-    pool: std::sync::OnceLock<Option<rayon::ThreadPool>>,
+    pool: OnceLock<Option<rayon::ThreadPool>>,
 }
 
 impl BuildPool {
@@ -108,15 +110,32 @@ impl BuildPool {
         requested: usize,
         waiters: &Arc<Waiters>,
     ) -> Result<Self, ManifestJoinError> {
+        Self::with_priority(requested, waiters, indexing_requested())
+    }
+
+    fn with_priority(
+        requested: usize,
+        waiters: &Arc<Waiters>,
+        give_way: bool,
+    ) -> Result<Self, ManifestJoinError> {
         let priority = waiters.pool_priority();
-        Ok(Self {
-            first: pool(requested, priority)?,
-            lift: (priority == Priority::Background).then(|| Lift {
+        let lowered = give_way && priority == Priority::Background;
+        let first = build(priority.thread_count(requested), lowered)?;
+        let lift = (priority == Priority::Background).then(|| {
+            // Linux workers inherit the creator's nice value. Start the
+            // awaited pool here while the coordinator is still normal.
+            let pool = if lowered {
+                OnceLock::from(pool(requested, Priority::Awaited).ok())
+            } else {
+                OnceLock::new()
+            };
+            Lift {
                 requested,
                 waiters: Arc::clone(waiters),
-                pool: std::sync::OnceLock::new(),
-            }),
-        })
+                pool,
+            }
+        });
+        Ok(Self { first, lift })
     }
 
     pub(crate) fn awaited(requested: usize) -> Result<Self, ManifestJoinError> {
@@ -159,44 +178,28 @@ pub(crate) fn pool(
     requested: usize,
     priority: Priority,
 ) -> Result<rayon::ThreadPool, ManifestJoinError> {
-    build(priority.thread_count(requested), priority)
+    build(
+        priority.thread_count(requested),
+        priority == Priority::Background && indexing_requested(),
+    )
 }
 
-fn build(threads: usize, priority: Priority) -> Result<rayon::ThreadPool, ManifestJoinError> {
+fn build(threads: usize, lowered: bool) -> Result<rayon::ThreadPool, ManifestJoinError> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|index| format!("aft-resolve-{index}"))
-        .start_handler(move |_| set_thread_priority(priority))
+        .start_handler(move |_| {
+            if lowered {
+                lower_indexing_thread();
+            }
+        })
         .build()
         .map_err(|error| ManifestJoinError::Parse(error.to_string()))
 }
 
-#[cfg(target_os = "macos")]
-fn set_thread_priority(priority: Priority) {
-    if matches!(priority, Priority::Background) {
-        // Utility leaves disk I/O unthrottled: a reader may start waiting on
-        // a pool that was created in the background. Awaited pools keep the
-        // scheduler's default class.
-        // SAFETY: Sets QoS only on the newly started resolver worker.
-        unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn set_thread_priority(priority: Priority) {
-    const BACKGROUND_NICE_INCREMENT: libc::c_int = 5;
-    if matches!(priority, Priority::Background) {
-        // SAFETY: Linux nice applies to the calling thread, not the process.
-        unsafe { libc::nice(BACKGROUND_NICE_INCREMENT) };
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn set_thread_priority(_: Priority) {}
-
 /// Refreshes share one process-wide pool per priority, rather than starting
-/// threads for every checkout. A size change replaces the cached pool;
-/// running work keeps its Arc and finishes at the original size and priority.
+/// threads for every checkout. A size or scheduling change replaces the
+/// cached pool; running work retains its Arc and finishes on its own workers.
 pub(crate) fn engine_pool(
     requested: usize,
     priority: Priority,
@@ -207,26 +210,30 @@ pub(crate) fn engine_pool(
         Priority::Background => &BACKGROUND,
         Priority::Awaited => &AWAITED,
     };
-    cached_pool(cache, priority.thread_count(requested), priority)
+    cached_pool(
+        cache,
+        priority.thread_count(requested),
+        priority == Priority::Background && indexing_requested(),
+    )
 }
 
-type EnginePoolSlot = Mutex<Option<(usize, Arc<rayon::ThreadPool>)>>;
+type EnginePoolSlot = Mutex<Option<(usize, bool, Arc<rayon::ThreadPool>)>>;
 
 fn cached_pool(
     cache: &EnginePoolSlot,
     threads: usize,
-    priority: Priority,
+    lowered: bool,
 ) -> Result<Arc<rayon::ThreadPool>, ManifestJoinError> {
     let mut slot = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((size, pool)) = slot.as_ref() {
-        if *size == threads {
+    if let Some((size, low, pool)) = slot.as_ref() {
+        if *size == threads && *low == lowered {
             return Ok(Arc::clone(pool));
         }
     }
-    let pool = Arc::new(build(threads, priority)?);
-    *slot = Some((threads, Arc::clone(&pool)));
+    let pool = Arc::new(build(threads, lowered)?);
+    *slot = Some((threads, lowered, Arc::clone(&pool)));
     Ok(pool)
 }
 
@@ -267,7 +274,7 @@ mod tests {
     #[test]
     fn a_running_build_is_lifted_while_a_call_waits() {
         let waiters = Arc::new(Waiters::default());
-        let build = BuildPool::new(2, &waiters).unwrap();
+        let build = BuildPool::with_priority(2, &waiters, false).unwrap();
         build.install(|| {
             let own = std::thread::current().id();
             let batch = || build.batch(|| std::thread::current().id());
@@ -287,12 +294,42 @@ mod tests {
     #[test]
     fn resolver_pool_cache_shares_workers_until_the_size_changes() {
         let cache = Mutex::new(None);
-        let get = |size| cached_pool(&cache, size, Priority::Background).unwrap();
+        let get = |size| cached_pool(&cache, size, false).unwrap();
         let first = get(1);
         assert!(Arc::ptr_eq(&first, &get(1)));
         let second = get(2);
         assert_eq!(second.current_num_threads(), 2);
         assert_eq!(first.current_num_threads(), 1);
         assert!(Arc::ptr_eq(&second, &get(2)));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn indexing_priority_replaces_the_resolver_pool_and_lifts_awaited_batches() {
+        use crate::data_layer::priority_test::{priority, LOWERED};
+
+        let cache = Mutex::new(None);
+        let get = |low| cached_pool(&cache, 1, low).unwrap();
+        let first = get(false);
+        let normal = first.install(priority);
+        assert_ne!(normal, LOWERED);
+        let low = get(true);
+        assert!(!Arc::ptr_eq(&first, &low));
+        assert_eq!(low.install(priority), LOWERED);
+        assert_eq!(get(false).install(priority), normal);
+        assert_eq!(low.install(priority), LOWERED, "old workers stay lowered");
+
+        let waiters = Arc::new(Waiters::default());
+        let build = BuildPool::with_priority(2, &waiters, true).unwrap();
+        build.install(|| {
+            assert_eq!(build.batch(priority), LOWERED);
+            let waiting = waiters.enter();
+            assert_eq!(build.batch(priority), normal);
+            drop(waiting);
+            assert_eq!(build.batch(priority), LOWERED);
+        });
+        let _waiting = waiters.enter();
+        let awaited = BuildPool::with_priority(2, &waiters, true).unwrap();
+        assert_eq!(awaited.install(|| awaited.batch(priority)), normal);
     }
 }
