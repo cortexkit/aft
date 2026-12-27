@@ -255,7 +255,7 @@ fn health_summary_checks_every_reason_against_the_catalog_and_prioritizes_the_wi
             .map(|cause| cause["code"].as_str().unwrap())
             .collect::<Vec<_>>(),
         [
-            "disk_full",
+            "search_paused_disk_full",
             "command_message_missed",
             "command_results_delayed",
             "saved_folder_moved",

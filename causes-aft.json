@@ -39,11 +39,6 @@
       ]
     },
     {
-      "code": "disk_full",
-      "group": "disk",
-      "about": "The disk is full; search can miss the newest changes until space is freed."
-    },
-    {
       "code": "first_check_pending",
       "group": "wait",
       "about": "The first health check is not ready yet. Look again in a few minutes."
@@ -121,6 +116,11 @@
       "code": "saved_folder_moved",
       "group": "not_found",
       "about": "A saved folder now points elsewhere, so its index is no longer updated."
+    },
+    {
+      "code": "search_paused_disk_full",
+      "group": "disk",
+      "about": "The disk is full; search can miss the newest changes until space is freed."
     },
     {
       "code": "service_setup_unfinished",

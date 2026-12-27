@@ -219,6 +219,7 @@ impl Project {
         outcome: Result<(), &'static str>,
     ) {
         if let Err(reason) = report(control, view, outcome).await {
+            let reason = reason.as_str();
             tracing::warn!(
                 project_id = %self.id, reason,
                 "sending the project settings apply report failed"

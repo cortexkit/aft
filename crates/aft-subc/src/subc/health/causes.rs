@@ -78,7 +78,7 @@ const HEALTH_CAUSES: StaticCauseList = StaticCauseList::new(
 );
 
 const DISK_FULL: Definition = Definition::new(
-    "disk_full",
+    "search_paused_disk_full",
     Group::DISK,
     "The disk is full; search can miss the newest changes until space is freed.",
 );
