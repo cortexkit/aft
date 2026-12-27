@@ -36,6 +36,8 @@ pub(super) const DEFINITIONS: &[Definition] = &[
     SAVED_KEYS_NEED_MEMORY_PROTECTION,
     SAVED_KEYS_MEMORY_UNSUPPORTED,
     LANDLOCK_UNAVAILABLE,
+    HEAD_LANDLOCK_UNAVAILABLE,
+    HEAD_SANDBOX_NEEDS_LANDLOCK,
     BUBBLEWRAP_MISSING,
     BUBBLEWRAP_BLOCKED,
     BUBBLEWRAP_NEEDS_UBUNTU_SETUP,
@@ -112,6 +114,12 @@ pub(super) const SAVED_KEYS_MEMORY_UNSUPPORTED: Definition = Definition::new(
     "Saved keys are closed because this Linux system cannot protect program memory.",
 );
 pub(super) const LANDLOCK_UNAVAILABLE: Definition = Definition::new("landlock_unavailable", Group::UPDATE, "Workers cannot run commands because Linux lacks Landlock support. A Linux system with Landlock is needed.");
+pub(super) const HEAD_LANDLOCK_UNAVAILABLE: Definition = Definition::new("head_landlock_unavailable", Group::UPDATE, "A main agent cannot run commands at the chosen sandbox level because Linux lacks Landlock support.");
+pub(super) const HEAD_SANDBOX_NEEDS_LANDLOCK: Definition = Definition::new(
+    "head_sandbox_needs_landlock",
+    Group::UPDATE,
+    "A main agent’s commands run without a sandbox because Linux lacks Landlock support.",
+);
 pub(super) const BUBBLEWRAP_MISSING: Definition = Definition::new(
     "bubblewrap_missing",
     Group::NOT_FOUND,

@@ -290,7 +290,11 @@ pub(super) fn eligible(identity: &RouteIdentity, ctx: &AppContext, grant: &Permi
         return false;
     }
     let settings = ctx.config_unpinned();
-    let head = crate::sandbox_spawn::effective_profile_mode(&settings.sandbox, false);
+    let head = crate::sandbox_spawn::effective_profile_mode(
+        &settings.sandbox,
+        false,
+        ctx.is_daemon_mode(),
+    );
     settings.sandbox.worker_escape_route == SandboxWorkerEscapeRoute::Head
         && serde_json::from_value::<SandboxMode>(json!(escapes_level))
             .is_ok_and(|worker| head < worker)

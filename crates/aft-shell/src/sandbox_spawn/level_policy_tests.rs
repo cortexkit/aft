@@ -72,6 +72,11 @@ fn assert_mxc_missing_launcher_policy() {
     const MISSING: &str = "The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it.";
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
+    let _scope = head_escape_scope(true);
+    assert_eq!(
+        resolve(&ctx, &AuthenticatedPrincipal::FirstParty, dir.path()),
+        SpawnPlan::Unsandboxed
+    );
     assert_eq!(
         with_worker_jail(true, || effective_sandbox_mode(
             &ctx,
@@ -79,7 +84,10 @@ fn assert_mxc_missing_launcher_policy() {
         )),
         SandboxMode::Off
     );
-    ctx.update_config(|config| config.sandbox.profile_explicit.worker = true);
+    ctx.update_config(|config| {
+        config.sandbox.profile_explicit.worker = true;
+        config.sandbox.profile_explicit.head = true;
+    });
     for worker in [false, true] {
         with_worker_jail(worker, || {
             for mode in [

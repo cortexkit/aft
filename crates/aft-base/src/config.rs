@@ -714,6 +714,11 @@ pub struct SandboxRoles {
     pub head: SandboxMode,
 }
 
+impl SandboxRoles {
+    /// The head default when a command can ask the service to leave its sandbox.
+    pub const SERVICE_HEAD_DEFAULT: SandboxMode = SandboxMode::Credentials;
+}
+
 impl Default for SandboxRoles {
     fn default() -> Self {
         Self {
@@ -774,6 +779,8 @@ pub struct SandboxConfig {
 pub struct SandboxProfileExplicit {
     pub worker: bool,
     pub head: bool,
+    /// An Off written only by a project cannot replace the service head default.
+    pub head_off_from_project: bool,
 }
 
 impl SandboxConfig {

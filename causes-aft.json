@@ -131,6 +131,16 @@
       "about": "Service Connections cannot confirm your GitHub bot. Agents cannot write as that bot yet."
     },
     {
+      "code": "head_landlock_unavailable",
+      "group": "update",
+      "about": "A main agent cannot run commands at the chosen sandbox level because Linux lacks Landlock support."
+    },
+    {
+      "code": "head_sandbox_needs_landlock",
+      "group": "update",
+      "about": "A main agent’s commands run without a sandbox because Linux lacks Landlock support."
+    },
+    {
       "code": "index_from_newer_version",
       "group": "update",
       "about": "An index was made by a newer version of Agent Foundational Toolkit. Update Agent Foundational Toolkit."

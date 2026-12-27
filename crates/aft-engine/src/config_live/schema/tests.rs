@@ -146,6 +146,39 @@ fn config_settings_declaration_copy_is_current() {
 }
 
 #[test]
+fn config_settings_safety_defaults_match_balanced() {
+    fn check(node: &Value, pointer: &str, differences: &mut Vec<String>) {
+        if let Some(safety) = node.get("x-ck-safety") {
+            let default = node.get("default");
+            let balanced = safety.pointer("/balanced/value");
+            if balanced.is_none() || default != balanced {
+                differences.push(format!(
+                    "{pointer}: declared default {default:?}, Balanced value {balanced:?}"
+                ));
+            }
+        }
+        match node {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    let segment = key.replace('~', "~0").replace('/', "~1");
+                    check(child, &format!("{pointer}/{segment}"), differences);
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    check(child, &format!("{pointer}/{index}"), differences);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut differences = Vec::new();
+    check(&settings_declaration(), "", &mut differences);
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
 fn config_settings_safety_marks_match_intent_and_survive_validation() {
     fn collect(node: &Value, pointer: &str, marks: &mut serde_json::Map<String, Value>) {
         if let Some(safety) = node.get("x-ck-safety") {
@@ -757,7 +790,9 @@ fn config_settings_subconscious_defaults_match_ungated_resolution() {
     use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
     let schema = validated();
     let context = ValidationContext::default();
-    let effective = schema.review_tuple(&[], &context).unwrap().effective;
+    let tuple = schema.review_tuple(&[], &context).unwrap();
+    assert_eq!(tuple.sources["/sandbox/profile/head"], Layer::Default);
+    let mut effective = tuple.effective;
     assert!(effective.get("memory").is_none());
     assert!(effective.pointer("/shell/env_provider").is_none());
     assert!(effective.pointer("/semantic/model").is_none());
@@ -767,6 +802,15 @@ fn config_settings_subconscious_defaults_match_ungated_resolution() {
     assert_eq!(
         effective["storage"]["cache_dir"],
         json!({"kind": "default"})
+    );
+    // A daemon review labels the declared default; AFT applies it only on a
+    // route that can ask the person to approve a command outside the sandbox.
+    assert_eq!(
+        effective["sandbox"]["profile"]
+            .as_object_mut()
+            .unwrap()
+            .remove("head"),
+        Some(json!("credentials"))
     );
     let tier = user_fixture(effective);
     let resolved = resolve_config_for_mode(&[tier], None, ConfigMode::Subc(None));
@@ -1269,7 +1313,7 @@ fn config_settings_shell_provider_stays_absent_in_a_blank_effective_view() {
     assert!(provider["properties"]["timeout_ms"]["default"].is_number());
 
     let blank = json!({});
-    let effective = schema
+    let mut effective = schema
         .review_tuple(
             &[LayerValue::new(Layer::User, blank.clone())],
             &ValidationContext::default(),
@@ -1277,6 +1321,10 @@ fn config_settings_shell_provider_stays_absent_in_a_blank_effective_view() {
         .unwrap()
         .effective;
     assert!(effective.pointer("/shell/env_provider").is_none());
+    effective["sandbox"]["profile"]
+        .as_object_mut()
+        .unwrap()
+        .remove("head");
     let reviewed =
         resolve_config_for_mode(&[user_fixture(effective)], None, ConfigMode::Subc(None));
     let ungated = resolve_config_for_mode(&[user_fixture(blank)], None, ConfigMode::Subc(None));
