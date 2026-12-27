@@ -31,6 +31,8 @@ const PARTLY_READ: &str = "partly_read";
 #[path = "sandbox_escape/program_offer.rs"]
 mod program_offer;
 #[cfg(unix)]
+pub(in crate::subc) use program_offer::save_recovered;
+#[cfg(unix)]
 type OfferDrafts = Vec<aft_engine::sandbox_spawn::sandbox_escape::ProgramOfferDraft>;
 #[cfg(not(unix))]
 type OfferDrafts = ();
@@ -877,7 +879,9 @@ fn prepare_locked(
                 // This card cannot accept a replacement token, including on
                 // a retry after the process that filed it has gone away.
                 if recovery_is_live_only(&request) {
-                    asks::discard(conn, &key)?;
+                    if record.elicitation_id.is_none() {
+                        asks::discard(conn, &key)?;
+                    }
                     return Ok(Prep::LostEscape);
                 }
                 grant
@@ -918,7 +922,7 @@ fn prepare_locked(
         partly_read,
     );
     presence::mark_everyday(&mut request, everyday);
-    let mut stored = stored_request(&request);
+    let mut stored = stored_request(&request, Some(identity));
     let head_request = (!existing_person_ask
         && ctx.is_some_and(|ctx| head_route::eligible(identity, ctx, permission)))
     .then(|| {
@@ -1040,7 +1044,7 @@ pub(super) async fn wire_request(request: Value, transport: &dyn ConsentTranspor
     }
 }
 
-pub(super) fn stored_request(request: &Value) -> Value {
+pub(super) fn stored_request(request: &Value, _identity: Option<&RouteIdentity>) -> Value {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut stored = request.clone();
     #[cfg(unix)]
@@ -1048,10 +1052,19 @@ pub(super) fn stored_request(request: &Value) -> Value {
         .get_mut("sandbox_escape")
         .and_then(Value::as_object_mut)
     {
-        if fields.remove(ALWAYS_PROGRAMS).is_some() {
-            // A restart may see this card id, but must never rebuild its offer
-            // or attach a fresh token to an already-approved invocation.
-            stored[LIVE_ESCAPE_ONLY] = json!(true);
+        if let Some(member) = fields.remove(ALWAYS_PROGRAMS) {
+            // Older AFTs check only for the marker's presence. The paths in
+            // it can save a grant after withdrawal, never rebuild a token.
+            stored[LIVE_ESCAPE_ONLY] = _identity.and_then(consent_stamp).map_or_else(
+                || json!(true),
+                |stamp| {
+                    json!({
+                        "member": member,
+                        "worker": stamp.kind == ScopeKind::Worker,
+                        "agent_id": agent_of(stamp),
+                    })
+                },
+            );
         }
     }
     stored

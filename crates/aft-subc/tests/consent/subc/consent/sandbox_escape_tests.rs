@@ -406,7 +406,7 @@ fn held_call(f: &Fixture, identity: &RouteIdentity, arguments: Value) -> HeldCal
     }
 }
 
-async fn wait_for_request(fake: &FakeCingulate) -> Value {
+pub(super) async fn wait_for_request(fake: &FakeCingulate) -> Value {
     wait_for_request_at(fake, 0).await
 }
 
@@ -450,6 +450,7 @@ struct FlowOptions<'a> {
     missing_cwd: bool,
     end_program: bool,
     refuse_report: bool,
+    interrupted: bool,
 }
 
 impl Default for FlowOptions<'_> {
@@ -461,12 +462,16 @@ impl Default for FlowOptions<'_> {
             missing_cwd: false,
             end_program: false,
             refuse_report: false,
+            interrupted: false,
         }
     }
 }
 
 async fn flow(options: FlowOptions<'_>) -> (Option<Response>, Arc<FakeCingulate>, Fixture) {
     let f = fixture(FakeCingulate::up());
+    if options.interrupted {
+        interrupt_awaits(&f.fake);
+    }
     if options.refuse_report {
         f.fake.state.lock().unwrap().report_refusal = Some("elicitation_not_owner".into());
     }
@@ -2936,6 +2941,88 @@ async fn sandbox_escape_run_once_executes_once_and_reports_without_output() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert!(!columns.iter().any(|name| name.contains("output")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn consent_restart_escape_run_once_executes_once_on_the_same_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let (response, fake, f) = flow(FlowOptions {
+        interrupted: true,
+        ..Default::default()
+    })
+    .await;
+    let response = response.unwrap();
+    assert!(response.success, "{response:?}");
+    assert_eq!(
+        std::fs::read_to_string(f.dir.path().join("marker-answered")).unwrap(),
+        "x"
+    );
+    assert_retried_card(&fake, "el_1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn consent_restart_escape_cancel_during_retry_withdraws() {
+    stop_in_backoff(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn consent_restart_escape_deadline_during_retry_expires_and_withdraws() {
+    stop_in_backoff(true).await;
+}
+
+async fn stop_in_backoff(expire: bool) {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    interrupt_awaits(&f.fake);
+    let root = f.ctx.config().project_root.clone().unwrap();
+    let (first, arguments) = request_plan("escape-interrupted", "true", &root);
+    let mut call = held_call(&f, &head(&f), arguments);
+    let route = call.route;
+    let deadline = expire.then(|| Instant::now() + Duration::from_millis(250));
+    if let Some(deadline) = deadline {
+        call.reply_deadline = deadline + RERUN_MARGIN;
+    }
+    let mut call = tokio::spawn(run_with_consent(
+        call,
+        (first, String::new()),
+        |_, _| async { panic!("a stopped call cannot run") },
+    ));
+    tokio::select! {
+        _ = async {
+            while f.fake.calls("consent.await").is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        } => {}
+        result = &mut call => panic!("call ended at the transport break: {result:?}"),
+    }
+    assert_eq!(f.fake.calls("consent.await").len(), 1);
+    if let Some(deadline) = deadline {
+        let remaining = tokio::time::Instant::from_std(deadline)
+            .saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::advance(remaining + Duration::from_millis(1)).await;
+    } else {
+        note_route_closed(route);
+    }
+    // The test clock controls the pause, not the database work after withdrawal.
+    tokio::time::resume();
+    let result = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap()
+        .unwrap();
+    if expire {
+        let response = result.unwrap().0;
+        assert_eq!(
+            response.data["message"],
+            aft_engine::sandbox_spawn::sandbox_escape::EXPIRED
+        );
+    } else {
+        assert!(result.is_none(), "{result:?}");
+    }
+    assert_eq!(
+        f.fake.calls("consent.withdraw"),
+        [json!({"elicitation_id":"el_1"})]
+    );
+    assert_eq!(f.fake.calls("consent.await").len(), 1);
 }
 
 #[tokio::test]

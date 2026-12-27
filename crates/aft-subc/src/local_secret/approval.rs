@@ -955,25 +955,41 @@ impl Broker {
         let expired = || log.refuse(expired(program, open_ms));
         let invalid = || log.refuse(nothing(program, NothingGiven::AnswerInvalid));
         let mut first = true;
-        loop {
+        let mut backoff = crate::subc::ConsentBackoff::default();
+        let check_wait = || {
             check()?;
             if now_ms() >= card.expires_at_ms {
                 return Err(expired());
             }
+            Ok(())
+        };
+        loop {
+            check_wait()?;
             let read = self.consent.read(&card.elicitation_id, first);
             tokio::pin!(read);
             let record = loop {
                 tokio::select! {
                     biased;
-                    () = tokio::time::sleep(Duration::from_millis(25)) => { check()?; if now_ms() >= card.expires_at_ms { return Err(expired()); } }
-                    result = &mut read => break result.map_err(|error| {
-                        let error = if error == Refusal::SecretApprovalUnavailable { Refusal::SecretCardLost } else { for_program(error, program) };
-                        refuse(error)
-                    })?,
+                    () = tokio::time::sleep(Duration::from_millis(25)) => check_wait()?,
+                    result = &mut read => break result,
                 }
             };
             check()?;
             first = false;
+            let record = match record {
+                Ok(record) => record,
+                Err(Refusal::SecretApprovalUnavailable) if request_id.is_none() => {
+                    if let Some(error) = backoff.pause(|| check_wait().err()).await {
+                        return Err(error);
+                    }
+                    continue;
+                }
+                Err(Refusal::SecretApprovalUnavailable) => {
+                    return Err(refuse(Refusal::SecretCardLost))
+                }
+                Err(error) => return Err(refuse(for_program(error, program))),
+            };
+            backoff = crate::subc::ConsentBackoff::default();
             let expected_kind = if request_id.is_some() {
                 "secret_use"
             } else {
@@ -1562,6 +1578,10 @@ mod tests {
                     self.release.notified().await;
                 }
                 if mode == "disconnect" {
+                    return Err(Refusal::SecretCardLost);
+                }
+                if mode == "restart" {
+                    *self.mode.lock().unwrap() = String::new();
                     return Err(unavailable());
                 }
                 let index: usize = id.strip_prefix("el_").unwrap().parse().unwrap();
@@ -2222,6 +2242,16 @@ mod tests {
             assert_eq!(f.broker.ssh_sign(ssh()).await.err(), Some(expected));
             assert_eq!(f.sources.agent.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consent_restart_plain_ssh_keeps_waiting_on_its_filed_card() {
+        let f = fixture();
+        *f.cards.mode.lock().unwrap() = "restart".into();
+        let approval = f.broker.ssh_sign(ssh()).await;
+        assert!(approval.is_ok(), "{:?}", approval.err());
+        assert_eq!(f.cards.requests.lock().unwrap().len(), 1);
+        assert!(f.cards.withdrawals.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3331,6 +3361,7 @@ fn read_error(error: crate::subc::SealedTextConsentError) -> Refusal<'static> {
     use crate::subc::SealedTextConsentError as ReadError;
     let reason = match error {
         ReadError::Unavailable => return unavailable(),
+        ReadError::Refused { code } if code == "cancelled" => return unavailable(),
         ReadError::ScopeGone => NothingGiven::AskerEnded,
         ReadError::NotReleased(_) => NothingGiven::AnswerNotDeleted,
         ReadError::Refused { .. } | ReadError::Codec(_) | ReadError::InvalidReply => {

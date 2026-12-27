@@ -2,6 +2,7 @@ use crate::prelude::*;
 use aft_engine::access_policy::directory_scope::*;
 use aft_engine::test_bridge::search_misc::{CountsTestExt as _, DaemonTestExt as _};
 use aft_subc::testing::consent::*;
+use std::collections::VecDeque;
 #[cfg(unix)]
 #[path = "card_check_tests.rs"]
 mod card_check_tests;
@@ -698,6 +699,7 @@ struct FakeState {
     asks: HashMap<String, String>,
     /// Settled replies per elicitation id.
     answers: HashMap<String, Value>,
+    await_errors: VecDeque<ConsentError>,
     /// Asks withdrawn through `consent.withdraw`: a later `consent.await`
     /// for the same id reports `access_withdrawn`, like Cingulate, so a
     /// sibling covered by a folder grant resumes without a second answer.
@@ -1020,6 +1022,9 @@ impl FakeCingulate {
                 }))
             }
             "consent.await" => {
+                if let Some(error) = state.await_errors.pop_front() {
+                    return Err(error);
+                }
                 let id = params["elicitation_id"].as_str().unwrap();
                 if state.cards.values().any(|card| card == id) {
                     return Err(fake_refusal(
@@ -1079,6 +1084,46 @@ impl FakeCingulate {
             )),
         }
     }
+}
+
+fn interrupt_awaits(fake: &FakeCingulate) {
+    fake.state.lock().unwrap().await_errors.extend([
+        ConsentError::Unavailable("transport closed".into()),
+        fake_refusal("cancelled", "Approvals restarted"),
+    ]);
+}
+
+fn assert_retried_card(fake: &FakeCingulate, id: &str) {
+    assert_eq!(fake.calls("consent.request").len(), 1);
+    let awaits = fake.calls("consent.await");
+    assert_eq!(awaits.len(), 3, "{awaits:?}");
+    assert!(awaits.iter().all(|call| call["elicitation_id"] == id));
+    assert!(fake.calls("consent.withdraw").is_empty());
+}
+
+#[tokio::test]
+async fn consent_restart_file_card_keeps_waiting_on_the_same_id() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    interrupt_awaits(&f.fake);
+    let replies = f
+        .send_read(&f.worker, &f.head_root.join("shared.txt"), 7)
+        .await;
+    let reply = receive_tool_reply(replies);
+    tokio::pin!(reply);
+    let card = tokio::select! {
+        card = sandbox_escape_tests::wait_for_request(&f.fake) => card,
+        early = &mut reply => panic!("the read ended before filing: {early}"),
+    };
+    let key = card["call_key"].as_str().unwrap();
+    f.fake.answer(
+        key,
+        json!({"state":"settled", "outcome":"allow_once", "answered_by":"user"}),
+    );
+    let reply = reply.await;
+    assert!(text(&reply).contains("head-owned contents"), "{reply}");
+    let id = f.fake.state.lock().unwrap().asks[key].clone();
+    assert_retried_card(&f.fake, &id);
 }
 
 struct SharedFake(Arc<FakeCingulate>);
