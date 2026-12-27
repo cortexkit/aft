@@ -43,7 +43,7 @@ The watched worktree observer received 34,888 raw notify events, of which 34,549
 | watched | 2026-09-12T07:44:20.079839Z – 2026-09-12T07:54:11.191260Z | 3756349–4011104 | no | 1 |
 | control_unwatched | 2026-09-12T07:54:11.191370Z – 2026-09-12T08:02:12.344040Z | 4011104–4353513 | no | 0 |
 
-During the watched phase the untouched live module logged one overflow at `2026-09-12T07:46:34Z` (session `ses_f6b76a454ffeRhHU5yD699AKAz`); it logged none during the control. The old line has no reason field, so this event cannot be counted as directly typed evidence. Under the experiment premise that `KernelDropped` is visible machine-wide, the fact that none of four concurrently draining instrumented streams received `Rescan` while only the long-lived production consumer overflowed makes that one event consistent with a consumer-local `UserDropped`, not `KernelDropped`. Including that correlation as inference rather than direct telemetry gives **kernel 0 vs user 1 inferred**.
+During the watched phase the untouched live module logged one overflow at `2026-09-12T07:46:34Z` (session `ses_6d4a4fda4596efca1d1618b08a`); it logged none during the control. The old line has no reason field, so this event cannot be counted as directly typed evidence. Under the experiment premise that `KernelDropped` is visible machine-wide, the fact that none of four concurrently draining instrumented streams received `Rescan` while only the long-lived production consumer overflowed makes that one event consistent with a consumer-local `UserDropped`, not `KernelDropped`. Including that correlation as inference rather than direct telemetry gives **kernel 0 vs user 1 inferred**.
 
 ## Conclusion
 

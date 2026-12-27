@@ -20,24 +20,24 @@ Baseline: 0.58.2 (`13dd9cb71`). Both tables use this revision of `run.py score`.
 | soft-serve | go | dead_code (functions) | scored | 98 | 20 | 5 (+0) | 0.05 | 0.25 | 0 | 2 | 96 |
 | soft-serve | go | todos | scored | 33 | 33 | 33 (+0) | 1.00 | 1.00 | 0 | 0 | 33 |
 
-- outline raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_842058ef8adb86cc630e77ba/target/inspect-truth-corpus/_results/outline/13dd9cb71` (corpus `d410db1b24594d71b766212282804d79ca18e5c1`).
+- outline raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_a315d963_88aafff9c80d7aaa20d07bd0/target/inspect-truth-corpus/_results/outline/13dd9cb71` (corpus `d410db1b24594d71b766212282804d79ca18e5c1`).
 - outline baseline_aft_truncated_scopes (excluded from comparison): []
 - outline judgments_unapplied: {"harness.json": 0, "dead-code-scanner.json": 0}
 
-- typeorm raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_842058ef8adb86cc630e77ba/target/inspect-truth-corpus/_results/typeorm/13dd9cb71` (corpus `17e858da8d2becab1ca47826f670a4660da70142`).
+- typeorm raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_a315d963_88aafff9c80d7aaa20d07bd0/target/inspect-truth-corpus/_results/typeorm/13dd9cb71` (corpus `17e858da8d2becab1ca47826f670a4660da70142`).
 - typeorm baseline_aft_truncated_scopes (excluded from comparison): [{"category": "unused_exports", "path": "packages/typeorm/src/driver/mongodb/typings.ts", "count": 134, "returned": 100}]
 - typeorm judgments_unapplied: {"harness.json": 0, "dead-code-scanner.json": 0}
 - typeorm/typescript/dead_code unknown: {"unavailable": true, "complete": false, "gaps": [{"kind": "analysis_incomplete", "producer": "dead_code analysis (Tier-2)", "reason": "inspect_phase_timeout: tier2 dead_code aggregate did not complete within its phase wait budget; builder_state=last attempt failed: tier2 dead_code aggregate did not complete; builder_state=buildi (attempt 1, first at 1791273537); retry aft_inspect"}]}
 
-- ripgrep raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_842058ef8adb86cc630e77ba/target/inspect-truth-corpus/_results/ripgrep/13dd9cb71` (corpus `3fce3b5bb0236da2df6d99672afb8a719642eca7`).
+- ripgrep raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_a315d963_88aafff9c80d7aaa20d07bd0/target/inspect-truth-corpus/_results/ripgrep/13dd9cb71` (corpus `3fce3b5bb0236da2df6d99672afb8a719642eca7`).
 - ripgrep baseline_aft_truncated_scopes (excluded from comparison): []
 - ripgrep judgments_unapplied: {"harness.json": 0, "dead-code-scanner.json": 0}
 
-- axum raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_842058ef8adb86cc630e77ba/target/inspect-truth-corpus/_results/axum/13dd9cb71` (corpus `f8b02f22cf10bee707bda19b58265b9e33677535`).
+- axum raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_a315d963_88aafff9c80d7aaa20d07bd0/target/inspect-truth-corpus/_results/axum/13dd9cb71` (corpus `f8b02f22cf10bee707bda19b58265b9e33677535`).
 - axum baseline_aft_truncated_scopes (excluded from comparison): []
 - axum judgments_unapplied: {"harness.json": 0, "dead-code-scanner.json": 4}
 
-- soft-serve raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_842058ef8adb86cc630e77ba/target/inspect-truth-corpus/_results/soft-serve/13dd9cb71` (corpus `37685d36f5b7bf0e32217ddd7c8e045c57772619`).
+- soft-serve raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_a315d963_88aafff9c80d7aaa20d07bd0/target/inspect-truth-corpus/_results/soft-serve/13dd9cb71` (corpus `37685d36f5b7bf0e32217ddd7c8e045c57772619`).
 - soft-serve baseline_aft_truncated_scopes (excluded from comparison): []
 - soft-serve judgments_unapplied: {"harness.json": 0, "dead-code-scanner.json": 0}
 
@@ -64,27 +64,27 @@ Baseline: 0.58.2 (`13dd9cb71`). Both tables use this revision of `run.py score`.
 | aft | typescript | dead_code | unknown | n/a | 37 | n/a (+n/a) | n/a | n/a | 0 | 0 | 0 |
 | aft | typescript | todos | scored | 0 | 0 | 0 (+0) | n/a | n/a | 0 | 0 | 0 |
 
-- outline raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_842058ef8adb86cc630e77ba/target/inspect-truth-corpus/_results/outline/715f01b05062908be3f9cd147f0e4399c40274ec` (corpus `d410db1b24594d71b766212282804d79ca18e5c1`).
+- outline raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_a315d963_88aafff9c80d7aaa20d07bd0/target/inspect-truth-corpus/_results/outline/715f01b05062908be3f9cd147f0e4399c40274ec` (corpus `d410db1b24594d71b766212282804d79ca18e5c1`).
 - outline baseline_aft_truncated_scopes (excluded from comparison): []
 - outline judgments_unapplied: {"harness.json": 0, "dead-code-scanner.json": 0}
 
-- typeorm raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_842058ef8adb86cc630e77ba/target/inspect-truth-corpus/_results/typeorm/715f01b05062908be3f9cd147f0e4399c40274ec` (corpus `17e858da8d2becab1ca47826f670a4660da70142`).
+- typeorm raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_a315d963_88aafff9c80d7aaa20d07bd0/target/inspect-truth-corpus/_results/typeorm/715f01b05062908be3f9cd147f0e4399c40274ec` (corpus `17e858da8d2becab1ca47826f670a4660da70142`).
 - typeorm baseline_aft_truncated_scopes (excluded from comparison): [{"category": "unused_exports", "path": "packages/typeorm/src/driver/mongodb/typings.ts", "count": 134, "returned": 100}]
 - typeorm judgments_unapplied: {"harness.json": 0, "dead-code-scanner.json": 0}
 
-- ripgrep raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_842058ef8adb86cc630e77ba/target/inspect-truth-corpus/_results/ripgrep/7306b6953ace4ad20e8b3108486e6b0d831d8af5` (corpus `3fce3b5bb0236da2df6d99672afb8a719642eca7`).
+- ripgrep raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_a315d963_88aafff9c80d7aaa20d07bd0/target/inspect-truth-corpus/_results/ripgrep/7306b6953ace4ad20e8b3108486e6b0d831d8af5` (corpus `3fce3b5bb0236da2df6d99672afb8a719642eca7`).
 - ripgrep baseline_aft_truncated_scopes (excluded from comparison): []
 - ripgrep judgments_unapplied: {"harness.json": 0, "dead-code-scanner.json": 10}
 
-- axum raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_842058ef8adb86cc630e77ba/target/inspect-truth-corpus/_results/axum/7306b6953ace4ad20e8b3108486e6b0d831d8af5` (corpus `f8b02f22cf10bee707bda19b58265b9e33677535`).
+- axum raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_a315d963_88aafff9c80d7aaa20d07bd0/target/inspect-truth-corpus/_results/axum/7306b6953ace4ad20e8b3108486e6b0d831d8af5` (corpus `f8b02f22cf10bee707bda19b58265b9e33677535`).
 - axum baseline_aft_truncated_scopes (excluded from comparison): []
 - axum judgments_unapplied: {"harness.json": 0, "dead-code-scanner.json": 0}
 
-- soft-serve raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_842058ef8adb86cc630e77ba/target/inspect-truth-corpus/_results/soft-serve/715f01b05062908be3f9cd147f0e4399c40274ec` (corpus `37685d36f5b7bf0e32217ddd7c8e045c57772619`).
+- soft-serve raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_a315d963_88aafff9c80d7aaa20d07bd0/target/inspect-truth-corpus/_results/soft-serve/715f01b05062908be3f9cd147f0e4399c40274ec` (corpus `37685d36f5b7bf0e32217ddd7c8e045c57772619`).
 - soft-serve baseline_aft_truncated_scopes (excluded from comparison): []
 - soft-serve judgments_unapplied: {"harness.json": 0, "dead-code-scanner.json": 2}
 
-- aft raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_dispatch_842058ef8adb86cc630e77ba/target/inspect-truth-corpus/_results/aft/7306b6953ace4ad20e8b3108486e6b0d831d8af5` (corpus `7306b6953ace4ad20e8b3108486e6b0d831d8af5`).
+- aft raw output: `/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/6d75dd56448a4a9c/2be5fae243ecd1a69e8a0e26ef5da711b9e2a4b8e31fc3ea5735634ccc2a602f/bg_a315d963_88aafff9c80d7aaa20d07bd0/target/inspect-truth-corpus/_results/aft/7306b6953ace4ad20e8b3108486e6b0d831d8af5` (corpus `7306b6953ace4ad20e8b3108486e6b0d831d8af5`).
 - aft baseline_aft_truncated_scopes (excluded from comparison): []
 - aft judgments_unapplied: {"harness.json": 0, "dead-code-scanner.json": 0}
 - aft/rust/dead_code unknown: {"unavailable": true, "complete": false, "gaps": [{"kind": "analysis_incomplete", "producer": "dead_code analysis (Tier-2)", "reason": "tier2 reuse worker exited without publishing a result; retry aft_inspect"}]}

@@ -366,8 +366,8 @@ mod tests {
         reset_session_state();
         // Real OpenCode session IDs already start with "ses_" — the
         // formatter must not turn that into "ses_ses_xxx".
-        with_session(Some("ses_313660571ffeZTsf4koSJwk50Q".to_string()), || {
-            assert_eq!(session_prefix(), "[ses_313660571ffeZTsf4koSJwk50Q] ");
+        with_session(Some("ses_f969347bc50ee39b678c3d22d3".to_string()), || {
+            assert_eq!(session_prefix(), "[ses_f969347bc50ee39b678c3d22d3] ");
         });
     }
 

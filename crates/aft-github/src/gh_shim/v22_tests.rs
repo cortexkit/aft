@@ -292,7 +292,7 @@ fn v22_additions_validate_and_bind_claustrum_auth_like_its_siblings() {
     let bindings = additions()["bindings"].clone();
     assert_eq!(
         bindings,
-        json!({ "cortexkit/claustrum-auth": "agent_0f4d7713e64e7cc4" })
+        json!({ "cortexkit/claustrum-auth": "agent_7a41c9abe2ce52ab" })
     );
     let previous: Value =
         serde_json::from_str(include_str!("../../fixtures/gh_shim/v20-manifest.json")).unwrap();

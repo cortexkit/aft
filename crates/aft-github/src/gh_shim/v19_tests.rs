@@ -85,7 +85,7 @@ fn v19_payload_parses_additions_and_preserves_v18_bindings() {
             .bindings
             .get("cortexkit/common-auth")
             .map(String::as_str),
-        Some("agent_0f4d7713e64e7cc4")
+        Some("agent_7a41c9abe2ce52ab")
     );
     assert_eq!(current.bindings.len(), previous.bindings.len() + 1);
     for (repository, agent_id) in &previous.bindings {

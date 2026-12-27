@@ -128,7 +128,7 @@ describe("tagStderrLine — never doubles the [aft] prefix", () => {
     // Reproduces the exact line shape that produced
     // `[aft-plugin] [aft] [aft-lsp] [aft] ...` before the fix.
     const line =
-      "[aft-lsp] [ses_313660571ffeZTsf4koSJwk50Q] failed to spawn TypeScript Language Server: server error -32603: Could not find a valid TypeScript installation";
+      "[aft-lsp] [ses_f969347bc50ee39b678c3d22d3] failed to spawn TypeScript Language Server: server error -32603: Could not find a valid TypeScript installation";
     const tagged = tagStderrLine(line);
     // Must NOT start with `[aft] [aft-lsp]` — that's the bug.
     expect(tagged.startsWith("[aft] [aft-lsp]")).toBe(false);

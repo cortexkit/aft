@@ -40,7 +40,7 @@ SUPERSEDED_RE = re.compile(r"callgraph cold build superseded, stopping after (?P
 COLD_START_RE = re.compile(r"callgraph cold build (?:started|start|begin|beginning)(?:\b|:)", re.IGNORECASE)
 # No match in the input corpus sampled on 2026-09-02; retained so absence is counted rather than hidden.
 COLD_PUBLISH_RE = re.compile(r"callgraph cold build .*?(?:published|publish|ready|completed|finished)(?:\b|:)", re.IGNORECASE)
-# Exact sample: 2026-09-02T18:14:56Z [aft] [ses_019de471-4fdc-762d-9286-624dfad0b5fe] perf callgraph_store bounded cold_build: files=186 nodes=2897 refs=40671 edges=21460 committed_extracted_bytes=3523048 ms=230300
+# Exact sample: 2026-09-02T18:14:56Z [aft] [ses_9924a47a-71d9-bd7f-0578-33f9c3ed9926] perf callgraph_store bounded cold_build: files=186 nodes=2897 refs=40671 edges=21460 committed_extracted_bytes=3523048 ms=230300
 COLD_REPORTED_DURATION_RE = re.compile(
     r"perf callgraph_store bounded cold_build: files=(?P<files>\d+) nodes=(?P<nodes>\d+) refs=(?P<refs>\d+) edges=(?P<edges>\d+) committed_extracted_bytes=(?P<bytes>\d+) ms=(?P<ms>\d+)"
 )
@@ -58,7 +58,7 @@ SEMANTIC_PHASES_RE = re.compile(r"semantic collect phases: sched=(?P<sched>\d+)m
 SEMANTIC_EMBED_RE = re.compile(r"semantic index build: embedding backend unavailable .*?; retrying in (?P<seconds>\d+)s")
 # Exact sample: 2026-09-02T04:23:54Z [aft] [ses___default__] search index cold streaming build: 772 files, 99711 trigrams, 267 ms (pool=8)
 SEARCH_BUILD_RE = re.compile(r"search index cold streaming build: (?P<files>\d+) files, (?P<trigrams>\d+) trigrams, (?P<ms>\d+) ms \(pool=(?P<pool>\d+)\)")
-# Exact sample: 2026-09-02T04:36:31Z [aft] [ses_13ae8f525ffeCnx9aTNmVDRBdR] slow tool_call name=bash_drain_completions channel=31 corr=14 total=5670ms queue=0 translate=0 exec=5670 format=0 finalize=0 egress=0 egress_enqueue=0 egress_queue=0 egress_prepare=0 egress_write=0 frame_bytes=285 writer_queue_depth=1 writer_active=false writer_queue_full=false reserve_timeouts=0 root=/Users/ufukaltinok/Work/OSS/pi-mono
+# Exact sample: 2026-09-02T04:36:31Z [aft] [ses_6c35c3504f97c96471973fe3f2] slow tool_call name=bash_drain_completions channel=31 corr=14 total=5670ms queue=0 translate=0 exec=5670 format=0 finalize=0 egress=0 egress_enqueue=0 egress_queue=0 egress_prepare=0 egress_write=0 frame_bytes=285 writer_queue_depth=1 writer_active=false writer_queue_full=false reserve_timeouts=0 root=/Users/ufukaltinok/Work/OSS/pi-mono
 # The daemon added `session=` after `name=`; older logs lack it, so it is optional.
 # New phase fields pair fractional wall milliseconds with CPU, e.g.
 # queue=300.123ms/cpu=?; also accept the older integer queue=<ms> form.
@@ -67,11 +67,11 @@ SLOW_WAITING_ON_RE = re.compile(r"\bwaiting_on=(?P<waiting_on>\S+)")
 # Causal waiting is a gate metric only for calls long enough to affect users.
 SLOW_WAITING_THRESHOLD_MS = 2_000
 INDEX_EVENT_RE = re.compile(r"\bindex_event(?P<body>(?: [a-z_]+=[^ =]+)+)")
-# Exact sample: 2026-09-02T05:06:29Z [aft] inspect-triggered cold-build request queued behind concurrency cap (2): request=inspect:/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/8f93aad09f2535d0/bg_1d190f2f615098f5:1 kind=explicit inspect Tier-2 run
+# Exact sample: 2026-09-02T05:06:29Z [aft] inspect-triggered cold-build request queued behind concurrency cap (2): request=inspect:/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/8f93aad09f2535d0/bg_1cb7a686aff97598:1 kind=explicit inspect Tier-2 run
 LIMITER_QUEUED_RE = re.compile(r"inspect-triggered cold-build request queued behind concurrency cap \(2\): request=inspect:(?P<root>.+):(?P<request>\d+) kind=explicit inspect Tier-2 run")
-# Exact sample: 2026-09-02T05:06:30Z [aft] inspect-triggered cold-build slot acquired after 832ms wait: request=inspect:/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/8f93aad09f2535d0/bg_1d190f2f615098f5:5 kind=explicit inspect Tier-2 run
+# Exact sample: 2026-09-02T05:06:30Z [aft] inspect-triggered cold-build slot acquired after 832ms wait: request=inspect:/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/8f93aad09f2535d0/bg_1cb7a686aff97598:5 kind=explicit inspect Tier-2 run
 LIMITER_ACQUIRED_RE = re.compile(r"inspect-triggered cold-build slot acquired after (?P<ms>\d+)ms wait: request=inspect:(?P<root>.+):(?P<request>\d+) kind=explicit inspect Tier-2 run")
-# Exact sample: 2026-09-02T16:21:24Z [aft] [ses_110d87916ffeDbfbAjhUgyL8Ps] tier2 refresh deferred by cold build limit: categories=["dead_code", "unused_exports", "duplicates", "cycles", "complexity"]
+# Exact sample: 2026-09-02T16:21:24Z [aft] [ses_1adfafad9716641c0cd2fe1d95] tier2 refresh deferred by cold build limit: categories=["dead_code", "unused_exports", "duplicates", "cycles", "complexity"]
 DEFERRED_RE = re.compile(r"tier2 refresh deferred by cold build limit: categories=(?P<categories>\[.*\])")
 # No match in the input corpus sampled on 2026-09-02; retained so breaker/suspension absence is counted rather than hidden.
 BREAKER_RE = re.compile(r"BuildDeathBreaker|\bSuspended\b|\bsuspension\b")
