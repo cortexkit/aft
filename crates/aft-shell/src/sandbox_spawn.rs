@@ -123,9 +123,7 @@ use credential_floor::add_credential_floor_with_account_home;
 use credential_floor::add_relaxed_cargo_credential_denies;
 mod launcher_image;
 mod level_policy;
-#[cfg(any(test, feature = "test-support"))]
-pub use level_policy::with_implicit_profile_availability_for_test;
-pub use level_policy::{effective_profile_mode, effective_sandbox_mode};
+pub use level_policy::*;
 
 #[cfg(unix)]
 mod linux_mount_policy;

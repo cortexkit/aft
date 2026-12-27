@@ -2,6 +2,7 @@
 //! bubblewrap is missing, too old, or not allowed to work, and when saved keys
 //! stay closed.
 
+use aft_base::config::{SandboxConfig, SandboxMode};
 use aft_base::program_memory::{ProgramMemory, PROTECT_COMMAND};
 use cortexkit_doctor::{Evidence, EvidenceValue, Finding, SetupStepId, Severity};
 
@@ -96,18 +97,42 @@ fn findings(
     probe: impl FnOnce() -> Probe,
     system: impl FnOnce() -> System,
 ) -> Vec<Finding> {
-    if sandbox_is_off(settings) {
+    let sandbox = sandbox_settings(settings);
+    let worker_active = sandbox.profile.worker != SandboxMode::Off;
+    let head_active = !sandbox.profile_explicit.head || sandbox.profile.head != SandboxMode::Off;
+    if !worker_active && !head_active {
         return Vec::new();
     }
     let probe = probe();
     let mut found = Vec::new();
     if probe.landlock_unavailable {
-        found.push(landlock_unavailable_finding());
+        if worker_active {
+            found.push(landlock_unavailable_finding());
+        }
+        if head_active {
+            found.push(head_landlock_finding(sandbox.profile_explicit.head));
+        }
     }
     if let Some(problem) = probe.bubblewrap {
         found.extend(describe(problem, system(), probe.socket_list));
     }
     found
+}
+
+fn head_landlock_finding(explicit: bool) -> Finding {
+    let (id, summary) = if explicit {
+        (
+            "sandbox.head_landlock_unavailable",
+            "Main agents can't run commands at the chosen sandbox level. AFT's sandbox needs Linux 5.13 or newer with Landlock switched on.",
+        )
+    } else {
+        (
+            "sandbox.head_default_off",
+            "Main agents' commands run without a sandbox because Landlock isn't available. AFT's sandbox needs Linux 5.13 or newer with Landlock switched on.",
+        )
+    };
+    let reason = Evidence::new("reason", EvidenceValue::Code("landlock_unavailable".into()));
+    super::finding(id, Severity::Warning, summary, reason.into_iter().collect())
 }
 
 /// Landlock missing stops every worker command, so its warning stands before
@@ -135,8 +160,7 @@ struct System {
     install: Option<&'static str>,
 }
 
-fn sandbox_is_off(settings: Option<&str>) -> bool {
-    use aft_base::config::SandboxMode::Off;
+fn sandbox_settings(settings: Option<&str>) -> SandboxConfig {
     let tiers: Vec<_> = settings
         .map(|doc| aft_base::config_resolve::ConfigTier {
             tier: "user".into(),
@@ -145,11 +169,12 @@ fn sandbox_is_off(settings: Option<&str>) -> bool {
         })
         .into_iter()
         .collect();
-    let profile = aft_base::config_resolve::resolve_config_for_maintenance(&tiers, None)
-        .config
-        .sandbox
-        .profile;
-    profile.head == Off && profile.worker == Off
+    aft_base::config_resolve::resolve_config_for_maintenance(
+        &tiers,
+        Some(&aft_base::harness::Harness::Runner),
+    )
+    .config
+    .sandbox
 }
 
 /// What a command can do without bubblewrap where it reaches every local socket.
@@ -472,6 +497,7 @@ mod tests {
     #[test]
     fn landlock_unavailable_warns_first_and_alongside_bubblewrap() {
         const TEXT: &str = "Workers can't run commands on this computer. AFT's sandbox needs Linux 5.13 or newer with Landlock switched on.";
+        const HEAD: &str = "Main agents' commands run without a sandbox because Landlock isn't available. AFT's sandbox needs Linux 5.13 or newer with Landlock switched on.";
         let pairs = |probe: Probe| {
             findings(None, || probe, || ubuntu(false))
                 .into_iter()
@@ -484,7 +510,10 @@ mod tests {
 
         assert_eq!(
             pairs(probe_of(true, None)),
-            vec![("sandbox.landlock_unavailable".to_owned(), TEXT.to_owned())]
+            vec![
+                ("sandbox.landlock_unavailable".to_owned(), TEXT.to_owned()),
+                ("sandbox.head_default_off".to_owned(), HEAD.to_owned()),
+            ]
         );
         let alone = findings(None, || probe_of(true, None), System::default);
         assert_eq!(alone[0].evidence()[0].name(), "reason");
@@ -502,12 +531,31 @@ mod tests {
         }
 
         // Both warnings stand, Landlock's first.
-        let mut both = vec![("sandbox.landlock_unavailable".to_owned(), TEXT.to_owned())];
+        let mut both = vec![
+            ("sandbox.landlock_unavailable".to_owned(), TEXT.to_owned()),
+            ("sandbox.head_default_off".to_owned(), HEAD.to_owned()),
+        ];
         both.extend(expected(
             "Fonsos' commands are less protected on this computer. The program `bubblewrap` is missing. Install the package `bubblewrap` and run `ck doctor` again.",
             false,
         ));
         assert_eq!(pairs(probe_of(true, Some(Problem::Missing))), both);
+    }
+
+    #[test]
+    fn landlock_unavailable_distinguishes_head_default_from_a_chosen_level() {
+        for (profile, id) in [
+            (r#"{"worker":"off"}"#, "sandbox.head_default_off"),
+            (
+                r#"{"worker":"off","head":"credentials"}"#,
+                "sandbox.head_landlock_unavailable",
+            ),
+        ] {
+            let settings = format!(r#"{{"sandbox":{{"profile":{profile}}}}}"#);
+            let found = findings(Some(&settings), || probe_of(true, None), System::default);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].id().as_str(), id);
+        }
     }
 
     #[test]

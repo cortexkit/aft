@@ -92,6 +92,9 @@ pub fn editor_schema() -> Value {
     card_check["default"] = json!("tap");
     let sandbox = fields.get_mut("sandbox").expect("sandbox schema");
     sandbox["title"] = json!("Command sandbox");
+    let head = &mut sandbox["properties"]["profile"]["properties"]["head"];
+    head["description"] = json!("Choose how strictly AFT limits a main agent's shell commands. Without the CortexKit service, the default is `off`.");
+    head["default"] = json!(crate::config::SandboxRoles::SERVICE_HEAD_DEFAULT);
     let close_data = &mut sandbox["properties"]["close_cortexkit_data"];
     close_data["title"] = json!("Keep file tools out of the CortexKit data folder");
     close_data["default"] = json!(crate::config::SandboxConfig::default().close_cortexkit_data);

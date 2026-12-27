@@ -59,6 +59,28 @@ impl ApprovedUser {
         )
     }
 
+    /// The effective project view is resolved as a user tier, so restore the
+    /// origin of Off before a service head uses it to opt out of its default.
+    pub fn restore_head_profile_source(
+        &self,
+        config: &mut crate::config::Config,
+        harness: Option<&crate::harness::Harness>,
+    ) {
+        use crate::config::SandboxMode;
+        if matches!(self.0.as_ref(), Approved::Project(..))
+            && config.sandbox.profile_explicit.head
+            && config.sandbox.profile.head == SandboxMode::Off
+        {
+            let user = crate::config_resolve::resolve_config_for_maintenance(
+                &[self.user_snapshot()],
+                harness,
+            );
+            let sandbox = user.config.sandbox;
+            config.sandbox.profile_explicit.head_off_from_project =
+                !sandbox.profile_explicit.head || sandbox.profile.head != SandboxMode::Off;
+        }
+    }
+
     pub fn uses(&self, changed: &Self) -> bool {
         Arc::ptr_eq(&self.0, &changed.0)
             || matches!(self.0.as_ref(), Approved::Project(tier, user)

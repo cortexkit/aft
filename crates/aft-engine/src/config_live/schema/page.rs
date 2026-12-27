@@ -49,10 +49,6 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Choose how strictly AFT limits shell commands in worker sessions.",
     ),
     (
-        "sandbox.profile.head",
-        "Choose how strictly AFT limits shell commands that a Fonso runs itself.",
-    ),
-    (
         "file_access.outside_project",
         "Choose whether AFT's file tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.",
     ),

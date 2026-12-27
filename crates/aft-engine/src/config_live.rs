@@ -650,10 +650,19 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         published.harness.as_ref(),
         mode,
     );
+    let head_source_unchanged = sources.approved_user.as_ref().is_none_or(|approved| {
+        // A user may remove their explicit Off while the merged project view
+        // still says Off. Re-resolve when only the setting's origin changed.
+        let mut current = published.as_ref().clone();
+        approved.restore_head_profile_source(&mut current, published.harness.as_ref());
+        current.sandbox.profile_explicit.head_off_from_project
+            == published.sandbox.profile_explicit.head_off_from_project
+    });
     if !was_holding
         && user.text == sources.user.text
         && project.text == sources.project.text
         && user_formatting == published.user_formatting
+        && head_source_unchanged
     {
         // The texts match, but a tier relayed on the wire may now come from
         // its file; record that so a later deletion of the file is noticed.
@@ -730,6 +739,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             );
         }
         if let Some(settings) = &sources.approved_user {
+            settings.restore_head_profile_source(&mut candidate, published.harness.as_ref());
             (
                 candidate.lsp_user_max_servers,
                 candidate.lsp_user_worker_rust_analyzers,
@@ -893,13 +903,14 @@ fn hold_project_loosening(candidate: &mut Config, floor: &Config) -> Vec<&'stati
     }
     macro_rules! hold_sandbox_profile {
         ($role:ident, $worker:literal) => {
-            // An explicit Windows profile can refuse commands where its
-            // otherwise identical implicit default would run unsandboxed.
+            // An explicit profile can refuse commands where its implicit
+            // default would run unsandboxed. Compare without assuming a route
+            // can ask the person to approve a command outside its sandbox.
             if candidate.sandbox.profile.$role < floor.sandbox.profile.$role
                 || (floor.sandbox.profile_explicit.$role
                     && !candidate.sandbox.profile_explicit.$role
-                    && effective_profile_mode(&candidate.sandbox, $worker)
-                        < effective_profile_mode(&floor.sandbox, $worker))
+                    && effective_profile_mode(&candidate.sandbox, $worker, false)
+                        < effective_profile_mode(&floor.sandbox, $worker, false))
             {
                 candidate.sandbox.profile.$role = floor.sandbox.profile.$role;
                 candidate.sandbox.profile_explicit.$role = floor.sandbox.profile_explicit.$role;
@@ -909,6 +920,10 @@ fn hold_project_loosening(candidate: &mut Config, floor: &Config) -> Vec<&'stati
     }
     hold_sandbox_profile!(worker, true);
     hold_sandbox_profile!(head, false);
+    if held.last() == Some(&"sandbox.profile.head") {
+        candidate.sandbox.profile_explicit.head_off_from_project =
+            floor.sandbox.profile_explicit.head_off_from_project;
+    }
     if floor.sandbox.close_cortexkit_data && !candidate.sandbox.close_cortexkit_data {
         candidate.sandbox.close_cortexkit_data = true;
         held.push("sandbox.close_cortexkit_data");
@@ -1231,6 +1246,15 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     }
     sandbox_role!(worker);
     sandbox_role!(head);
+    if published.sandbox.profile_explicit.head_off_from_project
+        != candidate.sandbox.profile_explicit.head_off_from_project
+    {
+        next.sandbox.profile_explicit.head_off_from_project =
+            candidate.sandbox.profile_explicit.head_off_from_project;
+        if !applied.contains(&"sandbox.profile.head") {
+            applied.push("sandbox.profile.head");
+        }
+    }
     live!("sandbox.write_allow", sandbox.write_allow);
     live!("sandbox.write_deny", sandbox.write_deny);
     live!("sandbox.read_deny", sandbox.read_deny);

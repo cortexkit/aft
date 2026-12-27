@@ -123,6 +123,36 @@ fn settings_declaration_accepts_a_missing_synapse_model_for_discovery() {
 }
 
 #[test]
+fn settings_head_default_from_the_daemon_is_not_an_explicit_profile() {
+    use ::subc_config::{Layer, LayerValue, Schema, ValidationContext};
+    use aft_base::config::SandboxMode;
+
+    let schema = Schema::new(crate::config_live::schema::settings_declaration()).unwrap();
+    let context = ValidationContext::default();
+    for (input, mode, explicit) in [
+        (json!({}), SandboxMode::Off, false),
+        (
+            json!({"sandbox":{"profile":{"head":"credentials"}}}),
+            SandboxMode::Credentials,
+            true,
+        ),
+        (
+            json!({"sandbox":{"profile":{"head":"off"}}}),
+            SandboxMode::Off,
+            true,
+        ),
+    ] {
+        let tuple = schema
+            .review_tuple(&[LayerValue::new(Layer::User, input)], &context)
+            .unwrap();
+        let tier = validate_effective(&tuple.effective, &tuple.sources).unwrap();
+        let sandbox = resolve_daemon_user_tier(&tier).config.sandbox;
+        assert_eq!(sandbox.profile.head, mode);
+        assert_eq!(sandbox.profile_explicit.head, explicit);
+    }
+}
+
+#[test]
 fn settings_legacy_outside_project_overrides_defaults_but_not_explicit_values() {
     use ::subc_config::{Layer, LayerValue, Schema, ValidationContext};
     use aft_base::config::OutsideProject;

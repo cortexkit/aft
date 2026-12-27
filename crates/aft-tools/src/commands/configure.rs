@@ -2370,6 +2370,11 @@ fn handle_configure_inner(
         .as_ref()
         .filter(|snapshot| snapshot.daemon_managed())
     {
+        next_config.sandbox.profile_explicit.head_off_from_project = snapshot
+            .resolved()
+            .sandbox
+            .profile_explicit
+            .head_off_from_project;
         next_config.lsp_user_max_servers = snapshot.resolved().lsp_user_max_servers;
         next_config.lsp_user_worker_rust_analyzers =
             snapshot.resolved().lsp_user_worker_rust_analyzers;

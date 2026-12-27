@@ -108,6 +108,7 @@ impl PreparedBindConfig {
             });
         }
         if let Some(approved) = approved_user {
+            approved.restore_head_profile_source(&mut resolution.config, Some(harness));
             (
                 resolution.config.lsp_user_max_servers,
                 resolution.config.lsp_user_worker_rust_analyzers,
