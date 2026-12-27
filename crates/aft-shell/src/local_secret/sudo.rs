@@ -272,21 +272,36 @@ impl ProcessObserver for SystemObserver {
     }
 }
 
+/// `struct proc_bsdshortinfo` of `sys/proc_info.h`, which `libc` doesn't declare.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Default)]
+struct ShortInfo {
+    pid: u32,
+    parent: u32,
+    group: u32,
+    status: u32,
+    name: [u8; 16],
+    flags: u32,
+    uid: u32,
+    gid: u32,
+    real_uid: u32,
+    real_gid: u32,
+    saved_uid: u32,
+    saved_gid: u32,
+    reserved: u32,
+}
+
 /// The IDs of any process. `PROC_PIDTBSDINFO` is refused for a process of
 /// another user, and sudo runs as root, so only the short record can prove it.
 #[cfg(target_os = "macos")]
-fn short_info(pid: i32) -> Option<libc::proc_bsdshortinfo> {
-    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of_val(&info) as i32;
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDT_SHORTBSDINFO,
-            0,
-            (&raw mut info).cast(),
-            size,
-        )
-    };
+fn short_info(pid: i32) -> Option<ShortInfo> {
+    const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+    let mut info = ShortInfo::default();
+    let size = std::mem::size_of::<ShortInfo>() as libc::c_int;
+    // SAFETY: the kernel writes at most `size` bytes of plain integers.
+    let read =
+        unsafe { libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size) };
     (read == size).then_some(info)
 }
 
@@ -302,13 +317,13 @@ impl ProcessObserver for SystemObserver {
             .ok()?
             .into_iter()
             .filter_map(|child| short_info(i32::try_from(child).ok()?))
-            .any(|child| child.pbsi_ppid == pid as u32);
+            .any(|child| child.parent == pid as u32);
         Some(Observation {
             start: process.started_at_us?,
             session: u32::try_from(unsafe { libc::getsid(pid) }).ok()?,
-            real_uid: info.pbsi_ruid,
-            effective_uid: info.pbsi_uid,
-            saved_uid: info.pbsi_svuid,
+            real_uid: info.real_uid,
+            effective_uid: info.uid,
+            saved_uid: info.saved_uid,
             name: process.comm,
             children: has_children,
             // macOS exposes no reaped-child counter to an unprivileged caller.

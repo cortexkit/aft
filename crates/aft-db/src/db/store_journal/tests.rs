@@ -260,7 +260,6 @@ fn repairs_lines_before_and_after_damage_in_both_call_files() {
     }
 }
 
-#[cfg(windows)]
 #[test]
 fn a_full_journal_drops_used_answers_before_withdrawn_permissions() {
     let dir = tempfile::tempdir().unwrap();
@@ -303,6 +302,7 @@ fn a_full_journal_drops_used_answers_before_withdrawn_permissions() {
     assert_eq!(kept[1].seq, 2_503);
 }
 
+#[cfg(windows)]
 #[test]
 fn rotation_keeps_recording_while_a_windows_reader_holds_the_file() {
     use std::os::windows::fs::OpenOptionsExt;
