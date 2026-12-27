@@ -3,7 +3,9 @@
 
 use super::test_support::lifecycle_running_fixture;
 use super::*;
-use crate::bash_background::closed_login::{ClosedLogins, MissedLogin, TEST_HOME, WAY_OUT};
+use crate::bash_background::closed_login::{
+    places::AtLaunch, ClosedLogins, MissedLogin, TEST_HOME, WAY_OUT,
+};
 use crate::bash_background::persistence::{read_task, write_task};
 use crate::bash_background::sandbox_refusal::{Enforced, Found};
 use aft_db::login_files::LoginProgram;
@@ -65,7 +67,7 @@ fn a_closed_login_adds_its_line_once_to_the_completion() {
                 "{label}: {text}"
             );
         }
-        let expected = expected.map(|can_ask| MissedLogin {
+        let expected = expected.map(|can_ask| MissedLogin::Program {
             program: LoginProgram::Npm,
             can_ask,
         });
@@ -145,4 +147,70 @@ fn a_login_file_that_stayed_open_does_not_count() {
         let found = Found::search(&metadata, Some(1), &buffer, &enforced);
         assert_eq!(found.login.is_some(), expected, "{enforced:?}");
     }
+}
+
+#[test]
+fn a_closed_login_place_survives_replay_without_changing_raw_output() {
+    let home = home(true);
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let task = lifecycle_running_fixture(&registry, &dir);
+    let login = home.path().join(".npmrc");
+    let raw = "test complete\n";
+    std::fs::write(&task.paths.stdout, raw).unwrap();
+    {
+        let mut state = task.lock_state().unwrap();
+        state.metadata.closed_logins = Some(ClosedLogins {
+            places: Some(AtLaunch::fixture(
+                home.path().to_owned(),
+                login.clone(),
+                "~/.npmrc",
+            )),
+            ..ClosedLogins::default()
+        });
+        state.metadata.notify_on_completion = true;
+        write_task(&task.paths.json, &state.metadata).unwrap();
+    }
+    let metadata = read_task(&task.paths.json).unwrap();
+    let buffer = BgBuffer::registered(&task.paths, BgMode::Pipes);
+    let opened = Enforced {
+        open_reads: vec![login.to_string_lossy().into_owned()],
+        ..Enforced::default()
+    };
+    assert_eq!(
+        Found::search(&metadata, Some(0), &buffer, &opened).login,
+        None
+    );
+
+    let replayed = scope_runtime::replay_terminal_metadata(
+        metadata,
+        &task.paths,
+        ExitMarker::Code(0),
+        None,
+        None,
+    );
+    let line = "AFT's sandbox keeps ~/.npmrc closed to this shell, so its files look as if they weren't there.";
+    assert_eq!(
+        replayed
+            .missed_login
+            .as_ref()
+            .map(MissedLogin::notice)
+            .as_deref(),
+        Some(line)
+    );
+
+    registry
+        .finalize_from_marker(&task, ExitMarker::Code(0), None)
+        .unwrap();
+    let completion = registry.completion_snapshot_for_task(&task).unwrap();
+    assert_eq!(
+        completion.output_preview.matches(line).count(),
+        1,
+        "{}",
+        completion.output_preview
+    );
+    let saved = read_task(&task.paths.json).unwrap();
+    assert_eq!(saved.missed_login, replayed.missed_login);
+    assert_eq!(std::fs::read_to_string(&task.paths.stdout).unwrap(), raw);
+    assert_eq!(task.snapshot(0).missed_login, saved.missed_login);
 }

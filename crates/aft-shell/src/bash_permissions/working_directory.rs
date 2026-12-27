@@ -156,6 +156,77 @@ pub(super) struct TreeReads {
     pub follows_links: bool,
 }
 
+/// File operands that are read without an ask: listing names and testing a
+/// file's properties. Options and string tests do not name a file.
+pub(super) fn report_read_operands<'tree>(
+    command: Node<'tree>,
+    source: &str,
+    extra: &[Node<'tree>],
+    program: &str,
+    words: &[&str],
+    bases: &[Option<&Path>],
+) {
+    let report = |operands: &[&str]| {
+        for cwd in bases {
+            super::scan_report::note_read_operands(operands.iter().copied(), *cwd);
+        }
+    };
+    match program {
+        "ls" => {
+            let Some(options) = reader_options::for_program(program) else {
+                return;
+            };
+            let Some(mut well_formed) = super::redirect_args::arguments(command, source) else {
+                return;
+            };
+            well_formed.extend_from_slice(extra);
+            let args = written_args(source, &well_formed);
+            for gnu in [false, true] {
+                if let Some(parsed) = parse(&args, &options, gnu) {
+                    report(&parsed.operands);
+                }
+            }
+        }
+        "test" | "[" => {
+            let operands = if program == "[" {
+                let Some(operands) = words.strip_suffix(&["]"]) else {
+                    return;
+                };
+                operands
+            } else {
+                words
+            };
+            if let [op, path] | ["!", op, path] = operands {
+                if matches!(
+                    *op,
+                    "-a" | "-b"
+                        | "-c"
+                        | "-d"
+                        | "-e"
+                        | "-f"
+                        | "-g"
+                        | "-G"
+                        | "-h"
+                        | "-k"
+                        | "-L"
+                        | "-N"
+                        | "-O"
+                        | "-p"
+                        | "-r"
+                        | "-s"
+                        | "-S"
+                        | "-u"
+                        | "-w"
+                        | "-x"
+                ) {
+                    report(&[*path]);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The trees `du`, `grep` or `ls` read with these words: `Ok(None)` when
 /// they read none, or the program is another one, and `Err(())` when the
 /// scan can't tell, so the caller must not treat the command as reading no

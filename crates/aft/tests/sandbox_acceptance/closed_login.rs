@@ -71,11 +71,19 @@ fn check(root: &Path, worker: bool) {
     let token = root.join("home/.cargo/credentials.toml");
     std::fs::create_dir_all(token.parent().unwrap()).unwrap();
     std::fs::write(&token, "[registry]\ntoken = \"disposable\"\n").unwrap();
+    let ssh_config = root.join("home/.ssh/config");
+    std::fs::create_dir_all(ssh_config.parent().unwrap()).unwrap();
+    std::fs::write(&ssh_config, "Host disposable-alias\n  HostName localhost\n").unwrap();
+    std::fs::create_dir(root.join("home/.aws")).unwrap();
+    std::fs::write(root.join("home/.aws/credentials"), "disposable\n").unwrap();
+    std::fs::write(root.join("home/.netrc"), "disposable\n").unwrap();
+    std::os::unix::fs::symlink(&ssh_config, root.join("project/through-link")).unwrap();
     let shell = Shell::new(root, worker);
     let notice = NOTICE.replace("{program}", "gh");
     for mode in LEVELS {
         let label = format!("worker={worker} {mode}");
         std::fs::write(&hosts, "github.com:\n    oauth_token: disposable\n").unwrap();
+        check_places(root, &shell, mode, worker);
         let (task, transcript) = shell.finish_task(mode, &list, false);
         if mode == SandboxMode::Off {
             assert_eq!(task.exit_code, Some(0), "{label}: {transcript}");
@@ -134,5 +142,53 @@ fn check(root: &Path, worker: bool) {
             "{label}: {transcript}"
         );
         eprintln!("{label}: gh found no login, and AFT said why");
+    }
+}
+
+fn check_places(root: &Path, shell: &Shell, mode: SandboxMode, worker: bool) {
+    let probe = root.join("project/read-login");
+    std::fs::write(&probe, "#!/bin/sh\nexec /bin/cat \"$HOME/.ssh/config\"\n").unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ssh = root.join("project/ssh");
+    std::fs::write(&ssh, "#!/bin/sh\necho \"ssh: Could not resolve hostname $1: Name or service not known\" >&2\nexit 255\n").unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _offered = can_ask_scope(!worker);
+    let cases = [
+        ("ls ~/.ssh".into(), Some("~/.ssh")),
+        ("cat \"$HOME/.ssh/config\"".into(), Some("~/.ssh")),
+        ("cat through-link".into(), Some("~/.ssh")),
+        ("test -f ~/.aws/credentials || true".into(), Some("~/.aws")),
+        ("cat ~/.netrc".into(), Some("~/.netrc")),
+        (path_arg(&probe), Some("~/.ssh")),
+        (
+            format!("{} disposable-alias", path_arg(&ssh)),
+            Some("~/.ssh"),
+        ),
+        (format!("{} disposable.example", path_arg(&ssh)), None),
+        ("echo 'a note about ~/.ssh/config'".into(), None),
+        ("git commit -m 'a note about ~/.ssh/config'".into(), None),
+        (
+            "cat <<'EOF' > notes\na note about ~/.ssh/config\nEOF".into(),
+            None,
+        ),
+    ];
+    for (command, place) in cases {
+        let (task, transcript) = shell.finish_task(mode, &command, false);
+        let expected = place.filter(|_| mode != SandboxMode::Off).map(|place| {
+            let mut line = format!("AFT's sandbox keeps {place} closed to this shell, so its files look as if they weren't there.");
+            if !worker {
+                line.push_str(" A program that needs them can run with escape_sandbox. Only the person can read the files themselves.");
+            }
+            line
+        });
+        assert_eq!(
+            task.missed_login.map(|missed| missed.notice()),
+            expected,
+            "worker={worker} {mode}: {command}\n{transcript}"
+        );
+        assert!(
+            !transcript.contains("closed to this shell"),
+            "the notice leaked into saved output: {transcript}"
+        );
     }
 }

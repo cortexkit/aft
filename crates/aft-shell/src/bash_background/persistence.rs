@@ -456,7 +456,7 @@ pub struct PersistedTask {
     /// Set for a command whose sandbox closes the person's saved logins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_logins: Option<super::closed_login::ClosedLogins>,
-    /// The program that found no login because the sandbox closes them.
+    /// What a command could not see because the sandbox closes the logins.
     /// Decided once, when the command ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed_login: Option<super::closed_login::MissedLogin>,
