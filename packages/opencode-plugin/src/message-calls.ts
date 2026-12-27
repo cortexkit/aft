@@ -10,15 +10,7 @@
 
 const SHELL_TOOLS = new Set(["bash", "aft_bash"]);
 /** Names without the `aft_` prefix, which a tool has beside the host's own tool. */
-const WRITING_TOOLS = new Set([
-  "bash",
-  "write",
-  "edit",
-  "apply_patch",
-  "delete",
-  "move",
-  "import",
-]);
+const WRITING_TOOLS = new Set(["bash", "write", "edit", "apply_patch", "delete", "move", "import"]);
 /** Operations of the `safety` tool that change files. */
 const WRITING_SAFETY_OPERATIONS = new Set<unknown>(["undo", "restore"]);
 const READING_TOOLS = new Set(["read", "grep", "glob", "search", "outline", "zoom"]);
