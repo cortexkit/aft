@@ -481,6 +481,8 @@ jobs:
       - name: Check standalone upgrade from the previous public release
         if: github.event_name != 'pull_request'
         id: step-from-release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           tag="v$(node -p 'require("./packages/aft-bridge/package.json").version')"
           python3 scripts/lib/previous_public_release.py --candidate "$tag" --target linux-x64 "$RUNNER_TEMP/aft-previous"

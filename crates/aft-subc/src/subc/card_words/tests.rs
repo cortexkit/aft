@@ -9,12 +9,12 @@ use subc_protocol::scope::{ScopeSelector, ScopeStamp};
 
 static RECORDINGS: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!(
-        "../../../../../test-vectors/card-words-v1-pretag/cards.json"
+        "../../../../../test-vectors/card-words-v1/cards.json"
     ))
     .unwrap()
 });
 
-const ENGLISH: &str = include_str!("../../../../../test-vectors/card-words-v1-pretag/aft-en.ftl");
+const ENGLISH: &str = include_str!("../../../../../test-vectors/aft-card-words-v1/en.ftl");
 
 pub(crate) fn check_text(english: &Value, words: &Value) {
     if english.as_str().is_none_or(str::is_empty) {

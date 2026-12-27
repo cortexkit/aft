@@ -1241,6 +1241,8 @@ jobs:
       - name: Download the previous public installer
         id: previous
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           tag="v$(node -p 'require("./packages/aft-bridge/package.json").version')"
           python scripts/lib/previous_public_release.py --candidate "$tag" --target '${{ matrix.platform }}' "$RUNNER_TEMP/aft-previous"

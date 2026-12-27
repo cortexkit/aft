@@ -160,7 +160,8 @@ class InstallerAssetTests(unittest.TestCase):
         self.output.mkdir()
         program = self.output / "aft-linux-x64"
         formats = json.dumps({"stores": {"aft.db": 1, "backup_meta": 1, "bash_task": 1}})
-        program.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && echo 'aft 9.9.9' || echo '{formats}'\n")
+        program.write_text("#!/bin/sh\ncase \"$1\" in\n--version) echo 'aft 9.9.9' ;;\n"
+                           f"--causes) cat '{ROOT}/causes-aft.json' ;;\n*) echo '{formats}' ;;\nesac\n")
         program.chmod(0o755)
         for target in TARGETS:
             self.write_bare(target)

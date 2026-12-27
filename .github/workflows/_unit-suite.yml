@@ -224,6 +224,8 @@ jobs:
             exit 1
           fi
       - name: Check causes against the previous public release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           export AFT_PREVIOUS_CAUSES="$RUNNER_TEMP/previous-causes-aft.json"
           python3 scripts/lib/previous_causes.py "$AFT_PREVIOUS_CAUSES"
