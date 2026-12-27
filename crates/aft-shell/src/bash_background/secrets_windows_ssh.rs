@@ -110,6 +110,12 @@ mod tests {
         assert!(client
             .git_variable(|name| name == "GIT_SSH_COMMAND")
             .is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_secret_ssh_starter_comes_before_every_other_program() {
+        let client = SshClient::for_starter(Path::new(r"C:\AFT state\bin\ssh.exe")).unwrap();
         let mut path = OsString::from(r"C:\Program Files\Git\usr\bin");
         client.prepend_to(&mut path);
         assert_eq!(

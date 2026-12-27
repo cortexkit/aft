@@ -22,8 +22,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-#[cfg_attr(unix, path = "ssh_starter/unix.rs")]
-#[cfg_attr(windows, path = "ssh_starter/windows.rs")]
+#[cfg(unix)]
+#[path = "ssh_starter/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "ssh_starter/windows.rs"]
 mod platform;
 #[cfg(any(windows, test))]
 #[path = "ssh_starter/windows_paths.rs"]

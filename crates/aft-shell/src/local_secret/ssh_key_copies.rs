@@ -12,8 +12,11 @@ use crate::sandbox_spawn::SpawnPlan;
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[cfg_attr(unix, path = "ssh_key_copies/unix.rs")]
-#[cfg_attr(windows, path = "ssh_key_copies/windows.rs")]
+#[cfg(unix)]
+#[path = "ssh_key_copies/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "ssh_key_copies/windows.rs"]
 mod platform;
 
 /// Every name costs a look at the disk before the command starts.
