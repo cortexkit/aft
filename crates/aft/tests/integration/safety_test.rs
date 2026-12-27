@@ -156,6 +156,23 @@ fn checkpoint_restore_honors_one_file_scope() {
     assert_eq!(response["file_count"], 1);
     assert_eq!(response["paths"], serde_json::json!([file_a]));
 
+    let saved = response["pre_restore_checkpoint"].as_str().unwrap();
+    let preview = aft.send(
+        &serde_json::json!({"id": "saved-paths", "command": "checkpoint_paths", "name": saved})
+            .to_string(),
+    );
+    assert_eq!(preview["success"], true, "{preview:?}");
+    assert_eq!(preview["paths"], serde_json::json!([file_a]));
+    let response = aft.send(
+        &serde_json::json!({
+            "id": "restore-saved", "command": "restore_checkpoint", "name": saved,
+            "files": [file_a],
+        })
+        .to_string(),
+    );
+    assert_eq!(response["success"], true, "{response:?}");
+    assert_eq!(fs::read_to_string(&file_a).unwrap(), "modified-a");
+
     assert!(aft.shutdown().success());
 }
 

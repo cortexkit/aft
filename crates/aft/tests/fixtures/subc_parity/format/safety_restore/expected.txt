@@ -1,3 +1,4 @@
 checkpoint restored pre-edit
 files 2
 durable on disk at <STORAGE_PATH>/opencode/checkpoints/session/pre-edit; survives restarts
+the content before the restore is saved as checkpoint 'external-change-file.txt-and-1-more-1700000000000000000'

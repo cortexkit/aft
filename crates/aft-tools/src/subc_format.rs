@@ -952,6 +952,11 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
             if let Some(durability) = json_string_field(response, "durability") {
                 lines.push(durability);
             }
+            if let Some(saved) = json_string_field(response, "pre_restore_checkpoint") {
+                lines.push(format!(
+                    "the content before the restore is saved as checkpoint '{saved}'"
+                ));
+            }
             lines.join("\n")
         }
         Some("list") => {

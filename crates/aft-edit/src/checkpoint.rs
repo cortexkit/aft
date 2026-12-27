@@ -59,6 +59,33 @@ pub(crate) fn is_name_of_saved_change(name: &str) -> bool {
         })
 }
 
+/// Name used when an undo or restore saves content it would otherwise lose.
+pub fn external_change_checkpoint_name(paths: &[PathBuf]) -> String {
+    let file = paths
+        .first()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string())
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let more = match paths.len() {
+        0 | 1 => String::new(),
+        count => format!("-and-{}-more", count - 1),
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!("external-change-{file}{more}-{nanos}")
+}
+
 // Status is a bounded observation, not hydration: it reads each checkpoint's
 // `meta.json` and none of its saved files. Generous session budgets keep
 // normal stores numeric. A larger or ambiguous store reports null on a push,
@@ -195,6 +222,8 @@ pub struct CheckpointInfo {
     /// Restore only: the subset of `paths` whose on-disk state already matched
     /// the checkpoint, so restoring them changed nothing.
     pub unchanged: Vec<PathBuf>,
+    /// Restore only: the automatic checkpoint holding the overwritten content.
+    pub pre_restore_checkpoint: Option<String>,
 }
 
 /// What [`CheckpointStore::purge_paths`] changed in one session.
@@ -982,7 +1011,7 @@ impl CheckpointStore {
         backup_store: Option<&BackupStore>,
         mut captures: Option<&mut HashMap<PathBuf, CapturedRegularFile>>,
         request: CheckpointRequest,
-        mut link_targets: HashMap<PathBuf, PathBuf>,
+        link_targets: HashMap<PathBuf, PathBuf>,
     ) -> Result<CheckpointInfo, AftError> {
         let explicit_request = match request {
             CheckpointRequest::Named { explicit_files } => explicit_files,
@@ -1049,19 +1078,53 @@ impl CheckpointStore {
             return Err(AftError::FileNotFound { path });
         }
 
-        let created_at = current_timestamp();
         if request == CheckpointRequest::BeforeUndo && !skipped.is_empty() {
             return Ok(CheckpointInfo {
                 name: name.to_string(),
                 file_count: 0,
-                created_at,
+                created_at: current_timestamp(),
                 storage_path: None,
                 evicted,
                 skipped,
                 paths: Vec::new(),
                 unchanged: Vec::new(),
+                pre_restore_checkpoint: None,
             });
         }
+        let mut info = self.publish_checkpoint_locked(
+            session,
+            name,
+            file_contents,
+            link_targets,
+            !matches!(request, CheckpointRequest::Named { .. }),
+            None,
+        )?;
+        evicted.append(&mut info.evicted);
+        info.evicted = evicted;
+        info.skipped = skipped;
+        if info.skipped.is_empty() {
+            crate::slog_info!("checkpoint created: {} ({} files)", name, info.file_count);
+        } else {
+            crate::slog_info!(
+                "checkpoint created: {} ({} files, {} skipped)",
+                name,
+                info.file_count,
+                info.skipped.len()
+            );
+        }
+        Ok(info)
+    }
+
+    fn publish_checkpoint_locked(
+        &mut self,
+        session: &str,
+        name: &str,
+        file_contents: HashMap<PathBuf, CheckpointFile>,
+        mut link_targets: HashMap<PathBuf, PathBuf>,
+        automatic: bool,
+        keep: Option<&str>,
+    ) -> Result<CheckpointInfo, AftError> {
+        let created_at = current_timestamp();
         let mut created_order = current_timestamp_nanos();
         if let Some(highest) = self
             .checkpoints
@@ -1090,8 +1153,8 @@ impl CheckpointStore {
             file_contents,
             created_at,
             created_order,
-            automatic: !matches!(request, CheckpointRequest::Named { .. }),
-            automatic_storage: !matches!(request, CheckpointRequest::Named { .. }),
+            automatic,
+            automatic_storage: automatic,
         };
         let storage_path = self.checkpoint_storage_path(session, &checkpoint);
 
@@ -1110,18 +1173,7 @@ impl CheckpointStore {
             .or_default()
             .insert(name.to_string(), checkpoint);
 
-        evicted.extend(self.evict_excess_checkpoints_locked(session)?);
-
-        if skipped.is_empty() {
-            crate::slog_info!("checkpoint created: {} ({} files)", name, file_count);
-        } else {
-            crate::slog_info!(
-                "checkpoint created: {} ({} files, {} skipped)",
-                name,
-                file_count,
-                skipped.len()
-            );
-        }
+        let evicted = self.evict_excess_checkpoints_locked(session, keep)?;
 
         Ok(CheckpointInfo {
             name: name.to_string(),
@@ -1129,9 +1181,10 @@ impl CheckpointStore {
             created_at,
             storage_path,
             evicted,
-            skipped,
+            skipped: Vec::new(),
             paths: captured_paths,
             unchanged: Vec::new(),
+            pre_restore_checkpoint: None,
         })
     }
 
@@ -1141,27 +1194,11 @@ impl CheckpointStore {
         let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
         self.run_process_maintenance_once_locked(session)?;
         self.hydrate_session_locked(session)?;
-        let storage_path = self.durable_checkpoint_dir(session, name);
         let checkpoint = self.get(session, name)?;
         let mut paths = checkpoint.file_contents.keys().cloned().collect::<Vec<_>>();
         paths.sort();
 
-        for (path, guard) in &checkpoint.imported_guards {
-            guard.check(path, self.portable_registry.as_deref())?;
-        }
-        let unchanged = restore_paths_atomically(checkpoint, &paths)?;
-        crate::slog_info!("checkpoint restored: {}", name);
-
-        Ok(CheckpointInfo {
-            name: checkpoint.name.clone(),
-            file_count: checkpoint.file_contents.len(),
-            created_at: checkpoint.created_at,
-            storage_path,
-            evicted: Vec::new(),
-            skipped: Vec::new(),
-            paths,
-            unchanged,
-        })
+        self.restore_loaded(session, name, paths)
     }
 
     /// Restore a checkpoint using a caller-validated path list.
@@ -1175,7 +1212,6 @@ impl CheckpointStore {
         let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
         self.run_process_maintenance_once_locked(session)?;
         self.hydrate_session_locked(session)?;
-        let storage_path = self.durable_checkpoint_dir(session, name);
         let checkpoint = self.get(session, name)?;
 
         for path in validated_paths {
@@ -1194,10 +1230,43 @@ impl CheckpointStore {
                 message: "imported checkpoint must restore as a complete group".into(),
             });
         }
+        self.restore_loaded(session, name, validated_paths.to_vec())
+    }
+
+    fn restore_loaded(
+        &mut self,
+        session: &str,
+        name: &str,
+        paths: Vec<PathBuf>,
+    ) -> Result<CheckpointInfo, AftError> {
+        let storage_path = self.durable_checkpoint_dir(session, name);
+        let checkpoint = self.get(session, name)?.clone();
         for (path, guard) in &checkpoint.imported_guards {
             guard.check(path, self.portable_registry.as_deref())?;
         }
-        let unchanged = restore_paths_atomically(checkpoint, validated_paths)?;
+        let mut pre_restore_checkpoint = None;
+        let unchanged = restore_paths_atomically(&checkpoint, &paths, |preimages| {
+            if checkpoint.imported_guards.is_empty() {
+                pre_restore_checkpoint =
+                    self.save_before_restore_locked(session, name, &paths, preimages)?;
+                // Publishing to disk takes time. Refuse rather than write over
+                // content that wasn't in the snapshots we just saved.
+                for (path, before) in preimages {
+                    let current = read_pre_restore_file(path)?;
+                    let matches = match (current.as_ref(), before.as_ref()) {
+                        (None, None) => true,
+                        (Some(current), Some(before)) => current.matches(before),
+                        _ => false,
+                    };
+                    if !matches {
+                        return Err(AftError::FileChangedSinceRead {
+                            path: path.display().to_string(),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })?;
         crate::slog_info!("checkpoint restored: {}", name);
 
         Ok(CheckpointInfo {
@@ -1207,9 +1276,46 @@ impl CheckpointStore {
             storage_path,
             evicted: Vec::new(),
             skipped: Vec::new(),
-            paths: validated_paths.to_vec(),
+            paths,
             unchanged,
+            pre_restore_checkpoint,
         })
+    }
+
+    fn save_before_restore_locked(
+        &mut self,
+        session: &str,
+        source: &str,
+        paths: &[PathBuf],
+        preimages: &HashMap<PathBuf, Option<CheckpointFile>>,
+    ) -> Result<Option<String>, AftError> {
+        // Named checkpoints accept files that undo would not snapshot.
+        // Reuse the preimages already read for rollback without applying undo's policy.
+        let mut files = HashMap::new();
+        let mut saved_paths = Vec::new();
+        for path in paths {
+            let Some(Some(file)) = preimages.get(path) else {
+                // There is nothing to preserve if the path didn't exist or already matched.
+                continue;
+            };
+            files.insert(path.clone(), file.clone());
+            saved_paths.push(path.clone());
+        }
+        if saved_paths.is_empty() {
+            return Ok(None);
+        }
+
+        let name = external_change_checkpoint_name(&saved_paths);
+        if self.checkpoints[session].contains_key(&name) {
+            return Err(AftError::IoError {
+                path: name,
+                message: "restore refused: the automatic checkpoint name is already in use; retry"
+                    .to_string(),
+            });
+        }
+        self.publish_checkpoint_locked(session, &name, files, HashMap::new(), true, Some(source))?;
+        crate::slog_info!("checkpoint created: {} ({} files)", name, saved_paths.len());
+        Ok(Some(name))
     }
 
     /// Return the file paths stored for a checkpoint.
@@ -1554,6 +1660,7 @@ impl CheckpointStore {
                         skipped: Vec::new(),
                         paths: Vec::new(),
                         unchanged: Vec::new(),
+                        pre_restore_checkpoint: None,
                     })
                     .collect::<Vec<_>>()
             })
@@ -1964,7 +2071,7 @@ impl CheckpointStore {
         } else {
             self.checkpoints.insert(session.to_string(), hydrated);
             if repair {
-                evicted = self.evict_excess_checkpoints_locked(session)?;
+                evicted = self.evict_excess_checkpoints_locked(session, None)?;
             }
         }
         // Keep cache ownership bounded to paths still present in this session.
@@ -2209,7 +2316,11 @@ impl CheckpointStore {
         }
     }
 
-    fn evict_excess_checkpoints_locked(&mut self, session: &str) -> Result<Vec<String>, AftError> {
+    fn evict_excess_checkpoints_locked(
+        &mut self,
+        session: &str,
+        keep: Option<&str>,
+    ) -> Result<Vec<String>, AftError> {
         let Some(checkpoints) = self.checkpoints.get(session) else {
             return Ok(Vec::new());
         };
@@ -2225,6 +2336,7 @@ impl CheckpointStore {
                 .collect::<Vec<_>>();
             kind.sort();
             let overflow = kind.len().saturating_sub(limit);
+            kind.retain(|(_, name)| Some(name.as_str()) != keep);
             evicted.extend(kind.into_iter().take(overflow).map(|(_, name)| name));
         }
 
@@ -3073,14 +3185,12 @@ fn normalize_checkpoint_path(path: &Path) -> PathBuf {
 fn restore_paths_atomically(
     checkpoint: &Checkpoint,
     paths: &[PathBuf],
+    before_write: impl FnOnce(&HashMap<PathBuf, Option<CheckpointFile>>) -> Result<(), AftError>,
 ) -> Result<Vec<PathBuf>, AftError> {
     let mut pre_restore_snapshot: HashMap<PathBuf, Option<CheckpointFile>> = HashMap::new();
     let mut unchanged = Vec::new();
     for path in paths {
-        let current = CheckpointFile::read_optional(path).map_err(|error| AftError::IoError {
-            path: path.display().to_string(),
-            message: format!("failed to snapshot pre-restore file metadata: {error}"),
-        })?;
+        let current = read_pre_restore_file(path)?;
         if let (Some(current), Some(stored)) =
             (current.as_ref(), checkpoint.file_contents.get(path))
         {
@@ -3093,6 +3203,8 @@ fn restore_paths_atomically(
         pre_restore_snapshot.insert(path.clone(), current);
         crate::tool_progress::report();
     }
+
+    before_write(&pre_restore_snapshot)?;
 
     let mut restored_paths: Vec<PathBuf> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
@@ -3156,6 +3268,13 @@ fn restore_paths_atomically(
     }
 
     Ok(unchanged)
+}
+
+fn read_pre_restore_file(path: &Path) -> Result<Option<CheckpointFile>, AftError> {
+    CheckpointFile::read_optional(path).map_err(|error| AftError::IoError {
+        path: path.display().to_string(),
+        message: format!("failed to snapshot pre-restore file metadata: {error}"),
+    })
 }
 
 /// Put back what `path` held `before` a restore that failed at this file or a
@@ -3571,11 +3690,11 @@ mod tests {
         fs::write(&path, "edited").unwrap();
         store.restore(DEFAULT_SESSION_ID, "snap").unwrap();
         let events = crate::durability::take();
-        // Sync the restored source temp file and, on Unix, its parent
-        // directory after the rename. Restore does not sync checkpoint storage.
+        // Sync the automatic checkpoint before syncing the restored source
+        // and, on Unix, its parent directory after the rename.
         assert_eq!(
             crate::durability::sync_count(&events),
-            if cfg!(unix) { 2 } else { 1 },
+            if cfg!(unix) { 8 } else { 3 },
             "{events:?}"
         );
         assert_eq!(fs::read_to_string(path).unwrap(), "original");
@@ -3640,8 +3759,12 @@ mod tests {
                     bad.storage_path.as_ref().unwrap().join("meta.json")
                 )));
             fs::write(&path, "changed").unwrap();
-            restarted.restore(DEFAULT_SESSION_ID, "good").unwrap();
+            let restored = restarted.restore(DEFAULT_SESSION_ID, "good").unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+            assert!(restarted.delete(
+                DEFAULT_SESSION_ID,
+                &restored.pre_restore_checkpoint.unwrap()
+            ));
             restarted
                 .create_for_files(DEFAULT_SESSION_ID, "another", vec![path.clone()])
                 .unwrap();
@@ -3782,7 +3905,7 @@ mod tests {
         let (path2, _dir2) = temp_file("cp_rt2.txt", "world");
 
         let backup_store = BackupStore::new();
-        let (mut store, _store_dir) = checkpoint_store();
+        let (mut store, storage) = checkpoint_store();
 
         let info = store
             .create(
@@ -3804,6 +3927,13 @@ mod tests {
         assert_eq!(info.file_count, 2);
         assert_eq!(fs::read_to_string(&path1).unwrap(), "hello");
         assert_eq!(fs::read_to_string(&path2).unwrap(), "world");
+
+        let saved = info.pre_restore_checkpoint.unwrap();
+        drop(store);
+        let mut restarted = fresh_checkpoint_store(storage.path());
+        restarted.restore(DEFAULT_SESSION_ID, &saved).unwrap();
+        assert_eq!(fs::read_to_string(&path1).unwrap(), "changed1");
+        assert_eq!(fs::read_to_string(&path2).unwrap(), "changed2");
     }
 
     #[cfg(unix)]
@@ -3853,7 +3983,7 @@ mod tests {
             "fresh store must hydrate durable checkpoint"
         );
         assert_eq!(listed[0].name, "restart-mode");
-        restarted
+        let restored = restarted
             .restore(DEFAULT_SESSION_ID, "restart-mode")
             .unwrap();
 
@@ -3861,6 +3991,16 @@ mod tests {
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+
+        let saved = restored.pre_restore_checkpoint.unwrap();
+        fresh_checkpoint_store(storage.path())
+            .restore(DEFAULT_SESSION_ID, &saved)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"mutated\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
         );
     }
 
@@ -4341,9 +4481,54 @@ mod tests {
         assert_eq!(info.paths, expected_paths);
         assert_eq!(info.unchanged, vec![untouched.clone()]);
         assert_eq!(fs::read_to_string(&edited).unwrap(), "original");
+        assert_eq!(
+            store
+                .file_paths(
+                    DEFAULT_SESSION_ID,
+                    info.pre_restore_checkpoint.as_deref().unwrap()
+                )
+                .unwrap(),
+            [edited],
+        );
 
         let again = store.restore(DEFAULT_SESSION_ID, "snap").unwrap();
         assert_eq!(again.unchanged, expected_paths);
+        assert!(again.pre_restore_checkpoint.is_none());
+        assert_eq!(store.list(DEFAULT_SESSION_ID).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn restore_refuses_to_change_any_file_when_the_automatic_checkpoint_write_fails() {
+        let (first, _first_dir) = temp_file("first.txt", "original");
+        let (second, _second_dir) = temp_file("second.txt", "original");
+        let (mut store, storage) = checkpoint_store();
+        store
+            .create_for_files(
+                DEFAULT_SESSION_ID,
+                "snap",
+                vec![first.clone(), second.clone()],
+            )
+            .unwrap();
+        for path in [&first, &second] {
+            fs::write(path, "newer").unwrap();
+        }
+
+        CHECKPOINT_FAIL_METADATA_WRITE.with(|fail| fail.set(true));
+        let result = store.restore(DEFAULT_SESSION_ID, "snap");
+        CHECKPOINT_FAIL_METADATA_WRITE.with(|fail| fail.set(false));
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("failed to write durable checkpoint metadata"),
+            "{error}"
+        );
+        for path in [&first, &second] {
+            assert_eq!(fs::read_to_string(path).unwrap(), "newer");
+        }
+        let listed = fresh_checkpoint_store(storage.path())
+            .list(DEFAULT_SESSION_ID)
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "snap");
     }
 
     fn checkpoint_dir_with_meta(parent: &Path, name: &str, marker: &str) -> PathBuf {
@@ -4414,7 +4599,7 @@ mod tests {
         fs::rename(&checkpoint_dir, replaced_checkpoint_path(&checkpoint_dir)).unwrap();
 
         fs::write(&file, "changed").unwrap();
-        store.restore(DEFAULT_SESSION_ID, "snap").unwrap();
+        let restored = store.restore(DEFAULT_SESSION_ID, "snap").unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "original");
         assert!(!replaced_checkpoint_path(&checkpoint_dir).exists());
         let names = store
@@ -4423,7 +4608,10 @@ mod tests {
             .into_iter()
             .map(|info| info.name)
             .collect::<Vec<_>>();
-        assert_eq!(names, vec!["snap".to_string()]);
+        assert_eq!(
+            names,
+            [restored.pre_restore_checkpoint.unwrap(), "snap".to_string()]
+        );
     }
 
     #[test]
@@ -4891,7 +5079,8 @@ mod tests {
 
         fs::remove_dir_all(dir.path().join("nested")).unwrap();
 
-        store.restore(DEFAULT_SESSION_ID, "nested").unwrap();
+        let info = store.restore(DEFAULT_SESSION_ID, "nested").unwrap();
+        assert!(info.pre_restore_checkpoint.is_none());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "original nested content"
@@ -4974,7 +5163,7 @@ mod tests {
                 })),
             );
         }
-        let error = restore_paths_atomically(&checkpoint, &paths)
+        let error = restore_paths_atomically(&checkpoint, &paths, |_| Ok(()))
             .unwrap_err()
             .to_string();
         for path in [&existed, &created] {
@@ -5089,7 +5278,7 @@ mod tests {
         fs::remove_file(&link).unwrap();
         fs::write(&link, "plain file").unwrap();
 
-        store.restore(DEFAULT_SESSION_ID, "symlink").unwrap();
+        let restored = store.restore(DEFAULT_SESSION_ID, "symlink").unwrap();
 
         assert!(fs::symlink_metadata(&link)
             .unwrap()
@@ -5097,6 +5286,22 @@ mod tests {
             .is_symlink());
         assert_eq!(fs::read_link(&link).unwrap(), target);
         assert_eq!(fs::read_to_string(&link).unwrap(), "target content");
+
+        let restored = store
+            .restore(
+                DEFAULT_SESSION_ID,
+                &restored.pre_restore_checkpoint.unwrap(),
+            )
+            .unwrap();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "plain file");
+        store
+            .restore(
+                DEFAULT_SESSION_ID,
+                &restored.pre_restore_checkpoint.unwrap(),
+            )
+            .unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "target content");
     }
 
     #[test]
@@ -5193,7 +5398,8 @@ mod tests {
             automatic_storage: false,
         };
 
-        let result = restore_paths_atomically(&checkpoint, &[path_a.clone(), path_b.clone()]);
+        let result =
+            restore_paths_atomically(&checkpoint, &[path_a.clone(), path_b.clone()], |_| Ok(()));
 
         assert!(
             result.is_err(),
