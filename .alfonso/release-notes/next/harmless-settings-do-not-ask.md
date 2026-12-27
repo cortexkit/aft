@@ -1,0 +1,1 @@
+- With Settings protection on, 23 harmless settings, such as time limits and reminders, change without "Verify it's you".

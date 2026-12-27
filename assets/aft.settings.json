@@ -21,6 +21,7 @@
       "x-ck-layers": [
         "user"
       ],
+      "x-ck-guards": false,
       "x-ck-apply": "live",
       "x-ck-required": false,
       "x-ck-level": "expert",
@@ -159,6 +160,7 @@
         "workspace",
         "project"
       ],
+      "x-ck-guards": false,
       "x-ck-apply": "live",
       "default": "default",
       "oneOf": [
@@ -215,6 +217,7 @@
       "x-ck-layers": [
         "user"
       ],
+      "x-ck-guards": false,
       "x-ck-apply": "live",
       "x-ck-level": "advanced",
       "x-ck-order": 43,
@@ -230,6 +233,7 @@
       "x-ck-layers": [
         "user"
       ],
+      "x-ck-guards": false,
       "x-ck-apply": "live",
       "x-ck-level": "advanced",
       "x-ck-order": 46,
@@ -365,6 +369,7 @@
         "workspace",
         "project"
       ],
+      "x-ck-guards": false,
       "x-ck-apply": "live",
       "default": "toast",
       "x-ck-hidden": true
@@ -642,6 +647,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-level": "expert"
         },
@@ -880,6 +886,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "default": 30,
           "x-ck-level": "expert"
@@ -893,6 +900,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "default": 168,
           "x-ck-level": "expert"
@@ -1083,6 +1091,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "default": "top_level"
         },
@@ -1456,6 +1465,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "oneOf": [
             {
@@ -1508,6 +1518,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "default": true,
           "x-ck-level": "simple"
@@ -1604,6 +1615,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "default": true,
           "x-ck-hidden": true
@@ -1641,6 +1653,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "default": true,
           "x-ck-level": "advanced"
@@ -1656,6 +1669,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-level": "expert"
         },
@@ -1670,6 +1684,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-level": "expert"
         },
@@ -1684,6 +1699,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-hidden": true
         },
@@ -1698,6 +1714,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-level": "expert"
         },
@@ -1709,6 +1726,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "oneOf": [
             {
@@ -1922,6 +1940,7 @@
               "x-ck-layers": [
                 "user"
               ],
+              "x-ck-guards": false,
               "x-ck-apply": "live",
               "description": "Stop the environment loader after this many milliseconds.",
               "x-ck-level": "advanced"
@@ -2414,6 +2433,7 @@
             "workspace",
             "project"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-level": "expert"
         },
@@ -2426,6 +2446,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-level": "expert"
         },
@@ -2598,6 +2619,7 @@
               "x-ck-layers": [
                 "user"
               ],
+              "x-ck-guards": false,
               "x-ck-apply": "live",
               "x-ck-level": "advanced"
             }
@@ -2648,6 +2670,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-guards": false,
           "x-ck-apply": "live"
         }
       },
