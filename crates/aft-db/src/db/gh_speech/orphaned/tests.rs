@@ -110,9 +110,9 @@ fn ended_command_is_revoked_then_deleted_by_the_existing_sweep() {
 
     assert_retired(&db, "ended");
     assert_eq!(phase(&db, "recent").as_deref(), Some("candidate"));
-    let mut progress = super::super::super::retention::Progress::new();
+    let mut progress = super::super::retention::Progress::new();
     let mut sweep = |now| {
-        super::super::super::retention::tick(
+        super::super::retention::tick(
             &db,
             &mut progress,
             now,

@@ -232,12 +232,19 @@ fn bundles_absent(storage: &Path, id: &Identity) -> io::Result<bool> {
                     Err(error) => return Err(error),
                 }
             }
-            session.ensure_current_identity()?;
+            if !still_current(&session)? {
+                return Ok(false);
+            }
         }
-        parent.ensure_current_identity()?;
+        if !still_current(parent)? {
+            return Ok(false);
+        }
     }
-    root.ensure_current_identity()?;
-    Ok(true)
+    still_current(&root)
+}
+
+fn still_current(directory: &PinnedDir) -> io::Result<bool> {
+    directory.same_identity(&PinnedDir::open(directory.path())?)
 }
 
 fn descend<'a>(
