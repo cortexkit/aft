@@ -1463,8 +1463,9 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.rehearse_publishing))
     runs-on: ubuntu-latest
     # v0.62.0 took 5.8 min, but v0.63.4 spent 30-60 s per package in npm's
-    # publish and provenance steps across ten packages. Leave room for that.
-    timeout-minutes: 30
+    # publish and provenance steps across ten packages. Leave room for that, and
+    # for a slow machine that compiles the edit schema's generator.
+    timeout-minutes: 75
     needs:
       - gate
       - tested-run
