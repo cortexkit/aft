@@ -67,7 +67,7 @@ pub struct Row {
     pub card_ref: String,
 }
 
-fn present(conn: &Connection) -> rusqlite::Result<bool> {
+pub(super) fn present(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_folder_grants')",
         [],
@@ -240,21 +240,47 @@ pub(super) fn revoke_through_at(
     requested_at_ms: Option<i64>,
     now_ms: i64,
 ) -> rusqlite::Result<super::access_grant_rows::Revoke<()>> {
+    let (result, journal) = revoke_committed_at(conn, id, requested_at_ms, now_ms)?;
+    super::store_journal::append(journal);
+    Ok(result)
+}
+
+pub fn revoke_committed(
+    conn: &Connection,
+    id: &str,
+    requested_at_ms: Option<i64>,
+) -> rusqlite::Result<super::store_journal::Revocation<()>> {
+    revoke_committed_at(
+        conn,
+        id,
+        requested_at_ms,
+        super::access_grant_rows::now_ms(),
+    )
+}
+
+fn revoke_committed_at(
+    conn: &Connection,
+    id: &str,
+    requested_at_ms: Option<i64>,
+    now_ms: i64,
+) -> rusqlite::Result<super::store_journal::Revocation<()>> {
     if !id.starts_with("aftrg_") || !present(conn)? {
-        return Ok(super::access_grant_rows::Revoke::NotFound);
+        return Ok((super::access_grant_rows::Revoke::NotFound, None));
     }
-    let timestamp = if requested_at_ms.is_some() {
-        conn.query_row(
-            "SELECT granted_at_ms FROM remote_folder_grants WHERE id=?1",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()?
-    } else {
-        None
-    };
-    super::access_grant_rows::revoke_through_at(timestamp, requested_at_ms, now_ms, || {
-        conn.execute("DELETE FROM remote_folder_grants WHERE id=?1", [id])
-            .map(|count| count != 0)
+    super::store_journal::revoke_grant(conn, super::store_journal::GrantTable::Remote, id, |conn| {
+        let timestamp = if requested_at_ms.is_some() {
+            conn.query_row(
+                "SELECT granted_at_ms FROM remote_folder_grants WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        super::access_grant_rows::revoke_through_at(timestamp, requested_at_ms, now_ms, || {
+            conn.execute("DELETE FROM remote_folder_grants WHERE id=?1", [id])
+                .map(|count| count != 0)
+        })
     })
 }

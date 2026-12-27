@@ -53,7 +53,7 @@ impl Record {
         scope: &ScopeStamp,
     ) -> Result<ledger::Admission, ErrorBody> {
         let conn = self.db.lock().map_err(store_error)?;
-        ledger::admit_or_probe(
+        let write = ledger::admit_or_probe_committed(
             &conn,
             key,
             digest,
@@ -62,8 +62,12 @@ impl Record {
             false,
             ledger::now_ms(),
         )
-        .map(|result| result.expect("admission permits creating an absent key").0)
-        .map_err(store_error)
+        .map_err(store_error)?;
+        drop(conn);
+        Ok(write
+            .finish()
+            .expect("admission permits creating an absent key")
+            .0)
     }
 
     pub(super) fn begin_with_grant(

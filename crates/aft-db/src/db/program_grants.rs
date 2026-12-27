@@ -298,13 +298,29 @@ pub fn revoke_through(
     id: &str,
     _requested_at_ms: Option<i64>,
 ) -> rusqlite::Result<Revoke<()>> {
+    let (result, journal) = revoke_committed(conn, id)?;
+    super::store_journal::append(journal);
+    Ok(result)
+}
+
+pub fn revoke_committed(
+    conn: &Connection,
+    id: &str,
+) -> rusqlite::Result<super::store_journal::Revocation<()>> {
     if !id.starts_with("aftg_") || !present(conn)? {
-        return Ok(Revoke::NotFound);
+        return Ok((Revoke::NotFound, None));
     }
-    access_grant_rows::revoke_through(None, None, || {
-        conn.execute("DELETE FROM program_grants WHERE id=?1", [id])
-            .map(|count| count != 0)
-    })
+    super::store_journal::revoke_grant(
+        conn,
+        super::store_journal::GrantTable::Program,
+        id,
+        |conn| {
+            access_grant_rows::revoke_through(None, None, || {
+                conn.execute("DELETE FROM program_grants WHERE id=?1", [id])
+                    .map(|count| count != 0)
+            })
+        },
+    )
 }
 
 #[cfg(test)]

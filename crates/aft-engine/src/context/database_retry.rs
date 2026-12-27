@@ -160,7 +160,14 @@ impl App {
         let started = Instant::now();
         let opened = crate::db::open_with_mode(path, mode);
         hold.sqlite_open = started.elapsed();
-        let conn = Arc::new(DbMutex::new(opened?));
+        let opened = opened?;
+        crate::db::store_journal::repair_on_open(
+            &opened,
+            path,
+            aft_shell::bash_background::find_journal_tasks,
+        )?;
+        let conn = Arc::new(DbMutex::new(opened));
+        crate::db::call_ledger::recover_pool_once(&conn)?;
         crate::db::deferred_checkpoint::register_shared(&conn);
         // Take the App slot before the configure-epoch mutex. The epoch mutex
         // orders the swap against a newer configure, but never covers SQLite
@@ -400,6 +407,69 @@ impl AppContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_database_open_recovers_the_task_of_a_lost_keyed_call() {
+        use crate::db::call_ledger as ledger;
+        use aft_shell::bash_background::{persistence, TaskCallKey};
+
+        ledger::with_provider_for_test(|| {
+            let storage = tempfile::tempdir().unwrap();
+            let path = storage.path().join("aft.db");
+            let backup = storage.path().join("prior.db");
+            let key = ledger::Key {
+                carrier: "direct".into(),
+                call_key: "key".into(),
+            };
+            drop(crate::db::open(&path).unwrap());
+            std::fs::copy(&path, &backup).unwrap();
+
+            let db = crate::db::open(&path).unwrap();
+            assert!(matches!(
+                ledger::admit(&db, &key, "args", None, ledger::State::DispatchStarted).unwrap(),
+                ledger::Admission::New
+            ));
+            drop(db);
+            let id = "bash-ab12000000000000";
+            let layout =
+                persistence::create_task_layout(&storage.path().join("pi"), "session", id).unwrap();
+            let mut task = persistence::PersistedTask::starting(
+                id.into(),
+                "session".into(),
+                "test command".into(),
+                storage.path().to_owned(),
+                None,
+                None,
+                false,
+                false,
+            );
+            task.harness = Some("pi".into());
+            task.call_key = Some(TaskCallKey {
+                requester: key.carrier.clone(),
+                key: key.call_key.clone(),
+                minted: false,
+            });
+            persistence::write_task_at(&layout, &task).unwrap();
+            std::fs::copy(&backup, &path).unwrap();
+
+            let app = App::default_shared();
+            let pool = app
+                .open_db_with_mode(&path, OpenMode::SingleAttempt)
+                .unwrap();
+            let conn = pool.lock().unwrap();
+            let row = ledger::get(&conn, &key).unwrap().unwrap();
+            assert_eq!(row.state, ledger::State::DispatchStarted);
+            assert_eq!(row.task_id.as_deref(), Some(id));
+            let recovered: bool = conn
+                .query_row("SELECT recovered FROM call_ledger", [], |row| row.get(0))
+                .unwrap();
+            assert!(recovered);
+            let saved = crate::db::bash_tasks::get_bash_task(&conn, "pi", "session", id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.command, "test command");
+        });
+    }
 
     #[test]
     fn schema_peek_timings_distinguish_the_app_slot_and_connection_mutex() {
