@@ -8,9 +8,7 @@ pub(super) fn with_error(mut error: ErrorBody, cause: Cause) -> ErrorBody {
     error
 }
 
-pub(super) fn make(definition: Definition) -> Cause {
-    Cause::new(definition.code, definition.group)
-}
+pub(super) use super::health::causes::make;
 
 pub(super) const DEFINITIONS: &[Definition] = &[
     STOP_NOT_ALLOWED_HERE,
