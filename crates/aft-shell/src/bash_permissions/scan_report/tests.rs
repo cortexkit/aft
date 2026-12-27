@@ -428,8 +428,8 @@ fn long_lines() -> Vec<(&'static str, String)> {
 fn the_time_limit_stops_the_scan_itself() {
     let world = world();
     // An unoptimized build is much slower between two looks at the clock, and
-    // slower still on a busy Windows computer.
-    let slack = Duration::from_secs(if cfg!(windows) { 4 } else { 1 });
+    // slower still on a busy Windows computer or Mac.
+    let slack = Duration::from_secs(if cfg!(target_os = "linux") { 1 } else { 4 });
     let mut late = Vec::new();
     for shell in [Shell::Posix, Shell::PowerShell] {
         for (shape, line) in long_lines() {
