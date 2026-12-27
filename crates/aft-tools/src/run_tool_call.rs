@@ -193,20 +193,19 @@ impl PhaseTrace {
         self.launch_restore_wait = elapsed;
     }
 
-    /// The time a build-server job was held for earlier calls of its model
-    /// step. It is zero for every other call.
+    /// Time spent waiting for earlier calls of the model step, for calls that
+    /// may wait longer than the ordinary step deadline.
     pub fn step_wait(&self) -> Duration {
         self.step_wait
     }
 
-    /// Record the time a build-server job was held for earlier calls of its
-    /// model step.
+    /// Set aside the step wait so it does not spend the later admission budgets.
     pub fn note_step_wait(&mut self, elapsed: Duration) {
         self.step_wait = elapsed;
     }
 
     /// Where the short budgets of the call's later admission waits start:
-    /// receipt, moved forward by `step_wait`. A job may be held for longer
+    /// receipt, moved forward by `step_wait`. A call may be held for longer
     /// than those budgets, and must not find them spent when it goes on.
     pub fn wait_budget_start(&self) -> Instant {
         self.frame_decoded + self.step_wait
