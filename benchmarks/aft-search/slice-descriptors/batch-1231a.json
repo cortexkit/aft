@@ -1,9 +1,12 @@
 {
-  "slice_class": "non_ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": [
-    "harness-goldens"
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
   ],
-  "note": "The newest shared libraries, published partner samples, a relative workdir on build servers and steadier tests. Nothing in search changes."
+  "fenced_files": [
+    "crates/aft-base/src/lib.rs"
+  ],
+  "note": "Thirteenth batch: the newest shared libraries, published partner samples, smaller pictures, project trust that stays withdrawn. The only search-fenced file is a crate root that declares the trust journal's module; ranked rows must stay byte-identical to the committed reference."
 }
