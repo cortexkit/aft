@@ -29,8 +29,8 @@ pub(super) fn prepare_bind(
     let ctx = actor_context(executor, root, Some(metrics));
     // The bind itself opens the checkout, which must know by then that only a
     // worker asks for it. A session that joins workers is seen once installed.
-    let worker_only =
-        indexed_worker_only(routes, root_channels, root).unwrap_or_else(|| is_worker(binding));
+    let worker_only = indexed_worker_only(routes, root_channels, root)
+        .unwrap_or_else(|| leaves_call_graph_alone(binding));
     sync_bound_root(ctx.as_deref(), delivery, worker_only, root, metrics);
 }
 
@@ -110,7 +110,8 @@ fn sync_policy(
     }
 }
 
-/// Whether only workers' routes are installed on `root`; `None` when none is.
+/// Whether only routes that leave the call graph alone (see
+/// [`leaves_call_graph_alone`]) are installed on `root`; `None` when none is.
 fn indexed_worker_only(
     routes: &HashMap<RouteChannel, RouteIdentity>,
     root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
@@ -122,15 +123,22 @@ fn indexed_worker_only(
     Some(
         channels
             .iter()
-            .all(|channel| routes.get(channel).is_some_and(is_worker)),
+            .all(|channel| routes.get(channel).is_some_and(leaves_call_graph_alone)),
     )
 }
 
-fn is_worker(route: &RouteIdentity) -> bool {
+/// Whether the route gives no reason to keep its checkout's call graph up to
+/// date in the background: a worker's route, or the short-lived route of one
+/// run, such as a codemode program or a flow. Workers start such programs all
+/// the time. Counted as a session of its own, each would have the worker's
+/// checkout resolve its call graph again, which few workers ever read. An agent
+/// that is a reason has a route of its own beside its runs' routes.
+fn leaves_call_graph_alone(route: &RouteIdentity) -> bool {
+    use subc_protocol::scope::ScopeKind;
     route
         .scope
         .as_ref()
-        .is_some_and(|scope| scope.kind == subc_protocol::scope::ScopeKind::Worker)
+        .is_some_and(|scope| matches!(scope.kind, ScopeKind::Worker | ScopeKind::Ephemeral))
 }
 
 /// Reclamation can discard routes from several indexes. Reconcile policy
@@ -144,7 +152,7 @@ pub(super) fn sync_all_callgraph_refresh_policies(
 ) {
     let mut worker_only_by_root = HashMap::new();
     for route in routes.values() {
-        *worker_only_by_root.entry(&route.root).or_insert(true) &= is_worker(route);
+        *worker_only_by_root.entry(&route.root).or_insert(true) &= leaves_call_graph_alone(route);
     }
     if let Some(root) = additional_root {
         worker_only_by_root.entry(root).or_insert(false);

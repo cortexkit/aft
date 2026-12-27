@@ -807,7 +807,7 @@ impl Work {
                         } else {
                             Publish::WhenMany
                         },
-                        work.bind_refreshes(),
+                        work.checkout.graph_was_read() || work.bind_refreshes(),
                     );
                     // Meaning search fills what the published files need.
                     work.start_fill();
@@ -1471,13 +1471,14 @@ impl Work {
 
     /// Whether a bind may bring the call graph up to date. A root that only
     /// workers bind keeps its changes pending until somebody uses its call
-    /// graph, and so does one whose call graph only has another version, as
+    /// graph, after each use again: a use brings the graph up to date itself,
+    /// and a worker's checkout is bound again for every program the worker
+    /// runs. The same goes for one whose call graph only has another version, as
     /// after an update of AFT; one without a published index, or without a call
     /// graph, catches up at every bind. What is left out here runs once a
     /// session other than a worker's joins.
     fn bind_refreshes(&self) -> bool {
-        let refreshes =
-            || self.background_refresh.load(Ordering::SeqCst) || self.checkout.graph_was_read();
+        let refreshes = || self.background_refresh.load(Ordering::SeqCst);
         let must_build = self.checkout.needs_build() && !self.checkout.graph_build_can_wait();
         if refreshes() || !self.checkout.planes().callgraph || must_build {
             return true;

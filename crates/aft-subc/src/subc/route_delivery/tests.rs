@@ -150,6 +150,63 @@ fn one_bind_updates_only_its_root_and_publishes_one_shared_snapshot() {
 /// session binds must be known by then: a bind of a worker alone refreshes
 /// no call graph.
 #[test]
+fn a_workers_program_leaves_the_call_graph_of_its_checkout_alone() {
+    let (dir, _) = test_support::test_root("route-delivery-run");
+    let app = crate::test_app();
+    let executor = Executor::new();
+    let metrics = DispatchPathMetrics::new();
+    let delivery = &app.route_delivery_sessions;
+    let root = ProjectRootId::from_path(dir.path()).unwrap();
+    let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), Config::default()));
+    assert!(executor.register_actor(root.clone(), Arc::clone(&ctx)));
+    let route = |session: &str, kind: Option<&str>| {
+        let mut identity =
+            route_identity_with_harness(&root, session, BindTrust::FirstParty, "runner");
+        Arc::get_mut(&mut identity.0).unwrap().scope = kind.map(|kind| {
+            serde_json::from_value(json!({
+                "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+                "ref": kind, "scope_epoch": 1, "kind": kind, "owner_authorized": true
+            }))
+            .unwrap()
+        });
+        identity
+    };
+    let mut routes = HashMap::new();
+    let mut root_channels = HashMap::new();
+    let mut allowed_after = |channel: u16, identity: RouteIdentity| {
+        prepare_bind(
+            &executor,
+            delivery,
+            &routes,
+            &root_channels,
+            &identity,
+            &metrics,
+        );
+        let while_binding = ctx.background_callgraph_refresh_allowed();
+        install_route(
+            &executor,
+            delivery,
+            &mut routes,
+            &mut root_channels,
+            route_key(channel, 1),
+            identity,
+            &root,
+            &metrics,
+        );
+        (while_binding, ctx.background_callgraph_refresh_allowed())
+    };
+    assert_eq!(
+        allowed_after(1, route("worker", Some("worker"))),
+        (false, false)
+    );
+    assert_eq!(
+        allowed_after(2, route("worker", Some("ephemeral"))),
+        (false, false)
+    );
+    assert!(allowed_after(3, route("head", Some("head"))).1);
+}
+
+#[test]
 fn a_bind_knows_its_own_session_before_the_route_is_installed() {
     let (_dir, root) = test_support::test_root("route-delivery-first-bind");
     let ctx = test_support::test_ctx();

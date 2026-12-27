@@ -5,5 +5,5 @@
   "fixtures": [
     "harness-goldens"
   ],
-  "note": "A module that plans a run gets the same capability tags in its tool catalog as the runner. Nothing in search changes."
+  "note": "A module that plans a run gets the same capability tags in its tool catalog as the runner. Nothing in search changes. A worker's program no longer makes AFT bring the call graph of its checkout up to date; a search that reads the call graph still does so first."
 }
