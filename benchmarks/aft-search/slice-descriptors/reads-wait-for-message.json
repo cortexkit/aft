@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "On OpenCode 2, a call that only reads files waits for the earlier calls of its message that can change files. Search routing, candidates, scoring, and rendering do not change."
+}
