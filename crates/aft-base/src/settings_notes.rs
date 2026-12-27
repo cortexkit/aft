@@ -23,7 +23,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use sha2::{Digest, Sha256};
 
 mod command;
-pub use command::{expect_command, may_be_named, take_command, with_config_home, CommandWatch};
+pub use command::{
+    expect_command, may_be_named, may_name_personal, may_name_project, take_command,
+    with_config_home, CommandWatch,
+};
 
 /// What changed a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +40,7 @@ pub enum By {
 /// One change of one settings file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
-    /// The file in the settings folder, spelled as the service spells it.
+    /// The settings file, spelled as the service spells it.
     pub path: PathBuf,
     /// `sha256:…` of the content before and after, or `None` for no file.
     pub before: Option<String>,
@@ -174,7 +177,7 @@ impl Recording {
     }
 
     /// Record a tool call whose notes go to `reporter`. `folder` is the
-    /// settings folder ([`crate::settings_approval::settings_folder`]).
+    /// personal settings folder ([`crate::settings_approval::settings_folder`]).
     pub fn start(reporter: Arc<dyn Reporter>, folder: PathBuf) -> Self {
         Self::install(Some(Arc::new(Call {
             folder,
@@ -217,9 +220,11 @@ pub struct Watched {
 
 /// Look at `path` right before it is changed. `None` for everything but a
 /// settings file, and when no tool call is recorded.
+/// Content tools that resolve a link before writing pass only its target here;
+/// a project settings link cannot be named without the link's path.
 pub fn watch(path: &Path) -> Option<Watched> {
     let call = current()?;
-    let path = settings_file(&call.folder, path)?;
+    let path = settings_file(&call.folder, path).or_else(|| project_settings_file(path))?;
     let before = read(&path).ok()?;
     Some(Watched { call, path, before })
 }
@@ -346,26 +351,60 @@ fn same(left: &Path, right: &Path) -> bool {
     crate::policy_path::same_permission_path(left, right)
 }
 
-/// The file in the settings folder that `path` leads to, spelled as the
+/// The file in the personal settings folder that `path` leads to, spelled as the
 /// service does: its name on the disk, in the folder that the service uses.
 fn settings_file(folder: &Path, path: &Path) -> Option<PathBuf> {
-    let name = path.file_name()?;
-    // On Windows a colon names a stream inside another file.
-    if name.to_str()?.contains(':') {
-        return None;
-    }
+    let name = settings_name(path)?;
     let folder_on_disk = real(folder)?;
     if has_settings_ending(path) && same(&real(path.parent()?)?, &folder_on_disk) {
-        // Where the disk ignores letter case, `Foo.jsonc` opens `foo.jsonc`.
-        let is_file = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
-        let on_disk = if is_file { real(path) } else { None };
-        let name = on_disk.as_deref().and_then(Path::file_name).unwrap_or(name);
-        if Path::new(name).extension() == Some(OsStr::new("jsonc")) {
+        if let Some(name) = jsonc_name_on_disk(path, name) {
             return Some(folder.join(name));
         }
     }
     // The service recognizes the link's name, not the target's extension.
     linked_settings_file(folder, path)
+}
+
+fn settings_name(path: &Path) -> Option<&OsStr> {
+    let name = path.file_name()?;
+    // On Windows a colon names a stream inside another file.
+    (!name.to_str()?.contains(':')).then_some(name)
+}
+
+fn jsonc_name_on_disk(path: &Path, name: &OsStr) -> Option<std::ffi::OsString> {
+    // Case-insensitive disks can open the same file under another spelling.
+    // For a symlink the settings file's name is the link's, not the target's.
+    let is_file = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+    let on_disk = if is_file { real(path) } else { None };
+    let name = on_disk.as_deref().and_then(Path::file_name).unwrap_or(name);
+    (Path::new(name).extension() == Some(OsStr::new("jsonc"))).then(|| name.to_os_string())
+}
+
+fn has_project_folder_name(folder: &Path) -> bool {
+    folder
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".cortexkit"))
+}
+
+fn project_settings_folder(folder: &Path) -> Option<PathBuf> {
+    // Most paths aren't settings. Check the name before touching the disk.
+    if !has_project_folder_name(folder) {
+        return None;
+    }
+    let resolved = real(folder)?;
+    (resolved.file_name() == Some(OsStr::new(".cortexkit"))).then_some(resolved)
+}
+
+fn project_settings_file(path: &Path) -> Option<PathBuf> {
+    let name = settings_name(path)?;
+    if !has_settings_ending(path) {
+        return None;
+    }
+    let folder = project_settings_folder(path.parent()?)?;
+    if crate::network_share::withheld(path) {
+        return None;
+    }
+    Some(folder.join(jsonc_name_on_disk(path, name)?))
 }
 
 /// The settings file that is a link to `path`. People who keep their settings
@@ -387,6 +426,13 @@ fn linked_settings_file(folder: &Path, path: &Path) -> Option<PathBuf> {
 type Contents = BTreeMap<PathBuf, Option<Checksum>>;
 
 fn look_at(files: impl IntoIterator<Item = PathBuf>) -> Contents {
+    look_at_with(files, read)
+}
+
+fn look_at_with(
+    files: impl IntoIterator<Item = PathBuf>,
+    read: impl Fn(&Path) -> io::Result<Option<Vec<u8>>>,
+) -> Contents {
     let mut contents = Contents::new();
     for path in files {
         match read(&path) {
@@ -402,17 +448,22 @@ fn look_at(files: impl IntoIterator<Item = PathBuf>) -> Contents {
     contents
 }
 
-/// Every file in the settings folder. `None` when the folder can't be listed.
+/// Every file in the personal settings folder.
 fn look_at_all(folder: &Path) -> Option<Contents> {
+    Some(look_at(settings_paths(folder, |_| true)?))
+}
+
+/// The selected settings files in one folder, if it can be listed safely.
+fn settings_paths(folder: &Path, matches: impl Fn(&Path) -> bool) -> Option<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Contents::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
         Err(_) => return None,
     };
     let mut files = Vec::new();
     for entry in entries {
         let path = entry.ok()?.path();
-        if path.extension() != Some(OsStr::new("jsonc")) {
+        if path.extension() != Some(OsStr::new("jsonc")) || !matches(&path) {
             continue;
         }
         if files.len() == command::MAX_FILES {
@@ -420,7 +471,7 @@ fn look_at_all(folder: &Path) -> Option<Contents> {
         }
         files.push(path);
     }
-    Some(look_at(files))
+    Some(files)
 }
 
 #[cfg(test)]

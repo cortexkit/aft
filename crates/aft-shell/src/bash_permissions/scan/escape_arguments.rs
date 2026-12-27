@@ -877,6 +877,14 @@ fn argument_values(word: &str, options: bool) -> impl Iterator<Item = &str> {
 }
 
 pub(super) fn resolve_bash_path(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let path = join_bash_path(text, cwd)?;
+    super::resolve_physical_using(&path, |path| {
+        // A filesystem error leaves the target unknown, not a lexical guess.
+        super::super::path_resolution::resolve(path, false)
+    })
+}
+
+pub(super) fn join_bash_path(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let mapped;
     let text = match msys_path::to_native(text) {
         msys_path::Native::Same => text,
@@ -890,13 +898,7 @@ pub(super) fn resolve_bash_path(text: &str, cwd: Option<&Path>) -> Option<PathBu
         return None;
     }
     let path = super::joined_path(text, cwd)?;
-    if msys_path::leaves_root(&path) {
-        return None;
-    }
-    super::resolve_physical_using(&path, |path| {
-        // A filesystem error leaves the target unknown, not a lexical guess.
-        super::super::path_resolution::resolve(path, false)
-    })
+    (!msys_path::leaves_root(&path)).then_some(path)
 }
 
 /// A single dash does not tell us where an option name ends, so consider each

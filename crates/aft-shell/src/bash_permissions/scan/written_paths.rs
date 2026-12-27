@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use super::escape_arguments::{expand_short_names, resolve_bash_path};
+use super::escape_arguments::{expand_short_names, join_bash_path, resolve_bash_path};
 use super::{scan_limit, AccessGrant, AccessOperation, GrantKind, Path};
 
 /// Stands in for a home-folder spelling while the text is split, so that the
@@ -47,6 +47,25 @@ pub fn written_path_targets(text: &str, cwd: Option<&Path>) -> Vec<AccessGrant> 
         }];
     }
     targets
+}
+
+/// File spellings for project settings notes, not for permission checks. Keep
+/// relative patterns even when the path as written doesn't exist on disk.
+pub fn project_note_paths(text: &str, cwd: &Path) -> Vec<std::path::PathBuf> {
+    let find = || {
+        let home = std::env::home_dir().filter(|home| home.is_absolute());
+        collect_written_paths(text, home.as_deref().and_then(Path::to_str), false)
+            .into_iter()
+            .filter(|text| !skipped(text))
+            .filter_map(|text| join_bash_path(&text, Some(cwd)))
+            .collect()
+    };
+    let (paths, stopped) = scan_limit::within(text, find);
+    if stopped {
+        Vec::new()
+    } else {
+        paths
+    }
 }
 
 /// Every relative path written in `text`, for text whose working folder nobody
@@ -125,11 +144,15 @@ pub fn assigned_credential_env_name(text: &str) -> Option<String> {
 /// list separators. Colon-joined parts, `file:` URLs and doubled backslashes
 /// (as written in many code strings) add more readings.
 fn written_paths(text: &str, home: Option<&str>) -> BTreeSet<String> {
+    collect_written_paths(text, home, true)
+}
+
+fn collect_written_paths(text: &str, home: Option<&str>, split_lists: bool) -> BTreeSet<String> {
     let marked = mark_home(text);
     let mut found = BTreeSet::new();
     for fine in [false, true] {
-        for piece in pieces(&marked, fine) {
-            readings(piece, &mut found);
+        for piece in pieces(&marked, fine, split_lists) {
+            readings(piece, &mut found, split_lists);
         }
     }
     found
@@ -150,7 +173,7 @@ fn mark_home(text: &str) -> String {
     let mut rest = text;
     'text: while let Some(c) = rest.chars().next() {
         let separated = |after: &str| after.starts_with(['/', '\\']);
-        let word_start = previous.is_none_or(|p| boundary(p, true) || matches!(p, ':' | '='));
+        let word_start = previous.is_none_or(|p| boundary(p, true, true) || matches!(p, ':' | '='));
         if c == '~' && word_start && separated(&rest[1..]) {
             marked.push(HOME_MARK);
             rest = &rest[1..];
@@ -176,18 +199,22 @@ fn mark_home(text: &str) -> String {
     marked
 }
 
-/// Split at quotes and line breaks, and with `fine` also at spaces, brackets
-/// and separators. A backslash before a split character escapes it in many
-/// languages, so it splits as well.
-fn pieces(text: &str, fine: bool) -> Vec<&str> {
+/// Split at quotes and line breaks; fine splitting adds spaces and separators.
+/// Bracket and brace splitting helps read lists but would break glob classes
+/// and braced variables in project settings paths.
+/// A backslash before a split character escapes it in many languages, so it
+/// splits as well.
+fn pieces(text: &str, fine: bool, split_lists: bool) -> Vec<&str> {
     let mut found = Vec::new();
     let mut start = 0;
     let mut chars = text.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
         let splits = if c == '\\' {
-            chars.peek().is_some_and(|&(_, next)| boundary(next, fine))
+            chars
+                .peek()
+                .is_some_and(|&(_, next)| boundary(next, fine, split_lists))
         } else {
-            boundary(c, fine)
+            boundary(c, fine, split_lists)
         };
         if splits {
             if start < at {
@@ -202,12 +229,13 @@ fn pieces(text: &str, fine: bool) -> Vec<&str> {
     found
 }
 
-fn boundary(c: char, fine: bool) -> bool {
+fn boundary(c: char, fine: bool, split_lists: bool) -> bool {
+    let list_boundary = split_lists && "[]{}".contains(c);
     matches!(c, '\'' | '"' | '`' | '\n' | '\r')
-        || (fine && (c.is_whitespace() || "()[]{}<>,;|&=@".contains(c)))
+        || (fine && (c.is_whitespace() || "()<>,;|&=@".contains(c) || list_boundary))
 }
 
-fn readings(piece: &str, found: &mut BTreeSet<String>) {
+fn readings(piece: &str, found: &mut BTreeSet<String>, split_lists: bool) {
     let mut add = |text: &str| {
         if !text.is_empty() {
             found.insert(text.to_owned());
@@ -236,7 +264,7 @@ fn readings(piece: &str, found: &mut BTreeSet<String>) {
             }
         }
     }
-    if piece.contains(':') {
+    if split_lists && piece.contains(':') {
         for part in colon_parts(piece) {
             add(part);
         }
