@@ -103,6 +103,7 @@ pub struct BgTask {
     pub(super) remote_control: remote::stream_wait::ControlChanges,
     pub(super) local_capture_command: std::sync::OnceLock<runon_capture::LocalCommand>,
     pub(super) runon_copy_overlaps: Mutex<runon_capture::Overlaps>,
+    pub(super) staged_probe: Mutex<Option<std::sync::mpsc::Receiver<bool>>>,
     /// Earlier calls of this build-server job's model step that it did not
     /// wait out, so its copy of the checkout may miss their changes.
     pub(super) earlier_step_calls:

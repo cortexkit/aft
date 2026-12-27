@@ -821,6 +821,7 @@ impl BgTaskRegistry {
             remote_control: Default::default(),
             local_capture_command: Default::default(),
             runon_copy_overlaps: Mutex::default(),
+            staged_probe: Mutex::default(),
             earlier_step_calls: Default::default(),
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),
