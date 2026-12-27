@@ -253,17 +253,24 @@ fn real_location(named: &Path, file: &File) -> io::Result<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata()?;
         // macOS answers with any of the names that a file with several hard
         // links has, not always with the one that was opened.
-        if cfg!(target_os = "macos") && metadata.nlink() > 1 {
-            return name_through_folder(named, &metadata);
+        if cfg!(target_os = "macos") {
+            let metadata = location_metadata(file)?;
+            if metadata.nlink() > 1 {
+                return name_through_folder(named, &metadata);
+            }
         }
         let location = crate::task_temp_reads::opened_location(file);
+        // On Linux the descriptor gives its actual open path. Its inode is
+        // only needed if procfs is unavailable or the path ends in " (deleted)".
         #[cfg(target_os = "linux")]
-        if let Err(error) = &location {
-            if crate::opened_location::proc_unavailable(error)
-                && metadata.is_file()
+        if location
+            .as_ref()
+            .is_err_and(crate::opened_location::proc_unavailable)
+        {
+            let metadata = location_metadata(file)?;
+            if metadata.is_file()
                 && crate::no_follow_file::metadata_no_follow(named).is_some_and(|found| {
                     found.is_file()
                         && (found.dev(), found.ino()) == (metadata.dev(), metadata.ino())
@@ -279,6 +286,7 @@ fn real_location(named: &Path, file: &File) -> io::Result<PathBuf> {
         if let Some(name) =
             std::os::unix::ffi::OsStrExt::as_bytes(location.as_os_str()).strip_suffix(b" (deleted)")
         {
+            let metadata = location_metadata(file)?;
             let is_its_name = std::fs::symlink_metadata(&location)
                 .is_ok_and(|found| (found.dev(), found.ino()) == (metadata.dev(), metadata.ino()));
             if !is_its_name {
@@ -298,6 +306,13 @@ fn real_location(named: &Path, file: &File) -> io::Result<PathBuf> {
         let _ = file;
         Ok(named.to_path_buf())
     }
+}
+
+#[cfg(unix)]
+fn location_metadata(file: &File) -> io::Result<std::fs::Metadata> {
+    #[cfg(any(test, feature = "test-support"))]
+    crate::bounded_io::content_calls::record(crate::bounded_io::content_calls::Call::HandleStat);
+    file.metadata()
 }
 
 /// The name under which `named` leads to the opened file, proven through its
