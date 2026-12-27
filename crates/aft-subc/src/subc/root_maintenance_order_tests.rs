@@ -148,17 +148,16 @@ fn maintenance_idle_pass_timings() {
                 (root.clone(), meta)
             })
             .collect();
-        for (label, pass) in [
-            ("before", legacy_maintenance_pass as fn(_, _, _, _) -> _),
-            ("after", current_maintenance_pass),
-        ] {
+        for (label, legacy) in [("before", true), ("after", false)] {
             let iterations = 200;
             let start = Instant::now();
             for _ in 0..iterations {
-                assert_eq!(
-                    pass(&mut roots, MAINTENANCE_SUBMIT_BUDGET, &binds, limits),
-                    (Vec::new(), false)
-                );
+                let result = if legacy {
+                    legacy_maintenance_pass(&mut roots, MAINTENANCE_SUBMIT_BUDGET, &binds, limits)
+                } else {
+                    current_maintenance_pass(&mut roots, MAINTENANCE_SUBMIT_BUDGET, &binds, limits)
+                };
+                assert_eq!(result, (Vec::new(), false));
             }
             println!(
                 "maintenance: {idle} idle, {label}, {:.0} ns/pass",
