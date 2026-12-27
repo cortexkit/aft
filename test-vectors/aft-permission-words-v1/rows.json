@@ -1,0 +1,225 @@
+{
+  "grants": [
+    {
+      "agent_id": "agent-a",
+      "card_ref": "acc_files",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-a",
+        "kind": "agent"
+      },
+      "id": "aftg_read_tree",
+      "module": "aft",
+      "scope": "read",
+      "scope_label": "read files in /Users/example/garden",
+      "source": "person",
+      "subject_label": "/Users/example/garden",
+      "words": {
+        "scope_label": {
+          "code": "permission_row_read_tree",
+          "values": {
+            "folder": "/Users/example/garden"
+          }
+        },
+        "subject_label": "as_written"
+      }
+    },
+    {
+      "agent_id": "agent-a",
+      "card_ref": "acc_files",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-a",
+        "kind": "agent"
+      },
+      "id": "aftg_write_tree",
+      "module": "aft",
+      "scope": "read_write",
+      "scope_label": "read and change files in /Users/example/garden",
+      "source": "person",
+      "subject_label": "/Users/example/garden",
+      "words": {
+        "scope_label": {
+          "code": "permission_row_write_tree",
+          "values": {
+            "folder": "/Users/example/garden"
+          }
+        },
+        "subject_label": "as_written"
+      }
+    },
+    {
+      "agent_id": "agent-a",
+      "card_ref": "acc_files",
+      "ends_with_holder": true,
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-a",
+        "kind": "worker",
+        "scope_ref": "scope:worker-example"
+      },
+      "id": "aftg_read_file",
+      "module": "aft",
+      "scope": "file_read",
+      "scope_label": "read the file /Users/example/garden/seed.txt",
+      "source": "person",
+      "subject_label": "/Users/example/garden/seed.txt",
+      "words": {
+        "scope_label": {
+          "code": "permission_row_read_file",
+          "values": {
+            "file": "/Users/example/garden/seed.txt"
+          }
+        },
+        "subject_label": "as_written"
+      }
+    },
+    {
+      "agent_id": "agent-a",
+      "card_ref": "acc_files",
+      "ends_with_holder": true,
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-a",
+        "kind": "worker",
+        "scope_ref": "scope:worker-example"
+      },
+      "id": "aftg_write_file",
+      "module": "aft",
+      "scope": "file_read_write",
+      "scope_label": "read and change the file /Users/example/garden/seed.txt",
+      "source": "person",
+      "subject_label": "/Users/example/garden/seed.txt",
+      "words": {
+        "scope_label": {
+          "code": "permission_row_write_file",
+          "values": {
+            "file": "/Users/example/garden/seed.txt"
+          }
+        },
+        "subject_label": "as_written"
+      }
+    },
+    {
+      "agent_id": "agent-a",
+      "card_ref": "acc_remote",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-a",
+        "kind": "agent"
+      },
+      "id": "aftrg_example_read",
+      "module": "aft",
+      "scope": "read",
+      "scope_label": "agent-a on Studio",
+      "source": "person",
+      "subject_label": "/Users/example/garden",
+      "words": {
+        "scope_label": {
+          "code": "permission_row_remote_read",
+          "values": {
+            "agent": {
+              "id": "agent-a",
+              "name": "agent-a"
+            },
+            "computer": "Studio"
+          }
+        },
+        "subject_label": "as_written"
+      }
+    },
+    {
+      "agent_id": "agent-a",
+      "card_ref": "acc_remote",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-a",
+        "kind": "agent"
+      },
+      "id": "aftrg_example_read_write",
+      "module": "aft",
+      "scope": "read_write",
+      "scope_label": "Cedar on Studio",
+      "source": "person",
+      "subject_label": "/Users/example/garden",
+      "words": {
+        "scope_label": {
+          "code": "permission_row_remote_write",
+          "values": {
+            "agent": {
+              "id": "agent-a",
+              "name": "Cedar"
+            },
+            "computer": "Studio"
+          }
+        },
+        "subject_label": "as_written"
+      }
+    },
+    {
+      "card_ref": "acc_programs",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "kind": "project",
+        "project_root": "/Users/example/garden"
+      },
+      "id": "aftg_programs",
+      "module": "aft",
+      "scope": "programs",
+      "scope_label": "Can run outside the sandbox: /opt/bin/plant, /opt/bin/water",
+      "source": "person",
+      "subject_label": "garden",
+      "words": {
+        "scope_label": {
+          "code": "permission_row_programs",
+          "values": {
+            "programs": {
+              "names": [
+                "/opt/bin/plant",
+                "/opt/bin/water"
+              ],
+              "total": 2
+            }
+          }
+        },
+        "subject_label": "as_written"
+      }
+    },
+    {
+      "card_ref": "acc_programs",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "kind": "project",
+        "project_root": "/Users/example/garden"
+      },
+      "id": "aftg_programs_and_checkouts",
+      "module": "aft",
+      "scope": "programs",
+      "scope_label": "Can run outside the sandbox: /opt/bin/plant, /opt/bin/water. Also in these checkouts: /Users/example/garden-spring, /Users/example/garden-summer",
+      "source": "person",
+      "subject_label": "garden",
+      "words": {
+        "scope_label": {
+          "code": "permission_row_programs_with_checkouts",
+          "values": {
+            "checkouts": {
+              "names": [
+                "/Users/example/garden-spring",
+                "/Users/example/garden-summer"
+              ],
+              "total": 2
+            },
+            "programs": {
+              "names": [
+                "/opt/bin/plant",
+                "/opt/bin/water"
+              ],
+              "total": 2
+            }
+          }
+        },
+        "subject_label": "as_written"
+      }
+    }
+  ]
+}
