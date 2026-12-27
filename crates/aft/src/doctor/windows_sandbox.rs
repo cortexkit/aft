@@ -1,6 +1,7 @@
 //! Reports when Windows cannot start the sandbox, whether commands are refused
 //! at a chosen level or run without the implicit worker sandbox.
 
+use super::causes;
 use aft_base::config_resolve::{resolve_config_for_maintenance, ConfigTier};
 use aft_base::harness::Harness;
 use cortexkit_doctor::{Evidence, EvidenceValue, Finding, SetupStepId, Severity};
@@ -16,6 +17,25 @@ enum Blocker {
     Windows,
     LauncherMissing,
     InvalidLauncher,
+}
+
+impl Blocker {
+    fn cause(self) -> cortexkit_causes::Cause {
+        let definition = match self {
+            Self::Shell => causes::WINDOWS_SANDBOX_NEEDS_SHELL,
+            Self::Windows => causes::WINDOWS_SANDBOX_NEEDS_UPDATE,
+            Self::LauncherMissing => causes::WINDOWS_SANDBOX_LAUNCHER_MISSING,
+            Self::InvalidLauncher => causes::WINDOWS_SANDBOX_LAUNCHER_INVALID,
+        };
+        let cause = causes::make(definition);
+        match self {
+            Self::LauncherMissing | Self::InvalidLauncher => cause.with_value(
+                "program",
+                cortexkit_causes::Value::thing_named("aft-mxc-launch", "aft-mxc-launch.exe"),
+            ),
+            Self::Shell | Self::Windows => cause,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,6 +120,7 @@ fn fallback_finding(blocker: Blocker) -> Finding {
         Severity::Warning,
         format!("Workers' commands run without a sandbox on this computer, because {reason}"),
         Vec::new(),
+        blocker.cause(),
     )
 }
 
@@ -124,6 +145,7 @@ fn findings(blocker: Blocker) -> Vec<Finding> {
         Severity::Warning,
         summary,
         reason.into_iter().collect(),
+        blocker.cause(),
     );
     if blocker != Blocker::Shell {
         return vec![blocked];
@@ -137,6 +159,7 @@ fn findings(blocker: Blocker) -> Vec<Finding> {
             Severity::Warning,
             "Run this: `winget install --id Microsoft.PowerShell --source winget`",
             Vec::new(),
+            blocker.cause(),
         ),
     ]
 }
@@ -203,5 +226,24 @@ mod tests {
             assert_eq!(report(Level::Active, Some(blocker))[0].severity(), Severity::Warning);
         }
         assert!(report(Level::Default, None).is_empty());
+    }
+
+    #[test]
+    fn windows_blockers_have_distinct_catalogued_remedies_in_both_modes() {
+        let list = crate::doctor::cause_list();
+        for (blocker, code) in [
+            (Blocker::Shell, "windows_sandbox_needs_shell"),
+            (Blocker::Windows, "windows_sandbox_needs_update"),
+            (Blocker::LauncherMissing, "windows_sandbox_launcher_missing"),
+            (Blocker::InvalidLauncher, "windows_sandbox_launcher_invalid"),
+        ] {
+            for level in [Level::Active, Level::Default] {
+                for finding in report(level, Some(blocker)) {
+                    assert_eq!(finding.causes().len(), 1);
+                    assert_eq!(finding.causes()[0].code, code);
+                    list.allows(&finding.causes()[0]).unwrap();
+                }
+            }
+        }
     }
 }

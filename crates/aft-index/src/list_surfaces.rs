@@ -1178,6 +1178,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "the health value carries the exact number of skipped settings and only the permitted name preview, as required by cortexkit.causes/v1",
     },
     ExclusionEntry {
+        file: "doctor/config.rs",
+        enclosing_item: "retired_finding",
+        location_or_primitive: "take(MAX_NAMES)",
+        reason: "the doctor cause value carries the exact number of retired settings and the name preview allowed by cortexkit.causes/v1",
+    },
+    ExclusionEntry {
         file: "subc/perf_sweep.rs",
         enclosing_item: "summarize_profile, child_output, ChildCapture::drain",
         location_or_primitive: "top eight threads, first stack, leaf frame and child-output ceilings",

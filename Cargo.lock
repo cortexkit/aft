@@ -922,6 +922,7 @@ dependencies = [
  "cortexkit-role-tool-display",
  "cortexkit-role-tool-provider",
  "cortexkit-role-tool-provider-conformance",
+ "cortexkit-store",
  "cortexkit-test-support",
  "cortexkit-windows-program-info",
  "crossbeam-channel",

@@ -1,7 +1,7 @@
 use cortexkit_causes::{compatible, CauseList};
 
 fn current() -> CauseList {
-    let list = aft::subc::cause_list();
+    let list = crate::doctor::cause_list();
     list.check().unwrap();
     list
 }

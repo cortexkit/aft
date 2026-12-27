@@ -83,14 +83,14 @@ fn doctor_conformance_kit() {
 #[test]
 fn doctor_conformance_documents_preserve_wire_framing_without_counting_logs() {
     let data = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
-    seed(data.path(), config.path()).unwrap();
+    let config_home = tempfile::tempdir().unwrap();
+    seed(data.path(), config_home.path()).unwrap();
     let aft = aft_binary::source_binary();
     let run = |args: &[&str]| {
         Command::new(&aft)
             .env_clear()
             .env("XDG_DATA_HOME", data.path())
-            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_CONFIG_HOME", config_home.path())
             .args(args)
             .output()
             .unwrap()
@@ -105,6 +105,10 @@ fn doctor_conformance_documents_preserve_wire_framing_without_counting_logs() {
     let config = findings.iter().find(|f| f.id().as_str() == FIX_ID).unwrap();
     assert_eq!(config.fix().class(), FixClass::Risky);
     assert!(!config.fix().needs_stop());
+    assert!(
+        config.causes().is_empty(),
+        "older readers do not negotiate causes"
+    );
     assert_eq!(
         config.summary(),
         "AFT's settings file uses old setting names: tool_surface."
@@ -120,6 +124,32 @@ fn doctor_conformance_documents_preserve_wire_framing_without_counting_logs() {
     assert!(findings
         .iter()
         .all(|finding| !finding.id().as_str().starts_with("logs.")));
+
+    let check_with_causes = Command::new(&aft)
+        .env_clear()
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_CONFIG_HOME", config_home.path())
+        .env("CORTEXKIT_DOCTOR_READS", "causes/v1")
+        .args(["doctor", "check", "--json"])
+        .output()
+        .unwrap();
+    assert!(check_with_causes.status.success(), "{check_with_causes:?}");
+    let translated = CheckOutput::decode(&check_with_causes.stdout).unwrap();
+    let translated = translated
+        .findings()
+        .iter()
+        .find(|f| f.id().as_str() == FIX_ID)
+        .unwrap();
+    assert_eq!(translated.summary(), config.summary());
+    assert_eq!(
+        translated.fix().plan().unwrap().steps(),
+        config.fix().plan().unwrap().steps()
+    );
+    assert_eq!(translated.causes()[0].code, "settings_retired_keys");
+    assert_eq!(
+        translated.causes()[0].values["settings"],
+        cortexkit_causes::Value::names(["tool_surface"], 1)
+    );
 
     for args in [
         &["doctor", "check"][..],

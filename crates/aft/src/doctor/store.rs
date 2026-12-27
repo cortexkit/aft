@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::io::Read as _;
 
+use super::causes;
 use aft_base::pinned_dir::PinnedDir;
 use aft_db::persisted_format::PersistedStore;
 use aft_db::reader_floor::{self, FloorError, FLOOR_FILE, FLOOR_SCHEMA};
@@ -22,7 +23,7 @@ pub(super) fn finding(module: &PinnedDir) -> Option<Finding> {
     if bytes.len() as u64 > FLOOR_LIMIT {
         return None;
     }
-    let (required, supported) = match reader_floor::parse(&path, &bytes) {
+    let (required, supported, cause) = match reader_floor::parse(&path, &bytes) {
         Ok(floor) => {
             // Startup lowers an entry that asks for more than the database
             // itself, so such an entry is no problem to report.
@@ -31,14 +32,37 @@ pub(super) fn finding(module: &PinnedDir) -> Option<Finding> {
                 .iter()
                 .find(|refusal| refusal.store == PersistedStore::AftDb)
                 .or_else(|| refusals.first())?;
-            (refusal.found, refusal.supported)
+            let cause = match refusal.store {
+                PersistedStore::AftDb
+                | PersistedStore::CallgraphStore
+                | PersistedStore::ViewsV3Registry => cortexkit_store::causes::database_newer("aft"),
+                PersistedStore::SearchIndex
+                | PersistedStore::SemanticIndex
+                | PersistedStore::SemanticSegment => aft::subc::index_from_newer_version(),
+                PersistedStore::SymbolCache
+                | PersistedStore::SymbolExtraction
+                | PersistedStore::ArtifactOwner
+                | PersistedStore::BackupMeta
+                | PersistedStore::BashTask
+                | PersistedStore::ViewsV3Store => causes::make(causes::DATA_FORMAT_NEEDS_UPDATE),
+            };
+            (refusal.found, refusal.supported, cause)
         }
-        Err(FloorError::NewerSchema { found, .. }) => (found, FLOOR_SCHEMA),
+        Err(FloorError::NewerSchema { found, .. }) => (
+            found,
+            FLOOR_SCHEMA,
+            causes::make(causes::DATA_FORMAT_NEEDS_UPDATE),
+        ),
         Err(FloorError::Unparseable { .. }) => {
             const PREFIX: &str = "AFT can't read its data format file ";
             const SUFFIX: &str = ", so AFT can't start.";
             let display =
                 super::display_path(&path, "$XDG_DATA_HOME/cortexkit/aft/reader-floor.json");
+            let cause = causes::with_name(
+                causes::make(causes::DATA_FORMAT_FILE_UNREADABLE),
+                "path",
+                &display,
+            );
             let display = super::shorten(&display, 200 - PREFIX.len() - SUFFIX.len());
             return Some(super::finding(
                 "store.floor_unreadable",
@@ -47,6 +71,7 @@ pub(super) fn finding(module: &PinnedDir) -> Option<Finding> {
                 super::path_evidence("path", PathCategory::Data, &path)
                     .into_iter()
                     .collect(),
+                cause,
             ));
         }
         // Startup retries an I/O failure rather than refusing any store.
@@ -57,6 +82,7 @@ pub(super) fn finding(module: &PinnedDir) -> Option<Finding> {
         Severity::Error,
         format!("AFT's data needs a newer AFT (data format {required}; this AFT reads up to {supported}). Run `ck upgrade` to install the newest release."),
         Vec::new(),
+        cause,
     ))
 }
 

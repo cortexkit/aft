@@ -445,7 +445,7 @@ fn run_entry() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--causes" {
-            print!("{}", aft::subc::cause_list().to_json());
+            print!("{}", doctor::cause_list().to_json());
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--manifest" {

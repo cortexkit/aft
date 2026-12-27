@@ -2,6 +2,7 @@
 //! bubblewrap is missing, too old, or not allowed to work, and when saved keys
 //! stay closed.
 
+use super::causes;
 use aft_base::program_memory::{ProgramMemory, PROTECT_COMMAND};
 use cortexkit_doctor::{Evidence, EvidenceValue, Finding, SetupStepId, Severity};
 
@@ -56,17 +57,19 @@ pub(super) fn check(config_home: Option<&std::path::Path>) -> Vec<Finding> {
 /// Commands with a saved key are refused where another program could read the
 /// key in AFT's memory, whatever the sandbox setting is.
 fn saved_keys_closed(memory: ProgramMemory) -> Vec<Finding> {
-    let (cause, code, command) = match memory {
+    let (cause, code, command, definition) = match memory {
         ProgramMemory::Protected => return Vec::new(),
         ProgramMemory::Open => (
             "because Linux lets programs read each other's memory here.",
             "program_memory_open",
             Some(PROTECT_COMMAND),
+            causes::SAVED_KEYS_NEED_MEMORY_PROTECTION,
         ),
         ProgramMemory::NoProtection => (
             "because this Linux system can't keep programs from reading each other's memory.",
             "program_memory_unprotected",
             None,
+            causes::SAVED_KEYS_MEMORY_UNSUPPORTED,
         ),
     };
     let reason = Evidence::new("reason", EvidenceValue::Code(code.to_owned()));
@@ -75,6 +78,7 @@ fn saved_keys_closed(memory: ProgramMemory) -> Vec<Finding> {
         Severity::Warning,
         format!("Fonsos can't use saved keys on this computer, {cause}"),
         reason.into_iter().collect(),
+        causes::make(definition),
     );
     if command.is_some() {
         closed = with_step(closed, SAVED_KEYS_STEP);
@@ -86,6 +90,7 @@ fn saved_keys_closed(memory: ProgramMemory) -> Vec<Finding> {
             Severity::Warning,
             format!("Run this: `{command}`"),
             Vec::new(),
+            causes::make(definition),
         )
     }));
     found
@@ -123,6 +128,7 @@ fn landlock_unavailable_finding() -> Finding {
         Severity::Warning,
         "Workers can't run commands on this computer. AFT's sandbox needs Linux 5.13 or newer with Landlock switched on.",
         reason.into_iter().collect(),
+        causes::make(causes::LANDLOCK_UNAVAILABLE),
     )
 }
 
@@ -194,11 +200,18 @@ fn describe(problem: Problem, system: System, socket_list: bool) -> Vec<Finding>
         .collect::<Vec<_>>()
         .join(" ");
     let reason = Evidence::new("reason", EvidenceValue::Code(code.to_owned()));
+    let definition = match (problem, system.restricted_ubuntu) {
+        (Problem::Missing | Problem::Blocked, true) => causes::BUBBLEWRAP_NEEDS_UBUNTU_SETUP,
+        (Problem::Missing, false) => causes::BUBBLEWRAP_MISSING,
+        (Problem::Blocked, false) => causes::BUBBLEWRAP_BLOCKED,
+        (Problem::TooOld, _) => causes::BUBBLEWRAP_NEEDS_UPDATE,
+    };
     let mut weaker = super::finding(
         "sandbox.weaker",
         Severity::Warning,
         summary,
         reason.into_iter().collect(),
+        causes::make(definition),
     );
     if command.is_some_and(|command| {
         ["sudo apt ", "sudo dnf ", "sudo sh "]
@@ -214,6 +227,11 @@ fn describe(problem: Problem, system: System, socket_list: bool) -> Vec<Finding>
             Severity::Warning,
             if socket_list { LISTED } else { OPEN },
             Vec::new(),
+            causes::make(if socket_list {
+                causes::SANDBOX_SOCKETS_RESTRICTED
+            } else {
+                causes::SANDBOX_SOCKETS_OPEN
+            }),
         ),
     ];
     if problem == Problem::TooOld {
@@ -226,15 +244,22 @@ fn describe(problem: Problem, system: System, socket_list: bool) -> Vec<Finding>
                 Severity::Warning,
                 "A later main version of this Linux system should bring a newer one. Until then, you can use CortexKit as it is.",
                 Vec::new(),
+                causes::make(definition),
             ),
         );
     }
     if let Some(command) = command {
+        let command_definition = match command {
+            "sudo apt install bubblewrap" => causes::BUBBLEWRAP_INSTALL_APT,
+            "sudo dnf install bubblewrap" => causes::BUBBLEWRAP_INSTALL_DNF,
+            _ => definition,
+        };
         findings.push(super::finding(
             "sandbox.weaker_command",
             Severity::Warning,
             format!("Run this: `{command}`"),
             Vec::new(),
+            causes::make(command_definition),
         ));
     }
     findings

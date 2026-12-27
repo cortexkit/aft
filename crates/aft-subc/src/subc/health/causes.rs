@@ -10,7 +10,14 @@ pub fn cause_list() -> CauseList {
 }
 
 pub fn low_disk_space(free: u64) -> Cause {
-    make(LOW_DISK_SPACE).with_value("free", Value::size(free))
+    make(LOW_DISK_SPACE).with_value(
+        "free",
+        Value::size(free.min(cortexkit_causes::MAX_SAFE_INTEGER)),
+    )
+}
+
+pub fn index_from_newer_version() -> Cause {
+    make(INDEX_NEEDS_UPDATE)
 }
 
 pub(crate) fn make(definition: Definition) -> Cause {
