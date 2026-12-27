@@ -35,6 +35,12 @@ impl Checkout {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Keep a build at normal priority while a call waits for its publication.
+    #[doc(hidden)]
+    pub fn demand_index_build(&self) -> impl Drop + '_ {
+        self.resolver_waiters.enter()
+    }
+
     /// Capture the generation before checking readiness, then wait with no
     /// checkout or writer lock held. A publication between the check and this
     /// wait changes the generation, so its wake cannot be lost.

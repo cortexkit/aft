@@ -140,6 +140,7 @@ pub(super) fn wait_for_first_text_index(ctx: &AppContext) -> ReadinessWait {
     };
     #[cfg(test)]
     test_signals::pause_before_wait();
+    let _waiting = checkout.checkout().demand_index_build();
     let deadline = Instant::now() + FIRST_TEXT_INDEX_WAIT;
     let deadline =
         crate::bounded_io::current().map_or(deadline, |budget| deadline.min(budget.deadline));

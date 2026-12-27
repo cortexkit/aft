@@ -5002,11 +5002,7 @@ impl AppContext {
                 self.forget_status_bar_counts();
             }
             *guard = Arc::clone(&next);
-            // This policy is process-wide and user-only. Constructors must not
-            // reset it when another root starts with a default config. Before
-            // the first configure publishes, syncs use the plain fsync default.
-            aft_store::sync::set_macos_full_sync(next.durability.macos_full_sync);
-            crate::memory::profile::publish(next.memory);
+            crate::config_live::publish_process_settings(&next);
             (next, changed)
         };
         if replace_pin {

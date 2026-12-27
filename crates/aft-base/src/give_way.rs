@@ -1,12 +1,100 @@
-//! Lower CPU priority for the commands agents run, so the person's own apps
-//! get the processor first when the computer is busy.
+//! Lower CPU priority for agent commands and background indexing, so the
+//! person's own apps get the processor first when the computer is busy.
 //!
 //! The priority is lowered before the command's first instruction, and every
-//! process the command starts inherits it. AFT keeps its own priority, no
-//! helper process is started, and a system that refuses the lower priority
-//! runs the command anyway.
+//! process the command starts inherits it. Indexing lowers only its own
+//! workers. A system that refuses the lower priority runs the work anyway.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static INDEXING: AtomicBool = AtomicBool::new(false);
+
+/// Apply the user's live setting to the next indexing work in this process.
+pub fn set_indexing_requested(enabled: bool) {
+    INDEXING.store(enabled, Ordering::Relaxed);
+}
+
+/// Sample the setting before choosing workers for background indexing.
+pub fn indexing_requested() -> bool {
+    INDEXING.load(Ordering::Relaxed)
+}
+
+/// Lower a background indexing worker. On Linux an unprivileged worker cannot
+/// undo this, and new threads inherit its nice value. Call only on workers
+/// dedicated to lowered work, not from threads that also run queries.
+pub fn lower_indexing_thread() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: this changes only the calling worker's QoS class.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+    #[cfg(target_os = "linux")]
+    lower_caller();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: the pseudo-handle refers to the current thread and is always valid here.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod indexing_tests {
+    use super::*;
+
+    #[test]
+    fn indexing_priority_tracks_live_setting_on_fresh_threads() {
+        assert!(!indexing_requested(), "indexing defaults to normal");
+        let run = || {
+            std::thread::spawn(|| {
+                if indexing_requested() {
+                    lower_indexing_thread();
+                }
+                priority()
+            })
+            .join()
+            .unwrap()
+        };
+        let normal = run();
+        set_indexing_requested(true);
+        let lowered = run();
+        set_indexing_requested(false);
+        #[cfg(target_os = "linux")]
+        assert_eq!(lowered, NICE);
+        #[cfg(target_os = "macos")]
+        assert_eq!(lowered, libc::qos_class_t::QOS_CLASS_UTILITY as i32);
+        assert_ne!(lowered, normal);
+        assert_eq!(run(), normal);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn priority() -> i32 {
+        // SAFETY: zero selects the calling thread.
+        unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn priority() -> i32 {
+        extern "C" {
+            fn pthread_get_qos_class_np(
+                thread: libc::pthread_t,
+                class: *mut libc::c_uint,
+                relative_priority: *mut libc::c_int,
+            ) -> libc::c_int;
+        }
+        let mut class = 0;
+        let mut relative = 0;
+        // SAFETY: the calling thread is live and both output pointers are writable.
+        assert_eq!(
+            unsafe { pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut relative) },
+            0
+        );
+        class as i32
+    }
+}
 
 /// Marks the environment prepared for a command that keeps the normal
 /// priority. Private to AFT and removed before any child starts.

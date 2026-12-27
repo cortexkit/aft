@@ -640,13 +640,14 @@
           "minimum": 0
         },
         "priority": {
-          "description": "Choose Give way to your apps if builds, tests and other commands of your Fonsos slow your own apps down. Those then stay quick, but large builds take longer, on a Mac several times as long.",
+          "description": "Choose Give way to your apps if builds, tests and other commands of your Fonsos, or the indexing of a new project, slow your own apps down. Those then stay quick, but large builds and the first index take longer, on a Mac several times as long.",
           "type": "string",
           "enum": [
             "low",
             "normal"
           ],
-          "default": "normal"
+          "default": "normal",
+          "title": "Priority of commands and indexing"
         },
         "linux_scope": {
           "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",
@@ -1637,13 +1638,14 @@
                 "minimum": 0
               },
               "priority": {
-                "description": "Choose Give way to your apps if builds, tests and other commands of your Fonsos slow your own apps down. Those then stay quick, but large builds take longer, on a Mac several times as long.",
+                "description": "Choose Give way to your apps if builds, tests and other commands of your Fonsos, or the indexing of a new project, slow your own apps down. Those then stay quick, but large builds and the first index take longer, on a Mac several times as long.",
                 "type": "string",
                 "enum": [
                   "low",
                   "normal"
                 ],
-                "default": "normal"
+                "default": "normal",
+                "title": "Priority of commands and indexing"
               },
               "linux_scope": {
                 "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",

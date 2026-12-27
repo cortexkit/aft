@@ -50,6 +50,7 @@ pub fn editor_schema() -> Value {
     let bash = fields.get_mut("bash").expect("bash schema");
     bash["title"] = json!("Shell commands");
     bash["properties"]["project_filters"]["title"] = json!("Project output filters");
+    bash["properties"]["priority"]["title"] = json!("Priority of commands and indexing");
     let defaults = crate::config::BashConfig::default();
     for (key, default) in [
         ("project_filters", json!(defaults.project_filters)),
