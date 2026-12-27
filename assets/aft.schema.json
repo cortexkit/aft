@@ -646,7 +646,8 @@
             "low",
             "normal"
           ],
-          "default": "normal"
+          "default": "normal",
+          "title": "Priority of commands and indexing"
         },
         "linux_scope": {
           "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",
@@ -1643,7 +1644,8 @@
                   "low",
                   "normal"
                 ],
-                "default": "normal"
+                "default": "normal",
+                "title": "Priority of commands and indexing"
               },
               "linux_scope": {
                 "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",
