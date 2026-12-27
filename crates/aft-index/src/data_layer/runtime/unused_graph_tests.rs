@@ -106,6 +106,36 @@ fn binds_leave_a_worker_roots_graph_alone_until_it_is_used() {
 }
 
 #[test]
+fn a_reader_that_waits_during_a_comparison_gets_what_it_found() {
+    let restarted = Restarted::new();
+    let handle = restarted.open(false);
+    assert!(matches!(
+        handle.fresh_view(Duration::from_secs(60)),
+        Fresh::Ready(_)
+    ));
+    wait_until(|| !handle.work.running());
+
+    // A comparison runs and nothing is pending, so the read has nothing to
+    // ask for yet.
+    handle.work.rescanning.store(true, Ordering::Release);
+    handle.checkout().begin_rescan();
+    let checks = handle.work.fresh_view_checks.load(Ordering::SeqCst);
+    let reader = Arc::clone(&handle);
+    let read = std::thread::spawn(move || reader.fresh_view(Duration::from_secs(60)));
+    wait_until(|| handle.work.fresh_view_checks.load(Ordering::SeqCst) > checks);
+    assert_eq!(refreshes(&handle), 1);
+
+    let found = restarted.change("found_while_waiting");
+    record(&handle.work, &restarted.root, &[found]);
+    handle.checkout().end_rescan();
+    handle.work.rescanning.store(false, Ordering::Release);
+    let Fresh::Ready(view) = read.join().unwrap() else {
+        panic!("the read was left waiting");
+    };
+    assert!(view.callgraph_has_file("src/found_while_waiting.rs"));
+}
+
+#[test]
 fn a_session_that_joins_workers_gets_the_refresh_their_bind_left_out() {
     let handle = Restarted::new().open(false);
     wait_until(|| !handle.work.running());
