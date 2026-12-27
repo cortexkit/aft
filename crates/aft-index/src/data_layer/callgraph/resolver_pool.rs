@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use aft_base::give_way::lower_indexing_thread;
 
@@ -100,9 +100,13 @@ pub(crate) struct BuildPool {
 }
 
 struct Lift {
-    requested: usize,
     waiters: Arc<Waiters>,
-    pool: OnceLock<Option<rayon::ThreadPool>>,
+    /// Made with the build: Linux workers inherit the nice value of the thread
+    /// that starts them, and later only lowered ones could. Without it the
+    /// build only stays slower.
+    pool: Option<rayon::ThreadPool>,
+    #[cfg(test)]
+    noted: std::sync::Once,
 }
 
 impl BuildPool {
@@ -112,15 +116,11 @@ impl BuildPool {
     ) -> Result<Self, ManifestJoinError> {
         let priority = waiters.pool_priority();
         let first = pool(requested, priority)?;
-        let lift = (priority == Priority::Background).then(|| {
-            // Linux workers inherit the creator's nice value. Start the
-            // awaited pool here while the coordinator is still normal.
-            let pool = OnceLock::from(pool(requested, Priority::Awaited).ok());
-            Lift {
-                requested,
-                waiters: Arc::clone(waiters),
-                pool,
-            }
+        let lift = (priority == Priority::Background).then(|| Lift {
+            waiters: Arc::clone(waiters),
+            pool: pool(requested, Priority::Awaited).ok(),
+            #[cfg(test)]
+            noted: std::sync::Once::new(),
         });
         Ok(Self { first, lift })
     }
@@ -145,14 +145,11 @@ impl BuildPool {
             .as_ref()
             .filter(|lift| lift.waiters.any())
             .and_then(|lift| {
-                lift.pool
-                    .get_or_init(|| {
-                        #[cfg(test)]
-                        lift.waiters.pool_priority();
-                        // Without it the build only stays slower.
-                        pool(lift.requested, Priority::Awaited).ok()
-                    })
-                    .as_ref()
+                #[cfg(test)]
+                lift.noted.call_once(|| {
+                    lift.waiters.pool_priority();
+                });
+                lift.pool.as_ref()
             });
         match lifted {
             Some(pool) => crate::alloc_trace::install(pool, batch),
