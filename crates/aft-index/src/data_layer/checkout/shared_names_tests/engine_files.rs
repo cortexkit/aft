@@ -123,12 +123,22 @@ fn a_checkouts_row_leaves_out_the_shared_files_of_its_engine() {
     );
     checkout.record_paths(&[b"src/s0.rs".to_vec()]).unwrap();
     checkout.refresh_callgraph().unwrap();
-    let bytes = |mut seen: Seen| match checkout.memory(&mut seen).engine {
-        EngineMemory::Running { bytes, .. } => bytes,
-        other => panic!("{other:?}"),
+    // The census doesn't wait for an engine that another thread holds for a
+    // moment; it says Busy.
+    let bytes = |seen: fn() -> Seen| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            match checkout.memory(&mut seen()).engine {
+                EngineMemory::Running { bytes, .. } => return bytes,
+                EngineMemory::Busy if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     };
-    let reached = bytes(Seen::new());
-    let row = bytes(Seen::new().leaving_out_process_shared());
+    let reached = bytes(Seen::new);
+    let row = bytes(|| Seen::new().leaving_out_process_shared());
     let shared = crate::data_layer::owner_memory::callgraph_files_memory();
     assert!(row < reached, "{row} of {reached} bytes");
     assert!(shared.counts["method_call_inputs"] >= 39, "{shared:?}");
