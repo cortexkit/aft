@@ -630,7 +630,7 @@ pub(super) async fn answer_describes(
     stream: &mut tokio::net::TcpStream,
     inbox: &mut Inbox,
     live: &[&subc_protocol::scope::ScopeStamp],
-) {
+) -> bool {
     inbox.collect_for(stream, Duration::from_millis(50)).await;
     let (describes, rest): (Vec<Frame>, Vec<Frame>) = std::mem::take(&mut inbox.frames)
         .into_iter()
@@ -640,6 +640,7 @@ pub(super) async fn answer_describes(
                 && body(frame)["op"] == "scope.describe"
         });
     inbox.frames = rest;
+    let asked = !describes.is_empty();
     for request in describes {
         let described = body(&request)["ref"]
             .as_str()
@@ -675,6 +676,7 @@ pub(super) async fn answer_describes(
         )
         .await;
     }
+    asked
 }
 
 /// The terminal frame answering `corr` on `channel`, answering every
