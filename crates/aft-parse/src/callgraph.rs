@@ -50,25 +50,25 @@ const RUST_DECLARED_MODULE_MEMO_MAX_ENTRIES: usize = 8_192;
 const RUST_DECLARED_MODULE_MEMO_MAX_RETAINED_BYTES: usize = 2 * 1024 * 1024;
 const MEMO_ENTRY_OVERHEAD_BYTES: usize = 128;
 
-type ModuleResolutionKey = (PathBuf, String);
+type ModuleResolutionKey = (PathBuf, String, bool);
 
 trait ModuleKeyParts {
-    fn parts(&self) -> (&Path, &str);
+    fn parts(&self) -> (&Path, &str, bool);
 }
 
 impl ModuleKeyParts for ModuleResolutionKey {
-    fn parts(&self) -> (&Path, &str) {
-        (&self.0, &self.1)
+    fn parts(&self) -> (&Path, &str, bool) {
+        (&self.0, &self.1, self.2)
     }
 }
 
-impl ModuleKeyParts for (&Path, &str) {
-    fn parts(&self) -> (&Path, &str) {
+impl ModuleKeyParts for (&Path, &str, bool) {
+    fn parts(&self) -> (&Path, &str, bool) {
         *self
     }
 }
 
-// Owned and borrowed compound keys must hash the same path/string pair. The
+// Owned and borrowed compound keys must hash the same path, specifier and mode. The
 // borrowed trait object lets HashMap probe without constructing either owner.
 impl std::hash::Hash for dyn ModuleKeyParts + '_ {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -95,10 +95,10 @@ thread_local! {
     pub static OWNED_MODULE_KEY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn owned_module_key(from_dir: &Path, module_path: &str) -> ModuleResolutionKey {
+fn owned_module_key(from_dir: &Path, module_path: &str, ts_suffixes: bool) -> ModuleResolutionKey {
     #[cfg(any(test, feature = "test-support"))]
     OWNED_MODULE_KEY_COUNT.with(|count| count.set(count.get() + 1));
-    (from_dir.to_path_buf(), module_path.to_string())
+    (from_dir.to_path_buf(), module_path.to_string(), ts_suffixes)
 }
 type WorkspacePackageKey = (PathBuf, String);
 type RustDeclaredModuleMap = HashMap<String, Option<String>>;
@@ -292,33 +292,45 @@ impl ModuleResolutionMemo {
             module_path: &str,
             facts: &FactPaths<'_>,
         ) -> Option<PathBuf> {
-            if self.enabled {
-                let borrowed = (from_dir, module_path);
-                if let Some(cached) = self
-                    .module_paths
-                    .borrow()
-                    .get(&borrowed as &dyn ModuleKeyParts)
-                {
-                    facts.facts.memo_replay(from_dir, "module", module_path);
-                    return cached.clone();
-                }
-            }
-
-            let key = owned_module_key(from_dir, module_path);
-            self.note_module_computation(&key);
-            facts.facts.memo_start(from_dir, "module", module_path);
-            let resolved = resolve_module_path_uncached(from_dir, module_path, Some(self), facts);
-            facts.facts.memo_finish(from_dir, "module", module_path);
-            if self.enabled {
-                let retained_weight = module_resolution_entry_weight(&key, resolved.as_deref());
-                self.module_paths
-                    .borrow_mut()
-                    .insert(key, resolved.clone(), retained_weight);
-            }
-            resolved
+            self.resolve_module_path_in_mode(from_dir, module_path, false, facts)
         }
     }
 
+    fn resolve_module_path_in_mode(
+        &self,
+        from_dir: &Path,
+        module_path: &str,
+        ts_suffixes: bool,
+        facts: &FactPaths<'_>,
+    ) -> Option<PathBuf> {
+        let memo_kind = if ts_suffixes { "module-ts" } else { "module" };
+        if self.enabled {
+            let borrowed = (from_dir, module_path, ts_suffixes);
+            if let Some(cached) = self
+                .module_paths
+                .borrow()
+                .get(&borrowed as &dyn ModuleKeyParts)
+            {
+                facts.facts.memo_replay(from_dir, memo_kind, module_path);
+                return cached.clone();
+            }
+        }
+
+        let key = owned_module_key(from_dir, module_path, ts_suffixes);
+        self.note_module_computation(&key);
+        facts.facts.memo_start(from_dir, memo_kind, module_path);
+        let resolved =
+            resolve_module_path_uncached(from_dir, module_path, Some(self), ts_suffixes, facts);
+        facts.facts.memo_finish(from_dir, memo_kind, module_path);
+        if self.enabled {
+            let retained_weight =
+                module_resolution_entry_weight(&key.0, &key.1, resolved.as_deref());
+            self.module_paths
+                .borrow_mut()
+                .insert(key, resolved.clone(), retained_weight);
+        }
+        resolved
+    }
     fn json_value(&self, path: &Path, facts: &FactPaths<'_>) -> Option<Arc<Value>> {
         if self.enabled {
             if let Some(cached) = self.json_values.borrow().get(path) {
@@ -393,7 +405,7 @@ impl ModuleResolutionMemo {
         if !self.enabled {
             return;
         }
-        let retained_weight = module_resolution_entry_weight(&key, resolved.as_deref());
+        let retained_weight = module_resolution_entry_weight(&key.0, &key.1, resolved.as_deref());
         self.workspace_packages
             .borrow_mut()
             .insert(key, resolved, retained_weight);
@@ -442,10 +454,14 @@ impl ModuleResolutionMemo {
     fn note_rust_declaration_parse(&self, _caller_file: &str) {}
 }
 
-fn module_resolution_entry_weight(key: &(PathBuf, String), resolved: Option<&Path>) -> usize {
+fn module_resolution_entry_weight(
+    from_dir: &Path,
+    specifier: &str,
+    resolved: Option<&Path>,
+) -> usize {
     MEMO_ENTRY_OVERHEAD_BYTES
-        + path_retained_weight(&key.0)
-        + key.1.len()
+        + path_retained_weight(from_dir)
+        + specifier.len()
         + resolved.map(path_retained_weight).unwrap_or_default()
 }
 
@@ -2135,50 +2151,51 @@ pub fn resolve_module_path(from_dir: &Path, module_path: &str) -> Option<PathBuf
         root: &disk.project_root,
         facts: &disk,
     };
-    resolve_module_path_uncached(from_dir, module_path, None, facts)
+    resolve_module_path_uncached(from_dir, module_path, None, false, facts)
 }
 
-pub fn resolve_module_path_with_memo(
-    from_dir: &Path,
+pub(crate) fn resolve_module_path_with_memo(
+    caller_file: &Path,
     module_path: &str,
     memo: &ModuleResolutionMemo,
     facts: &FactPaths<'_>,
 ) -> Option<PathBuf> {
-    memo.resolve_module_path(from_dir, module_path, facts)
+    let from_dir = caller_file.parent()?;
+    if uses_typescript_suffixes(caller_file, Path::new(module_path)) {
+        memo.resolve_module_path_in_mode(from_dir, module_path, true, facts)
+    } else {
+        memo.resolve_module_path(from_dir, module_path, facts)
+    }
 }
 
 fn resolve_module_path_uncached(
     from_dir: &Path,
     module_path: &str,
     memo: Option<&ModuleResolutionMemo>,
+    ts_suffixes: bool,
     facts: &FactPaths<'_>,
 ) -> Option<PathBuf> {
     if module_path.starts_with('.') {
-        return resolve_relative_module_path(from_dir, module_path, facts);
+        return resolve_file_like_path(&from_dir.join(module_path), ts_suffixes, facts);
     }
 
     if module_path.starts_with('/') {
         return None;
     }
 
-    if let Some(path) = resolve_tsconfig_path(from_dir, module_path, memo, facts) {
+    if let Some(path) = resolve_tsconfig_path(from_dir, module_path, memo, ts_suffixes, facts) {
         return Some(path);
     }
 
-    resolve_workspace_module_path(from_dir, module_path, memo, facts)
+    resolve_workspace_module_path(from_dir, module_path, memo, ts_suffixes, facts)
 }
 
-fn resolve_relative_module_path(
-    from_dir: &Path,
-    module_path: &str,
+fn resolve_file_like_path(
+    base: &Path,
+    ts_suffixes: bool,
     facts: &FactPaths<'_>,
 ) -> Option<PathBuf> {
-    let base = from_dir.join(module_path);
-    resolve_file_like_path(&base, facts)
-}
-
-fn resolve_file_like_path(base: &Path, facts: &FactPaths<'_>) -> Option<PathBuf> {
-    file_like_candidates(base)
+    file_like_candidates(base, ts_suffixes)
         .find(|candidate| facts.is_file(candidate))
         .map(|candidate| facts.canonical(&candidate).unwrap_or(candidate))
         .or_else(|| {
@@ -2189,42 +2206,73 @@ fn resolve_file_like_path(base: &Path, facts: &FactPaths<'_>) -> Option<PathBuf>
         })
 }
 
-fn file_like_candidates(base: &Path) -> impl Iterator<Item = PathBuf> + '_ {
-    let runtime_extension = matches!(
-        base.extension().and_then(|extension| extension.to_str()),
-        Some("js" | "jsx" | "mjs" | "cjs")
-    );
-    let appended = JS_TS_EXTENSIONS.iter().map(move |extension| {
-        let mut path = base.as_os_str().to_os_string();
-        path.push(".");
-        path.push(extension);
-        PathBuf::from(path)
-    });
+fn typescript_replacements(path: &Path) -> &'static [&'static str] {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("js") => &["ts", "tsx", "d.ts", "js"],
+        Some("jsx") => &["tsx", "ts", "d.ts", "jsx", "js"],
+        Some("mjs") => &["mts", "d.mts", "mjs"],
+        Some("cjs") => &["cts", "d.cts", "cjs"],
+        _ => &[],
+    }
+}
+
+fn uses_typescript_suffixes(caller_file: &Path, specifier: &Path) -> bool {
+    matches!(
+        caller_file
+            .extension()
+            .and_then(|extension| extension.to_str()),
+        Some("ts" | "tsx" | "mts" | "cts")
+    ) && !typescript_replacements(specifier).is_empty()
+}
+
+fn file_like_candidates(base: &Path, ts_suffixes: bool) -> impl Iterator<Item = PathBuf> + '_ {
+    let substitutions = typescript_replacements(base);
+    let legacy_order = !ts_suffixes || substitutions.is_empty();
+    let appended = JS_TS_EXTENSIONS
+        .iter()
+        .filter(move |_| legacy_order)
+        .map(move |extension| {
+            let mut path = base.as_os_str().to_os_string();
+            path.push(".");
+            path.push(extension);
+            PathBuf::from(path)
+        });
     // A dot in a stem is literal (`user.service`), but a written JavaScript
     // extension can name its source file (`user.service.js` -> `user.service.ts`).
-    let replaced = JS_TS_EXTENSIONS
+    let replacements = if legacy_order && !substitutions.is_empty() {
+        JS_TS_EXTENSIONS
+    } else {
+        substitutions
+    };
+    let replaced = replacements
         .iter()
-        .filter(move |_| runtime_extension)
         .map(move |extension| base.with_extension(extension));
-    std::iter::once(base.to_path_buf())
+    legacy_order
+        .then(|| base.to_path_buf())
+        .into_iter()
         .chain(appended)
         .chain(replaced)
 }
 
 /// Include nonexistent candidate paths so adding a target updates existing importers.
-pub(crate) fn relative_module_candidates(base: &Path) -> impl Iterator<Item = PathBuf> + '_ {
-    file_like_candidates(base).chain(JS_TS_INDEX_FILES.iter().map(move |name| base.join(name)))
+pub(crate) fn relative_module_candidates<'a>(
+    base: &'a Path,
+    caller_file: &Path,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    file_like_candidates(base, uses_typescript_suffixes(caller_file, base))
+        .chain(JS_TS_INDEX_FILES.iter().map(move |name| base.join(name)))
 }
 
 fn resolve_workspace_module_path(
     from_dir: &Path,
     module_path: &str,
     memo: Option<&ModuleResolutionMemo>,
+    ts_suffixes: bool,
     facts: &FactPaths<'_>,
 ) -> Option<PathBuf> {
     let (package_name, subpath) = split_package_import(module_path)?;
     let package_root = find_package_root_for_import(from_dir, &package_name, memo, facts)?;
-    resolve_package_entry(&package_root, &subpath, memo, facts)
+    resolve_package_entry(&package_root, &subpath, memo, ts_suffixes, facts)
 }
 
 fn rust_use_entries(imp: &imports::ImportStatement) -> Vec<RustUseEntry> {
@@ -2614,6 +2662,7 @@ fn resolve_tsconfig_path(
     from_dir: &Path,
     module_path: &str,
     memo: Option<&ModuleResolutionMemo>,
+    ts_suffixes: bool,
     facts: &FactPaths<'_>,
 ) -> Option<PathBuf> {
     let tsconfig_dir = find_tsconfig_dir(from_dir, facts)?;
@@ -2643,7 +2692,9 @@ fn resolve_tsconfig_path(
                 target.to_string()
             };
             let target = aft_base::network_share::join_from_file(&base_dir, target);
-            if let Some(path) = target.and_then(|path| resolve_file_like_path(&path, facts)) {
+            if let Some(path) =
+                target.and_then(|path| resolve_file_like_path(&path, ts_suffixes, facts))
+            {
                 return Some(path);
             }
         }
@@ -3181,6 +3232,7 @@ fn resolve_package_entry(
     package_root: &Path,
     subpath: &Option<String>,
     memo: Option<&ModuleResolutionMemo>,
+    ts_suffixes: bool,
     facts: &FactPaths<'_>,
 ) -> Option<PathBuf> {
     let package_json =
@@ -3189,7 +3241,7 @@ fn resolve_package_entry(
     facts.config_field(package_root, "package.json", "exports");
     if let Some(exports) = package_json.get("exports") {
         if let Some(target) = export_target_for_subpath(exports, subpath.as_deref()) {
-            if let Some(path) = resolve_package_target(package_root, &target, facts) {
+            if let Some(path) = resolve_package_target(package_root, &target, ts_suffixes, facts) {
                 return Some(path);
             }
         }
@@ -3199,14 +3251,15 @@ fn resolve_package_entry(
         for field in ["module", "main"] {
             facts.config_field(package_root, "package.json", field);
             if let Some(target) = package_json.get(field).and_then(Value::as_str) {
-                if let Some(path) = resolve_package_target(package_root, target, facts) {
+                if let Some(path) = resolve_package_target(package_root, target, ts_suffixes, facts)
+                {
                     return Some(path);
                 }
             }
         }
     }
 
-    resolve_package_fallback(package_root, subpath.as_deref(), facts)
+    resolve_package_fallback(package_root, subpath.as_deref(), ts_suffixes, facts)
 }
 
 fn export_target_for_subpath(exports: &Value, subpath: Option<&str>) -> Option<String> {
@@ -3266,32 +3319,38 @@ fn export_condition_target(value: &Value) -> Option<String> {
 fn resolve_package_target(
     package_root: &Path,
     target: &str,
+    ts_suffixes: bool,
     facts: &FactPaths<'_>,
 ) -> Option<PathBuf> {
     let target = target.strip_prefix("./").unwrap_or(target);
     // Prefer source over compiled bundle when both exist: the callgraph
     // walks source files and cannot extract symbols from a built JS bundle.
     if let Some(src_relative) = target.strip_prefix("dist/") {
-        if let Some(path) =
-            resolve_file_like_path(&package_root.join("src").join(src_relative), facts)
-        {
+        if let Some(path) = resolve_file_like_path(
+            &package_root.join("src").join(src_relative),
+            ts_suffixes,
+            facts,
+        ) {
             return Some(path);
         }
     }
 
-    resolve_file_like_path(&package_root.join(target), facts)
+    resolve_file_like_path(&package_root.join(target), ts_suffixes, facts)
 }
 
 fn resolve_package_fallback(
     package_root: &Path,
     subpath: Option<&str>,
+    ts_suffixes: bool,
     facts: &FactPaths<'_>,
 ) -> Option<PathBuf> {
     match subpath {
-        Some(subpath) => resolve_file_like_path(&package_root.join(subpath), facts)
-            .or_else(|| resolve_file_like_path(&package_root.join("src").join(subpath), facts)),
-        None => resolve_file_like_path(&package_root.join("src").join("index"), facts)
-            .or_else(|| resolve_file_like_path(&package_root.join("index"), facts)),
+        Some(subpath) => resolve_file_like_path(&package_root.join(subpath), ts_suffixes, facts)
+            .or_else(|| {
+                resolve_file_like_path(&package_root.join("src").join(subpath), ts_suffixes, facts)
+            }),
+        None => resolve_file_like_path(&package_root.join("src").join("index"), ts_suffixes, facts)
+            .or_else(|| resolve_file_like_path(&package_root.join("index"), ts_suffixes, facts)),
     }
 }
 

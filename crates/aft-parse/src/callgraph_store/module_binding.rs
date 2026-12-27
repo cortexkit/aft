@@ -64,3 +64,67 @@ impl ModuleBinding {
 pub(super) fn resolver_selects_target(lang: LangId) -> bool {
     matches!(lang, LangId::TypeScript | LangId::Tsx | LangId::JavaScript)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::callgraph_store::disk_facts::DiskFacts;
+
+    #[test]
+    fn written_runtime_suffix_binds_by_importer_language() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for file in [
+            "user.service.js",
+            "user.service.ts",
+            "user.service.tsx",
+            "user.service.d.ts",
+            "declaration.js",
+            "declaration.d.ts",
+            "esm.mjs",
+            "esm.mts",
+            "esm.ts",
+            "common.cjs",
+            "common.cts",
+            "common.ts",
+            "view.jsx",
+            "view.tsx",
+            "view.ts",
+            "only-runtime.js",
+        ] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let disk = DiskFacts::new(&root);
+        let facts = FactPaths {
+            root: &root,
+            facts: &disk,
+        };
+        for (request, expected) in [
+            ("./user.service.js", "user.service.ts"),
+            ("./declaration.js", "declaration.d.ts"),
+            ("./esm.mjs", "esm.mts"),
+            ("./common.cjs", "common.cts"),
+            ("./view.jsx", "view.tsx"),
+            ("./only-runtime.js", "only-runtime.js"),
+        ] {
+            let ts = ModuleBinding::resolve(&root, "entry.ts", LangId::TypeScript, request, &facts);
+            assert_eq!(ts.target.as_deref(), Some(expected), "{request}");
+            let js = ModuleBinding::resolve(&root, "entry.js", LangId::JavaScript, request, &facts);
+            assert_eq!(
+                js.target.as_deref(),
+                request.strip_prefix("./"),
+                "{request}"
+            );
+        }
+        let ts = ModuleBinding::resolve(
+            &root,
+            "entry.ts",
+            LangId::TypeScript,
+            "./only-runtime.js",
+            &facts,
+        );
+        for missing in ["only-runtime.ts", "only-runtime.tsx", "only-runtime.d.ts"] {
+            assert!(ts.candidates.contains(missing), "{missing}");
+        }
+    }
+}

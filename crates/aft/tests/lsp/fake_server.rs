@@ -1889,6 +1889,12 @@ pub(crate) fn main() -> io::Result<()> {
                 }
                 "textDocument/rename" => {
                     let uri_key = request_document_uri_string(&params);
+                    if std::env::var_os("AFT_FAKE_LSP_RENAME_OPEN_DOCUMENT").is_some()
+                        && !open_documents.contains_key(&uri_key)
+                    {
+                        write_response(&mut writer, id, Value::Null)?;
+                        continue;
+                    }
                     let new_name = request_new_name(&params);
                     let edits = if new_name == "__force_failure__" {
                         vec![

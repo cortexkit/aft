@@ -2434,11 +2434,14 @@ fn is_identifier_reference(node: Node<'_>) -> bool {
     ) {
         return false;
     }
-    !["property", "attribute", "field"].iter().any(|field| {
-        parent
-            .child_by_field_name(field)
-            .is_some_and(|child| child.id() == node.id())
-    })
+    // Rust macro names, unlike their arguments, do not read value bindings.
+    !["property", "attribute", "field", "macro"]
+        .iter()
+        .any(|field| {
+            parent
+                .child_by_field_name(field)
+                .is_some_and(|child| child.id() == node.id())
+        })
 }
 
 fn conditional_flow_container(kind: &str) -> bool {

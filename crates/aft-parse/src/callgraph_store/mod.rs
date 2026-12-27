@@ -4319,8 +4319,8 @@ fn module_ref_target(
             .into_iter()
             .find(|candidate| is_indexed(candidate));
     }
-    let caller_dir = caller_path.parent()?;
-    let resolved = callgraph::resolve_module_path_with_memo(caller_dir, module_path, memo, facts)?;
+    let resolved =
+        callgraph::resolve_module_path_with_memo(&caller_path, module_path, memo, facts)?;
     let rel_path = relative_path(project_root, &resolved)?;
     is_indexed(&rel_path).then_some(rel_path)
 }
@@ -4427,7 +4427,7 @@ fn module_dependencies_with_memo(
     let mut deps = rust_module_dependencies(project_root, abs_path, module_path, memo, facts);
     let caller_dir = abs_path.parent().unwrap_or(project_root);
     if let Some(resolved) =
-        callgraph::resolve_module_path_with_memo(caller_dir, module_path, memo, facts)
+        callgraph::resolve_module_path_with_memo(abs_path, module_path, memo, facts)
             .and_then(|path| relative_path(project_root, &path))
     {
         deps.insert(resolved);
@@ -4435,7 +4435,7 @@ fn module_dependencies_with_memo(
     if module_path.starts_with('.') {
         let base = caller_dir.join(module_path);
         deps.extend(
-            callgraph::relative_module_candidates(&base)
+            callgraph::relative_module_candidates(&base, abs_path)
                 .filter_map(|candidate| relative_path(project_root, &candidate)),
         );
     }

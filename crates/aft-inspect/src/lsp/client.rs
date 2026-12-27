@@ -3003,7 +3003,7 @@ impl LspClient {
         self.writer.observed_order()
     }
 
-    fn start_request_value<P>(
+    pub(super) fn start_request_value<P>(
         &mut self,
         method: &'static str,
         params: P,

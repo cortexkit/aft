@@ -84,6 +84,8 @@ impl DocumentEntry {
 #[derive(Debug)]
 pub struct DocumentStore {
     entries: HashMap<PathBuf, DocumentEntry>,
+    alias_uris: HashMap<PathBuf, lsp_types::Uri>,
+    alias_paths: HashMap<lsp_types::Uri, PathBuf>,
     // Keep a fence for retired URIs until a publication identifies the reopened
     // lifetime or the server exits. Only documents the server opened add one.
     removed_uris: HashMap<PathBuf, ReopenFence>,
@@ -141,6 +143,8 @@ impl Default for DocumentStore {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            alias_uris: HashMap::new(),
+            alias_paths: HashMap::new(),
             removed_uris: HashMap::new(),
             entry_bytes: 0,
             reopen_version_floor: FIRST_VERSION,
@@ -151,6 +155,31 @@ impl Default for DocumentStore {
 impl DocumentStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn remember_alias(&mut self, canonical: &Path, uri: &lsp_types::Uri) {
+        if !self.alias_uris.contains_key(canonical) {
+            self.alias_uris.insert(canonical.to_path_buf(), uri.clone());
+            self.alias_paths
+                .insert(uri.clone(), canonical.to_path_buf());
+            self.entry_bytes = self
+                .entry_bytes
+                .saturating_add(Self::alias_bytes(canonical, uri));
+        }
+    }
+
+    pub(super) fn alias_uri(&self, canonical: &Path) -> Option<&lsp_types::Uri> {
+        self.alias_uris.get(canonical)
+    }
+
+    pub(super) fn canonical_for_alias(&self, uri: &lsp_types::Uri) -> Option<&Path> {
+        self.alias_paths.get(uri).map(PathBuf::as_path)
+    }
+
+    fn alias_bytes(path: &Path, uri: &lsp_types::Uri) -> u64 {
+        2 * (std::mem::size_of::<(PathBuf, lsp_types::Uri)>() as u64
+            + crate::memory::path_bytes(path)
+            + uri.as_str().len() as u64)
     }
 
     pub fn estimated_memory(&self) -> crate::memory::MemoryEstimate {
@@ -169,6 +198,9 @@ impl DocumentStore {
         });
         let bytes = self.removed_uris.keys().fold(bytes, |bytes, file| {
             bytes.saturating_add(Self::tombstone_bytes(file))
+        });
+        let bytes = self.alias_uris.iter().fold(bytes, |bytes, (path, uri)| {
+            bytes.saturating_add(Self::alias_bytes(path, uri))
         });
         crate::memory::MemoryEstimate::estimated(bytes)
             .count("documents", self.entries.len())
@@ -386,6 +418,12 @@ impl DocumentStore {
     /// Close a document and remove from tracking. Returns the last known
     /// version, or `None` if the document was not open.
     pub fn close(&mut self, path: &Path) -> Option<i32> {
+        if let Some(uri) = self.alias_uris.remove(path) {
+            self.alias_paths.remove(&uri);
+            self.entry_bytes = self
+                .entry_bytes
+                .saturating_sub(Self::alias_bytes(path, &uri));
+        }
         let (stored_path, entry) = self.entries.remove_entry(path)?;
         if let Some(fence) = self.removed_uris.get_mut(path) {
             *fence = ReopenFence::default();

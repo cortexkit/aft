@@ -78,12 +78,13 @@ impl LspManager {
         keys: &[ServerKey],
         file_cap: usize,
     ) {
-        let Ok(uri) = canonicalize_for_lsp(file).and_then(|path| uri_for_path(&path)) else {
+        let Ok(path) = canonicalize_for_lsp(file) else {
             return;
         };
         lease.reserve(
             keys.iter().filter_map(|key| {
                 let client = self.clients.get(key)?;
+                let uri = self.document_uri(key, &path).ok()?;
                 Some((client.instance, uri.as_str().to_owned()))
             }),
             file_cap,

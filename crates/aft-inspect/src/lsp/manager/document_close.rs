@@ -116,12 +116,13 @@ impl LspManager {
             .map(|reservation| std::mem::take(&mut reservation.removed_during_replay))
             .unwrap_or_default();
         for document in documents {
-            self.documents
-                .entry(key.clone())
-                .or_default()
-                .sync_at_version(document.path.clone(), document.version, &document.disk);
+            let store = self.documents.entry(key.clone()).or_default();
+            store.sync_at_version(document.path.clone(), document.version, &document.disk);
+            if let Some(alias) = &document.alias {
+                store.remember_alias(&document.path, alias);
+            }
             if !retired.contains(&document.path) {
-                if let Ok(uri) = uri_for_path(&document.path) {
+                if let Ok(uri) = self.document_uri(key, &document.path) {
                     if let Some(client) = self.clients.get_mut(key) {
                         client.record_startup_sync(&uri, document.opened, document.saved);
                     }
@@ -157,7 +158,6 @@ impl LspManager {
         server_keys: &[ServerKey],
         mode: DocumentClose,
     ) -> Result<(), LspError> {
-        let uri = uri_for_path(canonical_path)?;
         let mut first_error = None;
         let mut retired = Vec::new();
 
@@ -170,6 +170,7 @@ impl LspManager {
                 continue;
             }
 
+            let uri = self.document_uri(key, canonical_path)?;
             let mut close_order = None;
             if let Some(client) = self.clients.get_mut(key) {
                 let sent = client.send_notification_ordered::<DidCloseTextDocument>(

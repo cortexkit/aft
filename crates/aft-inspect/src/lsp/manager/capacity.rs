@@ -207,7 +207,7 @@ impl LspManager {
                         folders_epoch: installer.folders_epoch,
                         signal: Arc::new(StartSignal::new(def.teardown)),
                         notification_versions: HashMap::new(),
-                        pending_notifications: HashSet::new(),
+                        pending_notifications: HashMap::new(),
                         removed_during_replay: HashSet::new(),
                         replay_pid: None,
                         confined,
