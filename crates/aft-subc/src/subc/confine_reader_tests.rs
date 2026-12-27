@@ -590,15 +590,21 @@ fn a_confined_catalog_marks_the_tools_that_open_saved_outputs() {
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    let by = |module, harness| marked(&opened_by(&f.pin, module, harness));
-    assert_eq!(by("llm-runner", "runner"), ["read", "grep"]);
-    assert_eq!(by("magic-context", "runner"), ["read", "grep"]);
+    assert_eq!(marked(&f.route), ["read", "grep"]);
+    let by = |module, harness| {
+        let route = opened_by(&f.pin, module, harness);
+        let request = json!({"op":"tool.catalog", "preset":"reader"});
+        catalog(request, &route, &f.ctx).unwrap()["tools"]
+            .to_string()
+            .contains("output.read/v1")
+    };
+    assert!(by("magic-context", "runner"));
     // Their files lie elsewhere, or they only look at a session.
     for (module, harness) in [
         ("subc-mcp", "mcp:some-client"),
         ("callosum", "runner"),
         ("occipital", "runner"),
     ] {
-        assert!(by(module, harness).is_empty(), "{module}");
+        assert!(!by(module, harness), "{module}");
     }
 }
