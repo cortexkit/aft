@@ -12,6 +12,16 @@ fn open(root: &Path) -> DbMutex {
 }
 
 fn authority(db: &DbMutex, phase: &str, session: &str, seal: Option<Value>) {
+    authority_for_harness(db, phase, "pi", session, seal);
+}
+
+fn authority_for_harness(
+    db: &DbMutex,
+    phase: &str,
+    harness: &str,
+    session: &str,
+    seal: Option<Value>,
+) {
     let stamp = ScopeStamp::new(
         subc_protocol::Principal::Reserved {
             module_id: "prefrontal-core".into(),
@@ -23,7 +33,7 @@ fn authority(db: &DbMutex, phase: &str, session: &str, seal: Option<Value>) {
     let record = json!({
         "incarnation": session,
         "minting_run": "old-run",
-        "harness": "pi",
+        "harness": harness,
         "session_id": session,
         "task_id": TASK,
         "project_root": "/project",
@@ -36,8 +46,8 @@ fn authority(db: &DbMutex, phase: &str, session: &str, seal: Option<Value>) {
     let record = record.to_string();
     db.lock().unwrap().execute(
         "INSERT INTO gh_speech_authorities(incarnation, minting_run, harness, session_id, task_id, record_json, record_digest, phase)
-         VALUES (?1, 'old-run', 'pi', ?1, ?2, ?3, ?4, ?5)",
-        params![session, TASK, record, blake3::hash(record.as_bytes()).as_bytes().as_slice(), phase],
+         VALUES (?1, 'old-run', ?6, ?1, ?2, ?3, ?4, ?5)",
+        params![session, TASK, record, blake3::hash(record.as_bytes()).as_bytes().as_slice(), phase, harness],
     ).unwrap();
 }
 
@@ -139,6 +149,42 @@ fn missing_command_with_an_old_seal_and_no_bundle_is_revoked() {
     assert_retired(&db, "missing");
     assert_eq!(phase(&db, "recent").as_deref(), Some("candidate"));
     assert_eq!(phase(&db, "unsealed").as_deref(), Some("candidate"));
+}
+
+#[test]
+fn runner_and_its_opencode2_alias_keep_legacy_bundles_but_revoke_when_both_layouts_are_absent() {
+    for harness in ["runner", "opencode2"] {
+        let root = tempfile::tempdir().unwrap();
+        let db = open(root.path());
+        for session in ["abc", "no-bundle"] {
+            authority_for_harness(&db, "active", harness, session, Some(reused_pid(OLD)));
+        }
+        // The legacy runner layout for session `abc` uses its SHA-256 prefix.
+        let session = root.path().join("runner/bash-tasks/ba7816bf8f01cfea");
+        fs::create_dir_all(session.join(TASK)).unwrap();
+
+        batch(&db, root.path());
+
+        assert_eq!(phase(&db, "abc").as_deref(), Some("active"), "{harness}");
+        assert_retired(&db, "no-bundle");
+    }
+}
+
+#[test]
+fn missing_command_with_an_unrecognized_harness_is_kept() {
+    let root = tempfile::tempdir().unwrap();
+    let db = open(root.path());
+    authority_for_harness(
+        &db,
+        "active",
+        "unknown-harness",
+        "unknown",
+        Some(reused_pid(OLD)),
+    );
+
+    batch(&db, root.path());
+
+    assert_eq!(phase(&db, "unknown").as_deref(), Some("active"));
 }
 
 #[test]

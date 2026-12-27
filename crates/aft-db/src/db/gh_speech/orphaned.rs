@@ -1,5 +1,6 @@
 use std::{ffi::OsStr, fs, io, path::Path};
 
+use aft_base::harness::Harness;
 use aft_base::pinned_dir::PinnedDir;
 use aft_base::process_identity::{probe_process, ProcessLiveness};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -171,11 +172,12 @@ fn missing_command_is_gone(
     cutoff: i64,
 ) -> bool {
     // Call-scoped authorities and old task IDs don't have a known bundle path.
-    if aft_base::task_temp_reads::validate_task_id(&id.task).is_err()
-        || !matches!(id.harness.as_str(), "opencode" | "pi")
-    {
+    if aft_base::task_temp_reads::validate_task_id(&id.task).is_err() {
         return false;
     }
+    let Ok(harness) = id.harness.parse::<Harness>() else {
+        return false;
+    };
     let Ok(cutoff) = u64::try_from(cutoff) else {
         return false;
     };
@@ -206,10 +208,10 @@ fn missing_command_is_gone(
             .is_some_and(|identity| identity != seal.birth_identity),
         ProcessLiveness::Unknown => false,
     };
-    gone && bundles_absent(storage, id).unwrap_or(false)
+    gone && bundles_absent(storage, id, &harness).unwrap_or(false)
 }
 
-fn bundles_absent(storage: &Path, id: &Identity) -> io::Result<bool> {
+fn bundles_absent(storage: &Path, id: &Identity, harness: &Harness) -> io::Result<bool> {
     // Open the storage root first: a missing root is not the same as a missing
     // task. Check both the shared layout and the matching harness's old layout.
     let root = PinnedDir::open(storage)?;
@@ -218,7 +220,7 @@ fn bundles_absent(storage: &Path, id: &Identity) -> io::Result<bool> {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let flat = format!("{}.json", id.task);
-    let legacy = descend(&root, [id.harness.as_str()])?;
+    let legacy = descend(&root, [harness.storage_segment().as_str()])?;
     for parent in std::iter::once(&root).chain(legacy.as_ref()) {
         if descend(parent, ["bash-tasks-quarantine", &session_hash])?.is_some() {
             // Quarantine may have taken unreadable records out of the way.
