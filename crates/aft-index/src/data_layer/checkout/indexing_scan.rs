@@ -83,7 +83,7 @@ mod tests {
             pool: OnceLock::new(),
         };
         let normal = priority();
-        assert_ne!(normal, LOWERED);
+        // Not compared with LOWERED: a computer may run its tests at that value.
         let file = |sink: &dyn ContentSink| {
             let bytes = b"fn main() {}";
             sink.read(b"main.rs", ContentKey::of(bytes), ContentKind::Text, bytes);

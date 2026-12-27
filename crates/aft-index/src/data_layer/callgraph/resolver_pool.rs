@@ -296,7 +296,7 @@ mod tests {
         let get = |low| cached_pool(&cache, 1, low).unwrap();
         let first = get(false);
         let normal = first.install(priority);
-        assert_ne!(normal, LOWERED);
+        // Not compared with LOWERED: a computer may run its tests at that value.
         let low = get(true);
         assert!(!Arc::ptr_eq(&first, &low));
         assert_eq!(low.install(priority), LOWERED);

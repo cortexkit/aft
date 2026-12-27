@@ -948,7 +948,6 @@ mod tests {
         use super::{inference_caller, LoweredOrtThreads, ThreadManager};
         use crate::data_layer::priority_test::{priority, LOWERED};
 
-        assert_ne!(priority(), LOWERED);
         assert!(inference_caller(false).is_none());
         let caller = inference_caller(true).unwrap();
         assert_eq!(caller.install(priority), LOWERED);

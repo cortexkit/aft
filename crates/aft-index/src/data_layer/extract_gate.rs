@@ -332,7 +332,7 @@ mod tests {
     fn indexing_priority_applies_to_extractor_gate_workers() {
         use crate::data_layer::priority_test::{priority, LOWERED};
         let normal = super::extraction_pool(1, false).install(priority);
-        assert_ne!(normal, LOWERED);
+        // Not compared with LOWERED: a computer may run its tests at that value.
         assert_eq!(super::extraction_pool(1, true).install(priority), LOWERED);
     }
 }

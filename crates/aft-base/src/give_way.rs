@@ -66,7 +66,7 @@ mod indexing_tests {
         assert_eq!(lowered, NICE);
         #[cfg(target_os = "macos")]
         assert_eq!(lowered, libc::qos_class_t::QOS_CLASS_UTILITY as i32);
-        assert_ne!(lowered, normal);
+        // Not compared with `lowered`: a computer may run its tests at that value.
         assert_eq!(run(), normal);
     }
 
