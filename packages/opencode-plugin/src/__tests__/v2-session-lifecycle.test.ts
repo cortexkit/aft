@@ -12,10 +12,12 @@ import {
 } from "../shared/session-directory.js";
 import { _resetSubagentCacheForTest } from "../shared/subagent-detect.js";
 import { isSyncWatchAborted, signalSyncWatchAbort } from "../sync-watch-abort.js";
+import { createBashKillTool, createBashStatusTool } from "../tools/bash.js";
 import { createBashWatchTool } from "../tools/bash_watch.js";
 import type { PluginContext } from "../types.js";
 import {
   _v2SessionCountForTest,
+  _v2TaskCountForTest,
   allowV2WatchWake,
   awaitV2ExecutionSettlement,
   noteV2ToolAbort,
@@ -312,6 +314,92 @@ test("cancelled worker watch does not acknowledge a racing inline completion", a
     await r.close();
   }
 });
+
+/** A call like the host's: its functions hold the chat that the step works on. */
+function callContext(sessionID: string, chat = { messages: ["message"] }) {
+  const abort = new AbortController();
+  return {
+    sessionID,
+    directory: process.cwd(),
+    worktree: process.cwd(),
+    directoryIsSessionRoot: true,
+    hostVersion: 2 as const,
+    abort: abort.signal,
+    effectAbort: abort.signal,
+    metadata: () => chat.messages.length,
+  };
+}
+
+test("V2 a kept task or watch does not keep the call that started it", async () => {
+  const r = await rig();
+  try {
+    const start = async () => {
+      const chat = { messages: ["message"] };
+      const task = callContext("child", chat);
+      const watch = callContext("child", chat);
+      await trackV2BackgroundTask(r.ctx, task, "bash-kept", v2StopEpoch(r.host, "child"));
+      await trackV2Watch(r.ctx, watch, "bash-kept", "watch-kept");
+      return [chat, task, watch, task.abort, watch.abort].map(
+        (value) => new WeakRef<object>(value),
+      );
+    };
+    const refs = await start();
+    for (let turn = 0; turn < 20 && refs.some((ref) => ref.deref()); turn++) {
+      await Bun.sleep(5);
+      Bun.gc(true);
+    }
+    expect(refs.filter((ref) => ref.deref()).length).toBe(0);
+
+    // The stop of the subagent still ends both, for the right session.
+    await r.event("session.execution.interrupted", "user");
+    const sent = r.calls.map(({ name, args }) => `${name} ${args.task_id} ${args.session_id}`);
+    expect(sent.sort()).toEqual(["bash_kill bash-kept child", "bash_unnotify bash-kept child"]);
+  } finally {
+    await r.close();
+  }
+});
+
+const SURVIVOR = { pid: 4242, name: "sleep" };
+for (const [name, status, live_descendants, left] of [
+  ["bash_watch", "completed", [], 0],
+  ["bash_status", "failed", [], 0],
+  ["bash_kill", "killed", [], 0],
+  ["bash_status", "running", [], 1],
+  ["bash_kill", "fate_unknown", [], 1],
+  ["bash_watch", "completed", [SURVIVOR], 1],
+  ["bash_status", "completed", null, 1],
+] as const) {
+  const processes = live_descendants ? `${live_descendants.length} processes` : "no list";
+  test(`V2 ${name} with ${status} and ${processes} leaves ${left} kept tasks`, async () => {
+    const r = await rig("");
+    try {
+      const bridge = r.ctx.pool.getBridge(process.cwd());
+      bridge.send = async () => ({
+        success: true,
+        status,
+        output: "",
+        task_id: "bash-read",
+        live_descendants,
+      });
+      await trackV2BackgroundTask(
+        r.ctx,
+        callContext("child"),
+        "bash-read",
+        v2StopEpoch(r.host, "child"),
+      );
+      expect(_v2TaskCountForTest(r.host, "child")).toBe(1);
+      const tool = {
+        bash_watch: createBashWatchTool,
+        bash_status: createBashStatusTool,
+        bash_kill: createBashKillTool,
+      }[name](r.ctx);
+      await tool.execute({ taskId: "bash-read" }, callContext("child") as never);
+      expect(_v2TaskCountForTest(r.host, "child")).toBe(left);
+    } finally {
+      await r.close();
+    }
+  });
+}
 
 for (const reason of ["user", "inactivity"] as const) {
   test(`V2 ${reason} stop kills only its session's background tasks`, async () => {

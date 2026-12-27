@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "On OpenCode 2, a kept background shell task or watch does not keep the tool call that started it. Search routing, candidates, scoring, and rendering do not change."
+}

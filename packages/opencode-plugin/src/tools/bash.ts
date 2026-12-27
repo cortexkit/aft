@@ -55,6 +55,7 @@ import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-det
 import { v2HostReportsEverySubagentTurn } from "../shared/v2-context.js";
 import type { PluginContext } from "../types.js";
 import {
+  noteV2TaskStatus,
   trackV2BackgroundTask,
   v2RevertEpoch,
   v2StopEpoch,
@@ -780,6 +781,7 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
           extend_timeout: extendTimeout,
         });
         if (data.success === false) throw new Error(String(data.message ?? "bash_status failed"));
+        noteV2TaskStatus(ctx.client, context.sessionID, taskId, data);
         let text: string;
         if (paging) {
           text = formatBashOutputPages(data, true);
@@ -850,6 +852,7 @@ export function createBashKillTool(ctx: PluginContext): ToolDefinition {
       if (data.success === false) {
         throw new Error((data.message as string | undefined) ?? "bash_kill failed");
       }
+      noteV2TaskStatus(ctx.client, context.sessionID, args.taskId as string, data);
       const cancellationConfirmed =
         data.remote_cancel === "runner confirmed cancellation" ||
         data.remote_cancel === "runner reports job already ended";
