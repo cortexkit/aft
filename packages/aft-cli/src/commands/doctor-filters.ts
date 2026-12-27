@@ -46,6 +46,9 @@ export interface ListFiltersResponse {
   project_dir?: string | null;
   trusted_projects?: string[];
   project_dir_exists?: boolean;
+  project_has_env?: boolean;
+  project_env_trusted?: boolean;
+  project_trusted?: boolean;
 }
 
 type Mode =
@@ -168,19 +171,23 @@ async function runTrustFlow(
   const filters = (list.filters ?? []).filter(
     (filter) => filter.source.startsWith("project") && filter.trusted === false,
   );
-  if (filters.length === 0) {
+  const envOnly = filters.length === 0 && list.project_has_env && !list.project_env_trusted;
+  if (filters.length === 0 && !envOnly) {
     console.log(`No untrusted project filters in ${projectRoot}.`);
     return 0;
   }
   const prompt = options.selectMany ?? selectMany;
+  const choices = envOnly
+    ? [{ label: projectRoot, value: projectRoot }]
+    : filters.map((filter) => ({
+        label: filter.error ? `${filter.name} (invalid: ${filter.error})` : filter.name,
+        value: filter.name,
+        hint: formatSourcePath(filter.source_path, projectRoot),
+      }));
   const selected = await prompt(
-    "Trust project filters?",
-    filters.map((filter) => ({
-      label: filter.error ? `${filter.name} (invalid: ${filter.error})` : filter.name,
-      value: filter.name,
-      hint: formatSourcePath(filter.source_path, projectRoot),
-    })),
-    filters.map((filter) => filter.name),
+    envOnly ? "Trust this project's environment defaults?" : "Trust project filters?",
+    choices,
+    choices.map((choice) => choice.value),
     false,
   );
   if (selected.length === 0) {
@@ -208,7 +215,10 @@ async function runUntrustFlow(
   projectRoot: string,
   options: DoctorFiltersOptions,
 ): Promise<number> {
-  const trusted = list.trusted_projects ?? [];
+  const trusted = [...(list.trusted_projects ?? [])];
+  if (list.project_env_trusted && !list.project_trusted && !trusted.includes(projectRoot)) {
+    trusted.push(projectRoot);
+  }
   if (trusted.length === 0) {
     console.log("No trusted filter projects.");
     return 0;

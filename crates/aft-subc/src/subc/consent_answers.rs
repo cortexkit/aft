@@ -15,7 +15,7 @@ type Db = Arc<DbMutex>;
 const SAVE_RETRY_MS: i64 = 60 * 60 * 1000;
 
 /// What the reply to `consent.withdraw` says about the card.
-pub(super) enum Withdrawn {
+pub(in crate::subc) enum Withdrawn {
     /// Nobody answered it: it is withdrawn or expired, its asker or head is
     /// gone, or Cingulate doesn't know it.
     Closed,
@@ -28,7 +28,7 @@ pub(super) enum Withdrawn {
 }
 
 impl Withdrawn {
-    pub(super) fn read(reply: Result<Value, ConsentError>) -> Self {
+    pub(in crate::subc) fn read(reply: Result<Value, ConsentError>) -> Self {
         let record = match reply {
             Ok(record) => record,
             Err(ConsentError::Refused { code, .. }) if card_unknown(&code) => {

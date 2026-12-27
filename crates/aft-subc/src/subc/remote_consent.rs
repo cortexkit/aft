@@ -91,6 +91,12 @@ struct Card {
     project: FederatedProject,
 }
 
+enum CardAnswer {
+    Allow { scope: bool, id: String },
+    Decline,
+    WithdrawnAllow { id: String },
+}
+
 impl Card {
     fn prepare(call: &Preflight, can_ask: bool) -> (Group, Self) {
         let (project, caller) =
@@ -185,7 +191,7 @@ impl Card {
         &self,
         transport: &dyn consent::ConsentTransport,
         cancel: &CancellationToken,
-    ) -> Result<Option<(bool, String)>, ErrorBody> {
+    ) -> Result<CardAnswer, ErrorBody> {
         if aft_base::windows_path::consent_path_text(&self.open.project_root).is_none() {
             return Err(admission_refusal());
         }
@@ -204,7 +210,13 @@ impl Card {
             let record = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    let _ = transport.call(self.rpc("consent.withdraw", json!({"elicitation_id": id}), REQUEST_TIMEOUT)).await;
+                    use consent::answers::Withdrawn;
+                    let reply = transport.call(self.rpc("consent.withdraw", json!({"elicitation_id": id}), REQUEST_TIMEOUT)).await;
+                    if let Withdrawn::Answered {
+                        settled: consent::Settlement::Allow { scope: true, by_user: true }, ..
+                    } = Withdrawn::read(reply) {
+                        return Ok(CardAnswer::WithdrawnAllow { id });
+                    }
                     return Err(denied());
                 }
                 record = await_call => record.map_err(|_| admission_refusal())?,
@@ -214,8 +226,8 @@ impl Card {
                 consent::Settlement::Allow {
                     scope,
                     by_user: true,
-                } => return Ok(Some((scope, id))),
-                consent::Settlement::Deny { .. } => return Ok(None),
+                } => return Ok(CardAnswer::Allow { scope, id }),
+                consent::Settlement::Deny { .. } => return Ok(CardAnswer::Decline),
                 _ => return Err(denied()),
             }
         }
@@ -248,6 +260,11 @@ enum Outcome {
     Declined,
     Approved {
         scope: bool,
+        id: String,
+        label: String,
+        current_root: PathBuf,
+    },
+    WithdrawnAllow {
         id: String,
         label: String,
         current_root: PathBuf,
@@ -373,8 +390,12 @@ impl Authorizer {
                 if cancel.is_cancelled() {
                     return Err(denied());
                 }
-                let Some((scope, id)) = card.answer(&*transport, &cancel).await? else {
-                    return Ok(Outcome::Declined);
+                let answer = match card.answer(&*transport, &cancel).await? {
+                    CardAnswer::Decline => return Ok(Outcome::Declined),
+                    CardAnswer::WithdrawnAllow { .. } if group.worker.is_some() => {
+                        return Err(denied());
+                    }
+                    answer => answer,
                 };
                 let lookup = enumerate(
                     #[cfg(test)]
@@ -386,11 +407,19 @@ impl Authorizer {
                     .map_err(|_| admission_refusal())?
                     .map_err(|_| admission_refusal())?;
                 let current_root = registered_root(&card.project, &registry)?;
-                Ok(Outcome::Approved {
-                    scope,
-                    id,
-                    label: card.label,
-                    current_root,
+                Ok(match answer {
+                    CardAnswer::Allow { scope, id } => Outcome::Approved {
+                        scope,
+                        id,
+                        label: card.label,
+                        current_root,
+                    },
+                    CardAnswer::WithdrawnAllow { id } => Outcome::WithdrawnAllow {
+                        id,
+                        label: card.label,
+                        current_root,
+                    },
+                    CardAnswer::Decline => unreachable!("declines do not look up the root"),
                 })
             }
             .await;
@@ -423,6 +452,21 @@ impl Authorizer {
             generation,
             result,
         } = completion;
+        if let Ok(Outcome::WithdrawnAllow {
+            id,
+            label,
+            current_root,
+        }) = result
+        {
+            // All calls waiting for this consent request have already been refused.
+            // Save the person's decision without touching a newer generation.
+            if current_root == group.folder.path
+                && locally_bound_root(&group.folder.path, root_channels, routes).is_ok()
+            {
+                let _ = self.save_approval(&group, &label, &id);
+            }
+            return;
+        }
         if self
             .pending
             .get(&group)
@@ -452,6 +496,7 @@ impl Authorizer {
             match outcome {
                 Outcome::Saved(id) => Ok(Authorization::Saved(id)),
                 Outcome::Declined => unreachable!("declines do not authorize a waiter"),
+                Outcome::WithdrawnAllow { .. } => unreachable!("withdrawals do not authorize a waiter"),
                 Outcome::Approved { scope, id, label, .. } => {
                     if let Some(worker) = &group.worker {
                         let (mode, _) = self.worker_grants.entry((group.folder.clone(), worker.clone())).or_insert_with(|| {
@@ -462,11 +507,7 @@ impl Authorizer {
                         }
                         Ok(Authorization::WorkerRun)
                     } else if scope {
-                        let db = self.db.as_ref().ok_or_else(admission_refusal)?;
-                        let conn = db.lock().map_err(|_| admission_refusal())?;
-                        let id = store::save(&conn, &group.folder.key, group.folder.path_text(), group.mode, &label, &id)
-                            .map_err(|_| admission_refusal())?;
-                        Ok(Authorization::Saved(id))
+                        self.save_approval(&group, &label, &id).map(Authorization::Saved)
                     } else {
                         Ok(Authorization::Once)
                     }
@@ -496,6 +537,20 @@ impl Authorizer {
                 waiter.finish(result.clone());
             }
         }
+    }
+
+    fn save_approval(&self, group: &Group, label: &str, id: &str) -> Result<String, ErrorBody> {
+        let db = self.db.as_ref().ok_or_else(admission_refusal)?;
+        let conn = db.lock().map_err(|_| admission_refusal())?;
+        store::save(
+            &conn,
+            &group.folder.key,
+            group.folder.path_text(),
+            group.mode,
+            label,
+            id,
+        )
+        .map_err(|_| admission_refusal())
     }
 
     /// A confirmed end retires the cards opened by that stamp, as well as

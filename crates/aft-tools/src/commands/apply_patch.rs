@@ -704,6 +704,7 @@ fn delete_file_with_backup(
     path: &Path,
     op_id: &str,
     backed_paths: &mut HashSet<PathBuf>,
+    seen: &edit::mutation::Version,
 ) -> Result<bool, String> {
     let snapshot_taken = if backed_paths.contains(path) {
         false
@@ -720,12 +721,15 @@ fn delete_file_with_backup(
         true
     };
 
-    if let Err(error) = edit::remote_links::unlink(path) {
+    if let Err(error) = edit::guarded::remove_seen(path, seen) {
         if snapshot_taken {
             discard_latest_backup(ctx, req, op_id, path);
             backed_paths.remove(path);
         }
-        return Err(format!("failed to delete: {error}"));
+        return Err(match error {
+            edit::guarded::ReplaceError::Changed(error) => error.to_string(),
+            edit::guarded::ReplaceError::Failed(error) => format!("failed to delete: {error}"),
+        });
     }
     ctx.lsp_notify_watched_config_file(path, FileChangeType::DELETED);
     Ok(snapshot_taken)
@@ -1007,10 +1011,12 @@ fn apply_delete(
         return Err("not a regular file".to_string());
     }
 
+    let mut seen = edit::mutation::Version::without_content(&resolved.source.abs);
     let before = edit::mutation::read_regular_text(&resolved.source.abs)
         .map_err(|error| format!("failed to read before delete: {error}"))?;
+    seen.set_bytes(before.as_bytes().into());
     let deletions = line_count(&before);
-    delete_file_with_backup(req, ctx, &resolved.source.abs, op_id, backed_paths)?;
+    delete_file_with_backup(req, ctx, &resolved.source.abs, op_id, backed_paths, &seen)?;
     admission.written(&resolved.source.abs);
     Ok(AppliedHunkResult {
         index: 0,
@@ -2076,6 +2082,49 @@ mod tests {
             .history(req.session(), &source)
             .is_empty());
         (temp, response)
+    }
+
+    #[test]
+    fn last_moment_save_survives_patch_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.txt");
+        fs::write(&source, "old\n").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(temp.path().to_path_buf()),
+                storage_dir: Some(temp.path().join("state")),
+                ..Default::default()
+            },
+        );
+        let req: RawRequest = serde_json::from_value(json!({
+            "id": "delete-with-save", "command": "apply_patch",
+            "patch_text": "*** Begin Patch\n*** Delete File: source.txt\n*** End Patch",
+        }))
+        .unwrap();
+        let saved = source.clone();
+        edit::mutation::set_before_last_look(
+            &source,
+            Some(std::sync::Arc::new(move || {
+                fs::write(&saved, "saved meanwhile\n").unwrap();
+            })),
+        );
+        let response = serde_json::to_value(handle_apply_patch(&req, &ctx)).unwrap();
+        edit::mutation::set_before_last_look(&source, None);
+        assert_eq!(fs::read_to_string(&source).unwrap(), "saved meanwhile\n");
+        assert_eq!(response["success"], false, "{response}");
+        assert!(
+            response["failures"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("changed on disk"),
+            "{response}"
+        );
+        assert!(ctx
+            .backup()
+            .lock()
+            .history(req.session(), &source)
+            .is_empty());
     }
 
     #[test]

@@ -182,6 +182,54 @@ fn a_link_finds_the_change_of_case_of_its_file() {
     assert_eq!(steps.last().unwrap().op_id.as_deref(), Some("rename"));
 }
 
+#[test]
+fn purge_checks_the_volume_for_an_old_spelling_without_an_aft_rename_step() {
+    let fixture = Fixture::new();
+    let one_file = fixture.one_file();
+    let old = fixture.path("Name.txt");
+    let new = fixture.path("name.txt");
+    let mut store = fixture.start();
+    fs::write(&old, "secret").unwrap();
+    fixture.edit(&mut store, "Name.txt", "edit old", "new text");
+    if one_file {
+        // An editor can change the name without leaving an AFT move record.
+        let intermediate = fixture.path("intermediate.txt");
+        fs::rename(&old, &intermediate).unwrap();
+        fs::rename(intermediate, &new).unwrap();
+    } else {
+        fs::write(&new, "different file").unwrap();
+    }
+    fixture.edit(&mut store, "name.txt", "edit new", "updated");
+    let store = parking_lot::Mutex::new(store);
+    let target = purge::PurgeTarget::new(&new);
+    let expected = if one_file {
+        vec!["Name.txt", "name.txt"]
+    } else {
+        vec!["name.txt"]
+    };
+    let paths = purge::session_path_keys(&store, SESSION, &target, |_| None);
+    assert_eq!(
+        paths
+            .iter()
+            .map(|path| path.file_name().unwrap())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let report = purge::purge_session_path(&store, SESSION, &target, |_| None).unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(
+        report
+            .removed_paths
+            .iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>(),
+        paths
+    );
+    if !one_file {
+        assert_eq!(store.lock().history(SESSION, &old).len(), 1);
+    }
+}
+
 /// Names that differ only by case can be two files, which AFT edited both.
 #[test]
 fn undo_by_name_leaves_a_file_that_was_never_renamed_alone() {

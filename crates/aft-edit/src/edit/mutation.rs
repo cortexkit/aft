@@ -149,6 +149,11 @@ pub struct Version {
 
 impl Version {
     #[doc(hidden)]
+    pub fn exists(&self) -> bool {
+        self.exists
+    }
+
+    #[doc(hidden)]
     pub fn read(path: &Path) -> Self {
         let mut version = Self::existing(path, std::sync::Arc::from([]));
         match read_regular(path) {
