@@ -100,11 +100,7 @@ impl From<CallError> for Failure {
 }
 
 fn open_request(open: &OpenReplay, instance: &str, key: &str) -> Request {
-    Request::Open(OpenParams {
-        instance: instance.into(),
-        key: key.into(),
-        label: open.label.clone(),
-    })
+    Request::Open(OpenParams::new(instance, key, open.label.clone()))
 }
 
 #[async_trait::async_trait]
@@ -440,7 +436,7 @@ impl Service {
         let scope_ends = registry.watch_awaited_scope_ends();
         let service = self.clone();
         self.runtime.spawn(async move {
-            let cancel = Request::Cancel(CancelParams { instance: service.instance.clone(), key: key.clone() });
+            let cancel = Request::Cancel(CancelParams::new(service.instance.clone(), key.clone()));
             let mut log = RetryLog::new(!persisted);
             let mut delay = FIRST_RETRY_DELAY;
             let mut capacity_delay = FIRST_CAPACITY_RETRY_DELAY;
@@ -583,29 +579,22 @@ impl Service {
     }
 
     fn request_body(&self, key: &str, event: Event, id: Option<String>) -> Request {
-        let notice_record = id.map(|id| NoticeRecord {
-            writer: "aft".into(),
-            id,
-        });
+        let notice_record = id.map(|id| NoticeRecord::new("aft", id));
         match event {
-            Event::Finish { outcome, summary } => Request::Finish(FinishParams {
-                instance: self.instance.clone(),
-                key: key.into(),
-                outcome,
-                summary,
-                more: Some(format!("full output: bash_status({{ taskId: \"{key}\" }})")),
-                notice_record,
-            }),
-            Event::Cancel | Event::CleanupOpen { .. } => Request::Cancel(CancelParams {
-                instance: self.instance.clone(),
-                key: key.into(),
-            }),
-            Event::Progress(text) => Request::Progress(ProgressParams {
-                instance: self.instance.clone(),
-                key: key.into(),
-                text,
-                notice_record,
-            }),
+            Event::Finish { outcome, summary } => {
+                let mut params = FinishParams::new(self.instance.clone(), key, outcome, summary)
+                    .with_more(format!("full output: bash_status({{ taskId: \"{key}\" }})"));
+                params.notice_record = notice_record;
+                Request::Finish(params)
+            }
+            Event::Cancel | Event::CleanupOpen { .. } => {
+                Request::Cancel(CancelParams::new(self.instance.clone(), key))
+            }
+            Event::Progress(text) => {
+                let mut params = ProgressParams::new(self.instance.clone(), key, text);
+                params.notice_record = notice_record;
+                Request::Progress(params)
+            }
         }
     }
 }
@@ -1249,10 +1238,7 @@ async fn reconcile(
     open.sort_unstable();
     let reply: SyncReply = Service::call(
         wire.as_ref(),
-        &Request::Sync(SyncParams {
-            instance: service.instance.clone(),
-            open,
-        }),
+        &Request::Sync(SyncParams::new(service.instance.clone(), open)),
         None,
     )
     .await?;

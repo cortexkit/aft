@@ -75,28 +75,28 @@ rustls.workspace = true
 # Keep protocol and transport pinned in lockstep: the transport Frame codec and
 # the protocol's control bodies must agree on the wire-v2 epoch envelope. Tokio
 # runs only at the --subc transport edge; AFT's command core stays synchronous.
-cortexkit-persona = "=0.3.0"
+cortexkit-persona = "=0.3.1"
 cortexkit-role-tool-provider = "=0.15.45"
-cortexkit-role-llm-runner = "=0.10.83"
-cortexkit-role-tool-display = "=0.1.18"
-cortexkit-role-agent-data = "=0.4.2"
-cortexkit-role-agent-orchestrator = "=0.2.0"
+cortexkit-role-llm-runner = "=0.10.95"
+cortexkit-role-tool-display = "=0.1.19"
+cortexkit-role-agent-data = "=0.5.4"
+cortexkit-role-agent-orchestrator = "=0.3.0"
 async-trait = "0.1"
-cortexkit-project-identity = "=0.1.6"
-cortexkit-claustrum-client = { version = "=0.22.3", default-features = false, features = ["consumer"] }
+cortexkit-project-identity = "=0.1.7"
+cortexkit-claustrum-client = { version = "=0.27.0", default-features = false, features = ["consumer"] }
 jsonschema = { version = "0.33", default-features = false }
 serde_path_to_error = "0.1"
-subc-protocol = "=0.40.19"
+subc-protocol = "=0.40.20"
 cortexkit-causes = "=0.1.3"
-cortexkit-store = "=0.5.11"
-subc-control = "=0.52.28"
+cortexkit-store = "=0.5.15"
+subc-control = "=0.52.29"
 subc-transport = "=0.20.4"
-subc-client-rs = ">=0.52.35, <0.53"
+subc-client-rs = "=0.52.38"
 subc-config = "=0.2.19"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
-subc-os = { version = "=0.1.95", features = ["tokio"] }
+subc-os = { version = "=0.1.97", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 vt100 = "0.16"
 vte = "0.15"
@@ -130,7 +130,7 @@ ssh-key = { version = "0.6.7", features = ["ed25519"] }
 ssh-signature = { package = "signature", version = "2" }
 cingulate-decode = { git = "https://github.com/cortexkit/cingulate", rev = "f76a4ec7288fcfa56dd5a13fdf3b916fa1a37d72" }
 # The app catalog checker belongs to view tests, not the shipped tool provider.
-cortexkit-occipital-lang = "=0.1.19"
+cortexkit-occipital-lang = "=0.1.31"
 cortexkit-occipital-registry = "=0.1.11"
 aft-tools = { path = "../aft-tools", version = "=0.77.0", features = ["test-support"] }
 aft-engine = { path = "../aft-engine", version = "=0.77.0", features = ["test-support"] }
@@ -139,12 +139,12 @@ aft-inspect = { path = "../aft-inspect", version = "0.77.0" }
 aft-base = { path = "../aft-base", version = "0.77.0", features = ["test-support"] }
 aft-net = { path = "../aft-net", version = "0.77.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.77.0", features = ["test-support"] }
-cortexkit-test-support = "=0.1.14"
+cortexkit-test-support = "=0.1.20"
 cortexkit-role-tool-provider = { version = "=0.15.45", features = ["test-vectors"] }
-cortexkit-role-llm-runner = { version = "=0.10.83", features = ["test-vectors"] }
-cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
-cortexkit-role-agent-orchestrator = { version = "=0.2.0", features = ["test-vectors"] }
-subc-client-rs = { version = ">=0.52.35, <0.53", features = ["test-support"] }
+cortexkit-role-llm-runner = { version = "=0.10.95", features = ["test-vectors"] }
+cortexkit-role-agent-data = { version = "=0.5.4", features = ["test-vectors"] }
+cortexkit-role-agent-orchestrator = { version = "=0.3.0", features = ["test-vectors"] }
+subc-client-rs = { version = "=0.52.38", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util", "process"] }
 tempfile = "3"
 filetime = "0.2"

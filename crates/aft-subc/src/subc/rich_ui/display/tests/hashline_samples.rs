@@ -279,6 +279,7 @@ fn has_component(nodes: &[TreeNode], component: &str, property: &str, value: &st
             name,
             props,
             children,
+            ..
         } => {
             (name.as_str() == component
                 && props.iter().any(|(key, item)| {
