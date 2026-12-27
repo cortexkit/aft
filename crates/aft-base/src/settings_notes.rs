@@ -391,6 +391,10 @@ fn project_settings_folder(folder: &Path) -> Option<PathBuf> {
     if !has_project_folder_name(folder) {
         return None;
     }
+    // Even a look at the folder signs in to a Windows network share.
+    if crate::network_share::withheld(folder) {
+        return None;
+    }
     let resolved = match std::fs::symlink_metadata(folder) {
         // A project's first settings file: the command or tool is about to
         // make the folder, too.
