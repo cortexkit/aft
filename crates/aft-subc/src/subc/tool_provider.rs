@@ -3503,9 +3503,9 @@ impl LedgerEdge {
                 .await;
             edge.kept_yields.lock().unwrap().remove(&kept);
             if tried.answer == super::call_yield::YieldAnswer::Accepted {
-                log::info!(
-                    "subc attach: call key {:?} on route {route} began to wait and was handed back",
-                    key.call_key
+                tracing::info!(
+                    route = %route, call_key = ?key.call_key,
+                    "a call began to wait and was handed back"
                 );
             }
             if let Some((corr, target)) = tried.handed_back {
@@ -3514,7 +3514,7 @@ impl LedgerEdge {
                 )
                 .await
                 {
-                    log::warn!("subc attach: handed-back bash call could not be answered: {error}");
+                    tracing::warn!(error = %error, "a handed-back bash call could not be answered");
                 }
             }
         });
@@ -3654,7 +3654,7 @@ impl LedgerEdge {
                 )
                 .await
                 {
-                    log::warn!("subc attach: handed-back bash call could not be answered: {error}");
+                    tracing::warn!(error = %error, "a handed-back bash call could not be answered");
                 }
             }
             log::info!(

@@ -1,1 +1,0 @@
-- An approval still counts if the Approvals service restarts while a command is waiting. After AFT restarts, sandbox escape cards with no command waiting are closed.

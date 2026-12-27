@@ -1,1 +1,0 @@
-Your message reaches a waiting Fonso at once again, also when it was running several commands in one step: a command or a watch that hadn't begun to wait yet no longer forgets that it was asked to let go.

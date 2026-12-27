@@ -239,7 +239,7 @@ mod samples {
     }
 
     fn fixture() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
+        crate::test_support::manifest_dir()
             .join("../../test-vectors/aft-permission-words-v1/rows.json")
     }
 

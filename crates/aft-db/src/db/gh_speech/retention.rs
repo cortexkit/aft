@@ -610,10 +610,10 @@ pub(crate) fn run_tick(db: &Arc<DbMutex>, now_ms: i64, age_allowed: bool) {
     }
     match crate::db::maintenance_write(db, BUSY_WAIT, |conn| prune_command_lists(conn)) {
         Ok(0) => {}
-        Ok(deleted) => crate::slog_info!("speech command lists: deleted={deleted}"),
+        Ok(deleted) => tracing::info!(deleted, "deleted old speech command lists"),
         Err(error) => {
             if let Err(error) = contention(error) {
-                crate::slog_warn!("speech command lists: {error}");
+                tracing::warn!(error = %error, "could not delete old speech command lists");
             }
         }
     }
@@ -630,7 +630,7 @@ fn run_authority_tick(db: &DbMutex, progress: &mut Progress, now_ms: i64) {
             ORPHAN_BATCH_ROWS,
         ) {
             if let Err(error) = contention(error) {
-                crate::slog_warn!("{error}");
+                tracing::warn!(error = %error, "could not clean up GitHub tickets of ended commands");
             }
         }
     }

@@ -1,1 +1,0 @@
-- The Permissions page can show Agent Foundational Toolkit’s saved permissions in your language.

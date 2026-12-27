@@ -63,7 +63,7 @@ pub struct CommittedLine {
 impl CommittedLine {
     pub fn append(self) {
         if let Err(error) = files::append(&self.dir, self.line) {
-            log::warn!("could not append to the database recovery journal: {error}");
+            tracing::warn!(error = %error, "could not append to the database recovery journal");
         }
     }
 }

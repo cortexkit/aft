@@ -1,1 +1,0 @@
-- Restoring a checkpoint saves the content it would overwrite in a separate checkpoint and tells you its name, so you can get the newer version back.

@@ -1,13 +1,9 @@
 {
-  "slice_class": "engine_unwired",
+  "slice_class": "non_ranking",
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": [
-    "crates/aft/tests/integration/tool_call_parity_test.rs"
-  ],
-  "fenced_files": [
-    "crates/aft-index/src/list_surfaces.rs",
-    "crates/aft-tools/src/commands/semantic_search/meaning_off_tests.rs"
+    "harness-goldens"
   ],
   "note": "Permission rows with translatable words, clean-up of leftover GitHub tickets, a recovery journal beside aft.db, checkpoints that keep newer content, and calls that let go when asked early. Nothing in search changes."
 }

@@ -185,7 +185,7 @@ pub(super) fn read_at_start(dir: &Path) -> Vec<Line> {
         || authority.unreadable
         || failed_compaction
     {
-        log::warn!(
+        tracing::warn!(
             "database recovery journal was unreadable or damaged; using its readable records"
         );
     }

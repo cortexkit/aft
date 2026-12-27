@@ -1314,7 +1314,7 @@ impl CheckpointStore {
             });
         }
         self.publish_checkpoint_locked(session, &name, files, HashMap::new(), true, Some(source))?;
-        crate::slog_info!("checkpoint created: {} ({} files)", name, saved_paths.len());
+        tracing::info!(name = %name, files = saved_paths.len(), "saved the files' newer content before restoring a checkpoint");
         Ok(Some(name))
     }
 

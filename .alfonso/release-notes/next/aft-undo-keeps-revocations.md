@@ -1,1 +1,0 @@
-- Undoing an AFT update or restoring a backup no longer brings back recently revoked permissions or lets a used one-time approval count twice. AFT also remembers recently started calls so retrying them does not run them again.
