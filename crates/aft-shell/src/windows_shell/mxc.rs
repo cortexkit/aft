@@ -11,7 +11,10 @@ pub(crate) enum Unavailable {
 #[cfg(windows)]
 pub(crate) fn probe_shell() -> Result<WindowsShell, Unavailable> {
     static FOUND: super::chosen::Remembered<WindowsShell> = super::chosen::Remembered::new();
-    super::chosen::for_call(|call| &mut call.sandbox, || FOUND.get(detect))
+    super::chosen::for_call(
+        |call| &mut call.sandbox,
+        || FOUND.get(super::best_so_far, detect),
+    )
 }
 
 pub(crate) fn shell_for_launch(requested: BashShell) -> Result<WindowsShell, Unavailable> {

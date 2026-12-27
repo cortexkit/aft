@@ -1190,24 +1190,26 @@ pub fn powershell_missing_message(shell_tool: &str) -> String {
 /// Tool admission asks on every call, on the subc runtime thread, and the
 /// lookup stats each `PATH` directory. So the answer is kept for as long as
 /// the search path is unchanged; a changed one (for example after startup
-/// fills it from the login shell) looks again.
+/// fills it from the login shell) looks again. A "no" holds for a minute only:
+/// PowerShell can also be installed into a folder that is on the path already.
 #[doc(hidden)]
 pub fn powershell_available() -> bool {
-    static LAST: std::sync::Mutex<Option<(Option<std::ffi::OsString>, bool)>> =
-        std::sync::Mutex::new(None);
+    const NO_HOLDS: std::time::Duration = std::time::Duration::from_secs(60);
+    type Last = (Option<std::ffi::OsString>, bool, std::time::Instant);
+    static LAST: std::sync::Mutex<Option<Last>> = std::sync::Mutex::new(None);
     let path = crate::effective_path::search_path();
     let mut last = LAST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((seen, available)) = last.as_ref() {
-        if *seen == path {
+    if let Some((seen, available, asked)) = last.as_ref() {
+        if *seen == path && (*available || asked.elapsed() < NO_HOLDS) {
             return *available;
         }
     }
     let available =
         resolve_powershell_path_with(|candidate| crate::effective_path::which(candidate).ok())
             .is_ok();
-    *last = Some((path, available));
+    *last = Some((path, available, std::time::Instant::now()));
     available
 }
 
