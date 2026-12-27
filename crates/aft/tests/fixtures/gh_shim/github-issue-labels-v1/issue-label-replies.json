@@ -1,0 +1,666 @@
+{
+  "issue-label-added": {
+    "github_reads": [
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/issues/42 HTTP/1.1",
+        "response": {
+          "html_url": "https://github.com/org/repo/issues/42",
+          "id": 420,
+          "labels": [
+            {
+              "name": "triaged",
+              "node_id": "LA_old"
+            }
+          ],
+          "node_id": "I_example",
+          "number": 42,
+          "repository_url": "https://api.github.com/repos/org/repo",
+          "user": {
+            "login": "ada",
+            "type": "User"
+          }
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=1&per_page=100 HTTP/1.1",
+        "response": {
+          "full_page_of_unrelated_labels": 100
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=2&per_page=100 HTTP/1.1",
+        "response": [
+          {
+            "name": "Area/API",
+            "node_id": "LA_api"
+          },
+          {
+            "name": "triaged",
+            "node_id": "LA_old"
+          },
+          {
+            "name": "not-set",
+            "node_id": "LA_absent"
+          }
+        ],
+        "status": 200
+      }
+    ],
+    "github_writes": [
+      {
+        "request_body": {
+          "query": "mutation($labelableId: ID!, $labelIds: [ID!]!) { addLabelsToLabelable(input: {labelableId: $labelableId, labelIds: $labelIds}) { labelable { ... on Issue { id } } } }",
+          "variables": {
+            "labelIds": [
+              "LA_api"
+            ],
+            "labelableId": "I_example"
+          }
+        },
+        "request_line": "POST /graphql HTTP/1.1",
+        "response": {
+          "data": {
+            "addLabelsToLabelable": {
+              "labelable": {
+                "id": "I_example"
+              }
+            }
+          }
+        },
+        "status": 200
+      }
+    ],
+    "reply": {
+      "repo_binding_generation": 1,
+      "result": {
+        "result": {
+          "id": 420,
+          "url": "https://github.com/org/repo/issues/42"
+        },
+        "status": "completed"
+      }
+    },
+    "request": {
+      "action": "issue edit",
+      "body": {
+        "add_labels": [
+          "area/api"
+        ]
+      },
+      "repository": "org/repo",
+      "target": {
+        "number": 42
+      }
+    }
+  },
+  "issue-label-edit-not-own": {
+    "github_reads": [
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/issues/42 HTTP/1.1",
+        "response": {
+          "html_url": "https://github.com/org/repo/issues/42",
+          "id": 420,
+          "labels": [
+            {
+              "name": "triaged",
+              "node_id": "LA_old"
+            }
+          ],
+          "node_id": "I_example",
+          "number": 42,
+          "repository_url": "https://api.github.com/repos/org/repo",
+          "user": {
+            "login": "ada",
+            "type": "User"
+          }
+        },
+        "status": 200
+      }
+    ],
+    "github_writes": [],
+    "reply": {
+      "repo_binding_generation": 1,
+      "result": {
+        "code": "issue_edit_not_own",
+        "detail": {
+          "message": "'issue edit' changes only issues this repository's bot opened (app-fixture[bot]); #42 was opened by ada. Labels can be changed on their own, with --add-label and --remove-label alone."
+        },
+        "refusal_code": "issue_edit_not_own",
+        "retry_same_nonce": false,
+        "status": "refused",
+        "transmission": "not_sent"
+      }
+    },
+    "request": {
+      "action": "issue edit",
+      "body": {
+        "add_labels": [
+          "area/api"
+        ],
+        "title": "Rewrite"
+      },
+      "repository": "org/repo",
+      "target": {
+        "number": 42
+      }
+    }
+  },
+  "issue-label-not-found": {
+    "github_reads": [
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/issues/42 HTTP/1.1",
+        "response": {
+          "html_url": "https://github.com/org/repo/issues/42",
+          "id": 420,
+          "labels": [
+            {
+              "name": "triaged",
+              "node_id": "LA_old"
+            }
+          ],
+          "node_id": "I_example",
+          "number": 42,
+          "repository_url": "https://api.github.com/repos/org/repo",
+          "user": {
+            "login": "ada",
+            "type": "User"
+          }
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=1&per_page=100 HTTP/1.1",
+        "response": [
+          {
+            "name": "Area/API",
+            "node_id": "LA_api"
+          },
+          {
+            "name": "triaged",
+            "node_id": "LA_old"
+          },
+          {
+            "name": "not-set",
+            "node_id": "LA_absent"
+          }
+        ],
+        "status": 200
+      }
+    ],
+    "github_writes": [],
+    "reply": {
+      "repo_binding_generation": 1,
+      "result": {
+        "code": "label_not_found",
+        "detail": {
+          "label": "desing-approved",
+          "message": "This repository has no label “desing-approved”. Look at the names with `gh label list`, or ask the person to create it."
+        },
+        "refusal_code": "label_not_found",
+        "retry_same_nonce": false,
+        "status": "refused",
+        "transmission": "not_sent"
+      }
+    },
+    "request": {
+      "action": "issue edit",
+      "body": {
+        "add_labels": [
+          "desing-approved"
+        ]
+      },
+      "repository": "org/repo",
+      "target": {
+        "number": 42
+      }
+    }
+  },
+  "issue-label-partial": {
+    "github_reads": [
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/issues/42 HTTP/1.1",
+        "response": {
+          "html_url": "https://github.com/org/repo/issues/42",
+          "id": 420,
+          "labels": [
+            {
+              "name": "triaged",
+              "node_id": "LA_old"
+            }
+          ],
+          "node_id": "I_example",
+          "number": 42,
+          "repository_url": "https://api.github.com/repos/org/repo",
+          "user": {
+            "login": "ada",
+            "type": "User"
+          }
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=1&per_page=100 HTTP/1.1",
+        "response": [
+          {
+            "name": "Area/API",
+            "node_id": "LA_api"
+          },
+          {
+            "name": "triaged",
+            "node_id": "LA_old"
+          },
+          {
+            "name": "not-set",
+            "node_id": "LA_absent"
+          }
+        ],
+        "status": 200
+      }
+    ],
+    "github_writes": [
+      {
+        "request_body": {
+          "query": "mutation($labelableId: ID!, $labelIds: [ID!]!) { addLabelsToLabelable(input: {labelableId: $labelableId, labelIds: $labelIds}) { labelable { ... on Issue { id } } } }",
+          "variables": {
+            "labelIds": [
+              "LA_api"
+            ],
+            "labelableId": "I_example"
+          }
+        },
+        "request_line": "POST /graphql HTTP/1.1",
+        "response": {
+          "data": {
+            "addLabelsToLabelable": {
+              "labelable": {
+                "id": "I_example"
+              }
+            }
+          }
+        },
+        "status": 200
+      },
+      {
+        "request_body": {
+          "query": "mutation($labelableId: ID!, $labelIds: [ID!]!) { removeLabelsFromLabelable(input: {labelableId: $labelableId, labelIds: $labelIds}) { labelable { ... on Issue { id } } } }",
+          "variables": {
+            "labelIds": [
+              "LA_old"
+            ],
+            "labelableId": "I_example"
+          }
+        },
+        "request_line": "POST /graphql HTTP/1.1",
+        "response": null,
+        "status": 403
+      }
+    ],
+    "reply": {
+      "repo_binding_generation": 1,
+      "result": {
+        "legs_sent": [
+          "add_labels_to_issue"
+        ],
+        "refusal_code": "vendor_rejected{status: 403}",
+        "retry_same_nonce": false,
+        "status": "refused"
+      }
+    },
+    "request": {
+      "action": "issue edit",
+      "body": {
+        "add_labels": [
+          "area/api"
+        ],
+        "remove_labels": [
+          "triaged"
+        ]
+      },
+      "repository": "org/repo",
+      "target": {
+        "number": 42
+      }
+    }
+  },
+  "issue-label-permission-not-given": {
+    "github_reads": [
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/issues/42 HTTP/1.1",
+        "response": {
+          "html_url": "https://github.com/org/repo/issues/42",
+          "id": 420,
+          "labels": [
+            {
+              "name": "triaged",
+              "node_id": "LA_old"
+            }
+          ],
+          "node_id": "I_example",
+          "number": 42,
+          "repository_url": "https://api.github.com/repos/org/repo",
+          "user": {
+            "login": "ada",
+            "type": "User"
+          }
+        },
+        "status": 200
+      }
+    ],
+    "github_writes": [],
+    "reply": {
+      "repo_binding_generation": 1,
+      "result": {
+        "code": "bot_permission_not_given",
+        "detail": {
+          "message": "Your GitHub bot doesn't have the permission for this yet (issue_label on org/repo). The person gives it on an approval card."
+        },
+        "refusal_code": "bot_permission_not_given",
+        "retry_same_nonce": true,
+        "retryable": false,
+        "status": "refused",
+        "transmission": "not_sent"
+      }
+    },
+    "request": {
+      "action": "issue edit",
+      "body": {
+        "add_labels": [
+          "area/api"
+        ]
+      },
+      "repository": "org/repo",
+      "target": {
+        "number": 42
+      }
+    }
+  },
+  "issue-label-pr-not-own": {
+    "github_reads": [
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/issues/42 HTTP/1.1",
+        "response": {
+          "html_url": "https://github.com/org/repo/issues/42",
+          "id": 420,
+          "labels": [
+            {
+              "name": "triaged",
+              "node_id": "LA_old"
+            }
+          ],
+          "node_id": "I_example",
+          "number": 42,
+          "pull_request": {
+            "url": "https://api.github.com/repos/org/repo/pulls/42"
+          },
+          "repository_url": "https://api.github.com/repos/org/repo",
+          "user": {
+            "login": "ada",
+            "type": "User"
+          }
+        },
+        "status": 200
+      }
+    ],
+    "github_writes": [],
+    "reply": {
+      "repo_binding_generation": 1,
+      "result": {
+        "code": "issue_edit_not_own",
+        "detail": {
+          "message": "#42 is a pull request, and this bot didn't open it. Ask the person to change its labels on GitHub."
+        },
+        "refusal_code": "issue_edit_not_own",
+        "retry_same_nonce": false,
+        "status": "refused",
+        "transmission": "not_sent"
+      }
+    },
+    "request": {
+      "action": "issue edit",
+      "body": {
+        "add_labels": [
+          "area/api"
+        ]
+      },
+      "repository": "org/repo",
+      "target": {
+        "number": 42
+      }
+    }
+  },
+  "issue-label-removed": {
+    "github_reads": [
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/issues/42 HTTP/1.1",
+        "response": {
+          "html_url": "https://github.com/org/repo/issues/42",
+          "id": 420,
+          "labels": [
+            {
+              "name": "triaged",
+              "node_id": "LA_old"
+            }
+          ],
+          "node_id": "I_example",
+          "number": 42,
+          "repository_url": "https://api.github.com/repos/org/repo",
+          "user": {
+            "login": "ada",
+            "type": "User"
+          }
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=1&per_page=100 HTTP/1.1",
+        "response": [
+          {
+            "name": "Area/API",
+            "node_id": "LA_api"
+          },
+          {
+            "name": "triaged",
+            "node_id": "LA_old"
+          },
+          {
+            "name": "not-set",
+            "node_id": "LA_absent"
+          }
+        ],
+        "status": 200
+      }
+    ],
+    "github_writes": [
+      {
+        "request_body": {
+          "query": "mutation($labelableId: ID!, $labelIds: [ID!]!) { removeLabelsFromLabelable(input: {labelableId: $labelableId, labelIds: $labelIds}) { labelable { ... on Issue { id } } } }",
+          "variables": {
+            "labelIds": [
+              "LA_old"
+            ],
+            "labelableId": "I_example"
+          }
+        },
+        "request_line": "POST /graphql HTTP/1.1",
+        "response": {
+          "data": {
+            "removeLabelsFromLabelable": {
+              "labelable": {
+                "id": "I_example"
+              }
+            }
+          }
+        },
+        "status": 200
+      }
+    ],
+    "reply": {
+      "repo_binding_generation": 1,
+      "result": {
+        "result": {
+          "id": 420,
+          "url": "https://github.com/org/repo/issues/42"
+        },
+        "status": "completed"
+      }
+    },
+    "request": {
+      "action": "issue edit",
+      "body": {
+        "remove_labels": [
+          "triaged"
+        ]
+      },
+      "repository": "org/repo",
+      "target": {
+        "number": 42
+      }
+    }
+  },
+  "issue-labels-not-readable": {
+    "github_reads": [
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/issues/42 HTTP/1.1",
+        "response": {
+          "html_url": "https://github.com/org/repo/issues/42",
+          "id": 420,
+          "labels": [
+            {
+              "name": "triaged",
+              "node_id": "LA_old"
+            }
+          ],
+          "node_id": "I_example",
+          "number": 42,
+          "repository_url": "https://api.github.com/repos/org/repo",
+          "user": {
+            "login": "ada",
+            "type": "User"
+          }
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=1&per_page=100 HTTP/1.1",
+        "response": {
+          "full_page_of_unrelated_labels": 100
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=2&per_page=100 HTTP/1.1",
+        "response": {
+          "full_page_of_unrelated_labels": 100
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=3&per_page=100 HTTP/1.1",
+        "response": {
+          "full_page_of_unrelated_labels": 100
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=4&per_page=100 HTTP/1.1",
+        "response": {
+          "full_page_of_unrelated_labels": 100
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=5&per_page=100 HTTP/1.1",
+        "response": {
+          "full_page_of_unrelated_labels": 100
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=6&per_page=100 HTTP/1.1",
+        "response": {
+          "full_page_of_unrelated_labels": 100
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=7&per_page=100 HTTP/1.1",
+        "response": {
+          "full_page_of_unrelated_labels": 100
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=8&per_page=100 HTTP/1.1",
+        "response": {
+          "full_page_of_unrelated_labels": 100
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=9&per_page=100 HTTP/1.1",
+        "response": {
+          "full_page_of_unrelated_labels": 100
+        },
+        "status": 200
+      },
+      {
+        "request_body": null,
+        "request_line": "GET /repos/org/repo/labels?page=10&per_page=100 HTTP/1.1",
+        "response": {
+          "full_page_of_unrelated_labels": 100
+        },
+        "status": 200
+      }
+    ],
+    "github_writes": [],
+    "reply": {
+      "repo_binding_generation": 1,
+      "result": {
+        "code": "labels_not_readable",
+        "detail": {
+          "message": "I couldn't check all the label names in this repository. Check the names with `gh label list`, or ask the person to set the labels on GitHub."
+        },
+        "refusal_code": "labels_not_readable",
+        "retry_same_nonce": false,
+        "status": "refused",
+        "transmission": "not_sent"
+      }
+    },
+    "request": {
+      "action": "issue edit",
+      "body": {
+        "add_labels": [
+          "desing-approved"
+        ]
+      },
+      "repository": "org/repo",
+      "target": {
+        "number": 42
+      }
+    }
+  }
+}

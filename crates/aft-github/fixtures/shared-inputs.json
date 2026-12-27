@@ -1,8 +1,8 @@
 {
   "crates/aft-github/fixtures/gh_shim/bot-permission-not-given-v1/bot-request.json": "crates/aft/tests/fixtures/gh_shim/bot-permission-not-given-v1/bot-request.json",
   "crates/aft-github/fixtures/gh_shim/bot-permission-not-given-v1/github-read.json": "crates/aft/tests/fixtures/gh_shim/bot-permission-not-given-v1/github-read.json",
-  "crates/aft-github/fixtures/gh_shim/bot-permission-not-given-v1/scope-unavailable-github-read.json": "crates/aft/tests/fixtures/gh_shim/bot-permission-not-given-v1/scope-unavailable-github-read.json",
   "crates/aft-github/fixtures/gh_shim/bot-permission-not-given-v1/scope-unavailable-bot-request.json": "crates/aft/tests/fixtures/gh_shim/bot-permission-not-given-v1/scope-unavailable-bot-request.json",
+  "crates/aft-github/fixtures/gh_shim/bot-permission-not-given-v1/scope-unavailable-github-read.json": "crates/aft/tests/fixtures/gh_shim/bot-permission-not-given-v1/scope-unavailable-github-read.json",
   "crates/aft-github/fixtures/gh_shim/comment-delete-samples/delete-comment-author-has-ties.json": "crates/aft/tests/fixtures/gh_shim/comment-delete-samples/delete-comment-author-has-ties.json",
   "crates/aft-github/fixtures/gh_shim/comment-delete-samples/delete-comment-limit-reached.json": "crates/aft/tests/fixtures/gh_shim/comment-delete-samples/delete-comment-limit-reached.json",
   "crates/aft-github/fixtures/gh_shim/comment-delete-samples/delete-comment-not-present.json": "crates/aft/tests/fixtures/gh_shim/comment-delete-samples/delete-comment-not-present.json",
@@ -10,6 +10,7 @@
   "crates/aft-github/fixtures/gh_shim/comment-delete-samples/delete-issue-comment-deleted.json": "crates/aft/tests/fixtures/gh_shim/comment-delete-samples/delete-issue-comment-deleted.json",
   "crates/aft-github/fixtures/gh_shim/comment-delete-samples/delete-review-comment-deleted.json": "crates/aft/tests/fixtures/gh_shim/comment-delete-samples/delete-review-comment-deleted.json",
   "crates/aft-github/fixtures/gh_shim/edit-last-vectors-v1.json": "crates/aft/tests/fixtures/gh_shim/edit-last-vectors-v1.json",
+  "crates/aft-github/fixtures/gh_shim/github-issue-labels-v1/issue-label-replies.json": "crates/aft/tests/fixtures/gh_shim/github-issue-labels-v1/issue-label-replies.json",
   "crates/aft-github/fixtures/gh_shim/github-read-selection-v1.3.json": "crates/aft/tests/fixtures/gh_shim/github-read-selection-v1.3.json",
   "crates/aft-github/fixtures/gh_shim/github-vocabulary-v1.1.json": "crates/aft/tests/fixtures/gh_shim/github-vocabulary-v1.1.json",
   "crates/aft-github/fixtures/gh_shim/github-vocabulary-v1.3.json": "crates/aft/tests/fixtures/gh_shim/github-vocabulary-v1.3.json",
