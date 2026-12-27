@@ -1,1 +1,0 @@
-- AFT uses much less processor time while workers run. Each program that a worker ran made AFT bring the call graph of the worker's checkout up to date, though few workers ever ask for it. Now that happens when somebody asks.

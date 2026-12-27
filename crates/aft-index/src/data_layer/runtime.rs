@@ -2533,6 +2533,10 @@ impl DataCheckout {
                 if let Some(failure) = checkout.last_failure() {
                     return Fresh::Failed(failure);
                 }
+                // A comparison that ended meanwhile may have found changes
+                // that nothing was pending for when this read began. On a
+                // root that only workers use, only a reader has them resolved.
+                self.work.start_refresh(Publish::WhenMany, true);
             }
             let current = now();
             if current >= deadline {
