@@ -59,6 +59,9 @@ pub(crate) fn is_name_of_saved_change(name: &str) -> bool {
         })
 }
 
+/// Characters of the first file's name in an automatic checkpoint's name.
+const MAX_NAMED_FILE_CHARS: usize = 100;
+
 /// Name used when an undo or restore saves content it would otherwise lose.
 pub fn external_change_checkpoint_name(paths: &[PathBuf]) -> String {
     let file = paths
@@ -74,6 +77,9 @@ pub fn external_change_checkpoint_name(paths: &[PathBuf]) -> String {
                 '_'
             }
         })
+        // The name becomes a folder name, which most file systems limit to 255
+        // bytes, and the file's own name may already have that length.
+        .take(MAX_NAMED_FILE_CHARS)
         .collect::<String>();
     let more = match paths.len() {
         0 | 1 => String::new(),
@@ -3448,6 +3454,12 @@ fn current_timestamp_nanos() -> u64 {
 mod tests {
     thread_local! {
         pub(super) static CHECKPOINT_CLOCK_NS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn an_automatic_checkpoint_name_fits_a_folder_name_for_the_longest_file_names() {
+        let paths = vec![super::PathBuf::from("n".repeat(255)); 1_000];
+        assert!(super::external_change_checkpoint_name(&paths).len() <= 255);
     }
 
     #[test]

@@ -15,6 +15,9 @@ pub const FILE_NAMES: &[&str] = &[CALLS, PREVIOUS, AUTHORITY, COMPACTING];
 
 const CALL_BYTES: u64 = 8 * 1024 * 1024;
 const AUTHORITY_LINES: usize = 10_000;
+/// Lines that a compaction leaves, so that a full journal isn't rewritten for
+/// every new line.
+const COMPACTED_LINES: usize = 7_500;
 
 // Rotation and append must not race. Permission syncs don't hold the call
 // writer's lock, and neither lock is shared with the database connection.
@@ -122,10 +125,20 @@ fn read(path: &Path, health: &mut ReadHealth) -> Vec<Line> {
     lines
 }
 
-fn compact(dir: &Path, lines: &mut [Line]) -> io::Result<usize> {
+/// Answers that were used once go first, the oldest before the newer ones. An
+/// old backup could bring back a withdrawn permission, which counts until
+/// someone withdraws it again, so the withdrawals are the last to go.
+fn compact(dir: &Path, lines: &mut Vec<Line>) -> io::Result<usize> {
     lines.sort_unstable_by_key(|line| line.seq);
-    let excess = lines.len().saturating_sub(AUTHORITY_LINES);
-    let lines = &lines[excess..];
+    if lines.len() > AUTHORITY_LINES {
+        let mut excess = lines.len() - COMPACTED_LINES;
+        lines.retain(|line| {
+            let goes = excess > 0 && !matches!(line.change, Change::Revoke { .. });
+            excess -= usize::from(goes);
+            !goes
+        });
+        lines.drain(..excess);
+    }
     let scratch = dir.join(COMPACTING);
     match fs::remove_file(&scratch) {
         Ok(()) => {}
@@ -136,7 +149,7 @@ fn compact(dir: &Path, lines: &mut [Line]) -> io::Result<usize> {
         .write(true)
         .create_new(true)
         .open(&scratch)?;
-    for line in lines {
+    for line in lines.iter() {
         write_line(&mut file, line)?;
     }
     file.sync_all()?;
