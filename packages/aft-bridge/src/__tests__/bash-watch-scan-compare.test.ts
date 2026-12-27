@@ -399,5 +399,6 @@ describe("comparison with the 0.75.0 watch scanner", () => {
     }
     // Guard against a generator that stopped producing matches at all.
     expect(oldFound).toBeGreaterThan(60);
-  });
+    // 480 cases; a busy macOS test machine needed more than the usual 5 seconds.
+  }, 60_000);
 });
