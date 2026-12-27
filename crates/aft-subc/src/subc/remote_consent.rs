@@ -62,14 +62,15 @@ fn display(value: &str) -> String {
         .collect()
 }
 
-fn reason(agent: &str, peer: &str, folder: &str, mode: Mode) -> String {
-    let action = match mode {
-        Mode::Read => "read files in",
-        Mode::ReadWrite => "read and edit files in",
+fn reason(agent: &str, peer: &str, folder: &str, mode: Mode) -> super::card_words::CardText {
+    use super::card_words;
+    let wording = match mode {
+        Mode::Read => card_words::REMOTE_READ,
+        Mode::ReadWrite => card_words::REMOTE_WRITE,
     };
     let mut names = [agent, peer, folder].map(|name| name.chars().collect::<Vec<_>>());
-    let sentence_len = format!(" on  wants to {action} .").len();
-    let mut excess = (sentence_len + names.iter().map(Vec::len).sum::<usize>()).saturating_sub(160);
+    let mut excess =
+        (wording.fixed_len() + names.iter().map(Vec::len).sum::<usize>()).saturating_sub(160);
     for name in &mut names {
         let cut = excess.min(name.len().saturating_sub(1));
         if cut != 0 {
@@ -81,7 +82,7 @@ fn reason(agent: &str, peer: &str, folder: &str, mode: Mode) -> String {
         }
     }
     let [agent, peer, folder] = names.map(|name| name.into_iter().collect::<String>());
-    format!("{agent} on {peer} wants to {action} {folder}.")
+    wording.names(&[&agent, &peer, &folder])
 }
 
 struct Card {
@@ -138,7 +139,8 @@ impl Card {
                 .unwrap_or(&path),
         );
         let pattern = consent::tree_pattern(&path);
-        let open = consent::ConsentCall {
+        let reason = reason(&agent, &peer, &folder, call.mode);
+        let mut open = consent::ConsentCall {
             scope: consent::selector(&call.scope),
             project_root: call.folder.clone(),
             session: call.session.clone(),
@@ -152,13 +154,14 @@ impl Card {
                     "write"
                 },
                 &path,
-                &reason(&agent, &peer, &folder, call.mode),
+                &reason.english,
                 &call.args_hash,
                 &pattern,
                 None,
             ),
             timeout: REQUEST_TIMEOUT,
         };
+        super::card_words::describe(&mut open.params, "reason", &reason);
         (
             group,
             Self {

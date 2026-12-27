@@ -138,11 +138,10 @@ pub(super) fn filing_refusal() -> ConsentError {
     }
 }
 
-/// Only cards with a check or the everyday mark consult the catalog. No error
-/// retries with a weaker body.
+/// A retry without wording must keep the original presence requirements.
 pub(in crate::subc) async fn file(
     transport: &dyn ConsentTransport,
-    call: ConsentCall,
+    mut call: ConsentCall,
 ) -> Result<String, ConsentError> {
     if is_everyday(&call.params) && !transport.owns_card_check_setting(call.timeout).await {
         return Err(ConsentError::Refused {
@@ -154,9 +153,9 @@ pub(in crate::subc) async fn file(
     if check && !transport.supports_card_presence(call.timeout).await {
         return Err(filing_refusal());
     }
+    super::card_words::describe_permission(&mut call.params);
     let request = call.params.clone();
-    transport
-        .call(call)
+    super::card_words::file(transport, call, |call| transport.call(call))
         .await
         .and_then(|reply| sandbox_escape::decode_elicitation_id(&request, &reply))
 }

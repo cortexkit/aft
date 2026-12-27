@@ -154,16 +154,21 @@ impl SealedTextConsent {
             params,
             timeout,
         };
-        tokio::time::timeout(timeout, self.transport.call(call))
-            .await
-            .map_err(|_| SealedTextConsentError::Unavailable)?
-            .map_err(|error| match error {
-                super::consent::ConsentError::Unavailable(_) => SealedTextConsentError::Unavailable,
-                super::consent::ConsentError::ScopeGone(_) => SealedTextConsentError::ScopeGone,
-                super::consent::ConsentError::Refused { code, .. } => {
-                    SealedTextConsentError::Refused { code }
-                }
-            })
+        super::card_words::file(&*self.transport, call, |call| async move {
+            tokio::time::timeout(timeout, self.transport.call(call))
+                .await
+                .map_err(|_| {
+                    super::consent::ConsentError::Unavailable("consent request timed out".into())
+                })?
+        })
+        .await
+        .map_err(|error| match error {
+            super::consent::ConsentError::Unavailable(_) => SealedTextConsentError::Unavailable,
+            super::consent::ConsentError::ScopeGone(_) => SealedTextConsentError::ScopeGone,
+            super::consent::ConsentError::Refused { code, .. } => {
+                SealedTextConsentError::Refused { code }
+            }
+        })
     }
 
     pub async fn request(

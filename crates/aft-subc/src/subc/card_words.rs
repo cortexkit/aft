@@ -1,0 +1,196 @@
+//! AFT's wording for approval filings and the optional wire extension.
+
+use super::{ConsentCall, ConsentError, ConsentTransport};
+use cortexkit_causes::{Phrase, PhraseDefinition, StaticPhraseDefinition, StaticValueSpec, Text};
+use serde_json::{json, Value};
+use std::future::Future;
+use subc_client_rs::CatalogEntry;
+
+pub(super) const CAPABILITY: &str = "card-words/v1";
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+pub(super) fn advertised(entries: &[CatalogEntry]) -> bool {
+    entries
+        .iter()
+        .find(|entry| entry.module_id == super::consent::CINGULATE_MODULE_ID)
+        .and_then(|entry| aft_base::protocol::catalog_presence::capability_claim(entry, CAPABILITY))
+        .unwrap_or(false)
+}
+
+/// Send words only to a peer that advertises them. A refusal with code
+/// `elicitation_invalid_request` leaves no card; a lost reply might not.
+pub(crate) async fn file<F>(
+    transport: &dyn ConsentTransport,
+    mut call: ConsentCall,
+    send: impl Fn(ConsentCall) -> F,
+) -> Result<Value, ConsentError>
+where
+    F: Future<Output = Result<Value, ConsentError>>,
+{
+    if call.method == "consent.request" {
+        if let Some(words) = call.params.as_object_mut().and_then(|p| p.remove("words")) {
+            if matches!(
+                call.params["kind"].as_str(),
+                Some("tool_permission" | "macos_permission" | "consent")
+            ) && transport.supports_card_words(call.timeout).await
+            {
+                let mut worded = call.clone();
+                worded.params["words"] = words;
+                match send(worded).await {
+                    Err(ConsentError::Refused { code, .. })
+                        if code == "elicitation_invalid_request" => {}
+                    result => return result,
+                }
+            }
+        }
+    }
+    send(call).await
+}
+
+pub(crate) struct CardText {
+    pub english: String,
+    pub words: Option<Text>,
+}
+
+impl CardText {
+    pub(crate) fn as_written(english: &str) -> Self {
+        Self {
+            english: english.into(),
+            words: Some(Text::AsWritten),
+        }
+    }
+}
+
+pub(crate) struct Wording {
+    definition: StaticPhraseDefinition,
+    english: &'static [&'static str],
+}
+
+impl Wording {
+    pub(crate) const fn literal(&self) -> &'static str {
+        self.english[0]
+    }
+
+    pub(crate) fn fixed_len(&self) -> usize {
+        self.english.iter().map(|part| part.chars().count()).sum()
+    }
+
+    pub(crate) fn fixed(&self) -> CardText {
+        self.text([])
+    }
+
+    pub(crate) fn names(&self, names: &[&str]) -> CardText {
+        self.text(
+            names
+                .iter()
+                .map(|name| (name.to_string(), cortexkit_causes::Value::name(*name))),
+        )
+    }
+
+    pub(crate) fn count(&self, count: u64) -> CardText {
+        self.text([(count.to_string(), cortexkit_causes::Value::count(count))])
+    }
+
+    fn text(
+        &self,
+        values: impl IntoIterator<Item = (String, cortexkit_causes::Value)>,
+    ) -> CardText {
+        let mut english = self.literal().to_owned();
+        let mut phrase = Phrase::new(self.definition.code);
+        let mut values = values.into_iter();
+        for (spec, suffix) in self.definition.values.iter().zip(&self.english[1..]) {
+            let (display, value) = values.next().expect("every card phrase value is supplied");
+            english.push_str(&display);
+            english.push_str(suffix);
+            phrase = phrase.with_value(spec.name, value);
+        }
+        debug_assert!(values.next().is_none());
+        let text = Text::Phrase(phrase);
+        CardText {
+            english,
+            words: text.check().ok().map(|()| text),
+        }
+    }
+}
+
+macro_rules! wordings {
+    ($($id:ident : $code:literal, $place:literal, $about:literal, [$($english:literal),+], [$($value:expr),*];)+) => {
+        $(pub(crate) const $id: Wording = Wording {
+            definition: StaticPhraseDefinition::new($code, $place, $about).with_values(&[$($value),*]),
+            english: &[$($english),+],
+        };)+
+
+        pub(in crate::subc) fn definitions() -> impl Iterator<Item = PhraseDefinition> {
+            [$(&$id),+].into_iter().map(|wording| (&wording.definition).into())
+        }
+    };
+}
+
+const fn name(key: &'static str) -> StaticValueSpec {
+    StaticValueSpec::new(key, cortexkit_causes::ValueType::Name)
+}
+
+wordings! {
+    READ_TREE: "permission_read_tree", "sentence", "Reason for permission to read a folder tree.", ["Covers reading everything in this folder, except places that are always closed, such as saved logins."], [];
+    READ_FILE: "permission_read_file", "sentence", "Reason for permission to read one file.", ["Covers reading this file only."], [];
+    WRITE_TREE: "permission_write_tree", "sentence", "Reason for permission to read and change a folder tree.", ["Covers reading and changing everything in this folder, except places that are always closed, such as saved logins."], [];
+    WRITE_FILE: "permission_write_file", "sentence", "Reason for permission to read and change one file.", ["Covers reading and changing this file only."], [];
+    SHELL: "permission_bash", "sentence", "Reason for permission to run a shell command.", ["bash command requires permission"], [];
+    REMOTE_READ: "permission_remote_read", "sentence", "Reason for a Fonso on another computer to read a folder.", ["", " on ", " wants to read files in ", "."], [name("agent"), name("computer"), name("folder")];
+    REMOTE_WRITE: "permission_remote_write", "sentence", "Reason for a Fonso on another computer to read and edit a folder.", ["", " on ", " wants to read and edit files in ", "."], [name("agent"), name("computer"), name("folder")];
+    MACOS_STEPS: "permission_macos_steps", "sentence", "Instructions for allowing a program to read a folder in macOS System Settings.", ["System Settings → Privacy & Security → Files and Folders: allow ", " access to this folder, then retry."], [name("program")];
+    COMMAND: "local_secret_command", "label", "Label for the command that needs local credentials.", ["Command"], [];
+    FOLDER: "local_secret_folder", "label", "Label for the folder where the command runs.", ["Folder"], [];
+    PURPOSE: "local_secret_purpose", "label", "Label for the Fonso's own explanation of the command.", ["The Fonso says"], [];
+    EXPECTS: "local_secret_expects", "label", "Label for the Fonso's description of what sudo will do.", ["The Fonso expects"], [];
+    UNDOABLE: "local_secret_undoable", "label", "Label introducing the Fonso's claim about whether sudo can be undone.", ["The Fonso says it can be undone"], [];
+    UNDOABLE_YES: "local_secret_undoable_yes", "value", "The Fonso says the command can be undone.", ["yes"], [];
+    UNDOABLE_NO: "local_secret_undoable_no", "value", "The Fonso says the command cannot be undone.", ["no"], [];
+    UNDOABLE_UNKNOWN: "local_secret_undoable_unknown", "value", "The Fonso does not know whether the command can be undone.", ["unknown"], [];
+    SUDO_TITLE: "local_secret_sudo_title", "title", "Title asking for a one-use sudo password on a computer.", ["Type the password for sudo on ", "?"], [name("computer")];
+    SUDO_PROMPT: "local_secret_sudo_prompt", "sentence", "Warning shown when asking for a sudo password.", ["Runs as root, outside AFT's sandbox."], [];
+    SUDO_PASSWORD: "local_secret_sudo_password", "label", "Label of the password input for a sudo user on a computer.", ["Password for ", " on ", ""], [name("user"), name("computer")];
+    SSH_TITLE: "local_secret_ssh_title", "title", "Title asking to allow an ssh login.", ["Allow ssh login"], [];
+    SSH_PROMPT: "local_secret_ssh_prompt", "sentence", "Question asking to use an ssh key to log in as the named user at the named host.", ["Use your ssh key to log in to ", "@", "?"], [name("user"), name("host")];
+    SSH_ALLOWS: "local_secret_ssh_allows", "label", "Label for the fact explaining the access an ssh login gives.", ["What it allows"], [];
+    SSH_SHELL: "local_secret_ssh_shell", "value", "Fact explaining that ssh gives the Fonso a shell on a host as a user.", ["A login gives the Fonso a shell on ", " as ", "."], [name("host"), name("user")];
+    SSH_PASSPHRASE_TITLE: "local_secret_ssh_passphrase_title", "title", "Title asking for the passphrase to a key used for an ssh login.", ["Type the passphrase for ", " to log in to ", "@", "?"], [name("file"), name("user"), name("host")];
+    SSH_PASSPHRASE_PROMPT: "local_secret_ssh_passphrase_prompt", "sentence", "Explains custody of the passphrase and the shell access that an ssh login gives.", ["AFT unlocks the key itself; ssh never sees the passphrase. A login gives the Fonso a shell on ", " as ", "."], [name("host"), name("user")];
+    SSH_PASSPHRASE: "local_secret_ssh_passphrase", "label", "Label of the passphrase input for a key file.", ["Passphrase for key ", ""], [name("file")];
+    GIT_PUSH_TITLE: "local_secret_git_push_title", "title", "Title asking to allow a git push.", ["Allow git push"], [];
+    GIT_PUSH_PROMPT: "local_secret_git_push_prompt", "sentence", "Question asking to use saved credentials to push to a git repository.", ["Let git push to ", " with your saved credentials?"], [name("repository")];
+    GIT_FETCH_TITLE: "local_secret_git_fetch_title", "title", "Title asking to allow a git fetch.", ["Allow git fetch"], [];
+    GIT_FETCH_PROMPT: "local_secret_git_fetch_prompt", "sentence", "Question asking to use saved credentials to fetch from a git repository.", ["Let git fetch from ", " with your saved credentials?"], [name("repository")];
+    GIT_HOW: "local_secret_git_how", "label", "Label for the fact explaining how saved git sign-in is used.", ["How it works"], [];
+    GIT_TOKEN: "local_secret_git_token", "value", "Fact explaining which host receives the saved git sign-in and that git never sees the token.", ["Git never sees the token. AFT adds your saved sign-in only to requests to ", "."], [name("host")];
+    SEND: "local_secret_send", "button", "Answer sending the typed password or passphrase for this command.", ["Send"], [];
+    DECLINE: "local_secret_decline", "button", "Answer declining use of a local credential.", ["Decline"], [];
+    ONCE: "local_secret_allow_once", "button", "Answer allowing use of a local credential once.", ["Allow once"], [];
+    HOUR: "local_secret_allow_hours", "button", "Answer allowing use of a local credential for the stated number of hours.", ["Allow for ", " hour"], [StaticValueSpec::new("hours", cortexkit_causes::ValueType::Count)];
+    SESSION: "local_secret_allow_session", "button", "Answer allowing use of a local credential for the current session.", ["Allow for this session"], [];
+}
+
+/// Reuse the wording of a recorded filesystem or shell ask without changing
+/// its stored body. An older or unknown reason stays English.
+pub(super) fn describe_permission(params: &mut Value) {
+    if params["kind"] != "tool_permission"
+        || params.get("words").is_some()
+        || params.get("no_answer").is_some()
+    {
+        return;
+    }
+    for wording in [READ_TREE, READ_FILE, WRITE_TREE, WRITE_FILE, SHELL] {
+        if params["reason"] == wording.literal() {
+            describe(params, "reason", &wording.fixed());
+            break;
+        }
+    }
+}
+
+pub(super) fn describe(params: &mut Value, field: &str, text: &CardText) {
+    if let Some(words) = &text.words {
+        params["words"] = json!({field: words});
+    }
+}

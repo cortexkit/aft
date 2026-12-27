@@ -297,6 +297,10 @@ pub trait ConsentTransport: Send + Sync {
         Box::pin(async { false })
     }
 
+    fn supports_card_words(&self, _timeout: Duration) -> presence::CapabilityFuture {
+        Box::pin(async { false })
+    }
+
     /// Whether Cingulate itself decides which everyday cards need a check.
     fn owns_card_check_setting(&self, _timeout: Duration) -> presence::CapabilityFuture {
         Box::pin(async { false })
@@ -925,6 +929,18 @@ impl ConsentTransport for SharedSubcConsent {
 
     fn owns_card_check_setting(&self, timeout: Duration) -> presence::CapabilityFuture {
         self.claims(&presence::SETTING, timeout)
+    }
+
+    fn supports_card_words(&self, timeout: Duration) -> presence::CapabilityFuture {
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            tokio::time::timeout(timeout, transport.cingulate())
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                .is_some_and(card_words::advertised)
+        })
     }
 
     fn tells_late_answers(&self, timeout: Duration) -> presence::CapabilityFuture {
@@ -2434,7 +2450,7 @@ fn prepare_shell(
         tool,
         "exec",
         &path_field(cwd),
-        "bash command requires permission",
+        card_words::SHELL.literal(),
         &key.args_hash,
         command,
         None,
@@ -2462,10 +2478,10 @@ fn prepare_shell(
     }))
 }
 
-const READ_TREE_SCOPE_REASON: &str = "Covers reading everything in this folder, except places that are always closed, such as saved logins.";
-pub const READ_FILE_SCOPE_REASON: &str = "Covers reading this file only.";
-pub const WRITE_TREE_SCOPE_REASON: &str = "Covers reading and changing everything in this folder, except places that are always closed, such as saved logins.";
-const WRITE_FILE_SCOPE_REASON: &str = "Covers reading and changing this file only.";
+const READ_TREE_SCOPE_REASON: &str = card_words::READ_TREE.literal();
+pub const READ_FILE_SCOPE_REASON: &str = card_words::READ_FILE.literal();
+pub const WRITE_TREE_SCOPE_REASON: &str = card_words::WRITE_TREE.literal();
+const WRITE_FILE_SCOPE_REASON: &str = card_words::WRITE_FILE.literal();
 
 pub fn scope_reason(grant: &AccessGrant) -> String {
     match (grant.operation, grant.kind) {
@@ -4128,6 +4144,13 @@ pub fn macos_request_params(folder: &str, program: &str, steps: &str) -> Value {
     json!({"kind":"macos_permission","folder":folder,"program":program,"steps":steps})
 }
 
+pub(super) fn macos_card(folder: &str, program: &str) -> Value {
+    let steps = card_words::MACOS_STEPS.names(&[program]);
+    let mut params = macos_request_params(folder, program, &steps.english);
+    card_words::describe(&mut params, "steps", &steps);
+    params
+}
+
 /// Withdraw macOS access cards from earlier builds without delaying route binds.
 #[cfg(target_os = "macos")]
 pub(super) fn start_macos_permission_cleanup(app: Arc<crate::context::App>, path: PathBuf) {
@@ -4299,22 +4322,24 @@ pub async fn macos_permissions(
         let id = match id {
             Some(id) => id,
             None => {
-                let params = macos_request_params(&folder, program, &format!("System Settings → Privacy & Security → Files and Folders: allow {program} access to this folder, then retry."));
-                let result = tokio::time::timeout(
-                    UNARY_TIMEOUT,
-                    transport.call(ConsentCall {
-                        scope: scope.clone(),
-                        project_root: PathBuf::from(&root),
-                        session: session.clone(),
-                        method: "consent.request",
-                        params,
-                        timeout: UNARY_TIMEOUT,
-                    }),
-                )
-                .await
-                .map_err(|_| {
-                    ConsentError::Unavailable("macOS permission card request timed out".into())
-                })?;
+                let request = ConsentCall {
+                    scope: scope.clone(),
+                    project_root: PathBuf::from(&root),
+                    session: session.clone(),
+                    method: "consent.request",
+                    params: macos_card(&folder, program),
+                    timeout: UNARY_TIMEOUT,
+                };
+                let result = card_words::file(&*transport, request, |call| async {
+                    tokio::time::timeout(UNARY_TIMEOUT, transport.call(call))
+                        .await
+                        .map_err(|_| {
+                            ConsentError::Unavailable(
+                                "macOS permission card request timed out".into(),
+                            )
+                        })?
+                })
+                .await;
                 let result = match result {
                     Err(error @ ConsentError::Refused { .. }) if matches!(&error, ConsentError::Refused { code, .. } if code == "access_macos_only" || code == "access_informational") =>
                     {
