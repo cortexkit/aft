@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/windows-mxc-backend.yml
+      - crates/aft-db/src/sandbox_profile.rs
       - crates/aft-mxc-launch/**
       - crates/aft-shell/src/sandbox_spawn/**
       - crates/aft-shell/src/bash_background/**

@@ -311,7 +311,9 @@ pub struct LocalSecretProfile {
     pub agent_channel: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<LocalSecretProxy>,
-    /// AFT's other files for the call, which it may read but not change.
+    /// AFT's other files for the call, which it may read but not change. On
+    /// Windows also folders of such files: programs are found there by listing
+    /// the folders of `PATH`, which a rule for a file alone doesn't allow.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_only_files: Vec<PathBuf>,
 }
@@ -379,10 +381,9 @@ impl LocalSecretProfile {
             self.read_only_files.clone(),
             "local_secret.read_only_files",
         )?;
-        let changed = self
-            .read_only_files
-            .iter()
-            .any(|file| !canonical.contains(file) || !file.is_file());
+        let changed = self.read_only_files.iter().any(|file| {
+            !canonical.contains(file) || !(file.is_file() || cfg!(windows) && file.is_dir())
+        });
         if changed {
             return Err(SandboxProfileError::new(
                 "a read-only file changed its path or type",
@@ -395,6 +396,25 @@ impl LocalSecretProfile {
             read_only_files: self.read_only_files,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_call_gets_a_folder_of_secret_files_only_on_windows() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().canonicalize().unwrap();
+    let file = folder.join("known_hosts");
+    std::fs::write(&file, "").unwrap();
+    let check = |path: &Path| {
+        LocalSecretProfile {
+            read_only_files: vec![path.to_owned()],
+            ..Default::default()
+        }
+        .canonicalize()
+    };
+    check(&file).unwrap();
+    assert_eq!(check(&folder).is_ok(), cfg!(windows));
+    assert!(check(&folder.join("missing")).is_err());
 }
 
 fn is_false(value: &bool) -> bool {
