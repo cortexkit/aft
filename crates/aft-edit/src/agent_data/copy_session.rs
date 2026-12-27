@@ -236,8 +236,7 @@ fn copy_inner(
         ));
     }
     let mut locked = stores
-        .try_copy(&from, &to, source, target)
-        .map_err(Error::Unavailable)?
+        .try_copy(&from, &to, source, target)?
         .ok_or(Error::Busy)?;
     if !locked
         .target_can_copy(receipt.pending, receipt.plan.as_ref())

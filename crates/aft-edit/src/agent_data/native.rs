@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::copy_session::paths::{CopyPath, CopyPaths};
 use super::copy_session::plan::{Plan, Projection};
+use super::copy_session::Error as CopyError;
 use super::participant::{ResolvedSession, SessionStores};
 use super::{DropCounts, ExpectedState, GroupKey, ProjectRegistry, SessionSnapshot, SnapshotGroup};
 use crate::backup::namespace::{self, AgentHistory, Namespace, AGENT_SEGMENT};
@@ -151,17 +152,19 @@ impl NativeStores {
         to: &ResolvedSession,
         source: Namespace,
         target: Namespace,
-    ) -> Result<Option<CopyStores>, String> {
+    ) -> Result<Option<CopyStores>, CopyError> {
         let (source_undo, source_checkpoints) = self.stores(from, &source);
         let (target_undo, target_checkpoints) = self.stores(to, &target);
         // Checkpoint commands can consult undo, so take their lock first.
-        let Some(checkpoint_fence) =
-            source_checkpoints.try_copy_checkpoint_fence(&source.session)?
+        let Some(checkpoint_fence) = source_checkpoints
+            .try_copy_checkpoint_fence(&source.session)
+            .map_err(CopyError::Unavailable)?
         else {
             return Ok(None);
         };
-        let Some(undo_fence) =
-            source_undo.try_copy_backup_fence(&source.session, &target_undo, &target.session)?
+        let Some(undo_fence) = source_undo
+            .try_copy_backup_fence(&source.session, &target_undo, &target.session)
+            .map_err(CopyError::Unavailable)?
         else {
             return Ok(None);
         };
@@ -414,7 +417,7 @@ impl SessionStores for NativeStores {
         let undo_fence = backups
             .try_copy_backup_fence(&ns.session, &backups, &ns.session)?
             .ok_or("undo namespace is busy")?;
-        if self.resolve(session)? != ns {
+        if self.resolve(session).map_err(|error| error.to_string())? != ns {
             return Err("history namespace changed during import; retry".into());
         }
         backups.install_portable_undo_inner(&ns.session, projection, Some(&undo_fence), false)?;
