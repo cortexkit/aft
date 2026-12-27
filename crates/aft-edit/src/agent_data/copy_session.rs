@@ -78,6 +78,21 @@ pub enum Error {
     AgentBoundary,
     TargetNotEmpty,
     Unavailable(String),
+    UnavailableBeforeCopy(String),
+    Database(rusqlite::Error),
+    DatabaseLock(String),
+    SessionOwnedByAnotherAgent(String),
+}
+
+impl From<super::native::ResolveError> for Error {
+    fn from(error: super::native::ResolveError) -> Self {
+        use super::native::ResolveError;
+        match error {
+            ResolveError::Database(error) => Self::Database(error),
+            ResolveError::Lock(detail) => Self::DatabaseLock(detail),
+            ResolveError::OtherAgent => Self::SessionOwnedByAnotherAgent(error.to_string()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -101,7 +116,13 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
         Err(Error::Busy) => "refused:busy",
         Err(Error::AgentBoundary) => "refused:agent_boundary",
         Err(Error::TargetNotEmpty) => "refused:target_not_empty",
-        Err(Error::Unavailable(_)) => "refused:unavailable",
+        Err(
+            Error::Unavailable(_)
+            | Error::UnavailableBeforeCopy(_)
+            | Error::Database(_)
+            | Error::DatabaseLock(_)
+            | Error::SessionOwnedByAnotherAgent(_),
+        ) => "refused:unavailable",
     };
     // Directory undo rows are unsupported; they contribute to skipped, not copied rows.
     crate::slog_info!(
@@ -148,12 +169,7 @@ fn copy_inner(
     if from_harness == to_harness && request.from.session == request.to.session {
         let native =
             crate::backup::namespace::Namespace::native(&from_harness, &request.from.session);
-        if stores
-            .resolve_native(native)
-            .map_err(Error::Unavailable)?
-            .segment
-            != crate::backup::namespace::AGENT_SEGMENT
-        {
+        if stores.resolve_native(native)?.segment != crate::backup::namespace::AGENT_SEGMENT {
             return Err(Error::Invalid(
                 "Source and target must be different sessions.",
             ));
@@ -185,8 +201,8 @@ fn copy_inner(
     let (root, keyless) = root;
     let from = request.from.resolve(from_harness, root.to_path_buf());
     let to = request.to.resolve(to_harness, root.to_path_buf());
-    let source = stores.resolve(&from).map_err(Error::Unavailable)?;
-    let target = stores.resolve(&to).map_err(Error::Unavailable)?;
+    let source = stores.resolve(&from)?;
+    let target = stores.resolve(&to)?;
     use crate::backup::namespace::AGENT_SEGMENT;
     if source.segment == AGENT_SEGMENT || target.segment == AGENT_SEGMENT {
         // An agent's history belongs to the agent, so its next session finds it
@@ -211,9 +227,7 @@ fn copy_inner(
     let _native = stores
         .lock_native_sessions(&[&from, &to])
         .map_err(Error::Unavailable)?;
-    if stores.resolve(&from).map_err(Error::Unavailable)? != source
-        || stores.resolve(&to).map_err(Error::Unavailable)? != target
-    {
+    if stores.resolve(&from)? != source || stores.resolve(&to)? != target {
         return Err(Error::Busy);
     }
     if source == target {
@@ -222,8 +236,7 @@ fn copy_inner(
         ));
     }
     let mut locked = stores
-        .try_copy(&from, &to, source, target)
-        .map_err(Error::Unavailable)?
+        .try_copy(&from, &to, source, target)?
         .ok_or(Error::Busy)?;
     if !locked
         .target_can_copy(receipt.pending, receipt.plan.as_ref())

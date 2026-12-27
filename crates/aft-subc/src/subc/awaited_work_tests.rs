@@ -334,7 +334,7 @@ mod bash_background {
             "/bin/bash".into(),
             None,
             None,
-            crate::bash_background::HardKill::from_timeout_ms(Some(12_000)),
+            crate::bash_background::HardKill::from_timeout_ms(Some(60_000)),
             ctx,
             false,
             req.params["background"] == true || req.params["pty"] == true,
@@ -406,10 +406,15 @@ mod bash_background {
             service: Option<Arc<Service>>,
             worker: bool,
         ) -> mpsc::Receiver<bash::BashDeferredCompletion> {
-            self.start_with_args(
+            // The clock stands still: a start that takes long on a busy machine
+            // would otherwise be past the moment for opening the item, and the
+            // reply would then wait for the command's end.
+            let (_, budget) = held_reply_budget();
+            self.start_with_budget(
                 service,
                 worker,
                 json!({"description":"Check\t output\n","background":true,"block_to_completion":true}),
+                budget,
             )
         }
 

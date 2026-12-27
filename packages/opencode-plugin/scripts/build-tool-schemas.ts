@@ -101,13 +101,15 @@ async function main() {
       stderr: "inherit",
       // The compiler cache wrapper has hung on its socket during local Cargo builds.
       env: { ...process.env, CARGO_BUILD_RUSTC_WRAPPER: "", RUSTC_WRAPPER: "" },
-      timeout: 10 * 60 * 1000,
+      // Compiling it takes about 5 minutes, but a slow GitHub machine once needed
+      // more than 10 and stopped a release between crates.io and npm.
+      timeout: 40 * 60 * 1000,
       killSignal: "SIGKILL",
     });
     const hashlineJson = await new Response(generator.stdout).text();
     if ((await generator.exited) !== 0) {
       throw new Error(
-        "governed hashline edit schema generator failed (or exceeded its 10-minute bound)",
+        "governed hashline edit schema generator failed (or exceeded its 40-minute bound)",
       );
     }
     if (checkOnly) {

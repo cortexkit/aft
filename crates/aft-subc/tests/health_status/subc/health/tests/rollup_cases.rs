@@ -58,7 +58,7 @@ fn health_unavailable_rollup_reports_degraded_status_and_reason() {
     let metrics = DispatchPathMetrics::new();
     let report = build_health_report(&cache, &executor, &HashMap::new(), &metrics, &app);
     assert_eq!(report.status, HealthStatus::Degraded);
-    assert_eq!(report.summary.as_deref(), Some("Code Tools works, but its first health check isn't ready. Look again in a few minutes."));
+    assert_eq!(report.summary.as_deref(), Some("Agent Foundational Toolkit works, but its first health check isn't ready. Look again in a few minutes."));
     let detail = report.detail.unwrap();
     assert!(
         detail.contains("health diagnostic snapshot is being refreshed")

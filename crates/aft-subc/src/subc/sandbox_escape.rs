@@ -31,6 +31,8 @@ const PARTLY_READ: &str = "partly_read";
 #[path = "sandbox_escape/program_offer.rs"]
 mod program_offer;
 #[cfg(unix)]
+pub(in crate::subc) use program_offer::save_recovered;
+#[cfg(unix)]
 type OfferDrafts = Vec<aft_engine::sandbox_spawn::sandbox_escape::ProgramOfferDraft>;
 #[cfg(not(unix))]
 type OfferDrafts = ();
@@ -212,7 +214,46 @@ fn agent_of(stamp: &ScopeStamp) -> Option<String> {
         .cloned()
 }
 
+pub(in crate::subc) fn head_default_scope(
+    ctx: &AppContext,
+    identity: Option<&RouteIdentity>,
+) -> crate::sandbox_spawn::HeadEscapeScope {
+    // A connected plugin can name a harness without a scope that can ask the
+    // person to approve a host command. Use the same check as escape preflight.
+    crate::sandbox_spawn::head_escape_scope(
+        ctx.is_daemon_mode()
+            && identity.is_some_and(|identity| {
+                !crate::sandbox_spawn::principal_requires_strict(&identity.spawn_principal)
+                    && consent_stamp(identity).is_some_and(|stamp| stamp.kind == ScopeKind::Head)
+            }),
+    )
+}
+
+pub(in crate::subc) fn head_launch_scope(
+    ctx: &AppContext,
+    identity: Option<&RouteIdentity>,
+    worker: bool,
+) -> crate::sandbox_spawn::HeadEscapeScope {
+    let scope = head_default_scope(ctx, identity);
+    if !worker && ctx.config().sandbox.profile_explicit.head_off_from_project {
+        if let Some(identity) = identity {
+            if crate::sandbox_spawn::effective_sandbox_mode(ctx, &identity.spawn_principal)
+                == SandboxMode::Credentials
+            {
+                tracing::warn!(
+                    setting = "sandbox.profile.head",
+                    tier = "project",
+                    value = "off",
+                    "Projects may only select a stricter sandbox profile; ignoring the project setting"
+                );
+            }
+        }
+    }
+    scope
+}
+
 fn level(ctx: &AppContext, identity: &RouteIdentity, worker: bool) -> SandboxMode {
+    let _head_default = head_default_scope(ctx, Some(identity));
     crate::sandbox_spawn::with_worker_jail(worker, || {
         crate::sandbox_spawn::effective_sandbox_mode(ctx, &identity.spawn_principal)
     })
@@ -241,6 +282,128 @@ fn remote_requested(arguments: &Value) -> bool {
         .get("runon")
         .and_then(Value::as_str)
         .is_some_and(|runon| !runon.trim().is_empty())
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+mod head_default_tests {
+    use super::*;
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode, ConfigTier};
+    use crate::sandbox_spawn::with_implicit_profile_availability_for_test;
+
+    fn setup() -> (
+        tempfile::TempDir,
+        Arc<AppContext>,
+        RouteIdentity,
+        RouteIdentity,
+    ) {
+        use super::super::super::test_support::*;
+        let (dir, root) = test_root("implicit-head");
+        let plugin =
+            route_identity_with_harness(&root, "plugin", BindTrust::FirstParty, "opencode");
+        let mut head = route_identity_with_harness(&root, "head", BindTrust::FirstParty, "runner");
+        Arc::get_mut(&mut head.0).unwrap().scope = Some(
+            serde_json::from_value(json!({
+                "owner": {"kind":"reserved", "module_id":"prefrontal-core"},
+                "ref": "head-scope", "scope_epoch": 1, "kind": "head", "owner_authorized": true,
+            }))
+            .unwrap(),
+        );
+        (dir, test_ctx(), head, plugin)
+    }
+
+    #[test]
+    fn implicit_head_uses_credentials_only_when_the_route_can_file_a_card() {
+        let (dir, ctx, head, plugin) = setup();
+        with_implicit_profile_availability_for_test(true, || {
+            assert_eq!(level(&ctx, &head, false), SandboxMode::Off);
+            ctx.app()
+                .set_subc_connection_file(dir.path().join("connection.json"));
+            assert_eq!(level(&ctx, &plugin, false), SandboxMode::Off);
+            assert!(!offered(&ctx, &plugin));
+            assert_eq!(level(&ctx, &head, false), SandboxMode::Credentials);
+            assert!(offered(&ctx, &head));
+            let args = json!({"command":"git status", "escape_sandbox":"Check the host checkout"});
+            let active = || level(&ctx, &head, false) != SandboxMode::Off;
+            assert!(preflight(&head, "escape", &args, active).is_none());
+            let refused = preflight(&plugin, "escape", &args, || true).unwrap();
+            assert_eq!(
+                refused.data["message"],
+                aft_engine::sandbox_spawn::sandbox_escape::NO_CARD
+            );
+            {
+                let _scope = head_launch_scope(&ctx, Some(&head), false);
+                assert!(crate::sandbox_spawn::native_sandbox_enforced(
+                    &ctx,
+                    &head.spawn_principal
+                ));
+            }
+            assert!(!crate::sandbox_spawn::native_sandbox_enforced(
+                &ctx,
+                &head.spawn_principal
+            ));
+        });
+    }
+
+    #[test]
+    fn implicit_head_falls_back_but_an_explicit_credentials_level_stays_active() {
+        let (dir, ctx, head, _) = setup();
+        ctx.app()
+            .set_subc_connection_file(dir.path().join("connection.json"));
+        with_implicit_profile_availability_for_test(true, || {
+            assert_eq!(level(&ctx, &head, false), SandboxMode::Credentials);
+        });
+        with_implicit_profile_availability_for_test(false, || {
+            assert_eq!(level(&ctx, &head, false), SandboxMode::Off);
+            assert!(!offered(&ctx, &head));
+            ctx.update_config(|cfg| {
+                cfg.sandbox.profile.head = SandboxMode::Credentials;
+                cfg.sandbox.profile_explicit.head = true;
+            });
+            assert_eq!(level(&ctx, &head, false), SandboxMode::Credentials);
+        });
+    }
+
+    #[test]
+    fn implicit_head_is_a_project_floor_but_personal_off_wins() {
+        let (dir, ctx, head, plugin) = setup();
+        ctx.app()
+            .set_subc_connection_file(dir.path().join("connection.json"));
+        let profile = |head| json!({"sandbox": {"profile": {"head": head}}});
+        let tier = |tier: &str, doc: Value| ConfigTier {
+            tier: tier.into(),
+            source: tier.into(),
+            doc: doc.to_string(),
+        };
+        with_implicit_profile_availability_for_test(true, || {
+            for (user, project, expected) in [
+                (json!({}), profile("off"), SandboxMode::Credentials),
+                (
+                    json!({}),
+                    json!({"harnesses":{"runner":profile("off")}}),
+                    SandboxMode::Credentials,
+                ),
+                (profile("off"), json!({}), SandboxMode::Off),
+                (
+                    json!({"harnesses":{"runner":profile("off")}}),
+                    json!({}),
+                    SandboxMode::Off,
+                ),
+                (json!({}), profile("standard"), SandboxMode::Standard),
+                (profile("strict"), profile("off"), SandboxMode::Strict),
+            ] {
+                let config = resolve_config_for_mode(
+                    &[tier("user", user.clone()), tier("project", project.clone())],
+                    Some(&crate::harness::Harness::Runner),
+                    ConfigMode::Subc(None),
+                );
+                assert!(config.errors.is_empty(), "{:?}", config.errors);
+                let configured = config.config.sandbox.profile.head;
+                ctx.update_config(|cfg| cfg.sandbox = config.config.sandbox);
+                assert_eq!(level(&ctx, &head, false), expected, "{user}, {project}");
+                assert_eq!(level(&ctx, &plugin, false), configured, "{user}, {project}");
+            }
+        });
+    }
 }
 
 /// Refuse inapplicable calls before dispatch, grant creation or card filing.
@@ -877,7 +1040,9 @@ fn prepare_locked(
                 // This card cannot accept a replacement token, including on
                 // a retry after the process that filed it has gone away.
                 if recovery_is_live_only(&request) {
-                    asks::discard(conn, &key)?;
+                    if record.elicitation_id.is_none() {
+                        asks::discard(conn, &key)?;
+                    }
                     return Ok(Prep::LostEscape);
                 }
                 grant
@@ -918,7 +1083,7 @@ fn prepare_locked(
         partly_read,
     );
     presence::mark_everyday(&mut request, everyday);
-    let mut stored = stored_request(&request);
+    let mut stored = stored_request(&request, Some(identity));
     let head_request = (!existing_person_ask
         && ctx.is_some_and(|ctx| head_route::eligible(identity, ctx, permission)))
     .then(|| {
@@ -1040,7 +1205,7 @@ pub(super) async fn wire_request(request: Value, transport: &dyn ConsentTranspor
     }
 }
 
-pub(super) fn stored_request(request: &Value) -> Value {
+pub(super) fn stored_request(request: &Value, _identity: Option<&RouteIdentity>) -> Value {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut stored = request.clone();
     #[cfg(unix)]
@@ -1048,10 +1213,19 @@ pub(super) fn stored_request(request: &Value) -> Value {
         .get_mut("sandbox_escape")
         .and_then(Value::as_object_mut)
     {
-        if fields.remove(ALWAYS_PROGRAMS).is_some() {
-            // A restart may see this card id, but must never rebuild its offer
-            // or attach a fresh token to an already-approved invocation.
-            stored[LIVE_ESCAPE_ONLY] = json!(true);
+        if let Some(member) = fields.remove(ALWAYS_PROGRAMS) {
+            // Older AFTs check only for the marker's presence. The paths in
+            // it can save a grant after withdrawal, never rebuild a token.
+            stored[LIVE_ESCAPE_ONLY] = _identity.and_then(consent_stamp).map_or_else(
+                || json!(true),
+                |stamp| {
+                    json!({
+                        "member": member,
+                        "worker": stamp.kind == ScopeKind::Worker,
+                        "agent_id": agent_of(stamp),
+                    })
+                },
+            );
         }
     }
     stored

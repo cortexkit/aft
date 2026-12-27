@@ -4,6 +4,7 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 const FOLDER: &str = "windows-sandbox";
@@ -20,6 +21,13 @@ pub(crate) fn unpack(storage: &Path, program: &[u8]) -> io::Result<PathBuf> {
     let versions = storage.join(FOLDER);
     let folder = versions.join(&blake3::hash(program).to_hex()[..32]);
     let path = folder.join(PROGRAM);
+    if holds(&path, program) {
+        return Ok(path);
+    }
+    // Windows has no file at `path` for a moment while it's replaced. So starts
+    // at the same time wait for the first one instead of placing it once more.
+    static PLACING: Mutex<()> = Mutex::new(());
+    let _placing = PLACING.lock().unwrap_or_else(PoisonError::into_inner);
     if holds(&path, program) {
         return Ok(path);
     }

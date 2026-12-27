@@ -21,6 +21,9 @@ use cortexkit_doctor::{Evidence, EvidenceValue, Finding, FindingId, Fix, PathCat
 const NAME: &str = "aft.jsonc";
 const CONFIG_LIMIT: usize = 1024 * 1024;
 
+use super::causes;
+use cortexkit_causes::Value as CauseValue;
+
 pub(super) fn card_check_move_finding(home: &PinnedDir) -> Option<Finding> {
     let dir = home.open_dir_at(OsStr::new("cortexkit")).ok()?;
     let file = dir.open_file(OsStr::new(NAME), false).ok()?;
@@ -44,6 +47,7 @@ pub(super) fn card_check_move_finding(home: &PinnedDir) -> Option<Finding> {
         Severity::Info,
         "The check that it's you before an approval is a setting of Approvals now. AFT no longer reads approvals.card_check.",
         Vec::new(),
+        causes::make(causes::CARD_CHECK_MOVED),
     ))
 }
 
@@ -60,6 +64,18 @@ fn retired_finding(names: &BTreeSet<String>) -> Finding {
         10_000,
     )
     .expect("valid built-in plan");
+    let names_value = CauseValue::names(
+        names
+            .iter()
+            .filter(|name| {
+                !name.trim().is_empty()
+                    && name.chars().count() <= 400
+                    && !name.chars().any(char::is_control)
+            })
+            .take(cortexkit_causes::MAX_NAMES)
+            .map(String::as_str),
+        names.len() as u64,
+    );
     const PREFIX: &str = "AFT's settings file uses old setting names: ";
     let names = names
         .iter()
@@ -67,14 +83,18 @@ fn retired_finding(names: &BTreeSet<String>) -> Finding {
         .collect::<Vec<_>>()
         .join(", ");
     let names = super::shorten(&super::summary_text(&names), 200 - PREFIX.len() - 1);
-    Finding::new(
+    let finding = Finding::new(
         id,
         Severity::Warning,
         format!("{PREFIX}{names}."),
         Vec::new(),
         fix,
     )
-    .expect("valid built-in finding")
+    .expect("valid built-in finding");
+    causes::with(
+        finding,
+        causes::make(causes::SETTINGS_RETIRED_KEYS).with_value("settings", names_value),
+    )
 }
 
 pub(super) struct Migration {
@@ -104,7 +124,7 @@ impl Migration {
         check_settings_syntax(&before).map_err(|error| Unreadable {
             path,
             line: error.line,
-            code: "jsonc_syntax",
+            kind: UnreadableKind::Syntax,
             detail: error
                 .reason
                 .rsplit_once(" at line ")
@@ -227,26 +247,67 @@ impl From<io::Error> for ReplaceError {
 pub(super) struct Unreadable {
     path: PathBuf,
     line: Option<usize>,
-    code: &'static str,
+    kind: UnreadableKind,
     detail: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UnreadableKind {
+    Syntax,
+    TooLarge,
+    NotUtf8,
+    Io,
+}
+
+impl UnreadableKind {
+    fn description(
+        self,
+    ) -> (
+        &'static str,
+        &'static str,
+        cortexkit_causes::StaticCauseDefinition,
+    ) {
+        match self {
+            Self::Syntax => (
+                "jsonc_syntax",
+                "invalid JSONC",
+                causes::SETTINGS_INVALID_JSONC,
+            ),
+            Self::TooLarge => (
+                "too_large",
+                "the file is too large",
+                causes::SETTINGS_FILE_TOO_LARGE,
+            ),
+            Self::NotUtf8 => (
+                "not_utf8",
+                "the file is not UTF-8",
+                causes::SETTINGS_FILE_NOT_UTF8,
+            ),
+            Self::Io => (
+                "unreadable",
+                "the file is unreadable",
+                causes::SETTINGS_FILE_COULD_NOT_READ,
+            ),
+        }
+    }
 }
 
 impl Unreadable {
     fn io(path: PathBuf, error: io::Error) -> Self {
-        let code = match error.kind() {
-            io::ErrorKind::FileTooLarge => "too_large",
+        let kind = match error.kind() {
+            io::ErrorKind::FileTooLarge => UnreadableKind::TooLarge,
             _ if error
                 .get_ref()
                 .is_some_and(|error| error.is::<std::string::FromUtf8Error>()) =>
             {
-                "not_utf8"
+                UnreadableKind::NotUtf8
             }
-            _ => "unreadable",
+            _ => UnreadableKind::Io,
         };
         Self {
             path,
             line: None,
-            code,
+            kind,
             detail: String::new(),
         }
     }
@@ -263,12 +324,11 @@ impl Unreadable {
             .line
             .map_or_else(|| ": ".into(), |line| format!(": line {line}: "));
         let budget = 200 - PREFIX.len() - location.len() - SUFFIX.len();
-        let plain_reason = match self.code {
-            "jsonc_syntax" => "invalid JSONC",
-            "too_large" => "the file is too large",
-            "not_utf8" => "the file is not UTF-8",
-            _ => "the file is unreadable",
-        };
+        let (code, plain_reason, definition) = self.kind.description();
+        let mut cause = causes::with_name(causes::make(definition), "path", display);
+        if let Some(line) = self.line {
+            cause = cause.with_value("line", CauseValue::count(line as u64));
+        }
         let path = super::shorten(display, budget - plain_reason.len());
         let detail = super::summary_text(self.detail.trim_end_matches('.'));
         let reason =
@@ -280,8 +340,7 @@ impl Unreadable {
         let mut evidence: Vec<_> = super::path_evidence("path", PathCategory::Config, &self.path)
             .into_iter()
             .collect();
-        evidence
-            .push(Evidence::new("reason_code", EvidenceValue::Code(self.code.to_owned())).unwrap());
+        evidence.push(Evidence::new("reason_code", EvidenceValue::Code(code.to_owned())).unwrap());
         if let Some(line) = self.line {
             evidence.push(Evidence::new("line", EvidenceValue::Count(line as u64)).unwrap());
         }
@@ -290,6 +349,7 @@ impl Unreadable {
             Severity::Error,
             format!("{PREFIX}{path}{location}{reason}{SUFFIX}"),
             evidence,
+            cause,
         )
     }
 }
@@ -729,7 +789,7 @@ mod tests {
         ] {
             std::fs::write(&path, contents).unwrap();
             let error = preview(home.path()).err().unwrap();
-            assert_eq!(error.code, code);
+            assert_eq!(error.kind.description().0, code);
             assert_eq!(error.line, None);
             assert_eq!(
                 error.finding_with_display_path("~/aft.jsonc").summary(),
@@ -741,7 +801,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(path).unwrap();
         let error = preview(home.path()).err().unwrap();
-        assert_eq!(error.code, "unreadable");
+        assert_eq!(error.kind.description().0, "unreadable");
         assert_eq!(error.line, None);
     }
 
@@ -756,7 +816,7 @@ mod tests {
         let error = Unreadable {
             path: path.clone(),
             line: Some(12),
-            code: "jsonc_syntax",
+            kind: UnreadableKind::Syntax,
             detail: "𐐷parser detail\n".repeat(300),
         };
         let finding = error.finding_with_display_path(&display);

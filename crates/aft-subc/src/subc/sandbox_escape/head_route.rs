@@ -290,7 +290,11 @@ pub(super) fn eligible(identity: &RouteIdentity, ctx: &AppContext, grant: &Permi
         return false;
     }
     let settings = ctx.config_unpinned();
-    let head = crate::sandbox_spawn::effective_profile_mode(&settings.sandbox, false);
+    let head = crate::sandbox_spawn::effective_profile_mode(
+        &settings.sandbox,
+        false,
+        ctx.is_daemon_mode(),
+    );
     settings.sandbox.worker_escape_route == SandboxWorkerEscapeRoute::Head
         && serde_json::from_value::<SandboxMode>(json!(escapes_level))
             .is_ok_and(|worker| head < worker)
@@ -530,7 +534,7 @@ async fn forward(call: &HeldCall, prep: &mut Prepared) -> Option<Hold> {
     presence::mark_everyday(&mut prep.request, everyday);
     let key = prep.key.clone();
     let call_key = prep.call_key.clone();
-    let request = stored_request(&prep.request);
+    let request = stored_request(&prep.request, Some(&call.identity));
     match with_db(call, move |conn, _| {
         asks::replace_request(conn, &key, &call_key, &request)
     })

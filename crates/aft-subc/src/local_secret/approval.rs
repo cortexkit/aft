@@ -6,7 +6,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::cards::{self, AuthorizationStamp, CardDb, PendingCard, Withdrawal};
@@ -33,6 +35,9 @@ use aft_net::local_secret::operations::{
     Consent, Context, CredentialHelper, GitRequest, SshKey, SshPassphraseRequest, SshSignRequest,
     SshSigner, SudoRequest,
 };
+
+mod card_text;
+use card_text::encode_card;
 
 /// How long AFT's own cards stay open, and a vault's card without a named end.
 const CARD_OPEN_MS: i64 = 600_000;
@@ -350,11 +355,8 @@ impl Broker {
                 return Ok(approved);
             }
             Answer::NotFound => {
-                let label = format!(
-                    "Password for {} on {}",
-                    request.invoking_user, request.computer
-                );
-                let key = SealedText::new("password", &label, 1022).map_err(codec_error)?;
+                let label = card_text::sudo_label(&request.invoking_user, &request.computer);
+                let key = SealedText::new("password", &label.english, 1022).map_err(codec_error)?;
                 let params = encode_card(&self.context, Card::Sudo(&request), Some(&key))?;
                 let (value, card, log) = self
                     .card(params, Some(key), Program::Sudo, None, None)
@@ -450,8 +452,8 @@ impl Broker {
         request: SshPassphraseRequest,
     ) -> Result<Approved<Material>> {
         validate_card_text(&self.context, Card::Passphrase(&request))?;
-        let label = format!("Passphrase for key {}", request.file);
-        let key = SealedText::new("passphrase", &label, 4096).map_err(codec_error)?;
+        let label = card_text::passphrase_label(&request.file);
+        let key = SealedText::new("passphrase", &label.english, 4096).map_err(codec_error)?;
         let params = encode_card(&self.context, Card::Passphrase(&request), Some(&key))?;
         let (value, card, log) = self
             .card(params, Some(key), Program::Ssh, None, None)
@@ -953,25 +955,41 @@ impl Broker {
         let expired = || log.refuse(expired(program, open_ms));
         let invalid = || log.refuse(nothing(program, NothingGiven::AnswerInvalid));
         let mut first = true;
-        loop {
+        let mut backoff = crate::subc::ConsentBackoff::default();
+        let check_wait = || {
             check()?;
             if now_ms() >= card.expires_at_ms {
                 return Err(expired());
             }
+            Ok(())
+        };
+        loop {
+            check_wait()?;
             let read = self.consent.read(&card.elicitation_id, first);
             tokio::pin!(read);
             let record = loop {
                 tokio::select! {
                     biased;
-                    () = tokio::time::sleep(Duration::from_millis(25)) => { check()?; if now_ms() >= card.expires_at_ms { return Err(expired()); } }
-                    result = &mut read => break result.map_err(|error| {
-                        let error = if error == Refusal::SecretApprovalUnavailable { Refusal::SecretCardLost } else { for_program(error, program) };
-                        refuse(error)
-                    })?,
+                    () = tokio::time::sleep(Duration::from_millis(25)) => check_wait()?,
+                    result = &mut read => break result,
                 }
             };
             check()?;
             first = false;
+            let record = match record {
+                Ok(record) => record,
+                Err(Refusal::SecretApprovalUnavailable) if request_id.is_none() => {
+                    if let Some(error) = backoff.pause(|| check_wait().err()).await {
+                        return Err(error);
+                    }
+                    continue;
+                }
+                Err(Refusal::SecretApprovalUnavailable) => {
+                    return Err(refuse(Refusal::SecretCardLost))
+                }
+                Err(error) => return Err(refuse(for_program(error, program))),
+            };
+            backoff = crate::subc::ConsentBackoff::default();
             let expected_kind = if request_id.is_some() {
                 "secret_use"
             } else {
@@ -1152,14 +1170,17 @@ fn codec_error(error: super::sealed_text::SealedTextError) -> Refusal<'static> {
     }
 }
 
-// Use the pinned real decoder for every fake transport, not a permissive local
-// approximation. Its closed shapes and ordered rules are defined in
-// crates/cingulate-decode/src/{lib,sealed_text,secret_use}.rs at the Cargo pin.
+// Let the pinned decoder validate the legacy request. Its release predates
+// card words, which are checked separately against the recorded filings.
 #[cfg(test)]
 pub(crate) fn validate_filed_card(
     params: &Value,
 ) -> std::result::Result<(), cingulate_decode::Refusal> {
-    cingulate_decode::ConsentRequest::decode(params.clone()).map(|_| ())
+    let mut params = params.clone();
+    if params["kind"] == "consent" {
+        params.as_object_mut().unwrap().remove("words");
+    }
+    cingulate_decode::ConsentRequest::decode(params).map(|_| ())
 }
 
 /// People read "Fonso" for the long-lived AI partner, so no card text may call
@@ -1206,86 +1227,6 @@ fn validate_card_text(context: &Context, card: Card<'_>) -> Result<()> {
 fn validate_ssh_text(target: &SshTarget) -> Result<()> {
     statement::validate_display_text(&target.user, 32)?;
     statement::validate_display_text(&target.host, statement::MAX_SUDO_TEXT_BYTES)
-}
-
-fn encode_card(context: &Context, card: Card<'_>, key: Option<&SealedText>) -> Result<Value> {
-    validate_card_text(context, card)?;
-    let command = statement::quote_argv(&context.argv)?;
-    if command.len() > 2048 {
-        return Err(Refusal::SecretCommandTooLong);
-    }
-    let mut facts = vec![
-        json!({"label":"Command","value":command}),
-        json!({"label":"Folder","value":context.workdir}),
-    ];
-    if matches!(card, Card::Sudo(_) | Card::Git(_)) && !context.purpose.is_empty() {
-        facts.push(json!({"label":"The Fonso says","value":context.purpose}));
-    }
-    let (title, prompt, target, material_damage) = match card {
-        Card::Sudo(request) => {
-            facts.push(json!({"label":"The Fonso expects","value":request.expects}));
-            let undoable = match request.undoable {
-                Undoable::Yes => "yes",
-                Undoable::No => "no",
-                Undoable::Unknown => "unknown",
-            };
-            facts.push(json!({"label":"The Fonso says it can be undone","value":undoable}));
-            (
-                format!("Type the password for sudo on {}?", request.computer),
-                "Runs as root, outside AFT's sandbox.".into(),
-                json!({"kind":"computer","label":request.computer}),
-                true,
-            )
-        }
-        Card::Ssh(target) => {
-            facts.insert(0, json!({"label":"What it allows","value":format!("A login gives the Fonso a shell on {} as {}.", target.host, target.user)}));
-            (
-                "Allow ssh login".into(),
-                format!("Use your ssh key to log in to {}@{}?", target.user, target.host),
-                json!({"kind":"ssh","label":format!("{}@{}", target.user, target.host)}),
-                false,
-            )
-        }
-        Card::Passphrase(request) => {
-            (
-                format!("Type the passphrase for {} to log in to {}@{}?", request.file, request.target.user, request.target.host),
-                format!("AFT unlocks the key itself; ssh never sees the passphrase. A login gives the Fonso a shell on {} as {}.", request.target.host, request.target.user),
-                json!({"kind":"ssh","label":format!("{}@{}", request.target.user, request.target.host)}),
-                false,
-            )
-        }
-        Card::Git(request) => {
-            let (title, operation) = match request.operation {
-                GitOperation::Push => ("Allow git push", "push to"),
-                GitOperation::Fetch => ("Allow git fetch", "fetch from"),
-            };
-            let repository = format!("{}/{}", request.target.host, request.target.path);
-            facts.insert(0, json!({"label":"How it works","value":format!("Git never sees the token. AFT adds your saved sign-in only to requests to {}.", request.target.host)}));
-            (
-                title.into(),
-                format!("Let git {operation} {repository} with your saved credentials?"),
-                json!({"kind":"git","label":repository}),
-                false,
-            )
-        }
-    };
-    let options = if key.is_some() {
-        json!([{"id":"send","label":"Send","effect":"grant"},{"id":"decline","label":"Decline","effect":"decline"}])
-    } else {
-        json!([{"id":"once","label":"Allow once","effect":"grant"},{"id":"hour","label":"Allow for 1 hour","effect":"grant"},{"id":"session","label":"Allow for this session","effect":"grant"},{"id":"decline","label":"Decline","effect":"decline"}])
-    };
-    let params = json!({
-        "kind":"consent", "title":title, "prompt":prompt, "facts":facts,
-        "options":options, "default":"decline", "urgency":"normal",
-        "on_expiry":"deny", "material_damage":material_damage,
-        "late_execution":"notify_only", "target":target, "expires_in_ms":600_000,
-        "scope":AuthorizationStamp::from(&context.stamp),
-    });
-    if let Some(key) = key {
-        super::sealed_text::request_params(params, key).map_err(codec_error)
-    } else {
-        Ok(params)
-    }
 }
 
 fn vault_card(context: &Context, approval: &ApprovalRequest) -> Value {
@@ -1491,20 +1432,24 @@ fn raw_call<'a>(
     method: &'static str,
     params: Value,
 ) -> crate::subc::ConsentFuture {
-    let call = transport.call(crate::subc::ConsentCall::new(
+    let call = crate::subc::ConsentCall::new(
         scope,
         project_root,
         session,
         method,
         params,
         Duration::from_secs(10),
-    ));
+    );
+    let transport = transport.clone();
     Box::pin(async move {
-        tokio::time::timeout(Duration::from_secs(10), call)
-            .await
-            .map_err(|_| {
-                crate::subc::ConsentError::Unavailable("consent request timed out".into())
-            })?
+        crate::subc::card_words::file(&*transport, call, |call| async {
+            tokio::time::timeout(call.timeout, transport.call(call))
+                .await
+                .map_err(|_| {
+                    crate::subc::ConsentError::Unavailable("consent request timed out".into())
+                })?
+        })
+        .await
     })
 }
 
@@ -1633,6 +1578,10 @@ mod tests {
                     self.release.notified().await;
                 }
                 if mode == "disconnect" {
+                    return Err(Refusal::SecretCardLost);
+                }
+                if mode == "restart" {
+                    *self.mode.lock().unwrap() = String::new();
                     return Err(unavailable());
                 }
                 let index: usize = id.strip_prefix("el_").unwrap().parse().unwrap();
@@ -2293,6 +2242,16 @@ mod tests {
             assert_eq!(f.broker.ssh_sign(ssh()).await.err(), Some(expected));
             assert_eq!(f.sources.agent.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consent_restart_plain_ssh_keeps_waiting_on_its_filed_card() {
+        let f = fixture();
+        *f.cards.mode.lock().unwrap() = "restart".into();
+        let approval = f.broker.ssh_sign(ssh()).await;
+        assert!(approval.is_ok(), "{:?}", approval.err());
+        assert_eq!(f.cards.requests.lock().unwrap().len(), 1);
+        assert!(f.cards.withdrawals.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3299,7 +3258,13 @@ mod tests {
         }
         let mut sums = String::new();
         let mut readme = String::from("# Local secret approval cards v1.3\n\nGenerated by the production card encoders in `local_secret::approval`.\nOrdinary card scopes, keys and credentials are invented.\nTyped input public keys use the sealed-text-v1.1 fake recipient key.\nVault cards carry unchanged statement bytes and request ids from the CKCRED\nvault owner repository (`cortexkit/claustrum`), using its\n`secret-local-use-vectors-v1.2` tag (`54535076690efbb116bedead5f3a8ac5970c15bc`),\nvendored at `crates/aft/tests/fixtures/secret_local_use_vectors_v1_2/vectors.json`.\nThe vector pack SHA-256 is `02b6c9a5cff3f67434e9d74a6d510ca9ee81c7118002b3767dfe6250359f1e18`.\n`sudo-vault.json` carries `sudo_password-local` (once);\n`ssh-vault.json` carries `ssh_sign-local` (with a key).\nThe vault statement bytes are unchanged from CKCRED's tagged vectors.\nThe ordinary cards use the current AFT encoder, including the sudo stdin argv\nand the ssh/git question headlines. All keys and material remain\ntest data, not live-vault credentials. The tagged statement expiry\n(1700000600000 milliseconds) is preserved, not refreshed.\n\nEach JSON file is the exact params of one `consent.request`, not an answer.\nOrdinary cards use Cingulate's closed ConsentRequest schema: prompt, facts,\noptions with effects, a decline default and deny-on-expiry. Grant option ids\nonce/hour/session select AFT's existing one-use, one-hour and session rules;\nCingulate has no per-option duration member. Typed Send is once only.\nVault secret_use cards retain their closed items-only envelope and carry\ncanonical JSON statements, as required by secret-local-use-vectors-v1.2.\nSSH cards have no purpose line or `The Fonso says` fact; SSH vault statements\ncarry no `purpose`. Sudo cards and statements keep their purpose unchanged.\nOnly sudo sets material_damage: it runs as root outside the sandbox; the\nother cards approve scoped credential use, not a direct privileged change.\nAll ordinary cards expire after 600000 ms and use notify_only late execution:\nanswers after the broker stops waiting cannot execute or create a rule.\nApproved ssh/git titles, questions and the initial `What it allows` (ssh)\nand `How it works` (git) facts are pinned in the ssh-agent, git-push and git-fetch\nsamples.\n\nThe ordinary cards differ from v1.2 in two ways:\n- Text that a person reads says `Fonso` where v1.2 says `agent` (fact labels and\n  the ssh login sentence).\n- The `Agent` fact is gone. It showed only a session id; Approvals names the\n  asker from the scope stamp and the apps show that name above the card.\n\nField names, ids, choices and the two vault cards are unchanged. A worker that a\nFonso started can file the same cards with the same text.\n\n| Case | Choices |\n|---|---|\n");
-        for (name, params, choices) in cases {
+        for (name, mut params, choices) in cases {
+            if name.ends_with("-vault") {
+                assert!(params.get("words").is_none());
+            } else {
+                crate::subc::card_words::tests::check_consent(&params);
+                params.as_object_mut().unwrap().remove("words");
+            }
             let headline = match name {
                 "ssh-agent" => Some(("Allow ssh login", "Use your ssh key to log in to alice@example.test?", "What it allows", "A login gives the Fonso a shell on example.test as alice.")),
                 "git-push" => Some(("Allow git push", "Let git push to example.test/org/repo with your saved credentials?", "How it works", "Git never sees the token. AFT adds your saved sign-in only to requests to example.test.")),
@@ -3350,6 +3315,22 @@ mod tests {
         check_sample(&root.join("README.md"), &readme, update);
     }
 
+    #[test]
+    fn card_words_local_secret_omits_all_words_for_an_unrepresentable_file_name() {
+        let request = SshPassphraseRequest {
+            file: format!("/{}", "x".repeat(400)),
+            target: target(),
+        };
+        let label = card_text::passphrase_label(&request.file);
+        let key = SealedText::new("passphrase", &label.english, 4096).unwrap();
+        let params = encode_card(&context(), Card::Passphrase(&request), Some(&key)).unwrap();
+        assert!(params.get("words").is_none());
+        assert_eq!(
+            params["inputs"][0]["label"],
+            format!("Passphrase for key {}", request.file)
+        );
+    }
+
     fn check_sample(path: &std::path::Path, content: &str, update: bool) {
         if update {
             std::fs::write(path, content).unwrap();
@@ -3380,6 +3361,7 @@ fn read_error(error: crate::subc::SealedTextConsentError) -> Refusal<'static> {
     use crate::subc::SealedTextConsentError as ReadError;
     let reason = match error {
         ReadError::Unavailable => return unavailable(),
+        ReadError::Refused { code } if code == "cancelled" => return unavailable(),
         ReadError::ScopeGone => NothingGiven::AskerEnded,
         ReadError::NotReleased(_) => NothingGiven::AnswerNotDeleted,
         ReadError::Refused { .. } | ReadError::Codec(_) | ReadError::InvalidReply => {

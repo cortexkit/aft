@@ -627,8 +627,40 @@ async fn pairings_with_equal_scope_tuples_get_separate_cards_and_bounded_reasons
 #[test]
 fn remote_folder_cards_never_call_the_fonso_an_agent() {
     for mode in [Mode::Read, Mode::ReadWrite] {
-        let text = reason("Ada", "Laptop", "site", mode);
+        let text = reason("Ada", "Laptop", "site", mode).english;
         assert!(text.starts_with("Ada on Laptop wants to "), "{text}");
         assert!(!crate::local_secret::approval::says_agent(&text), "{text}");
+    }
+}
+
+#[test]
+fn remote_folder_card_words_use_the_filed_names_including_shortening() {
+    let f = Fixture::new();
+    for (mode, code) in [
+        (Mode::Read, "permission_remote_read"),
+        (Mode::ReadWrite, "permission_remote_write"),
+    ] {
+        let mut call = f.call_for(
+            "read",
+            mode,
+            PAIRING,
+            "remote-scope",
+            json!({
+                "kind":"agent", "agent_id":CALLER, "agent_name": "ä".repeat(80),
+            }),
+        );
+        let computer = "λ".repeat(80);
+        call.scope.attributes.federated.as_mut().unwrap().peer_name = computer.clone();
+        call.folder = "/example/orchard".into();
+        let (_, card) = Card::prepare(&call, true);
+        let params = &card.open.params;
+        assert_eq!(params["words"]["reason"]["code"], code);
+        assert_eq!(params["words"]["reason"]["values"]["computer"], computer);
+        assert!(params["words"]["reason"]["values"]["agent"]
+            .as_str()
+            .unwrap()
+            .ends_with('…'));
+        assert_eq!(params["reason"].as_str().unwrap().chars().count(), 160);
+        crate::subc::card_words::tests::check_text(&params["reason"], &params["words"]["reason"]);
     }
 }

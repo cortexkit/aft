@@ -1,16 +1,51 @@
+use super::super::health::causes;
 use super::*;
-use subc_protocol::session::{HealthReport, HealthStatus, MODULE_CONTROL_OP_HEALTH_CHECK};
+use cortexkit_causes::{Causes, StaticCauseDefinition};
+use subc_protocol::session::{
+    HealthAnswer, HealthReport, HealthStatus, MODULE_CONTROL_OP_HEALTH_CHECK,
+};
 use subc_transport::read_frame;
 
 pub const PROJECT_SETTINGS_CAPABILITY: &str = "config.settings.projects/v1";
 
 pub(super) enum FirstViewError {
-    Waiting(&'static str),
+    Waiting(Waiting),
     Refused(String),
 }
 
-impl From<&'static str> for FirstViewError {
-    fn from(reason: &'static str) -> Self {
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Waiting {
+    ForSettings,
+    CatalogStarting,
+    RequestFailed,
+    CatalogUnavailable,
+    NoApprovedConfig,
+    InvalidSettingsView,
+    UnknownProject,
+    StorageUnavailable,
+    DeclarationUnavailable,
+    ApplyFailed,
+}
+
+impl Waiting {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::ForSettings => "waiting_for_settings",
+            Self::CatalogStarting => "settings_catalog_starting",
+            Self::RequestFailed => "settings_request_failed",
+            Self::CatalogUnavailable => "settings_catalog_unavailable",
+            Self::NoApprovedConfig => "no_approved_config",
+            Self::InvalidSettingsView => "invalid_settings_view",
+            Self::UnknownProject => "unknown_project",
+            Self::StorageUnavailable => "settings_storage_unavailable",
+            Self::DeclarationUnavailable => "settings_declaration_unavailable",
+            Self::ApplyFailed => "settings_apply_failed",
+        }
+    }
+}
+
+impl From<Waiting> for FirstViewError {
+    fn from(reason: Waiting) -> Self {
         Self::Waiting(reason)
     }
 }
@@ -18,7 +53,7 @@ impl From<&'static str> for FirstViewError {
 impl FirstViewError {
     fn reason(&self) -> &str {
         match self {
-            Self::Waiting(reason) => reason,
+            Self::Waiting(reason) => reason.as_str(),
             Self::Refused(code) => code,
         }
     }
@@ -30,20 +65,20 @@ impl FirstViewError {
         }
     }
 
-    fn health_summary(&self) -> &'static str {
+    fn health_summary(&self) -> (&'static str, StaticCauseDefinition) {
         match self {
-            Self::Waiting("waiting_for_settings" | "settings_catalog_starting") =>
-                "Code Tools is starting. Its tools aren't ready yet.",
-            Self::Waiting("settings_request_failed" | "settings_catalog_unavailable") =>
-                "Code Tools can't start its tools because setup with the CortexKit service hasn't finished. It goes on trying by itself.",
-            Self::Waiting("no_approved_config") =>
-                "Code Tools waits for you: review and approve its settings in CortexKit, then its tools start.",
-            Self::Refused(_) | Self::Waiting("invalid_settings_view" | "unknown_project") =>
-                "Code Tools can't start because it and CortexKit don't agree about its settings. Check its settings page, then update CortexKit: `ck upgrade`",
-            Self::Waiting("settings_storage_unavailable") =>
-                "Code Tools can't start because it can't use its data folder. Check that the disk is there and not write-protected.",
-            Self::Waiting(_) =>
-                "Code Tools couldn't get its tools ready. Restart CortexKit; if that doesn't help: `ck doctor`",
+            Self::Waiting(Waiting::ForSettings | Waiting::CatalogStarting) =>
+                ("Agent Foundational Toolkit is starting. Its tools aren't ready yet.", causes::STARTING),
+            Self::Waiting(Waiting::RequestFailed | Waiting::CatalogUnavailable) =>
+                ("Agent Foundational Toolkit can't start its tools because setup with the CortexKit service hasn't finished. It goes on trying by itself.", causes::SERVICE_SETUP_UNFINISHED),
+            Self::Waiting(Waiting::NoApprovedConfig) =>
+                ("Agent Foundational Toolkit waits for you: review and approve its settings in CortexKit, then its tools start.", causes::FIRST_SETTINGS_WAIT_FOR_APPROVAL),
+            Self::Refused(_) | Self::Waiting(Waiting::InvalidSettingsView | Waiting::UnknownProject) =>
+                ("Agent Foundational Toolkit can't start because it and CortexKit don't agree about its settings. Check its settings page, then update CortexKit: `ck upgrade`", causes::SETTINGS_DISAGREE),
+            Self::Waiting(Waiting::StorageUnavailable) =>
+                ("Agent Foundational Toolkit can't start because it can't use its data folder. Check that the disk is there and not write-protected.", causes::DATA_FOLDER_UNUSABLE),
+            Self::Waiting(Waiting::DeclarationUnavailable | Waiting::ApplyFailed) =>
+                ("Agent Foundational Toolkit couldn't get its tools ready. Restart CortexKit; if that doesn't help: `ck doctor`", causes::TOOLS_NOT_READY),
         }
     }
 }
@@ -286,9 +321,9 @@ pub(super) async fn drive_first_view(
 ) -> Result<Result<Arc<Session>, ModuleLoopExit>, SubcError> {
     let declaration = declaration.map(|(request, schema)| (request, Arc::new(schema)));
     let mut reason = if declaration.is_some() {
-        "waiting_for_settings".into()
+        Waiting::ForSettings.into()
     } else {
-        "settings_declaration_unavailable".into()
+        Waiting::DeclarationUnavailable.into()
     };
     let mut should_fetch = declaration.is_some();
     // The declaration counts as sent only once the daemon acknowledged it; a
@@ -316,7 +351,7 @@ pub(super) async fn drive_first_view(
             }
             let (input, schema) = declaration
                 .as_ref()
-                .ok_or("settings_declaration_unavailable")?;
+                .ok_or(Waiting::DeclarationUnavailable)?;
             if attempt_declare {
                 let _: ConfigDeclareReply = first_request(control, "config.declare", input).await?;
                 declared.store(true, std::sync::atomic::Ordering::Release);
@@ -362,11 +397,11 @@ pub(super) async fn drive_first_view(
                 apply_initial(&apply_ctx, &candidate, &overrides)
             })
             .await
-            .unwrap_or(Err("settings_apply_failed"));
+            .unwrap_or(Err(Waiting::ApplyFailed));
             let tier = match applied {
                 Ok(applied) => applied,
                 Err(reason) => {
-                    report(control, &view, Err(reason)).await?;
+                    report(control, &view, Err(reason.as_str())).await?;
                     view = recovery
                         .filter(|view| view.status == ConfigStatus::Active)
                         .ok_or(reason)?;
@@ -375,7 +410,7 @@ pub(super) async fn drive_first_view(
                     let overrides = control.metrics.text_overrides.clone();
                     tokio::task::spawn_blocking(move || apply_initial(&ctx, &candidate, &overrides))
                         .await
-                        .unwrap_or(Err("settings_apply_failed"))?
+                        .unwrap_or(Err(Waiting::ApplyFailed))?
                 }
             };
             tokio::time::timeout(
@@ -383,8 +418,8 @@ pub(super) async fn drive_first_view(
                 control.install_settings_catalog(build_manifest_without(&[]).provides),
             )
             .await
-            .map_err(|_| "settings_catalog_unavailable")?
-            .map_err(|_| "settings_catalog_unavailable")?;
+            .map_err(|_| Waiting::CatalogUnavailable)?
+            .map_err(|_| Waiting::CatalogUnavailable)?;
             report(control, &view, Ok(())).await?;
             Ok::<_, FirstViewError>(Arc::new(
                 Session::new(schema.clone(), ctx.clone(), tier, view, project_views)
@@ -402,7 +437,7 @@ pub(super) async fn drive_first_view(
                     }
                     Err(error) => {
                         if let FirstViewError::Waiting(reason) = error {
-                            log_startup_waiting(reason);
+                            log_startup_waiting(reason.as_str());
                         }
                         reason = error;
                         break;
@@ -430,7 +465,7 @@ pub(super) async fn drive_first_view(
         // invalid configuration waits for the daemon to signal a change.
         let transient = matches!(
             reason,
-            FirstViewError::Waiting("settings_request_failed" | "settings_catalog_unavailable")
+            FirstViewError::Waiting(Waiting::RequestFailed | Waiting::CatalogUnavailable)
         );
         if changed {
             backoff = FETCH_RETRY_MIN;
@@ -440,7 +475,7 @@ pub(super) async fn drive_first_view(
         }
         should_fetch = changed || retry_delay.is_some();
         if declaration.is_none() {
-            reason = "settings_declaration_unavailable".into();
+            reason = Waiting::DeclarationUnavailable.into();
         }
     }
 }
@@ -449,12 +484,12 @@ fn apply_initial(
     ctx: &AppContext,
     view: &ConfigView,
     overrides: &Arc<tool_provider::text_overrides::Registry>,
-) -> Result<ConfigTier, &'static str> {
+) -> Result<ConfigTier, Waiting> {
     let (tier, mut config) = resolve_user(view)?;
     config.storage_dir = ctx.config_unpinned().storage_dir.clone();
     crate::root_cache::prepare_process_cache_root(&mut config);
     if config.storage_lease.is_none() || config.cache_unavailable.is_some() {
-        return Err("settings_storage_unavailable");
+        return Err(Waiting::StorageUnavailable);
     }
     aft_store::sync::set_macos_full_sync(config.durability.macos_full_sync);
     crate::memory::profile::publish(config.memory);
@@ -480,16 +515,18 @@ pub(super) async fn pre_ready_reply(
                 && serde_json::from_slice::<Value>(&frame.body)
                     .is_ok_and(|body| body["op"] == MODULE_CONTROL_OP_HEALTH_CHECK);
             if health_check {
+                let (summary, cause) = error.health_summary();
                 let report = HealthReport {
                     status: HealthStatus::Degraded,
                     detail: Some(error.health_detail()),
                     metrics: Some(json!({"settings": {"ready": false, "reason": error.reason()}})),
-                    summary: Some(error.health_summary().into()),
+                    summary: Some(summary.into()),
                 };
+                let answer =
+                    HealthAnswer::new(report).with_causes(Some(Causes::from(causes::make(cause))));
                 (
                     FrameType::Response,
-                    serde_json::to_vec(&ModuleControlResponse::from(report))
-                        .map_err(SubcError::Json)?,
+                    serde_json::to_vec(&answer).map_err(SubcError::Json)?,
                 )
             } else {
                 (

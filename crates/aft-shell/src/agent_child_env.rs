@@ -749,6 +749,15 @@ const SCHANNEL_GIT_SETTINGS: [(&str, &str); 3] = [
     ("http.schannelCheckRevoke", "best-effort"),
 ];
 
+/// On Windows a command has a console that nobody sees. When ssh asks there, for
+/// example whether a server is the right one, it waits forever. With these it asks
+/// a program that doesn't exist instead, and ends with an error at once.
+#[cfg(windows)]
+pub(crate) const NO_SSH_QUESTIONS: [(&str, &str); 2] = [
+    ("SSH_ASKPASS_REQUIRE", "force"),
+    ("SSH_ASKPASS", "aft-commands-cannot-answer-questions"),
+];
+
 /// Append per-call Git transport settings after existing Git configuration entries.
 /// These values are injected at exec only, never into the persisted task payload.
 pub(crate) fn append_secret_proxy_git_config(

@@ -78,7 +78,6 @@ pub struct CallPolicy {
     /// Read before the call's command started, never during a login.
     pub known_hosts: Arc<KnownHosts>,
     /// The `ssh` that AFT put on the call's `PATH`, if there is one.
-    #[cfg(unix)]
     pub starter: Option<Arc<super::ssh_starter::Starter>>,
     pub invoking_uid: u32,
     /// Where a sandboxed probe keeps its scratch and supervision files.
@@ -301,7 +300,6 @@ impl Agent {
         }
         caller.recheck(&self.policy.session, Program::Ssh)?;
         let (argv, cwd) = process_arguments(caller.identity().pid).ok_or_else(unverified)?;
-        #[cfg(unix)]
         if let Some(starter) = &self.policy.starter {
             starter.reached_agent(caller.identity(), &argv);
         }
@@ -317,13 +315,10 @@ impl Agent {
         tokio::task::spawn_blocking(move || versions.check(identity, version))
             .await
             .map_err(|_| unverified())??;
-        #[cfg(unix)]
         let configured = match &self.policy.starter {
             Some(starter) => starter.with_key_files(argv.clone()),
             None => argv.clone(),
         };
-        #[cfg(windows)]
-        let configured = argv.clone();
         let configuration = std::iter::once("-G".to_owned())
             .chain(configured.into_iter().skip(1))
             .collect::<Vec<_>>();
@@ -333,7 +328,6 @@ impl Agent {
             .map_err(|_| unverified())??;
         caller.recheck(&self.policy.session, Program::Ssh)?;
         caller.verify_image(ssh, Program::Ssh)?;
-        #[cfg(unix)]
         let argv = match &self.policy.starter {
             Some(starter) => starter.typed_command(argv),
             None => argv,

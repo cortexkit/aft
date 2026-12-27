@@ -6,6 +6,7 @@ use super::{
 };
 use crate::subc::settings::Session;
 use serde_json::{json, Value};
+use subc_protocol::session::HealthAnswer;
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn build_health_report(
@@ -23,23 +24,37 @@ pub fn build_health_report(
         shared_app,
         None,
     )
+    .into_parts()
+    .0
 }
 
-pub(in crate::subc) fn with_route_ownership_summary(report: &mut HealthReport, summary: Value) {
-    if let Some(Value::Object(metrics)) = report.metrics.as_mut() {
+pub(in crate::subc) fn with_route_ownership_summary(answer: &mut HealthAnswer, summary: Value) {
+    if let Some(Value::Object(metrics)) = answer.report_mut().metrics.as_mut() {
         metrics.insert("route_ownership_summary".into(), summary);
     }
-    budget_health_report(report);
+    budget_answer(answer);
 }
 
+#[cfg(feature = "test-hooks")]
 pub fn budget_health_report(report: &mut HealthReport) {
+    budget_with_reserved_bytes(report, 0);
+}
+
+fn budget_answer(answer: &mut HealthAnswer) {
+    let reserved = answer.causes().map_or(0, |causes| {
+        b",\"causes\":".len() + serde_json::to_vec(causes).expect("causes serialize").len()
+    });
+    budget_with_reserved_bytes(answer.report_mut(), reserved);
+}
+
+fn budget_with_reserved_bytes(report: &mut HealthReport, reserved: usize) {
     let Some(Value::Object(mut metrics)) = report.metrics.take() else {
         return;
     };
     report.metrics = Some(json!({}));
     // Operator detail can repeat a long folder path when a saved indexing
     // folder moved. Shorten it if the envelope leaves no room for metrics.
-    if serde_json::to_vec(report).map_or(usize::MAX, |bytes| bytes.len())
+    if serde_json::to_vec(report).map_or(usize::MAX, |bytes| bytes.len() + reserved)
         > HEALTH_METRICS_BUDGET_BYTES
     {
         if let Some(detail) = report.detail.as_mut() {
@@ -49,7 +64,8 @@ pub fn budget_health_report(report: &mut HealthReport) {
     let envelope_bytes = serde_json::to_vec(report)
         .expect("health reply serializes")
         .len()
-        - 2;
+        - 2
+        + reserved;
     budget_health_metrics_with_limits(
         &mut metrics,
         HEALTH_METRICS_BUDGET_BYTES.saturating_sub(envelope_bytes),
@@ -65,7 +81,7 @@ pub(in crate::subc) fn build_module_health_report(
     dispatch_path_metrics: &DispatchPathMetrics,
     shared_app: &App,
     settings: Option<&Session>,
-) -> HealthReport {
+) -> HealthAnswer {
     let mut report = assemble_health_report_with_settings(
         cache,
         executor,
@@ -75,7 +91,7 @@ pub(in crate::subc) fn build_module_health_report(
         crate::cold_build_limiter::progress::snapshot,
         settings,
     );
-    budget_health_report(&mut report);
+    budget_answer(&mut report);
     report
 }
 
@@ -99,4 +115,6 @@ pub fn assemble_health_report(
         indexing_snapshot,
         None,
     )
+    .into_parts()
+    .0
 }

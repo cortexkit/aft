@@ -93,7 +93,12 @@ fn admit_operator(identity: &ManagementIdentity, method: &'static str) -> Result
             {
                 Ok(())
             } else {
-                Err(shells_read_only())
+                use crate::subc::app_causes;
+                Err(app_causes::with_error(
+                    shells_read_only(),
+                    app_causes::make(app_causes::STOP_NOT_ALLOWED_HERE)
+                        .with_started(cortexkit_causes::Started::NO),
+                ))
             };
         }
         return identity.require_desktop_operator(STOP);

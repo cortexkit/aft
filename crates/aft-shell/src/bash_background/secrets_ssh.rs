@@ -11,7 +11,6 @@ use crate::local_secret::{
     ssh_sources::{SocketAgent, Sources, UnavailableEnrolledKeys},
     trusted_binary,
 };
-#[cfg(unix)]
 use crate::local_secret::{ssh_host_failure::HostFailure, ssh_key_copies, ssh_starter::Starter};
 use crate::sandbox_spawn::SpawnPlan;
 use std::{
@@ -29,9 +28,7 @@ pub(super) struct Runtime {
     home: PathBuf,
     known_hosts: Arc<KnownHosts>,
     ssh: Option<trusted_binary::TrustedBinary>,
-    #[cfg(unix)]
     starter: Option<Arc<Starter>>,
-    #[cfg(unix)]
     host_failure: HostFailure,
     #[cfg(windows)]
     paths: super::super::persistence::TaskPaths,
@@ -193,6 +190,13 @@ impl Runtime {
             .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
             .map(|(_, value)| std::ffi::OsString::from(value))
             .unwrap_or_else(|| crate::effective_path::effective_path().to_os_string());
+        #[cfg(windows)]
+        let path = crate::sandbox_spawn::isolated_environment_for_plan(plan, environment)
+            .and_then(|env| {
+                env.into_iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            })
+            .map_or(path, |(_, path)| path);
         let trusted = |name: &str| {
             trusted_binary::resolve_for_plan(
                 std::ffi::OsStr::new(name),
@@ -204,14 +208,17 @@ impl Runtime {
             )
             .ok()
         };
-        let ssh = trusted(if cfg!(windows) { "ssh.exe" } else { "ssh" });
+        #[cfg(unix)]
+        let ssh = trusted("ssh");
+        #[cfg(windows)]
+        let ssh = preferred_windows_ssh(&trust_plan, || trusted("ssh.exe"));
         let home = crate::environment::non_empty_os_var("HOME")
             .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
             .map(PathBuf::from)
             .unwrap_or_default();
         // The command doesn't run yet, so it can't have changed these files.
         let known_hosts = Arc::new(KnownHosts::read(&home, &trust_plan));
-        let runtime = Self {
+        let mut runtime = Self {
             listener,
             handler,
             backend,
@@ -220,20 +227,13 @@ impl Runtime {
             home,
             known_hosts,
             ssh,
-            #[cfg(unix)]
             starter: None,
-            #[cfg(unix)]
             host_failure: HostFailure::in_output_of(paths.clone()),
             #[cfg(windows)]
             paths: paths.clone(),
             #[cfg(all(unix, any(test, feature = "test-support")))]
             test_login: None,
         };
-        #[cfg(not(unix))]
-        let _ = command;
-        #[cfg(unix)]
-        let mut runtime = runtime;
-        #[cfg(unix)]
         let keys = ssh_key_copies::named_in(command, &runtime.home, &trust_plan);
         #[cfg(all(unix, any(test, feature = "test-support")))]
         let mut keys = keys;
@@ -278,6 +278,40 @@ impl Runtime {
                 plan.enable_local_secret_files(starter.files())?;
             }
         }
+        #[cfg(windows)]
+        if let (Some(ssh), true) = (&runtime.ssh, plan.local_secret_closes_ssh_folder()) {
+            if let Ok(launcher) = crate::sandbox_spawn::windows_mxc::launcher_path() {
+                let copying = ["scp", "sftp"]
+                    .into_iter()
+                    .filter_map(|name| {
+                        let candidate = ssh.path().with_file_name(format!("{name}.exe"));
+                        let binary = trusted_binary::verify_path_for_plan(
+                            &candidate,
+                            0,
+                            &trust_plan,
+                            Program::Ssh,
+                        )
+                        .ok()?;
+                        (binary.path().parent() == ssh.path().parent()).then_some((name, binary))
+                    })
+                    .collect::<Vec<_>>();
+                let temp = crate::sandbox_spawn::windows_mxc::task_temp_path(paths);
+                runtime.starter = Starter::write(
+                    &paths.control_dir,
+                    &temp,
+                    &runtime.known_hosts,
+                    ssh,
+                    &copying,
+                    &keys,
+                    &launcher,
+                )
+                .map(Arc::new);
+                if let Some(starter) = &runtime.starter {
+                    plan.enable_local_secret_files(starter.grants())?;
+                    runtime.plan = git_trust_plan(plan);
+                }
+            }
+        }
         Ok(runtime)
     }
 
@@ -291,7 +325,6 @@ impl Runtime {
                 environment: self.environment.clone(),
                 home: self.home.clone(),
                 known_hosts: self.known_hosts.clone(),
-                #[cfg(unix)]
                 starter: self.starter.clone(),
                 invoking_uid: invoking_uid(),
                 #[cfg(windows)]
@@ -324,6 +357,9 @@ impl Runtime {
 
     #[cfg(windows)]
     pub(super) fn client(&self) -> Option<super::windows_ssh::SshClient> {
+        if let Some(starter) = &self.starter {
+            return super::windows_ssh::SshClient::for_starter(&starter.executable());
+        }
         super::windows_ssh::SshClient::new(self.ssh.as_ref()?.path())
     }
 
@@ -356,9 +392,7 @@ impl Runtime {
             .refusals
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut lines = refusals.lines().to_vec();
-        #[cfg(unix)]
         if !refusals.say_unknown_server() && self.ssh_refused_server() {
             lines.push(Refusal::SshHostUnknown { host: None }.render());
         }
@@ -367,7 +401,6 @@ impl Runtime {
 
     /// Whether an ssh with the copy of the known servers refused its server, so that it
     /// never asked AFT's agent.
-    #[cfg(unix)]
     fn ssh_refused_server(&self) -> bool {
         self.starter
             .as_ref()
@@ -376,7 +409,6 @@ impl Runtime {
 
     pub(super) fn stop(&self) {
         self.listener.revoke();
-        #[cfg(unix)]
         if let Some(starter) = &self.starter {
             starter.remove();
         }
@@ -385,6 +417,26 @@ impl Runtime {
             .unwrap_or_else(|p| p.into_inner())
             .take();
     }
+}
+
+#[cfg(windows)]
+fn preferred_windows_ssh(
+    plan: &SpawnPlan,
+    from_path: impl FnOnce() -> Option<trusted_binary::TrustedBinary>,
+) -> Option<trusted_binary::TrustedBinary> {
+    if let Some(system) = crate::environment::non_empty_os_var("SystemRoot")
+        .filter(|_| plan.local_secret_closes_ssh_folder())
+        .map(|root| PathBuf::from(root).join("System32/OpenSSH/ssh.exe"))
+    {
+        // Git for Windows's bundled ssh cannot open the Windows agent pipe. Prefer the native
+        // client even if Git's folders would have come first. A trust refusal
+        // is not the same as a missing installation.
+        match std::fs::symlink_metadata(&system) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return trusted_binary::verify_path_for_plan(&system, 0, plan, Program::Ssh).ok(),
+        }
+    }
+    from_path()
 }
 
 #[cfg(all(unix, any(test, feature = "test-support")))]

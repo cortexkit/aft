@@ -138,7 +138,7 @@ impl Project {
         let next = match project_view(reply, Some(&self.id)) {
             Ok(view) => view,
             Err(reason) => {
-                self.keep_after_invalid_reply(&mut current, reason);
+                self.keep_after_invalid_reply(&mut current, reason.as_str());
                 return Ok(Fetched::Answered);
             }
         };
@@ -219,6 +219,7 @@ impl Project {
         outcome: Result<(), &'static str>,
     ) {
         if let Err(reason) = report(control, view, outcome).await {
+            let reason = reason.as_str();
             tracing::warn!(
                 project_id = %self.id, reason,
                 "sending the project settings apply report failed"

@@ -1,0 +1,21 @@
+{
+  "request": {
+    "op": "agent_data.copy_session",
+    "params": {
+      "request_key": "invalid",
+      "from": {
+        "harness": "pi",
+        "session": "old-chat"
+      },
+      "to": {
+        "harness": "broca",
+        "session": "new-chat"
+      },
+      "folder": "relative/path"
+    }
+  },
+  "reply": {
+    "code": "invalid_params",
+    "message": "Folder must be an absolute path."
+  }
+}

@@ -34,13 +34,19 @@ const MAX_ACCOUNT_AGE_MS: u64 = 7 * MAX_AGE_MS;
 const MAX_GENERATIONS: u8 = 5;
 /// The runner had no free account for the run that would have read the words.
 const ROUTING_REFUSED: &str = "routing_refused";
+/// The runner couldn't ask whether the run stays within the spending limits. It
+/// waits a minute for the answer and then gives the words back.
+const SPEND_CHECK_UNAVAILABLE: &str = "spend_check_unavailable";
 /// A model account can be out of quota for days, so keep those retries slow.
 const ROUTING_REFUSED_MAX_DELAY_SECS: u64 = 10 * 60;
 
-/// A new send can succeed once an account is free or a spending limit is raised,
-/// which can take days, so AFT keeps offering the notice at a slow pace.
+/// A new send can succeed once an account is free, a spending limit is raised or
+/// the limits can be checked again, which can take days, so AFT keeps offering the notice at a slow pace.
 fn waits_for_the_person(reason: &str) -> bool {
-    matches!(reason, ROUTING_REFUSED | SPEND_LIMIT_REACHED)
+    matches!(
+        reason,
+        ROUTING_REFUSED | SPEND_LIMIT_REACHED | SPEND_CHECK_UNAVAILABLE
+    )
 }
 
 /// Another try to start a run would fail the same way until the person signs in

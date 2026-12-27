@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 /// consume use the plugins' defaults.
 pub(super) fn values() -> Value {
     let config = resolve_config_for_mode(&[], None, ConfigMode::Subc(None)).config;
+    let mut sandbox = config.sandbox;
+    sandbox.profile.head = aft_base::config::SandboxRoles::SERVICE_HEAD_DEFAULT;
     let mut semantic = json!(config.semantic);
     // Let the selected backend choose its model when the setting is absent.
     semantic.as_object_mut().unwrap().remove("model");
@@ -59,7 +61,7 @@ pub(super) fn values() -> Value {
         "gh_shim": config.gh_shim,
         "git": config.git,
         "pi": {"tool_presentation": "top_level", "external_access_ask": true},
-        "sandbox": config.sandbox,
+        "sandbox": sandbox,
         "approvals": {"card_check": "tap"},
         "bash": bash,
         "shell": config.shell,

@@ -1235,6 +1235,7 @@ fn resolve_parsed_config<'a>(
     let mut merged = RawAftConfig::default();
     let mut lsp_user_max_servers = 8;
     let mut lsp_user_worker_rust_analyzers = crate::config::DEFAULT_WORKER_RUST_ANALYZERS;
+    let mut user_head = None;
     let mut dropped = Vec::new();
     let mut warnings = Vec::new();
 
@@ -1362,6 +1363,11 @@ fn resolve_parsed_config<'a>(
         sanitize_formatter_map(&mut raw, "formatter", &tier.tier, &mut warnings);
 
         if is_user {
+            user_head = user_head.or(raw
+                .sandbox
+                .as_ref()
+                .and_then(|s| s.profile.as_ref())
+                .and_then(|p| p.head));
             if let Some(escape) = raw.sandbox.as_ref().and_then(|sandbox| sandbox.escape) {
                 merged
                     .sandbox
@@ -1402,6 +1408,9 @@ fn resolve_parsed_config<'a>(
     let mut errors = apply_resolved_config(&merged, &mut config, &mut warnings, mode)
         .err()
         .unwrap_or_default();
+    config.sandbox.profile_explicit.head_off_from_project = user_head.is_none()
+        && config.sandbox.profile_explicit.head
+        && config.sandbox.profile.head == crate::config::SandboxMode::Off;
     if matches!(harness, Some(Harness::Runner)) {
         // In the CortexKit stack the persona alone picks a session's tools, so
         // runner sessions apply neither the user's list nor the built-in
@@ -4276,6 +4285,7 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
                 .profile
                 .as_ref()
                 .is_some_and(|profile| profile.head.is_some()),
+            head_off_from_project: false,
         },
         write_allow: raw.write_allow.clone().unwrap_or_default(),
         write_deny: raw.write_deny.clone().unwrap_or_default(),

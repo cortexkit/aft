@@ -94,6 +94,7 @@ mod tool_result_tests;
 mod bash_grant_tests;
 #[cfg(test)]
 mod bash_selector_tests;
+pub(crate) mod card_words;
 mod codemode;
 mod codemode_owners;
 mod consent;
@@ -103,7 +104,9 @@ pub(crate) fn build_manifest_for_test() -> subc_protocol::manifest::ModuleManife
 }
 #[cfg(test)]
 pub(crate) use consent::presence::CapabilityFuture;
-pub(crate) use consent::{ConsentCall, ConsentError, ConsentFuture, ConsentTransport};
+pub(crate) use consent::{
+    ConsentBackoff, ConsentCall, ConsentError, ConsentFuture, ConsentTransport,
+};
 #[cfg(test)]
 pub(crate) use secret_consent::install_subc_transport as install_secret_transport;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -123,7 +126,9 @@ mod flow_read;
 mod fork_call;
 mod gh_shim_session;
 use gh_shim_session::speech_launch_seed;
+mod app_causes;
 mod health;
+pub use health::causes::{cause_list, index_from_newer_version, low_disk_space};
 mod installed_routes;
 mod memory_owners;
 #[cfg(test)]

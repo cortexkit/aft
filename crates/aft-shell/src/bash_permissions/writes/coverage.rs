@@ -135,6 +135,14 @@ fn reads_command(node: Node<'_>, source: &str, program: &str, args: &[String]) -
     match shape(program) {
         Some(Shape::Git) => git_reads(args),
         Some(Shape::Formatter) => formatter_check(program, args),
+        // They touch no file, whatever their arguments say.
+        _ if matches!(
+            program,
+            "date" | "sleep" | "pwd" | "id" | "whoami" | "uname" | ":"
+        ) =>
+        {
+            true
+        }
         _ => working_directory::reads_command(node, source, &[], program) == Some(true),
     }
 }
@@ -223,6 +231,8 @@ mod tests {
             "git log --oneline origin/main..HEAD",
             "git show HEAD",
             "git --no-pager -C ../other status --porcelain",
+            "git diff --check; git diff --stat; date -u",
+            "sleep 1 && pwd",
         ] {
             assert_eq!(
                 complete_write_paths(command, Path::new("/")),
@@ -246,6 +256,8 @@ mod tests {
             "echo hi > \"$output\"",
             "echo hi >",
             "echo hi; git custom-alias",
+            "date -u; ./report.sh",
+            "date > \"$stamp\"",
             "git -c core.fsmonitor=./hook status",
             "git diff --output=changes.patch",
             "git log --outpu=changes.patch -p",

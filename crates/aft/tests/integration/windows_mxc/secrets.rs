@@ -480,7 +480,10 @@ fn windows_mxc_secrets_guest_reaches_its_own_pipe_proxy_and_ca() {
     assert_eq!(held.routes["core.askPass"], "");
     assert!(held.routes["http.proxy"].ends_with(&held.live.proxy().to_string()));
     assert_eq!(held.routes["GIT_ASKPASS"], "");
-    assert_eq!(held.routes["SSH_ASKPASS"], "");
+    assert_eq!(
+        held.routes["SSH_ASKPASS"],
+        "aft-commands-cannot-answer-questions"
+    );
     assert!(in_job(&held.job, held.leaf));
     calls.release("reach");
     calls.finish(&held.task);
@@ -862,6 +865,12 @@ impl Approved {
             std::thread::sleep(Duration::from_millis(100));
         }
         let (code, output) = calls.finish(&task);
+        if let Some(live) = &live {
+            let seen = live.refusals();
+            if seen.len() > refusals.len() {
+                refusals = seen;
+            }
+        }
         if code == Some(0) && refusals.is_empty() {
             Ok(output)
         } else {
@@ -1288,6 +1297,136 @@ fn windows_mxc_secrets_end_to_end_ssh_lists_a_key_and_signs_a_login() {
                 ssh = ssh,
                 login = login.replace("-vvv ", ""),
             ),
+            Some(agent.pipe.clone()),
+        ))
+    });
+}
+
+/// No project or machine-wide fixture supplies this host's key. Only the
+/// person's known-hosts file names it, and that file is closed to the guest.
+fn starter_server(
+    home: &Path,
+    public: &[u8],
+    known: bool,
+    refs: &[u8],
+) -> (u16, std::thread::JoinHandle<std::io::Result<()>>) {
+    let host = ssh_server::Key::generate();
+    let line = host.known_hosts_line(std::net::SocketAddr::from(([127, 0, 0, 1], 1)));
+    let (address, server) = ssh_server::serve_login(host, "alice", public.to_vec(), refs.to_vec());
+    if known {
+        let line = line.replace("]:1 ", &format!("]:{} ", address.port()));
+        std::fs::write(home.join("known_hosts"), line).unwrap();
+    }
+    (address.port(), server)
+}
+
+fn proof_ssh_home() -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("HOME").expect("the script sets a private HOME"))
+        .join(".ssh");
+    std::fs::create_dir_all(&home).unwrap();
+    home
+}
+
+#[test]
+fn windows_mxc_secrets_end_to_end_ssh_starter_uses_the_users_known_hosts_and_named_key() {
+    use base64::Engine as _;
+    let Some((calls, _)) = end_to_end_calls() else {
+        return;
+    };
+    let key = ssh_server::Key::generate();
+    let public = key.public();
+    let agent = UpstreamAgent::start(key);
+    let approved = Approved::new(&calls, "ssh-starter-proof", None);
+    let home = proof_ssh_home();
+    std::fs::write(
+        home.join("aft-proof-named.pub"),
+        format!(
+            "ssh-ed25519 {}\n",
+            base64::engine::general_purpose::STANDARD.encode(&public)
+        ),
+    )
+    .unwrap();
+    let mut failures = Failures::default();
+    for (name, known, identity) in [
+        ("known", true, ""),
+        ("unknown", false, ""),
+        (
+            "named key",
+            true,
+            "-o IdentitiesOnly=yes -i ~/.ssh/aft-proof-named",
+        ),
+    ] {
+        let (port, server) = starter_server(&home, &public, known, b"");
+        let before = agent.signatures.load(Ordering::SeqCst);
+        let output = approved.run(
+            &calls,
+            &format!("ssh -v {identity} -p {port} alice@127.0.0.1 proof 2>&1"),
+            Some(agent.pipe.clone()),
+        );
+        if known {
+            if !failures.output(name, output, ssh_server::REPLY).is_empty() {
+                let result = server.join().unwrap();
+                failures.check(name, result.is_ok(), result);
+            }
+        } else {
+            let refusal =
+                aft::local_secret::refusal::Refusal::SshHostUnknown { host: None }.render();
+            let refused = output.as_ref().is_err_and(|error| {
+                error.contains("Host key verification failed.") && error.contains(&refusal)
+            });
+            failures.check(name, refused, output);
+        }
+        let signatures = agent.signatures.load(Ordering::SeqCst) - before;
+        failures.check(name, signatures == usize::from(known), signatures);
+    }
+    failures.check(
+        "only known hosts request approval",
+        approved.approvals.0.load(Ordering::SeqCst) == 2,
+        approved.approvals.0.load(Ordering::SeqCst),
+    );
+    failures.finish(String::new);
+}
+
+#[test]
+fn windows_mxc_secrets_end_to_end_git_wrapper_clones_with_the_ssh_starter() {
+    let Some((calls, git)) = end_to_end_calls() else {
+        return;
+    };
+    let key = ssh_server::Key::generate();
+    let public = key.public();
+    let agent = UpstreamAgent::start(key);
+    let approved = Approved::new(&calls, "git-ssh-starter-proof", None);
+    let home = proof_ssh_home();
+    // The test server advertises an empty repository: clone still has to log
+    // in and run upload-pack. Invoke Git\cmd\git.exe, not Bash's mingw64 Git.
+    let (port, server) = starter_server(&home, &public, true, b"0000");
+    let git = git
+        .to_str()
+        .unwrap()
+        .replace('\\', "/")
+        .replace('\'', "'\\''");
+    let command = format!("GIT_TRACE=1 '{git}' clone ssh://alice@127.0.0.1:{port}/proof.git cloned 2>&1 && test -d cloned/.git && echo CLONE_OK");
+    let output = approved.run(&calls, &command, Some(agent.pipe.clone()));
+    let mut failures = Failures::default();
+    if !failures
+        .output("plain git clone", output, "CLONE_OK")
+        .is_empty()
+    {
+        let result = server.join().unwrap();
+        failures.check("server's signature check", result.is_ok(), result);
+    }
+    let used = [&agent.lists, &agent.signatures, &approved.approvals.0]
+        .map(|count| count.load(Ordering::SeqCst));
+    failures.check(
+        "key lists, signatures and approvals",
+        used == [1, 1, 1],
+        used,
+    );
+    failures.finish(|| {
+        let (port, _server) = starter_server(&home, &public, true, b"");
+        diagnosis(approved.run(
+            &calls,
+            &format!("ssh -vvv -p {port} alice@127.0.0.1 proof 2>&1"),
             Some(agent.pipe.clone()),
         ))
     });

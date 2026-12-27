@@ -4,6 +4,23 @@
 use super::scan::{css_references, html_references, srcset_urls, RefKind};
 use super::snapshot::{BeginError, ReadRefusal, SnapshotStore, MAX_LIVE, TTL};
 use super::*;
+
+#[test]
+fn page_bundle_too_large_keeps_the_legacy_error() {
+    let error = CollectRefusal::EntryTooLarge {
+        size: 12,
+        limit: 10,
+    }
+    .into_error();
+    assert_eq!(error.code, "entry_too_large");
+    assert_eq!(
+        error.message,
+        "the page is 12 bytes, over the 10-byte limit"
+    );
+    let detail = error.detail.unwrap();
+    assert_eq!(detail["size"], 12);
+    assert_eq!(detail["limit"], 10);
+}
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;

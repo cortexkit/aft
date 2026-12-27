@@ -1,0 +1,21 @@
+{
+  "request": {
+    "op": "agent_data.copy_session",
+    "params": {
+      "request_key": "copy",
+      "from": {
+        "harness": "pi",
+        "session": "old-chat"
+      },
+      "to": {
+        "harness": "broca",
+        "session": "new-chat"
+      },
+      "folder": "/projects/chat/subfolder"
+    }
+  },
+  "reply": {
+    "code": "not_allowed",
+    "message": "Only prefrontal may copy session history."
+  }
+}

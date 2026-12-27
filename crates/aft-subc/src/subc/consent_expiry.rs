@@ -15,6 +15,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+#[path = "consent_expiry/orphaned_escape.rs"]
+mod orphaned_escape;
+
 /// An agent that asked has ended its turn and waits for the answer, and nobody
 /// tells it that AFT took the question back. So a question stays long enough for
 /// a person who is away for the day.
@@ -200,14 +203,21 @@ struct Candidate {
     left: bool,
 }
 
-fn candidates(conn: &Connection, cursor: i64, limit: i64) -> rusqlite::Result<Vec<Candidate>> {
+fn candidates(
+    conn: &Connection,
+    cursor: i64,
+    limit: i64,
+    before_restart: Option<i64>,
+) -> rusqlite::Result<Vec<Candidate>> {
     let mut stmt = conn.prepare(
         "SELECT rowid,owner,scope_ref,epoch,args_hash,call_key,elicitation_id,created_at,holder IS ?3
          FROM access_asks WHERE rowid>?1 AND call_key IS NOT NULL
-         AND (json_extract(pending,'$.mode') IN ('read','write') OR holder IS ?3)
+         AND ((?4 IS NULL AND (json_extract(pending,'$.mode') IN ('read','write') OR holder IS ?3))
+              OR (?4 IS NOT NULL AND created_at<=?4 AND holder IS NOT ?3
+                  AND elicitation_id IS NOT NULL AND json_extract(pending,'$.escapes_level') IS NOT NULL))
          ORDER BY rowid LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![cursor, limit, asks::LEFT], |row| {
+    let rows = stmt.query_map(params![cursor, limit, asks::LEFT, before_restart], |row| {
         let epoch: String = row.get(3)?;
         let epoch = epoch.parse().map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
@@ -321,7 +331,7 @@ impl Sweep {
         let deadline = now() + budget;
         let cutoff = time.wall_ms.saturating_sub(IDLE_MS);
         let cursor = self.cursor;
-        let rows = blocking(db, move |conn| candidates(conn, cursor, limit)).await?;
+        let rows = blocking(db, move |conn| candidates(conn, cursor, limit, None)).await?;
         let end = (rows.len() as i64) < limit;
         for row in rows {
             if now() >= deadline {
@@ -505,10 +515,12 @@ mod tests {
 
 pub fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
     let (running, mut shutdown) = watch::channel(());
+    let started_ms = wall_now().saturating_sub(process_elapsed().as_millis() as i64);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(SWEEP_PERIOD);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sweep = Sweep::default();
+        let mut orphaned_escapes = orphaned_escape::Sweep::new(started_ms);
         let mut db = None;
         let mut local_card_recovery = None;
         loop {
@@ -556,6 +568,10 @@ pub fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
             }
             if let Some(db) = &db {
                 let transport = super::transport();
+                let awake = process_elapsed();
+                if let Err(error) = orphaned_escapes.run(db, transport.as_deref(), awake).await {
+                    tracing::warn!(detail = %error, "could not close the approval cards of commands that ended with a restart");
+                }
                 if let Err(error) = sweep
                     .run(
                         db,
@@ -564,7 +580,7 @@ pub fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
                         SWEEP_BUDGET,
                         SweepTime {
                             wall_ms: wall_now(),
-                            awake: process_elapsed(),
+                            awake,
                         },
                         Instant::now,
                     )
@@ -628,7 +644,7 @@ pub(super) async fn withdraw_on_own_route(
         runtime: transport.runtime.clone(),
     };
     let reply = consumer.request(&route, body, options()).await;
-    match reply.map_err(aft_base::protocol::preserve_module_call_error) {
+    match reply {
         Ok(bytes) => super::decode_result(&bytes),
         Err(CallError::Module(body)) => Err(ConsentError::Refused {
             code: body.code,

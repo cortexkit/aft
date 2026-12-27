@@ -47,7 +47,11 @@ fn run() -> io::Result<i32> {
 }
 
 fn launch(command_line: &OsStr) -> io::Result<i32> {
-    let mut command_line = wide(command_line);
+    launch_line(None, &mut wide(command_line))
+}
+
+pub(super) fn launch_line(program: Option<&OsStr>, command_line: &mut [u16]) -> io::Result<i32> {
+    let program = program.map(wide);
     let stdin = duplicate_standard_handle(STD_INPUT_HANDLE)?;
     let stdout = duplicate_standard_handle(STD_OUTPUT_HANDLE)?;
     let stderr = duplicate_standard_handle(STD_ERROR_HANDLE)?;
@@ -72,7 +76,9 @@ fn launch(command_line: &OsStr) -> io::Result<i32> {
     // handles and out-parameter stay valid for this call.
     if unsafe {
         CreateProcessW(
-            null(),
+            program
+                .as_ref()
+                .map_or_else(null, |program| program.as_ptr()),
             command_line.as_mut_ptr(),
             null(),
             null(),

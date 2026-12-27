@@ -471,14 +471,15 @@
               ]
             },
             "head": {
-              "description": "Ordered from least to most restrictive for project-tier hardening.",
+              "description": "Choose how strictly AFT limits a main agent's shell commands. Without the CortexKit service, the default is `off`.",
               "type": "string",
               "enum": [
                 "off",
                 "credentials",
                 "standard",
                 "strict"
-              ]
+              ],
+              "default": "credentials"
             }
           }
         },
@@ -1516,14 +1517,15 @@
                     ]
                   },
                   "head": {
-                    "description": "Ordered from least to most restrictive for project-tier hardening.",
+                    "description": "Choose how strictly AFT limits a main agent's shell commands. Without the CortexKit service, the default is `off`.",
                     "type": "string",
                     "enum": [
                       "off",
                       "credentials",
                       "standard",
                       "strict"
-                    ]
+                    ],
+                    "default": "credentials"
                   }
                 }
               },

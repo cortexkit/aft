@@ -1851,6 +1851,13 @@ fn codemode_bash_runs_in_a_real_shell_without_rewrites() {
         Duration::from_secs(30),
         |input| async move {
             use subc_protocol::scope::ScopeStatus;
+            // Sandboxed commands are never rewritten, so the control below
+            // needs a head without a sandbox.
+            std::fs::write(
+                &input.user_config_path,
+                serde_json::to_vec(&json!({"sandbox": {"profile": {"head": "off"}}})).unwrap(),
+            )
+            .unwrap();
             let mut daemon = open_scope_daemon_session(input).await;
             std::fs::write(daemon.root1.join("cat.txt"), "alpha\nbeta\n").unwrap();
             write_project_config(&daemon.root1, json!({"bash": {"rewrite": true}}));

@@ -965,12 +965,12 @@ With `file_access.outside_project: ask`, head agents can use AFT's read-only too
 ```jsonc
 {
   "sandbox": {
-    "profile": { "worker": "standard", "head": "off" }
+    "profile": { "worker": "standard", "head": "credentials" }
   }
 }
 ```
 
-These are the defaults. Sessions authenticated as Alfonso workers use `worker`; heads, standalone invocations and other trusted sessions without that worker identity use `head`. Untrusted binds, including `mcp:*` and unverified principals, always use `strict`, even when both configured roles are `off`. A project may only harden a role (`off` < `credentials` < `standard` < `strict`), never loosen the user's choice. If a project sets only one role, the other stays unchanged. Project `read_deny` entries accumulate when AFT reads the project file itself, as in standalone mode; when Subconscious supplies the settings, it takes `read_deny` only from the user's settings. The user-only `write_allow` adds grants to `strict`, and exceptions inside `write_deny` folders to `credentials` and `standard`; it does not carve out exceptions to fixed denies. The user-only `write_deny` protects folders at `credentials` and `standard` (see [Protected folders](#protected-folders)). Live changes apply to new commands; running tasks keep their original profile.
+These are the defaults with the CortexKit service where it can offer sandbox escape approval. Without the CortexKit service, AFT starts at `off` for the main agent. Sessions authenticated as Alfonso workers use `worker`; heads, standalone invocations and other trusted sessions without that worker identity use `head`. Untrusted binds, including `mcp:*` and unverified principals, always use `strict`, even when both configured roles are `off`. A project may only harden a role (`off` < `credentials` < `standard` < `strict`), never loosen the user's choice. If a project sets only one role, the other stays unchanged. Project `read_deny` entries accumulate when AFT reads the project file itself, as in standalone mode; when Subconscious supplies the settings, it takes `read_deny` only from the user's settings. The user-only `write_allow` adds grants to `strict`, and exceptions inside `write_deny` folders to `credentials` and `standard`; it does not carve out exceptions to fixed denies. The user-only `write_deny` protects folders at `credentials` and `standard` (see [Protected folders](#protected-folders)). Live changes apply to new commands; running tasks keep their original profile.
 
 `sandbox.close_cortexkit_data` defaults to `false`. Turn it on to restore the AFT 0.68.0 file-tool refusal for the whole CortexKit data folder, including files directly in it (`~/.local/share/cortexkit` or `$XDG_DATA_HOME/cortexkit`). A session can still read its own command output and saved tool output. Worker checkouts under `alfonso/worktrees`, the `staging` folder and, for its own sessions only, an agent's working folder `prefrontal/agents/<agent id>/workspace` keep their usual access rules. A project can turn the setting on but cannot override a user's `true`. Live changes apply to new file-tool calls; this setting does not change the shell sandbox.
 
@@ -1081,7 +1081,7 @@ AFT replaces `"relaxed"` with `"standard"` in `sandbox.profile.worker` or `sandb
 - An absent `sandbox.enabled` key contributes no values and does not itself trigger a rewrite. Other retired settings are still migrated.
 - Explicit `sandbox.profile` role values take precedence over the legacy boolean.
 
-Heads previously ran without an OS sandbox unless `sandbox.enabled: true` was set. Thus default head `off` preserves default head behavior, while the translation preserves confinement for explicit `true`. The old boolean never controlled the forced stamped-worker jail; explicit `false` does **not** pin workers to strict after this cutover.
+Heads previously ran without an OS sandbox unless `sandbox.enabled: true` was set. The translation preserves confinement for explicit `true`. The old boolean never controlled the forced stamped-worker jail; translating explicit `false` does **not** pin workers to strict.
 
 ## Config schema migration
 

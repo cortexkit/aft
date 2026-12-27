@@ -204,23 +204,78 @@ fn page_collect_denied_references_are_never_opened() {
 fn page_collect_entry_refusals_name_no_denied_contents() {
     let f = fixture(BindTrust::FirstParty);
     std::fs::write(f.root.join("secret/page.html"), "<p>TOP-SECRET</p>").unwrap();
-    for (entry, code, reason) in [
-        ("secret/page.html", "entry_unreadable", "denied"),
-        ("absent.html", "entry_unreadable", "missing"),
-        ("ok.png", "entry_not_html", "extension"),
+    for (entry, code, reason, message) in [
+        (
+            "secret/page.html",
+            "entry_unreadable",
+            "denied",
+            "the page cannot be read under this session's read policy (denied)",
+        ),
+        (
+            "absent.html",
+            "entry_unreadable",
+            "missing",
+            "the page cannot be read under this session's read policy (missing)",
+        ),
+        (
+            "ok.png",
+            "entry_not_html",
+            "extension",
+            "the page is not HTML (extension)",
+        ),
     ] {
         let (hooks, opened) = recording_hooks();
         let response = collect_with_hooks(call(&f, core(), collect_params(entry)), hooks);
         assert_eq!(opened_paths(&opened), Vec::<PathBuf>::new(), "{entry}");
         assert!(!response.success);
         assert_eq!(response.data["code"], code, "{entry}");
-        assert_eq!(
-            response.data["detail"],
-            json!({"reason": reason}),
-            "{entry}"
-        );
+        assert_eq!(response.data["message"], message, "{entry}");
+        assert_eq!(response.data["detail"]["reason"], reason, "{entry}");
+        let cause = &response.data["detail"]["causes"][0];
+        match reason {
+            "denied" => {
+                assert_eq!(cause["code"], "page_file_closed");
+                assert_eq!(cause["values"]["file"], "page.html");
+            }
+            "missing" => {
+                assert_eq!(cause["code"], "page_file_missing");
+                assert_eq!(cause["values"]["file"], "absent.html");
+            }
+            _ => assert!(cause.is_null()),
+        }
         assert!(!response.data.to_string().contains("TOP-SECRET"));
     }
+}
+
+#[test]
+fn page_collect_app_causes_keep_legacy_fallback_reasons_and_sizes() {
+    let response = collect_refusal(
+        page::CollectRefusal::EntryUnreadable {
+            reason: EntryReadRefusal::MissingUnconfirmed,
+        },
+        Path::new("path/page.html"),
+    );
+    assert_eq!(response.data["detail"]["reason"], "missing");
+    assert_eq!(
+        response.data["detail"]["causes"][0],
+        json!({
+            "code":"page_file_unconfirmed", "group":"other", "values":{"file":"page.html"}
+        })
+    );
+
+    let response = collect_refusal(
+        page::CollectRefusal::EntryTooLarge {
+            size: 12,
+            limit: 10,
+        },
+        Path::new("page.html"),
+    );
+    assert_eq!(
+        response.data["detail"]["causes"][0],
+        json!({
+            "code":"page_too_big", "group":"limit", "values":{"limit":10}
+        })
+    );
 }
 
 #[test]
@@ -1030,7 +1085,11 @@ fn page_collect_stalled_collections_free_their_snapshot_places() {
             "{attempt}: {:?}",
             response.data
         );
-        assert_eq!(response.data["detail"], json!({"reason": "deadline"}));
+        assert_eq!(response.data["detail"]["reason"], "deadline");
+        assert_eq!(
+            response.data["detail"]["causes"][0]["code"],
+            "page_file_unconfirmed"
+        );
         assert_eq!(
             stall.waiting(),
             attempt + 1,

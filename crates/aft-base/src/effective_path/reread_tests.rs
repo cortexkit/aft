@@ -40,6 +40,11 @@ fn a_new_or_moved_folder_gets_its_place_of_the_registry() {
     ] {
         assert_eq!(replaced("shims:A:B:extra", before, now), expected, "{now}");
     }
+    // At AFT's start nothing is known of before. Only missing folders are added.
+    assert_eq!(
+        replaced("shims:A:B", "", "A:Git:b:Last"),
+        "shims:A:Git:B:Last"
+    );
     // What started AFT put `B` first. A new folder doesn't change that.
     assert_eq!(replaced("B:shims:A", "A:B", "A:B:New"), "B:shims:A:New");
 }

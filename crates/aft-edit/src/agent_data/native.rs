@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::copy_session::paths::{CopyPath, CopyPaths};
 use super::copy_session::plan::{Plan, Projection};
+use super::copy_session::Error as CopyError;
 use super::participant::{ResolvedSession, SessionStores};
 use super::{DropCounts, ExpectedState, GroupKey, ProjectRegistry, SessionSnapshot, SnapshotGroup};
 use crate::backup::namespace::{self, AgentHistory, Namespace, AGENT_SEGMENT};
@@ -19,6 +20,23 @@ pub struct NativeStores {
     pub registry: Arc<dyn ProjectRegistry>,
     /// Supplied by the process that owns aft.db; this adapter never opens it.
     pub database: Option<Arc<crate::db::DbMutex>>,
+}
+
+#[derive(Debug)]
+pub(super) enum ResolveError {
+    Database(rusqlite::Error),
+    Lock(String),
+    OtherAgent,
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => std::fmt::Display::fmt(error, f),
+            Self::Lock(text) => f.write_str(text),
+            Self::OtherAgent => f.write_str("native session belongs to another agent"),
+        }
+    }
 }
 
 impl NativeStores {
@@ -55,35 +73,37 @@ impl NativeStores {
         ),
         String,
     > {
-        let ns = self.resolve(session)?;
+        let ns = self.resolve(session).map_err(|error| error.to_string())?;
         let agent = (ns.segment == AGENT_SEGMENT)
             .then(|| AgentHistory::for_alias(&self.storage_root, &ns.session, exclusive))
             .transpose()?;
         let native = self.lock_native_sessions(&[session])?;
-        if self.resolve(session)? != ns {
+        if self.resolve(session).map_err(|error| error.to_string())? != ns {
             return Err("history namespace changed; retry".into());
         }
         Ok((ns, agent, native))
     }
 
-    pub(super) fn resolve(&self, session: &ResolvedSession) -> Result<Namespace, String> {
+    pub(super) fn resolve(&self, session: &ResolvedSession) -> Result<Namespace, ResolveError> {
         let native = Namespace::native(&session.storage_harness, &session.session);
         let Some(agent) = session.agent_id.as_deref().filter(|id| !id.is_empty()) else {
             return self.resolve_native(native);
         };
         namespace::attested(self.bound_agent(&native)?.as_deref(), agent)
-            .ok_or_else(|| "native session belongs to another agent".into())
+            .ok_or(ResolveError::OtherAgent)
     }
 
-    fn bound_agent(&self, native: &Namespace) -> Result<Option<String>, String> {
+    fn bound_agent(&self, native: &Namespace) -> Result<Option<String>, ResolveError> {
         let Some(db) = &self.database else {
             return Ok(None);
         };
-        let conn = db.lock().map_err(|error| error.to_string())?;
-        namespace::bound_agent(&conn, native)
+        let conn = db
+            .lock()
+            .map_err(|error| ResolveError::Lock(error.to_string()))?;
+        namespace::bound_agent(&conn, native).map_err(ResolveError::Database)
     }
 
-    pub(super) fn resolve_native(&self, native: Namespace) -> Result<Namespace, String> {
+    pub(super) fn resolve_native(&self, native: Namespace) -> Result<Namespace, ResolveError> {
         Ok(self
             .bound_agent(&native)?
             .map_or(native, |agent| Namespace::agent(&agent)))
@@ -132,17 +152,19 @@ impl NativeStores {
         to: &ResolvedSession,
         source: Namespace,
         target: Namespace,
-    ) -> Result<Option<CopyStores>, String> {
+    ) -> Result<Option<CopyStores>, CopyError> {
         let (source_undo, source_checkpoints) = self.stores(from, &source);
         let (target_undo, target_checkpoints) = self.stores(to, &target);
         // Checkpoint commands can consult undo, so take their lock first.
-        let Some(checkpoint_fence) =
-            source_checkpoints.try_copy_checkpoint_fence(&source.session)?
+        let Some(checkpoint_fence) = source_checkpoints
+            .try_copy_checkpoint_fence(&source.session)
+            .map_err(CopyError::Unavailable)?
         else {
             return Ok(None);
         };
-        let Some(undo_fence) =
-            source_undo.try_copy_backup_fence(&source.session, &target_undo, &target.session)?
+        let Some(undo_fence) = source_undo
+            .try_copy_backup_fence(&source.session, &target_undo, &target.session)
+            .map_err(CopyError::Unavailable)?
         else {
             return Ok(None);
         };
@@ -395,7 +417,7 @@ impl SessionStores for NativeStores {
         let undo_fence = backups
             .try_copy_backup_fence(&ns.session, &backups, &ns.session)?
             .ok_or("undo namespace is busy")?;
-        if self.resolve(session)? != ns {
+        if self.resolve(session).map_err(|error| error.to_string())? != ns {
             return Err("history namespace changed during import; retry".into());
         }
         backups.install_portable_undo_inner(&ns.session, projection, Some(&undo_fence), false)?;

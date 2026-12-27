@@ -38,13 +38,18 @@ def previous_release(releases, candidate: str) -> dict:
 
 
 def fetch(url: str, consume: Callable[..., T]) -> T:
+    headers = {"User-Agent": "aft-release-compatibility"}
+    # Without a login, all runners behind one address share 60 API calls an hour.
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and url.startswith(f"{API}?"):
+        headers["Authorization"] = f"Bearer {token}"
     delays = (0, 5, 15, 30)
     for delay in delays:
         if delay:
             print(f"Retrying {url} in {delay}s", file=sys.stderr, flush=True)
             time.sleep(delay)
         try:
-            with urlopen(Request(url, headers={"User-Agent": "aft-release-compatibility"}), timeout=30) as reply:
+            with urlopen(Request(url, headers=headers), timeout=30) as reply:
                 return consume(reply)
         except HTTPError as error:
             if error.code not in (408, 429, 500, 502, 503, 504) and not (

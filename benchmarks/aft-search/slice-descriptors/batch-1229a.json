@@ -1,0 +1,13 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-index/src/list_surfaces.rs",
+    "crates/aft-tools/src/commands/semantic_search/meaning_off_tests.rs"
+  ],
+  "note": "Twelfth batch: AFT's health, app errors and approval cards carry facts that apps can translate. In the search code only a test's waiting and the registry of list surfaces change; ranked rows must stay byte-identical to the committed reference."
+}

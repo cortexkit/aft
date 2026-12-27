@@ -1241,6 +1241,8 @@ jobs:
       - name: Download the previous public installer
         id: previous
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           tag="v$(node -p 'require("./packages/aft-bridge/package.json").version')"
           python scripts/lib/previous_public_release.py --candidate "$tag" --target '${{ matrix.platform }}' "$RUNNER_TEMP/aft-previous"
@@ -1463,8 +1465,9 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.rehearse_publishing))
     runs-on: ubuntu-latest
     # v0.62.0 took 5.8 min, but v0.63.4 spent 30-60 s per package in npm's
-    # publish and provenance steps across ten packages. Leave room for that.
-    timeout-minutes: 30
+    # publish and provenance steps across ten packages. Leave room for that, and
+    # for a slow machine that compiles the edit schema's generator.
+    timeout-minutes: 75
     needs:
       - gate
       - tested-run
@@ -2025,6 +2028,8 @@ jobs:
             release-assets/ck-aft-*
             release-assets/module-aft.md
             release-assets/module-aft.md.sha256
+            release-assets/causes-aft.json
+            release-assets/causes-aft.json.sha256
             release-assets/release-manifest.json
             release-assets/THIRD-PARTY-NOTICES-*.md
           compression-level: 0
@@ -2146,7 +2151,7 @@ jobs:
           sha256sum aft-* > checksums.sha256
           cat checksums.sha256
 
-      # The ZIPs, AFT's documentation page, their checksums,
+      # The ZIPs, AFT's documentation page, cause list, their checksums,
       # release-manifest.json and the notices for the bare binaries. No other
       # step may make them: what people installed from the tested run is what gets
       # published.

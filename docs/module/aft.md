@@ -346,9 +346,9 @@ Commands that agents run can send data on their own. AFT doesn't check that.
 
 ### macOS privacy questions
 
-macOS protects some folders itself: Desktop, Documents, Downloads, Pictures, Music and Movies. When an agent opens a file there for the first time, macOS may ask whether Code Tools may access the folder. That is AFT's name in macOS. Allow it only if you want your agents to work there.
+macOS protects some folders itself: Desktop, Documents, Downloads, Pictures, Music and Movies. When an agent opens a file there for the first time, macOS may ask whether Agent Foundational Toolkit may access the folder. That is AFT's name in macOS. Allow it only if you want your agents to work there.
 
-If the answer was no, AFT shows a card with the way to change it: **System Settings > Privacy & Security > Files and Folders**. Allow Code Tools for the folder, and try again. AFT doesn't ask for Full Disk Access, the camera, the microphone or control of other apps.
+If the answer was no, AFT shows a card with the way to change it: **System Settings > Privacy & Security > Files and Folders**. Allow Agent Foundational Toolkit for the folder, and try again. AFT doesn't ask for Full Disk Access, the camera, the microphone or control of other apps.
 
 Shell commands use the same permissions as AFT. To stop that, turn on `/bash/disclaim_privacy`.
 
@@ -437,10 +437,10 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/profile/head`
 
-**Main agent sandbox level.** Choose how strictly AFT limits shell commands that a Fonso runs itself. This is also the level for the main session of OpenCode, Pi and OMP. The old value `relaxed` means `standard`.
+**Main agent sandbox level.** Choose how strictly AFT limits a main agent's shell commands. Without the CortexKit service, the default is `off`. This is also the level for the main session of OpenCode, Pi and OMP. The old value `relaxed` means `standard`.
 
 - **Values:** `off`, `credentials` (Credentials only), `standard`, `strict`
-- **Default:** `off`
+- **Default:** `credentials`
 - **Set in:** user or project settings; a project can only choose a stricter value
 - **Applies:** at once
 

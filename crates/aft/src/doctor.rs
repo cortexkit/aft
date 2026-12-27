@@ -1,5 +1,6 @@
 //! The standalone doctor/v1 entry point. It does not initialize AFT.
 
+mod causes;
 mod config;
 mod plugins;
 #[cfg(any(target_os = "linux", test))]
@@ -22,6 +23,10 @@ use cortexkit_doctor::{
 };
 
 const MANIFEST: &str = include_str!("../doctor-manifest.json");
+
+pub(super) fn cause_list() -> cortexkit_causes::CauseList {
+    aft::subc::cause_list().with_causes(causes::DEFINITIONS.iter().map(Into::into))
+}
 
 pub fn run(args: &[OsString]) -> ExitCode {
     let code = run_module(args);
@@ -129,12 +134,14 @@ fn disk_finding(space: Option<VolumeSpace>) -> Option<Finding> {
             .into_iter()
             .flatten()
             .collect(),
+            aft::subc::low_disk_space(space.available),
         )),
         None => Some(finding(
             "disk.space_unavailable",
             Severity::Info,
             "Could not check free disk space.",
             Vec::new(),
+            causes::make(causes::DISK_CHECK_UNAVAILABLE),
         )),
         _ => None,
     }
@@ -195,15 +202,17 @@ fn finding(
     severity: Severity,
     summary: impl Into<String>,
     evidence: Vec<Evidence>,
+    cause: cortexkit_causes::Cause,
 ) -> Finding {
-    Finding::new(
+    let finding = Finding::new(
         FindingId::new(id).expect("valid built-in finding id"),
         severity,
         summary,
         evidence,
         Fix::none(false),
     )
-    .expect("valid built-in finding")
+    .expect("valid built-in finding");
+    causes::with(finding, cause)
 }
 
 #[cfg(test)]
@@ -294,6 +303,13 @@ mod tests {
         .unwrap();
         assert_eq!(finding.id().as_str(), "disk.low_space");
         assert_eq!(finding.severity(), Severity::Warning);
+        let cause = &finding.causes()[0];
+        assert_eq!(cause.code, "disk_almost_full");
+        assert_eq!(
+            cause.values["free"],
+            cortexkit_causes::Value::size(1_400_000_000)
+        );
+        cause_list().allows(cause).unwrap();
         assert_eq!(finding.summary(), "Free disk space is low: 1.4 GB free on the disk that holds AFT's data. If the disk fills, AFT pauses index updates. Free some space.");
         assert_eq!(
             finding.evidence()[0].value(),
@@ -321,5 +337,6 @@ mod tests {
         assert_eq!(finding.id().as_str(), "disk.space_unavailable");
         assert_eq!(finding.severity(), Severity::Info);
         assert_eq!(finding.summary(), "Could not check free disk space.");
+        assert_eq!(finding.causes()[0].code, "disk_check_unavailable");
     }
 }

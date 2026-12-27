@@ -1,5 +1,6 @@
 use super::*;
 use crate::db::access_grant_rows::GrantHolder;
+use crate::db::access_grants::ScopeKey;
 use crate::db::program_grants;
 use aft_engine::sandbox_spawn::sandbox_escape as host;
 
@@ -104,17 +105,18 @@ pub(super) async fn save_offer(
     let Some(stamp) = consent_stamp(&call.identity) else {
         return false;
     };
-    let scope = prep.key.scope.clone();
+    let key = prep.key.clone();
     let agent_id = agent_of(stamp);
     let holder = if stamp.kind == ScopeKind::Worker {
         GrantHolder::Worker {
-            scope_ref: scope.scope_ref.clone(),
+            scope_ref: key.scope.scope_ref.clone(),
             agent_id,
         }
     } else {
         GrantHolder::Agent { agent_id }
     };
     let card_ref = elicitation.to_owned();
+    let call_key = prep.call_key.clone();
     let grant = prep.grant.clone();
     let result = tokio::task::spawn_blocking(move || {
         offer.save_once(|| {
@@ -124,34 +126,13 @@ pub(super) async fn save_offer(
                 if !token_refused && existing(&ctx, &grant).is_none() {
                     return Err("the in-memory escape expired or was withdrawn".into());
                 }
-                let member = &offer.member;
-                let programs = member
-                    .programs
-                    .iter()
-                    .map(PathBuf::from)
-                    .collect::<Vec<_>>();
-                let worktrees = if include {
-                    member
-                        .worktrees
-                        .iter()
-                        .flatten()
-                        .map(PathBuf::from)
-                        .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
+                let save = || -> rusqlite::Result<()> {
+                    let tx = conn.unchecked_transaction()?;
+                    save_member(&tx, &offer.member, include, &card_ref, &key.scope, &holder)?;
+                    forget_saved_offer(&tx, &key, &call_key, &card_ref)?;
+                    tx.commit()
                 };
-                program_grants::insert(
-                    &conn,
-                    &program_grants::NewGrant {
-                        project_root: Path::new(&member.project_root),
-                        worktrees: &worktrees,
-                        programs: &programs,
-                        card_ref: &card_ref,
-                        scope: &scope,
-                        holder: &holder,
-                    },
-                )
-                .map_err(|error| error.to_string())
+                save().map_err(|error| error.to_string())
             })();
             if let Err(error) = result {
                 log::warn!("sandbox escape program grant save failed for {card_ref}: {error}");
@@ -166,6 +147,124 @@ pub(super) async fn save_offer(
     // Saving grants no run authority. The requester still must claim and
     // consume the original one-shot token through the usual consent path.
     true
+}
+
+fn forget_saved_offer(
+    conn: &rusqlite::Connection,
+    key: &AskKey,
+    call_key: &str,
+    card_ref: &str,
+) -> rusqlite::Result<()> {
+    let Some(mut request) = asks::get(conn, key)?
+        .filter(|ask| {
+            ask.call_key.as_deref() == Some(call_key)
+                && ask.elicitation_id.as_deref() == Some(card_ref)
+        })
+        .and_then(|ask| ask.request)
+        .filter(|request| request[LIVE_ESCAPE_ONLY].is_object())
+    else {
+        return Ok(());
+    };
+    // A retry can still use the original in-memory escape token. A restart
+    // must not save the program grant again, even if it has been revoked.
+    request[LIVE_ESCAPE_ONLY] = json!(true);
+    asks::replace_request(conn, key, call_key, &request)?;
+    Ok(())
+}
+
+fn save_member(
+    conn: &rusqlite::Connection,
+    member: &AlwaysPrograms,
+    include: bool,
+    card_ref: &str,
+    scope: &ScopeKey,
+    holder: &GrantHolder,
+) -> rusqlite::Result<String> {
+    let programs = member
+        .programs
+        .iter()
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    let worktrees = if include {
+        member
+            .worktrees
+            .iter()
+            .flatten()
+            .map(PathBuf::from)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    program_grants::insert(
+        conn,
+        &program_grants::NewGrant {
+            project_root: Path::new(&member.project_root),
+            worktrees: &worktrees,
+            programs: &programs,
+            card_ref,
+            scope,
+            holder,
+        },
+    )
+}
+
+/// A withdrawal may carry a person's lasting program approval, but cannot
+/// restore the command that was waiting for it.
+pub(in crate::subc) fn save_recovered(
+    conn: &rusqlite::Connection,
+    ask: &asks::AskRecord,
+    record: &Value,
+) -> rusqlite::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Offer {
+        member: AlwaysPrograms,
+        worker: bool,
+        agent_id: Option<String>,
+    }
+
+    let Some(request) = &ask.request else {
+        return Ok(());
+    };
+    let Some(offer) = request
+        .get(LIVE_ESCAPE_ONLY)
+        .and_then(|saved| serde_json::from_value::<Offer>(saved.clone()).ok())
+        .filter(|offer| offer.member.is_valid())
+    else {
+        return Ok(());
+    };
+    let Some(card_ref) = ask.elicitation_id.as_deref() else {
+        return Ok(());
+    };
+    if record["elicitation_id"].as_str() != Some(card_ref)
+        || record["sandbox_escape"]["call_key"].as_str() != ask.call_key.as_deref()
+        || !presence::accepts(request, record)
+    {
+        return Ok(());
+    }
+    let Ok((Settlement::Allow { .. }, Some(include))) =
+        decode_answer(record, Some(offer.member.worktrees.is_some()))
+    else {
+        return Ok(());
+    };
+    let holder = if offer.worker {
+        GrantHolder::Worker {
+            scope_ref: ask.key.scope.scope_ref.clone(),
+            agent_id: offer.agent_id,
+        }
+    } else {
+        GrantHolder::Agent {
+            agent_id: offer.agent_id,
+        }
+    };
+    save_member(
+        conn,
+        &offer.member,
+        include,
+        card_ref,
+        &ask.key.scope,
+        &holder,
+    )?;
+    Ok(())
 }
 
 pub(super) fn watch(

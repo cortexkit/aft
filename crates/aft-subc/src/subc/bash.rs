@@ -2821,6 +2821,7 @@ fn submit_admitted_bash(
                             });
                             let _awaited = awaited_for_spawn.as_ref().map(|item| item.prepare(ctx.bash_background()));
                             let _can_ask = super::consent::sandbox_escape::offered_scope(ctx, secret_identity.as_ref());
+                            let _head_default = super::consent::sandbox_escape::head_launch_scope(ctx, secret_identity.as_ref(), worker_jail);
                             // Declared first so its test-only drop check runs after
                             // both guards restore this exact executor thread.
                             #[cfg(test)]

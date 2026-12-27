@@ -132,7 +132,16 @@ async fn worker_jail_default_keychain_file_is_unreadable() {
 #[tokio::test]
 async fn head_shell_throwaway_keychain_remains_readable() {
     let fixture = Keychain::create();
-    let mut jail = Jail::start().await;
+    // The default level closes the keychain; this is about one without a sandbox.
+    let mut jail =
+        Jail::start_with_layout_and_env(None, None, true, "strict", false, false, |base, _| {
+            let config = base.join("xdg/config/cortexkit/aft.jsonc");
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+            value["sandbox"]["profile"]["head"] = json!("off");
+            std::fs::write(config, value.to_string()).unwrap();
+        })
+        .await;
     jail.bind_grant_head().await;
     let reply = jail
         .tool_reply_on_channel(

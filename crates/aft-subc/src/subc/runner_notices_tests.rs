@@ -2546,6 +2546,67 @@ fn runner_notices_are_offered_again_after_every_account_refusal() {
     }
 }
 
+/// A message that waits for a free account is still the runner's to deliver:
+/// AFT keeps asking about the same send and never sends the words again.
+#[test]
+fn runner_notices_wait_with_the_runner_for_a_free_account() {
+    let samples = Path::new(crate::test_support::manifest_dir())
+        .join("../aft/tests/fixtures/llm-runner/broca-account-wait-v1");
+    // The recordings hold the bare answers, without the reply's envelope.
+    let read = |name: &str| {
+        let answer = std::fs::read(samples.join(format!("{name}.json"))).unwrap();
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        serde_json::to_vec(&json!({ "result": answer })).unwrap()
+    };
+    for name in [
+        "01-pending",
+        "02-repeat",
+        "03-status-before",
+        "05-reopened",
+        "06-due-before-drain",
+    ] {
+        let decoded = decode_send_reply_with_ack(&read(name), true);
+        assert!(
+            matches!(decoded, (Outcome::Pending, None)),
+            "{name}: {decoded:?}"
+        );
+    }
+    for name in ["07-finished", "09-finished-reopened"] {
+        let decoded = decode_send_reply_with_ack(&read(name), true);
+        assert!(
+            matches!(decoded, (Outcome::Accepted, Some(SendAck::Delivered))),
+            "{name}: {decoded:?}"
+        );
+    }
+}
+
+/// The runner gives the words back when it couldn't check the spending limits.
+/// They are offered again for as long as the check may be away.
+#[test]
+fn runner_notices_outlast_an_unavailable_spending_check() {
+    let samples = Path::new(crate::test_support::manifest_dir())
+        .join("../aft/tests/fixtures/llm-runner/broca-spend-check-v1");
+    let read = |name: &str| {
+        let answer = std::fs::read(samples.join(format!("{name}.json"))).unwrap();
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        decode_send_reply_with_ack(
+            &serde_json::to_vec(&json!({ "result": answer })).unwrap(),
+            true,
+        )
+    };
+    let waiting = read("queued.session.send_status");
+    assert!(matches!(waiting, (Outcome::Pending, None)), "{waiting:?}");
+    let begun = read("started.session.send_status");
+    assert!(
+        matches!(begun, (Outcome::Accepted, Some(SendAck::Delivered))),
+        "{begun:?}"
+    );
+    let (Outcome::NotDelivered(reason), None) = read("unstarted.session.send_status") else {
+        panic!("the words of a run that never began were not given back")
+    };
+    assert!(waits_for_the_person(&reason), "{reason}");
+}
+
 #[test]
 fn runner_notices_not_delivered_reminder_drops_once_without_resend() {
     let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();

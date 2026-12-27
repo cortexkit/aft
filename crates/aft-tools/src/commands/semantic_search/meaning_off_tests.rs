@@ -228,8 +228,16 @@ fn a_changed_reason_is_said_once_and_an_arrived_model_is_found() {
     // changes on its own schedule.
     setup.change(Computer::without_models(Some(&["not_installed"])));
     setup.wait_until_off(MeaningOff::NoModel);
-    let (text, _) = setup.ask(session, json!({"query": QUERY}));
-    assert!(text.contains(NO_MODEL), "{text}");
+    // A search gives the reason that its own question to the engine met. Right
+    // after the change that can still be the old one, which was said already.
+    wait_for("a search that met the new reason", || {
+        let (text, _) = setup.ask(session, json!({"query": QUERY}));
+        if text.contains(NO_MODEL) {
+            return Some(());
+        }
+        assert_only_the_tag(&text);
+        None
+    });
     let (text, _) = setup.ask(session, json!({"query": QUERY}));
     assert_only_the_tag(&text);
 

@@ -1,5 +1,28 @@
 use super::{principal_requires_strict, worker_jail_active, AuthenticatedPrincipal, SandboxHost};
 use crate::config::{SandboxConfig, SandboxMode, SandboxRoles};
+use std::cell::Cell;
+
+thread_local! {
+    static HEAD_ESCAPE_AVAILABLE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A daemon route can use the implicit head sandbox only when it can ask for
+/// a one-command exception. The scope must not carry over to another call.
+#[must_use]
+pub struct HeadEscapeScope(bool, std::marker::PhantomData<*mut ()>);
+
+impl Drop for HeadEscapeScope {
+    fn drop(&mut self) {
+        HEAD_ESCAPE_AVAILABLE.set(self.0);
+    }
+}
+
+pub fn head_escape_scope(available: bool) -> HeadEscapeScope {
+    HeadEscapeScope(
+        HEAD_ESCAPE_AVAILABLE.replace(available),
+        std::marker::PhantomData,
+    )
+}
 
 pub fn effective_sandbox_mode(
     ctx: &dyn SandboxHost,
@@ -8,11 +31,19 @@ pub fn effective_sandbox_mode(
     if principal_requires_strict(principal) {
         return SandboxMode::Strict;
     }
-    effective_profile_mode(&ctx.config().sandbox, worker_jail_active())
+    effective_profile_mode(
+        &ctx.config().sandbox,
+        worker_jail_active(),
+        HEAD_ESCAPE_AVAILABLE.get(),
+    )
 }
 
 /// Effective configured mode for a role, before any principal-specific hardening.
-pub fn effective_profile_mode(sandbox: &SandboxConfig, worker: bool) -> SandboxMode {
+pub fn effective_profile_mode(
+    sandbox: &SandboxConfig,
+    worker: bool,
+    head_can_escape: bool,
+) -> SandboxMode {
     let defaults = SandboxRoles::default();
     let (mode, explicit, default) = if worker {
         (
@@ -21,21 +52,34 @@ pub fn effective_profile_mode(sandbox: &SandboxConfig, worker: bool) -> SandboxM
             defaults.worker,
         )
     } else {
-        (
-            sandbox.profile.head,
-            sandbox.profile_explicit.head,
-            defaults.head,
-        )
+        let explicit = sandbox.profile_explicit.head
+            && !(head_can_escape && sandbox.profile_explicit.head_off_from_project);
+        let configured = sandbox.profile.head;
+        let default = if head_can_escape {
+            SandboxRoles::SERVICE_HEAD_DEFAULT
+        } else {
+            defaults.head
+        };
+        let mode = if !explicit && configured == defaults.head {
+            default
+        } else {
+            configured
+        };
+        (mode, explicit, default)
     };
     // An explicitly configured active profile still refuses commands when
     // sandboxing is unavailable. Only an implicit default can fall back to Off.
-    if mode != SandboxMode::Off && mode == default && !explicit && !implicit_profile_available() {
+    if mode != SandboxMode::Off
+        && mode == default
+        && !explicit
+        && !implicit_profile_available(worker)
+    {
         return SandboxMode::Off;
     }
     mode
 }
 
-fn implicit_profile_available() -> bool {
+fn implicit_profile_available(_worker: bool) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(available) = TEST_IMPLICIT_PROFILE_AVAILABILITY.get() {
         return available;
@@ -44,9 +88,29 @@ fn implicit_profile_available() -> bool {
     {
         super::windows_mxc::support().available()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        // Landlock is needed even inside bubblewrap. Preserve the existing
+        // worker launch policy; only the new head default falls back here.
+        _worker || linux_landlock_available()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         true
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_landlock_available() -> bool {
+    // SAFETY: LANDLOCK_CREATE_RULESET_VERSION with a null attribute and
+    // zero size only queries the kernel's Landlock ABI.
+    unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            1u32,
+        ) > 0
     }
 }
 

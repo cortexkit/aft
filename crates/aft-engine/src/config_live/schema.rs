@@ -4,6 +4,7 @@ use crate::{config_live::restart_required, config_resolve::schema::editor_schema
 use serde_json::{json, Value};
 
 mod defaults;
+mod guards;
 mod harness;
 mod layers;
 mod levels;
@@ -353,6 +354,7 @@ fn declare(
     layers::set(node, path);
     if !harness {
         safety::set(node, path);
+        guards::set(node, path);
     }
     node.insert(
         "x-ck-apply".into(),

@@ -1,0 +1,1 @@
+- The summary of `cargo test` no longer reports a cut-off test binary when a test only started its own binary again.

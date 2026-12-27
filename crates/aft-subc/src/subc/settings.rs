@@ -78,26 +78,27 @@ fn declaration_schema() -> Option<Value> {
 async fn request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     control: &readiness::DaemonControl,
     body: &T,
-) -> Result<R, &'static str> {
+) -> Result<R, startup::Waiting> {
     request_reply(control, body).await.map_err(request_failure)
 }
 
-fn request_failure(error: readiness::ControlError) -> &'static str {
+fn request_failure(error: readiness::ControlError) -> startup::Waiting {
+    use startup::Waiting;
     match error {
         readiness::ControlError::Refused { code, .. } if code == "config_gated" => {
-            "no_approved_config"
+            Waiting::NoApprovedConfig
         }
         readiness::ControlError::Refused { code, .. } if code == "unknown_project" => {
-            "unknown_project"
+            Waiting::UnknownProject
         }
         readiness::ControlError::Refused { code, detail, .. } => {
             tracing::warn!(
                 refusal_code = %code, detail = %detail.unwrap_or(serde_json::Value::Null),
                 "daemon refused a settings control request"
             );
-            "settings_request_failed"
+            Waiting::RequestFailed
         }
-        _ => "settings_request_failed",
+        _ => Waiting::RequestFailed,
     }
 }
 
@@ -132,17 +133,24 @@ fn unanswered(error: &readiness::ControlError) -> bool {
     }
 }
 
-fn view_from_reply(reply: ConfigGetReply) -> Result<ConfigView, &'static str> {
+fn view_from_reply(reply: ConfigGetReply) -> Result<ConfigView, startup::Waiting> {
     project_view(reply, None)
 }
 
-fn project_view(reply: ConfigGetReply, project: Option<&str>) -> Result<ConfigView, &'static str> {
+fn project_view(
+    reply: ConfigGetReply,
+    project: Option<&str>,
+) -> Result<ConfigView, startup::Waiting> {
+    use startup::Waiting;
     let catchup = reply.declaration_pending.is_some();
     let pending = reply.pending.is_some();
     if catchup && pending {
-        return Err("invalid_settings_view");
+        return Err(Waiting::InvalidSettingsView);
     }
-    let mut view = reply.pending.or(reply.active).ok_or("no_approved_config")?;
+    let mut view = reply
+        .pending
+        .or(reply.active)
+        .ok_or(Waiting::NoApprovedConfig)?;
     if view.project_id.as_deref() != project
         || view
             .layers
@@ -152,7 +160,7 @@ fn project_view(reply: ConfigGetReply, project: Option<&str>) -> Result<ConfigVi
         || (!pending && !matches!(view.status, ConfigStatus::Unstamped | ConfigStatus::Active))
         || (catchup && view.status != ConfigStatus::Active)
     {
-        return Err("invalid_settings_view");
+        return Err(Waiting::InvalidSettingsView);
     }
     view.declaration_pending = reply.declaration_pending;
     Ok(view)
@@ -226,23 +234,41 @@ fn validate_effective(
 
     let mut value = value.clone();
     let is_default = |path: &str| sources.get(path) == Some(&subc_config::Layer::Default);
+    let strip_head_default = |block: &mut Value, prefix: &str| {
+        // Only the shell route knows whether it can ask for approval to leave
+        // the sandbox. Do not mistake the schema default for a person's choice.
+        if is_default(&format!("{prefix}/sandbox/profile/head")) {
+            if let Some(profile) = block
+                .pointer_mut("/sandbox/profile")
+                .and_then(Value::as_object_mut)
+            {
+                profile.remove("head");
+            }
+        }
+    };
+    strip_head_default(&mut value, "");
     translate(&mut value, is_default("/file_access/outside_project"));
     if let Some(harnesses) = value.get_mut("harnesses").and_then(Value::as_object_mut) {
         for (name, block) in harnesses {
             let name = name.replace('~', "~0").replace('/', "~1");
-            let path = format!("/harnesses/{name}/file_access/outside_project");
+            let prefix = format!("/harnesses/{name}");
+            strip_head_default(block, &prefix);
+            let path = format!("{prefix}/file_access/outside_project");
             translate(block, is_default(path.as_str()));
         }
     }
     validate_user(&value)
 }
 
-fn resolve_user(view: &ConfigView) -> Result<(ConfigTier, crate::config::Config), &'static str> {
-    let tier =
-        validate_effective(&view.effective, &view.sources).map_err(|_| "invalid_settings_view")?;
+fn resolve_user(
+    view: &ConfigView,
+) -> Result<(ConfigTier, crate::config::Config), startup::Waiting> {
+    use startup::Waiting;
+    let tier = validate_effective(&view.effective, &view.sources)
+        .map_err(|_| Waiting::InvalidSettingsView)?;
     let resolved = resolve_daemon_user_tier(&tier);
     if !resolved.errors.is_empty() || resolved.config.cache_config_unknown.is_some() {
-        return Err("invalid_settings_view");
+        return Err(Waiting::InvalidSettingsView);
     }
     Ok((tier, resolved.config))
 }
@@ -268,7 +294,7 @@ async fn report(
     control: &readiness::DaemonControl,
     view: &ConfigView,
     result: Result<(), &'static str>,
-) -> Result<(), &'static str> {
+) -> Result<(), startup::Waiting> {
     if let Some(attempt) = view
         .attempt
         .filter(|_| view.status == ConfigStatus::Pending || view.declaration_pending.is_some())
@@ -408,8 +434,12 @@ impl Session {
         let notice;
         let next = match request_reply(control, &ConfigGetRequest::new()).await {
             Ok(reply) => {
-                let (view, own) =
-                    own_file::usable(view_from_reply(reply)?, &self.user_file, &self.schema).await;
+                let (view, own) = own_file::usable(
+                    view_from_reply(reply).map_err(startup::Waiting::as_str)?,
+                    &self.user_file,
+                    &self.schema,
+                )
+                .await;
                 notice = own;
                 view
             }
@@ -427,10 +457,10 @@ impl Session {
                         notice = Some(own.notice);
                         own.view
                     }
-                    own_file::Recovery::Rewritten => return Err(request_failure(error)),
+                    own_file::Recovery::Rewritten => return Err(request_failure(error).as_str()),
                 }
             }
-            Err(error) => return Err(request_failure(error)),
+            Err(error) => return Err(request_failure(error).as_str()),
         };
         let mut current = self.view.lock().await;
         if superseded(&next, &current) {
@@ -441,7 +471,7 @@ impl Session {
         let candidate = next.clone();
         let overrides = control.metrics.text_overrides.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let (tier, config) = resolve_user(&candidate)?;
+            let (tier, config) = resolve_user(&candidate).map_err(startup::Waiting::as_str)?;
             let old = resolve_daemon_user_tier(&user.snapshot()).config;
             if crate::config_live::apply_live_config(&old, &config, &old)
                 .deferred
@@ -464,7 +494,9 @@ impl Session {
             *current = next.clone();
             *self.file_notice.lock() = notice;
         }
-        report(control, &next, result).await?;
+        report(control, &next, result)
+            .await
+            .map_err(startup::Waiting::as_str)?;
         result
     }
 
@@ -491,7 +523,8 @@ impl Session {
         }
         if !self.ready() && frame.header.ty == FrameType::Request {
             if let Some(reply) =
-                startup::pre_ready_reply(frame, None, &"settings_catalog_starting".into()).await?
+                startup::pre_ready_reply(frame, None, &startup::Waiting::CatalogStarting.into())
+                    .await?
             {
                 send_frame(writer, metrics, reply).await?;
                 return Ok(true);
@@ -501,22 +534,31 @@ impl Session {
     }
 }
 
+#[derive(Default)]
+pub(super) struct SettingsHealth {
+    pub(super) reason: Option<super::health::summary::Reason>,
+    pub(super) skipped: Option<cortexkit_causes::Value>,
+    pub(super) approval_pending: bool,
+}
+
 pub(super) fn note_health(
     report: &mut subc_protocol::session::HealthReport,
     session: Option<&Session>,
-) -> Option<super::health::summary::Reason> {
+) -> SettingsHealth {
     use super::health::summary::Reason;
     let notice = session.and_then(|session| session.file_notice.lock().clone());
-    let (detail, reason, metric) = if let Some(notice) = notice {
-        (notice.detail, notice.reason, "file_refused")
-    } else if session.is_some_and(Session::pending) {
+    let approval_pending = session.is_some_and(Session::pending);
+    let (detail, reason, metric, skipped) = if let Some(notice) = notice {
+        (notice.detail, notice.reason, "file_refused", notice.skipped)
+    } else if approval_pending {
         (
             PENDING_HEALTH.into(),
             Reason::SettingsApprovalPending,
             "declaration_pending",
+            None,
         )
     } else {
-        return None;
+        return SettingsHealth::default();
     };
     match &mut report.detail {
         Some(existing) if !existing.is_empty() => {
@@ -532,7 +574,11 @@ pub(super) fn note_health(
     if let Some(metrics) = report.metrics.as_mut().and_then(Value::as_object_mut) {
         metrics.insert("settings".into(), json!({(metric): true}));
     }
-    Some(reason)
+    SettingsHealth {
+        reason: Some(reason),
+        skipped,
+        approval_pending,
+    }
 }
 
 fn is_changed(frame: &Frame) -> bool {
