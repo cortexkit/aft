@@ -536,6 +536,44 @@ fn a_confined_reader_opens_only_its_own_saved_outputs() {
     );
 }
 
+/// The same session's route, opened by another caller and trusted as in a real
+/// bind.
+fn opened_by(root: &Path, module: &str, harness: &str) -> RouteIdentity {
+    let mut route = module_route(root, 7, "ephemeral");
+    let data = Arc::get_mut(&mut route.0).unwrap();
+    let AuthenticatedPrincipal::RouteBind { principal_id, .. } = &mut data.spawn_principal else {
+        unreachable!()
+    };
+    *principal_id = Some(format!("reserved:{module}"));
+    data.harness = harness.parse().unwrap();
+    data.trust = trust_for_bind(
+        harness,
+        &Some(subc_protocol::Principal::Reserved {
+            module_id: module.into(),
+        }),
+    );
+    route
+}
+
+/// The context manager plans the tools of its nightly review and Model Runner
+/// runs it. The runner refuses a plan whose tools carry other tags than its own
+/// catalog has.
+#[test]
+fn a_module_that_plans_a_run_sees_the_same_tools_as_the_runner() {
+    let f = reader_fixture();
+    let planner = opened_by(&f.pin, "magic-context", "runner");
+    let runner = opened_by(&f.pin, "llm-runner", "runner");
+    assert_eq!(planner.trust, BindTrust::Untrusted);
+    assert_eq!(runner.trust, BindTrust::FirstParty);
+    for request in [
+        confine_reader(),
+        json!({"op":"tool.catalog", "preset":"reader"}),
+    ] {
+        let tools = |route| catalog(request.clone(), route, &f.ctx).unwrap()["tools"].clone();
+        assert_eq!(tools(&planner), tools(&runner), "{request}");
+    }
+}
+
 #[test]
 fn a_confined_catalog_marks_the_tools_that_open_saved_outputs() {
     let f = reader_fixture();
@@ -552,8 +590,15 @@ fn a_confined_catalog_marks_the_tools_that_open_saved_outputs() {
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(marked(&f.route), ["read", "grep"]);
-    let mut untrusted = module_route(&f.pin, 7, "ephemeral");
-    Arc::get_mut(&mut untrusted.0).unwrap().trust = BindTrust::Untrusted;
-    assert!(marked(&untrusted).is_empty());
+    let by = |module, harness| marked(&opened_by(&f.pin, module, harness));
+    assert_eq!(by("llm-runner", "runner"), ["read", "grep"]);
+    assert_eq!(by("magic-context", "runner"), ["read", "grep"]);
+    // Their files lie elsewhere, or they only look at a session.
+    for (module, harness) in [
+        ("subc-mcp", "mcp:some-client"),
+        ("callosum", "runner"),
+        ("occipital", "runner"),
+    ] {
+        assert!(by(module, harness).is_empty(), "{module}");
+    }
 }

@@ -348,7 +348,7 @@ fn catalog_inner(
     let render = |request, runon, confined| {
         let mut head = tool_provider::HeadSettings::from_config(&ctx.config());
         head.local_secrets = local_secrets_for_catalog(ctx, identity, &preset)?;
-        head.saved_outputs = identity.saved_output_route().is_some();
+        head.saved_outputs = identity.catalog_marks_saved_outputs();
         head.program = identity.call_mode == subc_protocol::call_mode::CallMode::Codemode;
         head.escape_sandbox = catalog_preset == default_catalog_preset(identity)
             && super::consent::sandbox_escape::offered(ctx, identity);

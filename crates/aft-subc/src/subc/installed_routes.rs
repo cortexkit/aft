@@ -153,6 +153,25 @@ impl RouteIdentity {
         )
     }
 
+    /// Whether this route's catalog marks the tools that open saved outputs.
+    ///
+    /// One module can plan a run's tools and another run it. The runner
+    /// compares the plan with its own catalog, so both must get the same marks:
+    /// a module of this computer gets them although it couldn't open such a
+    /// file itself. Without them stay callers whose own runner would save
+    /// files that AFT then refuses to open.
+    pub(super) fn catalog_marks_saved_outputs(&self) -> bool {
+        self.saved_output_route().is_some()
+            || (!carrier_read_only::restricted(self)
+                && super::flow_read::bind_principal_id(&self.spawn_principal)
+                    .is_some_and(|id| id.starts_with("reserved:") && id != "reserved:callosum")
+                && self.scope.as_ref().is_none_or(|stamp| {
+                    stamp.kind != subc_protocol::scope::ScopeKind::Federated
+                        && stamp.attributes.federated.is_none()
+                })
+                && super::shell_scan::local_harness(&self.harness.to_string()))
+    }
+
     pub(super) fn reply_policy(&self) -> wire::ToolResponsePolicy {
         self.into()
     }
