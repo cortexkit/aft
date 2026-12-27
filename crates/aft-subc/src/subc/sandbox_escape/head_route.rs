@@ -534,7 +534,7 @@ async fn forward(call: &HeldCall, prep: &mut Prepared) -> Option<Hold> {
     presence::mark_everyday(&mut prep.request, everyday);
     let key = prep.key.clone();
     let call_key = prep.call_key.clone();
-    let request = stored_request(&prep.request);
+    let request = stored_request(&prep.request, Some(&call.identity));
     match with_db(call, move |conn, _| {
         asks::replace_request(conn, &key, &call_key, &request)
     })

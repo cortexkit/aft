@@ -4,8 +4,8 @@
 //! call is held while the question goes to Cingulate (`consent.request`,
 //! `consent.await`, `consent.withdraw`). Cingulate routes a worker's ask to its
 //! head and, if escalated, to the user in the Alfonso apps. AFT never shows a
-//! host prompt for these calls and never falls back to one: if Cingulate
-//! cannot be reached the call ends with `access_unavailable`.
+//! host prompt for these calls and never falls back to one. If Cingulate
+//! restarts during a wait, the call can resume waiting on the same card.
 //! An agent's scripted tool calls (codemode) use the same machinery under
 //! their run scope, without `head_policy`. A worker's scripted calls still
 //! refuse permission asks with `permission_ask_unavailable`.
@@ -252,6 +252,41 @@ pub enum ConsentError {
     /// (`scope_not_live`, `scope_ended`). Cingulate settles the asks of an
     /// ended scope itself, so nothing sent under that scope can succeed.
     ScopeGone(String),
+}
+
+impl ConsentError {
+    pub(crate) fn interrupted(&self) -> bool {
+        match self {
+            Self::Unavailable(_) => true,
+            Self::Refused { code, .. } => code == "cancelled",
+            Self::ScopeGone(_) => false,
+        }
+    }
+}
+
+pub(crate) struct ConsentBackoff(Duration);
+
+impl Default for ConsentBackoff {
+    fn default() -> Self {
+        Self(Duration::from_millis(500))
+    }
+}
+
+impl ConsentBackoff {
+    pub(crate) async fn pause<T>(&mut self, stop: impl Fn() -> Option<T>) -> Option<T> {
+        let delay = tokio::time::sleep(self.0);
+        tokio::pin!(delay);
+        self.0 = (self.0 * 2).min(Duration::from_secs(5));
+        loop {
+            if let Some(reason) = stop() {
+                return Some(reason);
+            }
+            tokio::select! {
+                _ = &mut delay => return stop(),
+                _ = tokio::time::sleep(SIGNAL_POLL) => {}
+            }
+        }
+    }
 }
 
 pub type ConsentFuture = Pin<Box<dyn Future<Output = Result<Value, ConsentError>> + Send>>;
@@ -814,6 +849,14 @@ impl SubcConsentTransport {
             ..CallOptions::default()
         };
         let reply = consumer.request(&route, body, options).await;
+        let reply = match reply {
+            Err(error @ CallError::RouteDead(_))
+                if matches!(call.method, "consent.await" | "consent.get") =>
+            {
+                return Ok((Err(ConsentError::Unavailable(error.to_string())), lease));
+            }
+            reply => reply,
+        };
         let result = match reply.map_err(aft_base::protocol::preserve_module_call_error) {
             Ok(bytes) => decode_result(&bytes),
             Err(CallError::Module(body)) => Err(ConsentError::Refused {
@@ -1786,7 +1829,7 @@ impl ClaimedAsk {
                         &holder,
                         &original.call_key,
                         Some(&elicitation),
-                        &sandbox_escape::stored_request(&original.request),
+                        &sandbox_escape::stored_request(&original.request, None),
                         &original.grant,
                     )
                     .and_then(|released| {
@@ -2863,6 +2906,51 @@ enum Stop {
     RunEnded,
 }
 
+enum WaitStop {
+    Signal(Stop),
+    Budget,
+}
+
+fn wait_stop(call: &HeldCall, route_hold: &RouteHold, settled: bool) -> Option<WaitStop> {
+    stop_signal(call, route_hold)
+        .map(WaitStop::Signal)
+        .or_else(|| {
+            (!settled
+                && run_permission_budget(call).is_some_and(|budget| budget.remaining().is_zero()))
+            .then_some(WaitStop::Budget)
+        })
+}
+
+async fn stop_wait(
+    call: &HeldCall,
+    prep: &Prepared,
+    elicitation: &str,
+    reason: WaitStop,
+    retry: &AtomicBool,
+) -> Hold {
+    match reason {
+        WaitStop::Signal(Stop::Detach) => Hold::Abandoned,
+        WaitStop::Signal(Stop::Withdraw) => {
+            // If an answer is claimed as the call stops, leave it available
+            // for a retry, except for an escape whose token ends with the call.
+            if !sandbox_escape::is_escape(&prep.grant) {
+                retry.store(true, Ordering::SeqCst);
+            }
+            withdraw(call, prep, elicitation).await;
+            Hold::Abandoned
+        }
+        WaitStop::Signal(Stop::RunEnded) => {
+            withdraw(call, prep, elicitation).await;
+            Hold::Answer(refused_answer(call, &prep.grant, "access_withdrawn", None))
+        }
+        WaitStop::Budget => {
+            retry.store(true, Ordering::SeqCst);
+            withdraw(call, prep, elicitation).await;
+            Hold::Answer(refused_answer(call, &prep.grant, ACCESS_TIMEOUT, None))
+        }
+    }
+}
+
 fn stop_signal(call: &HeldCall, route_hold: &RouteHold) -> Option<Stop> {
     let detached = || call.connection_cancel.is_cancelled() || call.drain.is_active();
     if detached() {
@@ -3021,6 +3109,11 @@ pub async fn hold(
         return Hold::Answer(response);
     }
     let mut waiting = None;
+    let _escape_waiter = if sandbox_escape::is_escape(&grant) {
+        Some(expiry::watch(flight.key.clone()).await)
+    } else {
+        None
+    };
     if let Some(file) = grant.file() {
         waiting = Some(expiry::watch(flight.key.clone()).await);
         if let Some(approval_key) = reconcile_covering_asks(call, file).await {
@@ -3219,6 +3312,7 @@ pub async fn hold(
     // Await at least once, even with no budget left, so an ask that already
     // settled (a retry after the answer) is applied rather than parked.
     let mut first = true;
+    let mut backoff = ConsentBackoff::default();
     loop {
         let now = Instant::now();
         if run_permission_budget(call).is_some_and(|budget| budget.remaining().is_zero()) {
@@ -3226,15 +3320,7 @@ pub async fn hold(
             return Hold::Answer(refused_answer(call, &prep.grant, ACCESS_TIMEOUT, None));
         }
         if now >= deadline && !first {
-            if sandbox_escape::is_escape(&prep.grant) {
-                withdraw(call, &prep, &elicitation).await;
-                return Hold::Answer(sandbox_escape::expired_answer(call));
-            }
-            park(call, &prep, &elicitation);
-            if let Some(waiting) = waiting.take() {
-                waiting.finish().await;
-            }
-            return Hold::Answer(pending_answer(call, &prep.grant));
+            break;
         }
         first = false;
         let wait = deadline.saturating_duration_since(now).min(MAX_AWAIT);
@@ -3309,53 +3395,33 @@ pub async fn hold(
             tokio::select! {
                 reply = &mut awaited => break Some(reply),
                 _ = tokio::time::sleep(SIGNAL_POLL) => {
-                    match stop_signal(call, route_hold) {
-                        Some(Stop::Detach) => return Hold::Abandoned,
-                        Some(Stop::Withdraw) => {
-                            // The answer can be claimed for this call at this very
-                            // moment. Give it back to its card then, except for an
-                            // escape, whose token ends with the call.
-                            if !sandbox_escape::is_escape(&prep.grant) {
-                                retry_after_deadline.store(true, Ordering::SeqCst);
+                    if let Some(reason) = wait_stop(call, route_hold, settled_received.load(Ordering::SeqCst)) {
+                        return stop_wait(call, &prep, &elicitation, reason, &retry_after_deadline).await;
+                    }
+                    if Instant::now() >= deadline {
+                        let received_settlement = settled_received.load(Ordering::SeqCst);
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        let received_settlement = received_settlement && test_hooks::SETTLED_DEADLINE_ENABLED.load(Ordering::SeqCst);
+                        if received_settlement {
+                            if let Some(result) = applied.lock().unwrap().take() {
+                                return result;
                             }
-                            withdraw(call, &prep, &elicitation).await;
-                            return Hold::Abandoned;
-                        }
-                        Some(Stop::RunEnded) => {
-                            withdraw(call, &prep, &elicitation).await;
-                            return Hold::Answer(refused_answer(call, &prep.grant, "access_withdrawn", None));
-                        }
-                        None if !settled_received.load(Ordering::SeqCst) && run_permission_budget(call).is_some_and(|budget| budget.remaining().is_zero()) => {
-                            retry_after_deadline.store(true, Ordering::SeqCst);
-                            withdraw(call, &prep, &elicitation).await;
-                            return Hold::Answer(refused_answer(call, &prep.grant, ACCESS_TIMEOUT, None));
-                        }
-                        None if Instant::now() >= deadline => {
-                            let received_settlement = settled_received.load(Ordering::SeqCst);
+                            let bound = local_deadline.get_or_insert_with(|| (Instant::now() + settled_wait_budget()).min(call.reply_deadline));
                             #[cfg(any(test, feature = "test-hooks"))]
-                            let received_settlement = received_settlement && test_hooks::SETTLED_DEADLINE_ENABLED.load(Ordering::SeqCst);
-                            if received_settlement {
-                                if let Some(result) = applied.lock().unwrap().take() {
-                                    return result;
-                                }
-                                let bound = local_deadline.get_or_insert_with(|| (Instant::now() + settled_wait_budget()).min(call.reply_deadline));
-                                #[cfg(any(test, feature = "test-hooks"))]
-                                test_hooks::settled_deadline_waiting();
-                                if Instant::now() < *bound {
-                                    continue;
-                                }
-                                retry_after_deadline.store(true, Ordering::SeqCst);
-                                crate::log_ctx::with_issuer(call.identity.session.clone(), &call.identity.harness, || {
-                                    crate::slog_warn!("consent settled application exceeded local wait bound ask={elicitation}");
-                                });
-                                return Hold::Answer(retry_answer(call, &prep.grant));
+                            test_hooks::settled_deadline_waiting();
+                            if Instant::now() < *bound {
+                                continue;
                             }
-                            // Mark expiry before dropping the receipt: its blocking
-                            // claim can still complete after we promise a retry.
                             retry_after_deadline.store(true, Ordering::SeqCst);
-                            break None;
+                            crate::log_ctx::with_issuer(call.identity.session.clone(), &call.identity.harness, || {
+                                crate::slog_warn!("consent settled application exceeded local wait bound ask={elicitation}");
+                            });
+                            return Hold::Answer(retry_answer(call, &prep.grant));
                         }
-                        None => {}
+                        // Mark expiry first: a background task may still claim
+                        // the answer after we tell the caller it can retry.
+                        retry_after_deadline.store(true, Ordering::SeqCst);
+                        break None;
                     }
                 }
             }
@@ -3367,6 +3433,26 @@ pub async fn hold(
         {
             return result;
         }
+        if matches!(&reply, Some(Err(error)) if error.interrupted()) {
+            // The route stopped, not the card. Only the original id can
+            // report an answer or the card's expiry after Cingulate returns.
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    if let Some(reason) = wait_stop(call, route_hold, false) {
+                        return stop_wait(call, &prep, &elicitation, reason, &retry_after_deadline).await;
+                    }
+                    break;
+                }
+                stop = backoff.pause(|| wait_stop(call, route_hold, false)) => {
+                    if let Some(reason) = stop {
+                        return stop_wait(call, &prep, &elicitation, reason, &retry_after_deadline).await;
+                    }
+                }
+            }
+            continue;
+        }
+        backoff = ConsentBackoff::default();
         match reply.map(|reply| {
             reply.and_then(|record| {
                 sandbox_escape::decode_for_prep(&prep, &record, &elicitation)
@@ -3398,6 +3484,15 @@ pub async fn hold(
             Some(Err(error)) => return failed(call, &prep, error).await,
         }
     }
+    if sandbox_escape::is_escape(&prep.grant) {
+        withdraw(call, &prep, &elicitation).await;
+        return Hold::Answer(sandbox_escape::expired_answer(call));
+    }
+    park(call, &prep, &elicitation);
+    if let Some(waiting) = waiting {
+        waiting.finish().await;
+    }
+    Hold::Answer(pending_answer(call, &prep.grant))
 }
 
 /// Whether Cingulate's refusal means that it has no such card of AFT's. That
@@ -4125,6 +4220,15 @@ pub fn reattach(ctx: &Arc<AppContext>, identity: &RouteIdentity, runtime: &tokio
         return;
     }
     for record in records {
+        // Binding a route restores its scope, not the command that an escape
+        // card can approve. Only a live call may take that card back up.
+        if record
+            .pending
+            .as_ref()
+            .is_some_and(sandbox_escape::is_escape)
+        {
+            continue;
+        }
         let Some((prep, elicitation)) = open_prepared(record) else {
             continue;
         };

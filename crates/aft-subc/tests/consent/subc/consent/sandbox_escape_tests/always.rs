@@ -277,9 +277,12 @@ async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_
     let row = crate::db::access_asks::get(&db.lock().unwrap(), &filed.key)
         .unwrap()
         .unwrap();
-    assert!(row.request.unwrap()["sandbox_escape"]
-        .get("always_programs")
-        .is_none());
+    let stored = row.request.unwrap();
+    assert!(stored["sandbox_escape"].get("always_programs").is_none());
+    assert_eq!(
+        stored["_live_escape_only"]["member"],
+        filed.request["sandbox_escape"]["always_programs"]
+    );
     std::fs::remove_file(worktree.join(".git")).unwrap();
     let (second, _, _) = analyzed_plan(&f, &identity);
     let fresh = escape::requested_permission(&second).unwrap();
