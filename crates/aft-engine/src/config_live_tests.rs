@@ -268,6 +268,101 @@ fn approved_tier(doc: serde_json::Value) -> ConfigTier {
     }
 }
 
+#[test]
+fn local_history_failed_reload_applies_only_off() {
+    for (bad_setting, reason_fragment) in [
+        (json!({"backup":{"max_depth":0}}), "positive"),
+        (json!({"inspect":false}), "invalid setting"),
+    ] {
+        let fixture = OutsideProjectFiles::new(OutsideProject::Ask);
+        let original = fixture.ctx.config_unpinned();
+        let mut candidate = bad_setting;
+        candidate["backup"]["enabled"] = json!(false);
+        candidate["format_on_edit"] = json!(!original.format_on_edit);
+        std::fs::write(&fixture.user, candidate.to_string()).unwrap();
+        let outcome = reload_config_now(&fixture.ctx);
+        assert!(
+            matches!(&outcome, ReloadOutcome::Kept { reason } if reason.contains(reason_fragment)),
+            "{outcome:?}"
+        );
+        let off = fixture.ctx.config_unpinned();
+        assert_eq!(off.backup.enabled, Some(false));
+        assert_eq!(off.backup.max_depth, original.backup.max_depth);
+        assert_eq!(off.format_on_edit, original.format_on_edit);
+        assert!(!fixture.ctx.backup().lock().policy().enabled);
+
+        candidate["backup"]["enabled"] = json!(true);
+        std::fs::write(&fixture.user, candidate.to_string()).unwrap();
+        assert!(matches!(
+            reload_config_now(&fixture.ctx),
+            ReloadOutcome::Kept { .. }
+        ));
+        assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(false));
+        assert!(!fixture.ctx.backup().lock().policy().enabled);
+
+        std::fs::write(
+            &fixture.user,
+            r#"{"backup":{"enabled":true,"max_depth":3}}"#,
+        )
+        .unwrap();
+        let outcome = reload_config_now(&fixture.ctx);
+        assert!(
+            matches!(outcome, ReloadOutcome::Reloaded { applied, deferred, .. }
+            if applied.contains(&"backup.enabled") && deferred.contains(&"backup.max_depth"))
+        );
+        assert!(fixture.ctx.backup().lock().policy().enabled);
+        assert_eq!(
+            fixture.ctx.config_unpinned().backup.max_depth,
+            original.backup.max_depth
+        );
+        assert!(matches!(
+            reload_config_now(&fixture.ctx),
+            ReloadOutcome::Unchanged
+        ));
+    }
+}
+
+#[test]
+fn local_history_reload_uses_approved_user_even_when_project_view_is_unchanged() {
+    use crate::subc_config::{ApprovedUser, UserViewProvenance};
+
+    let temp = tempfile::tempdir().unwrap();
+    let user = ApprovedUser::new(approved_tier(json!({"backup": {"enabled": true}})));
+    let project = ApprovedUser::project(&user);
+    project.replace(approved_tier(
+        json!({"backup": {"enabled": true, "max_file_size": 0}}),
+    ));
+    let ctx = stack_context(crate::context::App::default_shared(), temp.path(), &project);
+    user.replace(approved_tier(json!({"backup": {"enabled": false}})));
+    let outcome = reload_daemon_settings(&ctx, &user);
+    assert!(
+        matches!(outcome, ReloadOutcome::Reloaded { applied, .. } if applied == ["backup.enabled"])
+    );
+    assert_eq!(ctx.config_unpinned().backup.enabled, Some(false));
+    assert_eq!(ctx.config_unpinned().backup.max_file_size, Some(0));
+
+    user.replace_with_provenance(
+        approved_tier(json!({})),
+        UserViewProvenance {
+            verified: false,
+            backup_enabled_omitted: false,
+        },
+    );
+    assert!(matches!(
+        reload_daemon_settings(&ctx, &user),
+        ReloadOutcome::Unchanged
+    ));
+    assert_eq!(ctx.config_unpinned().backup.enabled, Some(false));
+
+    user.replace(approved_tier(json!({})));
+    let outcome = reload_daemon_settings(&ctx, &user);
+    assert!(
+        matches!(outcome, ReloadOutcome::Reloaded { applied, .. } if applied == ["backup.enabled"])
+    );
+    assert!(ctx.backup().lock().policy().enabled);
+    assert_eq!(ctx.config_unpinned().backup.max_file_size, Some(0));
+}
+
 fn stack_context(
     app: Arc<crate::context::App>,
     root: &Path,

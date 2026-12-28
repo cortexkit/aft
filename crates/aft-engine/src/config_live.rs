@@ -24,6 +24,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod local_history;
 pub mod schema;
 mod watch_sync;
 
@@ -613,6 +614,20 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             })
         },
     );
+    let published = ctx.config_unpinned();
+    let connection = ctx.app().subc_connection_file();
+    let mode = ConfigMode::from_daemon_connection(connection.as_deref());
+    let approved = sources
+        .approved_user
+        .as_ref()
+        .map(|user| (user, user.user_snapshot_with_provenance()));
+    let history = local_history::HistoryReload::read(
+        &user_read,
+        approved.as_ref(),
+        published.harness.as_ref(),
+        mode,
+    );
+    let keep_history_off = || history.keep_off(ctx, &published);
     // A malformed on-disk project edit must not prevent an approved user
     // change from applying. The project watcher validates that edit separately.
     let project_read = if approved_only {
@@ -623,10 +638,12 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
     let (user, project) = match (user_read, project_read) {
         (TierRead::Use(user), TierRead::Use(project)) => (user, project),
         (TierRead::Error(reason), _) => {
+            keep_history_off();
             ctx.update_config(|config| config.cache_config_unknown = Some(reason.clone()));
             return keep_last_good(ctx, &root_label, reason);
         }
         (_, TierRead::Error(reason)) => {
+            keep_history_off();
             return keep_last_good(ctx, &root_label, reason);
         }
     };
@@ -637,14 +654,10 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
     if was_holding && !holding {
         state.project_hold_active.store(false, Ordering::Release);
     }
-    let formatting_user = sources
-        .approved_user
+    let formatting_user = approved
         .as_ref()
-        .map(|approved| approved.user_snapshot())
+        .map(|(_, snapshot)| snapshot.tier.clone())
         .or_else(|| tier_for(&user));
-    let published = ctx.config_unpinned();
-    let connection = ctx.app().subc_connection_file();
-    let mode = ConfigMode::from_daemon_connection(connection.as_deref());
     let user_formatting = crate::config::UserFormatting::resolve(
         formatting_user.as_ref(),
         published.harness.as_ref(),
@@ -658,11 +671,24 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         current.sandbox.profile_explicit.head_off_from_project
             == published.sandbox.profile_explicit.head_off_from_project
     });
+    // The project view can hide an invalid user setting as well as a changed one.
+    // Validate the distinct user document before treating the reload as a no-op.
+    if let Some((_, snapshot)) = &approved {
+        if user.text.as_ref() != Some(&snapshot.tier.doc) {
+            if let Some(reason) =
+                crate::config_resolve::strict_tier_error(&snapshot.tier, published.harness.as_ref())
+            {
+                keep_history_off();
+                return keep_last_good(ctx, &root_label, reason);
+            }
+        }
+    }
     if !was_holding
         && user.text == sources.user.text
         && project.text == sources.project.text
         && user_formatting == published.user_formatting
         && head_source_unchanged
+        && history.enabled_after(published.backup.enabled) == published.backup.enabled
     {
         // The texts match, but a tier relayed on the wire may now come from
         // its file; record that so a later deletion of the file is noticed.
@@ -707,6 +733,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
     let harness = ctx.config_unpinned().harness.clone();
     for tier in &tiers {
         if let Some(reason) = crate::config_resolve::strict_tier_error(tier, harness.as_ref()) {
+            keep_history_off();
             // An invalid edit keeps the last good config; caches turn off only
             // when the edit leaves the cache location itself unknown.
             if tier.tier == "user" {
@@ -732,6 +759,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             mode,
         );
         if !diagnostics.errors.is_empty() {
+            history.keep_off(ctx, &published);
             return keep_last_good(
                 ctx,
                 &root_label,
@@ -775,6 +803,10 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         } else {
             Vec::new()
         };
+        if !history.is_current(&published) {
+            return ReloadOutcome::Unchanged;
+        }
+        candidate.backup.enabled = history.enabled_after(published.backup.enabled);
         let mut live = apply_live_config(&published, &candidate, &sources.connected);
         live.next.user_formatting = crate::config::UserFormatting::resolve(
             formatting_user.as_ref(),
@@ -1060,8 +1092,10 @@ fn push_live_setters(ctx: &AppContext, before: &Config, after: &Config) {
     if before.formatter != after.formatter || before.checker != after.checker {
         crate::format::clear_tool_cache_for_root(after.project_root.as_deref());
     }
-    if before.backup.max_file_size != after.backup.max_file_size {
-        // `enabled` and `max_depth` are not live; keep what configure set.
+    if before.backup.enabled != after.backup.enabled
+        || before.backup.max_file_size != after.backup.max_file_size
+    {
+        // The published depth is still the depth selected at configure.
         let mut backup = ctx.backup().lock();
         backup.set_policy(crate::backup::BackupPolicy {
             enabled: after.backup.enabled.unwrap_or(true),
@@ -1125,7 +1159,6 @@ macro_rules! restart_settings {
         $field!("indexes.semantic", indexes.semantic);
         $field!("indexes.callgraph", indexes.callgraph);
         $field!("index.roots", index.roots);
-        $field!("backup.enabled", backup.enabled);
         $field!("backup.max_depth", backup.max_depth);
         $field!("bash.compress", experimental_bash_compress);
         $field!("bash.background", experimental_bash_background);
@@ -1230,6 +1263,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("lsp.max_servers", lsp_user_max_servers);
     live!("lsp.worker_rust_analyzers", lsp_worker_rust_analyzers);
     live!("lsp.worker_rust_analyzers", lsp_user_worker_rust_analyzers);
+    live!("backup.enabled", backup.enabled);
     live!("backup.max_file_size", backup.max_file_size);
     // Sandbox: every spawn reads the snapshot its request pinned.
     macro_rules! sandbox_role {

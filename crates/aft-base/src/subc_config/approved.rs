@@ -1,4 +1,8 @@
 use super::ConfigTier;
+use crate::config_resolve::{
+    read_local_history_switch, ConfigMode, LocalHistorySwitch, SwitchValue,
+};
+use crate::harness::Harness;
 use parking_lot::RwLock;
 use std::{fmt, sync::Arc};
 
@@ -8,13 +12,59 @@ use std::{fmt, sync::Arc};
 pub struct ApprovedUser(Arc<Approved>);
 
 enum Approved {
-    User(RwLock<ConfigTier>),
+    User(RwLock<ApprovedUserSnapshot>),
     Project(RwLock<Option<ConfigTier>>, ApprovedUser),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserViewProvenance {
+    /// False for standard settings substituted by AFT, not served by core.
+    pub verified: bool,
+    /// AFT's partial read left out the section containing the switch.
+    pub backup_enabled_omitted: bool,
+}
+
+impl UserViewProvenance {
+    pub const VERIFIED: Self = Self {
+        verified: true,
+        backup_enabled_omitted: false,
+    };
+}
+
+#[derive(Clone)]
+pub struct ApprovedUserSnapshot {
+    pub tier: ConfigTier,
+    pub revision: u64,
+    pub provenance: UserViewProvenance,
+}
+
+impl ApprovedUserSnapshot {
+    pub fn local_history_switch(
+        &self,
+        harness: Option<&Harness>,
+        mode: ConfigMode<'_>,
+    ) -> LocalHistorySwitch {
+        let mut switch = read_local_history_switch(&self.tier, harness, mode);
+        if self.provenance.backup_enabled_omitted && switch.base != SwitchValue::Value(false) {
+            switch.base = SwitchValue::Unusable;
+        }
+        switch
+    }
 }
 
 impl ApprovedUser {
     pub fn new(tier: ConfigTier) -> Self {
-        Self(Arc::new(Approved::User(RwLock::new(tier))))
+        Self::new_with_provenance(tier, UserViewProvenance::VERIFIED)
+    }
+
+    pub fn new_with_provenance(tier: ConfigTier, provenance: UserViewProvenance) -> Self {
+        Self(Arc::new(Approved::User(RwLock::new(
+            ApprovedUserSnapshot {
+                tier,
+                revision: 0,
+                provenance,
+            },
+        ))))
     }
 
     pub fn project(user: &Self) -> Self {
@@ -22,8 +72,20 @@ impl ApprovedUser {
     }
 
     pub fn replace(&self, tier: ConfigTier) {
+        self.replace_with_provenance(tier, UserViewProvenance::VERIFIED);
+    }
+
+    pub fn replace_with_provenance(&self, tier: ConfigTier, provenance: UserViewProvenance) {
         match self.0.as_ref() {
-            Approved::User(current) => *current.write() = tier,
+            Approved::User(current) => {
+                let mut current = current.write();
+                let revision = current.revision + 1;
+                *current = ApprovedUserSnapshot {
+                    tier,
+                    revision,
+                    provenance,
+                };
+            }
             Approved::Project(current, _) => *current.write() = Some(tier),
         }
     }
@@ -36,16 +98,22 @@ impl ApprovedUser {
 
     pub fn snapshot(&self) -> ConfigTier {
         match self.0.as_ref() {
-            Approved::User(tier) => tier.read().clone(),
+            Approved::User(user) => user.read().tier.clone(),
             Approved::Project(tier, user) => tier.read().clone().unwrap_or_else(|| user.snapshot()),
         }
     }
 
     /// The approved user document, not a merged project view tagged as user.
     pub fn user_snapshot(&self) -> ConfigTier {
+        self.user_snapshot_with_provenance().tier
+    }
+
+    /// Read the user document and its provenance together so a replacement
+    /// cannot pair switch observations from one revision with another's trust.
+    pub fn user_snapshot_with_provenance(&self) -> ApprovedUserSnapshot {
         match self.0.as_ref() {
-            Approved::User(tier) => tier.read().clone(),
-            Approved::Project(_, user) => user.user_snapshot(),
+            Approved::User(user) => user.read().clone(),
+            Approved::Project(_, user) => user.user_snapshot_with_provenance(),
         }
     }
 
@@ -104,6 +172,49 @@ impl fmt::Debug for ApprovedUser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_switch_snapshot_pairs_user_document_with_its_provenance() {
+        let tier = |doc: &str| ConfigTier {
+            tier: "user".into(),
+            source: "synthetic settings".into(),
+            doc: doc.into(),
+        };
+        let user = ApprovedUser::new(tier(r#"{"backup":{"enabled":false}}"#));
+        let project = ApprovedUser::project(&user);
+        project.replace(tier(r#"{"backup":{"enabled":true}}"#));
+        let first = project.user_snapshot_with_provenance();
+        assert_ne!(project.snapshot().doc, first.tier.doc);
+        assert_eq!(project.user_snapshot().doc, first.tier.doc);
+        assert!(first.provenance.verified);
+
+        user.replace_with_provenance(
+            tier("{}"),
+            UserViewProvenance {
+                verified: false,
+                backup_enabled_omitted: true,
+            },
+        );
+        let next = project.user_snapshot_with_provenance();
+        assert!(next.revision > first.revision);
+        assert!(!next.provenance.verified);
+        let mode = ConfigMode::Subc(None);
+        assert_eq!(
+            first.local_history_switch(None, mode).base,
+            SwitchValue::Value(false)
+        );
+        assert_eq!(
+            next.local_history_switch(None, mode).base,
+            SwitchValue::Unusable
+        );
+        user.replace(tier("{}"));
+        let verified = project.user_snapshot_with_provenance();
+        assert!(verified.provenance.verified);
+        assert_eq!(
+            verified.local_history_switch(None, mode).base,
+            SwitchValue::Absent
+        );
+    }
 
     #[test]
     fn approved_vault_reference_keeps_user_lsp_limits() {
