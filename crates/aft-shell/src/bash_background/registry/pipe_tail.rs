@@ -165,7 +165,9 @@ impl TailWindow {
     }
 }
 
-fn ready_end(bytes: &[u8], values: &SecretValues) -> usize {
+/// Where a growing capture stops being safe to show: the start of the line that
+/// ends in an unfinished credential, or the capture's end.
+pub(super) fn ready_end(bytes: &[u8], values: &SecretValues) -> usize {
     let text = String::from_utf8_lossy(bytes);
     let open_json = open_json_secret_value_start(&text, text.len()).map(|start| {
         // Offsets from a lossy decode don't necessarily map to the capture.

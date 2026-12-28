@@ -2,7 +2,9 @@
 
 use super::completion_preview::{UnavailablePreview, TRUNCATED_PREVIEW_WITHHELD};
 use super::*;
-use crate::log_redact::{redact_ticket_digest, SecretValues};
+use crate::log_redact::{
+    mask_open_json_secret_value, mask_private_key_rest, redact_ticket_digest, SecretValues,
+};
 use std::borrow::Cow;
 
 #[cfg(test)]
@@ -53,7 +55,10 @@ pub(super) fn mask_text<'a>(
     secrets: &SecretValues,
     ticket: Option<&str>,
 ) -> Result<Cow<'a, str>, UnavailablePreview> {
-    let masked = secrets.redact_output(text);
+    let masked = match secrets.redact_output(text) {
+        Cow::Borrowed(text) => mask_open_json_secret_value(text),
+        Cow::Owned(text) => Cow::Owned(mask_open_json_secret_value(&text).into_owned()),
+    };
     match redact_ticket_digest(&masked, ticket) {
         Ok(Cow::Borrowed(_)) => Ok(masked),
         Ok(Cow::Owned(text)) => Ok(Cow::Owned(text)),
@@ -99,10 +104,17 @@ impl BgTaskRegistry {
         };
         match agent_secret_values(&metadata, task.as_deref()) {
             Ok(values) => {
+                // A key's BEGIN line may be above the visible rows, or on an
+                // earlier page of a full-screen program.
+                screen.set_scrollback(1);
+                let hides_earlier_rows = screen.scrollback() != 0 || screen.alternate_screen();
+                screen.set_scrollback(0);
                 aft_base::pty_render::render_projected_screen(screen, rows, cols, |text| {
-                    mask_text(text, &values, metadata.completion_ticket_digest.as_deref())
-                        .map(Cow::into_owned)
-                        .unwrap_or_else(|error| error.reason.into())
+                    match mask_text(text, &values, metadata.completion_ticket_digest.as_deref()) {
+                        Ok(text) if hides_earlier_rows => mask_private_key_rest(&text).into_owned(),
+                        Ok(text) => text.into_owned(),
+                        Err(error) => error.reason.into(),
+                    }
                 })
             }
             Err(error) => error.reason.into(),

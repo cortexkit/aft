@@ -42,6 +42,10 @@
       "expected": "GH_TOKEN <REDACTED_SECRET> set"
     },
     {
+      "input": "fetch https://alice:pa'ss@git.example.com/repo",
+      "expected": "fetch https://***@git.example.com/repo"
+    },
+    {
       "input": "fetch https://alice:hunter2@git.example.com/org/repo.git",
       "expected": "fetch https://***@git.example.com/org/repo.git"
     },
@@ -144,6 +148,7 @@
   ],
   "untouched": [
     "https://docs.rs\",\"author\":\"x@y",
+    "['https://example.com:443','me@host']",
     "https://docs.rs'x@y https://docs.rs<x@y https://docs.rs>x@y https://docs.rs|x@y https://docs.rs\\x@y",
     "Documentation: cfat_ cfut_ cfk_ cfoat_ cfk_short",
     "read crates/aft/src/commands/bash.rs:120",

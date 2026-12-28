@@ -87,10 +87,39 @@ static JWT: LazyLock<Regex> =
     LazyLock::new(|| compile(r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"));
 static AWS_ACCESS_KEY_ID: LazyLock<Regex> =
     LazyLock::new(|| compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[A-Z0-9]{16}\b"));
-static URL_USERINFO: LazyLock<Regex> =
-    LazyLock::new(|| compile(r#"(?i)\b([a-z][a-z0-9+.-]*://)[^@\s/?#"'<>|\\]+@"#));
+/// The user name of a URL. Quotes and brackets end it, so an address in quoted
+/// text doesn't reach the `@` of a later word.
+macro_rules! url_user {
+    () => {
+        r#"[^@\s/?#"'<>|\\:]"#
+    };
+}
+/// The password of a URL. An apostrophe may be part of it, except where it
+/// looks like the end of a quoted address (`'https://host:443','me@host'`).
+macro_rules! url_password {
+    () => {
+        r#"(?:[^@\s/?#"'<>|\\]|'+[^@\s/?#"'<>|\\,;:)\]}])*'*"#
+    };
+}
+static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+    compile(concat!(
+        r"(?i)\b([a-z][a-z0-9+.-]*://)(?:",
+        url_user!(),
+        "+(?::",
+        url_password!(),
+        ")?|:",
+        url_password!(),
+        ")@"
+    ))
+});
 static URL_USERINFO_WITH_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
-    compile(r#"(?i)\b([a-z][a-z0-9+.-]*://)[^@\s/?#"'<>|\\:]*:[^@\s/?#"'<>|\\]*@"#)
+    compile(concat!(
+        r"(?i)\b([a-z][a-z0-9+.-]*://)",
+        url_user!(),
+        "*:",
+        url_password!(),
+        "@"
+    ))
 });
 
 fn url_userinfo_pattern(is_output: bool) -> &'static Regex {
@@ -193,11 +222,12 @@ pub fn shells_format_scan_overlap() -> usize {
 }
 
 /// A word still being written can have a recognizable key prefix before the
-/// full value is long enough for the redactor. Complete matches are masked as
-/// usual, rather than delaying the line that contains them.
+/// full value is long enough for the redactor. The word starts after any
+/// character that no key contains, as in `TOKEN=ghp_`. Complete matches are
+/// masked as usual, rather than delaying the line that contains them.
 pub fn unfinished_key_word_at_end(text: &str) -> bool {
     let word = text
-        .rsplit(char::is_whitespace)
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
         .next()
         .unwrap_or_default()
         .trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
@@ -1601,6 +1631,73 @@ pub fn json_secret_value_open_at_end(text: &str, before: usize) -> bool {
 
 /// The first JSON secret field whose value remains open at the end of `text`.
 pub fn open_json_secret_value_start(text: &str, before: usize) -> Option<usize> {
+    open_json_secret_opening(text, before).map(|opening| opening.start)
+}
+
+/// Mask a JSON secret value that has no closing quote, through the end of
+/// `text`: output can stop inside it, and no rule for a whole field matches.
+pub fn mask_open_json_secret_value(text: &str) -> Cow<'_, str> {
+    match open_json_secret_opening(text, text.len()) {
+        Some(opening) if opening.end < text.len() => {
+            Cow::Owned(format!("{}{SECRET_PLACEHOLDER}", &text[..opening.end]))
+        }
+        _ => Cow::Borrowed(text),
+    }
+}
+
+/// Mask what can be the rest of a private key whose BEGIN line isn't in `text`,
+/// for example because it scrolled off a terminal screen. That is a run of
+/// base64 lines with a [key-shaped line](looks_like_private_key_body) in it or
+/// a private key's END line after it. A run right after another BEGIN line,
+/// such as a certificate's, stays.
+pub fn mask_private_key_rest(text: &str) -> Cow<'_, str> {
+    let is_base64 = |line: &str| {
+        let line = line.trim();
+        !line.is_empty()
+            && line.len() <= 76
+            && line
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    };
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut masked = false;
+    let mut next = 0;
+    while next < lines.len() {
+        let run = lines[next..]
+            .iter()
+            .take_while(|line| is_base64(line))
+            .count();
+        if run == 0 {
+            out.push(lines[next]);
+            next += 1;
+            continue;
+        }
+        let end = next + run;
+        let follows_begin = next > 0 && lines[next - 1].contains("-----BEGIN ");
+        let ends_key = lines
+            .get(end)
+            .is_some_and(|line| line.contains("-----END ") && has_private_key_marker(line));
+        let is_key = ends_key
+            || lines[next..end]
+                .iter()
+                .any(|line| looks_like_private_key_body(line.trim()));
+        if is_key && !follows_begin {
+            out.push(SECRET_PLACEHOLDER);
+            masked = true;
+        } else {
+            out.extend(&lines[next..end]);
+        }
+        next = end;
+    }
+    if masked {
+        Cow::Owned(out.join("\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn open_json_secret_opening(text: &str, before: usize) -> Option<std::ops::Range<usize>> {
     if !text.contains('"') {
         return None;
     }
@@ -1613,10 +1710,10 @@ pub fn open_json_secret_value_start(text: &str, before: usize) -> Option<usize> 
             let mut chars = text[opening.end()..].chars();
             loop {
                 match chars.next() {
-                    None => return Some(opening.start()),
+                    None => return Some(opening.range()),
                     Some('"') => return None,
                     Some('\\') => match chars.next() {
-                        None => return Some(opening.start()),
+                        None => return Some(opening.range()),
                         Some('\n') => return None,
                         Some(_) => {}
                     },
@@ -2532,6 +2629,51 @@ mod tests {
         }
         for input in fixture.untouched {
             assert_eq!(super::redact_output(&input), input);
+        }
+    }
+
+    #[test]
+    fn a_key_word_attached_to_its_name_counts_as_unfinished() {
+        for text in [
+            "GITHUB_TOKEN=ghp_synthetic",
+            "token:sk-abc",
+            "\"key\": \"cfut_ab",
+            "credential= ghp_synthetic",
+        ] {
+            assert!(super::unfinished_key_word_at_end(text), "{text}");
+        }
+        for text in ["GITHUB_TOKEN=", "ghp_synthetic\n", "ghp_synthetic done", ""] {
+            assert!(!super::unfinished_key_word_at_end(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_open_json_secret_value_is_masked_to_the_end() {
+        assert_eq!(
+            super::mask_open_json_secret_value(r#"{"user":"a","password":"opaque-sec"#),
+            format!(r#"{{"user":"a","password":"{SECRET_PLACEHOLDER}"#)
+        );
+        for text in [r#"{"password":"x"}"#, r#"{"password":""#, r#"{"user":"ali"#] {
+            assert_eq!(super::mask_open_json_secret_value(text), text);
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_private_key_without_its_begin_line_is_masked() {
+        let body = "Ab1".repeat(21) + "Z";
+        assert_eq!(
+            super::mask_private_key_rest(&format!("{body}\n{body}\nShort9==\nall done")),
+            format!("{SECRET_PLACEHOLDER}\nall done")
+        );
+        assert_eq!(
+            super::mask_private_key_rest("Short9==\n-----END PRIVATE KEY-----\n$ "),
+            format!("{SECRET_PLACEHOLDER}\n-----END PRIVATE KEY-----\n$ ")
+        );
+        for text in [
+            format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----"),
+            "done\nready\n$ ".to_string(),
+        ] {
+            assert_eq!(super::mask_private_key_rest(&text), text);
         }
     }
 

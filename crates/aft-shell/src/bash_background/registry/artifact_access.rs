@@ -470,6 +470,21 @@ impl BgTaskRegistry {
             // This prefix is missing even if the remaining line is short.
             return Err(unavailable());
         }
+        if source.end == len {
+            // The capture can stop inside a credential that no rule for a
+            // whole one matches. A finished command may do so only in a JSON
+            // value; a running one can still complete any of them.
+            let text = String::from_utf8_lossy(&bytes);
+            let cut = if metadata.status.is_terminal() {
+                crate::log_redact::open_json_secret_value_start(&text, text.len())
+                    .map(|_| super::pipe_tail::ready_end(&bytes, &values))
+            } else {
+                Some(super::pipe_tail::ready_end(&bytes, &values))
+            };
+            if cut.is_some_and(|cut| to - source.start > cut) {
+                return Err(unavailable());
+            }
+        }
         let (text, _) = Self::mask_window_with_values(
             &bytes,
             from - source.start..to - source.start,

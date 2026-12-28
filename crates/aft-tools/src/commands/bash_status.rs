@@ -957,6 +957,55 @@ mod tests {
     }
 
     #[test]
+    fn agent_output_screen_masks_a_key_that_began_above_it_and_an_open_password() {
+        use crate::bash_background::persistence::{read_task, write_task, BgMode};
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let mut metadata = read_task(&fixture.running.json).unwrap();
+        metadata.mode = BgMode::Pty;
+        metadata.pty_cols = Some(80);
+        metadata.pty_rows = Some(8);
+        write_task(&fixture.running.json, &metadata).unwrap();
+        let body = "Ab1".repeat(21) + "Z";
+        let key = format!(
+            "-----BEGIN PRIVATE KEY-----\r\n{}",
+            format!("{body}\r\n").repeat(30)
+        );
+        let ending = "{\"user\":\"alice\",\"password\":\"opaque-sec";
+        fs::write(&fixture.running.pty, format!("{key}{ending}")).unwrap();
+        let (response, text) =
+            fixture.observed_reply(serde_json::json!({ "output_mode": "screen" }));
+        assert!(response.success, "{response:?}");
+        assert!(text.contains("alice"), "{text:?}");
+        assert!(text.contains("<REDACTED_SECRET>"), "{text:?}");
+        assert!(
+            !text.contains("Ab1Ab1") && !text.contains("opaque"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn agent_output_live_page_leaves_out_a_password_that_is_still_being_written() {
+        use base64::Engine as _;
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        for ending in ["{\"password\":\"opaque-sec", "GITHUB_TOKEN=ghp_opaque"] {
+            let output = format!("first line\n{ending}");
+            fs::write(&fixture.running.stdout, &output).unwrap();
+            let (response, _) = fixture.observed_reply(serde_json::json!({ "output_offset": 0 }));
+            let page = response.data["output_page_text"].as_str().unwrap();
+            assert!(page.contains("first line"), "{page:?}");
+            assert!(
+                page.contains("withheld") && !page.contains("opaque"),
+                "{page:?}"
+            );
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(response.data["output_chunk_base64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(bytes, b"first line\n");
+            assert_eq!(response.data["output_next_offset"], output.len());
+        }
+    }
+
+    #[test]
     fn agent_output_page_base64_is_masked_but_offsets_count_raw_bytes() {
         use base64::Engine as _;
         let fixture = RestoreFixture::new(Harness::Opencode);
