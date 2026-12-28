@@ -51,11 +51,9 @@ fn is_script_verdict(line: &str, marked: bool) -> bool {
         {
             return true;
         }
-        if head.bytes().all(|byte| {
-            byte.is_ascii_uppercase() || byte.is_ascii_digit() || matches!(byte, b' ' | b'-' | b'_')
-        }) && head
+        if head
             .rsplit_once(' ')
-            .is_some_and(|(_, word)| is_failure(word))
+            .is_some_and(|(label, word)| is_failure(word) && is_banner_name(label))
         {
             return true;
         }
@@ -79,14 +77,18 @@ fn is_script_verdict(line: &str, marked: bool) -> bool {
         return true;
     }
     let (label, status) = line.rsplit_once(' ').unwrap_or(("", line));
-    is_failure(status.trim_end_matches(['.', '!']))
-        && (marked
-            || (!label.is_empty()
-                && label.bytes().all(|byte| {
-                    byte.is_ascii_uppercase()
-                        || byte.is_ascii_digit()
-                        || matches!(byte, b' ' | b'-' | b'_')
-                })))
+    is_failure(status.trim_end_matches(['.', '!'])) && (marked || is_banner_name(label))
+}
+
+fn is_banner_name(label: &str) -> bool {
+    label
+        .bytes()
+        .try_fold(false, |has_letter, byte| match byte {
+            b'A'..=b'Z' => Some(true),
+            b'0'..=b'9' | b' ' | b'-' | b'_' => Some(has_letter),
+            _ => None,
+        })
+        == Some(true)
 }
 
 fn is_runner_boundary(line: &str) -> bool {
@@ -249,7 +251,14 @@ mod tests {
             0 failed\n\
             PASS\n\
             SELF-TEST PASSED: default mode collects both halves and reports a runner connection failure\n";
-        assert!(scan(output.lines()).is_empty());
+        let verdicts: Vec<_> = scan(output.lines())
+            .into_iter()
+            .map(|f| f.verdict.1)
+            .collect();
+        assert!(
+            verdicts.is_empty(),
+            "unexpected script verdicts: {verdicts:?}"
+        );
         let output = format!(
             "config.ini: expected owner app, found root\n{output}PASS\n[FAIL] check ownership\n"
         );
