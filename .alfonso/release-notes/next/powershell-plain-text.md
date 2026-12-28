@@ -1,1 +1,1 @@
-- PowerShell tables no longer include colour codes when their output is captured without a terminal.
+- PowerShell 7: tables that an agent reads no longer contain colour codes.

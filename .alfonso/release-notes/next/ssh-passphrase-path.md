@@ -1,1 +1,1 @@
-- SSH passphrase cards on Windows show the key path with Windows separators.
+- Windows: the question for an SSH key's passphrase shows the path with Windows separators.

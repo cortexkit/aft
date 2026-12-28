@@ -1,1 +1,1 @@
-- The shell gives running commands more time to use their temporary folders when task history is missing after a restore.
+- A command that runs for more than a day keeps its temporary folder when an older state of AFT's data was restored meanwhile.

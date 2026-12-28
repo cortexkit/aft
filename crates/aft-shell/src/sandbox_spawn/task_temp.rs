@@ -518,12 +518,9 @@ fn may_remove_stale(scratch: &Path, owner_path: &Path, age: Duration, now: Syste
         if now.duration_since(finished).unwrap_or_default() < STALE_AFTER {
             return false;
         }
+        // The scope of an ended task is normally gone, so an unknown scope says
+        // nothing here; the recorded processes decide.
         if task_temp_quiescent(&record) {
-            #[cfg(target_os = "linux")]
-            if record.task_scope_runtime_ms.is_some() && scope_liveness == ProcessLiveness::Unknown
-            {
-                return fallback;
-            }
             return true;
         }
     }
