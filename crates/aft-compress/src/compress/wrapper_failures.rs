@@ -129,24 +129,63 @@ pub fn is_passing_line(line: &str) -> bool {
         .iter()
         .any(|prefix| line.starts_with(prefix))
         || matches!(line, "ok" | "PASS" | "PASSED")
-        || [
-            " ok",
-            " PASS",
-            " PASSED",
-            " ... ignored",
-            " checks passed",
-            " tests passed",
-        ]
-        .iter()
-        .any(|suffix| line.ends_with(suffix))
+        || [" PASS", " PASSED", " ... ok", " ... ignored"]
+            .iter()
+            .any(|suffix| line.ends_with(suffix))
+        || (line.ends_with(" ok") && !reports_an_error(line))
+        || ([" checks passed", " tests passed"]
+            .iter()
+            .any(|suffix| line.ends_with(suffix))
+            && !counts_problems(line))
         || ["0 failed", "0 failures"].iter().any(|suffix| {
             line.strip_suffix(suffix).is_some_and(|prefix| {
                 prefix
                     .chars()
                     .next_back()
                     .is_none_or(|last| !last.is_ascii_alphanumeric() && last != '_')
+                    && !counts_problems(prefix)
             })
         })
+}
+
+/// "Error: Network response was not ok" ends like a passed check.
+fn reports_an_error(line: &str) -> bool {
+    ["not ok", "n't ok", "never ok"]
+        .iter()
+        .any(|ending| line.ends_with(ending))
+        || [
+            "rror:",
+            "xception:",
+            "FATAL",
+            "atal:",
+            "ssertion",
+            "panicked",
+        ]
+        .iter()
+        .any(|sign| line.contains(sign))
+}
+
+/// Whether a summary names a number of failures or errors other than zero.
+fn counts_problems(line: &str) -> bool {
+    let mut words = line
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .peekable();
+    while let Some(word) = words.next() {
+        let counted =
+            word.bytes().all(|byte| byte.is_ascii_digit()) && word.bytes().any(|byte| byte != b'0');
+        if counted
+            && words.peek().is_some_and(|next| {
+                ["fail", "error"].iter().any(|problem| {
+                    next.get(..problem.len())
+                        .is_some_and(|start| start.eq_ignore_ascii_case(problem))
+                })
+            })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Built-in non-Cargo test runners spell named failure rows differently
@@ -268,9 +307,19 @@ mod tests {
         assert!(is_passing_line(
             "fast-gate phase tests: 29 checks, 0 failures"
         ));
-        assert!(!is_passing_line(
-            "fast-gate phase tests: 29 checks, 10 failures"
-        ));
+        for failed in [
+            "fast-gate phase tests: 29 checks, 10 failures",
+            "Error: Network response was not ok",
+            "assertion failed: status should be ok",
+            "TypeError: expected ok",
+            "1 failed, 5 tests passed",
+            "3 errors, 0 failed",
+        ] {
+            assert!(!is_passing_line(failed), "{failed}");
+        }
+        for passed in ["lint: ok", "0 errors, 0 failed", "0 failed, 5 tests passed"] {
+            assert!(is_passing_line(passed), "{passed}");
+        }
     }
 
     #[test]
@@ -298,6 +347,26 @@ mod tests {
             .text
             .contains("FAILED tests/test_config.py::test_defaults"));
         assert!(!result.text.contains("SELF-TEST PASSED"));
+    }
+
+    #[test]
+    fn an_error_that_ends_in_ok_stays_in_a_failed_run() {
+        let output = format!(
+            "{}Error: Network response was not ok\n{}test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+            "fetching part\n".repeat(40),
+            "cleaning up\n".repeat(40),
+        );
+        let result = compress_with_registry_exit_code(
+            "make check",
+            &output,
+            Some(1),
+            &FilterRegistry::default(),
+        );
+        assert!(
+            result.text.contains("Error: Network response was not ok"),
+            "{}",
+            result.text
+        );
     }
 
     #[test]
