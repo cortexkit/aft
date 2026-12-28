@@ -2200,6 +2200,32 @@ describe("bash_status tool", () => {
     expect(result).not.toContain("don't poll");
   });
 
+  test("running raw preview displays only the masked Rust text", async () => {
+    const { statusTool, calls } = makeCtx(() => ({
+      success: true,
+      status: "running",
+      mode: "pipes",
+      duration_ms: 3000,
+      output_preview: "unmasked legacy preview",
+      running_output_preview: "...<truncated 12 bytes>...\nlatest [masked]",
+    }));
+    const header = "Task bash-abc123: running 3s";
+    const reminder = "A completion reminder will be delivered automatically; don't poll.";
+    const raw = await statusTool.execute(
+      { taskId: "bash-abc123", outputMode: "raw" },
+      createMockSdkContext(),
+    );
+    expect(raw).toBe(`${header}\n...<truncated 12 bytes>...\nlatest [masked]\n${reminder}`);
+    expect(calls.find((call) => call.cmd === "bash_status")?.params.output_mode).toBe("raw");
+    for (const outputMode of [undefined, "screen", "both"]) {
+      const text = await statusTool.execute(
+        { taskId: "bash-abc123", outputMode },
+        createMockSdkContext(),
+      );
+      expect(text).toBe(`${header}\n${reminder}`);
+    }
+  });
+
   test("failed/killed/timed_out terminal statuses do not append anti-polling reminder", async () => {
     for (const status of ["failed", "killed", "timed_out"] as const) {
       const { statusTool } = makeCtx((_cmd, _params) => ({

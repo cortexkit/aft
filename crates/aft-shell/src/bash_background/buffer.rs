@@ -943,7 +943,11 @@ fn read_two_file_tails(
     )
 }
 
-fn split_stream_budget(first_len: u64, second_len: u64, total_budget: usize) -> (usize, usize) {
+pub(super) fn split_stream_budget(
+    first_len: u64,
+    second_len: u64,
+    total_budget: usize,
+) -> (usize, usize) {
     if total_budget == 0 {
         return (0, 0);
     }

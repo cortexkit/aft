@@ -110,6 +110,38 @@ afterAll(() => {
   rmSync(projectRoot, { recursive: true, force: true });
 });
 
+test("running raw preview displays only the masked Rust text", async () => {
+  const calls: unknown[] = [];
+  const bridge = {
+    send: async (_command: string, params: { output_mode?: string }) => {
+      calls.push(params.output_mode);
+      return {
+        success: true,
+        status: "running",
+        mode: "pipes",
+        duration_ms: 3000,
+        output_preview: "unmasked legacy preview",
+        running_output_preview: "...<truncated 12 bytes>...\nlatest [masked]",
+      };
+    },
+  } as unknown as BinaryBridge;
+  const tool = createBashStatusTool(makeMockContext(bridge));
+  const header = "Task bash-abc123: running 3s";
+  const reminder = "A completion reminder will be delivered automatically; don't poll.";
+  for (const output_mode of ["raw", undefined, "screen", "both"] as const) {
+    const result = await tool.execute(
+      "status-call",
+      { task_id: "bash-abc123", output_mode },
+      undefined,
+      undefined,
+      { cwd: projectRoot },
+    );
+    const preview = output_mode === "raw" ? "\n...<truncated 12 bytes>...\nlatest [masked]" : "";
+    expect(result.content[0].text).toBe(`${header}${preview}\n${reminder}`);
+  }
+  expect(calls).toContain("raw");
+});
+
 // Minimal mock types
 interface MockToolDef {
   name: string;

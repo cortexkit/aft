@@ -10,6 +10,7 @@ mod foreground_wait;
 mod garbage_collection;
 mod kill;
 mod launch;
+mod pipe_tail;
 mod recovery;
 mod replay_memo;
 mod scope_control;
