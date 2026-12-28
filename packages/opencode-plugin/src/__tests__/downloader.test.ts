@@ -2,10 +2,12 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { PLATFORM_ASSET_MAP } from "@cortexkit/aft-bridge";
 
 import { linkCachedExecutable } from "../../../aft-bridge/src/__tests__/test-utils/cached-executable.js";
@@ -15,6 +17,14 @@ const tempRoots = new Set<string>();
 const currentPlatformKey = `${process.platform}-${process.arch}`;
 const currentAssetName = PLATFORM_ASSET_MAP[currentPlatformKey];
 const binaryName = process.platform === "win32" ? "aft.exe" : "aft";
+
+function checksumManifest(rawHash: string, gzipHash?: string): string {
+  const names = [currentAssetName];
+  if (process.platform === "win32") names.push(`aft-mxc-launch-${currentPlatformKey}.exe`);
+  return names
+    .map((name) => `${rawHash}  ${name}\n${gzipHash ? `${gzipHash}  ${name}.gz\n` : ""}`)
+    .join("");
+}
 
 function createCacheRoot() {
   const root = mkdtempSync(join(tmpdir(), "aft-downloader-tests-"));
@@ -81,7 +91,7 @@ describe("downloadBinary error paths", () => {
 
     expect(result.stdout).toBe("null");
     expect(result.stderr).toContain(
-      `Failed to download AFT binary: HTTP 502: Bad Gateway (https://github.com/cortexkit/aft/releases/download/v9.9.9/${currentAssetName})`,
+      `Failed to download AFT binary: HTTP 502: Bad Gateway (https://github.com/cortexkit/aft/releases/download/v9.9.9/${currentAssetName}.gz)`,
     );
   });
 
@@ -89,13 +99,15 @@ describe("downloadBinary error paths", () => {
     if (!currentAssetName) throw new Error(`Unsupported test platform: ${currentPlatformKey}`);
     const cacheRoot = createCacheRoot();
     const wrongHash = "0".repeat(64);
+    const gzip = gzipSync("binary payload");
+    const checksums = checksumManifest(wrongHash, createHash("sha256").update(gzip).digest("hex"));
     const result = runDownloaderScript(
       `
         globalThis.fetch = async (url) => {
           if (String(url).endsWith("checksums.sha256")) {
-            return new Response(${JSON.stringify("")} + ${JSON.stringify(wrongHash)} + "  ${currentAssetName}\\n", { status: 200 });
+            return new Response(${JSON.stringify(checksums)}, { status: 200 });
           }
-          return new Response("binary payload", { status: 200 });
+          return new Response(Buffer.from(${JSON.stringify(gzip.toString("base64"))}, "base64"), { status: 200 });
         };
         const { downloadBinary } = await import("@cortexkit/aft-bridge");
         console.log(String(await downloadBinary("v1.0.0")));
@@ -176,6 +188,9 @@ describe("downloadBinary tag normalization (regression for v0.25.1 404 bug)", ()
         const seenUrls = [];
         globalThis.fetch = async (url) => {
           seenUrls.push(String(url));
+          if (String(url).endsWith("checksums.sha256")) {
+            return new Response(${JSON.stringify(checksumManifest("0".repeat(64)))});
+          }
           // Return 502 so the download fails fast but URL gets captured first.
           return new Response("nope", { status: 502, statusText: "Bad Gateway" });
         };

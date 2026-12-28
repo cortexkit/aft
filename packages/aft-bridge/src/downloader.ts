@@ -11,10 +11,8 @@
  * Cache dir respects XDG_CACHE_HOME on Linux/macOS and LOCALAPPDATA on Windows.
  */
 
-import { createHash } from "node:crypto";
 import {
   chmodSync,
-  createWriteStream,
   existsSync,
   mkdtempSync,
   readdirSync,
@@ -24,8 +22,6 @@ import {
   unlinkSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { error, log, warn } from "./active-logger.js";
 import { maintainBinaryCache, touchBinaryCacheEntry } from "./binary-cache.js";
 import {
@@ -36,6 +32,7 @@ import {
 } from "./binary-identity.js";
 import { getAftBinaryCacheDir } from "./cache-paths.js";
 import { spawnSync } from "./child-process.js";
+import { MAX_BINARY_BYTES, MAX_DOWNLOAD_BYTES, writeVerifiedAsset } from "./download-asset.js";
 import {
   acquireDownloadLock,
   DOWNLOAD_LOCK_NAME,
@@ -44,13 +41,14 @@ import {
 import { formatFetchError } from "./fetch-error.js";
 import { outboundFetch } from "./outbound-fetch.js";
 import { MXC_LAUNCHER_NAME, PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "./platform.js";
+import { compareSemver, parseSemver } from "./semver.js";
 import { parseAftVersionOutput, probeBinaryVersionWithStamp } from "./version-probe.js";
 
 const REPO = "cortexkit/aft";
 const DOWNLOAD_TIMEOUT_MS = 300_000;
 const LATEST_TAG_TIMEOUT_MS = 30_000;
-const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES = 64 * 1024;
+const LAST_RAW_RELEASE = "0.77.2";
 
 /**
  * Read the version string from an `aft` binary by invoking it with
@@ -186,8 +184,8 @@ async function downloadBinaryIntoCache(cacheDir: string, version?: string): Prom
   }
 
   const releaseUrl = `https://github.com/${REPO}/releases/download/${tag}`;
-  const downloadUrl = `${releaseUrl}/${assetName}`;
   const checksumUrl = `${releaseUrl}/checksums.sha256`;
+  const rawAllowed = isHistoricalStableRelease(tag);
 
   log(`Downloading AFT binary (${tag}) for ${platformKey}...`);
 
@@ -246,11 +244,11 @@ async function downloadBinaryIntoCache(cacheDir: string, version?: string): Prom
       return binaryPath;
     }
 
-    // Download binary and checksum file in parallel
     binaryController = new AbortController();
     checksumController = new AbortController();
     const activeBinaryController = binaryController;
     const activeChecksumController = checksumController;
+    const signal = activeBinaryController.signal;
     binaryTimeout = setTimeout(() => {
       timedOut = true;
       activeBinaryController.abort();
@@ -259,12 +257,11 @@ async function downloadBinaryIntoCache(cacheDir: string, version?: string): Prom
       timedOut = true;
       activeChecksumController.abort();
     }, DOWNLOAD_TIMEOUT_MS);
-    const [binaryResponse, checksumResponse] = await Promise.all([
-      outboundFetch(downloadUrl, { signal: activeBinaryController.signal }),
+    // Only historical tags can need the manifest before choosing an asset URL.
+    const [gzipBody, checksumResponse] = await Promise.all([
+      rawAllowed ? null : fetchReleaseAsset(releaseUrl, assetName, true, signal),
       outboundFetch(checksumUrl, { signal: activeChecksumController.signal }),
     ]);
-
-    checkAssetResponse(binaryResponse, downloadUrl);
 
     // Verify checksum - MANDATORY for security
     if (!checksumResponse.ok) {
@@ -292,21 +289,36 @@ async function downloadBinaryIntoCache(cacheDir: string, version?: string): Prom
       throw new Error(`Checksum verification failed: no entry for ${launcherAsset} in ${tag}`);
     }
 
-    const signal = activeBinaryController.signal;
+    // An old tag with any compressed entry is not a raw-only release, even if
+    // a compressed entry for the current platform is missing or malformed.
+    const gzipRequired = !rawAllowed || /^[ \t]*\S+[ \t]+\S+\.gz[ \t\r]*$/m.test(checksumText);
+    const binaryGzipHash = releaseGzipHash(checksumText, assetName, gzipRequired, tag);
+    const launcherGzipHash = launcherAsset
+      ? releaseGzipHash(checksumText, launcherAsset, gzipRequired, tag)
+      : undefined;
+    const binaryBody =
+      gzipBody ?? (await fetchReleaseAsset(releaseUrl, assetName, gzipRequired, signal));
+
     if (launcherAsset && launcherHash) {
       stagingDir = mkdtempSync(join(versionedCacheDir, `.download-${platformKey}-`));
       tmpPath = join(stagingDir, binaryName);
       const tmpLauncher = join(stagingDir, MXC_LAUNCHER_NAME);
-      await writeVerifiedAsset(binaryResponse.body, assetName, tmpPath, expectedHash, signal);
-      const launcherUrl = `${releaseUrl}/${launcherAsset}`;
-      const launcherResponse = await outboundFetch(launcherUrl, { signal });
-      checkAssetResponse(launcherResponse, launcherUrl);
       await writeVerifiedAsset(
-        launcherResponse.body,
+        binaryBody,
+        assetName,
+        tmpPath,
+        expectedHash,
+        signal,
+        binaryGzipHash,
+      );
+      const launcherBody = await fetchReleaseAsset(releaseUrl, launcherAsset, gzipRequired, signal);
+      await writeVerifiedAsset(
+        launcherBody,
         launcherAsset,
         tmpLauncher,
         launcherHash,
         signal,
+        launcherGzipHash,
       );
       // Publish both executables and their identity sidecars in the same
       // directory rename so readers never see a partial pair.
@@ -315,7 +327,15 @@ async function downloadBinaryIntoCache(cacheDir: string, version?: string): Prom
       signal.throwIfAborted();
       publishWindowsBundle(stagingDir, binaryDir);
     } else {
-      await writeVerifiedAsset(binaryResponse.body, assetName, tmpPath, expectedHash, signal);
+      await writeVerifiedAsset(
+        binaryBody,
+        assetName,
+        tmpPath,
+        expectedHash,
+        signal,
+        binaryGzipHash,
+      );
+      signal.throwIfAborted();
       chmodSync(tmpPath, 0o755);
       renameSync(tmpPath, binaryPath);
       try {
@@ -329,6 +349,7 @@ async function downloadBinaryIntoCache(cacheDir: string, version?: string): Prom
     clearTimeout(binaryTimeout);
     binaryTimeout = null;
 
+    log(`Checksum verified (SHA-256: ${expectedHash.slice(0, 16)}...)`);
     await touchBinaryCacheEntry(versionedCacheDir);
     log(`AFT binary ready at ${binaryPath}`);
     return binaryPath;
@@ -353,53 +374,54 @@ async function downloadBinaryIntoCache(cacheDir: string, version?: string): Prom
   }
 }
 
-function checkAssetResponse(
-  response: Response,
-  url: string,
-): asserts response is Response & { body: ReadableStream<Uint8Array> } {
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}: ${response.statusText} (${url})`);
-  }
-  if (!response.body) throw new Error(`Download response for ${url} had no body`);
-  const advertised = Number.parseInt(response.headers.get("content-length") ?? "", 10);
-  if (advertised > MAX_DOWNLOAD_BYTES) {
-    throw new Error(`Content-Length ${advertised} exceeds max ${MAX_DOWNLOAD_BYTES}`);
+function isHistoricalStableRelease(tag: string): boolean {
+  const version = expectedVersionFromTag(tag);
+  const parsed = parseSemver(version);
+  return parsed?.core.join(".") === version && compareSemver(version, LAST_RAW_RELEASE) <= 0;
+}
+
+async function fetchReleaseAsset(
+  releaseUrl: string,
+  name: string,
+  gzip: boolean,
+  signal: AbortSignal,
+): Promise<ReadableStream<Uint8Array>> {
+  const url = `${releaseUrl}/${name}${gzip ? ".gz" : ""}`;
+  const response = await outboundFetch(url, {
+    signal,
+    headers: gzip ? { "Accept-Encoding": "identity" } : undefined,
+  });
+  try {
+    if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText} (${url})`);
+    if (!response.body) throw new Error(`Download response for ${url} had no body`);
+    // The .gz file itself must be the body. Fetch decodes HTTP content encodings
+    // before handing us the stream, so encoded responses cannot be trusted as-is.
+    const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
+    if (gzip && encoding && encoding !== "identity") {
+      throw new Error(`Unexpected Content-Encoding ${encoding} for ${url}`);
+    }
+    const limit = gzip ? MAX_DOWNLOAD_BYTES : MAX_BINARY_BYTES;
+    const advertised = Number.parseInt(response.headers.get("content-length") ?? "", 10);
+    if (advertised > limit) {
+      throw new Error(`Content-Length ${advertised} exceeds max ${limit}`);
+    }
+    return response.body;
+  } catch (err) {
+    void response.body?.cancel().catch(() => undefined);
+    throw err;
   }
 }
 
-async function writeVerifiedAsset(
-  body: ReadableStream<Uint8Array>,
-  assetName: string,
-  path: string,
-  expectedHash: string,
-  signal: AbortSignal,
-): Promise<void> {
-  const hash = createHash("sha256");
-  let bytesWritten = 0;
-  const guard = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      bytesWritten += chunk.byteLength;
-      if (bytesWritten > MAX_DOWNLOAD_BYTES) {
-        controller.error(
-          new Error(`download exceeded ${MAX_DOWNLOAD_BYTES} bytes after streaming`),
-        );
-        return;
-      }
-      hash.update(chunk);
-      controller.enqueue(chunk);
-    },
-  });
-  // biome-ignore lint/suspicious/noExplicitAny: ReadableStream→Node stream conversion
-  const nodeStream = Readable.fromWeb(body.pipeThrough(guard) as any);
-  await pipeline(nodeStream, createWriteStream(path), { signal });
-  const actualHash = hash.digest("hex");
-  if (actualHash !== expectedHash) {
-    throw new Error(
-      `Checksum mismatch for ${assetName}: expected ${expectedHash}, got ${actualHash}. ` +
-        "The binary may have been tampered with.",
-    );
-  }
-  log(`Checksum verified (SHA-256: ${actualHash.slice(0, 16)}...)`);
+function releaseGzipHash(
+  manifest: string,
+  name: string,
+  required: boolean,
+  tag: string,
+): string | undefined {
+  if (!required) return undefined;
+  const hash = parseChecksumForAsset(manifest, `${name}.gz`);
+  if (!hash) throw new Error(`Checksum verification failed: no entry for ${name}.gz in ${tag}`);
+  return hash;
 }
 
 function publishWindowsBundle(stagingDir: string, binaryDir: string): void {
