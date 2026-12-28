@@ -608,6 +608,12 @@ fn compress_with_registry_exit_code_inner(
     // the captured output belongs to the pipeline result, not necessarily to the
     // runner that appeared before `|`.
     let dispatch_owned = match resolve_dispatch_target(command, DispatchView::Compression) {
+        DispatchTarget::ForceGeneric if exit_code == Some(0) => {
+            // A chain has no single runner whose summary covers every command.
+            // Only discard dependency progress common to all its Cargo stages.
+            let filtered = cargo::chain::without_progress(command, &stripped_for_generic);
+            return GenericCompressor::compress_stripped_output(&filtered).into();
+        }
         DispatchTarget::Pipeline(_) | DispatchTarget::ForceGeneric => {
             return GenericCompressor::compress_stripped_output(&stripped_for_generic).into();
         }
