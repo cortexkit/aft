@@ -165,9 +165,16 @@ mod incident_tests {
             let storage = project.path().join("storage");
             std::fs::create_dir(&storage).unwrap();
             let ctx = Arc::new(context(project.path()));
-            ctx.backup()
-                .lock()
-                .set_storage_dir_for_harness(storage.clone(), Harness::Opencode);
+            {
+                let mut backup = ctx.backup().lock();
+                backup.set_storage_dir_for_harness(storage.clone(), Harness::Opencode);
+                // A size limit of zero skips the backup, but keeps history on,
+                // so the skip is still noted.
+                backup.set_policy(crate::backup::BackupPolicy {
+                    max_file_size: Some(0),
+                    ..Default::default()
+                });
+            }
             let path = external.path().join("file");
             std::fs::write(&path, "outside").unwrap();
             let req = serde_json::from_value(serde_json::json!({"id":"deferred-skip", "command":"delete_file", "session_id":"native", "file":path})).unwrap();
@@ -195,10 +202,7 @@ mod incident_tests {
                 };
                 assert!(response.success, "{:?}", response.data);
                 let backup = ctx.backup().lock();
-                assert!(matches!(
-                    backup.try_history("native", &path),
-                    Err(crate::error::AftError::BackupsDisabled)
-                ));
+                backup.try_history("native", &path).unwrap();
                 assert_eq!(
                     backup.latest_skipped_reason_for_undo("native", None),
                     Some(crate::backup::BackupSkippedReason::Disabled)
