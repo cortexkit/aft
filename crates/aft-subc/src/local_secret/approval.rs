@@ -3400,7 +3400,8 @@ mod tests {
             "Compared with v1.3, the ordinary cards change only displayed text and add\n",
             "`words`; option IDs, authority, targets, and untrusted facts are unchanged.\n",
             "The two vault cards remain byte-for-byte identical, including the request IDs\n",
-            "and statements from the pinned CKCRED `secret-local-use-vectors-v1.2` pack.\n\n",
+            "and statements for `sudo_password-local` and `ssh_sign-local` from\n",
+            "[Claustrum's vault vectors](../../crates/aft/tests/fixtures/secret_local_use_vectors_v1_2/vectors.json).\n\n",
             "| Case | Choices |\n|---|---|\n",
         ));
         for (name, params, choices) in cases {
