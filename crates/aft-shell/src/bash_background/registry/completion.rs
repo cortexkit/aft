@@ -1399,6 +1399,7 @@ impl BgTaskRegistry {
             status: snapshot.info.status,
             exit_code: snapshot.exit_code,
             command: snapshot.info.command,
+            display_command: snapshot.display_command,
             output_preview,
             bash_output_list_envelope,
             output_truncated,

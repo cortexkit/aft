@@ -21,6 +21,7 @@ import { interruptBashWaitsForChatMessage } from "../bash-wait-detach.js";
 import {
   consumeBgCompletion,
   existingBgReminderFreshness,
+  formatDurationMs,
   formatLongRunningReminder,
   formatPatternMatchReminder,
   formatSystemReminder,
@@ -52,9 +53,15 @@ import {
 } from "../v2-session-lifecycle.js";
 import {
   type CompletionWake,
+  noticeCommand,
   type V2SessionAdmission,
   V2SessionDelivery,
 } from "./session-delivery.js";
+
+function patternMatchTitle(match: PatternMatchEntry): string | undefined {
+  if (match.reason === "task_exit" || match.batch?.lines.length === 0) return undefined;
+  return `Output matched: ${noticeCommand(match)}`;
+}
 
 export interface V2WakeHostContext {
   readonly session: V2SessionAdmission;
@@ -631,6 +638,7 @@ export function createV2RuntimeConsumer(
       }
       let admittedBatch: BashWatchLineBatch | undefined;
       let progress: WatchBatchProgress | undefined;
+      let noticeMatch = match;
       const wake = {
         sessionID: match.session_id,
         taskIDs: [match.task_id],
@@ -670,6 +678,7 @@ export function createV2RuntimeConsumer(
           retireHeldBgPatternMatch(match);
           return;
         }
+        noticeMatch = currentMatch;
         if (match.batch) {
           // A superseded push may never have reached the host. The durable
           // snapshot retains its rows; watermarks remove only admitted data.
@@ -680,7 +689,8 @@ export function createV2RuntimeConsumer(
           };
           progress = lineProgress.get(watch) ?? new WatchBatchProgress();
           const unseen = progress.unseen(admittedBatch);
-          wake.text = formatPatternMatchReminder([{ ...currentMatch, batch: unseen }]);
+          noticeMatch = { ...currentMatch, batch: unseen };
+          wake.text = formatPatternMatchReminder([noticeMatch]);
           if (!watchBatchHasContent(unseen)) pending.admitted = true;
         }
       }
@@ -689,6 +699,7 @@ export function createV2RuntimeConsumer(
         const admitted = await Effect.runPromise(
           delivery.patternMatch({
             ...wake,
+            description: patternMatchTitle(noticeMatch),
             metadata: { source: "aft", kind: "bash_pattern_match", watch_id: match.watch_id },
           }),
         );
@@ -898,6 +909,7 @@ export function createV2RuntimeConsumer(
                 sessionID: completion.session_id,
                 taskIDs: [completion.task_id],
                 text,
+                completions: [completion],
                 metadata: {
                   source: "aft",
                   kind: "bash_completion",
@@ -988,13 +1000,15 @@ export function createV2RuntimeConsumer(
         subcLineProgress.set(watch, progress);
         return true;
       }
-      const text = formatPatternMatchReminder([unseen ? { ...match, batch: unseen } : match]);
+      const noticeMatch = unseen ? { ...match, batch: unseen } : match;
+      const text = formatPatternMatchReminder([noticeMatch]);
       const admitted = await Effect.runPromise(
         subcDelivery.completion({
           sessionID: match.session_id,
           taskIDs: [match.task_id],
           notificationID: subcMatchID(match.watch_id, match.match_offset),
           text,
+          description: patternMatchTitle(noticeMatch),
           metadata: {
             source: "aft",
             kind: "bash_pattern_match",
@@ -1092,6 +1106,7 @@ export function createV2RuntimeConsumer(
                   sessionID: completion.session_id,
                   taskIDs: [completion.task_id],
                   text,
+                  completions: [completion],
                   metadata: {
                     source: "aft",
                     kind: "bash_completion",
@@ -1176,7 +1191,7 @@ export function createV2RuntimeConsumer(
         delivery.status({
           sessionID,
           text: formatLongRunningReminder([reminder]),
-          description: "Background bash status",
+          description: `Still running after ${formatDurationMs(reminder.elapsed_ms).replace(/ 0s$/, "")}: ${noticeCommand(reminder)}`,
           metadata: {
             source: "aft",
             kind: "bash_long_running",

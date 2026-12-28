@@ -127,6 +127,7 @@ impl BgTaskRegistry {
     pub(super) fn emit_bash_pattern_match(&self, session_id: &str, pattern_match: PatternMatch) {
         let mut frame = pattern_notice_frame(session_id, pattern_match);
         frame.launching_identity = self.task_launching_identity(session_id, &frame.task_id);
+        frame.display_command = self.watch_display_command(&frame);
         if self.publish_awaited_progress(&frame) {
             return;
         }
@@ -323,6 +324,13 @@ impl BgTaskRegistry {
             status: metadata.status.clone(),
             exit_code: metadata.exit_code,
             command: metadata.command.clone(),
+            display_command: match &owner {
+                Some(task) => task
+                    .lock_state()
+                    .ok()
+                    .and_then(|state| task.cached_display_text(&state).0),
+                None => status::display_text(metadata, None, &metadata.command),
+            },
             output_preview: preview.output_preview,
             bash_output_list_envelope: preview.bash_output_list_envelope,
             output_truncated: preview.output_truncated,
@@ -543,7 +551,7 @@ impl BgTaskRegistry {
         if now.duration_since(since) < interval {
             return;
         }
-        let (command, remote_timing, elapsed_ms, waiting_for_server) = task
+        let (command, display_command, remote_timing, elapsed_ms, waiting_for_server) = task
             .lock_state()
             .map(|state| {
                 let now_ms = super::remote::admission_now_ms(Some(&task.project_root));
@@ -572,6 +580,7 @@ impl BgTaskRegistry {
                 );
                 (
                     state.metadata.command.clone(),
+                    task.cached_display_text(&state).0,
                     timing,
                     elapsed_ms,
                     waiting_for_server,
@@ -580,6 +589,7 @@ impl BgTaskRegistry {
             .unwrap_or_else(|_| {
                 (
                     String::new(),
+                    None,
                     None,
                     task.started.elapsed().as_millis() as u64,
                     false,
@@ -592,6 +602,7 @@ impl BgTaskRegistry {
             command,
             elapsed_ms,
         );
+        frame.display_command = display_command;
         frame.remote_timing = remote_timing;
         frame.waiting_for_server = waiting_for_server;
         self.emit_bash_long_running(task, frame);
@@ -904,6 +915,13 @@ mod tests {
     fn terminal_watch_fixture(
         storage: &Path,
     ) -> (BgTaskRegistry, Arc<BgTask>, Arc<Mutex<Vec<PushFrame>>>) {
+        terminal_fixture_with_command(storage, "printf output")
+    }
+
+    fn terminal_fixture_with_command(
+        storage: &Path,
+        command: &str,
+    ) -> (BgTaskRegistry, Arc<BgTask>, Arc<Mutex<Vec<PushFrame>>>) {
         let (registry, _, frames) = test_support::registry_with_db_and_frames(storage);
         // Drive publication and scanning ourselves so the scheduler cannot
         // choose which one runs first.
@@ -919,7 +937,7 @@ mod tests {
         let mut metadata = PersistedTask::starting(
             paths.task_id.clone(),
             "session".into(),
-            "printf output".into(),
+            command.into(),
             storage.into(),
             Some(storage.into()),
             None,
@@ -947,6 +965,51 @@ mod tests {
     fn publish_normal_completion(registry: &BgTaskRegistry, task: &BgTask) {
         let metadata = task.lock_state().unwrap().metadata.clone();
         registry.enqueue_completion_if_needed(&metadata, Some(&task.paths), true);
+    }
+
+    #[test]
+    fn notice_display_command_is_redacted_before_push_and_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task, frames) =
+            terminal_fixture_with_command(dir.path(), "TOKEN=example-secret pytest\nnext");
+        test_support::set_completion_secrets(&task, Default::default());
+        let expected = "TOKEN=<REDACTED_SECRET> pytest\nnext";
+
+        publish_normal_completion(&registry, &task);
+        let completions = registry.drain_completions_for_session(Some(&task.session_id));
+        assert_eq!(completions.len(), 1);
+        let completion = serde_json::to_value(&completions[0]).unwrap();
+        assert_eq!(completion["display_command"], expected);
+
+        registry.emit_bash_pattern_match(
+            &task.session_id,
+            PatternMatch {
+                durable_pending: false,
+                watch_id: "watch-output".into(),
+                task_id: task.task_id.clone(),
+                match_text: "output".into(),
+                match_offset: 0,
+                context: "output".into(),
+                once: true,
+                batch: None,
+                literal_pattern: true,
+            },
+        );
+
+        task.lock_state().unwrap().metadata.status = BgTaskStatus::Running;
+        registry.configure_long_running_reminders(true, 1);
+        *task.last_reminder_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        registry.maybe_emit_long_running_reminder(&task);
+
+        let frames = frames.lock().unwrap();
+        for kind in ["bash_completed", "bash_pattern_match", "bash_long_running"] {
+            let frame = frames
+                .iter()
+                .map(|frame| serde_json::to_value(frame).unwrap())
+                .find(|frame| frame["type"] == kind)
+                .unwrap_or_else(|| panic!("missing {kind}"));
+            assert_eq!(frame["display_command"], expected, "{kind}");
+        }
     }
 
     #[cfg(unix)]

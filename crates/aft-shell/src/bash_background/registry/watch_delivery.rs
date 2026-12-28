@@ -3,6 +3,24 @@
 use super::*;
 
 impl BgTaskRegistry {
+    pub(super) fn watch_display_command(&self, frame: &BashPatternMatchFrame) -> Option<String> {
+        if frame.reason != "pattern_match" {
+            return None;
+        }
+        // Do not load a finished task from disk just to label a notice.
+        let compact_tasks::Registered::Full(task) = self.registered_task(&frame.task_id)? else {
+            return None;
+        };
+        // A replayed pattern match can come from a different harness than the active registry.
+        if task.session_id != frame.session_id
+            || task.launching_identity != frame.launching_identity
+        {
+            return None;
+        }
+        let state = task.lock_state().ok()?;
+        task.cached_display_text(&state).0
+    }
+
     pub fn pending_pattern_matches_for_session(
         &self,
         session_id: &str,
@@ -121,6 +139,7 @@ impl BgTaskRegistry {
                     )
                 };
                 frame.launching_identity = launching_identity;
+                frame.display_command = self.watch_display_command(&frame);
                 frame.durable_pending = true;
                 frame.batch = row
                     .match_batch

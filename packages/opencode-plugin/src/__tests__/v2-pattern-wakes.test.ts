@@ -222,6 +222,7 @@ async function rig(parentID?: string) {
         type: "bash_pattern_match",
         session_id: "session-v2",
         task_id: "bash-running",
+        display_command: "./server --token=<REDACTED_SECRET>",
         watch_id: "watch-ready",
         match_text: "READY",
         match_offset: offset,
@@ -244,6 +245,7 @@ test("V2 async bash_watch wakes on matching output before task completion", asyn
     expect(r.statusAtWake).toEqual(["running"]);
     expect(r.synthetic[0]).toMatchObject({
       sessionID: "session-v2",
+      description: "Output matched: ./server --token=<REDACTED_SECRET>",
       delivery: "steer",
       metadata: { source: "aft", kind: "bash_pattern_match" },
     });

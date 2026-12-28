@@ -89,6 +89,7 @@ export interface BashCompletedFrame {
   status: string;
   exit_code: number | null;
   command: string;
+  display_command?: string;
   duration_ms?: number;
   runtime_ms?: number;
   runtime?: number;
@@ -117,6 +118,7 @@ export interface BashLongRunningFrame {
   task_id: string;
   session_id: string;
   command: string;
+  display_command?: string;
   elapsed_ms: number;
   remote_timing?: BashRemoteTiming;
   waiting_for_server?: true;
@@ -165,6 +167,8 @@ export interface BgCompletion {
   status: string;
   exit_code: number | null;
   command: string;
+  /** Redacted command text, omitted when it is not safe to display. */
+  display_command?: string;
   duration_ms?: number;
   runtime_ms?: number;
   runtime?: number;

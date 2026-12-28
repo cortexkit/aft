@@ -44,6 +44,7 @@ export interface BgCompletion {
   status: string;
   exit_code: number | null;
   command: string;
+  display_command?: string;
   duration_ms?: number;
   runtime_ms?: number;
   runtime?: number;
@@ -74,6 +75,7 @@ export interface BgCompletion {
 export interface PatternMatchEntry {
   batch?: BashWatchLineBatch;
   task_id: string;
+  display_command?: string;
   session_id: string;
   watch_id: string;
   match_text: string;
@@ -2591,7 +2593,7 @@ function appendReminder(output: string, reminder: string): string {
   return output.length > 0 ? `${output}\n\n${reminder}` : reminder;
 }
 
-function formatDurationMs(ms: number): string {
+export function formatDurationMs(ms: number): string {
   if (!Number.isFinite(ms) || ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
   const totalSeconds = Math.round(ms / 1000);
   const minutes = Math.floor(totalSeconds / 60);

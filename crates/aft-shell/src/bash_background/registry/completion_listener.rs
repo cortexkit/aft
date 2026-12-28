@@ -82,6 +82,8 @@ pub struct BgCompletion {
     pub status: BgTaskStatus,
     pub exit_code: Option<i64>,
     pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_command: Option<String>,
     /// Small head+tail preview of the cached terminal render at completion time,
     /// cached so push-frame consumers and `bash_drain_completions` callers see
     /// the same preview without racing against later output rotation. Empty
@@ -146,6 +148,7 @@ impl BgCompletion {
             self.tokens_skipped,
         );
         frame.bash_output_list_envelope = self.bash_output_list_envelope;
+        frame.display_command = self.display_command;
         frame.ingress_missed = Some(self.ingress_missed);
         frame.launching_identity = self.launching_identity;
         frame.changed_files = self.changed_files;
