@@ -26,6 +26,7 @@ use crate::secret::vault_card::{Step, VaultCardWait, VaultFault, ASK_INTERVAL};
 use crate::secret::wire::ApprovalRequest;
 use crate::secret::{SecretConsentRequest, SecretScope};
 
+use aft_net::local_secret::approval_wait::ApprovalWait;
 use aft_net::local_secret::authorization::Authorization;
 use aft_net::local_secret::card_log::{CardEnd, CardLog};
 use aft_net::local_secret::custody::{
@@ -109,6 +110,7 @@ struct FiledCard {
     open: OpenCard,
     log: CardLog,
     cleanup: PendingCleanup,
+    waiting: Option<ApprovalWait>,
 }
 
 impl Drop for PendingCleanup {
@@ -691,6 +693,8 @@ impl Broker {
         let mut open_ms = CARD_OPEN_MS;
         let mut wait = VaultCardWait::default();
         let mut deadline = None;
+        // The observation stays live between polls for the vault's card.
+        let mut approval_wait = None;
         let mut card_id = None;
         let mut unused = sudo_lease.filter(|lease| lease.is_marked());
         loop {
@@ -727,6 +731,7 @@ impl Broker {
                 VaultReply::Answer(Answer::CardFiled(card)) => {
                     let now = now_ms();
                     let step = wait.card(card, now.max(0) as u64);
+                    let previous_end = deadline;
                     if deadline.is_none()
                         || (card.request_id.is_some() && card.request_id != card_id)
                     {
@@ -748,12 +753,22 @@ impl Broker {
                             deadline = Some(end);
                         }
                     }
+                    if step == Step::AskAgain
+                        && (deadline != previous_end || approval_wait.is_none())
+                    {
+                        approval_wait = deadline
+                            .zip(self.context.approval_waits.as_ref())
+                            .map(|(end, waits)| waits.filed(end));
+                    }
                     step
                 }
                 VaultReply::Answer(_) => Step::GiveUp,
                 VaultReply::Failed(..) if repeated => Step::GiveUp,
                 VaultReply::Failed(_, fault) => wait.fault(fault),
             };
+            if !wait.waiting() {
+                approval_wait = None;
+            }
             match step {
                 Step::AskAgain => {}
                 Step::Declined => return Err(declined(program)),
@@ -823,6 +838,7 @@ impl Broker {
         let consent = self.consent.clone();
         let db = self.db.clone();
         let scope = AuthorizationStamp::from(&self.context.stamp);
+        let approval_waits = self.context.approval_waits.clone();
         let log = CardLog::new(program, self.context.task_id.as_deref());
         let (send, receive) = tokio::sync::oneshot::channel();
         // Filing outlives caller cancellation: once the id arrives it is
@@ -848,6 +864,9 @@ impl Broker {
                         log.refused(end, error)
                     })?;
                 log.set_request(&id);
+                let waiting = approval_waits
+                    .as_ref()
+                    .map(|waits| waits.filed(expires_at_ms));
                 let pending = PendingCard {
                     elicitation_id: id,
                     scope,
@@ -871,7 +890,12 @@ impl Broker {
                 };
                 if !recorded {
                     let open = OpenCard::unrecorded(pending);
-                    return Ok(FiledCard { open, log, cleanup });
+                    return Ok(FiledCard {
+                        open,
+                        log,
+                        cleanup,
+                        waiting,
+                    });
                 }
                 let open = tokio::task::spawn_blocking(move || {
                     OpenCard::record(&**db.lock().map_err(|_| ())?, pending, key).map_err(|_| ())
@@ -880,7 +904,12 @@ impl Broker {
                 .map_err(|_| ())
                 .and_then(|open| open)
                 .map_err(|()| log.refuse(nothing(program, NothingGiven::ApprovalNotSaved)))?;
-                Ok(FiledCard { open, log, cleanup })
+                Ok(FiledCard {
+                    open,
+                    log,
+                    cleanup,
+                    waiting,
+                })
             }
             .await;
             let _ = send.send(result);
@@ -889,6 +918,7 @@ impl Broker {
             open,
             log,
             cleanup: mut cancellation,
+            waiting,
         } = receive.await.map_err(|_| unavailable())??;
         let held = cancellation.card.clone().ok_or_else(unavailable)?;
         let pending = open.pending().clone();
@@ -903,6 +933,7 @@ impl Broker {
                 sudo_lease,
             )
             .await;
+        drop(waiting);
         let choice = match result {
             Ok(choice) => choice,
             Err(error) => {
@@ -1746,6 +1777,7 @@ mod tests {
         Context {
             stamp: serde_json::from_value(json!({"owner":{"kind":"reserved","module_id":"prefrontal-core"},"kind":"worker","ref":"fake-agent","scope_epoch":7,"owner_authorized":true})).unwrap(),
             project_root: PathBuf::from("/work/project"), session: "fake-session".into(), task_id: Some("bash-fake".into()), argv: vec!["ssh".into(), "alice@example.test".into()], workdir: "/work/project".into(), purpose: "Inspect the fake deployment".into(),
+            approval_waits: None,
         }
     }
     fn fixture() -> Fixture {
@@ -2154,6 +2186,38 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].as_object().unwrap().len(), 2);
         assert_eq!(f.sources.helper.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn git_lookup_is_not_an_approval_wait_until_a_card_is_filed() {
+        let mut f = fixture();
+        let waits = aft_net::local_secret::approval_wait::ApprovalWaits::default();
+        f.broker.context.approval_waits = Some(waits.clone());
+
+        f.sources.configured.store(false, Ordering::SeqCst);
+        assert!(f.broker.git(git()).await.unwrap().is_none());
+        assert!(!waits.has_open_card(now_ms()));
+        assert!(f.cards.requests.lock().unwrap().is_empty());
+
+        f.sources.configured.store(true, Ordering::SeqCst);
+        *f.cards.mode.lock().unwrap() = "filing-hold".into();
+        let mut call = Box::pin(f.broker.git(git()));
+        tokio::select! {
+            _ = f.cards.entered.notified() => {},
+            _ = &mut call => panic!("the filing reply is still held"),
+        }
+        assert!(!waits.has_open_card(now_ms()));
+
+        *f.cards.mode.lock().unwrap() = "hold".into();
+        f.cards.release.notify_one();
+        tokio::select! {
+            _ = f.cards.reading.notified() => {},
+            _ = &mut call => panic!("the card answer is still held"),
+        }
+        assert!(waits.has_open_card(now_ms()));
+        f.cards.release.notify_one();
+        assert!(call.await.unwrap().is_some());
+        assert!(!waits.has_open_card(now_ms()));
     }
 
     async fn revoked_while_open(program: Program, epoch: bool) {

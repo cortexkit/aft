@@ -120,6 +120,11 @@ pub(super) fn append_ending_notices(
     envelope: Option<&ListEnvelope>,
 ) {
     let trailer = envelope.map(aft_compress::bash_list_surface::envelope_trailer);
+    if let Some(note) =
+        timeout_approval_note(&metadata.status, metadata.timeout_waiting_on_local_approval)
+    {
+        crate::local_secret::refusal::append_ending_line(output_preview, note, trailer.as_deref());
+    }
     if let Some(refusal) = &metadata.sudo_refusal {
         refusal.append_notice(output_preview, trailer.as_deref());
     }
@@ -132,6 +137,11 @@ pub(super) fn append_ending_notices(
     );
     secret_custody::append_lines(output_preview, &metadata.approval_lines, envelope);
     secret_custody::append_lines(output_preview, &metadata.saved_key_lines, envelope);
+}
+
+pub(super) fn timeout_approval_note(status: &BgTaskStatus, waiting: bool) -> Option<&'static str> {
+    (waiting && *status == BgTaskStatus::TimedOut)
+        .then_some("It was still waiting for the person's answer to the card.")
 }
 
 impl BgCompletion {

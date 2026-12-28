@@ -1,0 +1,1 @@
+- Command results now say when a timeout happened while an SSH or Git approval card was still open.

@@ -69,6 +69,8 @@ pub struct Context {
     pub session: String,
     /// The task that the approval is for; `None` when the task starts later.
     pub task_id: Option<String>,
+    /// Observes only cards that filed successfully for this running task.
+    pub approval_waits: Option<super::approval_wait::ApprovalWaits>,
     pub argv: Vec<String>,
     pub workdir: String,
     pub purpose: String,

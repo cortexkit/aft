@@ -106,10 +106,12 @@ pub(crate) fn prepare_local(
         return Ok(None);
     }
     // Git's and ssh's approval cards name this task in AFT's log.
-    GIT_CONTEXT.with(|slot| {
-        if let Some((context, _)) = slot.borrow_mut().as_mut() {
-            context.task_id = Some(task.paths.task_id.clone());
-        }
+    let approval_waits = GIT_CONTEXT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let (context, _) = slot.as_mut()?;
+        context.task_id = Some(task.paths.task_id.clone());
+        context.approval_waits = Some(Default::default());
+        context.approval_waits.clone()
     });
     let installation = resolve_remote_https(plan, env, workdir);
     let (git, remote_https) =
@@ -190,6 +192,7 @@ pub(crate) fn prepare_local(
     let runtime = Arc::new(Mutex::new(Runtime {
         ssh: None,
         ended_ssh_lines: Vec::new(),
+        approval_waits,
         proxy,
         schannel_git,
         bundle: bundle.clone(),
@@ -451,6 +454,7 @@ impl Runtime {
         Arc::new(Mutex::new(Self {
             ssh: None,
             ended_ssh_lines: Vec::new(),
+            approval_waits: None,
             proxy,
             schannel_git: false,
             bundle,
@@ -483,6 +487,12 @@ impl Runtime {
 
     pub(crate) fn saved_key_lines(&self) -> Vec<String> {
         self.proxy.saved_key_lines()
+    }
+
+    pub(crate) fn has_open_approval_card(&self) -> bool {
+        self.approval_waits.as_ref().is_some_and(|waits| {
+            waits.has_open_card(crate::secret::vault::now_ms().min(i64::MAX as u64) as i64)
+        })
     }
 
     #[cfg(all(unix, any(test, feature = "test-support")))]
@@ -750,6 +760,7 @@ pub fn authorize(
         runtime: Arc::new(Mutex::new(Runtime {
             ssh: None,
             ended_ssh_lines: Vec::new(),
+            approval_waits: None,
             proxy,
             schannel_git: false,
             bundle,
@@ -970,6 +981,7 @@ pub(crate) mod test_support {
             schannel_git: false,
             ssh: None,
             ended_ssh_lines: Vec::new(),
+            approval_waits: None,
         }))
     }
 
@@ -1215,6 +1227,7 @@ mod local_launch_tests {
             schannel_git: false,
             ssh: None,
             ended_ssh_lines: Vec::new(),
+            approval_waits: None,
         }));
         let own = runtime.lock().unwrap().proxy.proxy_url().to_string();
         // First the proxy from the computer's settings, then the one from variables.

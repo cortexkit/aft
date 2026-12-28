@@ -112,6 +112,7 @@ impl SudoPlan {
             project_root: self.project_root.clone(),
             session: self.session.clone(),
             task_id: None,
+            approval_waits: None,
             argv: self.argv.clone(),
             workdir: self.workdir.clone(),
             purpose: self.purpose.clone(),

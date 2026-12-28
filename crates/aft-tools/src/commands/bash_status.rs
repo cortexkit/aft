@@ -562,6 +562,13 @@ pub(crate) fn append_ending_notices(
         .bash_output_list_envelope
         .as_ref()
         .map(crate::list_surfaces::bash::envelope_trailer);
+    if let Some(note) = snapshot.timeout_approval_note() {
+        crate::local_secret::refusal::append_ending_line(
+            &mut snapshot.output_preview,
+            note,
+            trailer.as_deref(),
+        );
+    }
     if let Some(refusal) = &snapshot.sudo_refusal {
         refusal.append_notice(&mut snapshot.output_preview, trailer.as_deref());
     }

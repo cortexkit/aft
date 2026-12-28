@@ -146,6 +146,7 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         finished_at: metadata.finished_at,
         exit_code: metadata.exit_code,
         timeout_cleanup: metadata.timeout_cleanup,
+        timeout_waiting_on_local_approval: metadata.timeout_waiting_on_local_approval,
         exit_marker_unavailable: metadata.exit_marker_unavailable,
         child_pid: metadata.child_pid,
         workdir: metadata.workdir.display().to_string(),

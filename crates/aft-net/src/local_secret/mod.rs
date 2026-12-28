@@ -1,5 +1,6 @@
 //! Local secret policy and wire codecs, independent of launch and daemon state.
 
+pub mod approval_wait;
 pub mod authorization;
 pub mod caller;
 pub mod card_log;

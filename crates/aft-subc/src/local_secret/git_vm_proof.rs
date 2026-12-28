@@ -538,6 +538,7 @@ async fn real_git_https_clone_and_push_proof() {
         project_root: root_path.to_owned(),
         session: "git-vm-proof".into(),
         task_id: None,
+        approval_waits: None,
         argv: Vec::new(),
         workdir: root_path.display().to_string(),
         purpose: String::new(),
