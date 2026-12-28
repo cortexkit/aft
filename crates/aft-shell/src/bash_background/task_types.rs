@@ -183,6 +183,18 @@ impl BgTask {
             terminal_at.get_or_insert_with(Instant::now);
         }
         // Before anybody learns of the end and changes the files again.
+        self.finish_settings_watch(metadata);
+        self.terminal_published.store(true, Ordering::Release);
+        self.remote_control.signal();
+    }
+
+    pub(super) fn finish_settings_watch(&self, metadata: &mut PersistedTask) {
+        // A worker's command can write a project settings file that AFT rolls
+        // back. Compare the settings only once, after that rollback settles.
+        #[cfg(target_os = "linux")]
+        if metadata.control_rollback.is_some() {
+            return;
+        }
         if self
             .settings_watch
             .as_ref()
@@ -191,8 +203,6 @@ impl BgTask {
             metadata.settings_protection_notice = true;
             self.terminal_persist_dirty.store(true, Ordering::SeqCst);
         }
-        self.terminal_published.store(true, Ordering::Release);
-        self.remote_control.signal();
     }
 }
 
