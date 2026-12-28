@@ -1,1 +1,1 @@
-- PowerShell commands on macOS and Linux keep their output when they exit or encounter a terminating error.
+- PowerShell on macOS and Linux: a command that ends in an error keeps the output it had until then, as on Windows.

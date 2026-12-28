@@ -155,15 +155,15 @@ pub(super) fn spawn_pty_for_command(
         // A host grant bound the canonical shell as well as its prefixed script.
         // The gate and the direct PTY path must execute that same spelling.
         let shell_path = spawn_plan.host_shell_path().unwrap_or(shell_path);
-        let command_text = if let Some(prepared) = spawn_plan.prepared_task() {
-            prepared.command_text()?
+        let _ = shell_kind;
+        let mut args = if let Some(prepared) = spawn_plan.prepared_task() {
+            vec![
+                OsString::from("-c"),
+                OsString::from(prepared.command_text()?),
+            ]
         } else {
-            user_command
+            vec![OsString::from("-c"), OsString::from(user_command)]
         };
-        let mut args = vec![
-            OsString::from("-c"),
-            OsString::from(super::process::shell_command_text(shell_kind, command_text)),
-        ];
         let secret_ready = spawn_plan
             .prepared_task()
             .and_then(|task| task.secret_runtime())

@@ -346,6 +346,9 @@ pub(crate) fn payload_wrapper_args(
     args
 }
 
+/// What a shell without a terminal gets as its command. A PowerShell command in
+/// a terminal stays as written: the payload reads its output through a pipeline,
+/// so a program that needs a terminal wouldn't find one.
 #[cfg(unix)]
 pub(crate) fn shell_command_text(shell: super::BashShell, command: &str) -> String {
     if shell.is_powershell() {
