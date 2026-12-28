@@ -1,1 +1,0 @@
-- Moving a chat between OpenCode 2, Model Runner, Claude Code and Antigravity no longer loses its undo history in 1 of 64 moves.

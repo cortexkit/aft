@@ -1,1 +1,0 @@
-- Shortened output from failed commands keeps the script’s failed checks and their reasons, even when the script also runs a test suite.

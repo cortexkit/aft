@@ -1,1 +1,0 @@
-- When a Fonso that works in its own folder moves to another chat program, AFT no longer refuses the step that takes its undo history along.
