@@ -168,6 +168,24 @@ impl DispatchPathMetrics {
         }
     }
 
+    /// A call that waits for an earlier command of its step is late on purpose.
+    /// Its warning time starts when the wait ends. `bash` and `bash_watch` keep
+    /// their own deadlines, which count from the request.
+    pub fn tool_waits_for_step(&self, route: RouteChannel, corr: u64, waits: bool) {
+        if let Ok(mut tools) = self.unanswered_tools.lock() {
+            if let Some(tool) = tools
+                .get_mut(&(route, corr))
+                .filter(|tool| !matches!(tool.name.as_str(), "bash" | "bash_watch"))
+            {
+                tool.deadline = if waits {
+                    None
+                } else {
+                    Instant::now().checked_add(UNANSWERED_TOOL_DEADLINE)
+                };
+            }
+        }
+    }
+
     pub fn set_bash_watch_unanswered_wait(&self, route: RouteChannel, corr: u64, wait_ms: u64) {
         if let Ok(mut tools) = self.unanswered_tools.lock() {
             if let Some(tool) = tools
