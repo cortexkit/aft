@@ -1150,11 +1150,13 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 continue;
                             }
                         }
+                        // Record the received key before admission can wait, so a
+                        // tool.yield on the same route can find the waiting call.
+                        ledger_edge.note_received(&decoded, &routes);
                         // A codemode program's tool call runs with its owner route's
                         // access (the head agent's, or a worker run's own worker's):
                         // every step below sees the owner-derived identity.
                         let codemode_routes;
-                        ledger_edge.note_received(&decoded, &routes);
                         if let Some(run) = routes.get(&route) {
                             run_scopes.note_call(run, &decoded);
                         }
