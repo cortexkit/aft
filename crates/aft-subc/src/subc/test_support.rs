@@ -254,6 +254,7 @@ pub(super) fn pattern_match_frame(session_id: &str) -> PushFrame {
         context: "haystack needle".to_string(),
         once: true,
         reason: "pattern_match",
+        display_command: None,
     })
 }
 

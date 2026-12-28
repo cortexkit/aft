@@ -84,6 +84,8 @@ pub struct BashCompletedFrame {
     pub status: BgTaskStatus,
     pub exit_code: Option<i64>,
     pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_command: Option<String>,
     /// Tail of stdout+stderr (≤300 bytes), already decoded as lossy UTF-8.
     /// Empty string when no output was captured. Used by plugins to inline
     /// short results in the system-reminder so agents don't need a follow-up
@@ -143,6 +145,8 @@ pub struct BashLongRunningFrame {
     pub task_id: String,
     pub session_id: String,
     pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_command: Option<String>,
     pub elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_timing: Option<BashRemoteTiming>,
@@ -180,6 +184,8 @@ pub struct BashPatternMatchFrame {
     pub context: String,
     pub once: bool,
     pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch: Option<crate::task_watch_lines::LineBatch>,
 }
@@ -439,6 +445,7 @@ impl BashCompletedFrame {
             status,
             exit_code,
             command: command.into(),
+            display_command: None,
             output_preview: output_preview.into(),
             bash_output_list_envelope: None,
             output_truncated,
@@ -471,6 +478,7 @@ impl BashLongRunningFrame {
             session_id: session_id.into(),
             command: command.into(),
             elapsed_ms,
+            display_command: None,
             remote_timing: None,
             waiting_for_server: false,
         }
@@ -500,6 +508,7 @@ impl BashPatternMatchFrame {
             context: context.into(),
             once,
             reason: "pattern_match",
+            display_command: None,
         }
     }
 
@@ -522,6 +531,7 @@ impl BashPatternMatchFrame {
             context: context.into(),
             once: true,
             reason: "task_exit",
+            display_command: None,
         }
     }
 
@@ -547,6 +557,7 @@ impl BashPatternMatchFrame {
             context: context.into(),
             once: true,
             reason: "task_exit",
+            display_command: None,
         }
     }
 }

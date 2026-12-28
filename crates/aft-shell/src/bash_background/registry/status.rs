@@ -37,6 +37,57 @@ pub(super) fn display_text(
     Some(crate::log_redact::redact_command(&text).into_owned())
 }
 
+pub(super) fn notice_display_command(
+    metadata: &PersistedTask,
+    task: Option<&BgTask>,
+) -> Option<String> {
+    // Standalone OpenCode may not tag its tasks. Explicitly identified other
+    // hosts and runner or awaited deliveries never use this title field.
+    if metadata.harness.as_deref().is_some_and(|h| h != "opencode")
+        || metadata
+            .launching_raw_harness
+            .as_deref()
+            .is_some_and(|h| h != "opencode")
+        || metadata
+            .launching_identity
+            .as_ref()
+            .is_some_and(|identity| identity.harness != "opencode")
+        || metadata.runner_notice_policy.is_some()
+        || metadata.suppresses_legacy_completion()
+    {
+        return None;
+    }
+    let secrets = task
+        .map(|task| task.completion_secrets.try_lock())
+        .transpose()
+        .ok()?;
+    let redacted = display_text(
+        metadata,
+        secrets.as_deref().and_then(Option::as_ref),
+        &metadata.command,
+    )?;
+    // Cutting the input before masking could hide the rest of a secret from the redactor.
+    let line = redacted
+        .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+        .next()?;
+    let end = line
+        .char_indices()
+        .nth(60)
+        .map_or(line.len(), |(end, _)| end);
+    let label = &line[..end];
+    (!label.trim().is_empty()).then(|| label.to_owned())
+}
+
+pub(super) fn completion_display_command(
+    metadata: &PersistedTask,
+    task: Option<&BgTask>,
+) -> Option<String> {
+    if !metadata.notify_on_completion || metadata.completion_delivered {
+        return None;
+    }
+    notice_display_command(metadata, task)
+}
+
 impl BgTask {
     pub(super) fn cached_display_text(
         &self,

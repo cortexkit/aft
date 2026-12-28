@@ -649,11 +649,19 @@ impl BgTaskRegistry {
         task: &Arc<BgTask>,
         preview_bytes: usize,
     ) -> BgTaskSnapshot {
+        self.snapshot_with_terminal_cache_using(task, || task.snapshot(preview_bytes))
+    }
+
+    pub(super) fn snapshot_with_terminal_cache_using(
+        &self,
+        task: &Arc<BgTask>,
+        snapshot: impl FnOnce() -> BgTaskSnapshot,
+    ) -> BgTaskSnapshot {
         #[cfg(target_os = "linux")]
         self.settle_project_controls(task);
         #[cfg(any(test, feature = "test-support"))]
         self.inner.snapshots_built.fetch_add(1, Ordering::Relaxed);
-        let mut snapshot = task.snapshot(preview_bytes);
+        let mut snapshot = snapshot();
         self.maybe_compress_snapshot(task, &mut snapshot);
         if snapshot.info.status.is_terminal() {
             snapshot.changed_files = self.changed_files_report(&task.task_id);

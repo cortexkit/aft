@@ -293,7 +293,16 @@ test("OC2 subc idle completion drains after a payload-free nudge and acks only a
     await runtime.pool.getBridge(root).send("status", { session_id: "s" });
     await tick();
     module.events.length = 0;
-    module.pending.set(module.key(root, "s"), { bg_completions: [completion()] });
+    module.pending.set(module.key(root, "s"), {
+      bg_completions: [
+        {
+          ...completion("failed-job"),
+          display_command: "bun test",
+          status: "failed",
+          exit_code: 1,
+        },
+      ],
+    });
     let admit!: () => void;
     module.admissionGate = new Promise((resolve) => {
       admit = resolve;
@@ -306,6 +315,10 @@ test("OC2 subc idle completion drains after a payload-free nudge and acks only a
     module.nudge("s");
     await tick();
     expect(runtime.synthetic).toHaveLength(1);
+    expect(runtime.synthetic[0]).toMatchObject({
+      description: "Failed (exit 1): bun test",
+      metadata: { jobID: "failed-job", state: "error" },
+    });
     expect(module.events.indexOf("nudge:s")).toBeLessThan(
       module.events.indexOf("bash_drain_completions:s"),
     );
@@ -332,6 +345,7 @@ test("OC2 subc pattern match wakes once and is acknowledged", async () => {
     await tick();
     expect(runtime.synthetic).toHaveLength(1);
     expect(runtime.synthetic[0]?.text).toContain("ready");
+    expect(runtime.synthetic[0]?.description).toBe("Output matched: watched");
     expect(runtime.synthetic[0]?.metadata?.kind).toBe("bash_pattern_match");
     module.pending.set(module.key(root, "s"), { bg_completions: [completion("watched")] });
     module.nudge("s");
@@ -540,6 +554,7 @@ test("OC2 subc locally converted async-watch exit wakes and acks once", async ()
     expect(runtime.synthetic).toHaveLength(1);
     expect(runtime.synthetic[0]?.sessionID).toBe("s");
     expect(runtime.synthetic[0]?.text).toContain("task watched exited:");
+    expect(runtime.synthetic[0]?.description).toBe("Background bash completed");
     expect(runtime.synthetic[0]?.metadata).toMatchObject({
       kind: "bash_pattern_match",
       task_ids: ["watched"],

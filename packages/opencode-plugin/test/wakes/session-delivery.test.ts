@@ -119,6 +119,7 @@ describe("V2 session delivery", () => {
       status: "completed",
       exit_code: 0,
       command: "sleep 1",
+      display_command: "sleep 1",
       output_preview: "done",
     };
 
@@ -148,7 +149,7 @@ describe("V2 session delivery", () => {
     expect(host.synthetic).toHaveLength(1);
     expect(host.synthetic[0]).toMatchObject({
       sessionID: "session-v2",
-      description: "Background bash completed",
+      description: "Finished: sleep 1",
       delivery: "steer",
       metadata: {
         source: "aft",
@@ -201,7 +202,8 @@ describe("V2 session delivery", () => {
         session_id: "session-v2",
         task_id: "bash-1",
         command: "sleep 60",
-        elapsed_ms: 45_000,
+        display_command: "sleep 60",
+        elapsed_ms: 600_000,
       },
       { getCwd: () => "/work/project" } as never,
     );
@@ -211,6 +213,7 @@ describe("V2 session delivery", () => {
     expect(host.synthetic).toHaveLength(1);
     expect(host.synthetic[0]).toMatchObject({
       sessionID: "session-v2",
+      description: "Still running after 10m: sleep 60",
       resume: false,
       metadata: { source: "aft", kind: "bash_long_running", task_id: "bash-1" },
     });
