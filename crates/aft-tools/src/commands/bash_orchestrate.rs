@@ -1449,6 +1449,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
                 snapshot.app_launch_blocked,
                 snapshot.missed_login.as_ref(),
                 snapshot.saved_key_write_refused,
+                snapshot.macos_exec_refusal,
                 None,
             );
             push_line(&mut output, &task_line);
@@ -1468,6 +1469,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
                 snapshot.app_launch_blocked,
                 snapshot.missed_login.as_ref(),
                 snapshot.saved_key_write_refused,
+                snapshot.macos_exec_refusal,
                 None,
             );
             push_line(&mut output, &task_line);
@@ -1997,6 +1999,7 @@ mod tests {
             app_launch_blocked: false,
             missed_login: None,
             saved_key_write_refused: false,
+            macos_exec_refusal: None,
             changed_files: None,
             exit_marker_unavailable: None,
             info: BgTaskInfo {

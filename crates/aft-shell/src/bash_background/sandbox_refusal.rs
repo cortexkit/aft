@@ -6,7 +6,7 @@
 //! precedence over a note about the login path.
 
 use super::app_launch_block;
-use super::buffer::BgBuffer;
+use super::buffer::{BgBuffer, StreamKind};
 use super::closed_login::{self, MissedLogin};
 use super::persistence::PersistedTask;
 use super::saved_key_write;
@@ -27,12 +27,100 @@ pub(crate) struct Enforced {
     pub(crate) makes_connections: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+enum MacosProgram {
+    Ps,
+    Top,
+}
+
+impl MacosProgram {
+    fn from_path(path: &str) -> Option<Self> {
+        match path {
+            "/bin/ps" => Some(Self::Ps),
+            "/usr/bin/top" => Some(Self::Top),
+            _ => None,
+        }
+    }
+
+    fn path(self) -> &'static str {
+        match self {
+            Self::Ps => "/bin/ps",
+            Self::Top => "/usr/bin/top",
+        }
+    }
+}
+
+/// A macOS shell could not start a system executable in the sandbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct MacosExecRefusal {
+    program: MacosProgram,
+    can_ask: bool,
+}
+
+impl MacosExecRefusal {
+    fn find(buffer: &BgBuffer, can_ask: bool) -> Option<Self> {
+        // A terminal screen mixes stdout and stderr. It cannot establish that
+        // this was a shell diagnostic rather than ordinary output.
+        buffer.stderr_path()?;
+        let stderr = buffer.read_stream_bounded(StreamKind::Stderr, SEARCHED_BYTES);
+        // A cut could turn part of a longer message into an apparent match.
+        if stderr.truncated {
+            return None;
+        }
+        let program = stderr.text.lines().find_map(denied_macos_program)?;
+        Some(Self { program, can_ask })
+    }
+
+    fn notice(self) -> String {
+        let mut line = format!("The sandbox can't start {} on macOS.", self.program.path());
+        if self.can_ask {
+            line.push_str(" Ask to run this command outside the sandbox.");
+        }
+        line
+    }
+}
+
+fn denied_macos_program(line: &str) -> Option<MacosProgram> {
+    let bourne_error = |error: &str| {
+        error
+            .strip_suffix(": Operation not permitted")
+            .and_then(MacosProgram::from_path)
+    };
+    if let Some(program) = bourne_error(line) {
+        return Some(program);
+    }
+
+    let (shell, rest) = line.split_once(':')?;
+    let shell = if shell.starts_with('/') {
+        shell.rsplit('/').next()?
+    } else {
+        shell
+    };
+    let (line_number, error) = match shell {
+        "bash" | "sh" => match rest.strip_prefix(" line ") {
+            Some(numbered) => numbered.split_once(": ")?,
+            None => return bourne_error(rest.strip_prefix(' ')?),
+        },
+        "zsh" => rest.split_once(": ")?,
+        _ => return None,
+    };
+    if line_number.is_empty() || !line_number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if shell == "zsh" {
+        MacosProgram::from_path(error.strip_prefix("operation not permitted: ")?)
+    } else {
+        bourne_error(error)
+    }
+}
+
 /// What the sandbox kept from a command that has just ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Found {
     pub(super) app_launch: bool,
     pub(super) login: Option<MissedLogin>,
     pub(super) saved_key_write: bool,
+    pub(super) macos_exec_refusal: Option<MacosExecRefusal>,
 }
 
 impl Found {
@@ -51,9 +139,11 @@ impl Found {
             .is_some_and(|closed| closed.places.is_some());
         let saved_key_write = metadata.sandbox_confines_saved_keys;
         let failed = exit_code.is_some_and(|code| code != 0);
+        let macos_exec =
+            cfg!(target_os = "macos") && metadata.sandbox_native && metadata.app_launch_denied;
         if exit_code.is_none()
             || metadata.remote.is_some()
-            || !(paths || failed && (app_launch || login || saved_key_write))
+            || !(paths || failed && (app_launch || login || saved_key_write || macos_exec))
         {
             return Self::default();
         }
@@ -80,6 +170,15 @@ impl Found {
                 .flatten()
                 .or_else(|| closed_login::find_place(metadata, &lines, enforced, failed)),
             saved_key_write: failed && saved_key_write && saved_key_write::shown(&lines),
+            macos_exec_refusal: (failed && macos_exec)
+                .then(|| {
+                    let can_ask = metadata
+                        .closed_logins
+                        .as_ref()
+                        .is_some_and(|closed| closed.can_ask);
+                    MacosExecRefusal::find(buffer, can_ask)
+                })
+                .flatten(),
         }
     }
 
@@ -87,6 +186,7 @@ impl Found {
         metadata.app_launch_blocked = self.app_launch;
         metadata.missed_login.clone_from(&self.login);
         metadata.saved_key_write_refused = self.saved_key_write;
+        metadata.macos_exec_refusal = self.macos_exec_refusal;
     }
 }
 
@@ -103,6 +203,7 @@ pub fn append_notices(
     app_launch_blocked: bool,
     missed_login: Option<&MissedLogin>,
     saved_key_write_refused: bool,
+    macos_exec_refusal: Option<MacosExecRefusal>,
     trailer: Option<&str>,
 ) {
     use crate::local_secret::refusal::append_ending_line;
@@ -115,6 +216,9 @@ pub fn append_notices(
     if saved_key_write_refused {
         append_ending_line(output, saved_key_write::NOTICE, trailer);
     }
+    if let Some(refusal) = macos_exec_refusal {
+        append_ending_line(output, &refusal.notice(), trailer);
+    }
 }
 
 /// The output's lines as a terminal shows them.
@@ -123,4 +227,36 @@ pub(super) fn lines(output: &str) -> Vec<String> {
         .lines()
         .map(|line| line.trim_end().to_owned())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_exec_refusal_matches_only_the_system_executable_diagnostics() {
+        for (error, expected) in [
+            ("/bin/ps: Operation not permitted", Some(MacosProgram::Ps)),
+            (
+                "sh: /bin/ps: Operation not permitted",
+                Some(MacosProgram::Ps),
+            ),
+            (
+                "/bin/bash: line 12: /usr/bin/top: Operation not permitted",
+                Some(MacosProgram::Top),
+            ),
+            (
+                "zsh:1: operation not permitted: /bin/ps",
+                Some(MacosProgram::Ps),
+            ),
+            ("touch: /bin/ps: Operation not permitted", None),
+            ("/bin/ls: Operation not permitted", None),
+            ("/tmp/bin/ps: Operation not permitted", None),
+            ("/bin/ps: Permission denied", None),
+            ("bash: line x: /bin/ps: Operation not permitted", None),
+            ("/bin/ps: Operation not permitted (while reading)", None),
+        ] {
+            assert_eq!(denied_macos_program(error), expected, "{error}");
+        }
+    }
 }

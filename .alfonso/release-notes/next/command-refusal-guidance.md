@@ -1,0 +1,2 @@
+- On macOS, when the shell sandbox can't start `ps` or `top`, AFT names the blocked executable and only suggests asking to run outside the sandbox when that option is available.
+- When a build server can't set up the workspace, AFT keeps the runner's reason without telling the agent to retry the same job.

@@ -570,6 +570,7 @@ pub(crate) fn append_ending_notices(
         snapshot.app_launch_blocked,
         snapshot.missed_login.as_ref(),
         snapshot.saved_key_write_refused,
+        snapshot.macos_exec_refusal,
         trailer.as_deref(),
     );
 }
