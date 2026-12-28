@@ -1,0 +1,8 @@
+{
+  "sandbox": {
+    "programs": {
+      "docker": "inside",
+      "project-tool": "ask"
+    }
+  }
+}

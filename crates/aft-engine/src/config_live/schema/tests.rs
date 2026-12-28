@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use subc_config::{Layer, LayerValue, RefusalCode, Schema, ValidationContext};
 
 fn validated() -> Schema {
@@ -505,7 +505,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    assert_eq!(counts, [15, 77, 33]);
+    assert_eq!(counts, [15, 78, 33]);
 
     for (path, expected) in [
         ("indexes", "simple"),
@@ -1124,6 +1124,52 @@ fn sandbox_escape_declaration_is_advanced_live_and_user_only() {
         for layer in [Layer::Workspace, Layer::Project] {
             assert!(schema.validate_layer(layer, &value, &context).is_err());
         }
+    }
+}
+
+#[test]
+fn sandbox_programs_declaration_is_live_user_only_and_guarded() {
+    let schema = validated();
+    let sandbox = &schema.normalized()["properties"]["sandbox"]["properties"];
+    let programs = &sandbox["programs"];
+    assert_eq!(programs["x-ck-kind"], "json");
+    assert_eq!(programs["x-ck-apply"], "live");
+    assert_eq!(programs["x-ck-layers"], json!(["user"]));
+    // Without an opt-out, a change to this JSON setting requires presence.
+    assert!(programs.get("x-ck-guards").is_none());
+
+    let context = ValidationContext::default();
+    let value =
+        json!({"sandbox": {"programs": {"acme-tool_2.0+build": "ask", "docker": "inside"}}});
+    assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+    for layer in [Layer::Workspace, Layer::Project] {
+        assert!(schema.validate_layer(layer, &value, &context).is_err());
+    }
+    assert!(schema
+        .validate_layer(
+            Layer::User,
+            &json!({"harnesses": {"opencode": value}}),
+            &context,
+        )
+        .is_err());
+
+    for programs in [
+        json!({"docker": "allow"}),
+        json!({"sudo": "inside"}),
+        json!({"bin/custom": "ask"}),
+        json!({"tool\n": "ask"}),
+        json!({("a".repeat(65)): "ask"}),
+        json!((0..201)
+            .map(|i| (format!("prog-{i}"), "ask"))
+            .collect::<BTreeMap<_, _>>()),
+    ] {
+        let value = json!({"sandbox": {"programs": programs}});
+        assert!(
+            schema
+                .validate_layer(Layer::User, &value, &context)
+                .is_err(),
+            "{value}"
+        );
     }
 }
 

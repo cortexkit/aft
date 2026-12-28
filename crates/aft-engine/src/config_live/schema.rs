@@ -89,6 +89,8 @@ pub fn settings_declaration() -> Value {
         idle.insert("type".into(), json!("integer"));
     }
     annotate_cache_dir(&mut schema["properties"]["storage"]["properties"]["cache_dir"]);
+    // Validate the name and count constraints on the whole map, not as individual settings.
+    schema["properties"]["sandbox"]["properties"]["programs"]["x-ck-kind"] = json!("json");
     // AFT reports invalid names individually, so the daemon passes the map through intact.
     schema["properties"]["dev"] = json!({
         "type": "object",

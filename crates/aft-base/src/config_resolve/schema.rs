@@ -101,6 +101,7 @@ pub fn editor_schema() -> Value {
     let escape = &mut sandbox["properties"]["escape"];
     escape["title"] = json!("Sandbox escape");
     escape["default"] = json!(crate::config::SandboxEscape::default());
+    sandbox["properties"]["programs"]["title"] = json!("Programs that ask before they start");
     let route = &mut sandbox["properties"]["worker_escape_route"];
     route["title"] = json!("Worker requests to run outside the sandbox");
     route["default"] = json!(crate::config::SandboxWorkerEscapeRoute::default());
@@ -119,7 +120,7 @@ pub fn editor_schema() -> Value {
         .retain(|key, _| {
             !matches!(
                 key.as_str(),
-                "escape" | "close_cortexkit_data" | "worker_escape_route"
+                "escape" | "programs" | "close_cortexkit_data" | "worker_escape_route"
             )
         });
     fields.get_mut("harnesses").expect("harness schema")["additionalProperties"] = json!({
