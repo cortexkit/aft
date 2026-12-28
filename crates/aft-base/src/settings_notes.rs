@@ -54,7 +54,15 @@ pub struct Note {
 /// answer or the end of a command may wait for it.
 pub trait Reporter: Send + Sync {
     fn report(&self, note: Note);
+
+    /// Whether the service can attribute this call and has announced that
+    /// Settings protection is on. This must not wait for a daemon reply.
+    fn protection_on(&self) -> bool {
+        false
+    }
 }
+
+pub const PROTECTION_NOTICE: &str = "Settings protection is on. If this change needs approval, it takes effect only after the person approves it. The card usually appears within about half a minute.";
 
 /// The caller of a note, as the service names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,16 +147,25 @@ impl Call {
             _ => changes.push(change),
         }
     }
+
+    fn report_changes(&self, for_result: bool) -> bool {
+        let changes = std::mem::take(&mut *lock(&self.changes));
+        let changed = |change: &Change| change.before != change.after;
+        let protection_on = for_result
+            && changes
+                .iter()
+                .any(|change| changed(change) && change.path.to_str().is_some())
+            && self.reporter.protection_on();
+        for change in changes.into_iter().filter(changed) {
+            self.reporter.report(change.note(By::Tool, None));
+        }
+        protection_on
+    }
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
-        let changes = std::mem::take(&mut *lock(&self.changes));
-        for change in changes {
-            if change.before != change.after {
-                self.reporter.report(change.note(By::Tool, None));
-            }
-        }
+        self.report_changes(false);
     }
 }
 
@@ -159,6 +176,12 @@ thread_local! {
 
 fn current() -> Option<Arc<Call>> {
     CURRENT.with_borrow(Clone::clone)
+}
+
+/// Report the net file changes after the tool and its finalizer have finished.
+/// A tool may have made real changes even when some steps failed.
+pub fn finish_tool() -> bool {
+    current().is_some_and(|call| call.report_changes(true))
 }
 
 /// Write down what this thread does to settings files, until it is dropped.

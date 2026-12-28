@@ -3869,7 +3869,7 @@ impl BgTaskRegistry {
             persist_terminal_artifacts(&task.paths, &mut state.metadata);
             state.metadata.pipeline_status_unavailable =
                 Some("command refused before start; no pipeline segments ran".into());
-            task.mark_terminal_now();
+            task.mark_terminal_now(&mut state.metadata);
             let _ = self.persist_task_locked(task, &state.metadata, &mut db);
             task.kill_settled.notify_all();
         }
@@ -4078,7 +4078,7 @@ impl BgTaskRegistry {
                     .or_else(|| remote.terminal.as_ref().map(|record| record.job_id))
             });
             if !record_cancel_owed {
-                task.mark_terminal_now();
+                task.mark_terminal_now(&mut state.metadata);
             }
             if self
                 .persist_task_locked(task, &state.metadata, &mut db)
@@ -4088,7 +4088,7 @@ impl BgTaskRegistry {
                 remove_owed_cancel_marker(&task.paths);
             }
             if record_cancel_owed {
-                task.mark_terminal_now();
+                task.mark_terminal_now(&mut state.metadata);
             }
             task.publish_runon_launch_state(&state);
             task.kill_settled.notify_all();

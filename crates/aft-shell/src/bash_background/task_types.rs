@@ -166,7 +166,7 @@ impl BgTask {
         false
     }
 
-    pub(super) fn mark_terminal_now(&self) {
+    pub(super) fn mark_terminal_now(&self, metadata: &mut PersistedTask) {
         self.revoke_local_secret_listeners();
         #[cfg(windows)]
         if let Some(job) = self
@@ -183,8 +183,13 @@ impl BgTask {
             terminal_at.get_or_insert_with(Instant::now);
         }
         // Before anybody learns of the end and changes the files again.
-        if let Some(watch) = &self.settings_watch {
-            watch.ended();
+        if self
+            .settings_watch
+            .as_ref()
+            .is_some_and(|watch| watch.ended())
+        {
+            metadata.settings_protection_notice = true;
+            self.terminal_persist_dirty.store(true, Ordering::SeqCst);
         }
         self.terminal_published.store(true, Ordering::Release);
         self.remote_control.signal();

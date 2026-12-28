@@ -3,14 +3,19 @@
 
 use super::*;
 use aft_base::settings_notes::{By, Note, Recording, Reporter};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
-struct Notes(Mutex<Vec<Note>>);
+struct Notes(Mutex<Vec<Note>>, AtomicBool);
 
 impl Reporter for Notes {
     fn report(&self, note: Note) {
         self.0.lock().unwrap().push(note);
+    }
+
+    fn protection_on(&self) -> bool {
+        self.1.load(Ordering::Acquire)
     }
 }
 
@@ -72,7 +77,7 @@ impl Fixture {
         response.data["task_id"].as_str().unwrap().to_owned()
     }
 
-    fn wait(&self, task: &str) {
+    fn wait(&self, task: &str) -> crate::bash_background::registry::BgTaskSnapshot {
         let until = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             let status = self
@@ -87,7 +92,7 @@ impl Fixture {
                 )
                 .unwrap();
             if status.info.status.is_terminal() {
-                return;
+                return status;
             }
             assert!(std::time::Instant::now() < until, "{status:?}");
             std::thread::sleep(Duration::from_millis(10));
@@ -115,6 +120,85 @@ impl Fixture {
 }
 
 const PYTHON: &str = "python3 -c \"open('SETTINGS/aft.jsonc', 'w').write('python')\"";
+
+#[test]
+fn settings_watch_reports_protection_in_shell_results_but_not_raw_output() {
+    let f = Fixture::new();
+    f.notes.1.store(true, Ordering::Release);
+    let project_settings = f.project.join(".cortexkit");
+    std::fs::create_dir(&project_settings).unwrap();
+    let personal = f.settings.join("aft.jsonc");
+    let project = project_settings.join("aft.jsonc");
+    let command = format!(
+        "echo marker; echo one > '{}'; echo two > '{}'",
+        personal.display(),
+        project.display(),
+    );
+    let line = aft_base::settings_notes::PROTECTION_NOTICE;
+
+    let task = f.start(&command, json!({}));
+    let snapshot = f.wait(&task);
+    let reply =
+        crate::commands::bash_orchestrate::foreground_result_response("finish", snapshot.clone());
+    let text = reply.data["output"].as_str().unwrap();
+    assert_eq!(text.lines().filter(|s| *s == line).count(), 1, "{text}");
+    assert!(text.contains("marker"));
+    assert_eq!(f.take().len(), 2);
+
+    for params in [
+        json!({"task_id": task}),
+        json!({"task_id": task, "output_offset": 0}),
+    ] {
+        let req = serde_json::from_value(json!({
+            "id": "settings-status",
+            "command": "bash_status",
+            "session_id": "sandbox-spawn-test",
+            "params": params,
+        }))
+        .unwrap();
+        let status = crate::commands::bash_status::handle(&req, &f.ctx);
+        assert!(status.success, "{status:?}");
+        let text = crate::subc_format::format_response("bash_status", &status, false);
+        assert_eq!(text.lines().filter(|s| *s == line).count(), 1, "{text}");
+        if params["output_offset"] == 0 {
+            assert_eq!(
+                status.data["output_page_text"].as_str().unwrap().trim_end(),
+                "marker"
+            );
+        }
+    }
+    let raw = std::fs::read_to_string(snapshot.output_path.unwrap()).unwrap();
+    assert_eq!(raw.trim_end(), "marker");
+
+    let task = f.start(&command, json!({"background": true}));
+    assert!(!f.wait(&task).settings_protection_notice, "no new changes");
+    assert!(f.take().is_empty());
+
+    f.reset();
+    let task = f.start(&command, json!({"background": true}));
+    assert!(f.wait(&task).settings_protection_notice);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(done) = f
+            .ctx
+            .bash_background()
+            .pending_completions_for_session("sandbox-spawn-test")
+            .into_iter()
+            .find(|done| done.task_id == task)
+        {
+            assert_eq!(
+                done.output_preview.lines().filter(|s| *s == line).count(),
+                1
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "background completion was not queued"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 #[test]
 fn settings_watch_gives_one_note_for_a_command_that_names_the_file_and_changes_it() {

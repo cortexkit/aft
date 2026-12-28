@@ -175,6 +175,7 @@ impl BgTask {
             app_launch_blocked: metadata.app_launch_blocked,
             missed_login: metadata.missed_login.clone(),
             saved_key_write_refused: metadata.saved_key_write_refused,
+            settings_protection_notice: metadata.settings_protection_notice,
             changed_files: None,
             info: BgTaskInfo {
                 task_id: self.task_id.clone(),

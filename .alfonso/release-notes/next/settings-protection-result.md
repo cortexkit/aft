@@ -1,0 +1,1 @@
+- AFT now explains the Settings approval delay in results from file edits and commands that change CortexKit settings while protection is known to be on.

@@ -132,6 +132,13 @@ pub(super) fn append_ending_notices(
     );
     secret_custody::append_lines(output_preview, &metadata.approval_lines, envelope);
     secret_custody::append_lines(output_preview, &metadata.saved_key_lines, envelope);
+    if metadata.settings_protection_notice {
+        crate::local_secret::refusal::append_ending_line(
+            output_preview,
+            aft_base::settings_notes::PROTECTION_NOTICE,
+            trailer.as_deref(),
+        );
+    }
 }
 
 impl BgCompletion {

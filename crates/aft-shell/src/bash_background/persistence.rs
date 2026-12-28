@@ -478,6 +478,9 @@ pub struct PersistedTask {
     /// The command with a saved key failed and reported a refused write.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub saved_key_write_refused: bool,
+    /// Settings files changed while the service was known to protect them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settings_protection_notice: bool,
     /// AFT's lines about saved keys that the command's requests named and didn't
     /// get. The proxy that counted them stops with the command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -869,6 +872,7 @@ impl PersistedTask {
             missed_login: None,
             sandbox_confines_saved_keys: false,
             saved_key_write_refused: false,
+            settings_protection_notice: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
             sandbox_temp_dir: None,
@@ -1093,6 +1097,7 @@ impl From<BashTaskRow> for PersistedTask {
             missed_login: None,
             sandbox_confines_saved_keys: false,
             saved_key_write_refused: false,
+            settings_protection_notice: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
             sandbox_temp_dir: None,
