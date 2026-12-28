@@ -496,9 +496,7 @@ impl Session {
                             &user,
                             rejected,
                         ) {
-                            log::warn!(
-                                "could not commit local history from the refused settings: {error}"
-                            );
+                            tracing::warn!(error = %error, "could not commit local history from the refused settings");
                         }
                     }
                     return Err(reason.as_str());
@@ -522,7 +520,7 @@ impl Session {
                 pending,
             );
             Ok(history.map_err(|error| {
-                log::warn!("could not commit local history on settings refresh: {error}");
+                tracing::warn!(error = %error, "could not commit local history on settings refresh");
                 startup::Waiting::ApplyFailed.as_str()
             }))
         })

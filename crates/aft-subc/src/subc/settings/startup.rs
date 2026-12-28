@@ -407,7 +407,7 @@ pub(super) async fn drive_first_view(
                         doc: candidate.effective.to_string(),
                     }, provenance);
                     if let Err(error) = crate::config_live::commit_rejected_daemon_history(&apply_ctx, &user, user.user_snapshot_with_provenance()) {
-                        log::warn!("could not commit local history from the refused settings at startup: {error}");
+                        tracing::warn!(error = %error, "could not commit local history from the refused settings at startup");
                     }
                 }
                 result
@@ -457,7 +457,7 @@ pub(super) async fn drive_first_view(
             let result = match history {
                 Ok(Ok(())) => Ok(()),
                 result => {
-                    log::warn!("could not initialize local history: {result:?}");
+                    tracing::warn!(result = ?result, "could not initialize local history");
                     Err(Waiting::ApplyFailed.as_str())
                 }
             };

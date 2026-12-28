@@ -115,7 +115,7 @@ pub fn finish_configure(ctx: &AppContext, success: bool) {
         if let Some(Err(error)) = finish_history_commit(ctx, &runtime, || {
             ctx.while_config_current(&config, || runtime.commit(observation, true))
         }) {
-            crate::slog_warn!("could not commit local history at bind: {error}");
+            tracing::warn!(error = %error, "could not commit local history at bind");
         }
         ctx.history_for(config.harness.as_ref(), false);
         let snapshot_id = sources.prepared_bind_snapshot_id.unwrap_or(0);
@@ -195,7 +195,7 @@ pub fn reload_file_history(ctx: &AppContext, user_path: Option<PathBuf>) {
         TierRead::Error(_) => None,
     };
     if let Err(error) = commit_history(ctx, source) {
-        crate::slog_warn!("could not commit local history from the user file: {error}");
+        tracing::warn!(error = %error, "could not commit local history from the user file");
     }
 }
 
@@ -271,7 +271,7 @@ pub fn observe_rejected_history_bind(
         Some(history_runtime::Observation::prepared(user).rejected()),
         false,
     ) {
-        crate::slog_warn!("could not commit local history for a refused bind: {error}");
+        tracing::warn!(error = %error, "could not commit local history for a refused bind");
     }
     if !was_off && runtime.is_off() {
         release_actor_history_caches(app, &runtime, None);
@@ -288,7 +288,7 @@ pub fn observe_rejected_standalone_history(ctx: &AppContext, sources: &ConfigSou
         history_runtime::Observation::standalone(&sources.user, false)
             .map(history_runtime::Observation::rejected),
     ) {
-        crate::slog_warn!("could not commit local history for a refused bind: {error}");
+        tracing::warn!(error = %error, "could not commit local history for a refused bind");
     }
 }
 
@@ -303,7 +303,7 @@ fn commit_rejected_history(
             runtime.commit(source.map(history_runtime::Observation::rejected), false)
         })
     }) {
-        crate::slog_warn!("could not commit local history for a rejected reload: {error}");
+        tracing::warn!(error = %error, "could not commit local history for a rejected reload");
     }
 }
 

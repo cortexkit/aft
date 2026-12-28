@@ -321,7 +321,8 @@ mod tests {
                 let mut policy = backup.policy();
                 match reason {
                     BackupSkippedReason::TempPath => {}
-                    BackupSkippedReason::Disabled => policy.enabled = false,
+                    // A size limit of zero skips every backup, but Local history stays on.
+                    BackupSkippedReason::Disabled => policy.max_file_size = Some(0),
                     BackupSkippedReason::TooLarge => policy.max_file_size = Some(3),
                 }
                 backup.set_policy(policy);

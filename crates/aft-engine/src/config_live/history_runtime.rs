@@ -248,7 +248,7 @@ impl StorageHistory {
                         .then_some(setting)
                 });
                 if let Err(ref error) = result {
-                    crate::slog_warn!("could not retry local history settings: {error}");
+                    tracing::warn!(error = %error, "could not retry local history settings");
                 }
                 policy.retry = self.boundary.needs_read_retry().then_some(setting);
                 policy.failed = result.is_err();
@@ -277,8 +277,8 @@ impl AppContext {
             self.backup()
                 .lock()
                 .use_history_boundary(runtime.boundary.clone());
-            self.checkpoint()
-                .lock()
+            // A bind must not wait for a checkpoint command that holds its store.
+            self.checkpoint_namespace_request()
                 .use_history_boundary(runtime.boundary.clone());
             *state.write() = Some(runtime.clone());
         }

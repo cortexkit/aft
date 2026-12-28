@@ -165,6 +165,7 @@ mod incident_tests {
             let storage = project.path().join("storage");
             std::fs::create_dir(&storage).unwrap();
             let ctx = Arc::new(context(project.path()));
+            ctx.update_config(|config| config.backup.enabled = Some(true));
             {
                 let mut backup = ctx.backup().lock();
                 backup.set_storage_dir_for_harness(storage.clone(), Harness::Opencode);

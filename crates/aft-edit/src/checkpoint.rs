@@ -470,7 +470,6 @@ fn checkpoint_mode(_metadata: &fs::Metadata) -> Option<u32> {
 #[derive(Debug)]
 pub struct CheckpointStore {
     portable_registry: Option<Arc<dyn crate::agent_data::ProjectRegistry>>,
-    boundary: Option<Arc<crate::backup::boundary::HistoryBoundary>>,
     /// session -> name -> checkpoint, derived from the durable disk tree.
     checkpoints: HashMap<String, HashMap<String, Checkpoint>>,
     hydrated_checkpoints: Mutex<HashMap<PathBuf, CachedCheckpoint>>,
@@ -499,26 +498,36 @@ pub struct CheckpointStore {
 /// `CHECKPOINT_LOCK_TIMEOUT` for the cross-process checkpoint file lock.
 /// Configure therefore only records the request here (a short in-memory
 /// critical section), and the store applies it at the start of its next
-/// operation, before it reads or writes any checkpoint.
+/// operation, before it reads or writes any checkpoint. The Local history
+/// switch of the storage root is handed over here for the same reason.
 #[derive(Debug, Clone, Default)]
-pub struct CheckpointNamespaceRequest(Arc<Mutex<Option<(PathBuf, String)>>>);
+pub struct CheckpointNamespaceRequest(Arc<Mutex<Selected>>);
+
+#[derive(Debug, Default)]
+struct Selected {
+    namespace: Option<(PathBuf, String)>,
+    boundary: Option<Arc<crate::backup::boundary::HistoryBoundary>>,
+}
 
 impl CheckpointNamespaceRequest {
-    /// Ask the store to use `<dir>/<harness>/checkpoints`. A later request
-    /// replaces an earlier one that has not been applied yet.
-    pub fn request(&self, dir: PathBuf, harness: crate::harness::Harness) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((dir, harness.storage_segment()));
-    }
-
-    fn take(&self) -> Option<(PathBuf, String)> {
+    fn selected(&self) -> std::sync::MutexGuard<'_, Selected> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+    }
+
+    pub fn use_history_boundary(&self, boundary: Arc<crate::backup::boundary::HistoryBoundary>) {
+        self.selected().boundary = Some(boundary);
+    }
+
+    /// Ask the store to use `<dir>/<harness>/checkpoints`. A later request
+    /// replaces an earlier one that has not been applied yet.
+    pub fn request(&self, dir: PathBuf, harness: crate::harness::Harness) {
+        self.selected().namespace = Some((dir, harness.storage_segment()));
+    }
+
+    fn take(&self) -> Option<(PathBuf, String)> {
+        self.selected().namespace.take()
     }
 }
 
@@ -837,7 +846,6 @@ impl CheckpointStore {
     fn with_lock_path(lock_path: PathBuf, lock_timeout: Duration) -> Self {
         CheckpointStore {
             portable_registry: None,
-            boundary: None,
             checkpoints: HashMap::new(),
             hydrated_checkpoints: Mutex::new(HashMap::new()),
             lock_path,
@@ -857,7 +865,7 @@ impl CheckpointStore {
         &mut self,
         boundary: Arc<crate::backup::boundary::HistoryBoundary>,
     ) {
-        self.boundary = Some(boundary);
+        self.namespace_request.use_history_boundary(boundary);
     }
 
     pub fn release_history_cache(&mut self) {
@@ -873,10 +881,14 @@ impl CheckpointStore {
     pub fn history_admission(&self) -> crate::backup::boundary::HistoryAdmission {
         use crate::backup::boundary::{admission_or, HistoryAdmission};
         admission_or(|| {
-            self.boundary.as_ref().map_or_else(
-                || HistoryAdmission::legacy(true),
-                |boundary| boundary.admit(true),
-            )
+            self.namespace_request
+                .selected()
+                .boundary
+                .as_ref()
+                .map_or_else(
+                    || HistoryAdmission::legacy(true),
+                    |boundary| boundary.admit(true),
+                )
         })
     }
 
@@ -1745,7 +1757,7 @@ impl CheckpointStore {
     #[doc(hidden)]
     pub fn status_count_source(&self, session: &str) -> Option<StatusCountSource> {
         self.history_admission().require_named().ok()?;
-        if self.namespace_request.0.lock().ok()?.is_some()
+        if self.namespace_request.0.lock().ok()?.namespace.is_some()
             || self.pending_unbound_migration.is_some()
             || crate::backup::request_harness_segment()
                 .is_some_and(|harness| self.storage_harness.as_ref() != Some(&harness))

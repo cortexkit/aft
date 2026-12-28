@@ -170,6 +170,12 @@ impl AppContext {
         std::thread::spawn(move || ctx.backup.lock().release_session_memory(&session))
     }
 
+    pub(crate) fn checkpoint_namespace_request(
+        &self,
+    ) -> &crate::checkpoint::CheckpointNamespaceRequest {
+        &self.checkpoint_namespace_request
+    }
+
     /// Select the checkpoint namespace without I/O or a store lock. Moving
     /// pre-configure checkpoints stays with the store's next operation.
     pub fn request_checkpoint_namespace(
