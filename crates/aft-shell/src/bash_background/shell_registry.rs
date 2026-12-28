@@ -541,13 +541,15 @@ impl ShellReader {
             let range = (from - start) as usize..(to - start) as usize;
             if let Some(live) = &self.live {
                 let task = live.task(task_id)?;
-                let digest = task
-                    .lock_state()
-                    .ok()?
-                    .metadata
-                    .completion_ticket_digest
-                    .clone();
+                let (digest, restart_safe) = {
+                    let state = task.lock_state().ok()?;
+                    (
+                        state.metadata.completion_ticket_digest.clone(),
+                        state.metadata.has_safe_completion_redaction_after_restart(),
+                    )
+                };
                 let values = task.completion_secrets.lock().ok()?;
+                let empty = crate::log_redact::SecretValues::default();
                 BgTaskRegistry::shell_mask_window_with_values(
                     &bytes,
                     range,
@@ -555,7 +557,7 @@ impl ShellReader {
                     end == length,
                     no_format_context,
                     (quotes && start > 0, private_key && start > 0),
-                    values.as_ref()?,
+                    values.as_ref().or_else(|| restart_safe.then_some(&empty))?,
                     digest.as_deref(),
                 )
             } else {

@@ -1,5 +1,6 @@
 //! Background task registry and shared task state.
 
+mod agent_output;
 mod artifact_access;
 mod child_exit;
 mod compact_tasks;
@@ -2571,6 +2572,7 @@ mod tests {
         lifecycle_running_fixture, KillTasksOnDrop,
     };
     use super::*;
+
     use crate::bash_background::output::FINAL_OUTPUT_CAP_BYTES;
     use crate::bash_background::persistence::{
         create_task_layout, read_task, task_paths, write_task, write_task_at,

@@ -43,7 +43,7 @@ mod tests {
             *state.buffer_mut() = BgBuffer::registered(&task.paths(), BgMode::Pty);
             write_task(&task.paths().json, &state.metadata()).unwrap();
         }
-        fs::write(&task.paths().pty, vec![b'x'; 3 * 64 * 1024]).unwrap();
+        fs::write(&task.paths().pty, "terminal row\r\n".repeat(16 * 1024)).unwrap();
         let request = serde_json::from_value(serde_json::json!({"id": "pty-page", "command": "bash_status", "session_id": "session", "params": {"task_id": id, "output_offset": 0, "output_mode": "raw"}})).unwrap();
         reset_full_artifact_read_calls();
         let response = crate::commands::bash_status::handle(&request, &ctx);
@@ -56,6 +56,51 @@ mod tests {
             full_artifact_read_calls(),
             0,
             "paged status also replayed the whole PTY artifact"
+        );
+    }
+
+    #[test]
+    fn agent_output_foreground_reply_and_kill_mask_but_saved_file_tools_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::AppContext::from_app(
+            crate::test_app(),
+            crate::config::Config {
+                project_root: Some(dir.path().into()),
+                storage_dir: Some(dir.path().into()),
+                ..Default::default()
+            },
+        );
+        let key = format!("ghp_{}", "X".repeat(48));
+        let registry = ctx.bash_background();
+        let (id, task) =
+            insert_terminal_piped_task(registry, &dir, "cmd", &format!("{key}\n"), "", false);
+        let snapshot = crate::commands::bash_orchestrate::poll_bash_status(
+            &ctx,
+            &id,
+            "session",
+            None,
+            dir.path(),
+            8192,
+        )
+        .unwrap();
+        let reply =
+            crate::commands::bash_orchestrate::foreground_result_response("foreground", snapshot);
+        assert!(reply.data.to_string().contains("<REDACTED_SECRET>"));
+        assert!(!reply.data.to_string().contains(&key));
+        let killed = registry.kill(&id, "session").unwrap();
+        assert!(killed.output_preview.contains("<REDACTED_SECRET>"));
+        let path = &task.paths().stdout;
+        let read = serde_json::from_value(serde_json::json!({"id":"output-read", "command":"read", "session_id":"session", "file":path})).unwrap();
+        let read = crate::commands::read::handle_read(&read, &ctx);
+        assert!(
+            read.success && read.data.to_string().contains(&key),
+            "{read:?}"
+        );
+        let grep = serde_json::from_value(serde_json::json!({"id":"output-grep", "command":"grep", "session_id":"session", "path":path, "pattern":key})).unwrap();
+        let grep = crate::commands::grep::handle_grep(&grep, &ctx);
+        assert!(
+            grep.success && grep.data.to_string().contains(&key),
+            "{grep:?}"
         );
     }
 

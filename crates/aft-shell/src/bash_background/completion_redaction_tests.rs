@@ -2,7 +2,7 @@ use super::*;
 use crate::log_redact::SECRET_PLACEHOLDER;
 
 #[test]
-fn bash_background_recovered_owner_watch_keeps_legacy_output_without_unmasking_notices() {
+fn bash_background_recovered_reply_masks_output_without_unmasking_notices() {
     use crate::bash_background::persistence::{create_task_layout, write_task_at, PersistedTask};
 
     const TASK: &str = "bash-0123456789abcdef";
@@ -11,7 +11,7 @@ fn bash_background_recovered_owner_watch_keeps_legacy_output_without_unmasking_n
     for (command, has_placeholders, has_env_secrets, keeps_output) in [
         ("echo output", Some(false), None, true),
         ("echo output", None, None, true),
-        ("echo output", Some(false), Some(true), false),
+        ("echo output", Some(false), Some(true), true),
         ("echo '{{ck-secret:test}}'", None, None, false),
     ] {
         let storage = tempfile::tempdir().unwrap();
@@ -36,8 +36,7 @@ fn bash_background_recovered_owner_watch_keeps_legacy_output_without_unmasking_n
         let registry = BgTaskRegistry::default();
         registry.replay_session(storage.path(), SESSION).unwrap();
         let task = registry.task_for_session(TASK, SESSION).unwrap();
-        let mut watch = registry.observed_status(TASK, SESSION, 4096).unwrap();
-        registry.apply_terminal_watch_preview(SESSION, &mut watch);
+        let watch = registry.observed_status(TASK, SESSION, 4096).unwrap();
         assert_eq!(
             watch.output_preview.contains(OUTPUT.trim_end()),
             keeps_output,
@@ -348,10 +347,11 @@ fn cargo_notice_with_unmapped_ending(ending: &str) -> String {
     let recovery = cache.recovery.as_ref().unwrap();
     assert!(recovery.byte_truncated);
     assert_eq!(recovery.disk_truncated_prefix_bytes, 0);
-    assert!(registry
-        .terminal_preview_for_reply(&metadata, &cache, Some(&task.paths))
-        .0
-        .starts_with(completion_preview::TRUNCATED_PREVIEW_WITHHELD));
+    let (reply, _) = registry.terminal_preview_for_reply(&metadata, &cache, Some(&task.paths));
+    assert!(reply.contains(RAW_ENDING_VERDICT), "{reply}");
+    assert!(reply.contains(RAW_ENDING_STDERR), "{reply}");
+    assert!(!reply.contains(RAW_ENDING_TICKET), "{reply}");
+    assert!(!reply.contains(completion_preview::TRUNCATED_PREVIEW_WITHHELD));
 
     let (notice, truncated, _) =
         registry.completion_preview_for_notice(&metadata, &cache, Some(&task.paths));
@@ -564,7 +564,7 @@ fn bash_background_completion_digest_redacts_embedded_ticket_windows_only() {
 }
 
 #[test]
-fn bash_background_completion_redacts_credentials_not_status_or_artifacts() {
+fn bash_background_completion_and_status_mask_credentials_not_artifacts() {
     let fixture = tempfile::tempdir().unwrap();
     let registry = BgTaskRegistry::default();
     let token = format!("ghp_{}", "a".repeat(36));
@@ -587,7 +587,7 @@ fn bash_background_completion_redacts_credentials_not_status_or_artifacts() {
             .status(&task.task_id, "session", None, None, 8192)
             .unwrap()
             .output_preview,
-        format!("{token}\n")
+        format!("{SECRET_PLACEHOLDER}\n")
     );
     assert_eq!(
         std::fs::read_to_string(&task.paths.stdout).unwrap(),
@@ -718,7 +718,7 @@ async fn bash_background_completion_masks_per_call_env_values() {
     let status = registry
         .status(&id, "env-redaction", None, None, 8192)
         .unwrap();
-    assert_eq!(status.output_preview.trim(), value);
+    assert_eq!(status.output_preview.trim(), SECRET_PLACEHOLDER);
     assert_eq!(
         std::fs::read_to_string(&task.paths.stdout).unwrap().trim(),
         value

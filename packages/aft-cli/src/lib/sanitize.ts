@@ -138,7 +138,10 @@ function redactAssignments(content: string, commandContext: boolean): string {
  * username passes on top.
  */
 export function redactSecrets(content: string): string {
-  let sanitized = content;
+  let sanitized = content.replace(
+    /\b([a-z][a-z0-9+.-]*:\/\/)[^@\s/?#"'<>|\\]+@/gi,
+    `$1${URL_CREDENTIAL_PLACEHOLDER}@`,
+  );
 
   sanitized = sanitized.replace(
     /\b((?:Proxy-)?Authorization[^\S\r\n]*:[^\S\r\n]*(?:Bearer|Basic)[^\S\r\n]+)[A-Za-z0-9._~+/-]+=*/gi,
@@ -167,10 +170,6 @@ export function redactSecrets(content: string): string {
         : match,
   );
   sanitized = redactAssignments(sanitized, false);
-  sanitized = sanitized.replace(
-    /\b([a-z][a-z0-9+.-]*:\/\/)[^@\s/?#]+@/gi,
-    `$1${URL_CREDENTIAL_PLACEHOLDER}@`,
-  );
   sanitized = sanitized.replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "<EMAIL>");
 
   // Session and request IDs often look like tokens. Only the shell command

@@ -1,0 +1,1 @@
+- Command output sent to agents now masks credentials, including foreground replies, status, watches and structured results. Saved output files are unchanged.

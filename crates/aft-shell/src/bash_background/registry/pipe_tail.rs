@@ -1,3 +1,4 @@
+use super::agent_output::agent_secret_values;
 use super::completion_preview::{
     UnavailablePreview, TRUNCATED_PREVIEW_WITHHELD, WATCH_PREVIEW_SOURCE_BYTES,
 };
@@ -19,16 +20,23 @@ impl BgTaskRegistry {
         observed_paths: Option<&TaskPaths>,
         capture_is_live: bool,
     ) -> Result<(String, u64), &'static str> {
-        self.pipe_tail(task_id, session_id, observed_paths, capture_is_live)
-            .map_err(|error| error.reason)
+        self.pipe_tail(
+            task_id,
+            session_id,
+            observed_paths,
+            capture_is_live,
+            RUNNING_OUTPUT_PREVIEW_BYTES,
+        )
+        .map_err(|error| error.reason)
     }
 
-    fn pipe_tail(
+    pub(super) fn pipe_tail(
         &self,
         task_id: &str,
         session_id: &str,
         observed_paths: Option<&TaskPaths>,
         capture_is_live: bool,
+        preview_bytes: usize,
     ) -> Result<(String, u64), UnavailablePreview> {
         let unavailable = || UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD);
         let task = self.task_for_session(task_id, session_id);
@@ -49,18 +57,15 @@ impl BgTaskRegistry {
         let (stdout_budget, stderr_budget) = buffer::split_stream_budget(
             stdout_len,
             stderr_len,
-            RUNNING_OUTPUT_PREVIEW_BYTES - separator,
+            preview_bytes.saturating_sub(separator),
         );
         let stdout = TailWindow::read(stdout, stdout_len, stdout_cut, stdout_budget)?;
         let stderr = TailWindow::read(stderr, stderr_len, stderr_cut, stderr_budget)?;
 
         // Capture reads above hold neither the task state nor its secrets.
-        let (safe_after_restart, digest) = if let Some(task) = &task {
+        let metadata = if let Some(task) = &task {
             let state = task.lock_state().map_err(|_| unavailable())?;
-            (
-                state.metadata.has_safe_completion_redaction_after_restart(),
-                state.metadata.completion_ticket_digest.clone(),
-            )
+            state.metadata.clone()
         } else {
             let resolved =
                 resolve_task_layout(&paths.session_dir, task_id).map_err(|_| unavailable())?;
@@ -71,22 +76,12 @@ impl BgTaskRegistry {
             {
                 return Err(unavailable());
             }
-            (
-                metadata.has_safe_completion_redaction_after_restart(),
-                metadata.completion_ticket_digest,
-            )
+            metadata
         };
-        let live_values = task
-            .as_ref()
-            .and_then(|task| task.completion_secrets.lock().ok());
-        let empty_values = SecretValues::default();
-        let values = live_values
-            .as_deref()
-            .and_then(Option::as_ref)
-            .or_else(|| safe_after_restart.then_some(&empty_values))
-            .ok_or_else(UnavailablePreview::restart)?;
-        let (stdout, stdout_omitted) = stdout.render(values, digest.as_deref(), capture_is_live)?;
-        let (stderr, stderr_omitted) = stderr.render(values, digest.as_deref(), capture_is_live)?;
+        let values = agent_secret_values(&metadata, task.as_deref())?;
+        let digest = metadata.completion_ticket_digest.as_deref();
+        let (stdout, stdout_omitted) = stdout.render(&values, digest, capture_is_live)?;
+        let (stderr, stderr_omitted) = stderr.render(&values, digest, capture_is_live)?;
         Ok((
             buffer::combine_streams(&stdout, &stderr),
             stdout_omitted.saturating_add(stderr_omitted),
@@ -139,7 +134,19 @@ impl TailWindow {
         if end == 0 {
             return Ok((String::new(), 0));
         }
-        let start = tail_start(&self.bytes[..end], self.budget, self.source_start == 0);
+        let whole_start = if self.source_start == 0 {
+            0
+        } else {
+            self.bytes[..end]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(end, |index| index + 1)
+        };
+        if whole_start == end {
+            return Ok((String::new(), self.source_start.saturating_add(end as u64)));
+        }
+        let start =
+            tail_start(&self.bytes[..end], self.budget, self.source_start == 0).max(whole_start);
         let (text, _) = BgTaskRegistry::mask_bounded_preview(
             &self.bytes,
             start..end,
