@@ -436,7 +436,11 @@ fn agent_history_needs_no_copy_unless_another_agent_or_other_history_is_involved
                 drop(AgentHistory::enter(root, &db, &route, Access::Write).unwrap());
             }
         }
-        let done = f.copy(&f.root);
+        // The folder that an agent gets for itself isn't in a registered project.
+        let own_folder = f.root.with_file_name("own-folder");
+        fs::create_dir(&own_folder).unwrap();
+        *f.registry.project.write().unwrap() = Fixture::reply(&own_folder, json!([]));
+        let done = f.copy(&own_folder);
         if moves {
             assert!(done.unwrap().already_done, "{source:?} -> {target:?}");
         } else {
@@ -520,8 +524,18 @@ fn keyless_copy_exports_keyed_siblings_but_drops_other_keyless_roots() {
 }
 
 #[test]
+fn copy_from_an_unregistered_folder_succeeds_when_there_is_nothing_to_copy() {
+    let f = Fixture::new();
+    let folder = f.root.parent().unwrap();
+    assert_eq!(f.copy(folder).unwrap(), Done::default());
+    assert!(f.copy(folder).unwrap().already_done);
+    assert!(!f.stores.storage_root.join("runner").exists());
+}
+
+#[test]
 fn copy_refuses_an_outside_folder_and_unusable_root_records() {
     let f = Fixture::new();
+    f.seed(&f.root.join("edit.txt"));
     f.assert_refused_without_writes(f.root.parent().unwrap());
 
     for (field, value) in [
