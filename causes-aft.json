@@ -475,6 +475,11 @@
   ],
   "phrases": [
     {
+      "code": "local_secret_allow_hour",
+      "as": "button",
+      "about": "Answer allowing use of a local credential for one hour."
+    },
+    {
       "code": "local_secret_allow_hours",
       "as": "button",
       "about": "Answer allowing use of a local credential for the stated number of hours.",

@@ -125,7 +125,7 @@ async fn consent_scope_write_folder_admits_subfolders_and_refuses_sibling_and_sy
         request["pattern"],
         json!(folder_pattern(&f.head_root))
     );
-    assert_eq!(request["reason"], "Covers reading and changing everything in this folder, except places that are always closed, such as saved logins.");
+    assert_eq!(request["reason"], "Covers reading and changing everything in this folder and the folders in it. Places that are always closed, such as saved logins, stay closed.");
     assert_eq!(request["head_policy"], "allow");
     f.fake.answer(
         request["call_key"].as_str().unwrap(),
@@ -1018,7 +1018,7 @@ async fn consent_scope_write_cards_keep_the_original_capability() {
          "Covers reading and changing this file only.",
          f.head_root.join("shared.txt").to_string_lossy().into_owned()),
         (GrantKind::Subtree, f.head_root.clone(),
-         "Covers reading and changing everything in this folder, except places that are always closed, such as saved logins.",
+         "Covers reading and changing everything in this folder and the folders in it. Places that are always closed, such as saved logins, stay closed.",
          folder_pattern(&f.head_root)),
     ] {
         let grant = AccessGrant { path: path.clone(), kind, operation: AccessOperation::Write };
