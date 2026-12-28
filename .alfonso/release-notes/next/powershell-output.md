@@ -1,0 +1,1 @@
+- PowerShell on macOS and Linux: a command that ends in an error keeps the output it had until then, as on Windows.

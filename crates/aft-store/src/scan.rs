@@ -26,7 +26,7 @@ use crate::ids::{ContentKey, Digest128};
 use crate::language::LanguageName;
 use crate::member_file;
 pub use crate::member_file::CheckOpened;
-use crate::stat::observe;
+use crate::stat::{observe, observe_with_metadata};
 
 /// What a scan admits and how much of a file it indexes.
 #[derive(Clone, Debug)]
@@ -609,15 +609,15 @@ fn record_file(
     sink: &dyn ContentSink,
     counters: &Counters,
 ) -> Option<PathRecord> {
-    let stat = match observe(path) {
-        Ok(Some(stat)) => stat,
+    let (stat, metadata) = match observe_with_metadata(path) {
+        Ok(Some(observation)) => observation,
         // Replaced by something that is not a file, or gone.
         Ok(None) => return None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(_) => return Some(unreadable(relative, StatEvidence::default(), counters)),
     };
-    let mode = file_mode(path);
-    // Unchanged bytes are reused, but whether a file is read and indexed is
+    // Unchanged bytes are reused, and so is the mode, whose change would show in
+    // the file's change time. But whether a file is read and indexed is
     // this scan's policy: a limit raised or lowered since the earlier scan
     // reclassifies the file, and an unread file may now have to be read.
     let class = policy.class(&relative, stat.size);
@@ -626,11 +626,9 @@ fn record_file(
         && policy.class_of(previous) == class
     {
         counters.reused.fetch_add(1, Ordering::Relaxed);
-        return Some(PathRecord {
-            mode,
-            ..previous.clone()
-        });
+        return Some(previous.clone());
     }
+    let mode = file_mode(&metadata);
     if class == SizeClass::Unread {
         counters.oversize.fetch_add(1, Ordering::Relaxed);
         let content = ContentKey::stand_in(&relative, &evidence_bytes(&stat));
@@ -784,17 +782,16 @@ fn evidence_bytes(stat: &StatEvidence) -> Vec<u8> {
 }
 
 /// Git's mode for a regular file: executable or not.
-fn file_mode(path: &Path) -> u32 {
+fn file_mode(metadata: &std::fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let executable = std::fs::symlink_metadata(path)
-            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0);
+        let executable = metadata.permissions().mode() & 0o111 != 0;
         if executable { 0o100_755 } else { 0o100_644 }
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = metadata;
         0o100_644
     }
 }
@@ -1005,6 +1002,94 @@ mod tests {
         assert_eq!(paths(&state), vec!["src/kept.txt".to_string()]);
         assert_eq!(sink.calls.load(Ordering::Relaxed), 1);
         assert!(state.skipped_directories().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_file_keeps_its_record_and_a_changed_mode_is_seen() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("run.sh");
+        std::fs::write(&file, "echo").unwrap();
+        let again = |previous: Option<&CheckoutState>| {
+            let sink = Collect::default();
+            let state = scan(dir.path(), &ScanPolicy::default(), previous, &sink)
+                .unwrap()
+                .state;
+            (aged(&state), sink.calls.load(Ordering::Relaxed))
+        };
+        let (first, _) = again(None);
+        assert_eq!(first.paths()[0].mode, 0o100_644);
+        let (same, read) = again(Some(&first));
+        assert_eq!((same.paths()[0].mode, read), (0o100_644, 0));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(again(Some(&same)).0.paths()[0].mode, 0o100_755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_files_need_one_metadata_lookup_even_when_reclassified() {
+        use crate::stat::METADATA_CALLS;
+        use std::os::unix::fs::PermissionsExt;
+
+        const FILES: usize = 3_000;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let policy = ScanPolicy::default();
+        let unread = ScanPolicy {
+            max_indexed_len: 0,
+            ..ScanPolicy::default()
+        };
+        let sink = Collect::default();
+        let setup = Counters::default();
+        let mut files = Vec::new();
+        for index in 0..FILES {
+            let name = format!("file-{index}.txt");
+            let path = root.join(&name);
+            std::fs::write(&path, b"unchanged bytes").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o641)).unwrap();
+            let mut record = record_file(
+                (&path, &path),
+                name.as_bytes().to_vec(),
+                None,
+                &policy,
+                &sink,
+                &setup,
+            )
+            .unwrap();
+            let mut stat = record.stat.evidence();
+            stat.observed_ns += RACY_WINDOW_NS;
+            record.stat = stat.into();
+            files.push((path, record));
+        }
+
+        // Call the recorder directly so the counter is on the same thread
+        // and does not include unrelated directory-walk metadata.
+        for (policy, kind) in [(&policy, PathKind::Text), (&unread, PathKind::Oversize)] {
+            METADATA_CALLS.with(|calls| calls.set(0));
+            let counters = Counters::default();
+            for (path, previous) in &files {
+                let record = record_file(
+                    (path, path),
+                    previous.path.as_slice().to_vec(),
+                    Some(previous),
+                    policy,
+                    &sink,
+                    &counters,
+                )
+                .unwrap();
+                assert_eq!((record.kind, record.mode), (kind, 0o100_755));
+            }
+            let counters = counters.finish();
+            assert_eq!(counters.read, 0);
+            assert_eq!(
+                counters.reused,
+                if kind == PathKind::Text { FILES } else { 0 }
+            );
+            let lookups = METADATA_CALLS.with(|calls| calls.get());
+            eprintln!("{kind:?}: {lookups} metadata lookups for {FILES} files");
+            assert_eq!(lookups, FILES);
+        }
     }
 
     #[cfg(unix)]

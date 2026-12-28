@@ -2827,6 +2827,20 @@ pub fn run_watcher_thread<W, E, F>(
     }
 }
 
+struct OverflowSummary {
+    counts: Vec<(RescanReason, u64)>,
+    first: Instant,
+    last: Instant,
+    during_rescan: bool,
+}
+
+impl OverflowSummary {
+    fn deadline(&self) -> Instant {
+        (self.last + WATCHER_OVERFLOW_QUIET_INTERVAL)
+            .min(self.first + WATCHER_OVERFLOW_MAX_INTERVAL)
+    }
+}
+
 struct WatcherFilterThread {
     config: WatcherFilterConfig,
     matcher: SharedGitignore,
@@ -2846,7 +2860,7 @@ struct WatcherFilterThread {
     /// Events the dispatch channel had no room for, oldest first. Changed
     /// paths are merged into one event while they wait; see `hold_event`.
     backlog: VecDeque<WatcherDispatchEvent>,
-    overflow_burst: Option<(RescanReason, u64, Instant, Instant, bool)>,
+    overflow_burst: Option<OverflowSummary>,
     loss_burst: loss_burst::LossBurst,
     #[cfg(test)]
     delay_before_rescan_for_test: Duration,
@@ -2911,10 +2925,11 @@ impl WatcherFilterThread {
 
     fn run_until_stopped(&mut self, raw_rx: RawEventReceiver) {
         loop {
-            if self.overflow_burst.as_ref().is_some_and(|burst| {
-                burst.3.elapsed() >= WATCHER_OVERFLOW_QUIET_INTERVAL
-                    || burst.2.elapsed() >= WATCHER_OVERFLOW_MAX_INTERVAL
-            }) {
+            if self
+                .overflow_burst
+                .as_ref()
+                .is_some_and(|burst| Instant::now() >= burst.deadline())
+            {
                 self.flush_overflow_summary();
             }
             if self.shutdown.load(Ordering::SeqCst) {
@@ -3333,7 +3348,7 @@ impl WatcherFilterThread {
         })
     }
 
-    /// Counts one loss with `note` and adds it to the log line of its burst.
+    /// Counts one loss with `note` and adds it to its cause's log summary.
     /// Returns whether a recovery is running.
     fn count_loss(
         &mut self,
@@ -3346,20 +3361,30 @@ impl WatcherFilterThread {
         self.config.counters.note_reporting_break();
         let during_rescan = note(&self.config.counters, self.overflow_prefixes());
         let now = Instant::now();
-        let burst = self
-            .overflow_burst
-            .get_or_insert((reason, 0, now, now, false));
-        burst.1 += 1;
-        burst.3 = now;
-        burst.4 |= during_rescan;
+        let burst = self.overflow_burst.get_or_insert_with(|| OverflowSummary {
+            counts: Vec::new(),
+            first: now,
+            last: now,
+            during_rescan: false,
+        });
+        if let Some((_, count)) = burst.counts.iter_mut().find(|(cause, _)| *cause == reason) {
+            *count += 1;
+        } else {
+            burst.counts.push((reason, 1));
+        }
+        burst.last = now;
+        burst.during_rescan |= during_rescan;
         during_rescan
     }
 
     fn flush_overflow_summary(&mut self) {
-        let Some((reason, count, first, last, during_rescan)) = self.overflow_burst.take() else {
+        let Some(burst) = self.overflow_burst.take() else {
             return;
         };
-        let window_ms = last.saturating_duration_since(first).as_millis();
+        let window_ms = burst
+            .last
+            .saturating_duration_since(burst.first)
+            .as_millis();
         let prefixes = self.overflow_prefixes();
         let backend = self.config.counters.backend_exclusions();
         let render_paths = |paths: &[PathBuf]| {
@@ -3397,21 +3422,23 @@ impl WatcherFilterThread {
             .queue_depth
             .map(|depth| depth.to_string())
             .unwrap_or_else(|| "unavailable".to_string());
-        let line = format!(
-            "watcher overflow: reason={} root={} exclusions=[{}] candidates_dropped=[{}] matcher_generation={} top_prefixes=[{}] ring_span_ms={} queue_depth={} rescan_in_progress={} count={} window_ms={}",
-            reason.as_str(),
-            self.config.project_root.display(),
-            exclusions,
-            candidates_dropped,
-            backend.matcher_generation,
-            prefixes,
-            span_ms,
-            queue_depth,
-            during_rescan,
-            count,
-            window_ms
-        );
-        emit_watcher_overflow_log(line);
+        for (reason, count) in burst.counts {
+            let line = format!(
+                "watcher overflow: reason={} root={} exclusions=[{}] candidates_dropped=[{}] matcher_generation={} top_prefixes=[{}] ring_span_ms={} queue_depth={} rescan_in_progress={} count={} window_ms={}",
+                reason.as_str(),
+                self.config.project_root.display(),
+                exclusions,
+                candidates_dropped,
+                backend.matcher_generation,
+                prefixes,
+                span_ms,
+                queue_depth,
+                burst.during_rescan,
+                count,
+                window_ms
+            );
+            emit_watcher_overflow_log(line);
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -3494,8 +3521,8 @@ impl WatcherFilterThread {
             .next_root_check
             .saturating_duration_since(Instant::now());
         let mut timeout = self.overflow_burst.as_ref().map_or(root_timeout, |burst| {
-            (burst.3 + WATCHER_OVERFLOW_QUIET_INTERVAL)
-                .min(burst.2 + WATCHER_OVERFLOW_MAX_INTERVAL)
+            burst
+                .deadline()
                 .saturating_duration_since(Instant::now())
                 .min(root_timeout)
         });
@@ -3995,6 +4022,17 @@ pub fn take_watcher_overflow_logs_for_test() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::test_helpers::filter_with_full_dispatch_channel;
+
+    fn take_overflow_logs_for_root(root: &std::path::Path) -> Vec<String> {
+        let label = format!(" root={} exclusions=[", root.display());
+        super::WATCHER_OVERFLOW_LOGS_FOR_TEST
+            .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extract_if(.., |line| line.contains(&label))
+            .collect()
+    }
+
     #[test]
     fn watcher_directory_arrival_uses_file_paths_and_skips_empty_and_ignored_trees() {
         let temp = tempfile::tempdir().unwrap();
@@ -4313,13 +4351,71 @@ mod tests {
         }
         drop(raw_tx);
         filter.run(raw_rx);
-        let lines = take_watcher_overflow_logs_for_test()
-            .into_iter()
-            .filter(|line| line.contains(&format!("root={}", root.display())))
-            .collect::<Vec<_>>();
+        let lines = take_overflow_logs_for_root(&root);
         assert_eq!(lines.len(), 1, "one summary per overflow burst: {lines:?}");
         assert!(lines[0].contains("count=12"), "{}", lines[0]);
         assert!(lines[0].contains("window_ms="), "{}", lines[0]);
+    }
+
+    #[test]
+    fn overflow_burst_logs_each_cause_but_requests_one_rescan() {
+        use super::*;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (tx, rx) = watcher_dispatch_channel();
+        let (raw_tx, raw_rx) = raw_inbox::raw_event_channel_with_capacity(3);
+        let mut filter = WatcherFilterThread::new(
+            WatcherFilterConfig::new(root.clone(), None),
+            Arc::new(RwLock::new(None)),
+            Arc::new(AtomicU64::new(0)),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        for info in [
+            "rescan: user dropped",
+            "rescan: native mailbox full",
+            "rescan: user dropped",
+        ] {
+            raw_tx
+                .send(Ok(notify::Event::new(notify::EventKind::Other)
+                    .set_flag(notify::event::Flag::Rescan)
+                    .set_info(info)))
+                .unwrap();
+        }
+        // This ordinary event is dropped by the full inbox before the filter starts.
+        raw_tx
+            .send(Ok(notify::Event::new(notify::EventKind::Other)))
+            .unwrap();
+        drop(raw_tx);
+        filter.run(raw_rx);
+
+        let rescans = rx
+            .try_iter()
+            .filter(|event| matches!(event, WatcherDispatchEvent::RescanRequired(_)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rescans,
+            [WatcherDispatchEvent::RescanRequired(
+                RescanReason::RawInboxFull
+            )]
+        );
+        let lines = take_overflow_logs_for_root(&root);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        let mut window = None;
+        for (reason, count) in [
+            ("user_dropped", 2),
+            ("native_mailbox_full", 1),
+            ("raw_inbox_full", 1),
+        ] {
+            let line = lines
+                .iter()
+                .find(|line| line.starts_with(&format!("watcher overflow: reason={reason} ")))
+                .expect("each cause has its own overflow line");
+            assert!(line.contains(&format!(" count={count} ")), "{line}");
+            let (_, duration) = line.rsplit_once(" window_ms=").unwrap();
+            assert_eq!(duration, *window.get_or_insert(duration));
+        }
     }
 
     #[test]
@@ -4369,13 +4465,12 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         );
         let now = Instant::now();
-        filter.overflow_burst = Some((
-            RescanReason::UserDropped,
-            12,
-            now - Duration::from_secs(11),
-            now,
-            false,
-        ));
+        filter.overflow_burst = Some(OverflowSummary {
+            counts: vec![(RescanReason::UserDropped, 12)],
+            first: now - Duration::from_secs(11),
+            last: now,
+            during_rescan: false,
+        });
         assert!(
             filter.next_recv_timeout().is_zero(),
             "a continuous flood must not postpone the summary deadline"
@@ -4387,9 +4482,13 @@ mod tests {
             .unwrap();
         drop(raw_tx);
         filter.run_until_stopped(raw_rx);
-        let (_, count, first, _, _) = filter.overflow_burst.unwrap();
-        assert_eq!(count, 1, "the ongoing flood must start a new burst");
-        assert!(first >= now);
+        let burst = filter.overflow_burst.as_ref().unwrap();
+        assert_eq!(
+            burst.counts,
+            [(RescanReason::Unknown, 1)],
+            "the ongoing flood must start a new burst"
+        );
+        assert!(burst.first >= now);
     }
 
     #[test]
@@ -4703,14 +4802,13 @@ mod tests {
             )]),
             "an overflowing backlog must fall back to a rescan"
         );
-        // Overflows are logged as one summary per burst, written when the
-        // burst ends; end it here instead of waiting for the quiet period.
+        // Overflow causes are summarized when the burst ends; end it here
+        // instead of waiting for the quiet period.
         filter.flush_overflow_summary();
-        let root_label = format!("root={}", root.display());
         assert!(
-            take_watcher_overflow_logs_for_test()
+            take_overflow_logs_for_root(&root)
                 .iter()
-                .any(|line| line.contains("reason=buffer_overflow") && line.contains(&root_label)),
+                .any(|line| line.contains("reason=buffer_overflow")),
             "the backlog overflow was not logged"
         );
     }
@@ -7926,11 +8024,10 @@ mod tests {
         drop(raw_tx);
         handle.join().unwrap();
 
-        let lines = take_watcher_overflow_logs_for_test();
+        let lines = take_overflow_logs_for_root(&root);
         let line = lines
-            .iter()
-            .find(|line| line.contains(&format!("root={}", root.display())))
-            .unwrap_or_else(|| panic!("missing overflow line for {}: {lines:?}", root.display()));
+            .first()
+            .unwrap_or_else(|| panic!("missing overflow line for {}", root.display()));
         assert!(line.contains("matcher_generation=7"), "line: {line}");
         assert!(line.contains("target/cache:20"), "line: {line}");
         assert!(line.contains("src/generated:7"), "line: {line}");
@@ -8269,7 +8366,7 @@ mod tests {
             .expect("the filter reports the dropped events");
         assert_eq!(
             first,
-            WatcherDispatchEvent::RescanRequired(RescanReason::UserDropped)
+            WatcherDispatchEvent::RescanRequired(RescanReason::RawInboxFull)
         );
         // It covers the queued events too, and later ones are reported again.
         let later = root.join("later.rs");

@@ -25,6 +25,7 @@ pub fn handle_list_filters(req: &RawRequest, ctx: &AppContext) -> Response {
     let config = ctx.config();
     let storage_dir = config.storage_dir.clone();
     let project_root = config.project_root.clone();
+    let project_has_env = !config.bash.project_env.is_empty();
     drop(config);
 
     let trusted_projects = storage_dir
@@ -45,6 +46,9 @@ pub fn handle_list_filters(req: &RawRequest, ctx: &AppContext) -> Response {
         }
         _ => false,
     };
+    let project_env_trusted = project_root.as_ref().is_some_and(|root| {
+        crate::compress::trust::is_project_env_trusted(storage_dir.as_deref(), root)
+    });
 
     let mut filters = Vec::new();
     for (name, content) in crate::compress::builtin_filters::ALL {
@@ -92,6 +96,9 @@ pub fn handle_list_filters(req: &RawRequest, ctx: &AppContext) -> Response {
             "user_dir": user_dir.map(|path| path.display().to_string()),
             "project_dir": project_dir.map(|path| path.display().to_string()),
             "trusted_projects": trusted_projects,
+            "project_has_env": project_has_env,
+            "project_env_trusted": project_env_trusted,
+            "project_trusted": project_trusted,
         }),
     )
 }

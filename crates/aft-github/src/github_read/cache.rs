@@ -923,6 +923,17 @@ fn complete(
 const MAX_LINE_LENGTH: usize = 2000;
 const MAX_PAGE_BYTES: usize = 50 * 1024;
 
+pub(super) fn render_cut_line(line: &str) -> String {
+    let safe_end = line.floor_char_boundary(MAX_LINE_LENGTH);
+    let safe_end = aft_base::text_boundary::preserve_token_boundaries(
+        line.as_bytes(),
+        0..safe_end,
+        MAX_LINE_LENGTH,
+    )
+    .end;
+    format!("{}... (truncated)\n", &line[..safe_end])
+}
+
 /// Apply selection to the completed canonical render, never to raw GitHub data.
 pub fn apply_selector(canonical_text: &str, selector: GithubReadSelector) -> String {
     select(canonical_text, selector).0
@@ -948,20 +959,13 @@ fn select(canonical_text: &str, selector: GithubReadSelector) -> (String, bool) 
                 .take(requested_end.saturating_sub(start_index))
             {
                 let shown = if line.len() > MAX_LINE_LENGTH {
-                    let safe_end = line.floor_char_boundary(MAX_LINE_LENGTH);
-                    let safe_end = aft_base::text_boundary::preserve_token_boundaries(
-                        line.as_bytes(),
-                        0..safe_end,
-                        MAX_LINE_LENGTH,
-                    )
-                    .end;
-                    format!("{}... (truncated)\n", &line[..safe_end])
+                    render_cut_line(line)
                 } else {
                     format!("{line}\n")
                 };
                 if page.len().saturating_add(shown.len()) > MAX_PAGE_BYTES {
                     page.push_str(&format!(
-                        "... (output truncated at {}KB, use start_line/end_line to read sections)\n",
+                        "... (output truncated at {}KB, use startLine/endLine to read sections)\n",
                         MAX_PAGE_BYTES / 1024
                     ));
                     return (page, true);

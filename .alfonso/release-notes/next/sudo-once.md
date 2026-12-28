@@ -1,0 +1,1 @@
+- Approved `sudo` commands: each start needs its own yes, also when `sudo` itself asks for no password, for example with Touch ID.

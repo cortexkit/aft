@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub(super) mod places;
+
 /// The line that AFT adds to the result of a command that failed this way.
 /// `{program}` stands for the program's name.
 pub const NOTICE: &str = "AFT's sandbox keeps the person's saved logins closed to this shell, so `{program}` finds none, even if they are logged in.";
@@ -22,7 +24,7 @@ pub const WAY_OUT: &str = "If you need that login, run the command again with es
 
 /// What the launch of a command decided, for a command whose sandbox closes
 /// the saved logins. The command's end reads it, also after a restart of AFT.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClosedLogins {
     /// The session's shell tool has the `escape_sandbox` argument.
     pub can_ask: bool,
@@ -32,21 +34,37 @@ pub struct ClosedLogins {
     /// Git asks for a login with an approval card, and AFT adds a line of its
     /// own when it gets none.
     pub git_cards: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) places: Option<places::AtLaunch>,
 }
 
-/// The program that found no login, and what the session can do about it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MissedLogin {
-    pub program: LoginProgram,
-    pub can_ask: bool,
+/// Why a command sees no login, and what the session can do about it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)] // Keep reading the program-only object in existing task records.
+pub enum MissedLogin {
+    Program {
+        program: LoginProgram,
+        can_ask: bool,
+    },
+    Place {
+        place: String,
+        can_ask: bool,
+    },
 }
 
 impl MissedLogin {
-    pub fn notice(self) -> String {
-        let mut line = NOTICE.replace("{program}", self.program.name());
-        if self.can_ask {
+    pub fn notice(&self) -> String {
+        let (mut line, can_ask, way_out) = match self {
+            Self::Program { program, can_ask } => (NOTICE.replace("{program}", program.name()), can_ask, WAY_OUT),
+            Self::Place { place, can_ask } => (
+                format!("AFT's sandbox keeps {place} closed to this shell, so its files look as if they weren't there."),
+                can_ask,
+                "A program that needs them can run with escape_sandbox. Only the person can read the files themselves.",
+            ),
+        };
+        if *can_ask {
             line.push(' ');
-            line.push_str(WAY_OUT);
+            line.push_str(way_out);
         }
         line
     }
@@ -80,11 +98,13 @@ pub(super) fn note_launch(
     plan: &SpawnPlan,
     env: &HashMap<String, String>,
     git_cards: bool,
+    powershell: bool,
 ) {
     metadata.closed_logins = plan.enforced_level().map(|_| ClosedLogins {
         can_ask: CAN_ASK.with(std::cell::Cell::get),
         gh_broker: env.contains_key(crate::gh_shim_worker_broker::SOCKET_ENV),
         git_cards,
+        places: Some(places::AtLaunch::scan(metadata, plan, powershell)),
     });
 }
 
@@ -95,7 +115,7 @@ pub(super) fn find(
     lines: &[String],
     enforced: &Enforced,
 ) -> Option<MissedLogin> {
-    let closed = metadata.closed_logins?;
+    let closed = metadata.closed_logins.as_ref()?;
     let roots: Vec<PathBuf> = metadata
         .project_root
         .iter()
@@ -107,8 +127,25 @@ pub(super) fn find(
     })
 }
 
+pub(super) fn find_place(
+    metadata: &PersistedTask,
+    lines: &[String],
+    enforced: &Enforced,
+    failed: bool,
+) -> Option<MissedLogin> {
+    let closed = metadata.closed_logins.as_ref()?;
+    let place = closed
+        .places
+        .as_ref()?
+        .find(metadata, lines, enforced, failed)?;
+    Some(MissedLogin::Place {
+        place,
+        can_ask: closed.can_ask,
+    })
+}
+
 fn find_with(
-    closed: ClosedLogins,
+    closed: &ClosedLogins,
     lines: &[String],
     may_have_login: impl Fn(LoginProgram) -> bool,
 ) -> Option<MissedLogin> {
@@ -120,7 +157,7 @@ fn find_with(
             LoginProgram::Git => closed.git_cards,
             _ => false,
         };
-        (!has_own_line && may_have_login(program)).then_some(MissedLogin {
+        (!has_own_line && may_have_login(program)).then_some(MissedLogin::Program {
             program,
             can_ask: closed.can_ask,
         })

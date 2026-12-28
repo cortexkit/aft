@@ -9,6 +9,7 @@ const CLOSED: ClosedLogins = ClosedLogins {
     can_ask: true,
     gh_broker: false,
     git_cards: false,
+    places: None,
 };
 
 const MESSAGES: [(LoginProgram, &str); 33] = [
@@ -48,7 +49,14 @@ const MESSAGES: [(LoginProgram, &str); 33] = [
 ];
 
 fn found(output: &str) -> Option<LoginProgram> {
-    find_with(CLOSED, &lines(output), |_| true).map(|missed| missed.program)
+    find_with(&CLOSED, &lines(output), |_| true).map(program)
+}
+
+fn program(missed: MissedLogin) -> LoginProgram {
+    let MissedLogin::Program { program, .. } = missed else {
+        panic!("expected a program notice")
+    };
+    program
 }
 
 #[test]
@@ -62,7 +70,7 @@ fn each_programs_message_about_a_missing_login_is_recognized() {
         );
         // Without a login on this computer the program is right.
         assert_eq!(
-            find_with(CLOSED, &lines(message), |asked| asked != program),
+            find_with(&CLOSED, &lines(message), |asked| asked != program),
             None,
             "{message}"
         );
@@ -127,7 +135,7 @@ fn a_program_with_a_line_of_its_own_does_not_get_this_one() {
         MESSAGES.map(|(program, message)| {
             (
                 program,
-                find_with(closed, &lines(message), |_| true).map(|missed| missed.program),
+                find_with(&closed, &lines(message), |_| true).map(self::program),
             )
         })
     };
@@ -153,6 +161,12 @@ fn a_later_message_counts_when_the_first_does_not() {
         gh_broker: true,
         ..CLOSED
     };
-    let missed = find_with(closed, &lines(output), |_| true).unwrap();
-    assert_eq!((missed.program, missed.can_ask), (Npm, true));
+    let missed = find_with(&closed, &lines(output), |_| true).unwrap();
+    assert_eq!(
+        missed,
+        MissedLogin::Program {
+            program: Npm,
+            can_ask: true
+        }
+    );
 }

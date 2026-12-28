@@ -1,0 +1,3 @@
+- In a TypeScript project, an import that ends in `.js` leads to its `.ts` file, as in the compiler.
+- TypeScript diagnostics and renames also work for a file that is a link, and in a project whose `node_modules` is a link.
+- A pull request's diff with a very long line can be read to its end.

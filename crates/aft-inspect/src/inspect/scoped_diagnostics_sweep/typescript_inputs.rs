@@ -17,13 +17,13 @@ mod config;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Snapshot {
     digest: blake3::Hash,
-    has_opaque_config: bool,
+    has_opaque_inputs: bool,
 }
 
 impl Snapshot {
     pub(super) fn reload_baseline(self) -> Option<blake3::Hash> {
-        // An unchanged config does not prove that the paths it names are unchanged.
-        (!self.has_opaque_config).then_some(self.digest)
+        // An unchanged link or config does not prove that its target is unchanged.
+        (!self.has_opaque_inputs).then_some(self.digest)
     }
 }
 
@@ -103,7 +103,7 @@ impl Probe {
             return None;
         }
         let mut hasher = blake3::Hasher::new();
-        let mut has_opaque_config = false;
+        let mut has_opaque_inputs = false;
         for dir in project.ancestors() {
             self.check_deadline()?;
             let project_boundary = (dir == project.as_path()).then_some(boundary.as_path());
@@ -118,7 +118,7 @@ impl Probe {
             };
             hash_path(&mut hasher, dir);
             hasher.update(inputs.digest.as_bytes());
-            has_opaque_config |= inputs.has_opaque_config;
+            has_opaque_inputs |= inputs.has_opaque_inputs;
             if dir == boundary.as_path() {
                 break;
             }
@@ -126,7 +126,7 @@ impl Probe {
         self.check_deadline()?;
         Some(Snapshot {
             digest: hasher.finalize(),
-            has_opaque_config,
+            has_opaque_inputs,
         })
     }
 
@@ -158,9 +158,9 @@ impl Probe {
                 }
             }
         }
-        let scopes = self.node_modules(&dir.join("node_modules"), &mut records)?;
+        let (scopes, mut has_opaque_inputs) =
+            self.node_modules(&dir.join("node_modules"), &mut records)?;
         let mut hasher = blake3::Hasher::new();
-        let mut has_opaque_config = false;
         if let Some(boundary) = project_boundary {
             // tsconfig.json wins over jsconfig.json when both are present.
             if let Some(config) = ["tsconfig.json", "jsconfig.json"]
@@ -168,7 +168,7 @@ impl Probe {
                 .map(|name| dir.join(name))
                 .find(|path| records.contains_key(path))
             {
-                has_opaque_config = self.explicit_config_inputs(&mut hasher, &config, boundary)?;
+                has_opaque_inputs |= self.explicit_config_inputs(&mut hasher, &config, boundary)?;
             }
         }
         hasher.update(scopes.as_bytes());
@@ -179,7 +179,7 @@ impl Probe {
         }
         Some(Snapshot {
             digest: hasher.finalize(),
-            has_opaque_config,
+            has_opaque_inputs,
         })
     }
 
@@ -187,13 +187,24 @@ impl Probe {
         &mut self,
         dir: &Path,
         records: &mut BTreeMap<PathBuf, Metadata>,
-    ) -> Option<blake3::Hash> {
+    ) -> Option<(blake3::Hash, bool)> {
         self.charge_metadata_op()?;
         let metadata = match fs::symlink_metadata(dir) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Some(blake3::hash(b"")),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Some((blake3::hash(b""), false))
+            }
             Err(_) => return None,
         };
+        if metadata.is_symlink() {
+            // Record the link itself, but never open the dependency directory it names.
+            self.charge_metadata_op()?;
+            let target = fs::read_link(dir).ok()?;
+            records.insert(dir.to_path_buf(), metadata);
+            let mut hasher = blake3::Hasher::new();
+            hash_path(&mut hasher, &target);
+            return Some((hasher.finalize(), true));
+        }
         if !metadata.is_dir() {
             return None;
         }
@@ -220,7 +231,7 @@ impl Probe {
             hash_path(&mut hasher, &scope);
             hasher.update(membership.as_bytes());
         }
-        Some(hasher.finalize())
+        Some((hasher.finalize(), false))
     }
 
     fn scope_membership(&mut self, scope: &Path) -> Option<blake3::Hash> {
@@ -286,6 +297,27 @@ mod tests {
         // exceed it on these small trees. Tests of the time cap set it themselves.
         probe.deadline = Instant::now() + Duration::from_secs(30);
         probe
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_node_modules_can_confirm_a_reload_but_cannot_skip_one() {
+        use std::os::unix::fs::symlink;
+
+        let project = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let modules = project.path().join("node_modules");
+        let snapshot = || probe().snapshot(project.path(), project.path()).unwrap();
+        symlink(external.path(), &modules).unwrap();
+        let initial = snapshot();
+        assert!(initial.reload_baseline().is_none());
+
+        fs::create_dir(external.path().join("@scope")).unwrap();
+        assert_eq!(snapshot(), initial);
+
+        fs::remove_file(&modules).unwrap();
+        symlink(external.path().join("@scope"), &modules).unwrap();
+        assert_ne!(snapshot(), initial);
     }
 
     #[test]

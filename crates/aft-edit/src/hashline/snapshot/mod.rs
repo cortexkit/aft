@@ -1290,15 +1290,14 @@ fn json_string_byte_len(byte: u8) -> usize {
 
 fn elision_notice(limit: usize, start: usize, end: usize) -> String {
     format!(
-        "... (output truncated at {}KB, use start_line/end_line to read sections; lines {start}-{end} are not addressable)\n",
+        "... (output truncated at {}KB, use startLine/endLine to read sections; lines {start}-{end} are not addressable)\n",
         limit / 1024
     )
 }
 
 // The notice for rows elided by the line limit rather than the byte limit.
-// Agents see it; this wording is proposed and awaits the project owner's
-// approval.
-const LINE_ELISION_NOTICE: &str = "... (output cut at <limit> lines, use start_line/end_line to read sections; lines <start>-<end> are not addressable)\n";
+// Agents follow it, so it names the read tool's own parameters.
+const LINE_ELISION_NOTICE: &str = "... (output cut at <limit> lines, use startLine/endLine to read sections; lines <start>-<end> are not addressable)\n";
 
 fn line_elision_notice(limit: usize, start: usize, end: usize) -> String {
     let digits = limit.to_string();
@@ -2257,7 +2256,7 @@ mod tests {
         assert_eq!(rendering.elided_range, Some(LineRange::new(14, 50)));
         assert_eq!(rendering.text.lines().count(), 15);
         assert!(rendering.text.ends_with(
-            "... (output cut at 20 lines, use start_line/end_line to read sections; lines 14-50 are not addressable)\n"
+            "... (output cut at 20 lines, use startLine/endLine to read sections; lines 14-50 are not addressable)\n"
         ));
         assert_eq!(snapshot.coverage.seen_lines, rendering.rendered_lines);
         assert!(!snapshot.coverage.is_seen(14));

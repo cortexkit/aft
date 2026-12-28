@@ -166,22 +166,22 @@ impl LspManager {
 
     pub(super) fn begin_recovering_file_pulls(
         &mut self,
-        file: &Path,
+        path: &DocumentPath,
         keys: &[ServerKey],
         deadline: Option<Instant>,
     ) -> Result<Vec<DocumentPull>, LspError> {
-        let file = canonicalize_for_lsp(file)?;
-        let uri = uri_for_path(&file)?;
+        let file = &path.canonical;
         self.apply_ingress_overflows();
         Ok(keys
             .iter()
             .map(|key| {
                 let result = self
-                    .resync_drifted_document(&file, std::slice::from_ref(key))
+                    .resync_drifted_document(file, std::slice::from_ref(key))
                     .and_then(|()| {
-                        self.open_document_for_servers(&file, std::slice::from_ref(key))
-                    });
-                let opened = match result {
+                        self.open_selected_document_for_servers(path, std::slice::from_ref(key))
+                    })
+                    .and_then(|opened| self.document_uri(key, file).map(|uri| (opened, uri)));
+                let (opened, uri) = match result {
                     Ok(opened) => opened,
                     Err(error) => {
                         return DocumentPull {
@@ -196,7 +196,7 @@ impl LspManager {
                         }
                     }
                 };
-                let mut pull = self.begin_open_document_pull(key.clone(), &file, &uri, deadline);
+                let mut pull = self.begin_open_document_pull(key.clone(), file, &uri, deadline);
                 if !opened.is_empty() && !matches!(pull.state, DocumentPullState::Done(_)) {
                     pull.opened_for_pull = self
                         .clients

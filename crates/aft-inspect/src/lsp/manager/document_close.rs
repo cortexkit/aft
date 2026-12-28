@@ -1,10 +1,12 @@
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DocumentClose {
+enum DocumentClose<'a> {
     DiscardDiagnostics,
     KeepDiagnostics,
     Deleted,
+    /// Another file takes over the document's name in the server.
+    ReplacedBy(&'a Path),
 }
 
 impl LspManager {
@@ -116,12 +118,13 @@ impl LspManager {
             .map(|reservation| std::mem::take(&mut reservation.removed_during_replay))
             .unwrap_or_default();
         for document in documents {
-            self.documents
-                .entry(key.clone())
-                .or_default()
-                .sync_at_version(document.path.clone(), document.version, &document.disk);
+            let store = self.documents.entry(key.clone()).or_default();
+            store.sync_at_version(document.path.clone(), document.version, &document.disk);
+            if let Some(alias) = &document.alias {
+                store.remember_alias(&document.path, alias);
+            }
             if !retired.contains(&document.path) {
-                if let Ok(uri) = uri_for_path(&document.path) {
+                if let Ok(uri) = self.document_uri(key, &document.path) {
                     if let Some(client) = self.clients.get_mut(key) {
                         client.record_startup_sync(&uri, document.opened, document.saved);
                     }
@@ -151,13 +154,26 @@ impl LspManager {
         )
     }
 
+    /// Close a document whose name the server is about to get for another file.
+    pub(super) fn close_replaced_document(
+        &mut self,
+        key: &ServerKey,
+        canonical_path: &Path,
+        replacement: &Path,
+    ) -> Result<(), LspError> {
+        self.close_documents_at_path(
+            canonical_path,
+            std::slice::from_ref(key),
+            DocumentClose::ReplacedBy(replacement),
+        )
+    }
+
     fn close_documents_at_path(
         &mut self,
         canonical_path: &Path,
         server_keys: &[ServerKey],
-        mode: DocumentClose,
+        mode: DocumentClose<'_>,
     ) -> Result<(), LspError> {
-        let uri = uri_for_path(canonical_path)?;
         let mut first_error = None;
         let mut retired = Vec::new();
 
@@ -170,6 +186,7 @@ impl LspManager {
                 continue;
             }
 
+            let uri = self.document_uri(key, canonical_path)?;
             let mut close_order = None;
             if let Some(client) = self.clients.get_mut(key) {
                 let sent = client.send_notification_ordered::<DidCloseTextDocument>(
@@ -203,6 +220,11 @@ impl LspManager {
                 store.close(canonical_path);
                 if mode == DocumentClose::Deleted {
                     store.note_removed_uri(canonical_path, close_order);
+                }
+                // A late report for the closed document names the replacement,
+                // and must not count as an answer about that file.
+                if let DocumentClose::ReplacedBy(replacement) = mode {
+                    store.note_removed_uri(replacement, close_order);
                 }
             }
             if mode != DocumentClose::KeepDiagnostics {

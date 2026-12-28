@@ -37,7 +37,9 @@ use aft_net::local_secret::operations::{
 };
 
 mod card_text;
+mod sudo_grants;
 use card_text::encode_card;
+use sudo_grants::{SudoGrants, SudoLease};
 
 /// How long AFT's own cards stay open, and a vault's card without a named end.
 const CARD_OPEN_MS: i64 = 600_000;
@@ -182,6 +184,7 @@ pub struct Broker {
     signer: Arc<dyn SshSigner>,
     helper: Arc<dyn CredentialHelper>,
     lost: tokio::sync::watch::Receiver<bool>,
+    sudo_grants: Arc<SudoGrants>,
 }
 
 impl Broker {
@@ -204,6 +207,7 @@ impl Broker {
             signer,
             helper,
             lost,
+            sudo_grants: SudoGrants::shared(),
         }
     }
 
@@ -309,15 +313,32 @@ impl Broker {
             },
         )?;
         self.check(Program::Sudo)?;
-        let answer = self.ask_vault(&wire, Program::Sudo, false).await?;
+        // The vault does not distinguish an identical command from the first
+        // one. Hold its slot until the vault answers the first prompt or the
+        // approval is dropped, so another command cannot use it first.
+        let lease = {
+            let acquire = self.sudo_grants.acquire(&wire);
+            tokio::pin!(acquire);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(CARD_OPEN_MS as u64);
+            loop {
+                tokio::select! {
+                    lease = &mut acquire => break lease,
+                    () = tokio::time::sleep(Duration::from_millis(25)) => {
+                        self.check(Program::Sudo)?;
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(nothing(Program::Sudo, NothingGiven::SudoNotStarted));
+                        }
+                    }
+                }
+            }
+        };
+        let answer = self
+            .ask_vault(&wire, Program::Sudo, false, Some(&lease))
+            .await?;
         let (value, card, log) = match answer {
             Answer::Granted(Grant::SudoPassword(value)) => {
-                // A one-time grant left unconsumed by an earlier command can
-                // return material on the initial call for the identical request.
-                // So does the ask that follows a yes to a card the vault filed
-                // itself, because only the release reports that answer. Keep it
-                // only in wiping custody until the prompt; approvals of a card
-                // AFT filed defer the material-returning call below.
+                // The vault has already released this grant. Keep the password
+                // for the prompt in a buffer that is wiped when dropped.
                 validate_sudo_password(&value)
                     .map_err(|_| nothing(Program::Sudo, NothingGiven::SudoPasswordUnusable))?;
                 (value, None, CardLog::default())
@@ -326,7 +347,7 @@ impl Broker {
                 let params = vault_card(&self.context, &approval);
                 let vault = vault_request(&self.context, &approval, Program::Sudo)?;
                 let (_, card, log) = self
-                    .card(params, None, Program::Sudo, None, Some(vault))
+                    .card(params, None, Program::Sudo, None, Some(vault), Some(&lease))
                     .await?;
                 let mut approved = self
                     .approved(Material::new(Vec::new()), Program::Sudo, Some(card), log)
@@ -337,6 +358,7 @@ impl Broker {
                         tokio::task::spawn_blocking(move || {
                             match vault_reply(&*vault, &wire, true) {
                                 VaultReply::Answer(Answer::Granted(Grant::SudoPassword(value))) => {
+                                    lease.clear();
                                     validate_sudo_password(&value).map_err(|_| {
                                         nothing(Program::Sudo, NothingGiven::SudoPasswordUnusable)
                                     })?;
@@ -359,7 +381,7 @@ impl Broker {
                 let key = SealedText::new("password", &label.english, 1022).map_err(codec_error)?;
                 let params = encode_card(&self.context, Card::Sudo(&request), Some(&key))?;
                 let (value, card, log) = self
-                    .card(params, Some(key), Program::Sudo, None, None)
+                    .card(params, Some(key), Program::Sudo, None, None, None)
                     .await?;
                 let value = value.ok_or(Refusal::SecretNotDelivered)?;
                 validate_sudo_password(&value)
@@ -456,7 +478,7 @@ impl Broker {
         let key = SealedText::new("passphrase", &label.english, 4096).map_err(codec_error)?;
         let params = encode_card(&self.context, Card::Passphrase(&request), Some(&key))?;
         let (value, card, log) = self
-            .card(params, Some(key), Program::Ssh, None, None)
+            .card(params, Some(key), Program::Ssh, None, None, None)
             .await?;
         self.approved(
             value.ok_or(Refusal::SecretNotDelivered)?,
@@ -562,7 +584,7 @@ impl Broker {
             return Ok((None, CardLog::default(), Some(rule)));
         }
         let (_, card, log) = self
-            .card(params, None, program, Some(rule.clone()), None)
+            .card(params, None, program, Some(rule.clone()), None, None)
             .await?;
         let rule =
             lookup().map_err(|_| log.refuse(nothing(program, NothingGiven::ApprovalNotSaved)))?;
@@ -590,7 +612,10 @@ impl Broker {
             } else {
                 self.check(program)?;
             }
-            let answer = match self.ask_vault(&wire, program, approved.is_some()).await {
+            let answer = match self
+                .ask_vault(&wire, program, approved.is_some(), None)
+                .await
+            {
                 Ok(answer) => answer,
                 Err(error) if approved.is_some() => {
                     // An ended command is the reason, whatever the vault said.
@@ -616,8 +641,9 @@ impl Broker {
                 Answer::ApprovalRequired(approval) if approved.is_none() => {
                     let params = vault_card(&self.context, &approval);
                     let vault = vault_request(&self.context, &approval, program)?;
-                    let (_, card, asked) =
-                        self.card(params, None, program, None, Some(vault)).await?;
+                    let (_, card, asked) = self
+                        .card(params, None, program, None, Some(vault), None)
+                        .await?;
                     approved = Some(card);
                     log = asked;
                     cleanup.card = approved.clone();
@@ -655,19 +681,48 @@ impl Broker {
     /// filed itself is open. AFT holds no card for such a wait, so there is
     /// nothing to withdraw when it ends early.
     /// `approved` says that the person already said yes to a card of AFT.
-    async fn ask_vault(&self, wire: &Request, program: Program, approved: bool) -> Result<Answer> {
+    async fn ask_vault(
+        &self,
+        wire: &Request,
+        program: Program,
+        approved: bool,
+        sudo_lease: Option<&SudoLease>,
+    ) -> Result<Answer> {
         let mut open_ms = CARD_OPEN_MS;
         let mut wait = VaultCardWait::default();
         let mut deadline = None;
         let mut card_id = None;
+        let mut unused = sudo_lease.filter(|lease| lease.is_marked());
         loop {
-            let reply = self
-                .ask_vault_once(wire, program, approved)
-                .await
-                .map_err(|error| match deadline {
+            let mut reply = self.ask_vault_once(wire, program, approved).await.map_err(
+                |error| match deadline {
                     Some(_) => open_without_aft(error, program),
                     None => error,
-                })?;
+                },
+            )?;
+            let mut repeated = false;
+            if let Some(lease) = unused {
+                match reply {
+                    VaultReply::Answer(Answer::Granted(Grant::SudoPassword(_))) => {
+                        // This release is for an earlier start. Wipe it before
+                        // asking for a new approval, and never retry a release twice.
+                        drop(reply);
+                        lease.clear();
+                        unused = None;
+                        repeated = true;
+                        reply = self.ask_vault_once(wire, program, approved).await?;
+                        if matches!(reply, VaultReply::Answer(Answer::Granted(_))) {
+                            drop(reply);
+                            return Err(nothing(program, NothingGiven::VaultRefused));
+                        }
+                    }
+                    VaultReply::Answer(Answer::ApprovalRequired(_) | Answer::CardFiled(_)) => {
+                        lease.clear();
+                        unused = None;
+                    }
+                    _ => {}
+                }
+            }
             let step = match &reply {
                 VaultReply::Answer(Answer::CardFiled(card)) => {
                     let now = now_ms();
@@ -696,6 +751,7 @@ impl Broker {
                     step
                 }
                 VaultReply::Answer(_) => Step::GiveUp,
+                VaultReply::Failed(..) if repeated => Step::GiveUp,
                 VaultReply::Failed(_, fault) => wait.fault(fault),
             };
             match step {
@@ -742,6 +798,7 @@ impl Broker {
         program: Program,
         rule: Option<RuleKey>,
         vault: Option<VaultRequest>,
+        sudo_lease: Option<&SudoLease>,
     ) -> Result<(Option<Material>, HeldCard, CardLog)> {
         self.check(program)?;
         let typed = key.is_some();
@@ -843,6 +900,7 @@ impl Broker {
                 program,
                 request_id.as_deref(),
                 &log,
+                sudo_lease,
             )
             .await;
         let choice = match result {
@@ -943,6 +1001,7 @@ impl Broker {
         program: Program,
         request_id: Option<&str>,
         log: &CardLog,
+        sudo_lease: Option<&SudoLease>,
     ) -> Result<(RuleDuration, Value)> {
         let refuse = |error| {
             log.refuse(if request_id.is_some() {
@@ -963,6 +1022,20 @@ impl Broker {
             }
             Ok(())
         };
+        let expected_kind = if request_id.is_some() {
+            "secret_use"
+        } else {
+            "consent"
+        };
+        let matches_card = |record: &Value| {
+            record["kind"] == expected_kind
+                && record
+                    .get("elicitation_id")
+                    .is_none_or(|id| id.as_str() == Some(card.elicitation_id.as_str()))
+                && record
+                    .get("round")
+                    .is_none_or(|round| round.as_u64() == Some(0))
+        };
         loop {
             check_wait()?;
             let read = self.consent.read(&card.elicitation_id, first);
@@ -974,6 +1047,16 @@ impl Broker {
                     result = &mut read => break result,
                 }
             };
+            if let (Some(lease), Some(id), Ok(record)) = (sudo_lease, request_id, &record) {
+                if matches_card(record)
+                    && record["state"] == "answered"
+                    && vault_decision(record, id) == Ok(Some("allow"))
+                {
+                    // The vault has a grant even if the command is no longer
+                    // authorized to start by the time AFT sees the answer.
+                    lease.mark();
+                }
+            }
             check()?;
             first = false;
             let record = match record {
@@ -990,21 +1073,7 @@ impl Broker {
                 Err(error) => return Err(refuse(for_program(error, program))),
             };
             backoff = crate::subc::ConsentBackoff::default();
-            let expected_kind = if request_id.is_some() {
-                "secret_use"
-            } else {
-                "consent"
-            };
-            if record["kind"] != expected_kind {
-                return Err(invalid());
-            }
-            if record
-                .get("elicitation_id")
-                .is_some_and(|id| id.as_str() != Some(card.elicitation_id.as_str()))
-                || record
-                    .get("round")
-                    .is_some_and(|round| round.as_u64() != Some(0))
-            {
+            if !matches_card(&record) {
                 return Err(invalid());
             }
             match record["state"].as_str() {
@@ -1015,20 +1084,8 @@ impl Broker {
                 }
                 Some("answered") => {
                     let choice = if let Some(request_id) = request_id {
-                        let answer = &record["secret_use_answer"];
-                        let decision = if let Some(items) = answer["items"].as_array() {
-                            let mut matches =
-                                items.iter().filter(|item| item["request_id"] == request_id);
-                            let item = matches.next().ok_or_else(invalid)?;
-                            if matches.next().is_some() {
-                                return Err(invalid());
-                            }
-                            item["decision"].as_str()
-                        } else {
-                            answer["decision"]
-                                .as_str()
-                                .or_else(|| crate::subc::desktop_choice(&record))
-                        };
+                        let decision =
+                            vault_decision(&record, request_id).map_err(|()| invalid())?;
                         if decision != Some("allow") {
                             // Only a real "decline" is the person's answer.
                             return Err(if decision == Some("decline") {
@@ -1055,6 +1112,27 @@ impl Broker {
                 _ => return Err(invalid()),
             }
         }
+    }
+}
+
+/// The decision for this request on a card that AFT filed for the vault. The
+/// outer error says that the answer doesn't name this request exactly once.
+fn vault_decision<'a>(
+    record: &'a Value,
+    request_id: &str,
+) -> std::result::Result<Option<&'a str>, ()> {
+    let answer = &record["secret_use_answer"];
+    if let Some(items) = answer["items"].as_array() {
+        let mut matches = items.iter().filter(|item| item["request_id"] == request_id);
+        let item = matches.next().ok_or(())?;
+        if matches.next().is_some() {
+            return Err(());
+        }
+        Ok(item["decision"].as_str())
+    } else {
+        Ok(answer["decision"]
+            .as_str()
+            .or_else(|| crate::subc::desktop_choice(record)))
     }
 }
 
@@ -1461,6 +1539,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
+    mod sudo_grants;
     mod vault_filed_cards;
     mod vault_statement_cards;
 
@@ -1691,7 +1770,7 @@ mod tests {
         });
         let sources = Arc::new(Sources::default());
         let (lost, receiver) = tokio::sync::watch::channel(false);
-        let broker = Broker::new(
+        let mut broker = Broker::new(
             context(),
             db,
             scope.clone(),
@@ -1701,6 +1780,7 @@ mod tests {
             sources.clone(),
             receiver,
         );
+        broker.sudo_grants = Arc::default();
         Fixture {
             _root: root,
             broker,
@@ -1797,25 +1877,6 @@ mod tests {
         assert_eq!(f.sources.agent.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
-    async fn sudo_without_a_prompt_leaves_vault_material_unfetched_and_orphan_retry_wipes_on_drop()
-    {
-        let f = fixture();
-        deposit_sudo(&f);
-        let mut approved = f.broker.sudo(sudo()).await.unwrap();
-        assert!(approved.test_state().0.is_none());
-        approved.spawn_sudo(|| ()).await.unwrap();
-        // Passwordless sudo and Touch ID never call deliver. The unconsumed grant is
-        // still in the fake vault, not in AFT's approved value.
-        drop(approved);
-        let orphan = f.broker.sudo(sudo()).await.unwrap();
-        assert!(!orphan.test_state().1);
-        assert_eq!(orphan.test_state().0.unwrap().expose(), b"fake-password");
-        // Approved::drop takes and drops Material, whose destructor zeroizes.
-        drop(orphan);
-        assert_eq!(f.cards.requests.lock().unwrap().len(), 1);
-    }
-
     #[test]
     fn sudo_password_framing_accepts_short_values_and_caps_the_sudo_line() {
         for bytes in [
@@ -1868,7 +1929,7 @@ mod tests {
         let params = encode_card(&f.broker.context, Card::Sudo(&sudo()), Some(&key)).unwrap();
         let (value, card, log) = f
             .broker
-            .card(params, Some(key), Program::Sudo, None, None)
+            .card(params, Some(key), Program::Sudo, None, None, None)
             .await
             .unwrap();
         f.broker
@@ -2638,7 +2699,10 @@ mod tests {
         let mut key = super::super::sealed_text::fixtures::fixture_key(4096);
         key.observe_drop(dropped.clone());
         let params = encode_card(&f.broker.context, Card::Sudo(&sudo()), Some(&key)).unwrap();
-        let mut call = Box::pin(f.broker.card(params, Some(key), Program::Sudo, None, None));
+        let mut call = Box::pin(
+            f.broker
+                .card(params, Some(key), Program::Sudo, None, None, None),
+        );
         tokio::select! { _ = f.cards.entered.notified() => {}, _ = &mut call => panic!("filing did not pause") }
         assert!(cards::pending(&f.broker.db.lock().unwrap())
             .unwrap()
@@ -2670,7 +2734,9 @@ mod tests {
         let mut key = super::super::sealed_text::fixtures::fixture_key(4096);
         key.observe_drop(dropped.clone());
         let params = encode_card(&f.broker.context, Card::Sudo(&sudo()), Some(&key)).unwrap();
-        let operation = f.broker.card(params, Some(key), Program::Sudo, None, None);
+        let operation = f
+            .broker
+            .card(params, Some(key), Program::Sudo, None, None, None);
         let observe = async {
             f.cards.withdrawal_entered.notified().await;
             assert!(dropped.load(Ordering::SeqCst));
@@ -2688,7 +2754,9 @@ mod tests {
         let mut key = super::super::sealed_text::fixtures::fixture_key(4096);
         key.observe_drop(dropped.clone());
         let params = encode_card(&f.broker.context, Card::Sudo(&sudo()), Some(&key)).unwrap();
-        let operation = f.broker.card(params, Some(key), Program::Sudo, None, None);
+        let operation = f
+            .broker
+            .card(params, Some(key), Program::Sudo, None, None, None);
         let fail_recording = async {
             f.cards.entered.notified().await;
             f.broker

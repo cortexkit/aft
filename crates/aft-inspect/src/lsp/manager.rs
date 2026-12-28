@@ -125,6 +125,11 @@ pub(super) use capacity::ServerCapacitySlot;
 pub use inspect_applicability::walk_inspect_area;
 #[path = "manager/document_close.rs"]
 mod document_close;
+mod document_path;
+use document_path::DocumentPath;
+pub use document_path::{
+    ensure_file_open_unlocked, expected_server_keys_for_file, start_servers_for_file_unlocked,
+};
 #[path = "manager/document_pull_lifetime.rs"]
 mod document_pull_lifetime;
 mod event_drain;
@@ -559,13 +564,13 @@ fn pull_file_diagnostics_unlocked_inner<G>(
 where
     G: std::ops::DerefMut<Target = LspManager>,
 {
-    let file_path = &canonicalize_for_lsp(file_path)?;
+    let path = DocumentPath::new(file_path, config)?;
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     // Start any missing server without the lock; the pulls below then only
     // open the document and send the requests under it.
     let mut pulls = None;
     for _ in 0..FILE_SERVER_RESTART_ATTEMPTS {
-        let outcomes = ensure_server_for_file_detailed_unlocked(&lock, file_path, config);
+        let outcomes = ensure_server_for_file_detailed_unlocked(&lock, path.selected(), config);
         if outcomes
             .attempts
             .iter()
@@ -584,7 +589,13 @@ where
         // Standalone file diagnostics can resync dropped pushes. The post-edit
         // pull must not advance the versions its waiter was given.
         pulls = Some(if recover_dropped_pushes {
-            manager.begin_recovering_file_pulls(file_path, &outcomes.successful, deadline)?
+            let mut keys = outcomes.successful;
+            for key in manager.open_alias_keys(&path.canonical) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            manager.begin_recovering_file_pulls(&path, &keys, deadline)?
         } else {
             manager.begin_file_pulls(file_path, config, deadline)?
         });
@@ -2039,8 +2050,9 @@ impl LspManager {
     fn queue_startup_notification(
         &mut self,
         key: &ServerKey,
-        path: &Path,
+        document: &DocumentPath,
     ) -> Result<i32, LspError> {
+        let path = &document.canonical;
         self.invalidate_diagnostic_content(key, path);
         let reservation = self
             .starting
@@ -2066,7 +2078,10 @@ impl LspManager {
         reservation
             .notification_versions
             .insert(path.to_path_buf(), version);
-        reservation.pending_notifications.insert(path.to_path_buf());
+        reservation
+            .pending_notifications
+            .entry(path.clone())
+            .or_insert_with(|| document.alias.clone());
         Ok(version)
     }
 
@@ -2104,16 +2119,25 @@ impl LspManager {
         let paths = std::mem::take(&mut reservation.pending_notifications);
         let mut jobs: Vec<_> = paths
             .into_iter()
-            .map(|path| {
+            .map(|(path, alias)| {
                 let version = reservation.notification_versions[&path];
-                let opened = !self
-                    .documents
-                    .get(key)
-                    .is_some_and(|store| store.is_open(&path));
-                (path, version, opened)
+                let store = self.documents.get(key);
+                StartupReplayJob {
+                    uri: store.and_then(|store| store.alias_uri(&path)).cloned(),
+                    opened: !store.is_some_and(|store| store.is_open(&path)),
+                    document: DocumentPath {
+                        canonical: path,
+                        alias,
+                    },
+                    version,
+                }
             })
             .collect();
-        jobs.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+        jobs.sort_by(|left, right| {
+            left.version
+                .cmp(&right.version)
+                .then_with(|| left.document.canonical.cmp(&right.document.canonical))
+        });
         reservation.replay_pid = Some(pid);
         let signal = Arc::clone(&reservation.signal);
         *signal
@@ -2339,14 +2363,14 @@ impl LspManager {
         if self.rust_worker_policy.head_promotion_pending() {
             return true;
         }
-        let Ok(canonical_path) = canonicalize_for_lsp(file_path) else {
+        let Ok(path) = DocumentPath::new(file_path, config) else {
             return false;
         };
         let installer = self.installer.snapshot();
-        servers_for_file(&canonical_path, config)
+        servers_for_file(path.selected(), config)
             .into_iter()
             .filter_map(|definition| {
-                let key = server_key_for_definition(&definition, &canonical_path, config)?;
+                let key = server_key_for_definition(&definition, path.selected(), config)?;
                 Some((definition, key))
             })
             .any(|(definition, key)| {
@@ -2406,15 +2430,18 @@ impl LspManager {
         file_path: &Path,
         config: &Config,
     ) -> Result<EnsureFileOpenResult, LspError> {
-        let canonical_path = canonicalize_for_lsp(file_path)?;
-        self.end_inspect_close_exception_on_reopen(&canonical_path);
-        let server_keys = self.ensure_server_for_file(&canonical_path, config);
+        let path = DocumentPath::new(file_path, config)?;
+        let canonical_path = &path.canonical;
+        self.end_inspect_close_exception_on_reopen(canonical_path);
+        let mut server_keys = self.open_alias_keys(canonical_path);
+        if server_keys.is_empty() {
+            server_keys = self.ensure_server_for_file(path.selected(), config);
+        }
         if server_keys.is_empty() {
             return Ok(EnsureFileOpenResult::default());
         }
 
-        let uri = uri_for_path(&canonical_path)?;
-        let language_id = language_id_for_path(&canonical_path, None).to_string();
+        let language_id = language_id_for_path(path.selected(), None).to_string();
         let needs_content = server_keys.iter().any(|key| {
             !self
                 .documents
@@ -2438,6 +2465,7 @@ impl LspManager {
                 .is_some_and(|store| store.is_open(&canonical_path));
 
             if !already_open {
+                let uri = self.claim_document_uri(key, &path, &newly_opened)?;
                 self.invalidate_diagnostic_content(key, &canonical_path);
                 let version = self
                     .documents
@@ -2470,10 +2498,11 @@ impl LspManager {
                     if matches!(err, LspError::Timeout(_)) {
                         // The writer owns the queued frame and can finish it
                         // after the process resumes. Do not send didOpen twice.
-                        self.documents
-                            .entry(key.clone())
-                            .or_default()
-                            .open_with(canonical_path.clone(), &DiskSnapshot::default());
+                        let store = self.documents.entry(key.clone()).or_default();
+                        store.open_with(canonical_path.clone(), &DiskSnapshot::default());
+                        if path.alias.is_some() {
+                            store.remember_alias(canonical_path, &uri);
+                        }
                     }
                     let _ = self.close_file_for_servers(&canonical_path, &newly_opened);
                     return Err(err);
@@ -2481,11 +2510,15 @@ impl LspManager {
                 if sent {
                     log_did_open_sent(key, &canonical_path, &language_id, version);
                 }
-                self.documents.entry(key.clone()).or_default().open_with(
+                let store = self.documents.entry(key.clone()).or_default();
+                store.open_with(
                     canonical_path.clone(),
                     &DiskSnapshot::for_content(&canonical_path, content, initial_capture)
                         .with_sync_order(sync_order),
                 );
+                if path.alias.is_some() {
+                    store.remember_alias(canonical_path, &uri);
+                }
                 self.track_reopened_document(key, &canonical_path);
                 newly_opened.push(key.clone());
                 continue;
@@ -2505,6 +2538,7 @@ impl LspManager {
                 .get(key)
                 .is_some_and(|store| store.is_stale_against(&canonical_path, &disk));
             if drifted {
+                let uri = self.document_uri(key, canonical_path)?;
                 self.invalidate_diagnostic_content(key, &canonical_path);
                 if drift_content.is_none() {
                     let captured_at = Instant::now();
@@ -3366,76 +3400,6 @@ impl LspManager {
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         self.close_file_for_servers(&canonical_path, &keys)
-    }
-
-    /// Open a document in the given running servers so they analyze it and
-    /// publish its diagnostics. Unlike [`Self::ensure_file_open`] this never
-    /// starts a server: a scoped inspect has already started exactly the
-    /// servers its scope needs, and must not spawn others from inside a file
-    /// loop. Servers that are not running, or already have the document open,
-    /// are skipped. Returns the servers that received `didOpen` in this call.
-    pub(crate) fn open_document_for_servers(
-        &mut self,
-        file_path: &Path,
-        server_keys: &[ServerKey],
-    ) -> Result<Vec<ServerKey>, LspError> {
-        let canonical_path = canonicalize_for_lsp(file_path)?;
-        let targets = server_keys
-            .iter()
-            .filter(|key| self.clients.contains_key(*key))
-            .filter(|key| {
-                !self
-                    .documents
-                    .get(*key)
-                    .is_some_and(|store| store.is_open(&canonical_path))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if targets.is_empty() {
-            return Ok(Vec::new());
-        }
-        let uri = uri_for_path(&canonical_path)?;
-        let captured_at = Instant::now();
-        let content = read_file_content(&canonical_path).map_err(LspError::Io)?;
-        let language_id = language_id_for_path(&canonical_path, Some(&content)).to_string();
-        let mut opened = Vec::with_capacity(targets.len());
-        for key in targets {
-            self.invalidate_diagnostic_content_for_open(&key, &canonical_path, &content);
-            let version = self
-                .documents
-                .get(&key)
-                .map_or(FIRST_VERSION, DocumentStore::next_open_version);
-            let Some(client) = self.clients.get_mut(&key) else {
-                continue;
-            };
-            let sent = client.send_notification_ordered::<DidOpenTextDocument>(
-                DidOpenTextDocumentParams {
-                    text_document: TextDocumentItem::new(
-                        uri.clone(),
-                        language_id.clone(),
-                        version,
-                        content.clone(),
-                    ),
-                },
-            );
-            let sync_order = sent.as_ref().ok().copied();
-            if let Err(err) = sent {
-                // Leave no half-opened set behind: the caller only closes what
-                // this call reports as opened.
-                let _ = self.close_inspect_documents(&canonical_path, &opened);
-                return Err(err);
-            }
-            log_did_open_sent(&key, &canonical_path, &language_id, version);
-            self.documents.entry(key.clone()).or_default().open_with(
-                canonical_path.clone(),
-                &DiskSnapshot::for_content(&canonical_path, &content, captured_at)
-                    .with_sync_order(sync_order),
-            );
-            self.track_reopened_document(&key, &canonical_path);
-            self.reopen_inspect_closed_document(&key, &canonical_path);
-            opened.push(key);
-        }
-        Ok(opened)
     }
 
     /// Whether the running server answers `textDocument/diagnostic` requests.
@@ -4397,21 +4361,21 @@ impl LspManager {
     ) -> Result<Vec<DocumentPull>, LspError> {
         let canonical_path = canonicalize_for_lsp(file_path)?;
         // Handles disk drift via DocumentStore::is_stale_on_disk.
-        let opened = self.ensure_file_open(&canonical_path, config)?;
-        let uri = uri_for_path(&canonical_path)?;
-        Ok(opened
+        let opened = self.ensure_file_open(file_path, config)?;
+        opened
             .server_keys
             .into_iter()
             .map(|key| {
                 let newly_opened = opened.newly_opened.contains(&key);
                 let instance = self.clients.get(&key).map(|client| client.instance);
+                let uri = self.document_uri(&key, &canonical_path)?;
                 let mut pull = self.begin_open_document_pull(key, &canonical_path, &uri, deadline);
                 if newly_opened && !matches!(pull.state, DocumentPullState::Done(_)) {
                     pull.opened_for_pull = instance.zip(pull.document_version);
                 }
-                pull
+                Ok(pull)
             })
-            .collect())
+            .collect()
     }
 
     /// Send one server a pull request for a document that server already has
@@ -4424,7 +4388,7 @@ impl LspManager {
         deadline: Instant,
     ) -> Result<DocumentPull, LspError> {
         let canonical_path = canonicalize_for_lsp(file_path)?;
-        let uri = uri_for_path(&canonical_path)?;
+        let uri = self.document_uri(key, &canonical_path)?;
         Ok(self.begin_open_document_pull(key.clone(), &canonical_path, &uri, Some(deadline)))
     }
 
@@ -4439,7 +4403,7 @@ impl LspManager {
             return Err(LspError::ServerNotReady(START_IN_PROGRESS_REASON.into()));
         }
         let file = canonicalize_for_lsp(file)?;
-        let uri = uri_for_path(&file)?;
+        let uri = self.document_uri(key, &file)?;
         let version = self
             .documents
             .get(key)
@@ -5772,7 +5736,11 @@ impl LspManager {
                     return None;
                 }
             };
-        let Some(file) = uri_to_path(&publish_params.uri) else {
+        let key = ServerKey {
+            kind: server.clone(),
+            root: root.clone(),
+        };
+        let Some(file) = self.diagnostic_path(&key, &publish_params.uri) else {
             slog_info!(
                 "lsp_protocol server={} root={} method=textDocument/publishDiagnostics event=dropped-because-invalid-uri uri={:?}",
                 server.id_str(),
@@ -5793,7 +5761,6 @@ impl LspManager {
                 .unwrap_or_else(|| "none".to_string()),
             diagnostic_count
         );
-        let key = ServerKey { kind: server, root };
         let (stored, check_failed) =
             self.receive_diagnostic_push(&key, &file, publish_params, receive_order)?;
         if self
@@ -6438,6 +6405,14 @@ impl LspManager {
     }
 
     fn server_key_for_file(&self, file_path: &Path, config: &Config) -> Option<ServerKey> {
+        let path = DocumentPath::new(file_path, config).ok();
+        if let Some(key) = path
+            .as_ref()
+            .and_then(|path| self.open_alias_keys(&path.canonical).into_iter().next())
+        {
+            return Some(key);
+        }
+        let file_path = path.as_ref().map_or(file_path, DocumentPath::selected);
         for def in servers_for_file(file_path, config) {
             // One inapplicable definition must not hide another live server.
             let Some(key) = server_key_for_definition(&def, file_path, config) else {
@@ -7303,11 +7278,19 @@ impl PreparedSpawn {
 
 struct StartupReplayDocument {
     path: PathBuf,
+    alias: Option<lsp_types::Uri>,
     version: i32,
     opened: bool,
     disk: DiskSnapshot,
     /// Save-notification write time and rust-analyzer check-begin count.
     saved: Option<(Instant, u64)>,
+}
+
+struct StartupReplayJob {
+    document: DocumentPath,
+    uri: Option<lsp_types::Uri>,
+    version: i32,
+    opened: bool,
 }
 
 struct StartupEventDelivery {
@@ -7338,21 +7321,37 @@ fn replay_startup_notifications(
     begins_read: Arc<std::sync::atomic::AtomicU64>,
     pid: u32,
     signal: &StartSignal,
-    jobs: Vec<(PathBuf, i32, bool)>,
+    jobs: Vec<StartupReplayJob>,
 ) -> StartupReplayResult {
     let mut result = StartupReplayResult {
         pid,
         documents: Vec::new(),
         error: None,
     };
-    for (path, version, opened) in jobs {
+    for StartupReplayJob {
+        document,
+        uri,
+        version,
+        opened,
+    } in jobs
+    {
+        let path = &document.canonical;
+        let mut alias = None;
         let mut write_attempted = false;
         let mut document_written = false;
         let sent = (|| -> Result<(DiskSnapshot, Option<(Instant, u64)>), LspError> {
             let captured_at = Instant::now();
             let content = read_file_content(&path)?;
             let disk = DiskSnapshot::for_content(&path, &content, captured_at);
-            let uri = uri_for_path(&path)?;
+            let uri = if opened {
+                let uri = document.selection_uri()?;
+                if document.alias.is_some() {
+                    alias = Some(uri.clone());
+                }
+                uri
+            } else {
+                uri.map_or_else(|| uri_for_path(path), Ok)?
+            };
             #[cfg(test)]
             if let Some(hook) = signal.replay_hook.lock().clone() {
                 hook();
@@ -7362,7 +7361,7 @@ fn replay_startup_notifications(
                 return Err(LspError::ProjectClosed);
             }
             let payload = if opened {
-                let language = language_id_for_path(&path, Some(&content));
+                let language = language_id_for_path(document.selected(), Some(&content));
                 serde_json::to_string(
                     &serde_json::json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri.as_str(), "languageId": language, "version": version, "text": content}}}),
                 )?
@@ -7388,7 +7387,8 @@ fn replay_startup_notifications(
         })();
         match sent {
             Ok((disk, saved)) => result.documents.push(StartupReplayDocument {
-                path,
+                path: document.canonical,
+                alias,
                 version,
                 opened,
                 disk,
@@ -7399,7 +7399,8 @@ fn replay_startup_notifications(
                     || (write_attempted && (!opened || matches!(error, LspError::Timeout(_))))
                 {
                     result.documents.push(StartupReplayDocument {
-                        path,
+                        path: document.canonical,
+                        alias,
                         version,
                         opened,
                         disk: DiskSnapshot::default(),
@@ -7433,7 +7434,7 @@ struct StartReservation {
     notification_versions: HashMap<PathBuf, i32>,
     /// Paths only: replay reads current disk text rather than retaining edits.
     /// New distinct paths are rejected at the cap, never silently evicted.
-    pending_notifications: HashSet<PathBuf>,
+    pending_notifications: HashMap<PathBuf, Option<PathBuf>>,
     removed_during_replay: HashSet<PathBuf>,
     /// The installed client instance whose writer is replaying these paths.
     replay_pid: Option<u32>,
@@ -7600,68 +7601,6 @@ enum FileServerStart {
     Wait,
     /// This thread reserved the server and starts it without the lock.
     Spawn(Box<PreparedSpawn>),
-}
-
-/// Start the servers for `file_path` without the manager lock (see
-/// [`ensure_server_for_file_detailed_unlocked`]), for a caller that then
-/// notifies or pulls under the lock. The path is canonicalized first, as the
-/// locked methods do; an unreadable path starts nothing.
-pub fn start_servers_for_file_unlocked<G>(lock: impl Fn() -> G, file_path: &Path, config: &Config)
-where
-    G: std::ops::DerefMut<Target = LspManager>,
-{
-    if let Ok(canonical_path) = canonicalize_for_lsp(file_path) {
-        ensure_server_for_file_detailed_unlocked(lock, &canonical_path, config);
-    }
-}
-
-/// The servers that would serve `file_path`, found without the manager lock
-/// and without starting anything. A caller that could not reach the manager
-/// in time reports these as pending rather than claiming nothing to wait for.
-pub fn expected_server_keys_for_file(file_path: &Path, config: &Config) -> Vec<ServerKey> {
-    let Ok(canonical_path) = canonicalize_for_lsp(file_path) else {
-        return Vec::new();
-    };
-    servers_for_file(&canonical_path, config)
-        .into_iter()
-        .filter_map(|def| server_key_for_definition(&def, &canonical_path, config))
-        .collect()
-}
-
-/// [`LspManager::ensure_file_open`] with any server start run without the
-/// manager lock (see [`ensure_server_for_file_detailed_unlocked`]). The
-/// document is opened under the lock once its servers run.
-pub fn ensure_file_open_unlocked<G>(
-    lock: impl Fn() -> G,
-    file_path: &Path,
-    config: &Config,
-) -> Result<EnsureFileOpenResult, LspError>
-where
-    G: std::ops::DerefMut<Target = LspManager>,
-{
-    let canonical_path = canonicalize_for_lsp(file_path)?;
-    for _ in 0..FILE_SERVER_RESTART_ATTEMPTS {
-        let outcomes = ensure_server_for_file_detailed_unlocked(&lock, &canonical_path, config);
-        if outcomes
-            .attempts
-            .iter()
-            .any(|attempt| matches!(attempt.result, ServerAttemptResult::InProgress { .. }))
-        {
-            return Err(LspError::ServerNotReady(START_IN_PROGRESS_REASON.into()));
-        }
-        let mut manager = lock();
-        // An idle sweep can detach a server after startup resolves. Restart
-        // outside the lock rather than returning an empty document-open result.
-        if outcomes
-            .successful
-            .iter()
-            .any(|key| !manager.clients.contains_key(key))
-        {
-            continue;
-        }
-        return manager.ensure_file_open(&canonical_path, config);
-    }
-    Err(LspError::ServerNotReady(START_IN_PROGRESS_REASON.into()))
 }
 
 /// rust-analyzer's own LSP request (not part of the LSP specification) that

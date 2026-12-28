@@ -172,6 +172,21 @@ fn note_place(path: &Path) {
     });
 }
 
+/// A recognized file operand of a command for which the scanner asks nothing.
+pub(super) fn note_read_operands<'a>(words: impl IntoIterator<Item = &'a str>, cwd: Option<&Path>) {
+    for word in words {
+        match scan::path_arg_target_from(word, cwd, cwd) {
+            scan::PathArgTarget::Path(path) => note_place(&path),
+            scan::PathArgTarget::Paths(paths, _) => paths.iter().for_each(|path| note_place(path)),
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn watching_places() -> bool {
+    PLACES.with_borrow(Option::is_some)
+}
+
 /// Run `scan`, a scan that asks a person, and also return the first part of
 /// the line that it can't read. `None` when it read the whole line, or can't
 /// say which part is to blame.

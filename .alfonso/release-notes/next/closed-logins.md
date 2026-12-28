@@ -1,0 +1,1 @@
+- AFT now tells the agent when the shell sandbox hides a saved login, so the agent doesn't mistake it for a missing file.

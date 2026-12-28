@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use lsp_types::request::Rename;
 use lsp_types::{RenameParams, WorkspaceEdit};
 
-use super::{ensure_file_open_unlocked, LspManager};
+use super::{canonicalize_for_lsp, ensure_file_open_unlocked, LspManager};
 use crate::config::Config;
 use crate::lsp::roots::ServerKey;
 use crate::lsp::LspError;
@@ -76,9 +76,31 @@ where
             lsp = lock();
         }
         let key = lsp.server_key_for_file(file_path, config)?;
+        if lsp.starting.contains_key(&key) {
+            return None;
+        }
         let observed = observe(&lsp, &key);
-        let client = lsp.client_for_file_mut(file_path, config)?;
-        (client.start_request::<R>(params), observed)
+        let alias = canonicalize_for_lsp(file_path)
+            .ok()
+            .and_then(|path| lsp.documents.get(&key)?.alias_uri(&path).cloned());
+        let client = lsp.clients.get_mut(&key)?;
+        let started = if let Some(uri) = alias {
+            serde_json::to_value(params)
+                .map_err(LspError::from)
+                .and_then(|mut params| {
+                    if let Some(document) = params
+                        .get_mut("textDocument")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        document
+                            .insert("uri".into(), serde_json::Value::String(uri.as_str().into()));
+                    }
+                    client.start_request_value(R::METHOD, params)
+                })
+        } else {
+            client.start_request::<R>(params)
+        };
+        (started, observed)
     };
     Some(
         started

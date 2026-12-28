@@ -285,6 +285,20 @@ impl BgBuffer {
         }
     }
 
+    pub(super) fn task_paths(&self) -> Option<&TaskPaths> {
+        match self {
+            Self::Pipes {
+                stdout: ArtifactSource::Registered { paths, .. },
+                ..
+            }
+            | Self::Pty {
+                combined: ArtifactSource::Registered { paths, .. },
+            } => Some(paths),
+            #[cfg(test)]
+            _ => None,
+        }
+    }
+
     pub fn read_tail(&self, max_bytes: usize) -> (String, bool) {
         let (mut text, truncated, gaps) = self.read_tail_with_gaps(max_bytes);
         let incomplete = push_read_gaps(&mut text, &gaps);

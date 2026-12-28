@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use aft_base::call_places;
 
 use crate::backup::{new_op_id, BackupStore};
-use crate::edit::guarded::{remove_seen, ReplaceError};
+use crate::edit::guarded::{remove_seen, replace_seen, ReplaceError};
 use crate::hashline::apply::{
     commit_registers_if_complete, plan_apply, ApplyPlan, FileClassification, FileResult,
     MutationState, PlannedFile, RegisterStore, SectionPlanInput, StagedRegisters,
@@ -730,9 +730,9 @@ fn execute_mutate(
         }
     };
 
-    if fault_is(ctx, ExecuteFault::BaselineDrift { step: step_index })
-        || !baseline_matches(&file.canonical_path, &file.baseline_bytes)
-    {
+    let drift_fault = fault_is(ctx, ExecuteFault::BaselineDrift { step: step_index });
+    let write_fault = fault_is(ctx, ExecuteFault::Write { step: step_index });
+    let drift = |ctx: &mut ExecuteContext<'_>, journaled: &mut bool| {
         // A drift stop never wrote the file. Its snapshot must not become the
         // user's next undo, or hide an earlier successful step's snapshot.
         if backup_id.is_some() {
@@ -745,7 +745,7 @@ fn execute_mutate(
                 log::warn!("hashline: could not discard stale undo snapshot: {error}");
             }
         }
-        return StepExec::Stopped {
+        StepExec::Stopped {
             outcomes: vec![failed_outcome(
                 &file.canonical_path,
                 &file.requested_path,
@@ -755,11 +755,22 @@ fn execute_mutate(
                 file.warnings.clone(),
             )],
             reason: "hashline_baseline_drift",
-        };
+        }
+    };
+    let path = &file.canonical_path;
+    let seen = if !path.exists() {
+        crate::edit::mutation::Version::missing(path)
+    } else if file.remove_file {
+        crate::edit::mutation::Version::existing(path, file.baseline_bytes.as_slice().into())
+    } else {
+        crate::edit::mutation::Version::without_content(path)
+    };
+    if drift_fault || !baseline_matches(path, &file.baseline_bytes) {
+        return drift(ctx, journaled);
     }
-    *journaled |= backup_id.is_some();
 
-    if fault_is(ctx, ExecuteFault::Write { step: step_index }) {
+    if write_fault {
+        *journaled |= backup_id.is_some();
         return StepExec::Stopped {
             outcomes: vec![failed_outcome(
                 &file.canonical_path,
@@ -774,7 +785,13 @@ fn execute_mutate(
     }
 
     if file.remove_file {
-        if let Err(error) = crate::edit::remote_links::unlink(&file.canonical_path) {
+        let removed = match remove_seen(path, &seen) {
+            Err(ReplaceError::Changed(_)) => return drift(ctx, journaled),
+            Err(ReplaceError::Failed(error)) => Err(error),
+            Ok(()) => Ok(()),
+        };
+        *journaled |= backup_id.is_some();
+        if let Err(error) = removed {
             if error.kind() != io::ErrorKind::NotFound {
                 return StepExec::Stopped {
                     outcomes: vec![failed_outcome(
@@ -807,7 +824,15 @@ fn execute_mutate(
         }]);
     }
 
-    let written = durable_write(&file.canonical_path, &file.final_bytes);
+    let written = match ensure_parent_dirs(path)
+        .map_err(ReplaceError::Failed)
+        .and_then(|()| replace_seen(path, &file.final_bytes, &seen))
+    {
+        Ok(write) => Ok(write.warnings),
+        Err(ReplaceError::Changed(_)) => return drift(ctx, journaled),
+        Err(ReplaceError::Failed(error)) => Err(error),
+    };
+    *journaled |= backup_id.is_some();
     if let Ok(write_warnings) = written.as_ref() {
         file.warnings.extend(write_warnings.iter().cloned());
     }
@@ -1473,6 +1498,56 @@ mod tests {
             registers,
             backups_enabled,
             fault,
+        }
+    }
+
+    #[test]
+    fn last_moment_save_survives_hashline_write_and_rem() {
+        use crate::edit::mutation::{lock_files, set_before_last_look};
+
+        for remove_file in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("file.txt");
+            fs::write(&path, "old\n").unwrap();
+            let _locks = lock_files(&[&path]);
+            let mut backups = backup_store(&temp.path().join("backups"));
+            let mut snapshots = SnapshotStore::new();
+            let mut registers = RegisterStore::new();
+            let mut execution = ctx(&mut backups, &mut snapshots, &mut registers, true, None);
+            let plan = PlannedFile {
+                canonical_path: path.clone(),
+                requested_path: "file.txt".into(),
+                baseline_bytes: b"old\n".to_vec(),
+                final_bytes: if remove_file {
+                    Vec::new()
+                } else {
+                    b"new\n".to_vec()
+                },
+                affected: AffectedRegion::default(),
+                remove_file,
+                warnings: Vec::new(),
+                repair_layers: Vec::new(),
+            };
+            let saved = path.clone();
+            set_before_last_look(
+                &path,
+                Some(std::sync::Arc::new(move || {
+                    fs::write(&saved, "saved meanwhile\n").unwrap();
+                })),
+            );
+            let mut journaled = false;
+            let outcome = execute_mutate(0, plan, "last-moment", &mut journaled, &mut execution);
+            set_before_last_look(&path, None);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "saved meanwhile\n");
+            assert!(matches!(
+                outcome,
+                StepExec::Stopped {
+                    reason: "hashline_baseline_drift",
+                    ..
+                }
+            ));
+            assert!(!journaled);
+            assert!(backups.history(SESSION, &path).is_empty());
         }
     }
 

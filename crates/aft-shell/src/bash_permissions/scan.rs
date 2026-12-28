@@ -1147,6 +1147,16 @@ fn scan_at_depth(
                 .collect();
             let parts = &path_parts;
             let words: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
+            if !function_call && scan_report::watching_places() {
+                super::working_directory::report_read_operands(
+                    node,
+                    source,
+                    recovered.map_or(&[][..], Vec::as_slice),
+                    head,
+                    &words,
+                    &tracked.bases(),
+                );
+            }
             // `find … -exec cp -t notes {} +`: without the words that `find`
             // adds, the command seems to copy nothing.
             unreadable |=

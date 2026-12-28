@@ -144,6 +144,135 @@ fn test_rename_applies_changes() {
     assert!(content.contains("\ngreet\n"), "content was: {content}");
 }
 
+#[cfg(unix)]
+fn linked_typescript_context() -> AppContext {
+    let config = Config {
+        lsp_servers: vec![
+            aft::config::UserServerDef {
+                id: "typescript".into(),
+                disabled: true,
+                ..Default::default()
+            },
+            aft::config::UserServerDef {
+                id: "linked-typescript-test".into(),
+                extensions: vec!["ts".into()],
+                binary: fake_server_path().display().to_string(),
+                root_markers: vec!["tsconfig.json".into()],
+                ..Default::default()
+            },
+        ],
+        ..Config::default()
+    };
+    AppContext::new(
+        Box::new(TreeSitterProvider::new()),
+        crate::context_storage::isolate(config),
+    )
+    .with_test_checkpoint_store()
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_typescript_rename_and_diagnostics_use_one_document() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("store")).unwrap();
+    fs::write(root.join("tsconfig.json"), "{}").unwrap();
+    let target = root.join("store/3f2a");
+    fs::write(&target, "let hello = 1;\nconsole.log(hello);\nhello;\n").unwrap();
+    let link = root.join("app.ts");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let ctx = linked_typescript_context();
+    ctx.lsp()
+        .set_extra_env("AFT_FAKE_LSP_RENAME_OPEN_DOCUMENT", "1");
+    let req: RawRequest = serde_json::from_value(serde_json::json!({
+        "id": "rename-link",
+        "command": "lsp_rename",
+        "file": link,
+        "line": 1,
+        "character": 5,
+        "new_name": "greet",
+    }))
+    .unwrap();
+    let response = serde_json::to_value(handle_lsp_rename(&req, &ctx)).unwrap();
+    assert_eq!(response["success"], true, "{response:#}");
+    assert!(link.is_symlink());
+    assert!(fs::read_to_string(&target)
+        .unwrap()
+        .starts_with("let greet"));
+
+    let config = ctx.config();
+    let reopened = ctx.lsp().ensure_file_open(&target, &config).unwrap();
+    assert_eq!(reopened.server_keys.len(), 1);
+    assert!(reopened.newly_opened.is_empty());
+
+    let content = "let greet = 2;\nconsole.log(greet);\ngreet;\n";
+    fs::write(&target, content).unwrap();
+    let outcome = ctx.lsp_notify_and_collect_diagnostics(&link, content, Duration::from_secs(10));
+    assert!(outcome.complete(), "{outcome:?}");
+    assert!(!outcome.diagnostics.is_empty(), "{outcome:?}");
+    assert!(outcome
+        .diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.file == target));
+
+    ctx.lsp().notify_file_closed(&target).unwrap();
+    let closed = custom_event(&ctx, "custom/documentClosed");
+    assert_eq!(
+        closed["uri"],
+        url::Url::from_file_path(&link).unwrap().as_str()
+    );
+}
+
+/// A server has one open document per name, whichever file the name leads to.
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_elsewhere_closes_its_previous_document() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("store")).unwrap();
+    fs::write(root.join("tsconfig.json"), "{}").unwrap();
+    let (first, second) = (root.join("store/3f2a"), root.join("store/9c1d"));
+    fs::write(&first, "export const first = 1;\n").unwrap();
+    fs::write(&second, "export const second = 2;\n").unwrap();
+    let link = root.join("app.ts");
+    let uri = url::Url::from_file_path(&link).unwrap();
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let ctx = linked_typescript_context();
+    let config = ctx.config();
+    let open_link = || {
+        let opened = crate::test_helpers::settled_lsp(&mut ctx.lsp(), |manager| {
+            manager.ensure_file_open(&link, &config)
+        });
+        assert_eq!(opened.unwrap().newly_opened.len(), 1);
+    };
+    open_link();
+
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    open_link();
+    assert_eq!(
+        custom_event(&ctx, "custom/documentClosed")["uri"],
+        uri.as_str()
+    );
+
+    // A file in the link's place, then a link in the file's place.
+    fs::remove_file(&link).unwrap();
+    fs::write(&link, "export const own = 3;\n").unwrap();
+    open_link();
+    assert_eq!(
+        custom_event(&ctx, "custom/documentClosed")["uri"],
+        uri.as_str()
+    );
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    open_link();
+    assert_eq!(
+        custom_event(&ctx, "custom/documentClosed")["uri"],
+        uri.as_str()
+    );
+}
+
 /// The server's positions are for the text it was sent. Someone else's save
 /// moves that text, so the edits must not be applied to it.
 #[test]

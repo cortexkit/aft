@@ -1,11 +1,9 @@
-//! AFT's lines about a command that failed because of its sandbox.
+//! AFT's lines about a command that ran in its sandbox.
 //!
 //! The system doesn't tell AFT what the sandbox refused, so the only evidence
-//! is what the command printed. A line of the output counts only if it is a
-//! program's whole message at the start of a line, and only together with a
-//! nonzero exit. [`app_launch_block`] and [`closed_login`] hold the messages
-//! and the other conditions of their cause. Each cause needs its own proof, so
-//! a result gets both lines only when both things happened.
+//! can come from the paths the command names or the diagnostics it prints.
+//! Each cause needs its own evidence. A login program's explanation takes
+//! precedence over a note about the login path.
 
 use super::app_launch_block;
 use super::buffer::BgBuffer;
@@ -30,7 +28,7 @@ pub(crate) struct Enforced {
 }
 
 /// What the sandbox kept from a command that has just ended.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Found {
     pub(super) app_launch: bool,
     pub(super) login: Option<MissedLogin>,
@@ -47,10 +45,27 @@ impl Found {
     ) -> Self {
         let app_launch = app_launch_block::applies(metadata, enforced.mounts);
         let login = metadata.closed_logins.is_some();
+        let paths = metadata
+            .closed_logins
+            .as_ref()
+            .is_some_and(|closed| closed.places.is_some());
         let saved_key_write = metadata.sandbox_confines_saved_keys;
-        if exit_code.is_none_or(|code| code == 0)
+        let failed = exit_code.is_some_and(|code| code != 0);
+        if exit_code.is_none()
             || metadata.remote.is_some()
-            || !(app_launch || login || saved_key_write)
+            || !(paths || failed && (app_launch || login || saved_key_write))
+        {
+            return Self::default();
+        }
+        #[cfg(unix)]
+        if exit_code == Some(i64::from(super::process::BOOTSTRAP_ABORTED_MARKER)) {
+            return Self::default();
+        }
+        if failed
+            && metadata.sandbox_native
+            && buffer
+                .task_paths()
+                .is_some_and(super::persistence::sandbox_marker_present)
         {
             return Self::default();
         }
@@ -59,17 +74,18 @@ impl Found {
             .text;
         let lines = lines(&output);
         Self {
-            app_launch: app_launch && app_launch_block::shown(&lines),
-            login: login
+            app_launch: failed && app_launch && app_launch_block::shown(&lines),
+            login: (failed && login)
                 .then(|| closed_login::find(metadata, &lines, enforced))
-                .flatten(),
-            saved_key_write: saved_key_write && saved_key_write::shown(&lines),
+                .flatten()
+                .or_else(|| closed_login::find_place(metadata, &lines, enforced, failed)),
+            saved_key_write: failed && saved_key_write && saved_key_write::shown(&lines),
         }
     }
 
-    pub(super) fn save(self, metadata: &mut PersistedTask) {
+    pub(super) fn save(&self, metadata: &mut PersistedTask) {
         metadata.app_launch_blocked = self.app_launch;
-        metadata.missed_login = self.login;
+        metadata.missed_login.clone_from(&self.login);
         metadata.saved_key_write_refused = self.saved_key_write;
     }
 }
@@ -85,7 +101,7 @@ pub(super) fn record(metadata: &mut PersistedTask, buffer: &BgBuffer, enforced: 
 pub fn append_notices(
     output: &mut String,
     app_launch_blocked: bool,
-    missed_login: Option<MissedLogin>,
+    missed_login: Option<&MissedLogin>,
     saved_key_write_refused: bool,
     trailer: Option<&str>,
 ) {

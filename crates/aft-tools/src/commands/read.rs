@@ -3267,7 +3267,7 @@ mod tests {
         };
 
         let cut = github_read_response(&request, completion(
-            "line one\n... (output truncated at 50KB, use start_line/end_line to read sections)\n",
+            "line one\n... (output truncated at 50KB, use startLine/endLine to read sections)\n",
             true,
             false,
         ), 1, None);

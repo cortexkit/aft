@@ -78,8 +78,9 @@ pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v15-callback-ownership+reco
 /// declares, and in place of the methods an unknown receiver keeps alive
 /// their name. 3 binds a JavaScript or TypeScript import to the file the
 /// module resolver prefers when several files share its stem, such as
-/// `user.service.ts` over `user.service.js`.
-const RESOLUTION_VERSION: u32 = 3;
+/// `user.service.ts` over `user.service.js`. 4 applies TypeScript's suffix
+/// substitution order when the importer writes a JavaScript extension.
+const RESOLUTION_VERSION: u32 = 4;
 
 /// The language of a resolver configuration file the call graph reads raw,
 /// or the start of it. A configuration record also holds the TODO markers

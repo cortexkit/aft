@@ -119,6 +119,76 @@ describe("doctor filters rendering", () => {
 });
 
 describe("runDoctorFilters", () => {
+  test("trust offers an untrusted project that brings only environment defaults", async () => {
+    captureConsole();
+    const root = process.cwd();
+    const trustPaths: unknown[] = [];
+    const code = await runDoctorFilters({
+      argv: ["trust"],
+      findBinary: () => "/bin/aft",
+      resolveAdapters: async () => [makeAdapter()],
+      selectMany: async (prompt, choices) => {
+        expect(prompt).toBe("Trust this project's environment defaults?");
+        expect(choices).toEqual([{ label: root, value: root }]);
+        return [root];
+      },
+      sendRequests: async (_binary, requests) => {
+        const request = requests[1];
+        if (request?.command === "trust_filter_project") {
+          trustPaths.push(request.project_root);
+          return [
+            { id: "cfg", success: true },
+            { id: "trust", success: true },
+          ];
+        }
+        return [
+          { id: "cfg", success: true },
+          {
+            id: "list",
+            success: true,
+            filters: [],
+            project_has_env: true,
+            project_env_trusted: false,
+          },
+        ];
+      },
+    });
+    expect(code).toBe(0);
+    expect(trustPaths).toEqual([root]);
+  });
+
+  test("untrust can select a linked worktree without withdrawing trust for its main checkout", async () => {
+    captureConsole();
+    const root = process.cwd();
+    const untrustPaths: unknown[] = [];
+    const code = await runDoctorFilters({
+      argv: ["untrust"],
+      findBinary: () => "/bin/aft",
+      resolveAdapters: async () => [makeAdapter()],
+      selectMany: async (_prompt, choices) => {
+        expect(choices.map((choice) => choice.value)).toEqual(["/trusted/main", root]);
+        return [root];
+      },
+      sendRequests: async (_binary, requests) => {
+        for (const request of requests) {
+          if (request.command === "untrust_filter_project") untrustPaths.push(request.project_root);
+        }
+        return [
+          { id: "cfg", success: true },
+          {
+            id: "list",
+            success: true,
+            trusted_projects: ["/trusted/main"],
+            project_env_trusted: true,
+            project_trusted: false,
+          },
+        ];
+      },
+    });
+    expect(code).toBe(0);
+    expect(untrustPaths).toEqual([root]);
+  });
+
   test("trust --list uses bridge list response", async () => {
     const lines = captureConsole();
     const code = await runDoctorFilters({

@@ -17,7 +17,7 @@ fn a_line_page_stops_at_the_file_read_byte_and_line_bounds() {
     assert!(cut);
     assert!(content.len() <= MAX_PAGE_BYTES + 100, "{}", content.len());
     assert!(content
-        .ends_with("... (output truncated at 50KB, use start_line/end_line to read sections)\n"));
+        .ends_with("... (output truncated at 50KB, use startLine/endLine to read sections)\n"));
     let completion = complete(
         &canonical,
         page.clone(),

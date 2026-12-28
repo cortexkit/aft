@@ -1,0 +1,12 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-shell/src/lib.rs"
+  ],
+  "note": "Fourteenth batch: closed logins explained, saves in the last moment kept, navigation through links, PowerShell output, one start for each sudo approval, true reasons for rescans. Search candidates, scoring and rendering don't change; ranked rows must stay byte-identical to the committed reference."
+}

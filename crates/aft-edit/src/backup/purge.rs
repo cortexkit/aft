@@ -192,8 +192,11 @@ impl PurgeTarget {
     pub fn classify(&self, saved: &Path, recorded_resolved: bool) -> SavedPathMatch {
         if self.entry_only {
             let file = self.linked_file.as_deref();
-            let matches =
-                |path: &Path| path == self.given || path == self.location || Some(path) == file;
+            let matches = |path: &Path| {
+                path == self.given
+                    || path == self.location
+                    || file.is_some_and(|file| same_saved_file(path, file))
+            };
             return if matches(saved) || (!recorded_resolved && matches(&canonicalize_key(saved))) {
                 SavedPathMatch::Selected
             } else if !recorded_resolved
@@ -229,7 +232,9 @@ impl PurgeTarget {
         } else {
             canonicalize_key(saved)
         };
-        if saved_location.starts_with(&self.location) {
+        if saved_location.starts_with(&self.location)
+            || same_saved_file(&saved_location, &self.location)
+        {
             SavedPathMatch::Selected
         } else {
             SavedPathMatch::Unrelated
@@ -239,6 +244,13 @@ impl PurgeTarget {
     fn selects(&self, saved: &Path, recorded_resolved: bool) -> bool {
         self.classify(saved, recorded_resolved) == SavedPathMatch::Selected
     }
+}
+
+/// A differently spelled leaf can still be the same entry. Keep the saved
+/// parent fixed so a symlink installed there later cannot redirect the purge.
+fn same_saved_file(saved: &Path, location: &Path) -> bool {
+    saved == location
+        || (saved.parent() == location.parent() && canonicalize_key(saved) == location)
 }
 
 /// Totals for one side of a report: what matched, or what was removed.

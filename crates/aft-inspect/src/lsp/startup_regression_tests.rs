@@ -342,7 +342,7 @@ fn file_change_during_cancelled_startup_is_not_replayed() {
     assert_eq!(queued, vec![(f.key.clone(), 1)]);
     assert!(f.manager.lock().starting[&f.key]
         .pending_notifications
-        .contains(&canonicalize_for_lsp(&f.file).unwrap()));
+        .contains_key(&canonicalize_for_lsp(&f.file).unwrap()));
     f.manager.lock().quiesce();
     pause.resume.send(()).unwrap();
     done_rx.recv_timeout(WAIT).unwrap();
@@ -471,12 +471,14 @@ fn startup_notification_path_bound_rejects_instead_of_dropping() {
                 .insert(f.file.with_file_name(format!("{index}.reserved")), 1);
         }
         assert_eq!(
-            manager.queue_startup_notification(&f.key, &f.file).unwrap(),
+            manager
+                .queue_startup_notification(&f.key, &DocumentPath::canonical_only(f.file.clone()))
+                .unwrap(),
             2
         );
         let extra = f.file.with_file_name("over-cap.reserved");
         let error = manager
-            .queue_startup_notification(&f.key, &extra)
+            .queue_startup_notification(&f.key, &DocumentPath::canonical_only(extra.clone()))
             .unwrap_err();
         assert_eq!(
             STARTUP_NOTIFICATION_QUEUE_FULL,
@@ -491,7 +493,7 @@ fn startup_notification_path_bound_rejects_instead_of_dropping() {
         );
         assert!(!manager.starting[&f.key]
             .pending_notifications
-            .contains(&extra));
+            .contains_key(&extra));
     }
     f.manager.lock().quiesce();
     pause.resume.send(()).unwrap();

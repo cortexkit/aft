@@ -156,7 +156,7 @@ fn handle_append_with_open(
     req: &RawRequest,
     ctx: &AppContext,
     op_id: &str,
-    open: impl FnOnce(&Path) -> std::io::Result<(std::fs::File, bool)>,
+    open: impl FnOnce(&Path, bool) -> std::io::Result<(std::fs::File, bool)>,
 ) -> Response {
     let file = match req
         .params
@@ -254,6 +254,7 @@ fn handle_append_with_open(
     }
 
     let version = edit::mutation::Version::read(path.as_path());
+    let existed = version.exists();
     edit::mutation::before_check(path.as_path());
     let file_locks = edit::mutation::lock_files(&[path.as_path()]);
     if let Err(error) = version.check(path.as_path()) {
@@ -306,24 +307,41 @@ fn handle_append_with_open(
     let before_content = std::str::from_utf8(&before_bytes).unwrap_or_default();
     let append_content = &*appended_with_file_endings(before_content, append_content);
 
-    // Opening creates a missing file, so the check belongs before it.
+    let discard = || {
+        ctx.backup().lock().discard_latest_operation_entry_for_path(
+            req.session(),
+            op_id,
+            path.as_path(),
+        );
+    };
+    let changed = |error: crate::error::AftError| {
+        discard();
+        Response::error(&req.id, error.code(), error.to_string())
+    };
     let may_write = aft_base::settings_approval::before_write(path.as_path());
     let watched = aft_base::settings_notes::watch(path.as_path());
-    let (mut file_handle, read_access) = match may_write.and_then(|()| open(path.as_path())) {
-        Ok(opened) => opened,
-        Err(error) => {
-            ctx.backup().lock().discard_latest_operation_entry_for_path(
-                req.session(),
-                op_id,
-                path.as_path(),
-            );
-            return Response::error(
-                &req.id,
-                "write_error",
-                format!("edit_match append: failed to open {}: {}", file, error),
-            );
+    // Creating the file is itself a write. For an existing file, open without
+    // creating anything and check again just before appending to the handle.
+    if !existed && may_write.is_ok() {
+        if let Err(error) = edit::guarded::check_seen(path.as_path(), &version) {
+            return changed(error);
         }
-    };
+    }
+    let (mut file_handle, read_access) =
+        match may_write.and_then(|()| open(path.as_path(), !existed)) {
+            Ok(opened) => opened,
+            Err(error) => {
+                if let Err(conflict) = version.check(path.as_path()) {
+                    return changed(conflict);
+                }
+                discard();
+                return Response::error(
+                    &req.id,
+                    "write_error",
+                    format!("edit_match append: failed to open {}: {}", file, error),
+                );
+            }
+        };
 
     let original_len = match file_handle.metadata() {
         Ok(metadata) => metadata.len(),
@@ -343,6 +361,11 @@ fn handle_append_with_open(
             .lock()
             .discard_operation_entries(req.session(), op_id);
         return Response::error(&req.id, "denied_floor", error.to_string());
+    }
+    if existed {
+        if let Err(error) = edit::guarded::check_seen(path.as_path(), &version) {
+            return changed(error);
+        }
     }
     if let Err((bytes_written, error, restore_error)) = append_with_rollback(
         &mut file_handle,
@@ -589,15 +612,15 @@ fn handle_append_with_open(
     Response::success(&req.id, result)
 }
 
-fn open_append_file(path: &Path) -> std::io::Result<(std::fs::File, bool)> {
+fn open_append_file(path: &Path, create_new: bool) -> std::io::Result<(std::fs::File, bool)> {
     let entry = HeldEntry::for_content(path)?;
-    match entry.open_append(true) {
+    match entry.open_append(true, create_new) {
         Ok(file) => Ok((file, true)),
         // Read access enables verified rollback, but is not a prerequisite for
         // appending when the caller has chosen to proceed without a backup.
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            entry.open_append(false).map(|file| (file, false))
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => entry
+            .open_append(false, create_new)
+            .map(|file| (file, false)),
         Err(error) => Err(error),
     }
 }
@@ -1504,6 +1527,39 @@ mod tests {
     use super::handle_edit_match;
 
     #[test]
+    fn last_moment_save_survives_append() {
+        use crate::edit::mutation::set_before_last_look;
+
+        for existed in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let file = root.path().join("a.txt");
+            if existed {
+                fs::write(&file, "old\n").unwrap();
+            }
+            let ctx = crate::test_context(Box::new(StubProvider), Config::default());
+            let req: RawRequest = serde_json::from_value(serde_json::json!({
+                "id": "append", "command": "edit_match", "file": file, "appendContent": "more",
+            }))
+            .unwrap();
+            let saved = file.clone();
+            set_before_last_look(
+                &file,
+                Some(std::sync::Arc::new(move || {
+                    fs::write(&saved, "saved meanwhile\n").unwrap();
+                })),
+            );
+            let response = super::handle_append(&req, &ctx, "append-with-save");
+            set_before_last_look(&file, None);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "saved meanwhile\n");
+            assert_eq!(
+                response.data["code"], "file_changed_since_read",
+                "{response:?}"
+            );
+            assert!(ctx.backup().lock().history(req.session(), &file).is_empty());
+        }
+    }
+
+    #[test]
     fn edit_review_opus_1_undo_skips_failed_append_open() {
         use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
 
@@ -1528,7 +1584,7 @@ mod tests {
         fs::write(&file, b"current").unwrap();
         ctx.backup().lock().record_post_mutation_states();
 
-        let response = super::handle_append_with_open(&req, &ctx, "failed", |_| {
+        let response = super::handle_append_with_open(&req, &ctx, "failed", |_, _| {
             Err(std::io::ErrorKind::PermissionDenied.into())
         });
         assert_eq!(response.data["code"], "write_error", "{response:?}");
