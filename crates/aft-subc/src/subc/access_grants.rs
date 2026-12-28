@@ -236,11 +236,38 @@ pub fn register(
     identity: &RouteIdentity,
     ctx: &AppContext,
 ) -> Result<(), subc_protocol::ErrorBody> {
+    register_with_reason(identity, ctx).map_err(Into::into)
+}
+
+#[derive(Debug)]
+pub(super) enum RegistrationError {
+    OwnerUnauthorized,
+    Unavailable(subc_protocol::ErrorBody),
+}
+
+impl From<subc_protocol::ErrorBody> for RegistrationError {
+    fn from(error: subc_protocol::ErrorBody) -> Self {
+        Self::Unavailable(error)
+    }
+}
+
+impl From<RegistrationError> for subc_protocol::ErrorBody {
+    fn from(error: RegistrationError) -> Self {
+        match error {
+            RegistrationError::OwnerUnauthorized => {
+                refusal("grants_scope_refused", "scope owner is not authorized")
+            }
+            RegistrationError::Unavailable(error) => error,
+        }
+    }
+}
+
+pub(super) fn register_with_reason(
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+) -> Result<(), RegistrationError> {
     let Some(db) = ctx.db() else {
-        return Err(refusal(
-            "grants_unavailable",
-            "scope persistence unavailable",
-        ));
+        return Err(refusal("grants_unavailable", "scope persistence unavailable").into());
     };
     let conn = db
         .lock()
@@ -260,7 +287,7 @@ fn register_on(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
     ctx: &AppContext,
-) -> Result<(), subc_protocol::ErrorBody> {
+) -> Result<(), RegistrationError> {
     register_scope_rows(conn, identity, ctx)?;
     scope_registered().notify_waiters();
     super::scope_watch::changed(super::scope_watch::Source::Grants);
@@ -271,16 +298,13 @@ fn register_scope_rows(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
     ctx: &AppContext,
-) -> Result<(), subc_protocol::ErrorBody> {
+) -> Result<(), RegistrationError> {
     if identity
         .scope
         .as_ref()
         .is_some_and(|stamp| !stamp.owner_authorized)
     {
-        return Err(refusal(
-            "grants_scope_refused",
-            "scope owner is not authorized",
-        ));
+        return Err(RegistrationError::OwnerUnauthorized);
     }
     let mut config = ctx.config().as_ref().clone();
     config.project_root = Some(identity.project_root.clone());
