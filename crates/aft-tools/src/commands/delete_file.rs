@@ -195,7 +195,10 @@ mod incident_tests {
                 };
                 assert!(response.success, "{:?}", response.data);
                 let backup = ctx.backup().lock();
-                backup.try_history("native", &path).unwrap();
+                assert!(matches!(
+                    backup.try_history("native", &path),
+                    Err(crate::error::AftError::BackupsDisabled)
+                ));
                 assert_eq!(
                     backup.latest_skipped_reason_for_undo("native", None),
                     Some(crate::backup::BackupSkippedReason::Disabled)
