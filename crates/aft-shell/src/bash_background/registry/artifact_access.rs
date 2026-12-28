@@ -390,7 +390,8 @@ impl BgTaskRegistry {
                     .contains(&b'\n')
             {
                 // A chunk may mix a partial or over-limit line with short
-                // complete lines. Retry the lines separately, with the halo.
+                // complete lines. Retry each line with the surrounding bytes
+                // needed for masking.
                 let mut from = start;
                 for line in bytes[start..end].split_inclusive(|byte| *byte == b'\n') {
                     let to = from + line.len();

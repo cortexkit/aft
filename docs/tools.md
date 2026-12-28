@@ -377,6 +377,7 @@ running under the 30-minute (or explicit `timeout`) kill cap. `bash({ timeout: 2
 briefly then hard-kills at 2s. `background: true` skips polling entirely.
 
 Command output in tool replies, including structured results for scripts, and in completion previews masks known credential formats and secret-named child environment values. Saved output files are unchanged: `read` and `grep` still see their original contents.
+The host fallback runs without AFT after explicit approval and does not apply this masking.
 After a daemon restart, direct replies use the environment the command would inherit now and still mask known formats; output stays withheld for commands that use a saved-key placeholder such as `{{ck-secret:example}}`. An opaque credential supplied only by an environment provider or a per-call override may not be recognized in output from a command that was already running when AFT restarted. Completion notices replay saved masked previews unchanged, and withhold a new preview if the original secret values are unavailable. A substring watch always reports its own pattern as the matched text, and its `each_line` rows show the pattern even where it is part of a masked credential (the rest of the credential stays masked).
 
 **Foreground example:**
