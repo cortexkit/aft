@@ -121,7 +121,10 @@ pub(super) fn spawn_detached_child(
             shell_path.as_os_str().to_os_string(),
             OsString::from(super::super::process::shell_command_text(
                 shell,
-                prepared.command_text()?,
+                payload
+                    .command_text
+                    .to_str()
+                    .expect("prepared command is UTF-8"),
             )),
             OsString::from(crate::sandbox_spawn::CHILD_EXIT_FD.to_string()),
             pipeline_status_path,
