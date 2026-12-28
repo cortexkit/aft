@@ -177,11 +177,12 @@ pub fn shells_format_scan_overlap() -> usize {
 }
 
 /// A word still being written can have a recognizable key prefix before the
-/// full value is long enough for the redactor. Complete matches are masked as
-/// usual, rather than delaying the line that contains them.
+/// full value is long enough for the redactor. The word starts after any
+/// character that no key contains, as in `TOKEN=ghp_`. Complete matches are
+/// masked as usual, rather than delaying the line that contains them.
 pub fn unfinished_key_word_at_end(text: &str) -> bool {
     let word = text
-        .rsplit(char::is_whitespace)
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
         .next()
         .unwrap_or_default()
         .trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
@@ -2464,6 +2465,21 @@ mod tests {
             first + &second,
             format!("{prefix}{SECRET_PLACEHOLDER}{suffix}")
         );
+    }
+
+    #[test]
+    fn a_key_word_attached_to_its_name_counts_as_unfinished() {
+        for text in [
+            "GITHUB_TOKEN=ghp_synthetic",
+            "token:sk-abc",
+            "\"key\": \"cfut_ab",
+            "credential= ghp_synthetic",
+        ] {
+            assert!(super::unfinished_key_word_at_end(text), "{text}");
+        }
+        for text in ["GITHUB_TOKEN=", "ghp_synthetic\n", "ghp_synthetic done", ""] {
+            assert!(!super::unfinished_key_word_at_end(text), "{text}");
+        }
     }
 
     #[test]
