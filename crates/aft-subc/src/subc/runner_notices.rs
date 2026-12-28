@@ -2241,6 +2241,8 @@ async fn call_if_current(
                 let _ = consumer.close().await;
                 return Err(Outcome::Accepted);
             }
+            // Notice calls only read the terminal reply. Live model-change
+            // events belong to the runner subscription, not notice delivery.
             let result = consumer
                 .request(
                     &route,
