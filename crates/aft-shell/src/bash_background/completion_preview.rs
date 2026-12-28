@@ -803,24 +803,38 @@ impl BgTaskRegistry {
             })
             .unwrap_or_default();
         let empty = crate::log_redact::SecretValues::default();
-        let rendered = {
-            task.completion_secrets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .or_else(|| restart_safe.then_some(&empty))
-                .ok_or_else(UnavailablePreview::restart)
-                .and_then(|secrets| {
-                    Self::mask_window_with_values(
-                        bytes,
-                        range,
-                        starts_capture,
-                        ends_capture,
-                        secrets,
-                        ticket_digest.as_deref(),
-                    )
-                })?
+        let guard = task
+            .completion_secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let secrets = if let Some(secrets) = guard.as_ref() {
+            secrets
+        } else {
+            if !restart_safe {
+                return Err(UnavailablePreview::restart());
+            }
+            // Pushed notices keep the whole-line requirement after restart;
+            // an explicit watch reply can still use a bounded amount of
+            // surrounding output to check for credentials.
+            let text = String::from_utf8_lossy(bytes);
+            let shown = lossy_watch_offset(bytes, range.start, false)
+                ..lossy_watch_offset(bytes, range.end, true);
+            if whole_lines(&text, shown, starts_capture, ends_capture)
+                .is_none_or(|line| line.len() > WATCH_PREVIEW_LINE_CAP_BYTES)
+            {
+                return Err(UnavailablePreview::line_limit());
+            }
+            &empty
         };
+        let rendered = Self::mask_window_with_values(
+            bytes,
+            range,
+            starts_capture,
+            ends_capture,
+            secrets,
+            ticket_digest.as_deref(),
+        )?;
+        drop(guard);
         Ok((rendered, task))
     }
 
