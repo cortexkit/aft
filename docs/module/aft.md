@@ -1983,7 +1983,7 @@ Look closer:
 
 Clean up:
 
-- `npx @cortexkit/aft@latest backups purge --path <file or folder>` shows which copies for undo would be deleted. Add `--yes` to delete them.
+- `npx @cortexkit/aft@latest backups purge --path <file or folder>` shows which copies would be deleted from this computer's undo history. Add `--yes` to delete them.
 - `npx @cortexkit/aft@latest cache clean-old` deletes the old indexes after you moved the cache to another disk with `/storage/cache_dir`. Stop CortexKit first with `ck stack stop`, and start it again afterwards with `ck stack start`. The command lists the folders and asks.
 - `npx @cortexkit/aft@latest doctor --clear` lets you choose which downloads to delete.
 

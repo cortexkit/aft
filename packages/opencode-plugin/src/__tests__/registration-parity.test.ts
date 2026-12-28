@@ -489,7 +489,8 @@ describe("v0.49 canonical path and subc inventories", () => {
       type: "integer",
       minimum: 1,
       maximum: Number.MAX_SAFE_INTEGER,
-      description: "Add this many milliseconds to the running task's kill limit.",
+      description:
+        "Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.",
     };
     for (const schema of [
       schemaForOpenCode(direct),
@@ -498,6 +499,16 @@ describe("v0.49 canonical path and subc inventories", () => {
     ]) {
       expect(pointer(schema, "/extend_timeout")).toMatchObject(expected);
       expect(schema.required).not.toContain("extend_timeout");
+    }
+  });
+
+  test("safety limits purge to this computer's undo history in every host", () => {
+    const config = { disabled_tools: [] };
+    const opencode = openCodeTools(config).aft_safety as { description: string };
+    const pi = capturePiTools(config).get("aft_safety")!;
+    const subc = buildSubcToolSchemas().safety;
+    for (const description of [opencode.description, pi.description, subc.description]) {
+      expect(description).toMatch(/purge[^\n]*from this computer's undo history/);
     }
   });
 

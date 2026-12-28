@@ -1016,7 +1016,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
 }
 
 /// Reply text for `aft_safety` op `purge`: what was removed, what could not
-/// be, and that none of it can be recovered.
+/// be, and where copies may still exist.
 fn format_safety_purge(response: &serde_json::Map<String, Value>) -> String {
     let path = json_string_field(response, "path").unwrap_or_else(|| "(path)".to_string());
     let stacks = number_field(response, "undo_stacks_removed").unwrap_or(0);
@@ -1065,10 +1065,7 @@ fn format_safety_purge(response: &serde_json::Map<String, Value>) -> String {
             .unwrap_or("unknown error");
         lines.push(format!("not removed: {target}: {error}"));
     }
-    lines.push(format!(
-        "This cannot be undone: the removed copies are gone and {} undo or restore cannot bring them back.",
-        aft_base::host_tool_names::reply_tool_name("aft_safety")
-    ));
+    lines.push("This cannot be undone: the copies are gone from the undo history on this computer. An earlier move, archive or backup of this chat may still hold one. If the file held a secret, change that secret.".to_string());
     lines.join("\n")
 }
 

@@ -229,7 +229,7 @@ pub const COMMANDS: &[Command] = &[
         value!("--live", "seconds", "Measure --writes over a live interval.", true),
     ], json_flag: Some("--json")),
     command!("backups", "<command> [--help|-h]", "Manage undo backups."),
-    command!("backups purge", "[options]", "Preview or remove undo backups. Specify --path, --session, or both.", options: &[
+    command!("backups purge", "[options]", "Preview or remove undo backups from this computer's undo history. Specify --path, --session, or both.", options: &[
         value!("--path", "file-or-dir", "Select backups for a file or under a directory.", true),
         value!("--session", "id", "Select backups from one session.", true),
         value!("--harness", "name", "Select one harness's backup namespace.", true),

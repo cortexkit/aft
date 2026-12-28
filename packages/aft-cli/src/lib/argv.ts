@@ -63,7 +63,8 @@ export const CLI_LEVELS = [
   { path: "backups", description: "Manage undo backups." },
   {
     path: "backups purge",
-    description: "Preview or remove undo backups. Specify --path, --session, or both.",
+    description:
+      "Preview or remove undo backups from this computer's undo history. Specify --path, --session, or both.",
     options: [
       value("--path", "file-or-dir", "Select backups for a file or under a directory.", true),
       value("--session", "id", "Select backups from one session.", true),

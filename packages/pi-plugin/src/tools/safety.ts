@@ -172,7 +172,10 @@ export function buildSafetySections(args: unknown, payload: unknown, theme: Them
       failures.length > 0
         ? `${theme.fg("warning", "not removed")}\n${failures.map((entry) => `  ↳ ${asString(entry.target) ?? "(unknown)"}: ${asString(entry.error) ?? "unknown error"}`).join("\n")}`
         : "",
-      theme.fg("warning", "This cannot be undone."),
+      theme.fg(
+        "warning",
+        "This cannot be undone: the copies are gone from the undo history on this computer. An earlier move, archive or backup of this chat may still hold one. If the file held a secret, change that secret.",
+      ),
     ].filter((section) => section.length > 0);
   }
 
@@ -219,7 +222,7 @@ export function registerSafetyTool(pi: ExtensionAPI, ctx: PluginContext): void {
       name: "aft_safety",
       label: "safety",
       description:
-        "`undo` reverts a tool call (omit path) or latest file snapshot (irreversible); `history` lists snapshots; `checkpoint` saves named snapshots on disk across restarts, expiring after 14 days (contents may include secrets); `restore` restores a checkpoint, optionally scoped by path/files; `list` lists checkpoints, or every saved file in the checkpoint given by `name`, without restoring; `purge` permanently deletes this session's undo backups and checkpoint copies of a file or directory `path` (cannot be undone). Undo keeps 20 snapshots/file (oldest evicted).",
+        "`undo` reverts a tool call (omit path) or latest file snapshot (irreversible); `history` lists snapshots; `checkpoint` saves named snapshots on disk across restarts, expiring after 14 days (contents may include secrets); `restore` restores a checkpoint, optionally scoped by path/files; `list` lists checkpoints, or every saved file in the checkpoint given by `name`, without restoring; `purge` permanently deletes this session's undo backups and checkpoint copies of a file or directory `path` from this computer's undo history (cannot be undone). Undo keeps 20 snapshots/file (oldest evicted).",
       parameters: SafetyParams,
       async execute(
         _toolCallId: string,

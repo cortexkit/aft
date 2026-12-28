@@ -1,0 +1,1 @@
+- Clarified that timeout extensions are local and purging undo history may leave copies in chats previously moved, archived, or backed up.

@@ -564,6 +564,7 @@ const ZOOM_AMBIGUITY_MENU = [
 ].join("\n");
 
 const CALLGRAPH_BUILDING_MESSAGE = "The call graph for this folder is still being built. Retry in about a minute; meanwhile zoom on the symbol or grep for its name, which don't give resolved callers.";
+const PURGE_FOOTER = "This cannot be undone: the copies are gone from the undo history on this computer. An earlier move, archive or backup of this chat may still hold one. If the file held a secret, change that secret.";
 
 const FORMAT_CASES: FormatCase[] = [
   {
@@ -596,7 +597,21 @@ const FORMAT_CASES: FormatCase[] = [
       checkpoints_pruned: [{ name: "pre-edit", files_removed: 1 }],
       checkpoints_dropped: ["only-secret"], complete: true, failures: [], irreversible: true,
     },
-    server_text: `purged ${PROJECT_ROOT}/secret.env\nundo: removed 3 backup(s) of 1 file(s)\ncheckpoints pruned: pre-edit (1 file(s) removed)\ncheckpoints dropped: only-secret\nThis cannot be undone: the removed copies are gone and aft_safety undo or restore cannot bring them back.`,
+    server_text: `purged ${PROJECT_ROOT}/secret.env\nundo: removed 3 backup(s) of 1 file(s)\ncheckpoints pruned: pre-edit (1 file(s) removed)\ncheckpoints dropped: only-secret\n${PURGE_FOOTER}`,
+  },
+  {
+    name: "safety_purge_partial",
+    tool_name: "safety",
+    agent_args: { op: "purge", path: "secret.env" },
+    native_response_json: {
+      id: "1", success: true, path: `${PROJECT_ROOT}/secret.env`,
+      undo_stacks_removed: 1, undo_entries_removed: 3,
+      checkpoints_pruned: [{ name: "pre-edit", files_removed: 1 }],
+      checkpoints_dropped: [], complete: false,
+      failures: [{ target: "checkpoint only-secret", error: "permission denied" }],
+      irreversible: true,
+    },
+    server_text: `purged ${PROJECT_ROOT}/secret.env (incomplete)\nundo: removed 3 backup(s) of 1 file(s)\ncheckpoints pruned: pre-edit (1 file(s) removed)\nnot removed: checkpoint only-secret: permission denied\n${PURGE_FOOTER}`,
   },
   ...BASH_OUTCOMES.flatMap(([name, output]): FormatCase[] => [
     {

@@ -10,8 +10,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "c63922a10706cbfc6f35734b3ac8bb9100267bc12f14419a32d8d6eb576b4959",
-      "catalog_digest": "c63922a10706cbfc6f35734b3ac8bb9100267bc12f14419a32d8d6eb576b4959",
+      "generation": "a59b5ad707ed2f7496dd2a11fb89d371d0f0756b3b55438c6151ccc0017989dc",
+      "catalog_digest": "a59b5ad707ed2f7496dd2a11fb89d371d0f0756b3b55438c6151ccc0017989dc",
       "tools": [
         {
           "remote": true,
@@ -961,7 +961,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory) from this computer's undo history; cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1034,7 +1034,7 @@
                 "maximum": 9007199254740991
               },
               "extend_timeout": {
-                "description": "Add this many milliseconds to the running task's kill limit.",
+                "description": "Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -1258,8 +1258,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "5f173db6b2614954835f759febd8301d27a5048924e1e73d9513b65c945afdff",
-      "catalog_digest": "5f173db6b2614954835f759febd8301d27a5048924e1e73d9513b65c945afdff",
+      "generation": "c8637555b953222d0b590eff6e1ae40cd54d1c93a271cd8cbe300dec60f6975c",
+      "catalog_digest": "c8637555b953222d0b590eff6e1ae40cd54d1c93a271cd8cbe300dec60f6975c",
       "tools": [
         {
           "remote": true,
@@ -2279,7 +2279,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory) from this computer's undo history; cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2352,7 +2352,7 @@
                 "maximum": 9007199254740991
               },
               "extend_timeout": {
-                "description": "Add this many milliseconds to the running task's kill limit.",
+                "description": "Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -3528,8 +3528,8 @@
     "powershell_available": false,
     "remote_runs": true,
     "reply": {
-      "generation": "3653ece6aa2da5fec5309d9cd612ebb3e6c8de2f03c71753a5a3862e41197339",
-      "catalog_digest": "3653ece6aa2da5fec5309d9cd612ebb3e6c8de2f03c71753a5a3862e41197339",
+      "generation": "eac27cc03ba70a0f22b4a827706174f6e542cf5ff3044edd4e7efb7e703956f3",
+      "catalog_digest": "eac27cc03ba70a0f22b4a827706174f6e542cf5ff3044edd4e7efb7e703956f3",
       "tools": [
         {
           "remote": true,
@@ -4491,7 +4491,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory) from this computer's undo history; cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4564,7 +4564,7 @@
                 "maximum": 9007199254740991
               },
               "extend_timeout": {
-                "description": "Add this many milliseconds to the running task's kill limit.",
+                "description": "Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -4789,8 +4789,8 @@
     "powershell_available": true,
     "remote_runs": true,
     "reply": {
-      "generation": "e06cf61df52b8663cfa8fd646d657b6d1c90515fd031f41cad0e14715395f376",
-      "catalog_digest": "e06cf61df52b8663cfa8fd646d657b6d1c90515fd031f41cad0e14715395f376",
+      "generation": "e195c346a4d17e52ce0f74e9ffaaa8fb3c2e4f5e4e7713b589f6b7f1a5d6f71e",
+      "catalog_digest": "e195c346a4d17e52ce0f74e9ffaaa8fb3c2e4f5e4e7713b589f6b7f1a5d6f71e",
       "tools": [
         {
           "remote": true,
@@ -5822,7 +5822,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory) from this computer's undo history; cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5895,7 +5895,7 @@
                 "maximum": 9007199254740991
               },
               "extend_timeout": {
-                "description": "Add this many milliseconds to the running task's kill limit.",
+                "description": "Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -6120,8 +6120,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "e1b110342bfc9dd44624c486c6bdb1d255148a637f55c5e8683b6629fee7ddf2",
-      "catalog_digest": "e1b110342bfc9dd44624c486c6bdb1d255148a637f55c5e8683b6629fee7ddf2",
+      "generation": "1e2620b63eab75c00f41a6c127999994f586e48fe89f0568ee820600cd43ead2",
+      "catalog_digest": "1e2620b63eab75c00f41a6c127999994f586e48fe89f0568ee820600cd43ead2",
       "tools": [
         {
           "remote": true,
@@ -7071,7 +7071,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory) from this computer's undo history; cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7144,7 +7144,7 @@
                 "maximum": 9007199254740991
               },
               "extend_timeout": {
-                "description": "Add this many milliseconds to the running task's kill limit.",
+                "description": "Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -7297,8 +7297,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "8fd188e1a21c1403c83d13503b25f074712976c0ce1ba12a486d2efef5a0163b",
-      "catalog_digest": "8fd188e1a21c1403c83d13503b25f074712976c0ce1ba12a486d2efef5a0163b",
+      "generation": "8c6d628815ad0fa524915ac6a020f92552325b681f39ab434651fb2069238453",
+      "catalog_digest": "8c6d628815ad0fa524915ac6a020f92552325b681f39ab434651fb2069238453",
       "tools": [
         {
           "remote": true,
@@ -8318,7 +8318,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory) from this computer's undo history; cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8391,7 +8391,7 @@
                 "maximum": 9007199254740991
               },
               "extend_timeout": {
-                "description": "Add this many milliseconds to the running task's kill limit.",
+                "description": "Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -8551,8 +8551,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "d54041a304c12b6d17acdb05c0fd56796e9c013d278ad733e91b43d5450a4bd5",
-      "catalog_digest": "d54041a304c12b6d17acdb05c0fd56796e9c013d278ad733e91b43d5450a4bd5",
+      "generation": "d525b28743321d801fb892a6210ace391c3e357e97bbae6240e66c6282ff717e",
+      "catalog_digest": "d525b28743321d801fb892a6210ace391c3e357e97bbae6240e66c6282ff717e",
       "tools": [
         {
           "remote": true,
@@ -9383,7 +9383,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory) from this computer's undo history; cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9456,7 +9456,7 @@
                 "maximum": 9007199254740991
               },
               "extend_timeout": {
-                "description": "Add this many milliseconds to the running task's kill limit.",
+                "description": "Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -9671,8 +9671,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "e5d66de4b1bfa137e607b4e05d39a1b23a57d0e09d22f7b130834898fc317ce5",
-      "catalog_digest": "e5d66de4b1bfa137e607b4e05d39a1b23a57d0e09d22f7b130834898fc317ce5",
+      "generation": "08d071c5a332df8ce35ba037ea74a772d614d55d3194c595372596a85b011d15",
+      "catalog_digest": "08d071c5a332df8ce35ba037ea74a772d614d55d3194c595372596a85b011d15",
       "tools": [
         {
           "remote": true,
@@ -10593,7 +10593,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory) from this computer's undo history; cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10666,7 +10666,7 @@
                 "maximum": 9007199254740991
               },
               "extend_timeout": {
-                "description": "Add this many milliseconds to the running task's kill limit.",
+                "description": "Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -10885,8 +10885,8 @@
       "hashline": true
     },
     "reply": {
-      "generation": "25a2bd4fd9ac2be7a49dc2e8652b3671ec9a095cfb6cd7b45a1b6323f36b94da",
-      "catalog_digest": "25a2bd4fd9ac2be7a49dc2e8652b3671ec9a095cfb6cd7b45a1b6323f36b94da",
+      "generation": "bd0ac9502a1bf0ab473cba52e4948e606757e6659999e95c2e9f155d284c30a1",
+      "catalog_digest": "bd0ac9502a1bf0ab473cba52e4948e606757e6659999e95c2e9f155d284c30a1",
       "tools": [
         {
           "remote": true,
@@ -11752,7 +11752,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
+          "description": "File safety and recovery operations.\n\nPer-file undo stack is capped at 20 entries (oldest evicted).\n\nOps:\n- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n- 'history': List all edit snapshots for a file. Requires 'path'.\n- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory) from this computer's undo history; cannot be undone.\n\nEach op requires specific parameters — see parameter descriptions for requirements.\n\nUse checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -11825,7 +11825,7 @@
                 "maximum": 9007199254740991
               },
               "extend_timeout": {
-                "description": "Add this many milliseconds to the running task's kill limit.",
+                "description": "Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991

@@ -2,4 +2,4 @@ purged <PROJECT_ROOT>/secret.env
 undo: removed 3 backup(s) of 1 file(s)
 checkpoints pruned: pre-edit (1 file(s) removed)
 checkpoints dropped: only-secret
-This cannot be undone: the removed copies are gone and aft_safety undo or restore cannot bring them back.
+This cannot be undone: the copies are gone from the undo history on this computer. An earlier move, archive or backup of this chat may still hold one. If the file held a secret, change that secret.

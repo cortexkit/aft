@@ -11,7 +11,7 @@ The unified `@cortexkit/aft` CLI works across every supported harness:
 | `npx @cortexkit/aft@latest doctor --clear` | Interactive cache cleanup — pick which caches to clear (plugin packages, binary, LSP, semantic) |
 | `npx @cortexkit/aft@latest doctor --issue` | Collect diagnostics and open a GitHub issue with sanitized logs |
 | `npx @cortexkit/aft@latest doctor --profile [<seconds>] [options]` | Profile a running AFT daemon |
-| `npx @cortexkit/aft@latest backups purge [options]` | Remove undo backups early for a file or directory, a session, or both (dry run unless `--yes`) |
+| `npx @cortexkit/aft@latest backups purge [options]` | Remove undo backups early from this computer's undo history for a file or directory, a session, or both (dry run unless `--yes`) |
 
 Run `npx @cortexkit/aft --help` or `aft --help` to list commands. Add `--help` or `-h` to
 any command or subcommand to see its own options, for example
@@ -114,7 +114,7 @@ first and prompts you to review it. Only after you confirm does it submit via `g
 installed); otherwise it opens the prefilled new-issue page in your browser. Nothing is sent
 without your explicit confirmation.
 
-**`backups purge`** — Removes undo backups before they would expire on their own. Backups
+**`backups purge`** — Removes undo backups from this computer's undo history before they would expire on their own. Backups
 normally go away only when a file's undo history passes 20 entries or when a session has been
 idle for 72 hours, so a long-running session keeps every backup it made, including the copies
 taken by a large delete. The native binary runs the same command as `aft backups purge`.

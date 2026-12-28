@@ -740,7 +740,7 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
         "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
       ),
       extend_timeout: optionalInt(1, Number.MAX_SAFE_INTEGER).describe(
-        "Add this many milliseconds to the running task's kill limit.",
+        "Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.",
       ),
       outputMode: z
         .enum(["screen", "raw", "both"])

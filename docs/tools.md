@@ -599,10 +599,11 @@ its wait window it is still promoted (it is
 already running, so refusing it would lose its work) and counts from then on, so the count can
 briefly exceed the limit.
 
-**`bash_status`** — read-only snapshot of a background or PTY task's current state and output.
+**`bash_status`** — snapshot of a background or PTY task's current state and output.
 Never waits. For PTY tasks, `outputMode` selects `screen` (vt100-rendered), `raw` (byte stream),
 or `both`.
 Optional `outputOffset` / `stderrOffset` (`output_offset` / `stderr_offset` in Pi) read masked stdout/PTY or stderr pages from a byte offset and return the next offset.
+`extend_timeout`: Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.
 
 **`bash_watch`** — block on or register for a background task's output. In a main session sync
 waits are for a short remaining wait on a task (default 30s, max `bash.watch_sync_max_ms`, 120s
@@ -1441,7 +1442,7 @@ Backup and recovery for risky edits.
 | `checkpoint` | Save a named snapshot; explicit files may be untracked or gitignored. If you name a link to a file, that file is saved too. Omit `files` to snapshot only files already edited in this session |
 | `restore` | Restore files to a named checkpoint. Naming a link also restores the file it leads to. When restoring a checkpoint made in this session rather than imported, AFT first saves any content it would overwrite in an automatic checkpoint and names it in the reply. |
 | `list` | List all available checkpoints |
-| `purge` | Permanently delete this session's undo backups and checkpoint copies of `path` (a file, or everything under a directory, up to the project root); asks edit permission for the path and cannot be undone |
+| `purge` | Permanently delete this session's undo backups and checkpoint copies of `path` (a file, or everything under a directory, up to the project root) from this computer's undo history; asks edit permission for the path and cannot be undone |
 
 ```json
 // Checkpoint before a multi-file refactor

@@ -238,6 +238,15 @@ fn bash_running_remote_job_status_matches_typescript_golden_fixture() {
 }
 
 #[test]
+fn safety_purge_format_matches_typescript_golden_fixtures() {
+    for case in ["safety_purge", "safety_purge_partial"] {
+        if let Some(failure) = assert_case(&fixtures_root().join(case)) {
+            panic!("{failure}");
+        }
+    }
+}
+
+#[test]
 fn bash_error_renders_as_text_not_raw_json() {
     // The MCP e2e probe caught a denied bash call returning the raw response
     // JSON as its text content because "bash" was missing from the formatted

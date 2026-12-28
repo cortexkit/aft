@@ -89,6 +89,38 @@ describe("safety renderer", () => {
     expect(output).toContain(`the content before the restore is saved as checkpoint '${saved}'`);
   });
 
+  for (const complete of [true, false]) {
+    test(`renderSafetyResult explains local purge scope (complete: ${complete})`, () => {
+      const args = { op: "purge", path: "secret.env" };
+      const output = renderToString(
+        renderSafetyResult(
+          makeResult("", {
+            path: "secret.env",
+            undo_entries_removed: 3,
+            complete,
+            failures: complete
+              ? []
+              : [{ target: "checkpoint only-secret", error: "permission denied" }],
+          }),
+          args,
+          mockTheme,
+          makeContext(args),
+        ),
+      );
+      expect(output).toContain("purged secret.env");
+      expect(output).toContain("undo backups removed 3");
+      if (complete) {
+        expect(output).not.toContain("not removed");
+      } else {
+        expect(output).toContain("not removed");
+        expect(output).toContain("checkpoint only-secret: permission denied");
+      }
+      expect(output).toContain(
+        "This cannot be undone: the copies are gone from the undo history on this computer. An earlier move, archive or backup of this chat may still hold one. If the file held a secret, change that secret.",
+      );
+    });
+  }
+
   test("renderSafetyResult handles error and empty payloads", () => {
     const error = renderToString(
       renderSafetyResult(
