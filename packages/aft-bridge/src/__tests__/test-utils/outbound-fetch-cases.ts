@@ -15,6 +15,7 @@ import { brotliCompressSync, gzipSync } from "node:zlib";
 
 import { downloadBinary } from "../../downloader.js";
 import { outboundFetch } from "../../outbound-fetch.js";
+import { PLATFORM_ASSET_MAP } from "../../platform.js";
 
 const [name, folder] = process.argv.slice(2);
 const started = performance.now();
@@ -132,6 +133,45 @@ const cases: Record<string, () => Promise<unknown>> = {
     const isRead = got.slice(0, 2).every((one) => one === "ANSWERED 200 from the server");
     finish(isRead && got[2].startsWith("error") ? "kept" : got.join("; "));
   },
+  "backpressure-with-delayed-consumer": async () => {
+    // Reuse one chunk. The full body is larger than the proxy and loopback
+    // socket buffers, but fits in a queue that counts chunks instead of bytes.
+    const chunk = Buffer.alloc(64 * 1024, 97);
+    const total = 256 * chunk.length;
+    let sent = 0;
+    answer = (_, response) => {
+      response.writeHead(200, { "content-length": total }).flushHeaders();
+      const send = () => {
+        while (sent < total) {
+          sent += chunk.length;
+          if (!response.write(chunk)) {
+            response.once("drain", send);
+            return;
+          }
+        }
+        response.end();
+      };
+      send();
+    };
+    await proxyWith(leadTo(await serverWith("server.test")));
+    const response = await outboundFetch("https://server.test/", {
+      signal: AbortSignal.timeout(10_000),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const sentWhileIdle = sent;
+    const reader = response.body!.getReader();
+    let received = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      received += value.byteLength;
+    }
+    finish(
+      sentWhileIdle > 0 && sentWhileIdle < total && received === total
+        ? "kept"
+        : `sent ${sentWhileIdle} of ${total} bytes before reading, received ${received}`,
+    );
+  },
   "odd-status": async () => {
     await proxyWith(() => {});
     const got = await outcome("http://server.test/");
@@ -168,28 +208,31 @@ const cases: Record<string, () => Promise<unknown>> = {
   },
   "changed-binary": async () => {
     const good = "#!/bin/sh\necho aft 9.9.9\n";
-    let served = "#!/bin/sh\necho changed on the way\n";
+    const gzip = gzipSync(good);
+    let served = gzipSync("#!/bin/sh\necho changed on the way\n");
     const hash = createHash("sha256").update(good).digest("hex");
+    const gzipHash = createHash("sha256").update(gzip).digest("hex");
+    const assets = [
+      ...Object.values(PLATFORM_ASSET_MAP),
+      "aft-mxc-launch-win32-x64.exe",
+      "aft-mxc-launch-win32-arm64.exe",
+    ];
     answer = (request, response) => {
       const asset = request.url?.split("/").pop();
-      response.end(
-        asset === "checksums.sha256"
-          ? [
-              "linux-x64",
-              "linux-arm64",
-              "darwin-x64",
-              "darwin-arm64",
-              "win32-x64.exe",
-              "win32-arm64.exe",
-            ]
-              .map((name) => `${hash}  aft-${name}\n`)
-              .join("")
-          : served,
-      );
+      if (asset === "checksums.sha256") {
+        response.end(assets.map((name) => `${hash}  ${name}\n${gzipHash}  ${name}.gz\n`).join(""));
+      } else if (
+        assets.some((name) => asset === `${name}.gz`) &&
+        request.headers["accept-encoding"] === "identity"
+      ) {
+        response.end(served);
+      } else {
+        response.writeHead(404).end();
+      }
     };
     await proxyWith(leadTo(await serverWith("github.com")));
     const changed = await downloadBinary("v9.9.9");
-    served = good;
+    served = gzip;
     const right = await downloadBinary("v9.9.9");
     const isKept = changed === null && right !== null && existsSync(right);
     finish(isKept ? `kept, server got ${read}` : `changed: ${changed}, right: ${right}`);

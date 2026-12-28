@@ -10,11 +10,13 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 
 import { getActiveLogger } from "../active-logger.js";
 import {
@@ -23,6 +25,7 @@ import {
   readBinaryIdentity,
   writeBinaryIdentitySidecar,
 } from "../binary-identity.js";
+import { MAX_BINARY_BYTES, MAX_DOWNLOAD_BYTES } from "../download-asset.js";
 import { formatFetchError } from "../fetch-error.js";
 import { MXC_LAUNCHER_NAME, PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "../platform.js";
 import { __setOffThreadVersionProbeForTests } from "../version-probe.js";
@@ -101,11 +104,14 @@ describe("downloadBinary hardened transport", () => {
     return process.platform === "win32" ? (PLATFORM_ARCH_MAP.win32?.[process.arch] ?? "") : "";
   }
 
-  function checksumsForCurrentTarget(hash: string): string {
-    return (
-      `${hash}  ${currentAssetName()}\n` +
-      (cacheArch() ? `${hash}  aft-mxc-launch-${cacheArch()}.exe\n` : "")
-    );
+  const hashOf = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+  function checksumsForCurrentTarget(hash: string, gzipHash?: string): string {
+    const names = [currentAssetName()];
+    if (cacheArch()) names.push(`aft-mxc-launch-${cacheArch()}.exe`);
+    return names
+      .map((name) => `${hash}  ${name}\n${gzipHash ? `${gzipHash}  ${name}.gz\n` : ""}`)
+      .join("");
   }
 
   test("download interruption does not re-signal a host with its own SIGINT policy", async () => {
@@ -146,9 +152,9 @@ describe("downloadBinary hardened transport", () => {
     const { downloadBinary, getBinaryName } = await import(
       `../downloader.js?transport-dedupe-${Date.now()}`
     );
-    const assetName = currentAssetName();
     const payload = Buffer.from("#!/bin/sh\necho aft 1.2.3\n");
-    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const gzip = gzipSync(payload);
+    const sha256 = hashOf(payload);
     let binaryFetches = 0;
     const cacheDir = join(tmpDir, "aft", "bin");
     for (const tag of ["v1.4.0", "v1.10.0", "v2.0.0", "v1.1.0"]) {
@@ -162,12 +168,13 @@ describe("downloadBinary hardened transport", () => {
     globalThis.fetch = (async (url: string | URL | Request) => {
       const rawUrl = String(url);
       if (rawUrl.endsWith("checksums.sha256")) {
-        return new Response(`${sha256}  ${assetName}\n`, { status: 200 });
+        return new Response(checksumsForCurrentTarget(sha256, hashOf(gzip)), { status: 200 });
       }
+      expect(rawUrl).toEndWith(`/${currentAssetName()}.gz`);
       binaryFetches += 1;
-      return new Response(payload, {
+      return new Response(gzip, {
         status: 200,
-        headers: { "content-length": String(payload.byteLength) },
+        headers: { "content-length": String(gzip.byteLength) },
       });
     }) as typeof fetch;
 
@@ -178,6 +185,8 @@ describe("downloadBinary hardened transport", () => {
     expect(second).toBe(expectedPath);
     expect(binaryFetches).toBe(1);
     expect(existsSync(expectedPath)).toBe(true);
+    expect(readFileSync(expectedPath)).toEqual(payload);
+    expect(statSync(expectedPath).mode & 0o777).toBe(0o755);
     expect(existsSync(join(cacheDir, "v1.2.3", ".last-used"))).toBe(true);
     expect(readdirSync(cacheDir).sort()).toEqual(["v1.10.0", "v1.2.3", "v1.4.0", "v2.0.0"]);
     expect(
@@ -194,14 +203,16 @@ describe("downloadBinary hardened transport", () => {
       `../downloader.js?sidecar-reuse-${Date.now()}`
     );
     const payload = Buffer.from("release bytes 1.2.6");
-    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const gzip = gzipSync(payload);
     let binaryFetches = 0;
     globalThis.fetch = (async (url: string | URL | Request) => {
       if (String(url).endsWith("checksums.sha256")) {
-        return new Response(checksumsForCurrentTarget(sha256), { status: 200 });
+        return new Response(checksumsForCurrentTarget(hashOf(payload), hashOf(gzip)), {
+          status: 200,
+        });
       }
       binaryFetches += 1;
-      return new Response(payload, { status: 200 });
+      return new Response(gzip, { status: 200 });
     }) as typeof fetch;
     const probes: string[] = [];
     __setOffThreadVersionProbeForTests(async (path) => {
@@ -253,7 +264,7 @@ describe("downloadBinary hardened transport", () => {
       const cached = join(archDir, "aft.exe");
       const original = "old binary";
       const payload = "verified replacement binary";
-      const sha256 = createHash("sha256").update(payload).digest("hex");
+      const gzip = gzipSync(payload);
       mkdirSync(archDir, { recursive: true });
       writeFileSync(cached, original);
       writeBinaryIdentitySidecar(
@@ -263,7 +274,9 @@ describe("downloadBinary hardened transport", () => {
       );
       globalThis.fetch = (async (url: string | URL | Request) =>
         new Response(
-          String(url).endsWith("checksums.sha256") ? checksumsForCurrentTarget(sha256) : payload,
+          String(url).endsWith("checksums.sha256")
+            ? checksumsForCurrentTarget(hashOf(payload), hashOf(gzip))
+            : gzip,
         )) as typeof fetch;
       const rename = fs.renameSync;
       const atPublish: string[][] = [];
@@ -341,7 +354,7 @@ describe("downloadBinary hardened transport", () => {
       `../downloader.js?stale-temp-sweep-${Date.now()}`
     );
     const payload = Buffer.from("partial artifact sweep");
-    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const gzip = gzipSync(payload);
     const versionedDir = join(tmpDir, "aft", "bin", "v1.2.4");
     const staleTemp = join(versionedDir, `${getBinaryName()}.interrupted.tmp`);
     const freshTemp = join(versionedDir, `${getBinaryName()}.active.tmp`);
@@ -353,9 +366,11 @@ describe("downloadBinary hardened transport", () => {
 
     globalThis.fetch = (async (url: string | URL | Request) => {
       if (String(url).endsWith("checksums.sha256")) {
-        return new Response(checksumsForCurrentTarget(sha256), { status: 200 });
+        return new Response(checksumsForCurrentTarget(hashOf(payload), hashOf(gzip)), {
+          status: 200,
+        });
       }
-      return new Response(payload, { status: 200 });
+      return new Response(gzip, { status: 200 });
     }) as typeof fetch;
 
     await expect(downloadBinary("v1.2.4")).resolves.toBe(
@@ -370,19 +385,22 @@ describe("downloadBinary hardened transport", () => {
       `../downloader.js?checksum-promotion-${Date.now()}`
     );
     const payload = Buffer.from("untrusted partial artifact");
-    const mismatchedHash = createHash("sha256").update("different bytes").digest("hex");
+    const gzip = gzipSync(payload);
+    const mismatchedHash = hashOf("different bytes");
     const versionedDir = join(tmpDir, "aft", "bin", "v1.2.5");
 
     globalThis.fetch = (async (url: string | URL | Request) => {
       if (String(url).endsWith("checksums.sha256")) {
-        return new Response(checksumsForCurrentTarget(mismatchedHash), { status: 200 });
+        return new Response(checksumsForCurrentTarget(mismatchedHash, hashOf(gzip)), {
+          status: 200,
+        });
       }
-      return new Response(payload, { status: 200 });
+      return new Response(gzip, { status: 200 });
     }) as typeof fetch;
 
     await expect(downloadBinary("v1.2.5")).resolves.toBeNull();
     expect(existsSync(join(versionedDir, cacheArch(), getBinaryName()))).toBe(false);
-    expect(readdirSync(versionedDir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    expect(readdirSync(versionedDir)).toEqual([]);
   });
 
   test("ensureBinary redownloads mismatched versioned cache entries", async () => {
@@ -391,9 +409,8 @@ describe("downloadBinary hardened transport", () => {
     const { ensureBinary, getBinaryName, readBinaryVersion } = await import(
       `../downloader.js?ensure-cache-validate-${Date.now()}`
     );
-    const assetName = currentAssetName();
     const payload = Buffer.from("#!/bin/sh\necho aft 1.2.3\n");
-    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const gzip = gzipSync(payload);
     const versionedDir = join(tmpDir, "aft", "bin", "v1.2.3");
     const cachedPath = join(versionedDir, getBinaryName());
     let binaryFetches = 0;
@@ -405,12 +422,14 @@ describe("downloadBinary hardened transport", () => {
     globalThis.fetch = (async (url: string | URL | Request) => {
       const rawUrl = String(url);
       if (rawUrl.endsWith("checksums.sha256")) {
-        return new Response(`${sha256}  ${assetName}\n`, { status: 200 });
+        return new Response(checksumsForCurrentTarget(hashOf(payload), hashOf(gzip)), {
+          status: 200,
+        });
       }
       binaryFetches += 1;
-      return new Response(payload, {
+      return new Response(gzip, {
         status: 200,
-        headers: { "content-length": String(payload.byteLength) },
+        headers: { "content-length": String(gzip.byteLength) },
       });
     }) as typeof fetch;
 
@@ -500,27 +519,169 @@ describe("downloadBinary hardened transport", () => {
     expect(existsSync(lockPath)).toBe(false);
   });
 
-  test("rejects oversized advertised downloads before buffering", async () => {
-    const { downloadBinary, getBinaryName } = await import(
-      `../downloader.js?transport-oversize-${Date.now()}`
-    );
-    const assetName = currentAssetName();
-    const payload = Buffer.from("small");
-    const sha256 = createHash("sha256").update(payload).digest("hex");
+  for (const [tag, gzip, cap] of [
+    ["v1.2.4", true, MAX_DOWNLOAD_BYTES],
+    ["v0.77.2", false, MAX_BINARY_BYTES],
+  ] as const) {
+    test(`rejects oversized advertised ${gzip ? "gzip" : "raw"} downloads before reading`, async () => {
+      const { downloadBinary } = await import("../downloader.js");
+      const path = join(tmpDir, "aft", "bin", tag);
+      const bytes = Buffer.from("small");
+      let pulls = 0;
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            pulls++;
+            controller.close();
+          },
+          cancel() {
+            cancelled = true;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      globalThis.fetch = (async (url) => {
+        if (String(url).endsWith("checksums.sha256")) {
+          return new Response(
+            checksumsForCurrentTarget(hashOf(bytes), gzip ? hashOf(gzipSync(bytes)) : undefined),
+          );
+        }
+        expect(String(url)).toEndWith(`/${currentAssetName()}${gzip ? ".gz" : ""}`);
+        return new Response(body, { headers: { "content-length": String(cap + 1) } });
+      }) as typeof fetch;
+      const lines = await captureBridgeErrors(() =>
+        expect(downloadBinary(tag)).resolves.toBeNull(),
+      );
+      expect(lines.join("\n")).toContain(`Content-Length ${cap + 1} exceeds max ${cap}`);
+      expect(pulls).toBe(0);
+      expect(cancelled).toBe(true);
+      expect(readdirSync(path)).toEqual([]);
+    });
+  }
 
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const rawUrl = String(url);
-      if (rawUrl.endsWith("checksums.sha256")) {
-        return new Response(`${sha256}  ${assetName}\n`, { status: 200 });
+  for (const [version, rawAllowed] of [
+    ["0.9.9", true],
+    ["0.77.2", true],
+    ["0.77.3", false],
+    ["0.77.2-rc.1", false],
+    ["0.77.10", false],
+    ["rolling", false],
+  ] as const) {
+    test(`${version} ${rawAllowed ? "can use" : "cannot use"} a raw-only manifest`, async () => {
+      const { downloadBinary, getBinaryName } = await import("../downloader.js");
+      const payload = "raw release bytes";
+      const fetched: string[] = [];
+      globalThis.fetch = (async (url) => {
+        const name = new URL(String(url)).pathname.split("/").at(-1)!;
+        fetched.push(name);
+        return name === "checksums.sha256"
+          ? new Response(checksumsForCurrentTarget(hashOf(payload)))
+          : new Response(payload);
+      }) as typeof fetch;
+      const dir = join(tmpDir, "aft", "bin", `v${version}`);
+      if (rawAllowed) {
+        const expected = join(dir, cacheArch(), getBinaryName());
+        await expect(downloadBinary(version)).resolves.toBe(expected);
+        expect(readFileSync(expected, "utf8")).toBe(payload);
+        const launchers = cacheArch() ? [`aft-mxc-launch-${cacheArch()}.exe`] : [];
+        expect(fetched).toEqual(["checksums.sha256", currentAssetName(), ...launchers]);
+      } else {
+        const lines = await captureBridgeErrors(() =>
+          expect(downloadBinary(version)).resolves.toBeNull(),
+        );
+        expect(lines.join("\n")).toContain(`no entry for ${currentAssetName()}.gz in v${version}`);
+        expect(fetched.sort()).toEqual([`${currentAssetName()}.gz`, "checksums.sha256"].sort());
+        expect(readdirSync(dir)).toEqual([]);
       }
-      return new Response(payload, {
-        status: 200,
-        headers: { "content-length": String(201 * 1024 * 1024) },
-      });
-    }) as typeof fetch;
+    });
+  }
 
-    await expect(downloadBinary("v1.2.4")).resolves.toBeNull();
-    expect(existsSync(join(tmpDir, "aft", "bin", "v1.2.4", getBinaryName()))).toBe(false);
+  test("an old release cannot use raw when another compressed asset is listed", async () => {
+    const { downloadBinary } = await import("../downloader.js");
+    const hash = hashOf("raw release bytes");
+    const fetched: string[] = [];
+    globalThis.fetch = (async (url) => {
+      const name = new URL(String(url)).pathname.split("/").at(-1)!;
+      fetched.push(name);
+      return new Response(`${checksumsForCurrentTarget(hash)}${hash}  different-target.gz\n`);
+    }) as typeof fetch;
+    const lines = await captureBridgeErrors(() =>
+      expect(downloadBinary("v0.77.2")).resolves.toBeNull(),
+    );
+    expect(lines.join("\n")).toContain(`no entry for ${currentAssetName()}.gz in v0.77.2`);
+    expect(fetched).toEqual(["checksums.sha256"]);
+  });
+
+  for (const [failure, detail] of [
+    ["unavailable", "HTTP 404"],
+    ["corrupt", "Checksum mismatch"],
+    ["HTTP content-encoded", "Unexpected Content-Encoding gzip"],
+  ] as const) {
+    test(`does not retry a ${failure} gzip asset as raw on an old tag`, async () => {
+      const { downloadBinary } = await import("../downloader.js");
+      const payload = "raw release bytes";
+      const gzip = gzipSync(payload);
+      const fetched: string[] = [];
+      globalThis.fetch = (async (url, options) => {
+        const name = new URL(String(url)).pathname.split("/").at(-1)!;
+        fetched.push(name);
+        if (name === "checksums.sha256") {
+          return new Response(checksumsForCurrentTarget(hashOf(payload), hashOf(gzip)));
+        }
+        expect(new Headers(options?.headers).get("accept-encoding")).toBe("identity");
+        if (failure === "unavailable") return new Response(null, { status: 404 });
+        if (failure === "HTTP content-encoded") {
+          return new Response(payload, { headers: { "content-encoding": "gzip" } });
+        }
+        return new Response(gzipSync("wrong binary"));
+      }) as typeof fetch;
+      const lines = await captureBridgeErrors(() =>
+        expect(downloadBinary("v0.77.2")).resolves.toBeNull(),
+      );
+      expect(lines.join("\n")).toContain(detail);
+      expect(fetched).toEqual(["checksums.sha256", `${currentAssetName()}.gz`]);
+      expect(readdirSync(join(tmpDir, "aft", "bin", "v0.77.2"))).toEqual([]);
+    });
+  }
+
+  test("interrupting the gzip stream clears its staging path and download lock", async () => {
+    const { downloadBinary } = await import("../downloader.js");
+    const gzip = gzipSync("release bytes");
+    let active!: () => void;
+    const started = new Promise<void>((resolve) => {
+      active = resolve;
+    });
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(gzip.subarray(0, 3));
+          active();
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    globalThis.fetch = (async (url) =>
+      String(url).endsWith("checksums.sha256")
+        ? new Response(checksumsForCurrentTarget(hashOf("release bytes"), hashOf(gzip)))
+        : new Response(body)) as typeof fetch;
+    const hostHandler = () => {};
+    process.on("SIGINT", hostHandler);
+    const pending = downloadBinary("v1.2.4");
+    try {
+      await started;
+      process.emit("SIGINT");
+      await expect(pending).resolves.toBeNull();
+      expect(cancelled).toBe(true);
+      expect(readdirSync(join(tmpDir, "aft", "bin", "v1.2.4"))).toEqual([]);
+    } finally {
+      process.off("SIGINT", hostHandler);
+    }
   });
 
   test("logs the inner cause of a fetch failure", async () => {
@@ -547,7 +708,7 @@ describe("downloadBinary hardened transport", () => {
 
     const lines = await captureBridgeErrors(() => downloadBinary("v9.9.9"));
     expect(lines.join("\n")).toContain(
-      `Failed to download AFT binary: HTTP 502: Bad Gateway (https://github.com/cortexkit/aft/releases/download/v9.9.9/${assetName})`,
+      `Failed to download AFT binary: HTTP 502: Bad Gateway (https://github.com/cortexkit/aft/releases/download/v9.9.9/${assetName}.gz)`,
     );
   });
 });
