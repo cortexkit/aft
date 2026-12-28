@@ -712,7 +712,7 @@ fn a_named_key_logs_in_although_its_folder_is_closed() {
                     format!("ssh -i {home}/.ssh/id_file {only} {login} true"),
                     "{mode}"
                 );
-                let passphrase = format!("Passphrase for key {home}/.ssh/id_file");
+                let passphrase = format!("Password of the SSH key {home}/.ssh/id_file");
                 assert!(card(first + 1).contains(&passphrase), "{mode}");
 
                 let output = fixture.admitted(

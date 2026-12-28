@@ -1,0 +1,123 @@
+{
+  "kind": "consent",
+  "title": "Allow logging in with SSH?",
+  "prompt": "Log in to alice@example.test with your SSH key?",
+  "facts": [
+    {
+      "label": "What a yes allows",
+      "value": "After logging in, the Fonso can run any command on example.test as alice."
+    },
+    {
+      "label": "Command",
+      "value": "ssh alice@example.test"
+    },
+    {
+      "label": "Folder",
+      "value": "/work/project"
+    }
+  ],
+  "options": [
+    {
+      "id": "once",
+      "label": "Allow once",
+      "effect": "grant"
+    },
+    {
+      "id": "hour",
+      "label": "Allow for an hour",
+      "effect": "grant"
+    },
+    {
+      "id": "session",
+      "label": "Allow until this chat ends",
+      "effect": "grant"
+    },
+    {
+      "id": "decline",
+      "label": "Decline",
+      "effect": "decline"
+    }
+  ],
+  "default": "decline",
+  "urgency": "normal",
+  "on_expiry": "deny",
+  "material_damage": false,
+  "late_execution": "notify_only",
+  "target": {
+    "kind": "ssh",
+    "label": "alice@example.test"
+  },
+  "expires_in_ms": 600000,
+  "scope": {
+    "owner": {
+      "kind": "reserved",
+      "module_id": "prefrontal-core"
+    },
+    "kind": "worker",
+    "scope_ref": "fake-agent",
+    "scope_epoch": 7
+  },
+  "words": {
+    "title": {
+      "code": "local_secret_ssh_title"
+    },
+    "prompt": {
+      "code": "local_secret_ssh_prompt",
+      "values": {
+        "host": "example.test",
+        "user": "alice"
+      }
+    },
+    "target": {
+      "label": "as_written"
+    },
+    "facts": [
+      {
+        "label": {
+          "code": "local_secret_ssh_allows"
+        },
+        "value": {
+          "code": "local_secret_ssh_shell",
+          "values": {
+            "host": "example.test",
+            "user": "alice"
+          }
+        }
+      },
+      {
+        "label": {
+          "code": "local_secret_command"
+        },
+        "value": "as_written"
+      },
+      {
+        "label": {
+          "code": "local_secret_folder"
+        },
+        "value": "as_written"
+      }
+    ],
+    "options": {
+      "once": {
+        "label": {
+          "code": "local_secret_allow_once"
+        }
+      },
+      "hour": {
+        "label": {
+          "code": "local_secret_allow_hour"
+        }
+      },
+      "session": {
+        "label": {
+          "code": "local_secret_allow_session"
+        }
+      },
+      "decline": {
+        "label": {
+          "code": "local_secret_decline"
+        }
+      }
+    }
+  }
+}

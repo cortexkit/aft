@@ -377,14 +377,17 @@ async fn encrypted_file_cards_name_the_file_and_every_signature_needs_new_input(
     } else {
         path.display().to_string()
     };
-    let passphrase_line = serde_json::to_string(&format!("Passphrase for key {shown}")).unwrap();
+    let passphrase_line =
+        serde_json::to_string(&format!("Password of the SSH key {shown}")).unwrap();
     let passphrase_line = passphrase_line.trim_matches('"');
     for card in cards.iter() {
         let text = card.to_string();
         assert!(text.contains(passphrase_line));
         assert!(text.contains("sealed_text"));
-        assert!(text.contains("AFT unlocks the key itself; ssh never sees the passphrase."));
-        assert!(text.contains("A login gives the Fonso a shell on host.test as alice."));
+        assert!(text.contains("The Agent Foundational Toolkit gets the password and unlocks the SSH key with it. Neither the Fonso nor the SSH program ever sees it."));
+        assert!(
+            text.contains("After logging in, the Fonso can run any command on host.test as alice.")
+        );
         assert!(card["facts"]
             .as_array()
             .unwrap()
@@ -538,7 +541,7 @@ async fn agent_hour_rule_covers_another_ssh_not_another_target_or_key() {
         .iter()
         .any(|fact| fact["label"] == "Command"
             && fact["value"] == "/usr/bin/ssh -o BatchMode=yes alice@host.test 'a b'"));
-    assert!(text.contains("A login gives the Fonso a shell on host.test as alice."));
+    assert!(text.contains("After logging in, the Fonso can run any command on host.test as alice."));
     assert!(!text.contains("The Fonso says"));
 }
 

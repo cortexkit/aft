@@ -15,6 +15,8 @@ static RECORDINGS: LazyLock<Value> = LazyLock::new(|| {
 });
 
 const ENGLISH: &str = include_str!("../../../../../test-vectors/aft-card-words-v1/en.ftl");
+// Request extension size accepted by the card-words/v1 decoder.
+const MAX_CARD_WORDS_BYTES: usize = 262_144;
 
 pub(crate) fn check_text(english: &Value, words: &Value) {
     check_text_with_english(english, words, ENGLISH);
@@ -55,7 +57,17 @@ pub(crate) fn check_text_with_english(english: &Value, words: &Value, catalog: &
             } => english_from_phrase.push_str(name),
             cortexkit_causes::Value::Names { names, total } => {
                 assert_eq!(*total, names.len() as u64, "a row must list all its names");
-                english_from_phrase.push_str(&names.join(", "));
+                for (i, name) in names.iter().enumerate() {
+                    if i > 0 {
+                        if names.len() > 2 {
+                            english_from_phrase.push_str(", ");
+                        }
+                        if i + 1 == names.len() {
+                            english_from_phrase.push_str(if i == 1 { " and " } else { "and " });
+                        }
+                    }
+                    english_from_phrase.push_str(name);
+                }
             }
             value => panic!("unsupported sample value {value:?}"),
         }
@@ -122,6 +134,7 @@ fn check_labels(english: &Value, words: &Value, fields: &[&str], check: &impl Fn
 
 pub(crate) fn check_consent(params: &Value) {
     consent_texts(params, check_text);
+    assert!(params["words"].to_string().len() <= MAX_CARD_WORDS_BYTES);
 }
 
 #[test]
@@ -168,6 +181,7 @@ fn same_fields(a: &Map<String, Value>, b: &Map<String, Value>) {
 
 #[test]
 fn card_words_permission_filings_round_trip_in_english() {
+    let mut samples = Map::new();
     for (operation, grant_kind) in [AccessOperation::Read, AccessOperation::Write]
         .into_iter()
         .flat_map(|op| [GrantKind::File, GrantKind::Subtree].map(|kind| (op, kind)))
@@ -192,6 +206,13 @@ fn card_words_permission_filings_round_trip_in_english() {
             recorded["words"].as_object().unwrap(),
         );
         check_text(&params["reason"], &params["words"]["reason"]);
+        check_access_size(&params);
+        let kind = if grant_kind == GrantKind::File {
+            "file"
+        } else {
+            "tree"
+        };
+        samples.insert(format!("{operation}-{kind}"), params);
     }
     let mut shell = permission("exec", SHELL.literal());
     shell["command"] = json!("ls");
@@ -203,6 +224,8 @@ fn card_words_permission_filings_round_trip_in_english() {
             .unwrap(),
     );
     check_text(&shell["reason"], &shell["words"]["reason"]);
+    check_access_size(&shell);
+    samples.insert("shell".into(), shell);
 
     let macos = consent::macos_card("/example/orchard", "Cedar Sync");
     let recorded = &RECORDINGS["macos-file"]["request"]["params"];
@@ -212,9 +235,36 @@ fn card_words_permission_filings_round_trip_in_english() {
         recorded["words"].as_object().unwrap(),
     );
     check_text(&macos["steps"], &macos["words"]["steps"]);
+    check_access_size(&macos);
+    samples.insert("macos".into(), macos);
     assert!(consent::macos_card("/example/orchard", &"é".repeat(401))
         .get("words")
         .is_none());
+
+    let mut samples = Value::Object(samples);
+    samples.sort_all_objects();
+    let sample_json = serde_json::to_string_pretty(&samples).unwrap() + "\n";
+    let fixture = crate::test_support::manifest_dir()
+        .join("../../test-vectors/aft-card-words-v1/access.json");
+    if std::env::var_os("AFT_UPDATE_ACCESS_CARD_WORDS").is_some() {
+        std::fs::write(&fixture, &sample_json).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(fixture).unwrap(), sample_json);
+}
+
+fn check_access_size(params: &Value) {
+    let mut legacy = params.clone();
+    let words = legacy.as_object_mut().unwrap().remove("words").unwrap();
+    cingulate_decode::AccessRequest::decode(legacy).unwrap();
+    assert!(words.to_string().len() <= MAX_CARD_WORDS_BYTES);
+}
+
+#[test]
+fn card_words_counted_hour_button_still_renders_an_old_record() {
+    check_text(
+        &json!("Allow for 1 hour"),
+        &json!({"code":"local_secret_allow_hours", "values":{"hours":1}}),
+    );
 }
 
 fn entry(id: &str, provides: Option<&[&str]>) -> CatalogEntry {

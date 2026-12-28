@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn assert_read_tree_scope_label(reason: &str) {
-    assert_eq!(reason, "Covers reading everything in this folder, except places that are always closed, such as saved logins.");
+    assert_eq!(reason, "Covers reading everything in this folder and the folders in it. Places that are always closed, such as saved logins, stay closed.");
 }
 
 #[test]

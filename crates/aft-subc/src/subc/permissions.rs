@@ -433,36 +433,43 @@ fn paths_value(paths: &[PathBuf]) -> (String, PhraseValue) {
         .iter()
         .map(|path| path.display().to_string())
         .collect();
-    (
-        names.join(", "),
-        PhraseValue::names(names, paths.len() as u64),
-    )
+    let english = match names.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, last] => format!("{first} and {last}"),
+        [first @ .., last] => format!("{}, and {last}", first.join(", ")),
+    };
+    (english, PhraseValue::names(names, paths.len() as u64))
 }
 
-fn remote_scope_words(row: &remote_grant_rows::Row) -> Option<Text> {
-    // Saved rows store only the display label, not separate names. If more
-    // than one split is possible, we don't know which computer name to send.
-    let (agent, computer) = row.label.split_once(" on ")?;
-    if row.label.rfind(" on ") != Some(agent.len()) {
-        return None;
-    }
+fn remote_scope_label(row: &remote_grant_rows::Row) -> CardText {
     let wording = match row.mode {
         remote_grant_rows::Mode::Read => card_words::ROW_REMOTE_READ,
         remote_grant_rows::Mode::ReadWrite => card_words::ROW_REMOTE_WRITE,
     };
-    let label = wording.text([
+    // Saved rows have a display label, not separate names. If the names can't
+    // be split unambiguously, show the full label and mode without a phrase.
+    let Some((agent, computer)) = row.label.split_once(" on ").filter(|(agent, computer)| {
+        !agent.trim().is_empty()
+            && !computer.trim().is_empty()
+            && row.label.rfind(" on ") == Some(agent.len())
+    }) else {
+        return CardText {
+            english: format!("{}{}", row.label, wording.suffix()),
+            words: None,
+        };
+    };
+    wording.text([
         (
             agent.into(),
             PhraseValue::thing_named(&row.caller_id, agent),
         ),
         (computer.into(), PhraseValue::name(computer)),
-    ]);
-    (label.english == row.label)
-        .then_some(label.words)
-        .flatten()
+    ])
 }
 
 fn remote_row_json(row: remote_grant_rows::Row, homes: &[PathBuf]) -> Value {
+    let scope_label = remote_scope_label(&row);
     let mut value = json!({
         "id": row.id,
         "holder": { "kind": "agent", "agent_id": row.caller_id },
@@ -470,12 +477,12 @@ fn remote_row_json(row: remote_grant_rows::Row, homes: &[PathBuf]) -> Value {
         "module": MODULE_ID,
         "subject_label": display_path(Path::new(&row.folder), homes),
         "scope": row.mode.as_str(),
-        "scope_label": row.label,
+        "scope_label": scope_label.english,
         "granted_at_ms": row.granted_at_ms,
         "source": "person",
         "card_ref": row.card_ref,
     });
-    add_row_words(&mut value, remote_scope_words(&row));
+    add_row_words(&mut value, scope_label.words);
     value
 }
 
