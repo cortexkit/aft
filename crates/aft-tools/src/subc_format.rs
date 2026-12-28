@@ -66,7 +66,7 @@ pub struct FormatContext {
     pub safety_op: Option<String>,
     pub safety_file_arg: Option<String>,
     pub safety_name_arg: Option<String>,
-    /// `outputMode` of a `bash_status` call; PTY status text depends on it.
+    /// Explicit `outputMode` of a `bash_status` call, if supplied.
     pub bash_output_mode: Option<String>,
     /// The caller is a delegated worker. A worker is never woken by a
     /// completion reminder, so a running task's status never promises one.
@@ -1352,11 +1352,17 @@ fn format_bash_status(
             ));
         }
     } else {
-        let preview = data
-            .get("output_preview")
+        let preview = if !running {
+            data.get("output_preview")
+        } else if output_mode == Some("raw") {
+            data.get("running_output_preview")
+        } else {
+            None
+        };
+        if let Some(preview) = preview
             .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !preview.is_empty() && !running {
+            .filter(|text| !text.is_empty())
+        {
             text.push('\n');
             text.push_str(preview);
         }

@@ -755,6 +755,24 @@ impl BgTaskRegistry {
         secrets: &crate::log_redact::SecretValues,
         ticket_digest: Option<&str>,
     ) -> Result<(String, String), UnavailablePreview> {
+        Self::mask_bounded_preview(
+            bytes,
+            range,
+            (starts_capture, ends_capture),
+            secrets,
+            ticket_digest,
+            WATCH_PREVIEW_LINE_CAP_BYTES,
+        )
+    }
+
+    pub(super) fn mask_bounded_preview(
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        (starts_capture, ends_capture): (bool, bool),
+        secrets: &crate::log_redact::SecretValues,
+        ticket_digest: Option<&str>,
+        line_cap: usize,
+    ) -> Result<(String, String), UnavailablePreview> {
         let text = String::from_utf8_lossy(bytes);
         // Extra masking context may end inside a character outside the
         // displayed range; decode the whole source neighborhood first.
@@ -767,7 +785,7 @@ impl BgTaskRegistry {
         // A range can fit the byte window while its complete line exceeds the
         // audited masking bound. Report that separately from a detected secret.
         if whole_lines(&text, range.clone(), starts_capture, ends_capture)
-            .is_none_or(|line| line.len() > WATCH_PREVIEW_LINE_CAP_BYTES)
+            .is_none_or(|line| line.len() > line_cap)
         {
             return Err(UnavailablePreview::line_limit());
         }
@@ -777,7 +795,7 @@ impl BgTaskRegistry {
             secrets,
             starts_capture,
             ends_capture,
-            WATCH_PREVIEW_LINE_CAP_BYTES,
+            line_cap,
         ) else {
             return Err(UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD));
         };
