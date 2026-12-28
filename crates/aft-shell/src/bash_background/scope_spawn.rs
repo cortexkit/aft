@@ -63,7 +63,7 @@ pub(super) fn spawn_detached_child(
     #[cfg(windows)]
     let _ = capture_pipeline_status;
     #[cfg(not(windows))]
-    let _ = (command, shell, memory_gated);
+    let _ = memory_gated;
     #[cfg(not(windows))]
     {
         use std::os::fd::AsRawFd;
@@ -119,7 +119,10 @@ pub(super) fn spawn_detached_child(
         // the command line stays short in process listings.
         let base_args = super::super::process::payload_wrapper_args(vec![
             shell_path.as_os_str().to_os_string(),
-            payload.command_text.clone(),
+            OsString::from(super::super::process::shell_command_text(
+                shell,
+                prepared.command_text()?,
+            )),
             OsString::from(crate::sandbox_spawn::CHILD_EXIT_FD.to_string()),
             pipeline_status_path,
             OsString::from(pipeline_shell),

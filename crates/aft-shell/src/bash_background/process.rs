@@ -347,6 +347,15 @@ pub(crate) fn payload_wrapper_args(
 }
 
 #[cfg(unix)]
+pub(crate) fn shell_command_text(shell: super::BashShell, command: &str) -> String {
+    if shell.is_powershell() {
+        crate::powershell_payload::powershell_payload(command, None)
+    } else {
+        command.to_owned()
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn pipeline_shell_kind(shell: &Path) -> Option<&'static str> {
     match shell.file_name().and_then(|name| name.to_str()) {
         Some("bash") => Some("bash"),
@@ -398,6 +407,75 @@ mod payload_wrapper_tests;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn powershell_unix_command_line_wraps_only_powershell() {
+        use super::{payload_wrapper_args, shell_command_text};
+        use crate::bash_background::BashShell;
+        use std::ffi::OsString;
+
+        let command = "Write-Output 'hello'; exit 3";
+        let text = shell_command_text(BashShell::Powershell, command);
+        assert!(text.contains("Invoke-Expression 'Write-Output ''hello''; exit 3'"));
+        assert!(text.contains("finally { $aftOut.End() }"));
+        let args = payload_wrapper_args([
+            OsString::from("/usr/bin/pwsh"),
+            OsString::from(&text),
+            OsString::from("3"),
+        ]);
+        assert_eq!(&args[3..], &["/usr/bin/pwsh", text.as_str(), "3"]);
+        assert_eq!(shell_command_text(BashShell::Bash, command), command);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn powershell_unix_flushes_output_before_termination() {
+        use super::shell_command_text;
+        use crate::bash_background::BashShell;
+        use std::process::{Command, Stdio};
+
+        let Ok(pwsh) = which::which("pwsh") else {
+            eprintln!("skipping PowerShell output test: pwsh is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("aft-object-fixture"), "").unwrap();
+        for (ending, code, error) in [
+            (
+                "aft_missing_command_7961",
+                1,
+                Some("aft_missing_command_7961"),
+            ),
+            ("exit 3", 3, None),
+            ("throw 'aft-throw-marker'", 1, Some("aft-throw-marker")),
+            ("/bin/sh -c 'exit 7'", 7, None),
+        ] {
+            let script = format!("Get-Location; Get-ChildItem; Write-Output 'aft-here'; {ending}");
+            let capture = tempfile::tempfile().unwrap();
+            let status = Command::new(&pwsh)
+                .args(["-c", &shell_command_text(BashShell::Powershell, &script)])
+                .current_dir(dir.path())
+                .stdout(Stdio::from(capture.try_clone().unwrap()))
+                .stderr(Stdio::from(capture.try_clone().unwrap()))
+                .status()
+                .unwrap();
+            use std::io::{Read, Seek};
+            let mut capture = capture;
+            capture.rewind().unwrap();
+            let mut output = String::new();
+            capture.read_to_string(&mut output).unwrap();
+            assert_eq!(status.code(), Some(code), "{ending}: {output}");
+            assert!(output.contains("aft-object-fixture"), "{ending}: {output}");
+            let here = output.find("aft-here").expect("held output was lost");
+            if let Some(error) = error {
+                assert!(
+                    here < output.find(error).expect("missing error"),
+                    "{output}"
+                );
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn oom_priority_wrapper_output(
         wrapper: &str,
