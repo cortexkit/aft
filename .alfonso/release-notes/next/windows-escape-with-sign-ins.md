@@ -1,0 +1,1 @@
+- Windows: with sign-ins by card switched on, an approved command outside the sandbox starts again.
