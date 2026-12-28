@@ -2465,11 +2465,7 @@ impl LspManager {
                 .is_some_and(|store| store.is_open(&canonical_path));
 
             if !already_open {
-                let uri = path.selection_uri()?;
-                if let Err(err) = self.release_document_uri(key, &path, &uri) {
-                    let _ = self.close_file_for_servers(&canonical_path, &newly_opened);
-                    return Err(err);
-                }
+                let uri = self.claim_document_uri(key, &path, &newly_opened)?;
                 self.invalidate_diagnostic_content(key, &canonical_path);
                 let version = self
                     .documents

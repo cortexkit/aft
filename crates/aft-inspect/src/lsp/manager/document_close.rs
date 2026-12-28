@@ -1,10 +1,12 @@
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DocumentClose {
+enum DocumentClose<'a> {
     DiscardDiagnostics,
     KeepDiagnostics,
     Deleted,
+    /// Another file takes over the document's name in the server.
+    ReplacedBy(&'a Path),
 }
 
 impl LspManager {
@@ -157,11 +159,12 @@ impl LspManager {
         &mut self,
         key: &ServerKey,
         canonical_path: &Path,
+        replacement: &Path,
     ) -> Result<(), LspError> {
         self.close_documents_at_path(
             canonical_path,
             std::slice::from_ref(key),
-            DocumentClose::DiscardDiagnostics,
+            DocumentClose::ReplacedBy(replacement),
         )
     }
 
@@ -169,7 +172,7 @@ impl LspManager {
         &mut self,
         canonical_path: &Path,
         server_keys: &[ServerKey],
-        mode: DocumentClose,
+        mode: DocumentClose<'_>,
     ) -> Result<(), LspError> {
         let mut first_error = None;
         let mut retired = Vec::new();
@@ -217,6 +220,11 @@ impl LspManager {
                 store.close(canonical_path);
                 if mode == DocumentClose::Deleted {
                     store.note_removed_uri(canonical_path, close_order);
+                }
+                // A late report for the closed document names the replacement,
+                // and must not count as an answer about that file.
+                if let DocumentClose::ReplacedBy(replacement) = mode {
+                    store.note_removed_uri(replacement, close_order);
                 }
             }
             if mode != DocumentClose::KeepDiagnostics {

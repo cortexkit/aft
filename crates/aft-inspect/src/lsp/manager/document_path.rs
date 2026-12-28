@@ -158,6 +158,23 @@ impl LspManager {
             .map_or_else(|| uri_for_path(canonical), Ok)
     }
 
+    /// [`Self::release_document_uri`] for the address a file is about to be
+    /// opened under. When that fails, the documents of the file that `opened`
+    /// names are closed again.
+    pub(super) fn claim_document_uri(
+        &mut self,
+        key: &ServerKey,
+        path: &DocumentPath,
+        opened: &[ServerKey],
+    ) -> Result<lsp_types::Uri, LspError> {
+        let uri = path.selection_uri()?;
+        if let Err(err) = self.release_document_uri(key, path, &uri) {
+            let _ = self.close_file_for_servers(&path.canonical, opened);
+            return Err(err);
+        }
+        Ok(uri)
+    }
+
     /// Close another file's document that the server still has under `uri`.
     /// A link that now leads elsewhere, or that a file replaced or was replaced
     /// by, gives one name to two files in turn. A server may have only one open
@@ -177,7 +194,7 @@ impl LspManager {
         let plain = store.alias_uri(name).is_none().then(|| name.to_path_buf());
         for previous in [linked, plain].into_iter().flatten() {
             if previous != path.canonical {
-                self.close_replaced_document(key, &previous)?;
+                self.close_replaced_document(key, &previous, &path.canonical)?;
             }
         }
         Ok(())

@@ -1935,6 +1935,37 @@ fn reopened_file_does_not_certify_two_backlogged_publications() {
     }
 }
 
+/// The late report for the document that a link took the place of names the
+/// link, and so the file behind it. It is no answer about that file.
+#[cfg(unix)]
+#[test]
+fn a_late_report_for_the_previous_document_does_not_certify_the_linked_file() {
+    let (_tmp, mut manager, key, file) = versionless_push_fixture();
+    let target = file.parent().unwrap().join("9c1d");
+    std::fs::rename(&file, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &file).unwrap();
+    let path = super::DocumentPath::new(&file, &Config::default()).unwrap();
+    assert_eq!(path.canonical, target);
+    manager
+        .open_selected_document_for_servers(&path, std::slice::from_ref(&key))
+        .unwrap();
+    assert!(!manager.documents[&key].is_open(&file));
+
+    let document = manager.documents[&key].entry(&target).unwrap();
+    let version = document.version;
+    let order = document.sync_order.unwrap() + 1;
+    let pre = manager.snapshot_pre_edit_state(&target);
+    ordered_versionless_publish(&manager, &key, &file, order, json!([]));
+    let outcome = manager.wait_for_post_edit_diagnostics(
+        &target,
+        &Config::default(),
+        &[(key.clone(), version)],
+        &pre,
+        Duration::from_millis(450),
+    );
+    assert_eq!(outcome.pending_servers, [key], "{outcome:?}");
+}
+
 #[test]
 fn review4_probe_server_publishing_once_on_did_open_stays_unknown() {
     let wire = tempfile::tempdir().unwrap();
