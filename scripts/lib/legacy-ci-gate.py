@@ -14,6 +14,10 @@ import sys
 # A train runs the same shards, so the train script cancels this workflow for
 # the heads it holds.
 ADVISORY = ".github/workflows/rust-pr-advisory.yml"
+# Builds the packages of a release. Started by hand on a pull request's head, it
+# takes longer than the tests and says nothing about the merge.
+RELEASE = ".github/workflows/release.yml"
+UNFINISHED = {"queued", "in_progress", "waiting", "pending", "requested"}
 
 
 def workflow_runs(pages: object, head: str) -> list[dict]:
@@ -105,6 +109,11 @@ def refusals(runs: list[dict], head: str, *, pending: list[str] | None = None,
         if run["id"] in covered:
             continue
         name, status, conclusion = run["name"], run["status"], run["conclusion"]
+        # The release gate waits for this run before a tag and checks its result.
+        # One that has already failed can point to a fault in the head, so it counts here.
+        if (str(run.get("path", "")).split("@")[0] == RELEASE and run.get("event") == "workflow_dispatch"
+                and status in UNFINISHED):
+            continue
         if status == "completed" and (conclusion in ("success", "skipped")
                                       or (conclusion == "cancelled" and name in succeeded)):
             continue
@@ -119,7 +128,7 @@ def refusals(runs: list[dict], head: str, *, pending: list[str] | None = None,
             if stamp is not None and any(later > stamp for later in successes.get(name, [])):
                 continue
         problem = f"workflow {name!r} run {run['id']}: status={status!r}, conclusion={conclusion!r}"
-        if pending is not None and conclusion is None and status in {"queued", "in_progress", "waiting", "pending", "requested"}:
+        if pending is not None and conclusion is None and status in UNFINISHED:
             pending.append(problem)
         else:
             problems.append(problem)

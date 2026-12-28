@@ -36,6 +36,28 @@ def with_tests(*runs):
     return [make_run(1, name="Tests", created_at="2026-12-03T12:00:00Z"), *runs]
 
 
+class PackageRunTests(unittest.TestCase):
+    """A package run says nothing about the merge while it is still going."""
+
+    @staticmethod
+    def package_run(event="workflow_dispatch", path=".github/workflows/release.yml", **result):
+        return make_run(20, name="Release", **result) | {"event": event, "path": path}
+
+    def test_an_unfinished_package_run_started_by_hand_holds_nothing_up(self):
+        for status in sorted(gate.UNFINISHED):
+            pending = []
+            run = self.package_run(status=status, conclusion=None)
+            self.assertEqual(gate.refusals(with_tests(run), HEAD, pending=pending), [], status)
+            self.assertEqual(pending, [], status)
+
+    def test_a_failed_package_run_and_every_other_unfinished_run_still_count(self):
+        unfinished = {"status": "in_progress", "conclusion": None}
+        for run in (self.package_run(conclusion="failure"), self.package_run(conclusion="cancelled"),
+                    self.package_run(event="push", **unfinished),
+                    self.package_run(path=".github/workflows/tests.yml", **unfinished)):
+            self.assertEqual(len(gate.refusals(with_tests(run), HEAD)), 1, run)
+
+
 class SupersededStartupFailureTests(unittest.TestCase):
     def test_superseded_startup_failure_passes(self):
         runs = with_tests(
