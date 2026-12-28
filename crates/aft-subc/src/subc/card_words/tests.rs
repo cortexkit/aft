@@ -154,15 +154,16 @@ fn card_words_recorded_password_filing_uses_the_same_coverage_rules() {
     });
 }
 
-fn permission(operation: &str, reason: &str) -> Value {
+fn file_permission(reason: &str) -> Value {
+    let path = "/example/orchard/apple.txt";
     consent::request_params(
         "persisted-key",
         "read",
-        operation,
-        "/example/orchard",
+        "read",
+        path,
         reason,
         "example",
-        "/example/orchard/**",
+        path,
         None,
     )
 }
@@ -182,7 +183,11 @@ fn card_words_permission_filings_round_trip_in_english() {
         .into_iter()
         .flat_map(|op| [GrantKind::File, GrantKind::Subtree].map(|kind| (op, kind)))
     {
-        let path = PathBuf::from("/example/orchard");
+        let path = PathBuf::from(if grant_kind == GrantKind::File {
+            "/example/orchard/apple.txt"
+        } else {
+            "/example/orchard"
+        });
         let grant = AccessGrant {
             operation,
             kind: grant_kind,
@@ -193,7 +198,22 @@ fn card_words_permission_filings_round_trip_in_english() {
         } else {
             "write"
         };
-        let mut params = permission(operation, &consent::scope_reason(&grant));
+        // The shared recording uses POSIX paths even when tested on Windows.
+        let pattern = consent::pattern(&grant).replace('\\', "/");
+        let mut params = consent::request_params(
+            "persisted-key",
+            operation,
+            operation,
+            grant.path.to_str().unwrap(),
+            &consent::scope_reason(&grant),
+            "example",
+            &pattern,
+            None,
+        );
+        assert_eq!(
+            params["pattern"] == params["paths"][0],
+            grant_kind == GrantKind::File
+        );
         describe_permission(&mut params);
         let recorded = &RECORDINGS["folder-file"]["request"]["params"];
         same_fields(params.as_object().unwrap(), recorded.as_object().unwrap());
@@ -210,7 +230,16 @@ fn card_words_permission_filings_round_trip_in_english() {
         };
         samples.insert(format!("{operation}-{kind}"), params);
     }
-    let mut shell = permission("exec", SHELL.literal());
+    let mut shell = consent::request_params(
+        "persisted-key",
+        "bash",
+        "exec",
+        "/example/orchard",
+        SHELL.literal(),
+        "example",
+        "ls",
+        None,
+    );
     shell["command"] = json!("ls");
     describe_permission(&mut shell);
     same_fields(
@@ -322,7 +351,7 @@ fn call(params: Value) -> ConsentCall {
 #[tokio::test]
 async fn card_words_replays_legacy_filing_without_changing_its_key_or_presence() {
     // The durable request can have been written before AFT knew about words.
-    let mut params = permission("read", "Covers reading this file only.");
+    let mut params = file_permission("Covers reading this file only.");
     params["require_presence"] = json!(true);
     let recorded = serde_json::to_string(&params).unwrap();
     let refused = &RECORDINGS["refused-missing-reason"]["reply"]["error"];
@@ -381,7 +410,7 @@ async fn card_words_replays_legacy_filing_without_changing_its_key_or_presence()
 
 #[tokio::test]
 async fn card_words_uncovered_and_unsupported_cards_stay_english() {
-    let mut uncovered = permission("read", READ_FILE.literal());
+    let mut uncovered = file_permission(READ_FILE.literal());
     uncovered["no_answer"] = json!("Skip the report.");
     describe_permission(&mut uncovered);
     assert!(uncovered.get("words").is_none());

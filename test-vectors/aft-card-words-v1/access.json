@@ -19,9 +19,9 @@
     "kind": "tool_permission",
     "operation": "read",
     "paths": [
-      "/example/orchard"
+      "/example/orchard/apple.txt"
     ],
-    "pattern": "/example/orchard/**",
+    "pattern": "/example/orchard/apple.txt",
     "reason": "Covers reading this file only.",
     "tool": "read",
     "words": {
@@ -56,9 +56,9 @@
     "paths": [
       "/example/orchard"
     ],
-    "pattern": "/example/orchard/**",
+    "pattern": "ls",
     "reason": "This command needs your permission.",
-    "tool": "read",
+    "tool": "bash",
     "words": {
       "reason": {
         "code": "permission_bash"
@@ -71,11 +71,11 @@
     "kind": "tool_permission",
     "operation": "write",
     "paths": [
-      "/example/orchard"
+      "/example/orchard/apple.txt"
     ],
-    "pattern": "/example/orchard/**",
+    "pattern": "/example/orchard/apple.txt",
     "reason": "Covers reading and changing this file only.",
-    "tool": "read",
+    "tool": "write",
     "words": {
       "reason": {
         "code": "permission_write_file"
@@ -92,7 +92,7 @@
     ],
     "pattern": "/example/orchard/**",
     "reason": "Covers reading and changing everything in this folder and the folders in it. Places that are always closed, such as saved logins, stay closed.",
-    "tool": "read",
+    "tool": "write",
     "words": {
       "reason": {
         "code": "permission_write_tree"
