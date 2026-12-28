@@ -45,7 +45,10 @@ fn is_script_verdict(line: &str, marked: bool) -> bool {
             .any(|outcome| word.eq_ignore_ascii_case(outcome))
     };
     if let Some((head, tail)) = line.split_once(':') {
-        if is_failure(head) || (marked && head.eq_ignore_ascii_case("error")) {
+        if is_failure(head)
+            || matches!(head, "ERROR" | "FATAL")
+            || (marked && head.eq_ignore_ascii_case("error"))
+        {
             return true;
         }
         if head.bytes().all(|byte| {
@@ -112,7 +115,10 @@ pub fn is_passing_line(line: &str) -> bool {
             "ok\t",
             "PASS:",
             "PASS ",
+            "PASS\t",
+            "PASSED:",
             "[PASS]",
+            "[PASSED]",
             "[OK]",
             "--- PASS:",
             "(pass) ",
@@ -123,14 +129,22 @@ pub fn is_passing_line(line: &str) -> bool {
         || matches!(line, "ok" | "PASS" | "PASSED")
         || [
             " ok",
+            " PASS",
+            " PASSED",
             " ... ignored",
             " checks passed",
             " tests passed",
-            "0 failed",
-            "0 failures",
         ]
         .iter()
         .any(|suffix| line.ends_with(suffix))
+        || ["0 failed", "0 failures"].iter().any(|suffix| {
+            line.strip_suffix(suffix).is_some_and(|prefix| {
+                prefix
+                    .chars()
+                    .next_back()
+                    .is_none_or(|last| !last.is_ascii_alphanumeric() && last != '_')
+            })
+        })
 }
 
 /// Built-in non-Cargo test runners spell named failure rows differently
@@ -242,6 +256,12 @@ mod tests {
         let failures = scan(output.lines());
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].reason, [None, None]);
+        assert!(is_passing_line(
+            "fast-gate phase tests: 29 checks, 0 failures"
+        ));
+        assert!(!is_passing_line(
+            "fast-gate phase tests: 29 checks, 10 failures"
+        ));
     }
 
     #[test]

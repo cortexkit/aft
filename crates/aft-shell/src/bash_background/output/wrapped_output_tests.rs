@@ -62,7 +62,7 @@ fn early_script_failure_survives_when_every_cargo_step_passed() {
     let raw = format!(
         "{}{SCRIPT}{}==> PASS: Windows release CRT imports (2s)\n{FINAL}\n",
         progress("checking source"),
-        progress("checking imports"),
+        progress("checking imports").repeat(3),
     );
     let (full, preview) = render(&raw);
     for output in [full, preview] {
