@@ -131,12 +131,7 @@ fn compress_json(results: &Value) -> Option<CompressionResult> {
     for file in files {
         let path = string_field(file, "filePath").unwrap_or("<unknown>");
         let mut issues = Vec::new();
-        for message in file
-            .get("messages")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for message in file.get("messages")?.as_array()? {
             let severity = severity_name(message.get("severity"));
             if severity == "error" {
                 errors += 1;
@@ -158,7 +153,14 @@ fn compress_json(results: &Value) -> Option<CompressionResult> {
 
     let total = errors + warnings;
     if total == 0 {
-        return Some(CompressionResult::new("eslint: no issues"));
+        // A report may count findings without providing their details.
+        let known_empty = grouped.is_empty()
+            && files.iter().all(|file| {
+                ["errorCount", "warningCount", "fatalErrorCount"]
+                    .iter()
+                    .all(|key| file.get(key).is_none_or(|value| value.as_u64() == Some(0)))
+            });
+        return known_empty.then(|| CompressionResult::new("eslint: no issues"));
     }
 
     let mut blocks = vec![ClassifiedBlock::unclassified(format!(
@@ -351,6 +353,15 @@ fn finish(input: CompressionResult) -> CompressionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_recognized_severities_does_not_hide_reported_findings() {
+        let output =
+            r#"[{"filePath":"a.ts","messages":[{"severity":3,"message":"unexpected directive"}]}]"#;
+        assert!(compress_eslint(output).contains("unexpected directive"));
+        let output = r#"[{"filePath":"a.ts","messages":[],"errorCount":1}]"#;
+        assert!(compress_eslint(output).contains("\"errorCount\":1"));
+    }
 
     #[test]
     fn matches_eslint_tokens_without_matching_npm_run_lint() {

@@ -74,7 +74,7 @@ fn is_mypy_error_summary_signature(trimmed: &str) -> bool {
 
 fn compress_mypy(output: &str) -> CompressionResult {
     let trimmed = output.trim();
-    if trimmed.starts_with("Success: no issues found") {
+    if is_mypy_success_signature(trimmed) {
         return "mypy: clean".into();
     }
 
@@ -227,6 +227,12 @@ mod tests {
         let compressed = compress_mypy(output);
         assert_eq!(compressed, "mypy: clean");
         assert!(compressed.len() < output.len());
+    }
+
+    #[test]
+    fn mypy_success_summary_does_not_hide_following_output() {
+        let output = "Success: no issues found in 1 source file\nplugin: analysis skipped\n";
+        assert!(compress_mypy(output).contains("plugin: analysis skipped"));
     }
 
     #[test]

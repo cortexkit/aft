@@ -1228,25 +1228,34 @@ pub struct RetentionGuard {
     pub has_active_watch: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
 }
 
-pub(crate) fn prune_retention_once(
-    db: &std::sync::Arc<crate::db::DbMutex>,
-    now_ms: i64,
-    guard: &RetentionGuard,
-) -> Result<Option<RetentionPass>, String> {
-    prune_retention_once_observed(db, now_ms, guard, || {})
-}
-
 pub fn prune_retention_once_observed(
     db: &std::sync::Arc<crate::db::DbMutex>,
     now_ms: i64,
     guard: &RetentionGuard,
     observe_stat_phase: impl FnOnce(),
 ) -> Result<Option<RetentionPass>, String> {
+    prune_retention_batch(
+        db,
+        now_ms,
+        guard,
+        BASH_TASK_STEADY_STATE_ROWS,
+        observe_stat_phase,
+    )
+    .map(|pass| pass.map(|(pass, _, _)| pass))
+}
+
+fn prune_retention_batch(
+    db: &std::sync::Arc<crate::db::DbMutex>,
+    now_ms: i64,
+    guard: &RetentionGuard,
+    limit: usize,
+    observe_stat_phase: impl FnOnce(),
+) -> Result<Option<(RetentionPass, usize, bool)>, String> {
     use std::sync::TryLockError;
     use std::time::Instant;
 
     let selection_started = Instant::now();
-    let (path, in_memory_plan, selection_lock_micros) = {
+    let (path, cursor, in_memory_plan, selection_lock_micros) = {
         let conn = match db.try_lock() {
             Ok(conn) => conn,
             Err(TryLockError::WouldBlock) => return Ok(None),
@@ -1255,32 +1264,29 @@ pub fn prune_retention_once_observed(
             }
         };
         let path = conn.path().map(std::path::PathBuf::from);
+        let cursor = conn.bash_task_retention_cursor;
         let plan = if path.is_none() {
             Some(
-                crate::db::bash_tasks::select_terminal_prune_candidates(
-                    &conn,
-                    now_ms,
-                    BASH_TASK_STEADY_STATE_ROWS,
+                crate::db::bash_tasks::select_terminal_prune_candidates_after(
+                    &conn, now_ms, limit, cursor,
                 )
                 .map_err(|error| error.to_string())?,
             )
         } else {
             None
         };
-        (path, plan, selection_started.elapsed().as_micros())
+        (path, cursor, plan, selection_started.elapsed().as_micros())
     };
     let plan = if let Some(plan) = in_memory_plan {
         plan
     } else {
         let conn = crate::db::open_readonly(path.as_deref().expect("checked database path"))
             .map_err(|error| error.to_string())?;
-        crate::db::bash_tasks::select_terminal_prune_candidates(
-            &conn,
-            now_ms,
-            BASH_TASK_STEADY_STATE_ROWS,
-        )
-        .map_err(|error| error.to_string())?
+        crate::db::bash_tasks::select_terminal_prune_candidates_after(&conn, now_ms, limit, cursor)
+            .map_err(|error| error.to_string())?
     };
+    let next = plan.next;
+    let examined = plan.examined;
 
     let stat_started = Instant::now();
     let mut prepared = crate::db::bash_tasks::prepare_terminal_prune_observed(
@@ -1294,7 +1300,7 @@ pub fn prune_retention_once_observed(
         },
         observe_stat_phase,
     );
-    crate::db::bash_tasks::cap_prepared_terminal_rows(&mut prepared, BASH_TASK_STEADY_STATE_ROWS);
+    crate::db::bash_tasks::cap_prepared_terminal_rows(&mut prepared, limit);
     let stat_micros = stat_started.elapsed().as_micros();
 
     let budget = crate::db::maintenance_busy_budget(RETENTION_MUTATION_BUSY_WAIT);
@@ -1303,9 +1309,14 @@ pub fn prune_retention_once_observed(
     let mut mutation_lock_micros = 0;
     let mutation = match crate::db::maintenance_write(db, budget, |conn| {
         let attempt_started = Instant::now();
-        let mutation = apply_prepared_retention_tick_timed(conn, now_ms, prepared.clone());
+        let mutation = apply_prepared_retention_tick_timed(conn, now_ms, prepared.clone())?;
+        // Even a kept batch advances the scan. A failed transaction leaves
+        // the cursor alone; a concurrent sweep may already have advanced it.
+        if conn.bash_task_retention_cursor == cursor {
+            conn.bash_task_retention_cursor = next;
+        }
         mutation_lock_micros = attempt_started.elapsed().as_micros();
-        mutation
+        Ok(mutation)
     }) {
         Ok(mutation) => mutation,
         // Another thread holds the mutex, or another process held the write
@@ -1319,17 +1330,21 @@ pub fn prune_retention_once_observed(
         Err(crate::db::MaintenanceWriteError::Failed(error)) => return Err(error.to_string()),
     };
 
-    Ok(Some(RetentionPass {
-        tick: mutation.tick,
-        timings: RetentionPhaseTimings {
-            selection_lock_micros,
-            stat_micros,
-            task_delete_micros: mutation.task_delete_micros,
-            event_prune_micros: mutation.event_prune_micros,
-            commit_micros: mutation.commit_micros,
-            mutation_lock_micros,
+    Ok(Some((
+        RetentionPass {
+            tick: mutation.tick,
+            timings: RetentionPhaseTimings {
+                selection_lock_micros,
+                stat_micros,
+                task_delete_micros: mutation.task_delete_micros,
+                event_prune_micros: mutation.event_prune_micros,
+                commit_micros: mutation.commit_micros,
+                mutation_lock_micros,
+            },
         },
-    }))
+        examined,
+        next.is_some(),
+    )))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1576,6 +1591,7 @@ pub fn prune_retention_sweep_observed(
     let row_ceiling = retention_row_ceiling(initial_eligible_rows);
     let catch_up = initial_eligible_rows > BASH_TASK_STEADY_STATE_ROWS;
     let mut passes = 0usize;
+    let mut bash_tasks_examined = 0usize;
     let mut bash_tasks_removed = 0usize;
     let mut compression_events_removed = 0usize;
     let mut last_compression_batch_full = false;
@@ -1585,10 +1601,14 @@ pub fn prune_retention_sweep_observed(
     let mut worst_lock_micros = initial_count_lock_micros;
 
     loop {
-        let Some(pass) = prune_retention_once(db, now_ms, guard)? else {
+        let limit = (row_ceiling - bash_tasks_examined).min(BASH_TASK_STEADY_STATE_ROWS);
+        let Some((pass, examined, more_candidates)) =
+            prune_retention_batch(db, now_ms, guard, limit, || {})?
+        else {
             break;
         };
         passes = passes.saturating_add(1);
+        bash_tasks_examined += examined;
         bash_tasks_removed = bash_tasks_removed.saturating_add(pass.tick.bash_tasks.removed);
         compression_events_removed =
             compression_events_removed.saturating_add(pass.tick.compression_events_removed);
@@ -1600,11 +1620,7 @@ pub fn prune_retention_sweep_observed(
             worst_mutation_lock_micros.max(pass.timings.mutation_lock_micros);
         worst_lock_micros = worst_lock_micros.max(pass.timings.worst_lock_micros());
 
-        if !catch_up
-            || bash_tasks_removed >= row_ceiling
-            || pass.tick.bash_tasks.removed == 0
-            || pass.tick.bash_tasks.remaining_candidates == 0
-        {
+        if !catch_up || bash_tasks_examined >= row_ceiling || !more_candidates {
             break;
         }
         // A waiter that arrived during filesystem checks gets an acquisition
@@ -2748,6 +2764,27 @@ pub mod tests {
                 .events,
             2 * RETENTION_BATCH as u64 + 2
         );
+    }
+
+    #[test]
+    fn compression_retention_advances_a_batch_with_no_deletions() {
+        let dir = tempdir().unwrap();
+        let mut conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+        let now = RETENTION_AGE_MS + 100;
+        for i in 0..RETENTION_BATCH {
+            let task = format!("live-{i}");
+            insert_eligible_retention_task(&conn, &task);
+            conn.execute(
+                "UPDATE bash_tasks SET status = 'running' WHERE task_id = ?1",
+                [&task],
+            )
+            .unwrap();
+            insert_compression_event(&conn, &row("project-a", &task, 100, 40, 1)).unwrap();
+        }
+        insert_compression_event(&conn, &row("project-a", "old", 100, 40, 1)).unwrap();
+        insert_compression_event(&conn, &row("project-a", "watermark", 100, 40, now)).unwrap();
+        assert_eq!(prune_compression_events(&mut conn, now).unwrap(), 0);
+        assert_eq!(prune_compression_events(&mut conn, now).unwrap(), 1);
     }
 
     #[test]

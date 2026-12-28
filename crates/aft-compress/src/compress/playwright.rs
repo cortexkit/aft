@@ -315,6 +315,7 @@ fn compress_text(output: &str) -> String {
     let mut passed = None;
     let mut duration = None;
     let mut has_failures = false;
+    let mut unknown_output = false;
     let mut index = 0;
 
     while index < lines.len() {
@@ -352,6 +353,8 @@ fn compress_text(output: &str) -> String {
                 duration = parse_parenthesized_duration(trimmed).or(duration);
             }
             kept.push(line.to_string());
+        } else if !trimmed.is_empty() {
+            unknown_output = true;
         }
 
         index += 1;
@@ -361,6 +364,9 @@ fn compress_text(output: &str) -> String {
     // printed nothing but its passed count fits the one-line form.
     if !has_failures && kept.len() == 1 {
         if let Some(passed) = passed {
+            if unknown_output {
+                return GenericCompressor::compress_output(output);
+            }
             return match duration {
                 Some(duration) => format!("playwright: {passed} tests passed ({duration})"),
                 None => format!("playwright: {passed} tests passed"),
@@ -438,6 +444,12 @@ fn finish(input: &str) -> CompressionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passed_summary_does_not_hide_other_output() {
+        let output = "Running 1 test using 1 worker\n  ✓ 1 sign-in.spec.ts:1 › works\n[WebServer] proxy unexpectedly closed\n  1 passed (1.0s)\n";
+        assert!(compress_text(output).contains("proxy unexpectedly closed"));
+    }
 
     #[test]
     fn matches_playwright_token_anywhere_and_rejects_substrings() {

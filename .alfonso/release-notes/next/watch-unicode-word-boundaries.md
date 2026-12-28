@@ -1,0 +1,1 @@
+- Command watches no longer mistake a split UTF-8 character for the end of a word.

@@ -129,11 +129,11 @@ fn is_tsc_top_level_error_line(line: &str) -> bool {
 }
 
 fn output_is_likely_success(output: &str) -> bool {
-    let trimmed = output.trim();
-    trimmed.is_empty()
-        || trimmed
-            .lines()
-            .any(|line| line.trim().contains("Found 0 errors"))
+    output.lines().map(str::trim).all(|line| {
+        line.is_empty()
+            || line == "Found 0 errors."
+            || line == "Found 0 errors. Watching for file changes."
+    })
 }
 
 fn error_file(line: &str) -> Option<&str> {
@@ -165,6 +165,14 @@ fn push_output_line(output: &mut String, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_error_summary_does_not_hide_unrecognized_diagnostics() {
+        let output =
+            "Found 0 errors. Watching for file changes.\nproject.d.ts:7: types out of date\n";
+        assert!(compress_tsc(output).contains("types out of date"));
+        assert_eq!(compress_tsc("Found 0 errors.\n"), "No errors. [cmpaft]");
+    }
 
     #[test]
     fn bounded_grouping_matches_frozen_compressor_output() {
