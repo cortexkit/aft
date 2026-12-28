@@ -249,7 +249,10 @@ fn agent_watch_masks_a_key_and_keeps_plain_matches_in_a_long_line() {
     assert!(first_page.bytes.ends_with(b"\"password\":\"synthetic-key"));
     for (pattern, expected) in [
         (r"ghp_[0-9]+ first", "<REDACTED_SECRET> first"),
-        (r"synthetic-key across-page", "<REDACTED_SECRET>"),
+        (
+            r"synthetic-key across-page",
+            "\"password\":\"<REDACTED_SECRET>\"",
+        ),
         ("second", "second"),
     ] {
         let mut watch = subject.job(None);

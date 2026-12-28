@@ -13,6 +13,7 @@ mod tests {
             };
         }
         let registry_sources = registry_sources!(
+            "agent_output.rs",
             "artifact_access.rs",
             "cancelled_notices.rs",
             "census.rs",

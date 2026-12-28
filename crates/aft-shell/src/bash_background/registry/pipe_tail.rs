@@ -253,6 +253,9 @@ fn unfinished_url_password_at_end(text: &str) -> bool {
     let Some((_, authority)) = word.rsplit_once("://") else {
         return false;
     };
+    if authority.starts_with('[') {
+        return false;
+    }
     let Some((user, password)) = authority.split_once(':') else {
         return false;
     };
@@ -425,6 +428,21 @@ mod tests {
         let port = b"ready\nhttp://localhost:65535";
         assert_eq!(ready_end(password, &values), b"ready\n".len());
         assert_eq!(ready_end(port, &values), port.len());
+    }
+
+    #[test]
+    fn ready_end_keeps_bracketed_ipv6_authorities() {
+        let values = SecretValues::default();
+        for complete in [
+            b"ready\nhttp://[::1]:8080".as_slice(),
+            b"ready\nhttps://user:pass@[::1]".as_slice(),
+        ] {
+            assert_eq!(ready_end(complete, &values), complete.len());
+        }
+        assert_eq!(
+            ready_end(b"ready\nhttps://user:secret", &values),
+            b"ready\n".len()
+        );
     }
 
     #[test]
