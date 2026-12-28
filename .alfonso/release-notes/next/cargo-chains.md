@@ -1,1 +1,0 @@
-- Long, successful chains such as `cargo test && cargo clippy` skip dependency progress in the summary, keeping the results of both commands.

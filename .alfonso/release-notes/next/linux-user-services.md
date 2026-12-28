@@ -1,1 +1,0 @@
-- On Linux, local commands you approve with **Run once** outside the sandbox can use `systemctl --user` when the daemon has your login session environment. Sandboxed commands and saved approvals are unchanged.

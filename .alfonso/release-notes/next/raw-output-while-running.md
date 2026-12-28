@@ -1,1 +1,0 @@
-- An explicit `outputMode: "raw"` on `bash_status` now shows up to the latest 8 KiB of masked output from a running piped command, locally or on a build server.
