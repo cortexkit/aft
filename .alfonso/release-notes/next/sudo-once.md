@@ -1,0 +1,1 @@
+- An approval for a sudo command no longer carries over to the next identical command if the first one never asks for a password.
