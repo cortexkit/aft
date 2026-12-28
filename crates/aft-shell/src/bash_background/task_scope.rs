@@ -366,6 +366,33 @@ mod linux {
     ) -> Result<LocalScopeLookup, String> {
         #[cfg(test)]
         let _fixture = local_lookup_fixture();
+        let Some((unit, cgroup)) = local_scope_location(task_id, recorded)? else {
+            return Ok(LocalScopeLookup::Unknown);
+        };
+        // A missing folder alone does not show that the scope has ended: it is
+        // also missing where the hierarchy is mounted elsewhere. The scope is
+        // absent only when no process is still placed in it either.
+        let unconfirmed = || format!("task scope {unit} could not be killed");
+        if !cgroup.try_exists().map_err(|_| unconfirmed())?
+            && super::scope_kill::processes_naming(&cgroup)
+                .map_err(|_| unconfirmed())?
+                .is_empty()
+        {
+            return Ok(LocalScopeLookup::Absent);
+        }
+        Ok(LocalScopeLookup::Present(ScopeHandle {
+            task_id: task_id.into(),
+            unit,
+            cgroup,
+            description: String::new(),
+            manager: PathBuf::from("systemctl"),
+        }))
+    }
+
+    fn local_scope_location(
+        task_id: &str,
+        recorded: Option<&Path>,
+    ) -> Result<Option<(String, PathBuf)>, String> {
         let unit = scope_unit(task_id).map_err(|_| "task scope could not be killed")?;
         // A cgroup file does not use the user bus.
         let cgroup = if let Some(recorded) = recorded {
@@ -387,28 +414,34 @@ mod linux {
             let Some(cgroup) = current_cgroup(std::process::id())
                 .and_then(|current| local_scope_path(&unit, &current, unsafe { libc::geteuid() }))
             else {
-                return Ok(LocalScopeLookup::Unknown);
+                return Ok(None);
             };
             cgroup
         };
-        // A missing folder alone does not show that the scope has ended: it is
-        // also missing where the hierarchy is mounted elsewhere. The scope is
-        // absent only when no process is still placed in it either.
-        let unconfirmed = || format!("task scope {unit} could not be killed");
-        if !cgroup.try_exists().map_err(|_| unconfirmed())?
-            && super::scope_kill::processes_naming(&cgroup)
-                .map_err(|_| unconfirmed())?
-                .is_empty()
-        {
-            return Ok(LocalScopeLookup::Absent);
+        Ok(Some((unit, cgroup)))
+    }
+
+    pub(crate) fn scratch_scope_liveness(
+        task_id: &str,
+        recorded: Option<&Path>,
+    ) -> crate::process_identity::ProcessLiveness {
+        use crate::process_identity::ProcessLiveness;
+        let location = local_scope_location(task_id, recorded)
+            .or_else(|_| local_scope_location(task_id, None));
+        let Ok(Some((_, cgroup))) = location else {
+            return ProcessLiveness::Unknown;
+        };
+        // This runs per scratch directory. A missing cgroup is unknown, not
+        // a reason to scan every process or contact the user manager.
+        let events = std::fs::File::open(cgroup.join("cgroup.events"))
+            .and_then(|file| aft_base::subc_config::read_bounded_config(file, 1024));
+        match events {
+            Ok(events) if events.lines().any(|line| line == "populated 1") => {
+                ProcessLiveness::Alive
+            }
+            Ok(events) if events.lines().any(|line| line == "populated 0") => ProcessLiveness::Gone,
+            _ => ProcessLiveness::Unknown,
         }
-        Ok(LocalScopeLookup::Present(ScopeHandle {
-            task_id: task_id.into(),
-            unit,
-            cgroup,
-            description: String::new(),
-            manager: PathBuf::from("systemctl"),
-        }))
     }
 
     fn local_scope_path(unit: &str, current: &Path, uid: u32) -> Option<PathBuf> {

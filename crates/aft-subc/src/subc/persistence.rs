@@ -33,7 +33,7 @@ pub(super) fn register_bound_scope(
                 crate::database_open::DatabaseOpenRunner::ConfigureTail,
                 true,
             );
-            match access_grants::register(&identity, ctx) {
+            match access_grants::register_with_reason(&identity, ctx) {
                 Ok(()) => {
                     codemode_owners::save(ctx, &identity);
                     consent::answers::remember_open(&consent_executor, ctx, &identity);
@@ -45,13 +45,80 @@ pub(super) fn register_bound_scope(
                     Response::success("scope-bind", json!({}))
                 }
                 Err(error) => {
-                    // Nobody reads this job's answer.
-                    crate::slog_warn!("scope registration failed: {}", error.message);
-                    Response::error("scope-bind", "grants_unavailable", error.message)
+                    let owner = identity
+                        .scope
+                        .as_ref()
+                        .map(|stamp| crate::db::access_grants::owner_key(&stamp.owner));
+                    scope_registration_refusal(error, owner)
                 }
             }
         }),
     );
+}
+
+fn scope_registration_refusal(
+    error: access_grants::RegistrationError,
+    owner: Option<String>,
+) -> Response {
+    use access_grants::RegistrationError;
+    use std::{
+        collections::HashSet,
+        sync::{LazyLock, Mutex},
+    };
+
+    let expected = matches!(&error, RegistrationError::OwnerUnauthorized);
+    let error = subc_protocol::ErrorBody::from(error);
+    // The job's reply is not read. Owners that cannot hold saved grants do
+    // not lose persistence, so say it once rather than warning on every bind.
+    if expected {
+        static SAID: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+        if let Some(owner) = owner {
+            let first = SAID
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(owner.clone());
+            if first {
+                tracing::info!(%owner, reason = %error.message, "scope registration skipped");
+            }
+        }
+    } else {
+        tracing::warn!(reason = %error.message, "scope registration failed");
+    }
+    Response::error("scope-bind", "grants_unavailable", error.message)
+}
+
+#[cfg(test)]
+#[test]
+fn scope_registration_reports_expected_refusal_once_per_owner() {
+    use access_grants::RegistrationError;
+    let ((), lines) = crate::logging::capture_log_lines(|| {
+        for owner in ["mc-dream:test-a", "mc-dream:test-a", "mc-dream:test-b"] {
+            scope_registration_refusal(RegistrationError::OwnerUnauthorized, Some(owner.into()));
+        }
+        // The text alone does not make an unexpected failure harmless.
+        scope_registration_refusal(
+            RegistrationError::Unavailable(subc_protocol::ErrorBody::new(
+                "grants_unavailable",
+                "scope owner is not authorized",
+            )),
+            Some("mc-dream:test-a".into()),
+        );
+    });
+    for (level, word, count) in [
+        ("INFO", "mc-dream:test-a", 1),
+        ("INFO", "mc-dream:test-b", 1),
+        ("WARN", "scope registration failed", 1),
+    ] {
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with(level) && line.contains(word))
+                .count(),
+            count,
+            "{lines:?}"
+        );
+    }
+    assert_eq!(lines.len(), 3, "{lines:?}");
 }
 
 fn carrier_precheck_failed(identity: &RouteIdentity, body: &Value) -> bool {

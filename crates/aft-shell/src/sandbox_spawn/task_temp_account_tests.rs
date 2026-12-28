@@ -127,7 +127,7 @@ fn old_parent_is_swept_and_removed_with_its_dead_broker_records() {
     let generation = crate::gh_shim_worker_endpoints::Generation::new(&shared.old()).unwrap();
     let parent = Parent::open_for(&account.current(), &account).unwrap();
     let mut sweep = LaunchSweep::default();
-    let later = SystemTime::now() + STALE_AFTER * 2;
+    let later = SystemTime::now() + UNKNOWN_ORPHAN_AFTER * 2;
     fs::remove_dir(&shared.io).unwrap();
 
     sweep.run(&parent, &account, later, Instant::now()).unwrap();

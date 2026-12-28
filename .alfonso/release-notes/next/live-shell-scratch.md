@@ -1,0 +1,1 @@
+- The shell gives running commands more time to use their temporary folders when task history is missing after a restore.

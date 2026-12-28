@@ -1,0 +1,1 @@
+- PowerShell tables no longer include colour codes when their output is captured without a terminal.
