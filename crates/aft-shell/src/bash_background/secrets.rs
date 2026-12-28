@@ -105,12 +105,19 @@ pub(crate) fn prepare_local(
     if !plan.takes_local_delivery() {
         return Ok(None);
     }
-    // Git's and ssh's approval cards name this task in AFT's log.
+    let ssh_disconnect = Arc::new(super::ssh_disconnect::Observation::default());
+    // This setup is only for local piped tasks. PTYs cannot identify stderr.
     let approval_waits = GIT_CONTEXT.with(|slot| {
         let mut slot = slot.borrow_mut();
         let (context, _) = slot.as_mut()?;
         context.task_id = Some(task.paths.task_id.clone());
-        context.approval_waits = Some(Default::default());
+        let paths = task.paths.clone();
+        let observation = ssh_disconnect.clone();
+        context.approval_waits = Some(
+            aft_net::local_secret::approval_wait::ApprovalWaits::observing_ssh_filings(move || {
+                observation.filed(&paths);
+            }),
+        );
         context.approval_waits.clone()
     });
     let installation = resolve_remote_https(plan, env, workdir);
@@ -193,6 +200,7 @@ pub(crate) fn prepare_local(
         ssh: None,
         ended_ssh_lines: Vec::new(),
         approval_waits,
+        ssh_disconnect,
         proxy,
         schannel_git,
         bundle: bundle.clone(),
@@ -455,6 +463,7 @@ impl Runtime {
             ssh: None,
             ended_ssh_lines: Vec::new(),
             approval_waits: None,
+            ssh_disconnect: Default::default(),
             proxy,
             schannel_git: false,
             bundle,
@@ -761,6 +770,7 @@ pub fn authorize(
             ssh: None,
             ended_ssh_lines: Vec::new(),
             approval_waits: None,
+            ssh_disconnect: Default::default(),
             proxy,
             schannel_git: false,
             bundle,
@@ -982,6 +992,7 @@ pub(crate) mod test_support {
             ssh: None,
             ended_ssh_lines: Vec::new(),
             approval_waits: None,
+            ssh_disconnect: Default::default(),
         }))
     }
 
@@ -1228,6 +1239,7 @@ mod local_launch_tests {
             ssh: None,
             ended_ssh_lines: Vec::new(),
             approval_waits: None,
+            ssh_disconnect: Default::default(),
         }));
         let own = runtime.lock().unwrap().proxy.proxy_url().to_string();
         // First the proxy from the computer's settings, then the one from variables.

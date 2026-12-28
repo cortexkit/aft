@@ -149,6 +149,58 @@ fn finished_ssh_command_says_that_its_card_was_withdrawn() {
 const TIMEOUT_WAIT_NOTE: &str = "It was still waiting for the person's answer to the card.";
 
 #[test]
+fn ssh_disconnect_is_reported_once_on_each_terminal_result_without_editing_stderr() {
+    const NOTE: &str = "SSH reported a lost connection after the sign-in question. Check what ran before trying again.";
+    const DIAGNOSTIC: &str = "Connection closed by 192.0.2.1 port 22";
+    let wiring = Wiring::new();
+    let (root, storage) = (wiring.root.path(), wiring.storage.path());
+    std::fs::write(wiring.known_hosts(), wiring.known_hosts_line()).unwrap();
+    cards_that_end(&wiring.cards, DECLINED);
+    wiring.admitted(None, || {
+        // The fixture plays ssh and files a real question through the local
+        // agent. The shell supplies the disconnect line without a live server.
+        let rest = format!("; printf '%s\\n' '{DIAGNOSTIC}' >&2{}; exit 17", hold());
+        let (task, _) = wiring.start_then("login", &[], &rest);
+        wait_for("synthetic disconnect", || root.join("ready").exists());
+        assert_eq!(wiring.cards.0.lock().unwrap().len(), 1);
+        assert!(!preview(&wiring.ctx, &task).contains(NOTE));
+        std::fs::write(root.join("finish"), b"go").unwrap();
+        await_terminal(&wiring.ctx, root, &task);
+
+        let registry = wiring.ctx.bash_background();
+        let snapshot = registry
+            .status(&task, SESSION, Some(root), None, 16384)
+            .unwrap();
+        assert_eq!(snapshot.exit_code, Some(17));
+        let stderr = std::fs::read_to_string(snapshot.stderr_path.as_ref().unwrap()).unwrap();
+        assert!(stderr.lines().any(|line| line == DIAGNOSTIC), "{stderr}");
+        assert!(!stderr.contains(NOTE), "{stderr}");
+        let foreground =
+            crate::commands::bash_orchestrate::foreground_result_response("foreground", snapshot);
+        assert_once(
+            "foreground",
+            foreground.data["output"].as_str().unwrap(),
+            NOTE,
+        );
+        assert_once("status", &preview(&wiring.ctx, &task), NOTE);
+
+        let mut notice = None;
+        wait_for("completion notice", || {
+            notice = registry
+                .drain_completions_for_session(Some(SESSION))
+                .into_iter()
+                .find(|completion| completion.task_id == task);
+            notice.is_some()
+        });
+        assert_once("notice", &notice.unwrap().output_preview, NOTE);
+        registry.detach();
+        let restarted = spawn_test_context(root, storage);
+        restarted.app().open_db(&storage.join("aft.db")).unwrap();
+        assert_once("after a restart", &preview(&restarted, &task), NOTE);
+    });
+}
+
+#[test]
 fn command_timeout_while_ssh_card_is_open_reports_wait_once_on_each_surface() {
     let wiring = Wiring::new();
     let (root, storage) = (wiring.root.path(), wiring.storage.path());

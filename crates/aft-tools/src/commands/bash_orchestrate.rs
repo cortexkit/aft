@@ -112,9 +112,9 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
             rendered.push(' ');
             rendered.push_str(reason);
         }
-        if let Some(note) = snapshot.timeout_approval_note() {
-            push_line(&mut rendered, note);
-        }
+    }
+    if let Some(note) = snapshot.approval_ending_note() {
+        push_line(&mut rendered, note);
     }
     if let Some(warning) = snapshot.timeout_cleanup_warning() {
         push_line(&mut rendered, warning);
@@ -2020,6 +2020,7 @@ mod tests {
             exit_code,
             timeout_cleanup: None,
             timeout_waiting_on_local_approval: false,
+            ssh_disconnect_after_question: false,
             child_pid: None,
             workdir: "/tmp".to_string(),
             output_preview: output_preview.to_string(),
@@ -2101,6 +2102,37 @@ mod tests {
         assert!(output.contains(&format!("{line}\n[task bash-test]")));
         crate::commands::bash_status::append_ending_notices(&mut snapshot);
         assert_eq!(snapshot.output_preview.matches(&line).count(), 1);
+    }
+
+    #[test]
+    fn ssh_disconnect_note_is_only_added_to_failed_results_with_evidence() {
+        const NOTE: &str = "SSH reported a lost connection after the sign-in question. Check what ran before trying again.";
+        const OUTPUT: &str = "client_loop: send disconnect: Broken pipe";
+        for (status, exit, evidence, count) in [
+            (BgTaskStatus::Failed, 17, true, 1),
+            (BgTaskStatus::Failed, 255, false, 0),
+            (BgTaskStatus::Completed, 0, true, 0),
+            (BgTaskStatus::TimedOut, 124, true, 0),
+        ] {
+            let waiting = status == BgTaskStatus::TimedOut;
+            let mut snapshot = snapshot(OUTPUT, false, None, status, Some(exit));
+            snapshot.ssh_disconnect_after_question = evidence;
+            snapshot.timeout_waiting_on_local_approval = waiting;
+            let foreground = foreground_result_response("ssh", snapshot.clone());
+            let text = foreground.data["output"].as_str().unwrap();
+            assert_eq!(
+                text.lines().filter(|line| *line == NOTE).count(),
+                count,
+                "{text}"
+            );
+            crate::commands::bash_status::append_ending_notices(&mut snapshot);
+            let preview = &snapshot.output_preview;
+            assert_eq!(
+                preview.lines().filter(|line| *line == NOTE).count(),
+                count,
+                "{preview}"
+            );
+        }
     }
 
     #[test]

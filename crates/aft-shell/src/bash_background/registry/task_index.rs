@@ -200,6 +200,7 @@ impl BgTask {
             exit_code: metadata.exit_code,
             timeout_cleanup: metadata.timeout_cleanup,
             timeout_waiting_on_local_approval: metadata.timeout_waiting_on_local_approval,
+            ssh_disconnect_after_question: metadata.ssh_disconnect_after_question,
             exit_marker_unavailable: metadata.exit_marker_unavailable.clone(),
             child_pid: metadata.child_pid,
             workdir: metadata.workdir.display().to_string(),

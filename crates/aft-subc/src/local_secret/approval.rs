@@ -758,7 +758,7 @@ impl Broker {
                     {
                         approval_wait = deadline
                             .zip(self.context.approval_waits.as_ref())
-                            .map(|(end, waits)| waits.filed(end));
+                            .map(|(end, waits)| waits.filed(program, end));
                     }
                     step
                 }
@@ -866,7 +866,7 @@ impl Broker {
                 log.set_request(&id);
                 let waiting = approval_waits
                     .as_ref()
-                    .map(|waits| waits.filed(expires_at_ms));
+                    .map(|waits| waits.filed(program, expires_at_ms));
                 let pending = PendingCard {
                     elicitation_id: id,
                     scope,
