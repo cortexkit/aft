@@ -127,3 +127,95 @@ fn saved_key_write_notice_is_saved_and_shown_once_for_a_refused_write() {
         assert_eq!(task.snapshot(0).saved_key_write_refused, expected);
     }
 }
+
+#[test]
+fn macos_exec_refusal_reports_only_a_failed_native_sandbox_diagnostic() {
+    const PS: &str = "/bin/bash: line 1: /bin/ps: Operation not permitted\n";
+
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let task = lifecycle_running_fixture(&registry, &dir);
+    std::fs::write(&task.paths.stderr, PS).unwrap();
+    let mut metadata = task.lock_state().unwrap().metadata.clone();
+    metadata.sandbox_native = true;
+    metadata.app_launch_denied = true;
+    let buffer = BgBuffer::registered(&task.paths, BgMode::Pipes);
+    let found = |metadata: &PersistedTask, code, buffer: &BgBuffer| {
+        Found::search(metadata, code, buffer, &Enforced::default())
+            .macos_exec_refusal
+            .is_some()
+    };
+
+    assert_eq!(
+        found(&metadata, Some(126), &buffer),
+        cfg!(target_os = "macos")
+    );
+    assert!(!found(&metadata, Some(0), &buffer));
+    assert!(!found(&metadata, None, &buffer));
+    metadata.app_launch_denied = false;
+    assert!(!found(&metadata, Some(126), &buffer));
+    metadata.app_launch_denied = true;
+    metadata.sandbox_native = false;
+    assert!(!found(&metadata, Some(126), &buffer));
+    metadata.sandbox_native = true;
+    std::fs::write(&task.paths.sandbox_unavailable, "sandbox_unavailable").unwrap();
+    assert!(!found(&metadata, Some(126), &buffer));
+    std::fs::write(&task.paths.sandbox_unavailable, "").unwrap();
+
+    std::fs::write(&task.paths.stdout, PS).unwrap();
+    std::fs::write(
+        &task.paths.stderr,
+        "touch: /bin/ps: Operation not permitted\n",
+    )
+    .unwrap();
+    assert!(!found(&metadata, Some(126), &buffer));
+
+    std::fs::write(&task.paths.pty, PS).unwrap();
+    let screen = BgBuffer::registered(&task.paths, BgMode::Pty);
+    assert!(!found(&metadata, Some(126), &screen));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_exec_refusal_appears_once_in_completion_and_leaves_raw_output_unchanged() {
+    use crate::bash_background::closed_login::ClosedLogins;
+
+    for (diagnostic, can_ask, expected) in [
+        (
+            "/bin/bash: line 1: /bin/ps: Operation not permitted\n",
+            true,
+            "The sandbox can't start /bin/ps on macOS. Ask to run this command outside the sandbox.",
+        ),
+        (
+            "zsh:1: operation not permitted: /usr/bin/top\n",
+            false,
+            "The sandbox can't start /usr/bin/top on macOS.",
+        ),
+    ] {
+        let registry = BgTaskRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let task = lifecycle_running_fixture(&registry, &dir);
+        std::fs::write(&task.paths.stderr, diagnostic).unwrap();
+        {
+            let mut state = task.lock_state().unwrap();
+            state.metadata.sandbox_native = true;
+            state.metadata.app_launch_denied = true;
+            state.metadata.closed_logins = Some(ClosedLogins {
+                can_ask,
+                ..ClosedLogins::default()
+            });
+            state.metadata.notify_on_completion = true;
+            write_task(&task.paths.json, &state.metadata).unwrap();
+        }
+
+        registry.finalize_from_marker(&task, ExitMarker::Code(126), None).unwrap();
+        let completion = registry.completion_snapshot_for_task(&task).unwrap();
+        let notices: Vec<_> = completion.output_preview.lines().filter(|line| line.starts_with("The sandbox can't start ")).collect();
+        assert_eq!(notices, [expected]);
+        let saved = read_task(&task.paths.json).unwrap();
+        assert!(saved.macos_exec_refusal.is_some());
+        assert_eq!(task.snapshot(0).macos_exec_refusal, saved.macos_exec_refusal);
+        assert_eq!(std::fs::read_to_string(&task.paths.stderr).unwrap(), diagnostic);
+        assert_eq!(std::fs::read_to_string(&task.paths.stdout).unwrap(), "");
+    }
+}

@@ -128,6 +128,7 @@ pub(super) fn append_ending_notices(
         metadata.app_launch_blocked,
         metadata.missed_login.as_ref(),
         metadata.saved_key_write_refused,
+        metadata.macos_exec_refusal,
         trailer.as_deref(),
     );
     secret_custody::append_lines(output_preview, &metadata.approval_lines, envelope);
