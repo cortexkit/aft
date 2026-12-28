@@ -440,16 +440,15 @@ pub(super) struct NewServerFile {
 }
 
 pub(super) fn sandbox_marker_present(paths: &TaskPaths) -> bool {
-    const MARKER: &[u8] = b"sandbox_unavailable";
-    // An empty marker is created at launch. Only a populated marker needs the
-    // validated layout and a read of the file.
+    use crate::sandbox_spawn::start_failure::read_start_failure_marker;
+    // The launcher creates an empty file even for successful launches.
     #[cfg(test)]
     work_counts::record_stat();
-    fs::symlink_metadata(&paths.sandbox_unavailable)
-        .is_ok_and(|m| m.is_file() && m.len() == MARKER.len() as u64)
+    fs::symlink_metadata(&paths.sandbox_unavailable).is_ok_and(|m| m.is_file() && m.len() != 0)
         && open_task_artifact(paths, TaskArtifact::SandboxUnavailable)
-            .and_then(|mut file| file.read_all())
-            .is_ok_and(|bytes| bytes == MARKER)
+            .ok()
+            .and_then(read_start_failure_marker)
+            .is_some()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

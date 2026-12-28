@@ -2,9 +2,57 @@
 
 /// How the launcher's refusal line starts.
 const REFUSED: &str = "sandbox_unavailable:";
+const MARKER: &[u8] = b"sandbox_unavailable";
 /// The most characters of the launcher's reason that the reply repeats.
 #[cfg(not(windows))]
 const MAX_REASON_CHARS: usize = 300;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartFailureMarker {
+    Unavailable,
+    WindowsShellStart(u32),
+}
+
+pub fn read_start_failure_marker(source: impl std::io::Read) -> Option<StartFailureMarker> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    source
+        .take(MARKER.len() as u64 + 6)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    match bytes.strip_prefix(MARKER)? {
+        [] => Some(StartFailureMarker::Unavailable),
+        // The MXC launcher publishes only the fixed record it validated,
+        // never the child process's text. Still reject malformed markers.
+        &[1, a, b, c, d] if cfg!(windows) || cfg!(test) => {
+            Some(StartFailureMarker::WindowsShellStart(u32::from_le_bytes([
+                a, b, c, d,
+            ])))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn start_failure_marker_accepts_only_the_bounded_windows_record() {
+    assert_eq!(
+        read_start_failure_marker(MARKER),
+        Some(StartFailureMarker::Unavailable)
+    );
+    assert_eq!(
+        read_start_failure_marker(&b"sandbox_unavailable\x01\x05\0\0\0"[..]),
+        Some(StartFailureMarker::WindowsShellStart(5)),
+    );
+    for bad in [
+        &b"sandbox_unavailable\x01\x05\0\0\0\0"[..],
+        &b"sandbox_unavailable\x02\x05\0\0\0"[..],
+        &b"sandbox_unavailable\x01\x05\0\0"[..],
+        &b"sandbox_unavailable: Access denied"[..],
+    ] {
+        assert_eq!(read_start_failure_marker(bad), None);
+    }
+}
 
 /// The line in which the sandbox launcher says why it didn't start a command.
 pub fn refusal_line(output: &str) -> Option<&str> {
