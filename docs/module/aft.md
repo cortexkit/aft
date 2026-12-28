@@ -814,7 +814,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/backup/enabled`
 
-**Local history.** Save earlier versions of files so a Fonso can undo changes or restore a checkpoint. Turning this off stops new copies. It does not delete earlier ones. Changes made while it is off cannot be undone with AFT. When off, agents can't undo their edits.
+**Local history.** Save earlier versions of files so a Fonso can undo changes or restore a checkpoint. Turning this off stops new copies. It does not delete earlier ones. Changes made while it is off cannot be undone with AFT.
 
 - **Values:** `true` or `false`
 - **Default:** `true`

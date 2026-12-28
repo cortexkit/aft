@@ -70,9 +70,6 @@
     "values": "a whole number; AFT uses at least 1 and at most 8760",
     "note": "AFT keeps the index of a project with an open session, and of the folders in `/index/roots`."
   },
-  "/backup/enabled": {
-    "note": "When off, agents can't undo their edits."
-  },
   "/backup/max_depth": { "values": "a whole number above 0" },
   "/backup/max_file_size": {
     "values": "a whole number, 0 or more",
