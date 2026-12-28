@@ -898,31 +898,34 @@ pub fn handle_delete_deferred_with_restriction(
     let (tx, rx) = crate::response_finalize::pending_response_channel();
     let reply_names = crate::host_tool_names::ReplyToolNames::current();
     let history = crate::backup::namespace::RequestNamespace::capture();
+    let admission = ctx.admit_local_history(config.harness.as_ref());
     // The worker thread keeps what this call may use. Only the list of
     // protected paths that a search left out stays behind: the code that puts
     // it into a reply has already run by then.
     let fence = crate::context::confinement::capture().without_floor_disclosure();
     let settings_notes = aft_base::settings_notes::share();
     std::thread::spawn(move || {
-        let _settings_notes = settings_notes.install();
-        let _names = reply_names.enter();
-        let writer = crate::concurrent_change::WriteScope::enter(writer);
-        let _io = crate::bounded_io::enter(io_budget);
-        let _ask_route = ask_route.install();
-        let _grant_scope = crate::access_policy::scope_guard(grant_scope);
-        let _config_pin = ctx.pin_config_to(config);
-        let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);
-        let _restrict = force_restrict.then(|| ctx.force_restrict_guard(&request.id));
-        // Preserve the admitted no-backup decision even if a concurrent bind
-        // changes the policy; this continuation must never acquire snapshots.
-        let response = crate::backup::namespace::RequestNamespace::run(history, || {
-            crate::context::confinement::inherit(fence, || {
-                handle_delete_file_with_skip(&request, &ctx, Some(reason))
-            })
-        });
-        let response = crate::bounded_io::finish_response(response);
-        drop(writer);
-        let _ = tx.send(response);
+        crate::backup::boundary::with_history_admission(admission, || {
+            let _settings_notes = settings_notes.install();
+            let _names = reply_names.enter();
+            let writer = crate::concurrent_change::WriteScope::enter(writer);
+            let _io = crate::bounded_io::enter(io_budget);
+            let _ask_route = ask_route.install();
+            let _grant_scope = crate::access_policy::scope_guard(grant_scope);
+            let _config_pin = ctx.pin_config_to(config);
+            let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);
+            let _restrict = force_restrict.then(|| ctx.force_restrict_guard(&request.id));
+            // Preserve the admitted no-backup decision even if a concurrent bind
+            // changes the policy; this continuation must never acquire snapshots.
+            let response = crate::backup::namespace::RequestNamespace::run(history, || {
+                crate::context::confinement::inherit(fence, || {
+                    handle_delete_file_with_skip(&request, &ctx, Some(reason))
+                })
+            });
+            let response = crate::bounded_io::finish_response(response);
+            drop(writer);
+            let _ = tx.send(response);
+        })
     });
     DispatchOutcome::Deferred(
         PendingResponse::from_receiver(

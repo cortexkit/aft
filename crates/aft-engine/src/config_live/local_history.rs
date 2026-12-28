@@ -1,4 +1,4 @@
-use super::{tier_for, TierRead};
+use super::{history_runtime::Observation, tier_for, TierRead};
 use crate::config::Config;
 use crate::config_resolve::{
     read_local_history_switch, ConfigMode, LocalHistorySwitch, SwitchValue,
@@ -6,6 +6,7 @@ use crate::config_resolve::{
 use crate::context::AppContext;
 use crate::harness::Harness;
 use crate::subc_config::{ApprovedUser, ApprovedUserSnapshot};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 pub(super) struct HistoryReload<'a> {
@@ -13,6 +14,8 @@ pub(super) struct HistoryReload<'a> {
     observed: Option<LocalHistorySwitch>,
     verified: bool,
     harness: Option<Harness>,
+    pub(super) observation: Option<Observation>,
+    bind_revision: u64,
 }
 
 impl<'a> HistoryReload<'a> {
@@ -21,6 +24,7 @@ impl<'a> HistoryReload<'a> {
         approved: Option<&(&'a ApprovedUser, ApprovedUserSnapshot)>,
         harness: Option<&Harness>,
         mode: ConfigMode<'_>,
+        bind_revision: u64,
     ) -> Self {
         let (source, observed, verified) = match approved {
             Some((source, user)) => (
@@ -46,11 +50,23 @@ impl<'a> HistoryReload<'a> {
             observed,
             verified,
             harness: harness.cloned(),
+            bind_revision,
+            observation: match (approved, read) {
+                (Some((source, user)), _) => Some(Observation::approved(source, user.clone())),
+                (None, TierRead::Use(user)) => {
+                    Observation::standalone(user, matches!(mode, ConfigMode::Subc(_)))
+                }
+                _ => None,
+            },
         }
     }
 
-    pub(super) fn is_current(&self, published: &Config) -> bool {
-        published.harness == self.harness
+    pub(super) fn is_current(&self, ctx: &AppContext, published: &Config) -> bool {
+        ctx.config_live()
+            .bind_config_revision
+            .load(Ordering::Acquire)
+            == self.bind_revision
+            && published.harness == self.harness
             && self.approved.is_none_or(|(source, revision)| {
                 source.user_snapshot_with_provenance().revision == revision
             })
@@ -96,15 +112,23 @@ impl<'a> HistoryReload<'a> {
 
     /// Even a rejected reload can apply a readable off; leave every other
     /// setting and the reload's error outcome alone.
-    pub(super) fn keep_off(&self, ctx: &AppContext, published: &Arc<Config>) {
-        if !self.explicitly_off()
-            || published.backup.enabled == Some(false)
-            || !self.is_current(published)
-        {
-            return;
+    pub(super) fn keep_off(&self, ctx: &AppContext, published: &Arc<Config>, managed: bool) {
+        if self.is_current(ctx, published) {
+            let mut next = published.as_ref().clone();
+            if self.explicitly_off() {
+                next.backup.enabled = Some(false);
+            }
+            let commit = || {
+                if !managed {
+                    super::commit_rejected_history(ctx, published, self.observation.clone());
+                }
+                self.is_current(ctx, published)
+            };
+            if next.backup.enabled != published.backup.enabled && commit() {
+                let _ = ctx.publish_config_if_current_retaining(published, next);
+            } else if next.backup.enabled == published.backup.enabled {
+                commit();
+            }
         }
-        let mut next = published.as_ref().clone();
-        next.backup.enabled = Some(false);
-        let _ = ctx.publish_config_if_current_retaining(published, next);
     }
 }

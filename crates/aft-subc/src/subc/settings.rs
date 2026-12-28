@@ -355,6 +355,10 @@ impl Session {
 
     fn with_user_file(mut self, file: String, notice: Option<own_file::FileNotice>) -> Self {
         self.user_file = file;
+        self.user = ApprovedUser::new_with_provenance(
+            self.user.user_snapshot(),
+            own_file::history_provenance(notice.as_ref()),
+        );
         self.file_notice = parking_lot::Mutex::new(notice);
         self
     }
@@ -469,10 +473,38 @@ impl Session {
         let user = self.user.clone();
         let process_context = self.process_context.clone();
         let candidate = next.clone();
+        let provenance = own_file::history_provenance(notice.as_ref());
         let overrides = control.metrics.text_overrides.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let (tier, config) = resolve_user(&candidate).map_err(startup::Waiting::as_str)?;
-            let old = resolve_daemon_user_tier(&user.snapshot()).config;
+            let pending = history_view_pending(&candidate);
+            let resolved = resolve_user(&candidate).and_then(|(tier, config)| {
+                if crate::config_resolve::strict_tier_error(&tier, None).is_some() {
+                    Err(startup::Waiting::InvalidSettingsView)
+                } else {
+                    Ok((tier, config))
+                }
+            });
+            let (tier, config) = match resolved {
+                Ok(valid) => valid,
+                Err(reason) => {
+                    if !pending {
+                        let mut rejected = user.user_snapshot_with_provenance();
+                        rejected.tier.doc = candidate.effective.to_string();
+                        rejected.provenance = provenance;
+                        if let Err(error) = crate::config_live::commit_rejected_daemon_history(
+                            &process_context,
+                            &user,
+                            rejected,
+                        ) {
+                            log::warn!(
+                                "could not commit local history from the refused settings: {error}"
+                            );
+                        }
+                    }
+                    return Err(reason.as_str());
+                }
+            };
+            let old = resolve_daemon_user_tier(&user.user_snapshot()).config;
             if crate::config_live::apply_live_config(&old, &config, &old)
                 .deferred
                 .into_iter()
@@ -482,8 +514,17 @@ impl Session {
             }
             publish_process_roots(&process_context, &config);
             overrides.configure(&config);
-            user.replace(tier);
-            Ok(())
+            let history = crate::config_live::replace_daemon_history(
+                &process_context,
+                &user,
+                tier,
+                provenance,
+                pending,
+            );
+            Ok(history.map_err(|error| {
+                log::warn!("could not commit local history on settings refresh: {error}");
+                startup::Waiting::ApplyFailed.as_str()
+            }))
         })
         .await
         .unwrap_or(Err("settings_apply_failed"));
@@ -494,6 +535,7 @@ impl Session {
             *current = next.clone();
             *self.file_notice.lock() = notice;
         }
+        let result = result.and_then(|history| history);
         report(control, &next, result)
             .await
             .map_err(startup::Waiting::as_str)?;
@@ -532,6 +574,10 @@ impl Session {
         }
         Ok(false)
     }
+}
+
+fn history_view_pending(view: &ConfigView) -> bool {
+    view.status == ConfigStatus::Pending || view.declaration_pending.is_some()
 }
 
 #[derive(Default)]

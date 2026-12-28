@@ -1248,6 +1248,11 @@ pub(super) async fn handle_control_request(
                 ) {
                     Ok(snapshot) => Some(snapshot),
                     Err(error) => {
+                        crate::config_live::observe_rejected_history_bind(
+                            shared_app,
+                            storage_dir,
+                            &error,
+                        );
                         root_channels.release_if_unbound(&bind_root_id, pending_binds, None);
                         let code = if error.code == "config_rejected" {
                             "config_divergence"

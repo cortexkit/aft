@@ -297,6 +297,33 @@ fn read_failure_changes_no_token_and_leaves_known_named_checkpoints_available() 
 }
 
 #[test]
+fn named_checkpoints_are_unavailable_while_enable_is_waiting_on_a_record_read() {
+    let f = Fixture::new();
+    f.commit(BoundarySetting::Off);
+    assert!(matches!(
+        f.boundary.admit(true).require_named(),
+        Err(AftError::BackupsDisabled)
+    ));
+    assert!(f
+        .boundary
+        .commit_using(
+            &f.storage,
+            &mut || Some(BoundarySetting::On),
+            |_| Err(io_failure()),
+            |_, _| panic!("a read failure must not write"),
+        )
+        .is_err());
+    assert!(matches!(
+        f.boundary.admit(true).require_named(),
+        Err(AftError::UndoHistoryUnavailable)
+    ));
+    assert!(matches!(
+        f.boundary.admit(false).require_named(),
+        Err(AftError::BackupsDisabled)
+    ));
+}
+
+#[test]
 fn malformed_record_is_replaced_without_consulting_history_order() {
     let mut f = Fixture::new();
     f.commit(BoundarySetting::On);

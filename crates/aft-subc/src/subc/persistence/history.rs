@@ -129,6 +129,13 @@ pub(in crate::subc) fn run_dispatch(
     )
 }
 
+pub(in crate::subc) fn admit(
+    ctx: &AppContext,
+    harness: &str,
+) -> crate::backup::boundary::HistoryAdmission {
+    ctx.admit_local_history(harness.parse().ok().as_ref())
+}
+
 pub(in crate::subc) fn run<R>(
     identity: &RouteIdentity,
     ctx: &AppContext,
@@ -136,7 +143,35 @@ pub(in crate::subc) fn run<R>(
     dispatch: impl FnOnce(RawRequest) -> R,
     refuse: impl FnOnce(Response) -> R,
 ) -> R {
-    let Some(route) = head(identity).filter(|_| !is_unrelated(&request.command)) else {
+    use crate::backup::boundary::{current_history_admission, with_history_admission};
+    if is_unrelated(&request.command) {
+        return namespace::with_request_harness(&identity.harness, || dispatch(request));
+    }
+    let admission = admit(ctx, &identity.harness);
+    if let Some(response) = crate::commands::history_access::refusal(
+        admission,
+        &request.command,
+        &request.params,
+        &request.id,
+    ) {
+        return refuse(response);
+    }
+    let run = || run_with_lease(identity, ctx, request, dispatch, refuse);
+    if current_history_admission().is_some() {
+        run()
+    } else {
+        with_history_admission(admission, run)
+    }
+}
+
+fn run_with_lease<R>(
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+    request: RawRequest,
+    dispatch: impl FnOnce(RawRequest) -> R,
+    refuse: impl FnOnce(Response) -> R,
+) -> R {
+    let Some(route) = head(identity) else {
         return namespace::with_request_harness(&identity.harness, || dispatch(request));
     };
     let command = request
@@ -144,6 +179,9 @@ pub(in crate::subc) fn run<R>(
         .strip_prefix("aft_")
         .unwrap_or(&request.command);
     let read_only = is_history_read(command);
+    if command == "status" && admit(ctx, &identity.harness).require_named().is_err() {
+        return namespace::with_request_harness(&identity.harness, || dispatch(request));
+    }
     if request.session() != route.native.session {
         return refuse(Response::error(
             &request.id,
@@ -386,6 +424,42 @@ mod tests {
             invoke_route(&new, "undo").data["code"],
             "undo_session_moved"
         );
+
+        let user = crate::subc_config::ApprovedUser::new(crate::config_resolve::ConfigTier {
+            tier: "user".into(),
+            source: "synthetic settings".into(),
+            doc: r#"{"backup":{"enabled":false}}"#.into(),
+        });
+        crate::config_live::commit_daemon_history(&ctx, &user, false).unwrap();
+        let held = AgentHistory::enter(
+            &ctx.storage_dir(),
+            &ctx.db().unwrap(),
+            &head(&returned).unwrap(),
+            Access::Write,
+        )
+        .unwrap();
+        for route in [&new, &returned] {
+            for command in [
+                "undo",
+                "undo_preview",
+                "edit_history",
+                "checkpoint",
+                "checkpoint_paths",
+                "restore_checkpoint",
+                "list_checkpoints",
+            ] {
+                assert_eq!(
+                    invoke_route(route, command).data,
+                    json!({
+                        "code":"backups_disabled", "message":"Local history is off on this computer."
+                    })
+                );
+            }
+            assert!(invoke_route(route, "status").success);
+        }
+        drop(held);
+        assert!(invoke_route(&returned, "write").success);
+        assert!(invoke_route(&returned, "safety_purge").success);
     }
 
     #[test]

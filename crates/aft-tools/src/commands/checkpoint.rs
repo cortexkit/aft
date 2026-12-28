@@ -23,9 +23,11 @@ use crate::protocol::{RawRequest, Response};
 /// response adds `skipped: [{ file, error }, ...]` for every omitted path. When
 /// none of the requested files can be read, the command fails instead.
 pub fn handle_checkpoint(req: &RawRequest, ctx: &AppContext) -> Response {
-    match handle_checkpoint_impl(req, ctx) {
-        Ok(resp) | Err(resp) => resp,
-    }
+    super::history_access::with_access(req, ctx, "checkpoint", || {
+        match handle_checkpoint_impl(req, ctx) {
+            Ok(resp) | Err(resp) => resp,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -429,6 +431,10 @@ fn validate_checkpoint_files(
 /// Params: `name` (string, required) — checkpoint name, plus optional `file`/`files` scope.
 /// Returns: `{ name, paths, file_count }` without mutating checkpoint or filesystem state.
 pub fn handle_checkpoint_paths(req: &RawRequest, ctx: &AppContext) -> Response {
+    super::history_access::with_access(req, ctx, "checkpoint_paths", || checkpoint_paths(req, ctx))
+}
+
+fn checkpoint_paths(req: &RawRequest, ctx: &AppContext) -> Response {
     let name = match req.params.get("name").and_then(|v| v.as_str()) {
         Some(n) => n,
         None => {

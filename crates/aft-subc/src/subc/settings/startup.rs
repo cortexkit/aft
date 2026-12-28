@@ -136,12 +136,16 @@ impl LegacySettings {
         executor: &Arc<Executor>,
         control: &readiness::DaemonControl,
     ) -> Self {
+        if path.is_none() {
+            crate::config_live::reload_file_history(ctx, None);
+        }
         let _watch = path.map(|path| {
             let ctx = ctx.clone();
             let executor = Arc::downgrade(executor);
             let registry = control.metrics.text_overrides.clone();
             let watched = path.to_path_buf();
             let reload = move || {
+                crate::config_live::reload_file_history(&ctx, Some(watched.clone()));
                 match crate::subc_config::catalog_user_config(Some(&watched)) {
                     Ok(config) => {
                         registry.configure(&config);
@@ -358,7 +362,7 @@ pub(super) async fn drive_first_view(
             }
             let mut rewrite = true;
             let mut ask_until = None;
-            let (mut view, recovery, file_notice) = loop {
+            let (mut view, recovery, mut file_notice) = loop {
                 match request_reply(control, &ConfigGetRequest::new()).await {
                     Err(error) if own_file::is_file_refusal(&error) => {
                         if let readiness::ControlError::Refused { code, .. } = &error {
@@ -391,10 +395,22 @@ pub(super) async fn drive_first_view(
                 }
             };
             let candidate = view.clone();
+            let provenance = own_file::history_provenance(file_notice.as_ref());
             let apply_ctx = ctx.clone();
             let overrides = control.metrics.text_overrides.clone();
             let applied = tokio::task::spawn_blocking(move || {
-                apply_initial(&apply_ctx, &candidate, &overrides)
+                let result = apply_initial(&apply_ctx, &candidate, &overrides);
+                if matches!(result, Err(Waiting::InvalidSettingsView)) && !history_view_pending(&candidate) {
+                    let user = ApprovedUser::new_with_provenance(ConfigTier {
+                        tier: "user".into(),
+                        source: "Subconscious settings".into(),
+                        doc: candidate.effective.to_string(),
+                    }, provenance);
+                    if let Err(error) = crate::config_live::commit_rejected_daemon_history(&apply_ctx, &user, user.user_snapshot_with_provenance()) {
+                        log::warn!("could not commit local history from the refused settings at startup: {error}");
+                    }
+                }
+                result
             })
             .await
             .unwrap_or(Err(Waiting::ApplyFailed));
@@ -405,6 +421,7 @@ pub(super) async fn drive_first_view(
                     view = recovery
                         .filter(|view| view.status == ConfigStatus::Active)
                         .ok_or(reason)?;
+                    file_notice = None;
                     let candidate = view.clone();
                     let ctx = ctx.clone();
                     let overrides = control.metrics.text_overrides.clone();
@@ -420,11 +437,32 @@ pub(super) async fn drive_first_view(
             .await
             .map_err(|_| Waiting::CatalogUnavailable)?
             .map_err(|_| Waiting::CatalogUnavailable)?;
-            report(control, &view, Ok(())).await?;
-            Ok::<_, FirstViewError>(Arc::new(
-                Session::new(schema.clone(), ctx.clone(), tier, view, project_views)
-                    .with_user_file(input.user_file.clone(), file_notice),
-            ))
+            let session = Arc::new(
+                Session::new(
+                    schema.clone(),
+                    ctx.clone(),
+                    tier,
+                    view.clone(),
+                    project_views,
+                )
+                .with_user_file(input.user_file.clone(), file_notice),
+            );
+            let startup_ctx = ctx.clone();
+            let user = session.user().clone();
+            let pending = history_view_pending(&view);
+            let history = tokio::task::spawn_blocking(move || {
+                crate::config_live::commit_daemon_history(&startup_ctx, &user, pending)
+            })
+            .await;
+            let result = match history {
+                Ok(Ok(())) => Ok(()),
+                result => {
+                    log::warn!("could not initialize local history: {result:?}");
+                    Err(Waiting::ApplyFailed.as_str())
+                }
+            };
+            report(control, &view, result).await?;
+            Ok::<_, FirstViewError>(session)
         };
         tokio::pin!(fetch);
         let mut changed = false;

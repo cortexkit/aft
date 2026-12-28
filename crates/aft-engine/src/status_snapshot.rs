@@ -349,59 +349,75 @@ impl AppContext {
         // Per-session undo/checkpoint counts (issue #14 — one shared bridge serves
         // many sessions; surface both the global footprint and the current
         // session's own slice so `/aft-status` can split them in the UI).
-        let backups_enabled =
-            kind != StatusSnapshotKind::Operator && config.backup.enabled.unwrap_or(true);
-        let (checkpoint_total, session_checkpoints) = if !backups_enabled {
-            (Some(0), Some(0))
-        } else if passive {
-            // Neither slot displays checkpoints, so nothing is read for them.
-            (None, None)
-        } else {
-            // Copy what the count needs under the store's mutex and read the
-            // index files after it is free. Other sessions keep the count this
-            // process holds in memory.
-            let counts = if kind == StatusSnapshotKind::Push {
-                let source = self
-                    .checkpoint()
-                    .try_lock()
-                    .and_then(|store| store.status_count_source(session_id));
-                source.and_then(|source| source.count_for_push())
-            } else {
-                let source = self
-                    .checkpoint()
-                    .lock()
-                    .requested_status_count_source(session_id);
-                source.and_then(|source| source.count_for_request())
-            };
-            match counts {
-                Some(counts) => (Some(counts.all_sessions), Some(counts.session)),
-                None if kind == StatusSnapshotKind::Push => (None, None),
-                // The folder needs a repair, a migration or a cleanup before
-                // its index files can be counted; `list` does that work.
-                None => {
-                    let mut store = self.checkpoint().lock();
-                    let listed = store.list(session_id).map(|checkpoints| checkpoints.len());
-                    let session = listed.unwrap_or_else(|error| {
-                        crate::slog_warn!("status checkpoint hydration failed: {}", error);
-                        0
-                    });
-                    (Some(store.total_count()), Some(session))
-                }
-            }
-        };
-        let session_tracked_files = if !backups_enabled {
-            Some(0)
-        } else if kind == StatusSnapshotKind::Push {
-            // Exact counts require backup discovery. Passive reads report
-            // unknown; broadcasts discard the entire session on the wire.
-            None
-        } else {
-            self.backup()
-                .lock()
-                .tracked_files(session_id)
-                .ok()
-                .map(|paths| paths.len())
-        };
+        use crate::backup::boundary::{current_history_admission, with_history_admission};
+        let history = current_history_admission()
+            .unwrap_or_else(|| self.history_for(config.harness.as_ref(), false));
+        let backups_enabled = kind != StatusSnapshotKind::Operator
+            && !matches!(
+                history.require_named(),
+                Err(crate::error::AftError::BackupsDisabled)
+            );
+        let (checkpoint_total, session_checkpoints, session_tracked_files) =
+            with_history_admission(history, || {
+                let named_available = history.require_named().is_ok();
+                let (checkpoint_total, session_checkpoints) = if !named_available {
+                    (None, None)
+                } else if kind == StatusSnapshotKind::Operator {
+                    (Some(0), Some(0))
+                } else if passive {
+                    // Passive reads do not display either checkpoint count.
+                    (None, None)
+                } else {
+                    // Copy what the count needs under the store's mutex and read the
+                    // index files after it is free. Other sessions keep the count this
+                    // process holds in memory.
+                    let counts = if kind == StatusSnapshotKind::Push {
+                        let source = self
+                            .checkpoint()
+                            .try_lock()
+                            .and_then(|store| store.status_count_source(session_id));
+                        source.and_then(|source| source.count_for_push())
+                    } else {
+                        let source = self
+                            .checkpoint()
+                            .lock()
+                            .requested_status_count_source(session_id);
+                        source.and_then(|source| source.count_for_request())
+                    };
+                    match counts {
+                        Some(counts) => (Some(counts.all_sessions), Some(counts.session)),
+                        None if kind == StatusSnapshotKind::Push => (None, None),
+                        // The folder needs a repair, a migration or a cleanup before
+                        // its index files can be counted; `list` does that work.
+                        None => {
+                            let mut store = self.checkpoint().lock();
+                            let listed =
+                                store.list(session_id).map(|checkpoints| checkpoints.len());
+                            let session = listed.unwrap_or_else(|error| {
+                                crate::slog_warn!("status checkpoint hydration failed: {}", error);
+                                0
+                            });
+                            (Some(store.total_count()), Some(session))
+                        }
+                    }
+                };
+                let session_tracked_files = if history.require_generation().is_err() {
+                    None
+                } else if kind == StatusSnapshotKind::Operator {
+                    Some(0)
+                } else if kind == StatusSnapshotKind::Push {
+                    // Exact counts require backup discovery. Passive reads report
+                    // unknown; broadcasts discard the entire session on the wire.
+                    None
+                } else {
+                    self.backup()
+                        .lock()
+                        .tracked_files(session_id)
+                        .ok()
+                        .map(|paths| paths.len())
+                };
+                (checkpoint_total, session_checkpoints, session_tracked_files)
+            });
         #[cfg(test)]
         cost.mark("checkpoints_and_backup");
         // Shell sidebar status consumes neither undo nor compression history.
