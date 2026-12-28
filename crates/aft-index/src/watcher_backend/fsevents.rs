@@ -20,6 +20,9 @@ use crate::watcher_filter::{
     WATCHER_EXCLUSION_LIMIT,
 };
 
+mod marker_directory;
+use marker_directory::MarkerDirectory;
+
 const FSEVENTS_LATENCY_SECONDS: f64 = 0.03;
 const FLUSH_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -138,13 +141,32 @@ impl ProjectWatcher {
         // every event that might be waiting in the old stream's latency window.
         let last_delivered_id =
             Arc::new(AtomicU64::new(unsafe { fs::FSEventsGetCurrentEventId() }));
-        let stream = FsEventsStream::start_with_sender(
-            &root,
-            &exclusion_paths,
-            backend_tx.clone(),
-            fs::kFSEventStreamEventIdSinceNow,
-            Arc::clone(&last_delivered_id),
-        )?;
+        // A marker must be on the recursive stream that observes project writes.
+        // Auxiliary streams cannot order it, and `.git` can be excluded by a
+        // later plan. If private scratch is unavailable, the root is the only
+        // in-project directory guaranteed to stay watched.
+        let mut marker_directory = MarkerDirectory::create(&root);
+        let mut recursive_paths = vec![root.clone()];
+        if let Some(directory) = &marker_directory {
+            recursive_paths.push(directory.path().to_path_buf());
+        }
+        let start = |paths: &[PathBuf]| {
+            FsEventsStream::start_project(
+                paths,
+                &exclusion_paths,
+                backend_tx.clone(),
+                fs::kFSEventStreamEventIdSinceNow,
+                Arc::clone(&last_delivered_id),
+            )
+        };
+        let stream = match start(&recursive_paths) {
+            Err(_) if marker_directory.is_some() => {
+                recursive_paths.pop();
+                marker_directory = None;
+                start(&recursive_paths)?
+            }
+            stream => stream?,
+        };
         counters.set_backend_exclusions(
             observed_generation.unwrap_or(0),
             exclusion_paths.clone(),
@@ -163,18 +185,11 @@ impl ProjectWatcher {
             counters: Arc::clone(&counters),
         };
         external_watcher.watch_paths(&extra_watch_paths)?;
-        let git_directory = root.join(".git");
-        // Auxiliary streams have independent callback ordering. The marker must
-        // share the recursive stream that observes the command's project writes.
-        let git_watched = !exclusion_paths.contains(&git_directory);
         counters.bash_flush.set_marker_directory(
-            if git_watched
-                && std::fs::symlink_metadata(&git_directory).is_ok_and(|metadata| metadata.is_dir())
-            {
-                git_directory
-            } else {
-                root.clone()
-            },
+            recursive_paths
+                .last()
+                .expect("at least the project root")
+                .clone(),
         );
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -186,6 +201,8 @@ impl ProjectWatcher {
         let join = thread::Builder::new()
             .name("aft-fsevents-backend".to_string())
             .spawn(move || {
+                // Drop the stream before retiring the directory it watches.
+                let _marker_directory = marker_directory;
                 let mut stream = stream;
                 let _external_watcher = external_watcher;
                 let mut exclusions = exclusions;
@@ -262,7 +279,7 @@ impl ProjectWatcher {
                         if replacement_paths != installed_paths {
                             if let Err(error) = replace_stream_exclusions(
                                 &mut stream,
-                                &root,
+                                &recursive_paths,
                                 &replacement_paths,
                                 &last_delivered_id,
                                 &tx,
@@ -314,7 +331,7 @@ impl ProjectWatcher {
                                 let paths = exclusion_state.paths();
                                 if let Err(error) = replace_stream_exclusions(
                                     &mut stream,
-                                    &root,
+                                    &recursive_paths,
                                     &paths,
                                     &last_delivered_id,
                                     &tx,
@@ -373,16 +390,16 @@ impl ProjectWatcher {
 
 fn replace_stream_exclusions(
     stream: &mut FsEventsStream,
-    root: &Path,
+    recursive_paths: &[PathBuf],
     paths: &[PathBuf],
     last_delivered_id: &Arc<AtomicU64>,
     tx: &crate::watcher_filter::RawEventSender,
 ) -> notify::Result<()> {
     let since_when = last_delivered_id.load(Ordering::Acquire);
     #[cfg(test)]
-    write_during_stream_handoff_for_test(root);
-    let replacement = FsEventsStream::start_with_sender(
-        root,
+    write_during_stream_handoff_for_test(&recursive_paths[0]);
+    let replacement = FsEventsStream::start_project(
+        recursive_paths,
         paths,
         stream.sender(),
         if since_when == 0 {
@@ -454,7 +471,7 @@ impl DirectoryWatcher {
             self.sender.clone(),
             fs::kFSEventStreamEventIdSinceNow,
             Arc::new(AtomicU64::new(unsafe { fs::FSEventsGetCurrentEventId() })),
-            Some(paths.clone()),
+            WatchScope::Nonrecursive(paths.clone()),
             Arc::clone(&self.counters),
         )?);
         Ok(())
@@ -547,8 +564,8 @@ impl FsEventsStream {
         since_when: fs::FSEventStreamEventId,
         last_delivered_id: Arc<AtomicU64>,
     ) -> notify::Result<Self> {
-        Self::start_with_sender(
-            root,
+        Self::start_project(
+            &[root.to_path_buf()],
             exclusions,
             NativeEventSender::Events(sender.into()),
             since_when,
@@ -556,20 +573,24 @@ impl FsEventsStream {
         )
     }
 
-    fn start_with_sender(
-        root: &Path,
+    fn start_project(
+        paths: &[PathBuf],
         exclusions: &[PathBuf],
         sender: NativeEventSender,
         since_when: fs::FSEventStreamEventId,
         last_delivered_id: Arc<AtomicU64>,
     ) -> notify::Result<Self> {
+        let root = &paths[0];
         Self::start_paths(
-            &[root.to_path_buf()],
+            paths,
             exclusions,
             sender,
             since_when,
             last_delivered_id,
-            None,
+            WatchScope::Project {
+                root: root.clone(),
+                markers: paths.get(1).cloned(),
+            },
             crate::watcher_backend::counters::watcher_counters_for_root(root),
         )
     }
@@ -580,7 +601,7 @@ impl FsEventsStream {
         sender: NativeEventSender,
         since_when: fs::FSEventStreamEventId,
         last_delivered_id: Arc<AtomicU64>,
-        nonrecursive_paths: Option<Vec<PathBuf>>,
+        scope: WatchScope,
         counters: Arc<crate::watcher_backend::counters::WatcherCounters>,
     ) -> notify::Result<Self> {
         let watched_paths = create_cf_path_array(paths)?;
@@ -591,7 +612,7 @@ impl FsEventsStream {
             #[cfg(test)]
             release_calls: Arc::clone(&context_release_calls),
             last_delivered_id,
-            nonrecursive_paths,
+            scope,
             #[cfg(test)]
             replay_stream: since_when != fs::kFSEventStreamEventIdSinceNow,
         }));
@@ -696,12 +717,37 @@ impl Drop for FsEventsStream {
     }
 }
 
+enum WatchScope {
+    Project {
+        root: PathBuf,
+        markers: Option<PathBuf>,
+    },
+    Nonrecursive(Vec<PathBuf>),
+}
+
+impl WatchScope {
+    fn contains(&self, path: &Path) -> bool {
+        match self {
+            Self::Project { root, markers } => {
+                path.starts_with(root)
+                    || (markers
+                        .as_deref()
+                        .is_some_and(|dir| path.parent() == Some(dir))
+                        && crate::watcher_markers::is_marker_path(path))
+            }
+            Self::Nonrecursive(roots) => roots
+                .iter()
+                .any(|root| path == root || path.parent() == Some(root.as_path())),
+        }
+    }
+}
+
 struct CallbackContext {
     sender: NativeEventSender,
     #[cfg(test)]
     release_calls: Arc<AtomicU64>,
     last_delivered_id: Arc<AtomicU64>,
-    nonrecursive_paths: Option<Vec<PathBuf>>,
+    scope: WatchScope,
     #[cfg(test)]
     replay_stream: bool,
 }
@@ -760,16 +806,11 @@ extern "C" fn callback(
             } else if !has_flag(flags, fs::kFSEventStreamEventFlagHistoryDone) {
                 delivered_id = delivered_id.max(*event_ids.add(index));
             }
+            let in_scope = context.scope.contains(&path);
             for event in translate_event(flags, &path) {
-                // A drop can hide a config edit even when its sentinel path is
-                // outside the non-recursive scope. Never filter rescan controls.
-                if !event.need_rescan()
-                    && context.nonrecursive_paths.as_ref().is_some_and(|roots| {
-                        !roots
-                            .iter()
-                            .any(|root| &path == root || path.parent() == Some(root.as_path()))
-                    })
-                {
+                // FSEvents can report a stream-wide loss on an out-of-scope
+                // path. Preserve the rescan even when dropping its file event.
+                if !in_scope && !event.need_rescan() {
                     continue;
                 }
                 events.push(Ok(event));
@@ -1063,6 +1104,111 @@ mod tests {
         }
         let worktree = std::fs::canonicalize(worktree).unwrap();
         (container, worktree)
+    }
+
+    #[test]
+    fn marker_folder_keeps_git_status_silent_and_orders_project_edits() {
+        use crate::watcher_backend::{cookie, counters::watcher_counters_for_root};
+
+        let (container, linked) = specimen_typescript_worktree();
+        let main = container.path().join("main").canonicalize().unwrap();
+        assert!(main.join(".git").is_dir());
+        assert!(linked.join(".git").is_file());
+        for root in [&main, &linked] {
+            let counters = watcher_counters_for_root(root);
+            let (tx, rx) = mpsc::channel();
+            let watcher = ProjectWatcher::create(
+                root.clone(),
+                vec![],
+                tx,
+                Arc::new(RwLock::new(None)),
+                Arc::new(AtomicU64::new(0)),
+            )
+            .unwrap();
+            if root == &main {
+                assert!(counters
+                    .backend_exclusions()
+                    .paths
+                    .contains(&root.join(".git")));
+            }
+            assert_eq!(counters.snapshot().fsevents_stream_creations_total, 1);
+            let markers = cookie::folder(&counters, root);
+            assert!(
+                !markers.starts_with(root),
+                "markers must stay out of Git's scan"
+            );
+
+            for check_git in [true, false] {
+                let cookie = cookie::new_path(&counters, root);
+                let edit = root.join("previous-edit.txt");
+                if !check_git {
+                    // The marker path is watched, but its non-marker children,
+                    // descendants, and siblings must not feed the project.
+                    std::fs::write(markers.join("not-a-marker"), "out of scope").unwrap();
+                    std::fs::create_dir(markers.join("nested")).unwrap();
+                    std::fs::create_dir(markers.join("nested/.aft-cookie-1-decoy")).unwrap();
+                    std::fs::write(container.path().join("outside.txt"), "out of scope").unwrap();
+                    std::fs::write(&edit, "prior edit").unwrap();
+                }
+                std::fs::create_dir(&cookie).unwrap();
+                let control = counters.bash_flush.clone();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                thread::scope(|scope| {
+                    let flush = scope.spawn(|| control.wait(root, deadline));
+                    let mut saw_edit = false;
+                    let mut saw_cookie = false;
+                    let mut flush_event = None;
+                    while !saw_cookie || flush_event.is_none() {
+                        let event = rx
+                            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            .unwrap_or_else(|error| panic!("missing marker for {root:?}: {error}"))
+                            .unwrap();
+                        for path in &event.paths {
+                            assert!(
+                                path.starts_with(root)
+                                    || (path.parent() == Some(markers.as_path())
+                                        && crate::watcher_markers::is_marker_path(path)),
+                                "out-of-scope change: {event:?}"
+                            );
+                            saw_edit |= *path == edit;
+                            if *path == cookie {
+                                assert!(check_git || saw_edit, "cookie came before the edit");
+                                saw_cookie |= matches!(event.kind, EventKind::Create(_));
+                            }
+                            if crate::watcher_markers::is_flush_marker_path(path) && path.is_dir() {
+                                assert!(check_git || saw_edit, "flush came before the edit");
+                                assert_eq!(path.parent(), Some(markers.as_path()));
+                                flush_event = Some(event.clone());
+                            }
+                        }
+                    }
+                    if check_git {
+                        // Neither marker is allowed to disappear before Git runs.
+                        assert!(cookie.is_dir());
+                        let status = Command::new("git")
+                            .current_dir(root)
+                            .args(["status", "--porcelain", "--untracked-files=all"])
+                            .output()
+                            .unwrap();
+                        assert!(status.status.success(), "{status:?}");
+                        assert!(
+                            status.stdout.is_empty() && status.stderr.is_empty(),
+                            "{status:?}"
+                        );
+                    }
+                    std::fs::remove_dir(&cookie).unwrap();
+                    assert!(control.observe(&flush_event.unwrap()));
+                    assert!(flush.join().unwrap(), "flush was not acknowledged");
+                });
+            }
+            std::fs::remove_file(markers.join("not-a-marker")).unwrap();
+            std::fs::remove_dir(markers.join("nested/.aft-cookie-1-decoy")).unwrap();
+            std::fs::remove_dir(markers.join("nested")).unwrap();
+            // A cookie still in flight must not keep the private directory alive.
+            std::fs::create_dir(cookie::new_path(&counters, root)).unwrap();
+            drop(watcher);
+            assert!(!markers.exists(), "watcher leaked its marker directory");
+        }
     }
 
     fn count_events_under(
@@ -1558,7 +1704,10 @@ mod tests {
             release_calls: Arc::new(AtomicU64::new(0)),
             sender: NativeEventSender::Events(sender),
             last_delivered_id: Arc::new(AtomicU64::new(0)),
-            nonrecursive_paths: None,
+            scope: WatchScope::Project {
+                root: root.clone(),
+                markers: None,
+            },
             replay_stream: false,
         };
         let path = std::ffi::CString::new(root.as_os_str().as_encoded_bytes()).unwrap();
@@ -1701,7 +1850,10 @@ mod tests {
             release_calls: Arc::new(AtomicU64::new(0)),
             sender: NativeEventSender::Batches(sender),
             last_delivered_id: Arc::clone(&cursor),
-            nonrecursive_paths: None,
+            scope: WatchScope::Project {
+                root: root.clone(),
+                markers: None,
+            },
             replay_stream: false,
         };
         crate::watcher_filter::EXCLUSION_TEST_LSTATS.with(|calls| calls.set(0));
@@ -1786,7 +1938,7 @@ mod tests {
             release_calls: Arc::new(AtomicU64::new(0)),
             sender: NativeEventSender::Events(sender.into()),
             last_delivered_id: Arc::new(AtomicU64::new(0)),
-            nonrecursive_paths: Some(vec![root.clone()]),
+            scope: WatchScope::Nonrecursive(vec![root.clone()]),
             replay_stream: false,
         };
         let paths = [
@@ -1917,6 +2069,8 @@ mod tests {
         let before = counters.backend_exclusions();
         assert_eq!(before.matcher_generation, 0);
         assert_eq!(before.paths, vec![canonical_root.join(".git")]);
+        let marker_directory = counters.bash_flush.marker_directory().unwrap();
+        assert!(!marker_directory.starts_with(&canonical_root));
 
         let mut builder = GitignoreBuilder::new(&canonical_root);
         builder.add(canonical_root.join(".gitignore"));
@@ -1980,7 +2134,13 @@ mod tests {
                 .written
         );
         HANDOFF_WRITE_FOR_TEST.lock().unwrap().take();
+        assert_eq!(counters.snapshot().fsevents_stream_creations_total, 2);
+        let cookie = crate::watcher_backend::cookie::new_path(&counters, &canonical_root);
+        assert_eq!(cookie.parent(), Some(marker_directory.as_path()));
+        std::fs::create_dir(&cookie).unwrap();
+        wait_for_raw_path(&rx, &cookie);
         drop(watcher);
+        assert!(!marker_directory.exists());
     }
 
     #[test]
