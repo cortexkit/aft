@@ -17,11 +17,11 @@ fn role_matrix_strict_root_listing() {
                     fs::create_dir_all(project.join("sub")).unwrap();
                     fs::write(project.join("a.txt"), "project file\n").unwrap();
                     if git {
-                        checked(
-                            Command::new("git")
-                                .current_dir(&project)
-                                .args(["init", "-q"]),
-                        );
+                        checked(Command::new("git").current_dir(&project).args([
+                            "init",
+                            "-q",
+                            "--template=",
+                        ]));
                         fs::create_dir_all(project.join(".git/hooks")).unwrap();
                         let hook = project.join(".git/hooks/pre-commit");
                         fs::write(&hook, "#!/bin/sh\necho 'PROBE hook executed'\n").unwrap();
@@ -47,22 +47,16 @@ fn role_matrix_strict_root_listing() {
                         transcript.contains("sandbox-launch: profile=strict "),
                         "{transcript}"
                     );
-                    assert_eq!(
-                        transcript.contains("PROBE hook read"),
-                        git && worker,
-                        "{transcript}"
-                    );
+                    assert_eq!(transcript.contains("PROBE hook read"), git, "{transcript}");
                     assert_eq!(
                         transcript.contains("PROBE hook executed"),
-                        git && worker,
+                        git,
                         "{transcript}"
                     );
                     if git {
                         assert!(transcript.contains("PROBE hooks listed"), "{transcript}");
-                        let masked = !worker && transcript.contains("backend=bwrap+landlock");
-                        assert_eq!(
+                        assert!(
                             transcript.lines().any(|line| line == "pre-commit"),
-                            !masked,
                             "{transcript}"
                         );
                     }
@@ -89,7 +83,7 @@ fn role_matrix_strict_root_listing_keeps_other_denies() {
             checked(
                 Command::new("git")
                     .current_dir(&project)
-                    .args(["init", "-q"]),
+                    .args(["init", "-q", "--template="]),
             );
             let credential = project.join(".env");
             fs::write(&credential, "fake credential contents\n").unwrap();

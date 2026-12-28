@@ -1,0 +1,1 @@
+- Locked main-agent commands on Linux and macOS can run project Git hooks. On Linux, Git commits and first-time builds can read newly created checkout files.

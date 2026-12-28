@@ -1682,7 +1682,6 @@ fn build_native_profile(
         linux_mount_policy::grant_session_reads(&mut policy, &session_store);
         let mut write_deny_nested = Vec::new();
         let mut shell_write_deny = Vec::new();
-        let mut shell_read_deny = Vec::new();
         let jailed = worker_jail_active();
         #[cfg(target_os = "macos")]
         if jailed {
@@ -1771,9 +1770,6 @@ fn build_native_profile(
                         }
                     }
                 }
-            } else if !cfg!(target_os = "linux") || !git_policy.read_roots.is_empty() {
-                // On Linux a missing .git must not split the checkout read grant.
-                shell_read_deny.extend(git_policy.hooks.iter().cloned());
             }
         }
         let mut managed_paths = crate::agent_child_env::managed_sandbox_paths(
@@ -1830,7 +1826,6 @@ fn build_native_profile(
             .map_err(|error| error.to_string())?;
         profile.write_deny.extend(shell_write_deny);
         profile.write_deny_nested = write_deny_nested;
-        profile.read_deny.extend(shell_read_deny);
         #[cfg(target_os = "linux")]
         {
             enter_profile_step(ProfileStep::Backend);
@@ -4490,10 +4485,8 @@ fn compute_linux_profile(
     let (mut grants, mut listed) =
         split_read_grants_with_inventory(&intended, &split_denies, lister)?;
     // Reintroduce only explicit private-tree exceptions, still split around
-    // ordinary denies (including the connection file and repository hooks).
-    // A nested repository-hooks deny means reads are granted per existing
-    // project child. Files newly created at the project root after this launch
-    // cannot be read within the same sandboxed command; writes remain allowed.
+    // ordinary read denies. A nested deny splits a directory's read grant into
+    // grants on existing children, not on entries created after launch.
     let exceptions = profile
         .data_policy
         .read_allow
@@ -8828,7 +8821,7 @@ mod read_allow_tests {
     }
 
     #[test]
-    fn linux_profile_repository_hooks_preserve_existing_child_reads() {
+    fn linux_profile_explicit_hook_deny_preserves_existing_child_reads() {
         let (mut profile, mut inventory, base) = linux_profile_model();
         let project = "/home/alice/.local/share/cortexkit/alfonso/worktrees/own";
         let git = format!("{project}/.git");
