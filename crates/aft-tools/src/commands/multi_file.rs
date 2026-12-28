@@ -1,8 +1,38 @@
 //! What the commands share that change several files in one call.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
+use crate::error::AftError;
+
+/// A saved checkpoint is a recovery aid; rollback itself uses the preimages
+/// held by the edit. Do not open the checkpoint store for an off request.
+pub(super) fn save_rollback_checkpoint(
+    ctx: &AppContext,
+    session: &str,
+    name: String,
+    files: Vec<PathBuf>,
+    captures: &mut HashMap<PathBuf, CapturedRegularFile>,
+) -> Result<Option<String>, AftError> {
+    let backup = ctx.backup().lock();
+    match backup.history_admission().require_generation() {
+        Ok(_) => {}
+        Err(AftError::BackupsDisabled) => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    ctx.checkpoint()
+        .lock()
+        .create_from_captures(session, &name, files, &backup, captures)?;
+    Ok(Some(name))
+}
+
+pub(super) fn delete_rollback_checkpoint(ctx: &AppContext, session: &str, name: Option<&str>) {
+    if let Some(name) = name {
+        ctx.checkpoint().lock().delete(session, name);
+    }
+}
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]

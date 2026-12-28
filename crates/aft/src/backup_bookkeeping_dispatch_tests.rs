@@ -2,6 +2,8 @@ use super::*;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+mod history_off_edits;
+
 fn request(command: &str, params: serde_json::Value) -> RawRequest {
     RawRequest {
         id: format!("backup-bookkeeping-{command}"),
