@@ -922,13 +922,13 @@
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "Keep backups of the files agents edit, so you can undo their changes.",
+          "description": "Save earlier versions of files so a Fonso can undo changes or restore a checkpoint. Turning this off stops new copies. It does not delete earlier ones. Changes made while it is off cannot be undone with AFT.",
           "type": "boolean",
-          "title": "Keep undo backups",
+          "title": "Local history",
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-apply": "module_restart",
+          "x-ck-apply": "live",
           "default": true,
           "x-ck-level": "simple"
         },

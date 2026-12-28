@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::{DEFAULT_MAX_BACKUP_FILE_SIZE, DEFAULT_MAX_UNDO_DEPTH};
 use crate::config_resolve::resolve_config_for_harness;
 use serde_json::json;
 
@@ -12,36 +13,31 @@ fn user(doc: Value) -> ConfigTier {
 
 #[test]
 fn backup_ceiling_preserves_whole_block_replacement() {
-    for (base, host, enabled, size) in [
+    for (base, host, enabled) in [
         (
             json!({"enabled":false}),
             json!({"max_depth": 3}),
             Some(false),
-            None,
         ),
         (
             json!({"enabled":false}),
             json!({"enabled": true, "max_depth": 3}),
             Some(false),
-            None,
         ),
         (
             json!({"enabled":true}),
             json!({"enabled": false, "max_depth": 3}),
             Some(false),
-            None,
         ),
         (
             json!({"max_file_size":9}),
             json!({"max_depth": 3}),
-            None,
-            None,
+            Some(true),
         ),
         (
             json!({"enabled":false,"max_file_size":9}),
             json!({"max_depth": 3}),
             Some(false),
-            None,
         ),
     ] {
         let tier = user(json!({"backup":base, "harnesses":{"pi":{"backup":host}}}));
@@ -51,7 +47,10 @@ fn backup_ceiling_preserves_whole_block_replacement() {
         );
         assert_eq!(result.config.backup.enabled, enabled);
         assert_eq!(result.config.backup.max_depth, Some(3));
-        assert_eq!(result.config.backup.max_file_size, size);
+        assert_eq!(
+            result.config.backup.max_file_size,
+            Some(DEFAULT_MAX_BACKUP_FILE_SIZE)
+        );
     }
 }
 
@@ -111,7 +110,7 @@ fn backup_reader_salvages_only_off_from_discarded_sections() {
         .iter()
         .any(|w| w.code == "invalid_config_section"));
     assert_eq!(result.config.backup.enabled, Some(false));
-    assert_eq!(result.config.backup.max_depth, None);
+    assert_eq!(result.config.backup.max_depth, Some(DEFAULT_MAX_UNDO_DEPTH));
     assert_eq!(result.config.backup.max_file_size, Some(7));
 
     for value in [json!(false), json!("off")] {
@@ -132,7 +131,10 @@ fn backup_reader_salvages_only_off_from_discarded_sections() {
         let result = resolve_config_for_harness(&[tier], Some(&Harness::Pi));
         assert!(result.errors.is_empty());
         assert_eq!(result.config.backup.enabled, Some(false));
-        assert_eq!(result.config.backup.max_file_size, None);
+        assert_eq!(
+            result.config.backup.max_file_size,
+            Some(DEFAULT_MAX_BACKUP_FILE_SIZE)
+        );
         assert_eq!(result.config.backup.max_depth, Some(9));
     }
 }

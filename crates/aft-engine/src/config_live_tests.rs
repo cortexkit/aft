@@ -289,7 +289,6 @@ fn local_history_failed_reload_applies_only_off() {
         assert_eq!(off.backup.enabled, Some(false));
         assert_eq!(off.backup.max_depth, original.backup.max_depth);
         assert_eq!(off.format_on_edit, original.format_on_edit);
-        assert!(!fixture.ctx.backup().lock().policy().enabled);
 
         candidate["backup"]["enabled"] = json!(true);
         std::fs::write(&fixture.user, candidate.to_string()).unwrap();
@@ -298,7 +297,6 @@ fn local_history_failed_reload_applies_only_off() {
             ReloadOutcome::Kept { .. }
         ));
         assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(false));
-        assert!(!fixture.ctx.backup().lock().policy().enabled);
 
         std::fs::write(
             &fixture.user,
@@ -310,7 +308,7 @@ fn local_history_failed_reload_applies_only_off() {
             matches!(outcome, ReloadOutcome::Reloaded { applied, deferred, .. }
             if applied.contains(&"backup.enabled") && deferred.contains(&"backup.max_depth"))
         );
-        assert!(fixture.ctx.backup().lock().policy().enabled);
+        assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(true));
         assert_eq!(
             fixture.ctx.config_unpinned().backup.max_depth,
             original.backup.max_depth
@@ -359,8 +357,88 @@ fn local_history_reload_uses_approved_user_even_when_project_view_is_unchanged()
     assert!(
         matches!(outcome, ReloadOutcome::Reloaded { applied, .. } if applied == ["backup.enabled"])
     );
-    assert!(ctx.backup().lock().policy().enabled);
+    assert_eq!(ctx.config_unpinned().backup.enabled, Some(true));
     assert_eq!(ctx.config_unpinned().backup.max_file_size, Some(0));
+
+    ctx.update_config(|config| config.harness = Some(crate::harness::Harness::Pi));
+    let before = ctx.config_unpinned();
+    user.replace(approved_tier(json!({"harnesses": {"pi": {
+        "backup": {"enabled": false}, "inspect": false, "sandbox": {"profile": {"head": "strict"}}
+    }}})));
+    project.replace(approved_tier(
+        json!({"format_on_edit": !before.format_on_edit}),
+    ));
+    let outcome = reload_daemon_settings(&ctx, &user);
+    assert!(
+        matches!(outcome, ReloadOutcome::Kept { reason } if reason.contains("invalid_security_config:harnesses.pi"))
+    );
+    let after = ctx.config_unpinned();
+    assert_eq!(after.backup.enabled, Some(false));
+    assert_eq!(after.backup.max_file_size, Some(0));
+    assert_eq!(after.format_on_edit, before.format_on_edit);
+}
+
+#[test]
+fn local_history_reload_keeps_off_after_user_file_deletion() {
+    let fixture = OutsideProjectFiles::new(OutsideProject::Ask);
+    std::fs::write(&fixture.user, r#"{"backup":{"enabled":false}}"#).unwrap();
+    let outcome = reload_config_now(&fixture.ctx);
+    assert!(
+        matches!(outcome, ReloadOutcome::Reloaded { applied, .. } if applied.contains(&"backup.enabled"))
+    );
+    assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(false));
+
+    std::fs::remove_file(&fixture.user).unwrap();
+    let outcome = reload_config_now(&fixture.ctx);
+    assert!(matches!(outcome, ReloadOutcome::Kept { reason } if reason.contains("was deleted")));
+    assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(false));
+}
+
+#[test]
+fn local_history_reload_of_pi_block_does_not_weaken_hardening_or_enable_on_discard() {
+    let fixture = OutsideProjectFiles::new(OutsideProject::Ask);
+    fixture
+        .ctx
+        .update_config(|config| config.harness = Some(crate::harness::Harness::Pi));
+    let write = |doc: serde_json::Value| std::fs::write(&fixture.user, doc.to_string()).unwrap();
+
+    let discarded = |enabled| {
+        json!({
+            "harnesses": {"pi": {"inspect": false, "backup": {"enabled": enabled}}}
+        })
+    };
+    write(discarded(false));
+    assert!(matches!(
+        reload_config_now(&fixture.ctx),
+        ReloadOutcome::Reloaded { .. }
+    ));
+    assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(false));
+    write(discarded(true));
+    reload_config_now(&fixture.ctx);
+    assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(false));
+
+    write(json!({"sandbox": {"profile": {"head": "strict"}}}));
+    assert!(matches!(
+        reload_config_now(&fixture.ctx),
+        ReloadOutcome::Reloaded { .. }
+    ));
+    let before = fixture.ctx.config_unpinned();
+    assert_ne!(before.backup.enabled, Some(false));
+    assert_eq!(
+        before.sandbox.profile.head,
+        crate::config::SandboxMode::Strict
+    );
+    write(json!({"harnesses": {"pi": {
+        "backup": {"enabled": false}, "inspect": false, "sandbox": {"profile": {"head": "strict"}}
+    }}}));
+    let outcome = reload_config_now(&fixture.ctx);
+    assert!(
+        matches!(outcome, ReloadOutcome::Kept { reason } if reason.contains("invalid_security_config:harnesses.pi"))
+    );
+    let after = fixture.ctx.config_unpinned();
+    assert_eq!(after.backup.enabled, Some(false));
+    assert_eq!(after.sandbox.profile, before.sandbox.profile);
+    assert_eq!(after.inspect, before.inspect);
 }
 
 fn stack_context(

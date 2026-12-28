@@ -1,4 +1,4 @@
-use super::{push_live_setters, tier_for, TierRead};
+use super::{tier_for, TierRead};
 use crate::config::Config;
 use crate::config_resolve::{
     read_local_history_switch, ConfigMode, LocalHistorySwitch, SwitchValue,
@@ -36,7 +36,9 @@ impl<'a> HistoryReload<'a> {
                         .map(|tier| read_local_history_switch(tier, harness, mode)),
                     TierRead::Error(_) => None,
                 },
-                true,
+                // Older clients may have relayed a user tier whose file is
+                // absent. Only a file observation can authorize enabling here.
+                matches!(read, TierRead::Use(user) if user.from_file),
             ),
         };
         Self {
@@ -55,7 +57,7 @@ impl<'a> HistoryReload<'a> {
     }
 
     fn explicitly_off(&self) -> bool {
-        self.observed.is_some_and(|switch| {
+        self.observed.as_ref().is_some_and(|switch| {
             switch.base == SwitchValue::Value(false)
                 || matches!(
                     switch.host,
@@ -68,7 +70,7 @@ impl<'a> HistoryReload<'a> {
         if self.explicitly_off() {
             return Some(false);
         }
-        let Some(switch) = self.observed else {
+        let Some(switch) = &self.observed else {
             return previous;
         };
         // The switch check is deliberately narrower than strict validation:
@@ -85,6 +87,13 @@ impl<'a> HistoryReload<'a> {
         switch.resolved_enabled
     }
 
+    pub(super) fn rejection(&self) -> Option<String> {
+        self.observed.as_ref().and_then(|switch| {
+            (!switch.errors.is_empty())
+                .then(|| format!("configuration rejected: {}", switch.errors.join(", ")))
+        })
+    }
+
     /// Even a rejected reload can apply a readable off; leave every other
     /// setting and the reload's error outcome alone.
     pub(super) fn keep_off(&self, ctx: &AppContext, published: &Arc<Config>) {
@@ -96,8 +105,6 @@ impl<'a> HistoryReload<'a> {
         }
         let mut next = published.as_ref().clone();
         next.backup.enabled = Some(false);
-        if let Some(next) = ctx.publish_config_if_current_retaining(published, next) {
-            push_live_setters(ctx, published, &next);
-        }
+        let _ = ctx.publish_config_if_current_retaining(published, next);
     }
 }

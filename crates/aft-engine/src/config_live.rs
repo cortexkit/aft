@@ -677,6 +677,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         if user.text.as_ref() != Some(&snapshot.tier.doc) {
             if let Some(reason) =
                 crate::config_resolve::strict_tier_error(&snapshot.tier, published.harness.as_ref())
+                    .or_else(|| history.rejection())
             {
                 keep_history_off();
                 return keep_last_good(ctx, &root_label, reason);
@@ -1092,13 +1093,13 @@ fn push_live_setters(ctx: &AppContext, before: &Config, after: &Config) {
     if before.formatter != after.formatter || before.checker != after.checker {
         crate::format::clear_tool_cache_for_root(after.project_root.as_deref());
     }
-    if before.backup.enabled != after.backup.enabled
-        || before.backup.max_file_size != after.backup.max_file_size
-    {
-        // The published depth is still the depth selected at configure.
+    if before.backup.max_file_size != after.backup.max_file_size {
+        // Keep the session's configured undo depth. The file size limit does
+        // not decide whether local history is on.
         let mut backup = ctx.backup().lock();
+        let enabled = backup.policy().enabled;
         backup.set_policy(crate::backup::BackupPolicy {
-            enabled: after.backup.enabled.unwrap_or(true),
+            enabled,
             max_depth: after
                 .backup
                 .max_depth

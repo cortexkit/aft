@@ -12,9 +12,11 @@ pub enum SwitchValue {
     Rejected,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalHistorySwitch {
+    /// The computer-wide setting. A readable false is a ceiling for every host.
     pub base: SwitchValue,
+    /// The named host block's own setting, not the effective value for the host.
     pub host: SwitchValue,
     /// Resolution for the selected host failed although the base resolved.
     pub host_rejected: bool,
@@ -23,6 +25,8 @@ pub struct LocalHistorySwitch {
     /// The normally resolved field, including its legacy optional shape.
     /// The observations above decide whether the field is safe to apply.
     pub resolved_enabled: Option<bool>,
+    /// Keep the normal resolver's error even when the switch was readable.
+    pub errors: Vec<String>,
 }
 
 /// Read only `backup.enabled` from a user document. Use normal resolution for
@@ -51,19 +55,22 @@ pub fn read_local_history_switch(
         (SwitchValue::Value(false) | SwitchValue::Unusable, _) | (_, true) => observation,
         _ => SwitchValue::Rejected,
     };
+    let host_discarded = host_resolution.as_ref().is_some_and(|result| {
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "invalid_harness_override")
+    });
+    let resolution = host_resolution.or(base_resolution);
     LocalHistorySwitch {
         base: on_accepted(base, base_accepted),
         host: on_accepted(host, host_accepted),
         host_rejected: harness.is_some() && base_accepted && !host_accepted,
-        host_discarded: host_resolution.as_ref().is_some_and(|result| {
-            result
-                .warnings
-                .iter()
-                .any(|warning| warning.code == "invalid_harness_override")
-        }),
-        resolved_enabled: host_resolution
-            .or(base_resolution)
+        host_discarded,
+        resolved_enabled: resolution
+            .as_ref()
             .and_then(|result| result.config.backup.enabled),
+        errors: resolution.map_or_else(Vec::new, |result| result.errors),
     }
 }
 
