@@ -1,1 +1,0 @@
-- On macOS, AFT keeps temporary file-watcher markers out of the checkout when private space is available on the same filesystem. This prevents intermittent `git status` warnings when markers disappear during a scan.

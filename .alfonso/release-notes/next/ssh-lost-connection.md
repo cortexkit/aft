@@ -1,1 +1,0 @@
-- Failed local SSH and Git-over-SSH commands now get a note when captured stderr reports a lost connection after an SSH sign-in question was filed.
