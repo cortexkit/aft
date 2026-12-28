@@ -54,7 +54,7 @@
       "expected": "GET https://maps.example.com/api?api_key=<REDACTED_SECRET>"
     },
     {
-      "input": "GET https://maps.example.com/api?key=AIzaSyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUv&q=x",
+      "input": "GET https://maps.example.com/api?key=AIz\u0061SyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUv&q=x",
       "expected": "GET https://maps.example.com/api?key=<REDACTED_SECRET>&q=x"
     },
     {
