@@ -1,0 +1,6 @@
+{
+  "backup": {
+    "enabled": false,
+    "max_file_size": 8192
+  }
+}

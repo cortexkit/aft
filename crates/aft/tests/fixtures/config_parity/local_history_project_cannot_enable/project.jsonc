@@ -1,0 +1,10 @@
+{
+  "harnesses": {
+    "pi": {
+      "backup": {
+        "enabled": true,
+        "max_file_size": 0
+      }
+    }
+  }
+}

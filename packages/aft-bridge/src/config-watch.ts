@@ -141,6 +141,7 @@ export function aftLiveConfigKeys<C>(
     pathKey<C>("sandbox.escape"),
     pathKey<C>("revision_reads"),
     pathKey<C>("durability.macos_full_sync"),
+    pathKey<C>("backup.enabled"),
     pathKey<C>("inspect.diagnostics_timeout_ms"),
     pathKey<C>("lsp.idle_minutes"),
     pathKey<C>("lsp.idle_shutdown"),

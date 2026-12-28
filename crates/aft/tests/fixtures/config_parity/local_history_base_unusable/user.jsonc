@@ -1,0 +1,13 @@
+{
+  "backup": {
+    "enabled": "off",
+    "max_depth": 7
+  },
+  "harnesses": {
+    "opencode": {
+      "backup": {
+        "enabled": true
+      }
+    }
+  }
+}
