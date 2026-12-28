@@ -197,13 +197,11 @@ fn quoted_path_at_end(text: &str) -> Option<&str> {
 const QUOTES: [(char, char); 4] = [('‘', '’'), ('\'', '\''), ('"', '"'), ('`', '\'')];
 
 fn missing_ssh_alias(line: &str) -> bool {
-    line.strip_prefix("ssh: Could not resolve hostname ")
-        .and_then(|rest| rest.split_once(": "))
-        .is_some_and(|(host, reason)| {
-            !host.is_empty()
-                && !reason.is_empty()
-                && host
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    line.strip_prefix("ssh: ")
+        .unwrap_or(line)
+        .strip_prefix("Could not resolve hostname ")
+        .map(|rest| rest.split_once(": ").map_or(rest, |(host, _)| host))
+        .is_some_and(|host| {
+            !host.is_empty() && !host.contains('.') && !host.chars().any(char::is_whitespace)
         })
 }

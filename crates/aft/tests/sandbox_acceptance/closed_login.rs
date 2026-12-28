@@ -158,6 +158,7 @@ fn check_places(root: &Path, shell: &Shell, mode: SandboxMode, worker: bool) {
         ("cat \"$HOME/.ssh/config\"".into(), Some("~/.ssh")),
         ("cat through-link".into(), Some("~/.ssh")),
         ("test -f ~/.aws/credentials || true".into(), Some("~/.aws")),
+        ("head ~/.netrc 2>/dev/null".into(), Some("~/.netrc")),
         ("cat ~/.netrc".into(), Some("~/.netrc")),
         (path_arg(&probe), Some("~/.ssh")),
         (
@@ -166,6 +167,7 @@ fn check_places(root: &Path, shell: &Shell, mode: SandboxMode, worker: bool) {
         ),
         (format!("{} disposable.example", path_arg(&ssh)), None),
         ("echo 'a note about ~/.ssh/config'".into(), None),
+        ("grep -F '~/.ssh/config' /dev/null".into(), None),
         ("git commit -m 'a note about ~/.ssh/config'".into(), None),
         (
             "cat <<'EOF' > notes\na note about ~/.ssh/config\nEOF".into(),

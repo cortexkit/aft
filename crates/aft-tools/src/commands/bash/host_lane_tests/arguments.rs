@@ -99,6 +99,22 @@ fn saved_arguments_check_storage_floor() {
 }
 
 #[test]
+fn sandbox_escape_refuses_a_named_closed_login_before_offering_a_card() {
+    let (_dir, base, project, ctx, _reader) = drained_project();
+    let tool = &fixture_programs(&base, &project, &ctx, &["head"])[0];
+    let login = aft_base::read_deny::home_folder().join(".ssh/aft-escape-regression-probe");
+    let command = format!("'{}' '{}'", tool.display(), login.display());
+    let reply = crate::bash_permissions::with_no_shell_permission_responder(true, || {
+        launch_and_settle(&ctx, &request(&command))
+    });
+    assert_eq!(reply.data["code"], "path_access_denied", "{reply:?}");
+    assert_eq!(
+        reply.data["message"],
+        format!("'{}' is among the person's saved keys and logins. AFT never opens those for an agent. If you need something from it, ask the person.", login.display())
+    );
+}
+
+#[test]
 fn saved_arguments_send_outside_project_asks_to_the_run_once_card() {
     let (_dir, base, project, ctx, _reader) = drained_project();
     let [dd, head, sort]: [PathBuf; 3] =

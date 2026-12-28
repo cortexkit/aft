@@ -172,7 +172,7 @@ pub(super) fn report_read_operands<'tree>(
         }
     };
     match program {
-        "ls" => {
+        "ls" | "head" | "tail" | "wc" | "du" | "grep" | "egrep" | "fgrep" => {
             let Some(options) = reader_options::for_program(program) else {
                 return;
             };
@@ -181,9 +181,22 @@ pub(super) fn report_read_operands<'tree>(
             };
             well_formed.extend_from_slice(extra);
             let args = written_args(source, &well_formed);
+            let grep = matches!(program, "grep" | "egrep" | "fgrep");
             for gnu in [false, true] {
                 if let Some(parsed) = parse(&args, &options, gnu) {
-                    report(&parsed.operands);
+                    let has_pattern_option = parsed
+                        .values
+                        .iter()
+                        .any(|(option, _)| matches!(*option, "e" | "regexp" | "f" | "file"));
+                    let skip = usize::from(grep && !has_pattern_option);
+                    report(parsed.operands.get(skip..).unwrap_or_default());
+                    for (option, value) in parsed.values {
+                        if (grep && matches!(option, "f" | "file" | "exclude-from"))
+                            || matches!(option, "files0-from")
+                        {
+                            report(&[value]);
+                        }
+                    }
                 }
             }
         }

@@ -150,25 +150,6 @@ fn file_tools_refuse_every_login_and_leave_its_neighbours_open() {
 
 #[cfg(unix)]
 #[test]
-fn a_shell_escape_cannot_name_a_closed_login() {
-    let mut f = Fixture::new();
-    let path = f.home.join(".ssh/id_ed25519");
-    let command = format!("cat '{}'", path.display());
-    let reply = f.send(json!({
-        "command": "bash", "params": {
-            "command": command, "escape_sandbox": "Read the fixture once.",
-            "permissions_granted": [command], "foreground_orchestrate": true,
-        },
-    }));
-    assert_eq!(reply["code"], "path_access_denied", "{reply}");
-    assert_eq!(
-        reply["message"],
-        format!("'{}' is among the person's saved keys and logins. AFT never opens those for an agent. If you need something from it, ask the person.", path.display())
-    );
-}
-
-#[cfg(unix)]
-#[test]
 fn file_tools_refuse_a_login_through_links_and_second_names() {
     use std::os::unix::fs::symlink;
 
