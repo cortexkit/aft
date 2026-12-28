@@ -14,8 +14,8 @@ use super::content_target::{language_link, validate_content_path};
 use crate::access_policy::AccessOperation;
 use crate::backup::CapturedRegularFile;
 use crate::commands::multi_file::{
-    broke_syntax, delete_rollback_checkpoint, discard_undo_steps_except, report_skipped_files,
-    save_rollback_checkpoint, SkipReason, SkippedFile, UnwrittenSteps,
+    broke_syntax, delete_rollback_checkpoint, discard_undo_steps_except, history_is_off,
+    report_skipped_files, save_rollback_checkpoint, SkipReason, SkippedFile, UnwrittenSteps,
 };
 use crate::commands::rollback_outcome::RollbackOutcome;
 use crate::context::AppContext;
@@ -1033,6 +1033,7 @@ fn handle_glob_edit_match_inner(
     let mut pending_locations = std::collections::HashSet::new();
     let needles = line_ending_variants(match_str);
 
+    let history_off = history_is_off(ctx);
     let judged = crate::context::confinement::judged_call();
     for path in &paths {
         // Floors protect content reads too. Root and write authorization belong
@@ -1049,10 +1050,14 @@ fn handle_glob_edit_match_inner(
             judged.record_candidate(path, location.clone());
         }
         let mut version = edit::mutation::Version::existing(path, std::sync::Arc::from([]));
-        let read = match CapturedRegularFile::read(path) {
-            Ok(Some(capture)) => Ok((capture.bytes().to_vec(), Some(capture))),
-            Ok(None) => call_places::read(path).map(|bytes| (bytes, None)),
-            Err(error) => Err(error),
+        let read = if history_off {
+            CapturedRegularFile::read_without_capture(path).map(|bytes| (bytes, None))
+        } else {
+            match CapturedRegularFile::read(path) {
+                Ok(Some(capture)) => Ok((capture.bytes().to_vec(), Some(capture))),
+                Ok(None) => call_places::read(path).map(|bytes| (bytes, None)),
+                Err(error) => Err(error),
+            }
         };
         let (bytes, capture) = match read {
             Ok(read) => read,

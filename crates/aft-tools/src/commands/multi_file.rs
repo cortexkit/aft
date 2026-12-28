@@ -3,9 +3,18 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::backup::CapturedRegularFile;
+use crate::backup::{boundary::current_history_admission, CapturedRegularFile};
 use crate::context::AppContext;
 use crate::error::AftError;
+
+pub(super) fn history_is_off(ctx: &AppContext) -> bool {
+    let admission =
+        current_history_admission().unwrap_or_else(|| ctx.backup().lock().history_admission());
+    matches!(
+        admission.require_generation(),
+        Err(AftError::BackupsDisabled)
+    )
+}
 
 /// A saved checkpoint is a recovery aid; rollback itself uses the preimages
 /// held by the edit. Do not open the checkpoint store for an off request.

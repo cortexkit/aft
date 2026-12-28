@@ -1,5 +1,23 @@
 use super::*;
 
+impl CapturedRegularFile {
+    pub fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        Ok(Self::read_preimage(path)?.map(|(metadata, bytes)| Self {
+            metadata,
+            bytes: bytes.into(),
+        }))
+    }
+
+    /// Use the same guarded read for a file edit without retaining another
+    /// buffer for rollback checkpoints or undo. Follow links as an edit does.
+    pub fn read_without_capture(path: &Path) -> std::io::Result<Vec<u8>> {
+        match Self::read_preimage(path)? {
+            Some((_, bytes)) => Ok(bytes),
+            None => call_places::read(path),
+        }
+    }
+}
+
 pub(super) fn read_captured_content(
     path: &Path,
     metadata: &std::fs::Metadata,

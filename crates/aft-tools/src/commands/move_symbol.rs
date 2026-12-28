@@ -13,7 +13,7 @@ use aft_base::call_places;
 
 use super::content_target::{language_link, validate_content_path};
 use super::edit_symbol::{defined_in_another_file, display_from_root};
-use super::multi_file::{discard_undo_steps_except, save_rollback_checkpoint};
+use super::multi_file::{discard_undo_steps_except, history_is_off, save_rollback_checkpoint};
 use super::rollback_outcome::RollbackOutcome;
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
@@ -275,19 +275,29 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     // --- Read source file ---
     let mut captures = HashMap::new();
     let mut versions = HashMap::new();
+    let history_off = history_is_off(ctx);
+    let read = |path: &Path| {
+        if history_off {
+            let bytes = CapturedRegularFile::read_without_capture(path)?;
+            let text = String::from_utf8(bytes).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error())
+            })?;
+            return Ok((text, None));
+        }
+        match CapturedRegularFile::read_text(path)? {
+            Some((capture, text)) => Ok((text, Some(capture))),
+            None => call_places::read_to_string(path).map(|text| (text, None)),
+        }
+    };
     let mut source_version =
         edit::mutation::Version::existing(source_path, std::sync::Arc::from([]));
-    let source_content = match CapturedRegularFile::read_text(source_path) {
-        Ok(Some((capture, source))) => {
-            captures.insert(source_path.to_path_buf(), capture);
+    let source_content = match read(source_path) {
+        Ok((source, capture)) => {
+            if let Some(capture) = capture {
+                captures.insert(source_path.to_path_buf(), capture);
+            }
             source
         }
-        Ok(None) => match call_places::read_to_string(source_path) {
-            Ok(source) => source,
-            Err(error) => {
-                return Response::error(&req.id, "file_not_found", format!("{}: {}", file, error));
-            }
-        },
         Err(error) => {
             return Response::error(&req.id, "file_not_found", format!("{}: {}", file, error));
         }
@@ -364,15 +374,13 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         edit::mutation::Version::missing(dest_path)
     };
     let dest_content = if dest_path.exists() {
-        match CapturedRegularFile::read_text(dest_path) {
-            Ok(Some((capture, content))) => {
-                captures.insert(dest_path.to_path_buf(), capture);
+        match read(dest_path) {
+            Ok((content, capture)) => {
+                if let Some(capture) = capture {
+                    captures.insert(dest_path.to_path_buf(), capture);
+                }
                 content
             }
-            Ok(None) => match call_places::read_to_string(dest_path) {
-                Ok(content) => content,
-                Err(error) => return Response::error(&req.id, "io_error", error.to_string()),
-            },
             Err(error) => return Response::error(&req.id, "io_error", error.to_string()),
         }
     } else {
@@ -444,15 +452,9 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         }
         let mut version =
             edit::mutation::Version::existing(consumer_file, std::sync::Arc::from([]));
-        let (consumer_content, consumer_capture) =
-            match CapturedRegularFile::read_text(consumer_file) {
-                Ok(Some((capture, content))) => (content, Some(capture)),
-                Ok(None) => match call_places::read_to_string(consumer_file) {
-                    Ok(content) => (content, None),
-                    Err(_) => continue,
-                },
-                Err(_) => continue,
-            };
+        let Ok((consumer_content, consumer_capture)) = read(consumer_file) else {
+            continue;
+        };
 
         match rewrite_consumer_imports(
             &consumer_content,

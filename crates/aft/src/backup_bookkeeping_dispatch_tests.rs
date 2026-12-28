@@ -193,7 +193,7 @@ fn local_history_late_multifile_patch_never_joins_the_new_generation() {
             let db = Arc::new(aft::db::DbMutex::new(
                 aft::db::open(&storage.join("aft.db")).unwrap(),
             ));
-            let mut store = ctx.backup().lock();
+            let store = ctx.backup().lock();
             store.set_db_pool(db);
             store.set_db_harness(aft_base::harness::Harness::Pi);
             store.set_db_project_key("local-history-fixture".into());

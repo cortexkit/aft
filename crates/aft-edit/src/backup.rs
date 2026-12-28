@@ -552,23 +552,23 @@ pub struct CapturedRegularFile {
 }
 
 impl CapturedRegularFile {
-    pub fn read(path: &Path) -> std::io::Result<Option<Self>> {
+    fn read_preimage(path: &Path) -> std::io::Result<Option<(std::fs::Metadata, Vec<u8>)>> {
         let before = std::fs::symlink_metadata(path)?;
         if !before.is_file() {
             return Ok(None);
         }
 
-        let mut bytes: Arc<[u8]> = read_captured_content(path, &before)?.into();
+        let mut bytes = read_captured_content(path, &before)?;
         let mut metadata = std::fs::symlink_metadata(path)?;
         if !same_capture_stat(&before, &metadata) {
             if !metadata.is_file() {
                 return Ok(None);
             }
-            bytes = read_captured_content(path, &metadata)?.into();
+            bytes = read_captured_content(path, &metadata)?;
             metadata = std::fs::symlink_metadata(path)?;
         }
 
-        Ok(Some(Self { metadata, bytes }))
+        Ok(Some((metadata, bytes)))
     }
 
     pub fn read_text(path: &Path) -> std::io::Result<Option<(Self, String)>> {
