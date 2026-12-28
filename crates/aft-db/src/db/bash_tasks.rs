@@ -105,7 +105,8 @@ fn note_write(result: rusqlite::Result<usize>, task_id: Option<&str>) -> rusqlit
 #[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub mod query_plan_tests;
 
-pub const TERMINAL_ROW_RETENTION_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// Backstop for delivered results left in the database, not the lifetime of captured output.
+pub const TERMINAL_ROW_RETENTION_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_TERMINAL_PRUNE_ROWS: usize = 500;
 
 const TERMINAL_ROW_PREDICATE: &str = "

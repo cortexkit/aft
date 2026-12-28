@@ -318,7 +318,7 @@ pub fn handle_with_task_scopes(
                 ctx.bash_background()
                     .append_db_hint(&task_id, &mut snapshot.output_preview);
             }
-            let response = if let Some(refusal) = &snapshot.remote_refusal {
+            let mut response = if let Some(refusal) = &snapshot.remote_refusal {
                 if extend_timeout.is_some() {
                     return timeout_extension_error(req, &task_id, ExtendHardKillError::Remote);
                 }
@@ -487,6 +487,7 @@ pub fn handle_with_task_scopes(
                 }
                 response
             };
+            response.notices.settings_protection = snapshot.settings_protection_notice;
             if inputs_captured == Some(false) && in_flight {
                 let mut response =
                     super::bash_orchestrate::with_input_advice(&response, inputs_copied);
@@ -562,6 +563,13 @@ pub(crate) fn append_ending_notices(
         .bash_output_list_envelope
         .as_ref()
         .map(crate::list_surfaces::bash::envelope_trailer);
+    if let Some(note) = snapshot.approval_ending_note() {
+        crate::local_secret::refusal::append_ending_line(
+            &mut snapshot.output_preview,
+            note,
+            trailer.as_deref(),
+        );
+    }
     if let Some(refusal) = &snapshot.sudo_refusal {
         refusal.append_notice(&mut snapshot.output_preview, trailer.as_deref());
     }
@@ -570,6 +578,7 @@ pub(crate) fn append_ending_notices(
         snapshot.app_launch_blocked,
         snapshot.missed_login.as_ref(),
         snapshot.saved_key_write_refused,
+        snapshot.macos_exec_refusal,
         trailer.as_deref(),
     );
 }

@@ -280,7 +280,7 @@ impl BgTaskRegistry {
         if let Ok(metadata) = updated {
             state.pending_terminal_override = None;
             state.metadata = metadata;
-            task.mark_terminal_now();
+            task.mark_terminal_now(&mut state.metadata);
             return true;
         }
         false
@@ -383,6 +383,9 @@ impl BgTaskRegistry {
         #[cfg(not(any(windows, test, feature = "test-support")))]
         let output_incomplete = self.pty_capture_gap(task);
         let output_incomplete = pipe_gap.or(output_incomplete);
+        let ssh_disconnect_after_question = matches!(marker, ExitMarker::Code(code) if code != 0)
+            && output_incomplete.is_none()
+            && self.ssh_disconnect_reported(&task.task_id);
         // The PTY runtime leaves the task under the lock and is dropped after
         // it is released: dropping it closes the pseudoterminal, which on
         // Windows can wait for conhost, and that must not hold the state lock.
@@ -492,6 +495,13 @@ impl BgTaskRegistry {
                         reason.clone(),
                     );
                     found.save(&mut metadata);
+                    metadata.ssh_disconnect_after_question = ssh_disconnect_after_question
+                        && metadata.status == BgTaskStatus::Failed
+                        && metadata.exit_code.is_some()
+                        && metadata.mode == BgMode::Pipes
+                        && metadata.remote.is_none()
+                        && !metadata.output_incomplete
+                        && !metadata.output_withheld;
                     metadata
                 };
                 // Capture uncertainty must not turn a successful command
@@ -520,7 +530,7 @@ impl BgTaskRegistry {
                     observed
                 }
             };
-            task.mark_terminal_now();
+            task.mark_terminal_now(&mut state.metadata);
             // A reader waiting out an in-flight kill can answer now.
             task.kill_settled.notify_all();
             match &mut state.runtime {

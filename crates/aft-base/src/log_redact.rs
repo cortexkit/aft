@@ -12,7 +12,8 @@
 //!
 //! What is masked:
 //! - GitHub tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`),
-//!   `sk-` API keys, JWTs, AWS access key IDs, and `Authorization: Bearer|Basic`
+//!   prefixed Cloudflare credentials, `sk-` API keys, JWTs, AWS access key IDs,
+//!   and `Authorization: Bearer|Basic`
 //!   header values;
 //! - URL userinfo (`https://user:pass@host` becomes `https://***@host`);
 //! - credential query parameters (`token=`, `access_token=`, `api_key=`,
@@ -75,6 +76,10 @@ static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
 static GITHUB_PAT: LazyLock<Regex> = LazyLock::new(|| compile(r"\bgithub_pat_[A-Za-z0-9_]+\b"));
 static GITHUB_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| compile(r"\bgh[pousr]_[A-Za-z0-9_]{16,}\b"));
+// Match partial diagnostic output too. A missing checksum is not a reason to
+// print the rest of a key. Never guess at unprefixed 40-character strings.
+static CLOUDFLARE_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| compile(r"cf(?:at|ut|k|oat)_[A-Za-z0-9_-]{16,}"));
 static SK_API_KEY: LazyLock<Regex> = LazyLock::new(|| {
     compile(r"\bsk-(?:live-[A-Za-z0-9][A-Za-z0-9_-]{7,}|[A-Za-z0-9][A-Za-z0-9_-]{19,})\b")
 });
@@ -124,6 +129,10 @@ const SHELL_FORMAT_TRIGGERS: &[&str] = &[
     "ghu_",
     "ghs_",
     "ghr_",
+    "cfat_",
+    "cfut_",
+    "cfk_",
+    "cfoat_",
     "sk-",
     "eyJ",
     "AKIA",
@@ -1122,6 +1131,15 @@ fn redact_with_range<'a>(
             mapping,
         );
     }
+    if text.contains("cf") {
+        out = replace_in(
+            out,
+            range.as_deref_mut(),
+            &CLOUDFLARE_TOKEN,
+            SECRET_PLACEHOLDER,
+            mapping,
+        );
+    }
     if text.contains("sk-") {
         out = replace_in(
             out,
@@ -1423,7 +1441,7 @@ fn needs_github_token_scan(text: &str) -> bool {
 // only if none of its matches can contain a newline:
 // - AUTHORIZATION_HEADER, API_KEY_HEADER and AWS_SECRET_FIELD separate their
 //   parts with `[^\S\r\n]` (spaces and tabs only) and their values exclude `\s`;
-// - SLACK_TOKEN, GITHUB_PAT, GITHUB_TOKEN, SK_API_KEY, JWT and
+// - SLACK_TOKEN, GITHUB_PAT, GITHUB_TOKEN, CLOUDFLARE_TOKEN, SK_API_KEY, JWT and
 //   AWS_ACCESS_KEY_ID consist of letters, digits, `_`, `-` and `.` only;
 // - URL_USERINFO, CREDENTIAL_QUERY and KEY_QUERY values exclude `\s`.
 // Two patterns can cross a newline, and the functions below report them:
@@ -1708,13 +1726,14 @@ mod tests {
 
     #[test]
     fn only_json_fields_and_private_keys_match_across_a_newline() {
-        let line_anchored: [(&str, &Regex); 14] = [
+        let line_anchored: [(&str, &Regex); 15] = [
             ("AUTHORIZATION_HEADER", &AUTHORIZATION_HEADER),
             ("API_KEY_HEADER", &API_KEY_HEADER),
             ("AWS_SECRET_FIELD", &AWS_SECRET_FIELD),
             ("SLACK_TOKEN", &SLACK_TOKEN),
             ("GITHUB_PAT", &GITHUB_PAT),
             ("GITHUB_TOKEN", &GITHUB_TOKEN),
+            ("CLOUDFLARE_TOKEN", &CLOUDFLARE_TOKEN),
             ("SK_API_KEY", &SK_API_KEY),
             ("JWT", &JWT),
             ("AWS_ACCESS_KEY_ID", &AWS_ACCESS_KEY_ID),
@@ -1732,6 +1751,7 @@ mod tests {
             "xoxb-12345-slack-token".to_string(),
             "github_pat_11ABCDEFG0123456789_abcdef".to_string(),
             format!("ghp_{}", "a".repeat(36)),
+            format!("cfat_{}", "a".repeat(48)),
             "sk-abcdefghijklmnopqrstuvwxyz0123456789".to_string(),
             "eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl".to_string(),
             "AKIAABCDEFGHIJKLMNOP".to_string(),
@@ -2445,6 +2465,22 @@ mod tests {
         assert!(!fixture.command_untouched.is_empty());
         for command in fixture.command_untouched {
             assert_eq!(redact_command(&command), command);
+        }
+    }
+
+    #[test]
+    fn masks_cloudflare_credentials_in_python_errors_and_byte_ranges() {
+        for prefix in ["cfat_", "cfut_", "cfk_", "cfoat_"] {
+            let token = format!("{prefix}{}", "aA9_0-xY".repeat(6));
+            let input = format!("NameError: name '{token}' is not defined");
+            assert!(shells_may_need_format_context(&input));
+            let expected = "NameError: name '<REDACTED_SECRET>' is not defined";
+            assert_eq!(aft_redactor(&input), expected);
+            assert_eq!(aft_redact_bytes(input.as_bytes()), expected.as_bytes());
+            let start = input.find(&token).unwrap() + prefix.len();
+            let mut range = start..start + 8;
+            let output = SecretValues::default().redact_range(&input, Some(&mut range));
+            assert_eq!(&output[range], SECRET_PLACEHOLDER);
         }
     }
 

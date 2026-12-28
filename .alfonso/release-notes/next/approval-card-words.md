@@ -1,0 +1,1 @@
+- Approval cards explain more clearly what Git, SSH, administrator, and folder access allow. The Permissions page says whether another computer can read a folder or also change it.

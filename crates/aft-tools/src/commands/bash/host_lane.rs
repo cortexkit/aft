@@ -84,15 +84,12 @@ pub(super) fn prepare_environment(
         .then(managed_path_backend)
         .flatten();
     Ok(Prepared {
-        snapshot: ProviderApprovalSnapshot {
-            input: input.clone(),
-            environment: sandbox_spawn::approved_payload_environment(
-                &overrides,
-                &std::env::temp_dir(),
-            ),
+        snapshot: ProviderApprovalSnapshot::new(
+            input.clone(),
+            sandbox_spawn::approved_payload_environment(&overrides, &std::env::temp_dir()),
             failure,
             preflight_layout,
-        },
+        ),
         list_environment,
         managed_path,
         backend,
@@ -378,7 +375,10 @@ impl Escape<'_> {
                 sandbox_escape::UNAVAILABLE,
             );
         }
-        sandbox_spawn::save_provider_approval(self.ctx, &grant_id, prepared.snapshot);
+        let snapshot = prepared.snapshot;
+        #[cfg(target_os = "linux")]
+        let snapshot = snapshot.with_daemon_session();
+        sandbox_spawn::save_provider_approval(self.ctx, &grant_id, snapshot);
         let plan = sandbox_escape::EscapePlan {
             grant_id,
             command: params.command.clone(),

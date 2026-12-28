@@ -305,8 +305,13 @@ pub fn assert_runon_refusal(response: &crate::protocol::Response, reason: &str) 
                     })
                 })
         });
+    let advice = if reason == "workspace_setup_failed" {
+        ""
+    } else {
+        "; retry on the same platform"
+    };
     let expected = format!(
-        "runon refused: remote refused: {reason}; command was not run; retry on the same platform{}",
+        "runon refused: remote refused: {reason}; command was not run{advice}{}",
         job_id.map_or_else(String::new, |job_id| format!("; remote job {job_id}")),
     );
     assert_eq!(response.data["message"], expected, "{response:?}");

@@ -1,3 +1,4 @@
+import type { BgCompletion } from "@cortexkit/aft-bridge";
 import { Effect, Exit } from "effect";
 import { warn } from "../logger.js";
 
@@ -53,6 +54,7 @@ export interface CompletionWake {
   readonly sessionID: string;
   readonly taskIDs: readonly string[];
   readonly text: string;
+  readonly description?: string;
   readonly metadata?: Readonly<Record<string, unknown>>;
   /** Distinguish a watch match from the later terminal completion of the same task. */
   readonly notificationID?: string;
@@ -73,6 +75,64 @@ export interface StatusOnlyUpdate {
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
+type CommandCompletion = Pick<BgCompletion, "task_id" | "display_command" | "status" | "exit_code">;
+type NoticePresentation = {
+  description: string;
+  error?: { jobID: string; state: "error" };
+};
+
+export function noticeCommand(input: { task_id: string; display_command?: string }): string {
+  // Only the daemon's display field is redacted. Older daemons omit it.
+  const firstLine =
+    typeof input.display_command === "string" ? input.display_command.match(/^.{1,60}/u)?.[0] : "";
+  return firstLine?.trim() ? firstLine : input.task_id;
+}
+
+function timedOut(status: string): boolean {
+  return status === "timed_out" || status === "timeout";
+}
+
+function completionNotice(
+  completions: readonly CommandCompletion[],
+  description = "Background bash completed",
+): NoticePresentation {
+  const failures = completions.filter(({ status }) => status === "failed" || timedOut(status));
+  const firstFailure = failures[0];
+  const error = firstFailure ? { jobID: firstFailure.task_id, state: "error" as const } : undefined;
+  if (completions.length > 1) {
+    if (firstFailure) {
+      return {
+        description: `${failures.length} of ${completions.length} commands failed: ${noticeCommand(firstFailure)}`,
+        error,
+      };
+    }
+    if (completions.every(({ status }) => status === "completed")) {
+      return { description: `Finished: ${completions.length} commands` };
+    }
+    return { description };
+  }
+  const completion = completions[0];
+  if (!completion) return { description };
+  const command = noticeCommand(completion);
+  switch (completion.status) {
+    case "completed":
+      return { description: `Finished: ${command}` };
+    case "failed": {
+      const exit = completion.exit_code === null ? "" : ` (exit ${completion.exit_code})`;
+      return { description: `Failed${exit}: ${command}`, error };
+    }
+    case "timed_out":
+    case "timeout":
+      return { description: `Timed out: ${command}`, error };
+    case "killed":
+      return { description: `Killed: ${command}` };
+    case "fate_unknown":
+      return { description: `Outcome unknown: ${command}` };
+    default:
+      return { description };
+  }
+}
+
 /**
  * Admit V2 session updates as synthetic input so machine-written notices are
  * not rendered as user turns. Completions and pattern matches wake execution;
@@ -88,20 +148,24 @@ export class V2SessionDelivery {
     private readonly wakeBlocked?: (input: CompletionWake) => boolean,
   ) {}
 
-  completion(input: CompletionWake): Effect.Effect<WakeAdmission, unknown> {
+  completion(
+    input: CompletionWake & { readonly completions?: readonly CommandCompletion[] },
+  ): Effect.Effect<WakeAdmission, unknown> {
     return this.admitWake(
       input,
       [...new Set(input.taskIDs)].map(
         (taskID) => `${input.sessionID}\0${taskID}\0${input.notificationID ?? "completion"}`,
       ),
-      "Background bash completed",
+      completionNotice(input.completions ?? [], input.description),
     );
   }
 
   patternMatch(input: PatternMatchWake): Effect.Effect<WakeAdmission, unknown> {
     // A sticky watch can match repeatedly before the task completes. Neither
     // its later offsets nor the task's completion may share a delivery key.
-    return this.admitWake(input, [this.patternKey(input)], "Background bash pattern matched");
+    return this.admitWake(input, [this.patternKey(input)], {
+      description: input.description ?? "Background bash pattern matched",
+    });
   }
 
   private patternKey(input: PatternMatchWake): string {
@@ -131,7 +195,7 @@ export class V2SessionDelivery {
   private admitWake(
     input: CompletionWake,
     keys: string[],
-    description: string,
+    presentation: NoticePresentation,
   ): Effect.Effect<WakeAdmission, unknown> {
     return Effect.suspend(() => {
       if (this.disposed || keys.length === 0) return Effect.succeed("not-delivered");
@@ -174,10 +238,11 @@ export class V2SessionDelivery {
               .synthetic({
                 sessionID: input.sessionID,
                 text: input.text,
-                description,
+                description: presentation.description,
                 delivery: "steer",
                 metadata: {
                   ...input.metadata,
+                  ...presentation.error,
                   // Keep the origin marker even if the caller supplies its own source.
                   source: AFT_PROMPT_SOURCE,
                   task_ids: [...new Set(input.taskIDs)],

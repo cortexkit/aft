@@ -408,6 +408,18 @@ pub fn approve_worker_grant(ctx: &dyn super::SandboxHost, grant_id: &str) {
     }
 }
 
+/// Approve the grant after a verified answer to the card's explicit "Run once" choice.
+#[cfg(target_os = "linux")]
+pub fn approve_run_once_grant(ctx: &dyn super::SandboxHost, grant_id: &str) {
+    let mut store = ctx.escalation_grants().inner_lock();
+    if let Some(grant) = store.grants.get_mut(grant_id) {
+        grant.escape_card.approved_escape_card = true;
+        if let Some(snapshot) = &mut grant.provider_snapshot {
+            snapshot.approve_run_once();
+        }
+    }
+}
+
 /// The exact invocation and one-shot host grant waiting for a person's answer.
 /// `command` is the agent's original command, not a shell-escaped reconstruction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

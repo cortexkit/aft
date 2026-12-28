@@ -144,9 +144,15 @@ function readResponse(answer: http.IncomingMessage, method: string): Response {
     headers.append(answer.rawHeaders[i], answer.rawHeaders[i + 1]);
   }
   const isEmpty = method === "HEAD" || [204, 205, 304].includes(status);
-  const stream = isEmpty
-    ? null
-    : (Readable.toWeb(decoded(answer, headers)) as ReadableStream<Uint8Array>);
+  const content = isEmpty ? null : decoded(answer, headers);
+  const stream = content
+    ? (Readable.toWeb(content, {
+        strategy: {
+          highWaterMark: content.readableHighWaterMark,
+          size: (chunk: Uint8Array) => chunk.byteLength,
+        },
+      }) as ReadableStream<Uint8Array>)
+    : null;
   const response = new Response(stream, { status, statusText: answer.statusMessage, headers });
   if (isEmpty) answer.resume();
   return response;

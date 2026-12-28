@@ -152,6 +152,32 @@ fn display_cache_withholds_text_while_live_values_are_locked() {
 }
 
 #[test]
+fn completion_snapshot_does_not_redact_a_title_for_foreground_or_awaited_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let task = add_task(&registry, &dir, "TOKEN=example ./run");
+    {
+        let mut state = task.lock_state().unwrap();
+        state.metadata.notify_on_completion = false;
+        state.metadata.completion_delivered = true;
+    }
+    DISPLAY_REDACTIONS.with(|count| count.set(0));
+    let foreground = registry.completion_snapshot_for_task(&task).unwrap();
+    assert!(foreground.display_command.is_none());
+    assert_eq!(DISPLAY_REDACTIONS.with(|count| count.get()), 0);
+
+    {
+        let mut state = task.lock_state().unwrap();
+        state.metadata.notify_on_completion = true;
+        state.metadata.completion_delivered = false;
+        state.metadata.awaited_work = Some(awaited_work::State::Open);
+    }
+    let awaited = registry.completion_snapshot_for_task(&task).unwrap();
+    assert!(awaited.display_command.is_none());
+    assert_eq!(DISPLAY_REDACTIONS.with(|count| count.get()), 0);
+}
+
+#[test]
 #[ignore = "manual snapshot timing for a large retained registry"]
 fn display_cache_snapshot_timing_20k() {
     let dir = tempfile::tempdir().unwrap();

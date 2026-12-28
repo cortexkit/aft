@@ -52,6 +52,7 @@ pub(super) fn values() -> Value {
         "configure_warnings_delivery": "toast",
         "disabled_tools": config.disabled_tools,
         "file_access": config.file_access,
+        "secrets": config.secrets,
         "indexes": config.indexes,
         "index": config.index,
         "inspect": config.inspect,

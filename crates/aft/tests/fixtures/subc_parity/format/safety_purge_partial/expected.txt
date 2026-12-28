@@ -1,0 +1,5 @@
+purged <PROJECT_ROOT>/secret.env (incomplete)
+undo: removed 3 backup(s) of 1 file(s)
+checkpoints pruned: pre-edit (1 file(s) removed)
+not removed: checkpoint only-secret: permission denied
+This cannot be undone. An earlier move, archive or backup of this chat may still hold one. If the file held a secret, change that secret.

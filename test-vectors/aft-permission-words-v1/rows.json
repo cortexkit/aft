@@ -111,7 +111,7 @@
       "id": "aftrg_example_read",
       "module": "aft",
       "scope": "read",
-      "scope_label": "agent-a on Studio",
+      "scope_label": "agent-a on Studio, read only",
       "source": "person",
       "subject_label": "/Users/example/garden",
       "words": {
@@ -139,7 +139,7 @@
       "id": "aftrg_example_read_write",
       "module": "aft",
       "scope": "read_write",
-      "scope_label": "Cedar on Studio",
+      "scope_label": "Cedar on Studio, read and change",
       "source": "person",
       "subject_label": "/Users/example/garden",
       "words": {
@@ -166,7 +166,7 @@
       "id": "aftg_programs",
       "module": "aft",
       "scope": "programs",
-      "scope_label": "Can run outside the sandbox: /opt/bin/plant, /opt/bin/water",
+      "scope_label": "Can run outside the sandbox: /opt/bin/plant and /opt/bin/water",
       "source": "person",
       "subject_label": "garden",
       "words": {
@@ -195,7 +195,7 @@
       "id": "aftg_programs_and_checkouts",
       "module": "aft",
       "scope": "programs",
-      "scope_label": "Can run outside the sandbox: /opt/bin/plant, /opt/bin/water. Also in these checkouts: /Users/example/garden-spring, /Users/example/garden-summer",
+      "scope_label": "Can run outside the sandbox: /opt/bin/plant, /opt/bin/water and /opt/bin/prune. Also in these checkouts: /Users/example/garden-spring and /Users/example/garden-summer",
       "source": "person",
       "subject_label": "garden",
       "words": {
@@ -212,9 +212,10 @@
             "programs": {
               "names": [
                 "/opt/bin/plant",
-                "/opt/bin/water"
+                "/opt/bin/water",
+                "/opt/bin/prune"
               ],
-              "total": 2
+              "total": 3
             }
           }
         },

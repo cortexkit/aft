@@ -55,7 +55,7 @@ pub mod runner_notice_scheduler;
 pub mod sandbox_refusal;
 mod saved_key_write;
 #[cfg(unix)]
-mod scope_start;
+pub(crate) mod scope_start;
 #[doc(hidden)]
 pub mod scoped_tasks;
 #[doc(hidden)]
@@ -2748,5 +2748,6 @@ mod legacy_root_task_repair_tests {
 pub mod progress;
 #[doc(hidden)]
 pub mod secrets;
+mod ssh_disconnect;
 #[doc(hidden)]
 pub use pty_input::{PtyWriteError, INPUT_DEADLINE};

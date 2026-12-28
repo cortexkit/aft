@@ -213,6 +213,8 @@ Delete the user and project config files listed above, then delete the data root
 
 **Downloaded-binary and LSP cache** (`AFT_CACHE_DIR`): if unset, POSIX uses `${XDG_CACHE_HOME}/aft/` when `XDG_CACHE_HOME` is set, otherwise `~/.cache/aft/`. Windows uses `%LOCALAPPDATA%/aft/`, then `%APPDATA%/aft/`, then `%USERPROFILE%/AppData/Local/aft/`. The `bin/`, `lsp-packages/`, and `lsp-binaries/` subdirectories are under this root.
 
+When the CLI or a plugin downloads a program directly from GitHub, it unpacks the gzip stream and checks both the download and the executable against `checksums.sha256` before installing it. Releases through 0.77.2 supplied only uncompressed standalone programs. The limits are 200 MiB per compressed file and 256 MiB per executable. Clearing the cache does not change these limits.
+
 The backup store treats its on-disk tree as authoritative across processes; deleting the storage root permanently deletes undo history for past edits, but does not delete project files.
 
 ## CPU profile
@@ -978,6 +980,8 @@ These are the defaults with the CortexKit service where it can offer sandbox esc
 - **`credentials`** is allow-by-default on macOS. It blocks the credential sources and `sandbox.read_deny` paths below, protects `sandbox.write_deny` folders from changes, and limits worker signals. Other paths remain open: for example, a head can read CortexKit data and write to other checkouts. See the Linux and Windows limits below.
 - **`standard`** replaces `relaxed`. It adds the fixed denies below to the macOS Credentials policy. Caches, `~/Library` outside protected paths, `/tmp`, `/var/folders`, other Mach services, network access, browsers, Xcode and other Unix sockets remain available. Shared compile servers such as sccache and configured rustc wrappers are allowed.
 - **`strict`** retains the native jail: writes are limited to the project, private task temp, configured write grants and build caches. On macOS, protected names, their enclosing directory renames, and future Cargo credential filenames stay blocked inside writable roots. Authenticated Alfonso workers additionally get narrowly scoped shared Git metadata and operator-configured build-target grants. Their connections to shared sccache servers and their rustc wrappers remain blocked because a compile server could write outside that jail.
+
+On Linux and macOS, the Locked (`strict`) head can read and run project Git hooks that its existing read policy permits, including hooks selected by `core.hooksPath`. This does not grant access to arbitrary external hook paths or override `sandbox.read_deny`, credential or private-store protections. Hook write rules are unchanged: macOS and Linux with bubblewrap protect hook paths, subject to the backend limits below. Direct Landlock cannot enforce a nested hook write deny inside a writable checkout.
 
 Sandboxed commands receive `/private/tmp/aft-w-<uid>/<hex>` on macOS (`/tmp/aft-w-<uid>/<hex>` on Linux) through `TMPDIR`, `TMP` and `TEMP`. `<uid>` is the account's user id, so several people can use AFT on one computer. The `aft-w-<uid>` folder must be a real folder owned by that account with mode 0700. If something else already has the name, AFT refuses to run the command, and its log names the folder and its owner. The AFT-managed `gh` shim (the command wrapper that routes GitHub operations through AFT's permission checks) stays first on the command PATH, Git co-author hooks still run, and child environments do not inherit daemon credentials.
 

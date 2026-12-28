@@ -723,6 +723,10 @@ pub struct BgTaskSnapshot {
     pub missed_login: Option<super::closed_login::MissedLogin>,
     #[serde(skip)]
     pub saved_key_write_refused: bool,
+    #[serde(skip)]
+    pub macos_exec_refusal: Option<super::sandbox_refusal::MacosExecRefusal>,
+    #[serde(skip)]
+    pub settings_protection_notice: bool,
     #[serde(
         rename = "_bash_changed_files",
         skip_serializing_if = "Option::is_none"
@@ -741,6 +745,10 @@ pub struct BgTaskSnapshot {
     pub exit_code: Option<i64>,
     #[serde(skip)]
     pub timeout_cleanup: Option<super::process::TimeoutCleanup>,
+    #[serde(skip)]
+    pub timeout_waiting_on_local_approval: bool,
+    #[serde(skip)]
+    pub ssh_disconnect_after_question: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_marker_unavailable: Option<String>,
     pub child_pid: Option<u32>,
@@ -829,6 +837,13 @@ pub struct BgTaskSnapshot {
 }
 
 impl BgTaskSnapshot {
+    pub fn approval_ending_note(&self) -> Option<&'static str> {
+        completion_preview::approval_ending_note(
+            &self.info.status,
+            self.timeout_waiting_on_local_approval,
+            self.ssh_disconnect_after_question,
+        )
+    }
     /// The line for a stop, by a time limit or anything else, that could not
     /// be confirmed for every process of the command.
     pub fn timeout_cleanup_warning(&self) -> Option<&'static str> {

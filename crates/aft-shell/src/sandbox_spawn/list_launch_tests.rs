@@ -304,12 +304,7 @@ fn sandbox_escape_list_probe_drop_leaves_provider_layout_to_card_grant() {
     save_provider_approval(
         &ctx,
         &grant_id,
-        ProviderApprovalSnapshot {
-            input: Default::default(),
-            environment: environment.clone(),
-            failure: None,
-            preflight_layout: Some(layout),
-        },
+        ProviderApprovalSnapshot::new(Default::default(), environment.clone(), None, Some(layout)),
     );
     assert_eq!(weak.strong_count(), 1);
     assert!(layout_path.exists());

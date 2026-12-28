@@ -112,7 +112,6 @@ impl Shell {
         self.run_task(mode, script, false, Some(reason));
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn deny_read(&self, path: PathBuf) {
         self.ctx
             .update_config(|config| config.sandbox.read_deny.push(path));

@@ -101,6 +101,22 @@ fn create_terminal_layout(storage: &Path, task_id: &str) {
 }
 
 #[test]
+fn terminal_pruner_only_removes_records_older_than_seven_days_from_completion() {
+    let storage = tempfile::tempdir().unwrap();
+    let conn = aft::db::open(&storage.path().join("aft.db")).unwrap();
+    let cutoff = NOW_MS - 7 * 24 * 60 * 60 * 1000;
+    for (index, end) in [cutoff - 1, cutoff, cutoff + 1].into_iter().enumerate() {
+        insert_task(&conn, &task_id(index), "completed", Some(end), true);
+    }
+    assert_eq!(terminal_rows_eligible_count(&conn, NOW_MS).unwrap(), 1);
+    let result = prune_terminal_rows(&conn, NOW_MS, 500).unwrap();
+    assert_eq!(result.removed, 1);
+    assert!(!task_exists(&conn, &task_id(0)));
+    assert!(task_exists(&conn, &task_id(1)));
+    assert!(task_exists(&conn, &task_id(2)));
+}
+
+#[test]
 fn terminal_pruner_preserves_every_delivery_and_layout_invariant() {
     let storage = tempfile::tempdir().expect("storage tempdir");
     let conn = aft::db::open(&storage.path().join("aft.db")).expect("open database");

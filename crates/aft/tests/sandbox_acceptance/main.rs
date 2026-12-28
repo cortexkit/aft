@@ -11,6 +11,7 @@ mod developer_tools;
 mod launch;
 #[cfg(target_os = "linux")]
 mod local_sockets;
+mod locked_project;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "linux")]

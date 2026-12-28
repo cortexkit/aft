@@ -265,77 +265,11 @@ struct EscalationGrant {
 }
 
 #[cfg(unix)]
-#[derive(Debug, Clone)]
-pub struct ProviderApprovalSnapshot {
-    pub input: HashMap<String, String>,
-    pub environment: ChildEnvironment,
-    pub failure: Option<String>,
-    pub preflight_layout: Option<Arc<crate::shell_env_provider::PreflightLayout>>,
-}
-
+mod provider_approval;
 #[cfg(unix)]
-pub fn save_provider_approval(ctx: &dyn SandboxHost, id: &str, snapshot: ProviderApprovalSnapshot) {
-    let mut store = ctx.escalation_grants().inner_lock();
-    if let Some(grant) = store.grants.get_mut(id) {
-        grant.provider_snapshot = Some(snapshot);
-    }
-    if !store.provider_timer_running {
-        store.provider_timer_running = true;
-        let owner = Arc::downgrade(ctx.escalation_grants());
-        std::thread::spawn(move || provider_grant_expiry_timer(owner));
-    }
-}
-
-#[cfg(unix)]
-// A cancelled approval prompt sends no denial event. Expire its frozen state
-// without requiring a later request; a weak owner never keeps a context alive.
-fn provider_grant_expiry_timer(owner: std::sync::Weak<EscalationGrantState>) {
-    loop {
-        let next = {
-            let Some(owner) = owner.upgrade() else {
-                return;
-            };
-            let mut store = owner.inner_lock();
-            let payloads = store.take_unclaimable_payloads(Instant::now());
-            let next = store
-                .grants
-                .values()
-                .filter(|grant| grant.provider_snapshot.is_some())
-                .map(|grant| grant.expires_at)
-                .min();
-            if next.is_none() {
-                store.provider_timer_running = false;
-            }
-            drop(store);
-            delete_unclaimable_payloads(payloads);
-            let _ = sweep_provider_temp_layouts();
-            next
-        };
-        let Some(next) = next else {
-            return;
-        };
-        std::thread::sleep(next.saturating_duration_since(Instant::now()));
-    }
-}
-
-#[cfg(unix)]
-pub fn frozen_provider_approval(
-    ctx: &dyn SandboxHost,
-    id: &str,
-    principal: &AuthenticatedPrincipal,
-    input: &HashMap<String, String>,
-) -> Option<ProviderApprovalSnapshot> {
-    let store = ctx.escalation_grants().inner_lock();
-    let grant = store.grants.get(id)?;
-    if grant.consumed || grant.expires_at <= Instant::now() || grant.principal != *principal {
-        return None;
-    }
-    grant
-        .provider_snapshot
-        .as_ref()
-        .filter(|snapshot| snapshot.input == *input)
-        .cloned()
-}
+pub use provider_approval::{
+    frozen_provider_approval, save_provider_approval, ProviderApprovalSnapshot,
+};
 
 #[cfg(any(unix, windows))]
 pub(crate) mod escalation_grant_type;
@@ -1682,7 +1616,6 @@ fn build_native_profile(
         linux_mount_policy::grant_session_reads(&mut policy, &session_store);
         let mut write_deny_nested = Vec::new();
         let mut shell_write_deny = Vec::new();
-        let mut shell_read_deny = Vec::new();
         let jailed = worker_jail_active();
         #[cfg(target_os = "macos")]
         if jailed {
@@ -1771,9 +1704,6 @@ fn build_native_profile(
                         }
                     }
                 }
-            } else if !cfg!(target_os = "linux") || !git_policy.read_roots.is_empty() {
-                // On Linux a missing .git must not split the checkout read grant.
-                shell_read_deny.extend(git_policy.hooks.iter().cloned());
             }
         }
         let mut managed_paths = crate::agent_child_env::managed_sandbox_paths(
@@ -1830,7 +1760,6 @@ fn build_native_profile(
             .map_err(|error| error.to_string())?;
         profile.write_deny.extend(shell_write_deny);
         profile.write_deny_nested = write_deny_nested;
-        profile.read_deny.extend(shell_read_deny);
         #[cfg(target_os = "linux")]
         {
             enter_profile_step(ProfileStep::Backend);
@@ -4490,10 +4419,8 @@ fn compute_linux_profile(
     let (mut grants, mut listed) =
         split_read_grants_with_inventory(&intended, &split_denies, lister)?;
     // Reintroduce only explicit private-tree exceptions, still split around
-    // ordinary denies (including the connection file and repository hooks).
-    // A nested repository-hooks deny means reads are granted per existing
-    // project child. Files newly created at the project root after this launch
-    // cannot be read within the same sandboxed command; writes remain allowed.
+    // ordinary read denies. A nested deny splits a directory's read grant into
+    // grants on existing children, not on entries created after launch.
     let exceptions = profile
         .data_policy
         .read_allow
@@ -8828,7 +8755,7 @@ mod read_allow_tests {
     }
 
     #[test]
-    fn linux_profile_repository_hooks_preserve_existing_child_reads() {
+    fn linux_profile_explicit_hook_deny_preserves_existing_child_reads() {
         let (mut profile, mut inventory, base) = linux_profile_model();
         let project = "/home/alice/.local/share/cortexkit/alfonso/worktrees/own";
         let git = format!("{project}/.git");

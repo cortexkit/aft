@@ -153,6 +153,7 @@ impl Fixture {
             project_root: root.path().to_owned(),
             session: "git-test".into(),
             task_id: Some("bash-git".into()),
+            approval_waits: None,
             argv: Vec::new(),
             workdir: String::new(),
             purpose: String::new(),
@@ -301,7 +302,7 @@ async fn git_challenge_once_spans_retries_posts_connections_but_not_another_proc
     let cards = f.cards.requests.lock().unwrap();
     let text = cards[0].to_string();
     assert!(
-        text.contains("Let git push to localhost/org/repo with your saved credentials?"),
+        text.contains("Let Git upload changes to localhost/org/repo with your saved sign-in?"),
         "{text}"
     );
     assert!(

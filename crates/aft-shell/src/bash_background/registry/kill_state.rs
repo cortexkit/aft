@@ -316,7 +316,7 @@ impl BgTaskRegistry {
             .unwrap_or(BgTaskStatus::FateUnknown);
         let reason = state.metadata.status_reason.clone();
         state.metadata.mark_terminal(status, None, reason);
-        task.mark_terminal_now();
+        task.mark_terminal_now(&mut state.metadata);
         // The runtime is dropped after the lock is released.
         let retired = match &mut state.runtime {
             TaskRuntime::Pty(runtime) => runtime.take(),
@@ -435,7 +435,7 @@ impl BgTaskRegistry {
                 .mark_terminal(target_status, exit_code, reason.clone());
 
             state.pending_terminal_override = None;
-            task.mark_terminal_now();
+            task.mark_terminal_now(&mut state.metadata);
             if let TaskRuntime::Pty(runtime) = &mut state.runtime {
                 *runtime = None;
             }

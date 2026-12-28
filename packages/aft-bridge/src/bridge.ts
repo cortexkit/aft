@@ -560,6 +560,7 @@ export interface BashPatternMatchFrame {
   batch?: BashWatchLineBatch;
   type: "bash_pattern_match";
   task_id: string;
+  display_command?: string;
   session_id: string;
   watch_id: string;
   match_text: string;

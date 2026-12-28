@@ -53,7 +53,7 @@ fn held_release_after_runner_restart_uses_fresh_route() {
                 json!({"description":"Wait across a runner restart", "command":held_command(&pid_path, &release), "wait":true, "timeout":60000}),
             ).await;
         let pid = read_pid(&pid_path).await;
-        yield_reason_until_accepted(stream, &mut inbox, 1, 200, &key, "runner_restart").await;
+        yield_restart_until_accepted(stream, &mut inbox, 1, 200, &key).await;
         let held = answer(
             &inbox
                 .reply(stream, 1, 100, Duration::from_secs(5), "restart hold")
@@ -109,7 +109,7 @@ fn held_release_after_runner_restart_uses_fresh_route() {
             json!({"taskId":task,"timeoutMs":60000}),
         )
         .await;
-        yield_reason_until_accepted(stream, &mut inbox, 2, 500, &watch, "runner_restart").await;
+        yield_restart_until_accepted(stream, &mut inbox, 2, 500, &watch).await;
         let held_watch = answer(
             &inbox
                 .reply(stream, 2, 400, Duration::from_secs(5), "restart watch hold")
@@ -360,7 +360,7 @@ async fn hold_bash(
         json!({"description":"Wait across a runner restart", "command":held_command(&pid_path, &release), "wait":true,"timeout":60000}),
     ).await;
     let pid = read_pid(&pid_path).await;
-    yield_reason_until_accepted(stream, inbox, 1, 200, &key, "runner_restart").await;
+    yield_restart_until_accepted(stream, inbox, 1, 200, &key).await;
     let held = answer(
         &inbox
             .reply(stream, 1, 100, Duration::from_secs(5), "restart hold")

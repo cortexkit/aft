@@ -166,7 +166,7 @@ impl BgTask {
         false
     }
 
-    pub(super) fn mark_terminal_now(&self) {
+    pub(super) fn mark_terminal_now(&self, metadata: &mut PersistedTask) {
         self.revoke_local_secret_listeners();
         #[cfg(windows)]
         if let Some(job) = self
@@ -183,11 +183,26 @@ impl BgTask {
             terminal_at.get_or_insert_with(Instant::now);
         }
         // Before anybody learns of the end and changes the files again.
-        if let Some(watch) = &self.settings_watch {
-            watch.ended();
-        }
+        self.finish_settings_watch(metadata);
         self.terminal_published.store(true, Ordering::Release);
         self.remote_control.signal();
+    }
+
+    pub(super) fn finish_settings_watch(&self, metadata: &mut PersistedTask) {
+        // A worker's command can write a project settings file that AFT rolls
+        // back. Compare the settings only once, after that rollback settles.
+        #[cfg(target_os = "linux")]
+        if metadata.control_rollback.is_some() {
+            return;
+        }
+        if self
+            .settings_watch
+            .as_ref()
+            .is_some_and(|watch| watch.ended())
+        {
+            metadata.settings_protection_notice = true;
+            self.terminal_persist_dirty.store(true, Ordering::SeqCst);
+        }
     }
 }
 

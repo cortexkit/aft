@@ -1,0 +1,141 @@
+{
+  "kind": "consent",
+  "title": "Type the password to run a command as the administrator on fake-computer?",
+  "prompt": "Runs as the administrator and outside the sandbox, with full access to the whole computer. The password is used for this command only, and the Fonso never sees it.",
+  "facts": [
+    {
+      "label": "Command",
+      "value": "/usr/bin/sudo -S -k -- id"
+    },
+    {
+      "label": "Folder",
+      "value": "/work/project"
+    },
+    {
+      "label": "The Fonso says",
+      "value": "Inspect the fake deployment"
+    },
+    {
+      "label": "What the Fonso expects to happen",
+      "value": "The fake change succeeds"
+    },
+    {
+      "label": "Can it be undone, according to the Fonso?",
+      "value": "The Fonso doesn't know"
+    }
+  ],
+  "options": [
+    {
+      "id": "send",
+      "label": "Send",
+      "effect": "grant"
+    },
+    {
+      "id": "decline",
+      "label": "Decline",
+      "effect": "decline"
+    }
+  ],
+  "default": "decline",
+  "urgency": "normal",
+  "on_expiry": "deny",
+  "material_damage": true,
+  "late_execution": "notify_only",
+  "target": {
+    "kind": "computer",
+    "label": "fake-computer"
+  },
+  "expires_in_ms": 600000,
+  "scope": {
+    "owner": {
+      "kind": "reserved",
+      "module_id": "prefrontal-core"
+    },
+    "kind": "worker",
+    "scope_ref": "fake-agent",
+    "scope_epoch": 7
+  },
+  "inputs": [
+    {
+      "kind": "sealed_text",
+      "id": "password",
+      "label": "Password for alice on fake-computer",
+      "max_bytes": 1022,
+      "hpke": {
+        "suite": "X25519-HKDF-SHA256/HKDF-SHA256/ChaCha20-Poly1305",
+        "public_key": "0_vt24sUrJtHzJMRhKkuA7CAd628uXGRAeAQWvTGSlw"
+      }
+    }
+  ],
+  "words": {
+    "title": {
+      "code": "local_secret_sudo_title",
+      "values": {
+        "computer": "fake-computer"
+      }
+    },
+    "prompt": {
+      "code": "local_secret_sudo_prompt"
+    },
+    "target": {
+      "label": "as_written"
+    },
+    "facts": [
+      {
+        "label": {
+          "code": "local_secret_command"
+        },
+        "value": "as_written"
+      },
+      {
+        "label": {
+          "code": "local_secret_folder"
+        },
+        "value": "as_written"
+      },
+      {
+        "label": {
+          "code": "local_secret_purpose"
+        },
+        "value": "as_written"
+      },
+      {
+        "label": {
+          "code": "local_secret_expects"
+        },
+        "value": "as_written"
+      },
+      {
+        "label": {
+          "code": "local_secret_undoable"
+        },
+        "value": {
+          "code": "local_secret_undoable_unknown"
+        }
+      }
+    ],
+    "options": {
+      "send": {
+        "label": {
+          "code": "local_secret_send"
+        }
+      },
+      "decline": {
+        "label": {
+          "code": "local_secret_decline"
+        }
+      }
+    },
+    "inputs": {
+      "password": {
+        "label": {
+          "code": "local_secret_sudo_password",
+          "values": {
+            "computer": "fake-computer",
+            "user": "alice"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1538,6 +1538,7 @@ async fn try_apply_covering_grant(
         once,
         claim: Some(claim),
         approval_key: prep.call_key.clone(),
+        escape_run_once: false,
     })
 }
 
@@ -1586,6 +1587,7 @@ pub enum Hold {
         once: Vec<Permission>,
         claim: Option<Arc<ClaimedAsk>>,
         approval_key: String,
+        escape_run_once: bool,
     },
     /// End the call with this response.
     Answer(Response),
@@ -2026,6 +2028,7 @@ where
                 once,
                 claim,
                 approval_key,
+                escape_run_once,
             } => {
                 if let Some(claim) = &claim {
                     claim.retry_after_deadline.store(false, Ordering::SeqCst);
@@ -2050,7 +2053,9 @@ where
                     return Some((unavailable_answer(call, &approved, &error), None));
                 }
                 #[cfg(any(unix, windows))]
-                sandbox_escape::approve_worker_grant(call, &approved);
+                sandbox_escape::approve_worker_grant(call, &approved, escape_run_once);
+                #[cfg(not(any(unix, windows)))]
+                let _ = escape_run_once;
                 let once = once
                     .into_iter()
                     .filter_map(|permission| match permission {
@@ -3128,6 +3133,7 @@ pub async fn hold(
                 once: vec![grant],
                 claim: None,
                 approval_key,
+                escape_run_once: false,
             };
         }
     }
@@ -3713,6 +3719,11 @@ async fn finish(
                     once,
                     claim: Some(claim),
                     approval_key: prep.call_key.clone(),
+                    escape_run_once: sandbox_escape::answered_run_once(
+                        &prep.grant,
+                        record,
+                        by_user,
+                    ),
                 },
                 Ok(Applied::HeadNotHeld) => Hold::Answer(refused_answer(
                     call,

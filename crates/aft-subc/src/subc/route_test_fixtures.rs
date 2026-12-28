@@ -26,6 +26,7 @@ pub fn completion_frame_with_session(task_id: &str, session_id: &str) -> PushFra
         status: BgTaskStatus::Completed,
         exit_code: Some(0),
         command: format!("echo {task_id}"),
+        display_command: None,
         output_preview: String::new(),
         bash_output_list_envelope: None,
         output_truncated: false,

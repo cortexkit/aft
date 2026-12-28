@@ -5,6 +5,7 @@ use crate::compress::generic::{floor_char_boundary, GenericCompressor};
 use crate::compress::line_cut::ensure_final_lines;
 use crate::compress::{CompressionResult, Compressor};
 
+pub(super) mod chain;
 mod empty_targets;
 mod failure_groups;
 mod failure_report;

@@ -445,6 +445,39 @@ impl BgTaskRegistry {
         Some(SecretLines::of(&runtime))
     }
 
+    pub(super) fn has_open_local_secret_card(&self, task_id: &str) -> bool {
+        let runtime = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(task_id)
+            .cloned();
+        runtime.is_some_and(|runtime| {
+            let runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
+            runtime.has_open_approval_card()
+        })
+    }
+
+    pub(super) fn ssh_disconnect_reported(&self, task_id: &str) -> bool {
+        let runtime = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(task_id)
+            .cloned();
+        let Some(runtime) = runtime else {
+            return false;
+        };
+        let observation = runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .ssh_disconnect
+            .clone();
+        observation.reported()
+    }
+
     fn save_secret_lines(&self, task_id: &str, lines: SecretLines) {
         let Some(task) = self.task(task_id) else {
             return;

@@ -41,11 +41,23 @@ fn program_grant(programs: Vec<PathBuf>, worktrees: Vec<PathBuf>) -> program_gra
 }
 
 #[test]
-fn permissions_words_leave_unrecognizable_remote_labels_unchanged() {
-    for label in ["Remote folder access", "Cedar on on Studio", "Cedar on "] {
-        let row = remote_row_json(remote_grant(remote_grant_rows::Mode::Read, label), &[]);
-        assert_eq!(row["scope_label"], label);
-        assert!(row.get("words").is_none());
+fn permissions_words_keep_unknown_remote_names_intact_and_show_the_saved_mode() {
+    use remote_grant_rows::Mode;
+    for label in [
+        "Remote folder access",
+        "Cedar on on Studio",
+        "Cedar on ",
+        " on Studio",
+    ] {
+        for (mode, suffix) in [
+            (Mode::Read, "read only"),
+            (Mode::ReadWrite, "read and change"),
+        ] {
+            let row = remote_row_json(remote_grant(mode, label), &[]);
+            assert_eq!(row["scope_label"], format!("{label}, {suffix}"));
+            assert_eq!(row["scope"], mode.as_str());
+            assert!(row.get("words").is_none());
+        }
     }
 }
 
@@ -58,35 +70,32 @@ fn permissions_words_never_shorten_programs_or_checkouts_to_fit() {
         .map(|i| PathBuf::from(format!("/example/{}-{i}", "é".repeat(180))))
         .collect();
     let tool = vec![PathBuf::from("/example/tool")];
-    let join = |paths: &[PathBuf]| {
-        paths
-            .iter()
-            .map(|path| path.to_str().unwrap())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     for (programs, checkouts, english) in [
-        (
-            &short,
-            &vec![],
-            format!("Can run outside the sandbox: {}", join(&short)),
-        ),
+        (&short, &vec![], "Can run outside the sandbox: "),
         (
             &tool,
             &short,
-            format!(
-                "Can run outside the sandbox: /example/tool. Also in these checkouts: {}",
-                join(&short)
-            ),
+            "Can run outside the sandbox: /example/tool. Also in these checkouts: ",
         ),
-        (
-            &long,
-            &vec![],
-            format!("Can run outside the sandbox: {}", join(&long)),
-        ),
+        (&long, &vec![], "Can run outside the sandbox: "),
     ] {
         let row = program_row_json(program_grant(programs.clone(), checkouts.clone()));
-        assert_eq!(row["scope_label"], english);
+        let paths = if checkouts.is_empty() {
+            programs
+        } else {
+            checkouts
+        };
+        let (last, first) = paths.split_last().unwrap();
+        let mut expected = english.to_owned();
+        for (i, path) in first.iter().enumerate() {
+            if i > 0 {
+                expected.push_str(", ");
+            }
+            expected.push_str(path.to_str().unwrap());
+        }
+        expected.push_str(" and ");
+        expected.push_str(last.to_str().unwrap());
+        assert_eq!(row["scope_label"], expected);
         assert!(row.get("words").is_none());
     }
 }
@@ -124,6 +133,10 @@ fn permissions_words_list_budget_omits_all_words_without_changing_rows() {
     .unwrap();
 
     let mut expected = list(&conn, None, &[]).unwrap();
+    assert!(remote_grant_rows::list(&conn, None)
+        .unwrap()
+        .iter()
+        .all(|row| row.label == "Cedar on Studio"));
     let size = serde_json::to_vec(&expected).unwrap().len();
     let rows = expected["grants"].as_array_mut().unwrap();
     assert_eq!(rows.len(), 2);
@@ -223,17 +236,24 @@ mod samples {
         ] {
             rows.push(remote_row_json(remote_grant(mode, label), &[]));
         }
-        for checkouts in [
-            vec![],
-            vec![
-                "/Users/example/garden-spring".into(),
-                "/Users/example/garden-summer".into(),
-            ],
-        ] {
-            rows.push(program_row_json(program_grant(
+        for (programs, checkouts) in [
+            (
                 vec!["/opt/bin/plant".into(), "/opt/bin/water".into()],
-                checkouts,
-            )));
+                vec![],
+            ),
+            (
+                vec![
+                    "/opt/bin/plant".into(),
+                    "/opt/bin/water".into(),
+                    "/opt/bin/prune".into(),
+                ],
+                vec![
+                    "/Users/example/garden-spring".into(),
+                    "/Users/example/garden-summer".into(),
+                ],
+            ),
+        ] {
+            rows.push(program_row_json(program_grant(programs, checkouts)));
         }
         rows
     }

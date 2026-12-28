@@ -116,6 +116,7 @@ fn retry_refusal_message(
         {
             ("; ", "retry on the same platform with fewer vCPUs")
         }
+        ("workspace_setup_failed", _) => ("", ""),
         _ => ("; ", "retry on the same platform"),
     };
     let reason = rendered_refusal_reason(reason, detail);
@@ -174,6 +175,33 @@ pub(super) fn return_paths_unsupported(reason: &str, detail: Option<&str>) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_refusal_workspace_setup_keeps_details_without_retry_advice() {
+        let job_id = "0192a64a-1234-7000-8000-000000000001";
+        let remote: RemoteTask = serde_json::from_value(serde_json::json!({
+            "harness": "test",
+            "session": "test",
+            "job_id": job_id,
+            "stdout_len": 0,
+            "stderr_len": 0,
+            "cancel_requested": false,
+            "retry": {
+                "request_digest": "test",
+                "attempts": 1,
+                "waited_ms": 66_000
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            remote_refusal_message("workspace_setup_failed", Some("packages exceed the limit"), &remote),
+            "runon refused: remote refused: workspace_setup_failed (packages exceed the limit) after retrying for 1m6s; command was not run; remote job 0192a64a-1234-7000-8000-000000000001"
+        );
+        assert_eq!(
+            retry_refusal_message("workspace_setup_failed", None, None, true),
+            "runon refused: remote refused: workspace_setup_failed; command was not run"
+        );
+    }
 
     #[test]
     fn remote_refusal_with_no_detail_keeps_retry_on_the_requested_platform() {

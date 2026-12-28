@@ -37,6 +37,57 @@ pub(super) fn display_text(
     Some(crate::log_redact::redact_command(&text).into_owned())
 }
 
+pub(super) fn notice_display_command(
+    metadata: &PersistedTask,
+    task: Option<&BgTask>,
+) -> Option<String> {
+    // Standalone OpenCode may not tag its tasks. Explicitly identified other
+    // hosts and runner or awaited deliveries never use this title field.
+    if metadata.harness.as_deref().is_some_and(|h| h != "opencode")
+        || metadata
+            .launching_raw_harness
+            .as_deref()
+            .is_some_and(|h| h != "opencode")
+        || metadata
+            .launching_identity
+            .as_ref()
+            .is_some_and(|identity| identity.harness != "opencode")
+        || metadata.runner_notice_policy.is_some()
+        || metadata.suppresses_legacy_completion()
+    {
+        return None;
+    }
+    let secrets = task
+        .map(|task| task.completion_secrets.try_lock())
+        .transpose()
+        .ok()?;
+    let redacted = display_text(
+        metadata,
+        secrets.as_deref().and_then(Option::as_ref),
+        &metadata.command,
+    )?;
+    // Cutting the input before masking could hide the rest of a secret from the redactor.
+    let line = redacted
+        .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+        .next()?;
+    let end = line
+        .char_indices()
+        .nth(60)
+        .map_or(line.len(), |(end, _)| end);
+    let label = &line[..end];
+    (!label.trim().is_empty()).then(|| label.to_owned())
+}
+
+pub(super) fn completion_display_command(
+    metadata: &PersistedTask,
+    task: Option<&BgTask>,
+) -> Option<String> {
+    if !metadata.notify_on_completion || metadata.completion_delivered {
+        return None;
+    }
+    notice_display_command(metadata, task)
+}
+
 impl BgTask {
     pub(super) fn cached_display_text(
         &self,
@@ -131,6 +182,8 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         app_launch_blocked: metadata.app_launch_blocked,
         missed_login: metadata.missed_login.clone(),
         saved_key_write_refused: metadata.saved_key_write_refused,
+        macos_exec_refusal: metadata.macos_exec_refusal,
+        settings_protection_notice: metadata.settings_protection_notice,
         changed_files: None,
         info: BgTaskInfo {
             task_id: metadata.task_id,
@@ -146,6 +199,8 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         finished_at: metadata.finished_at,
         exit_code: metadata.exit_code,
         timeout_cleanup: metadata.timeout_cleanup,
+        timeout_waiting_on_local_approval: metadata.timeout_waiting_on_local_approval,
+        ssh_disconnect_after_question: metadata.ssh_disconnect_after_question,
         exit_marker_unavailable: metadata.exit_marker_unavailable,
         child_pid: metadata.child_pid,
         workdir: metadata.workdir.display().to_string(),

@@ -33,6 +33,49 @@ fn waiting_fixture() -> Fixture {
     f
 }
 
+#[tokio::test(start_paused = true)]
+async fn vault_filed_git_card_is_observed_until_the_vault_answers() {
+    let mut f = waiting_fixture();
+    let waits = aft_net::local_secret::approval_wait::ApprovalWaits::default();
+    f.broker.context.approval_waits = Some(waits.clone());
+    let (result, ()) = tokio::join!(deliver(&f, Program::Git), async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let open = f.vault.open_requests();
+        assert!(waits.has_open_card(now_ms()));
+        f.vault.approve(&open[0], VaultDuration::Once).unwrap();
+    });
+    assert_eq!(result.unwrap(), b"fake-token");
+    assert!(!waits.has_open_card(now_ms()));
+    assert_no_card_of_aft(&f);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ssh_disconnect_observes_vault_filing_not_the_result_of_a_saved_approval() {
+    let mut f = waiting_fixture();
+    let filings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    f.broker.context.approval_waits = Some(
+        aft_net::local_secret::approval_wait::ApprovalWaits::observing_ssh_filings({
+            let filings = filings.clone();
+            move || {
+                filings.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+    );
+    let (result, ()) = tokio::join!(deliver(&f, Program::Ssh), async {
+        tokio::time::sleep(WAITING).await;
+        let open = f.vault.open_requests();
+        assert_eq!(filings.load(Ordering::Relaxed), 1);
+        f.vault.approve(&open[0], VaultDuration::Hour).unwrap();
+    });
+    assert_eq!(result.unwrap(), b"fake-vault-signature");
+    assert_eq!(
+        deliver(&f, Program::Ssh).await.unwrap(),
+        b"fake-vault-signature"
+    );
+    assert_eq!(filings.load(Ordering::Relaxed), 1);
+    assert_no_card_of_aft(&f);
+}
+
 /// Run one operation up to and including the delivery of its material.
 pub(super) async fn deliver(f: &Fixture, program: Program) -> Result<Vec<u8>> {
     match program {

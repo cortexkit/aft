@@ -1,0 +1,114 @@
+{
+  "kind": "consent",
+  "title": "Type the password of the SSH key /home/alice/.ssh/fake_ed25519 to log in to alice@example.test?",
+  "prompt": "The Agent Foundational Toolkit gets the password and unlocks the SSH key with it. Neither the Fonso nor the SSH program ever sees it. After logging in, the Fonso can run any command on example.test as alice.",
+  "facts": [
+    {
+      "label": "Command",
+      "value": "ssh alice@example.test"
+    },
+    {
+      "label": "Folder",
+      "value": "/work/project"
+    }
+  ],
+  "options": [
+    {
+      "id": "send",
+      "label": "Send",
+      "effect": "grant"
+    },
+    {
+      "id": "decline",
+      "label": "Decline",
+      "effect": "decline"
+    }
+  ],
+  "default": "decline",
+  "urgency": "normal",
+  "on_expiry": "deny",
+  "material_damage": false,
+  "late_execution": "notify_only",
+  "target": {
+    "kind": "ssh",
+    "label": "alice@example.test"
+  },
+  "expires_in_ms": 600000,
+  "scope": {
+    "owner": {
+      "kind": "reserved",
+      "module_id": "prefrontal-core"
+    },
+    "kind": "worker",
+    "scope_ref": "fake-agent",
+    "scope_epoch": 7
+  },
+  "inputs": [
+    {
+      "kind": "sealed_text",
+      "id": "passphrase",
+      "label": "Password of the SSH key /home/alice/.ssh/fake_ed25519",
+      "max_bytes": 4096,
+      "hpke": {
+        "suite": "X25519-HKDF-SHA256/HKDF-SHA256/ChaCha20-Poly1305",
+        "public_key": "0_vt24sUrJtHzJMRhKkuA7CAd628uXGRAeAQWvTGSlw"
+      }
+    }
+  ],
+  "words": {
+    "title": {
+      "code": "local_secret_ssh_passphrase_title",
+      "values": {
+        "file": "/home/alice/.ssh/fake_ed25519",
+        "host": "example.test",
+        "user": "alice"
+      }
+    },
+    "prompt": {
+      "code": "local_secret_ssh_passphrase_prompt",
+      "values": {
+        "host": "example.test",
+        "user": "alice"
+      }
+    },
+    "target": {
+      "label": "as_written"
+    },
+    "facts": [
+      {
+        "label": {
+          "code": "local_secret_command"
+        },
+        "value": "as_written"
+      },
+      {
+        "label": {
+          "code": "local_secret_folder"
+        },
+        "value": "as_written"
+      }
+    ],
+    "options": {
+      "send": {
+        "label": {
+          "code": "local_secret_send"
+        }
+      },
+      "decline": {
+        "label": {
+          "code": "local_secret_decline"
+        }
+      }
+    },
+    "inputs": {
+      "passphrase": {
+        "label": {
+          "code": "local_secret_ssh_passphrase",
+          "values": {
+            "file": "/home/alice/.ssh/fake_ed25519"
+          }
+        }
+      }
+    }
+  }
+}

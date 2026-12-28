@@ -1,6 +1,7 @@
 //! Every sentence that names the list a command is missing from, or that there is
 //! no list.
 
+use super::super::api_rules::{api_args, Invocation};
 use super::super::manifest_guard::undeclared_subject;
 use super::super::*;
 
@@ -57,8 +58,39 @@ pub(in crate::gh_shim) fn undeclared_operation(operation: &str) -> String {
 }
 
 /// The same for a bot write from a shell that carries a ticket.
-pub(in crate::gh_shim) fn undeclared_bot_write() -> String {
-    format!("this GitHub command is not in {LIST} (not_governed).")
+pub(in crate::gh_shim) fn undeclared_bot_write(args: &[OsString]) -> String {
+    let mut text = format!("this GitHub command is not in {LIST} (not_governed).");
+    if let Some((repository, number)) = raw_new_comment(args) {
+        text.push_str(&format!(
+            " To comment, use `gh issue comment {number} -R {repository} --body-file FILE`."
+        ));
+    }
+    text
+}
+
+/// The repository and the number of a new comment that is written through
+/// `gh api`, which has its own command in the list.
+fn raw_new_comment(args: &[OsString]) -> Option<(String, u64)> {
+    let request = Invocation::parse(api_args(args)?)?;
+    if request.effective_method() != "POST" {
+        return None;
+    }
+    let path = request.endpoint.trim_start_matches('/');
+    let ["repos", owner, name, "issues", number, "comments"] =
+        path.split('/').collect::<Vec<_>>()[..]
+    else {
+        return None;
+    };
+    // Both go into a command that the reader may copy.
+    let plain = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    (plain(owner) && plain(name))
+        .then(|| Some((format!("{owner}/{name}"), number.parse().ok()?)))
+        .flatten()
 }
 
 /// The refusal of a command that only the person can run, in one shape.

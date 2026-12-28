@@ -77,7 +77,7 @@ fn assert_wire(card: &Value, everyday: bool) {
         )
     } else if card["operation"] == "exec" {
         format!(
-            r#""args_hash":{},"call_key":{},"command":{},{everyday}"kind":"tool_permission","operation":"exec","paths":{},"pattern":{},"reason":"bash command requires permission","tool":"bash""#,
+            r#""args_hash":{},"call_key":{},"command":{},{everyday}"kind":"tool_permission","operation":"exec","paths":{},"pattern":{},"reason":"This command needs your permission.","tool":"bash""#,
             card["args_hash"], card["call_key"], card["command"], card["paths"], card["pattern"],
         )
     } else {

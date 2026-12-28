@@ -1,0 +1,1 @@
+- The CLI and plugins now download compressed programs. Windows x64 setup no longer fails at the download limit (#2348, thanks @NineLEL).

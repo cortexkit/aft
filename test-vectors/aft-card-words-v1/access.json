@@ -1,0 +1,102 @@
+{
+  "macos": {
+    "folder": "/example/orchard",
+    "kind": "macos_permission",
+    "program": "Cedar Sync",
+    "steps": "In System Settings → Privacy & Security → Files and Folders, allow Cedar Sync to access this folder. Then try again.",
+    "words": {
+      "steps": {
+        "code": "permission_macos_steps",
+        "values": {
+          "program": "Cedar Sync"
+        }
+      }
+    }
+  },
+  "read-file": {
+    "args_hash": "example",
+    "call_key": "persisted-key",
+    "kind": "tool_permission",
+    "operation": "read",
+    "paths": [
+      "/example/orchard/apple.txt"
+    ],
+    "pattern": "/example/orchard/apple.txt",
+    "reason": "Covers reading this file only.",
+    "tool": "read",
+    "words": {
+      "reason": {
+        "code": "permission_read_file"
+      }
+    }
+  },
+  "read-tree": {
+    "args_hash": "example",
+    "call_key": "persisted-key",
+    "kind": "tool_permission",
+    "operation": "read",
+    "paths": [
+      "/example/orchard"
+    ],
+    "pattern": "/example/orchard/**",
+    "reason": "Covers reading everything in this folder and the folders in it. Places that are always closed, such as saved logins, stay closed.",
+    "tool": "read",
+    "words": {
+      "reason": {
+        "code": "permission_read_tree"
+      }
+    }
+  },
+  "shell": {
+    "args_hash": "example",
+    "call_key": "persisted-key",
+    "command": "ls",
+    "kind": "tool_permission",
+    "operation": "exec",
+    "paths": [
+      "/example/orchard"
+    ],
+    "pattern": "ls",
+    "reason": "This command needs your permission.",
+    "tool": "bash",
+    "words": {
+      "reason": {
+        "code": "permission_bash"
+      }
+    }
+  },
+  "write-file": {
+    "args_hash": "example",
+    "call_key": "persisted-key",
+    "kind": "tool_permission",
+    "operation": "write",
+    "paths": [
+      "/example/orchard/apple.txt"
+    ],
+    "pattern": "/example/orchard/apple.txt",
+    "reason": "Covers reading and changing this file only.",
+    "tool": "write",
+    "words": {
+      "reason": {
+        "code": "permission_write_file"
+      }
+    }
+  },
+  "write-tree": {
+    "args_hash": "example",
+    "call_key": "persisted-key",
+    "kind": "tool_permission",
+    "operation": "write",
+    "paths": [
+      "/example/orchard"
+    ],
+    "pattern": "/example/orchard/**",
+    "reason": "Covers reading and changing everything in this folder and the folders in it. Places that are always closed, such as saved logins, stay closed.",
+    "tool": "write",
+    "words": {
+      "reason": {
+        "code": "permission_write_tree"
+      }
+    }
+  }
+}

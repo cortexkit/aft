@@ -22,6 +22,8 @@ pub struct PendingNotices {
     pub launch_failure: Option<Arc<dyn NoticeAcknowledgment>>,
     /// Keeps a task's completion notice pending until its watch reply is finalized or dropped.
     pub terminal_watch: Option<Arc<dyn std::fmt::Debug + Send + Sync>>,
+    /// Settings protection was known to be on when the command changed settings.
+    pub settings_protection: bool,
     /// The graph describes another checkout, not the session's watched root.
     pub side_copy_callgraph: bool,
     /// Every searched file was read from disk for this answer, so changes that

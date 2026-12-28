@@ -1276,6 +1276,21 @@ mod tests {
             before_turn_work: Option<Arc<dyn Fn() + Send + Sync>>,
             before_speech_open: Option<Box<dyn FnOnce() + Send>>,
         ) -> Self {
+            Self::with_tick(
+                before_frame,
+                before_turn_work,
+                before_speech_open,
+                TEST_TICK,
+            )
+            .await
+        }
+
+        async fn with_tick(
+            before_frame: Arc<dyn Fn() + Send + Sync>,
+            before_turn_work: Option<Arc<dyn Fn() + Send + Sync>>,
+            before_speech_open: Option<Box<dyn FnOnce() + Send>>,
+            tick: Duration,
+        ) -> Self {
             use super::super::*;
             let storage = tempfile::tempdir().unwrap();
             let path = storage.path().to_path_buf();
@@ -1286,6 +1301,7 @@ mod tests {
             let exit_completed = Arc::new(tokio::sync::Notify::new());
             let log = RecordedLog::default();
             let mut config = test_config(&log, &capture, &path.join("diagnostics"));
+            config.tick = tick;
             config.stderr = stderr.sink();
             let recorded_exits = Arc::clone(&exits);
             let notify_exit = Arc::clone(&exit_completed);
@@ -2186,9 +2202,18 @@ mod tests {
         let dir = PathBuf::from(probe_dir);
         let release = dir.join("release");
         let hook_release = release.clone();
-        let mut fixture = FrameLoopFixture::start(Arc::new(move || {
-            wait_until("promised frame-loop wake release", || hook_release.exists());
-        }))
+        // After a process-wide pause the next punctual tick may restart the
+        // loop. Leave the resumed frame thread a scheduling turn rather than
+        // racing a 10 ms file poll against a 20 ms tick on a loaded host.
+        // The exit threshold is unchanged; production ticks once a second.
+        let mut fixture = FrameLoopFixture::with_tick(
+            Arc::new(move || {
+                wait_until("promised frame-loop wake release", || hook_release.exists());
+            }),
+            None,
+            None,
+            TEST_THRESHOLD / 2,
+        )
         .await;
         fixture.send_ping(42).await;
         wait_until("watchdog observed pending frame-loop work", || {
@@ -2300,7 +2325,7 @@ mod tests {
             assert_eq!(
                 exits,
                 u64::from(case == "wedged"),
-                "resume case {case}: {exits} exits"
+                "resume case {case}: {result}"
             );
             assert!(result["captures"].as_u64().unwrap() > 0);
             if case == "wedged" {

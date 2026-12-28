@@ -422,29 +422,7 @@ fn cortexkit_floor_shim_and_managed_hooks_execute_read_only() {
         .status()
         .unwrap()
         .success());
-    // Linux splits project reads around repository hooks into existing children.
-    // Keep this file present at launch while still testing its sandboxed edit,
-    // git add, and commit through the managed attribution hook.
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::write(f.project.join("tracked"), "before").unwrap();
-        // Keep the original repository hooks outside the worktree so the
-        // existing nested-hook read limitation does not also split Git metadata
-        // into inode-specific grants that git add replaces. The original hooks
-        // directory is still denied; AFT's managed hook remains the dispatcher.
-        let original_hooks = f.home.join("repository-hooks");
-        std::fs::create_dir_all(&original_hooks).unwrap();
-        let output = linux_fixture_git(
-            &f,
-            &[
-                "config",
-                "--local",
-                "core.hooksPath",
-                original_hooks.to_str().unwrap(),
-            ],
-        );
-        assert!(output.status.success(), "{output:?}");
-    }
+    std::fs::write(f.project.join("tracked"), "before").unwrap();
     // Executing a Mach-O image does not by itself prove file-read access on
     // Seatbelt. Check the managed bytes too, before exercising both consumers.
     let response = foreground(&mut f.aft, "governed-child", "cat \"$AFT_GH_SHIMS_DIR/gh\" > /dev/null && gh --status && cat \"$GIT_CONFIG_VALUE_0/prepare-commit-msg\" > /dev/null && git init -q --template= && printf tracked > tracked && git add tracked && git -c user.name='AFT Test' -c user.email=aft@example.invalid commit -qm initial && git log -1 --format=%B");
@@ -495,12 +473,9 @@ fn linux_fixture_git(fixture: &CortexkitFloorFixture, args: &[&str]) -> std::pro
         .unwrap()
 }
 
-/// This is an observation of an existing Linux policy limitation, not an
-/// assertion that git add/commit must fail. It records success or the exact
-/// kernel/tool error so a real-Landlock CI run can establish current behavior.
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_default_hooks_add_then_commit_records_existing_read_limit() {
+fn linux_default_hooks_allow_add_then_commit() {
     skip_if_landlock_absent!();
     let mut f = CortexkitFloorFixture::new();
     let initialized = linux_fixture_git(&f, &["init", "-q", "--template="]);
@@ -520,47 +495,13 @@ fn linux_default_hooks_add_then_commit_records_existing_read_limit() {
         response["success"], true,
         "sandbox did not launch: {response:?}"
     );
-    match response["status"].as_str() {
-        Some("completed") => {
-            let log = linux_fixture_git(&f, &["log", "-1", "--format=%s"]);
-            assert!(log.status.success(), "{log:?}");
-            assert_eq!(
-                String::from_utf8_lossy(&log.stdout).trim(),
-                "default-hooks-read-probe"
-            );
-        }
-        Some("failed") => {
-            assert!(
-                response["exit_code"].as_i64().is_some_and(|code| code != 0),
-                "{response:?}"
-            );
-            assert!(
-                !response["output"].as_str().unwrap().is_empty(),
-                "a failed probe must retain its exact error"
-            );
-        }
-        _ => panic!("probe never reached a terminal Git outcome: {response:?}"),
-    }
-    let record = json!({
-        "probe": "linux_default_hooks_add_then_commit_records_existing_read_limit",
-        "status": response["status"], "exit_code": response["exit_code"], "output": response["output"],
-    });
-    eprintln!("Linux default-hooks Git outcome: {record}");
-    // nextest normally hides output from passing tests. Preserve this deliberate
-    // observation in the CI job summary even when the probe test itself passes.
-    if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
-        use std::io::Write;
-        let mut summary = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .unwrap();
-        writeln!(
-            summary,
-            "\n### Linux default-hooks Git read probe\n```json\n{record}\n```\n"
-        )
-        .unwrap();
-    }
+    assert_eq!(response["status"], "completed", "{response:?}");
+    let log = linux_fixture_git(&f, &["log", "-1", "--format=%s"]);
+    assert!(log.status.success(), "{log:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&log.stdout).trim(),
+        "default-hooks-read-probe"
+    );
 }
 
 #[test]
@@ -1285,7 +1226,7 @@ fn native_read_floor_splits_project_denies_and_skips_home_symlinks() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn linked_worktree_reads_shared_git_metadata_but_not_hooks() {
+fn linked_worktree_reads_shared_git_metadata_and_hooks() {
     skip_if_landlock_absent!();
     let fixture = tempfile::tempdir().unwrap();
     let main = fixture.path().join("main");
@@ -1295,43 +1236,28 @@ fn linked_worktree_reads_shared_git_metadata_but_not_hooks() {
     for directory in [&main, &storage, &home] {
         std::fs::create_dir_all(directory).unwrap();
     }
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&main)
-        .status()
-        .unwrap()
-        .success());
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        crate::test_helpers::apply_hermetic_git_env(&mut command);
+        let output = command.current_dir(&main).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    git(&["init", "-q", "--template="]);
     std::fs::write(main.join("tracked"), "tracked").unwrap();
-    assert!(Command::new("git")
-        .args(["add", "tracked"])
-        .current_dir(&main)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .args([
-            "-c",
-            "user.name=AFT Test",
-            "-c",
-            "user.email=aft@example.invalid",
-            "commit",
-            "-qm",
-            "initial",
-        ])
-        .current_dir(&main)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .args(["worktree", "add", "-q"])
-        .arg(&worktree)
-        .arg("HEAD")
-        .current_dir(&main)
-        .status()
-        .unwrap()
-        .success());
+    git(&["add", "tracked"]);
+    git(&[
+        "-c",
+        "user.name=AFT Test",
+        "-c",
+        "user.email=aft@example.invalid",
+        "commit",
+        "-qm",
+        "initial",
+    ]);
+    git(&["worktree", "add", "-q", worktree.to_str().unwrap(), "HEAD"]);
     let hook = main.join(".git/hooks/pre-commit");
-    std::fs::write(&hook, "shared-hook-secret").unwrap();
+    std::fs::create_dir(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "shared-hook-fixture").unwrap();
 
     let mut aft = AftProcess::spawn_with_env(&[("HOME", OsStr::new(&home))]);
     let configured = configure_native(&mut aft, &worktree, &storage, true);
@@ -1360,9 +1286,13 @@ fn linked_worktree_reads_shared_git_metadata_but_not_hooks() {
         &format!("cat {}", quote(&hook)),
     );
     assert_eq!(
-        hook_read["status"], "failed",
-        "shared hook read succeeded: {hook_read:?}"
+        hook_read["status"], "completed",
+        "shared hook read failed: {hook_read:?}"
     );
+    assert!(hook_read["output"]
+        .as_str()
+        .unwrap()
+        .contains("shared-hook-fixture"));
     assert!(aft.shutdown().success());
 }
 

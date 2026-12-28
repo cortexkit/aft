@@ -311,7 +311,7 @@ fn check_escalation_grant(
         blake3::Hash,
         PathBuf,
         String,
-        Option<Arc<crate::shell_env_provider::PreflightLayout>>,
+        Option<ProviderApprovalSnapshot>,
         Arc<str>,
         bool,
     ),
@@ -338,10 +338,7 @@ fn check_escalation_grant(
     grant.consumed = true;
     grant.escape_card.programs = None;
     grant.escape_card.offer = None;
-    let preflight = grant
-        .provider_snapshot
-        .take()
-        .and_then(|snapshot| snapshot.preflight_layout);
+    let snapshot = grant.provider_snapshot.take();
     if let Some(refusal) = refusal {
         grant.refused = true;
         return Err(refusal);
@@ -350,7 +347,7 @@ fn check_escalation_grant(
         grant.digest,
         grant.session_dir.clone(),
         grant.task_id.clone(),
-        preflight,
+        snapshot,
         grant.pin_prefix.clone(),
         grant.escape_card.retained_image,
     ))
@@ -362,7 +359,7 @@ pub(in crate::sandbox_spawn) fn consume_host_escalation_grant_at(
     attempt: &HostEscalationAttempt,
     now: Instant,
 ) -> Result<PreparedTask, EscalationRefusal> {
-    let (digest, session_dir, task_id, preflight, pin_prefix, retained_image) = {
+    let (digest, session_dir, task_id, snapshot, pin_prefix, retained_image) = {
         let mut store = ctx.escalation_grants().inner_lock();
         let checked = check_escalation_grant(&mut store, principal, attempt, now);
         let unclaimable = store.take_unclaimable_payloads(now);
@@ -390,17 +387,27 @@ pub(in crate::sandbox_spawn) fn consume_host_escalation_grant_at(
         true,
     )
     .and_then(|prepared| {
+        #[cfg(target_os = "linux")]
+        let mut prepared = prepared;
         // A one-time card can wait minutes for a decision. Create its image only
         // after approval and payload verification, not while the card is pending.
         if !retained_image {
             crate::pinned_executable::with_task_image(&prepared.0.paths.io_dir, || ())
                 .map_err(|error| format!("failed to retain task startup image: {error}"))?;
         }
-        *prepared
-            .0
-            .provider_preflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = preflight;
+        if let Some(mut snapshot) = snapshot {
+            *prepared
+                .0
+                .provider_preflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = snapshot.preflight_layout.take();
+            #[cfg(target_os = "linux")]
+            snapshot.apply_run_once_session(
+                &mut Arc::get_mut(&mut prepared.0)
+                    .expect("freshly verified payload")
+                    .environment,
+            );
+        }
         Ok(prepared)
     })
     .map_err(|_| EscalationRefusal::DigestMismatch)

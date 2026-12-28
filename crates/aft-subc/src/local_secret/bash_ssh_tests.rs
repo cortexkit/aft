@@ -449,6 +449,16 @@ impl Wiring {
         env: &[(&str, &Path)],
         rest: &str,
     ) -> (String, PathBuf) {
+        self.start_then_with_timeout(name, env, rest, 30_000)
+    }
+
+    pub(super) fn start_then_with_timeout(
+        &self,
+        name: &str,
+        env: &[(&str, &Path)],
+        rest: &str,
+        timeout_ms: u64,
+    ) -> (String, PathBuf) {
         let result = self.root.path().join(name);
         std::fs::write(
             result.with_extension("host"),
@@ -464,7 +474,7 @@ impl Wiring {
             image.path().display().to_string().replace('\'', "'\\''")
         );
         let mut request = spawn_test_request("ssh-wiring", &command, true);
-        request.params["params"]["timeout"] = json!(30000);
+        request.params["params"]["timeout"] = json!(timeout_ms);
         request.params["params"]["env"] = json!({"AFT_SSH_WIRING_RESULT":result});
         for (name, value) in env {
             request.params["params"]["env"][*name] = json!(value);

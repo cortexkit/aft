@@ -618,6 +618,9 @@ impl BgTaskRegistry {
                 None => Err(RegistryError::TaskNotFound(task_id.into())),
             };
         };
+        // Revoking the helpers can end their waits before the kill is reported.
+        let timeout_waiting_on_local_approval =
+            terminal_status == BgTaskStatus::TimedOut && self.has_open_local_secret_card(task_id);
         task.revoke_local_secret_listeners();
         self.stop_secret_proxy(task_id);
         let pending_resource_reason = task
@@ -841,7 +844,7 @@ impl BgTaskRegistry {
                     }
 
                     state.pending_terminal_override = None;
-                    task.mark_terminal_now();
+                    task.mark_terminal_now(&mut state.metadata);
                     match &mut state.runtime {
                         // Exit marker already present: the child finished on its
                         // own before this kill observed it. Reap it rather than
@@ -878,6 +881,9 @@ impl BgTaskRegistry {
                 let mut killing = state.metadata.clone();
                 if !was_already_killing {
                     killing.status = BgTaskStatus::Killing;
+                    killing.timeout_waiting_on_local_approval = terminal_status
+                        == BgTaskStatus::TimedOut
+                        && timeout_waiting_on_local_approval;
                 }
                 // Both plans below signal the task's whole process group, so
                 // any member found afterwards survived the kill.
@@ -1248,7 +1254,7 @@ impl BgTaskRegistry {
                     }
 
                     state.pending_terminal_override = None;
-                    task.mark_terminal_now();
+                    task.mark_terminal_now(&mut state.metadata);
                     saves.record(
                         &task,
                         self.persist_task_locked(&task, &state.metadata, &mut db),

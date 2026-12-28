@@ -3,6 +3,9 @@ use super::*;
 
 #[path = "list_launch_tests.rs"]
 mod list_launch_tests;
+#[cfg(target_os = "linux")]
+#[path = "run_once_session_tests.rs"]
+mod run_once_session_tests;
 
 #[test]
 fn sandbox_escape_grant_outlives_the_ordinary_host_prompt_window() {

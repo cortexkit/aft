@@ -1387,6 +1387,14 @@ fn run_tool_call_with_origin(
     }
 
     drop(write_scope);
+    if aft_base::settings_notes::finish_tool() {
+        if !result.text.is_empty() && !result.text.ends_with('\n') {
+            result.text.push('\n');
+        }
+        result
+            .text
+            .push_str(aft_base::settings_notes::PROTECTION_NOTICE);
+    }
     ToolCallOutcome::Unary(result)
 }
 

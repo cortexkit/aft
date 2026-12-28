@@ -380,44 +380,51 @@ fn unique(name: &str) -> String {
     )
 }
 
-/// Yield `key` until it is accepted. A call answers `not_waiting` until it
-/// reaches its wait (the command can print before the spawn job reports
-/// back), which a runner would simply wait out.
-async fn yield_until_accepted(
+/// A message or notice that arrives during startup still takes effect after a
+/// not_waiting reply. Retrying races the handoff: the next request can rightly
+/// find no open call. The caller must check the original call's final frame.
+async fn request_handoff(
     stream: &mut tokio::net::TcpStream,
     inbox: &mut Inbox,
     channel: u16,
-    first_corr: u64,
-    key: &str,
-) -> (u64, Instant) {
-    yield_reason_until_accepted(stream, inbox, channel, first_corr, key, PERSON_MESSAGE).await
-}
-
-async fn yield_reason_until_accepted(
-    stream: &mut tokio::net::TcpStream,
-    inbox: &mut Inbox,
-    channel: u16,
-    first_corr: u64,
-    key: &str,
-    reason: &str,
-) -> (u64, Instant) {
-    let body = serde_json::to_vec(&yield_body(key, reason)).unwrap();
-    yield_request_until_accepted(stream, inbox, channel, first_corr, key, &body).await
-}
-
-async fn yield_request_until_accepted(
-    stream: &mut tokio::net::TcpStream,
-    inbox: &mut Inbox,
-    channel: u16,
-    first_corr: u64,
-    key: &str,
+    corr: u64,
     request: &[u8],
+) -> Instant {
+    let sent = Instant::now();
+    request_bytes(stream, channel, corr, request).await;
+    let reply = answer(
+        &inbox
+            .reply(
+                stream,
+                channel,
+                corr,
+                Duration::from_secs(5),
+                "yield answer",
+            )
+            .await,
+    );
+    assert!(
+        reply == json!({"answer": "accepted"})
+            || reply == json!({"answer": "not_yieldable", "reason": "not_waiting"}),
+        "unexpected handoff answer: {reply}"
+    );
+    sent
+}
+
+/// A runner restart, unlike a message, must retry until the call can be held.
+async fn yield_restart_until_accepted(
+    stream: &mut tokio::net::TcpStream,
+    inbox: &mut Inbox,
+    channel: u16,
+    first_corr: u64,
+    key: &str,
 ) -> (u64, Instant) {
+    let request = serde_json::to_vec(&yield_body(key, "runner_restart")).unwrap();
     let until = Instant::now() + Duration::from_secs(15);
     let mut corr = first_corr;
     loop {
         let sent = Instant::now();
-        request_bytes(stream, channel, corr, request).await;
+        request_bytes(stream, channel, corr, &request).await;
         let reply = answer(
             &inbox
                 .reply(
@@ -547,8 +554,7 @@ fn assert_foreground_bash_handoff(test_name: &'static str, request: Vec<u8>) {
             .await;
             let pid = read_pid(&pid_path).await;
 
-            let (_, yielded_at) =
-                yield_request_until_accepted(stream, &mut inbox, 1, 200, key, &request).await;
+            let yielded_at = request_handoff(stream, &mut inbox, 1, 200, &request).await;
             let reply = inbox
                 .reply(
                     stream,
@@ -669,12 +675,18 @@ fn assert_bash_watch_handoff(test_name: &'static str, reason: &'static str) {
             )
             .await;
             let pid = read_pid(&pid_path).await;
-            yield_until_accepted(stream, &mut inbox, 1, 200, &bash_key).await;
-            let task = handed_back_task(&result_text(
+            let request = serde_json::to_vec(&yield_body(&bash_key, PERSON_MESSAGE)).unwrap();
+            request_handoff(stream, &mut inbox, 1, 200, &request).await;
+            let text = result_text(
                 &inbox
                     .reply(stream, 1, 100, Duration::from_secs(5), "handed-back bash")
                     .await,
-            ));
+            );
+            assert!(
+                text.contains("Detached because a user message arrived."),
+                "{text}"
+            );
+            let task = handed_back_task(&text);
 
             let watch_key = unique("yield-watch");
             let watch_sent = Instant::now();
@@ -688,8 +700,8 @@ fn assert_bash_watch_handoff(test_name: &'static str, reason: &'static str) {
             )
             .await;
             tokio::time::sleep(Duration::from_millis(300)).await;
-            let (_, yielded_at) =
-                yield_reason_until_accepted(stream, &mut inbox, 1, 500, &watch_key, reason).await;
+            let request = serde_json::to_vec(&yield_body(&watch_key, reason)).unwrap();
+            let yielded_at = request_handoff(stream, &mut inbox, 1, 500, &request).await;
             let reply = inbox
                 .reply(stream, 1, 400, Duration::from_secs(5), "handed-back watch")
                 .await;
@@ -1060,15 +1072,8 @@ fn runner_restart_holds_worker_bash_and_watch_until_their_real_results() {
             request(stream, 1, 100, json!({"name":"bash", "preset":"worker", "call_key":bash_key,
                 "arguments":{"description":"Exercise the shell handoff path","command":held_command(&pid_path, &release), "wait":true, "timeout":60000}})).await;
             let pid = read_pid(&pid_path).await;
-            let (_, sent) = yield_reason_until_accepted(
-                stream,
-                &mut inbox,
-                1,
-                200,
-                &bash_key,
-                "runner_restart",
-            )
-            .await;
+            let (_, sent) =
+                yield_restart_until_accepted(stream, &mut inbox, 1, 200, &bash_key).await;
             let held = answer(
                 &inbox
                     .reply(stream, 1, 100, Duration::from_secs(5), "worker held bash")
@@ -1091,15 +1096,8 @@ fn runner_restart_holds_worker_bash_and_watch_until_their_real_results() {
                 "arguments":{"taskId":task, "timeoutMs":60000}}),
             )
             .await;
-            let (_, sent) = yield_reason_until_accepted(
-                stream,
-                &mut inbox,
-                1,
-                500,
-                &watch_key,
-                "runner_restart",
-            )
-            .await;
+            let (_, sent) =
+                yield_restart_until_accepted(stream, &mut inbox, 1, 500, &watch_key).await;
             let watch_held = answer(
                 &inbox
                     .reply(stream, 1, 400, Duration::from_secs(5), "worker held watch")

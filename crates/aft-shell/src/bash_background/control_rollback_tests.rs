@@ -123,6 +123,60 @@ fn until<T>(mut ready: impl FnMut() -> Option<T>) -> T {
 }
 
 #[test]
+fn settings_protection_notice_uses_the_settings_left_after_project_control_rollback() {
+    use aft_base::settings_notes::{expect_command, Note, Recording, Reporter};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Notes(AtomicUsize);
+
+    impl Reporter for Notes {
+        fn report(&self, _: Note) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn protection_on(&self) -> bool {
+            true
+        }
+    }
+
+    let f = Fixture::new();
+    let folder = f.project.join(".cortexkit");
+    fs::create_dir(&folder).unwrap();
+    let restored = folder.join("aft.jsonc");
+    let surviving = folder.join("sample.jsonc");
+    fs::write(&restored, "original").unwrap();
+    let notes = Arc::new(Notes::default());
+    let _recording = Recording::start(notes.clone(), f.project.join("personal"));
+
+    expect_command(&[], &[], std::slice::from_ref(&restored), None);
+    let id = f.start(
+        "printf changed > .cortexkit/aft.jsonc",
+        SandboxMode::Standard,
+        false,
+        Duration::from_secs(10),
+    );
+    let done = f.wait(&id);
+    assert_eq!(fs::read_to_string(&restored).unwrap(), "original");
+    assert!(!done.settings_protection_notice);
+    assert_eq!(notes.0.load(Ordering::Relaxed), 0);
+
+    expect_command(&[], &[], &[restored.clone(), surviving.clone()], None);
+    let id = f.start(
+        "printf changed > .cortexkit/aft.jsonc; printf keep > .cortexkit/sample.jsonc",
+        SandboxMode::Standard,
+        false,
+        Duration::from_secs(10),
+    );
+    let done = f.wait(&id);
+    assert_eq!(fs::read_to_string(restored).unwrap(), "original");
+    assert_eq!(fs::read_to_string(surviving).unwrap(), "keep");
+    assert!(done.settings_protection_notice);
+    assert_eq!(notes.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn project_control_rollback_foreground_restores_creates_deletes_and_nested_files() {
     let f = Fixture::new();
     fs::create_dir(f.project.join(".vscode")).unwrap();

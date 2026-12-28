@@ -125,7 +125,7 @@ pub(super) fn encode_card(
     } else {
         vec![
             ("once", words::ONCE.fixed(), "grant"),
-            ("hour", words::HOUR.count(1), "grant"),
+            ("hour", words::HOUR.fixed(), "grant"),
             ("session", words::SESSION.fixed(), "grant"),
         ]
     };

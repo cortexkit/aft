@@ -29,6 +29,7 @@ impl BgTaskRegistry {
         let mut db = DeferredDbWrites::new(self, task);
         if let Ok(mut state) = task.lock_state() {
             state.metadata.control_rollback = None;
+            task.finish_settings_watch(&mut state.metadata);
             append_rollback_note(&mut state.metadata, note);
             if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
                 crate::slog_warn!(

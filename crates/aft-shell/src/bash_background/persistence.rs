@@ -478,6 +478,11 @@ pub struct PersistedTask {
     /// The command with a saved key failed and reported a refused write.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub saved_key_write_refused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_exec_refusal: Option<super::sandbox_refusal::MacosExecRefusal>,
+    /// Settings files changed while the service was known to protect them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settings_protection_notice: bool,
     /// AFT's lines about saved keys that the command's requests named and didn't
     /// get. The proxy that counted them stops with the command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -641,6 +646,12 @@ pub struct PersistedTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_temp_delete_at: Option<u64>,
     pub status_reason: Option<String>,
+    /// A local-secret card was still open when the command's timeout fired.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) timeout_waiting_on_local_approval: bool,
+    /// Captured stderr showed an SSH disconnect after a local sign-in question.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) ssh_disconnect_after_question: bool,
     /// What a local stop could verify about the command's processes, distinct
     /// from the command's exit status. Saved records already use this name, from
     /// when only time limits checked.
@@ -845,6 +856,8 @@ impl PersistedTask {
             live_descendants_unavailable: None,
             group_kill_sent: false,
             timeout_cleanup: None,
+            timeout_waiting_on_local_approval: false,
+            ssh_disconnect_after_question: false,
             group_member_identities: Vec::new(),
             group_member_identities_truncated: false,
             completion_delivered: !notify_on_completion,
@@ -869,6 +882,8 @@ impl PersistedTask {
             missed_login: None,
             sandbox_confines_saved_keys: false,
             saved_key_write_refused: false,
+            macos_exec_refusal: None,
+            settings_protection_notice: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
             sandbox_temp_dir: None,
@@ -952,6 +967,8 @@ impl PersistedTask {
     ) {
         let finished_at = unix_millis();
         self.status = status;
+        self.timeout_waiting_on_local_approval &= self.status == BgTaskStatus::TimedOut;
+        self.ssh_disconnect_after_question &= self.status == BgTaskStatus::Failed;
         self.exit_code = exit_code;
         self.finished_at = Some(finished_at);
         self.duration_ms = Some(finished_at.saturating_sub(self.started_at));
@@ -1069,6 +1086,8 @@ impl From<BashTaskRow> for PersistedTask {
             live_descendants_unavailable: None,
             group_kill_sent: false,
             timeout_cleanup: None,
+            timeout_waiting_on_local_approval: false,
+            ssh_disconnect_after_question: false,
             group_member_identities: Vec::new(),
             group_member_identities_truncated: false,
             completion_delivered: row.completion_delivered,
@@ -1093,6 +1112,8 @@ impl From<BashTaskRow> for PersistedTask {
             missed_login: None,
             sandbox_confines_saved_keys: false,
             saved_key_write_refused: false,
+            macos_exec_refusal: None,
+            settings_protection_notice: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
             sandbox_temp_dir: None,
@@ -3561,6 +3582,28 @@ pub(crate) fn metadata_open_attempts_for_test() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timeout_waiting_on_local_approval_is_optional_in_saved_records() {
+        let storage = tempfile::tempdir().unwrap();
+        let (resolved, mut task) = counted_task(storage.path());
+        task.mark_terminal(BgTaskStatus::TimedOut, Some(124), Some("timeout".into()));
+        let old = serde_json::to_value(&task).unwrap();
+        assert!(old.get("timeout_waiting_on_local_approval").is_none());
+        let old = decode_persisted_task(&old.to_string()).unwrap();
+        assert!(!old.timeout_waiting_on_local_approval);
+
+        task.timeout_waiting_on_local_approval = true;
+        let row = task.to_bash_task_row("runner", &resolved.paths).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&row.metadata).unwrap()
+                ["timeout_waiting_on_local_approval"],
+            true
+        );
+        let saved = PersistedTask::from(row);
+        assert!(saved.timeout_waiting_on_local_approval);
+        assert_eq!(saved.status_reason.as_deref(), Some("timeout"));
+    }
+
     #[test]
     fn native_birth_fields_round_trip_in_task_json_and_sqlite_metadata() {
         let storage = tempfile::tempdir().unwrap();

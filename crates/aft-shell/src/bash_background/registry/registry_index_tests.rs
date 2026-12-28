@@ -52,6 +52,7 @@ fn bash_memory_estimate_is_zero_when_empty_and_nonzero_for_completion_cache() {
             status: BgTaskStatus::Completed,
             exit_code: Some(0),
             command: "printf memory".to_string(),
+            display_command: None,
             output_preview: "resident completion output".to_string(),
             bash_output_list_envelope: None,
             output_truncated: false,

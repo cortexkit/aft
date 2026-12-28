@@ -472,7 +472,7 @@ mod tests {
         assert!(texts(ProgramMemory::Protected).is_empty());
         assert_eq!(texts(ProgramMemory::Open), [
             "Fonsos can't use saved keys on this computer, because Linux lets programs read each other's memory here.",
-            "Run this: `echo 'kernel.yama.ptrace_scope = 1' | sudo tee /etc/sysctl.d/60-cortexkit.conf && sudo sysctl -p /etc/sysctl.d/60-cortexkit.conf`",
+            "Run this: `ck setup operator-prompt`",
         ]);
         assert_eq!(texts(ProgramMemory::NoProtection), [
             "Fonsos can't use saved keys on this computer, because this Linux system can't keep programs from reading each other's memory.",

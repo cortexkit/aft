@@ -596,6 +596,21 @@ fn bash_background_completion_redacts_credentials_not_status_or_artifacts() {
 }
 
 #[test]
+fn bash_background_completion_masks_cloudflare_names_in_python_errors() {
+    for prefix in ["cfat_", "cfut_", "cfk_", "cfoat_"] {
+        let token = format!("{prefix}{}", "X".repeat(48));
+        let error = format!("NameError: name '{token}' is not defined\n");
+        for compressed in [false, true] {
+            let preview = fixture_preview(&error, compressed, false);
+            assert!(preview.contains("NameError"));
+            assert!(preview.contains(SECRET_PLACEHOLDER));
+            assert!(!preview.contains(prefix));
+            assert!(!preview.contains("XXXX"));
+        }
+    }
+}
+
+#[test]
 fn bash_background_completion_masks_all_common_formats() {
     for secret in [
         "-----BEGIN PRIVATE KEY-----\nprivate body\n-----END PRIVATE KEY-----",

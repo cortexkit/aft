@@ -56,6 +56,12 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
         "sandbox.escape",
         "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need it, except for programs that you always allow in this project.",
     ),
+    ("secrets", "Choose how a Fonso's commands use your sign-ins."),
+    ("secrets.local", "Cards for sudo, SSH and Git sign-ins."),
+    (
+        "secrets.local.enabled",
+        "When a command needs your password for sudo, your SSH key or your Git login, a card asks you. The command uses it, and the Fonso never sees it. On Windows there is no card for sudo. If the sandbox is off, a command can also use your SSH keys without a card.",
+    ),
     (
         "approvals.card_check",
         "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.",
@@ -110,7 +116,7 @@ pub(super) fn pointer(path: &str) -> String {
 /// section; the others are their own sections or sit under "General".
 pub(super) const ORDER: &[(&[&str], Option<&str>)] = &[
     (&["file_access"], None),
-    (&["sandbox"], None),
+    (&["sandbox", "secrets"], None),
     (&["bash"], None),
     (
         &[

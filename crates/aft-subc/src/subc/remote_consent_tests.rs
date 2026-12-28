@@ -421,7 +421,10 @@ async fn allow_once_is_fifo_then_always_allow_lists_filters_upgrades_and_revokes
         f.root.as_path().display().to_string()
     );
     assert_eq!(rows[0]["scope"], "read");
-    assert_eq!(rows[0]["scope_label"], "remote-agent on Computer A");
+    assert_eq!(
+        rows[0]["scope_label"],
+        "remote-agent on Computer A, read only"
+    );
     assert!(f.list(Some("different-agent")).is_empty());
 
     let edit = f.request(f.call("edit", Mode::ReadWrite)).await;

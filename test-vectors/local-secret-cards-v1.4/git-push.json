@@ -1,0 +1,131 @@
+{
+  "kind": "consent",
+  "title": "Allow uploading changes with Git?",
+  "prompt": "Let Git upload changes to example.test/org/repo with your saved sign-in?",
+  "facts": [
+    {
+      "label": "How it works",
+      "value": "Git itself never sees your sign-in. The Agent Foundational Toolkit adds it only to requests to example.test."
+    },
+    {
+      "label": "Command",
+      "value": "git-remote-https origin https://example.test/org/repo.git"
+    },
+    {
+      "label": "Folder",
+      "value": "/work/project"
+    },
+    {
+      "label": "The Fonso says",
+      "value": "push the fake repository"
+    }
+  ],
+  "options": [
+    {
+      "id": "once",
+      "label": "Allow once",
+      "effect": "grant"
+    },
+    {
+      "id": "hour",
+      "label": "Allow for an hour",
+      "effect": "grant"
+    },
+    {
+      "id": "session",
+      "label": "Allow until this chat ends",
+      "effect": "grant"
+    },
+    {
+      "id": "decline",
+      "label": "Decline",
+      "effect": "decline"
+    }
+  ],
+  "default": "decline",
+  "urgency": "normal",
+  "on_expiry": "deny",
+  "material_damage": false,
+  "late_execution": "notify_only",
+  "target": {
+    "kind": "git",
+    "label": "example.test/org/repo"
+  },
+  "expires_in_ms": 600000,
+  "scope": {
+    "owner": {
+      "kind": "reserved",
+      "module_id": "prefrontal-core"
+    },
+    "kind": "worker",
+    "scope_ref": "fake-agent",
+    "scope_epoch": 7
+  },
+  "words": {
+    "title": {
+      "code": "local_secret_git_push_title"
+    },
+    "prompt": {
+      "code": "local_secret_git_push_prompt",
+      "values": {
+        "repository": "example.test/org/repo"
+      }
+    },
+    "target": {
+      "label": "as_written"
+    },
+    "facts": [
+      {
+        "label": {
+          "code": "local_secret_git_how"
+        },
+        "value": {
+          "code": "local_secret_git_token",
+          "values": {
+            "host": "example.test"
+          }
+        }
+      },
+      {
+        "label": {
+          "code": "local_secret_command"
+        },
+        "value": "as_written"
+      },
+      {
+        "label": {
+          "code": "local_secret_folder"
+        },
+        "value": "as_written"
+      },
+      {
+        "label": {
+          "code": "local_secret_purpose"
+        },
+        "value": "as_written"
+      }
+    ],
+    "options": {
+      "once": {
+        "label": {
+          "code": "local_secret_allow_once"
+        }
+      },
+      "hour": {
+        "label": {
+          "code": "local_secret_allow_hour"
+        }
+      },
+      "session": {
+        "label": {
+          "code": "local_secret_allow_session"
+        }
+      },
+      "decline": {
+        "label": {
+          "code": "local_secret_decline"
+        }
+      }
+    }
+  }
+}

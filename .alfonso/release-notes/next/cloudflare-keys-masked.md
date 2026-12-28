@@ -1,0 +1,1 @@
+- Cloudflare API tokens and keys with the new prefixes (`cfat_`, `cfut_`, `cfk_`, `cfoat_`) are masked in the log, in `aft doctor` reports and in the preview of a finished background command, like other known keys.

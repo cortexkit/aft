@@ -11,10 +11,10 @@ permission_row_read_file = read the file { $file }
 permission_row_read_tree = read files in { $folder }
 
 # Line below the path of a remote read-only folder grant on the Permissions page; names the Fonso and its computer.
-permission_row_remote_read = { $agent } on { $computer }
+permission_row_remote_read = { $agent } on { $computer }, read only
 
 # Line below the path of a remote read-and-write folder grant on the Permissions page; names the Fonso and its computer.
-permission_row_remote_write = { $agent } on { $computer }
+permission_row_remote_write = { $agent } on { $computer }, read and change
 
 # Line below the path of a read-and-write file grant on the Permissions page.
 permission_row_write_file = read and change the file { $file }

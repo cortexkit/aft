@@ -8,6 +8,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -16,9 +17,11 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, sep } from "node:path";
 import { PassThrough, Writable } from "node:stream";
+import { gzipSync } from "node:zlib";
+import { PLATFORM_ASSET_MAP } from "@cortexkit/aft-bridge";
 import { linkCachedExecutable } from "../../../aft-bridge/src/__tests__/test-utils/cached-executable.js";
 
 import { OpenCodeAdapter } from "../adapters/opencode.js";
@@ -55,6 +58,12 @@ const originalLog = console.log;
 const originalError = console.error;
 const lockedDirs: string[] = [];
 let sandbox = "";
+
+// Some runners put their temporary directory under the user's home.
+function shown(path: string): string {
+  const home = homedir();
+  return path.startsWith(home + sep) ? `~${path.slice(home.length)}` : path;
+}
 
 beforeEach(() => {
   sandbox = mkdtempSync(join(tmpdir(), "aft-cli-drill-"));
@@ -246,8 +255,10 @@ describe("B1: a config file the user cannot write", () => {
     const text = output.join("");
     expect(thrown).toBeNull();
     expect(code).toBe(1);
-    expect(text).toContain(`Cannot write ${join(root, "opencode.json")}: permission denied.`);
-    expect(text).toContain(`Fix: chmod u+w ${root}`);
+    expect(text).toContain(
+      `Cannot write ${shown(join(root, "opencode.json"))}: permission denied.`,
+    );
+    expect(text).toContain(`Fix: chmod u+w ${shown(root)}`);
     expect(text).not.toContain("    at ");
     // The feature choices do not need opencode.json, so they are still made.
     expect(seen).toEqual(["wizard"]);
@@ -307,9 +318,8 @@ describe("B2: setup on a machine with no binary", () => {
     );
     expect(answers.selections.aft_outline).toBe(true);
     // The save line names the file the binary reported writing.
-    expect(text).toContain(
-      `Saved feature choices to ${join(process.env.XDG_CONFIG_HOME as string, "cortexkit", "aft.jsonc")}.`,
-    );
+    const settings = join(process.env.XDG_CONFIG_HOME as string, "cortexkit", "aft.jsonc");
+    expect(text).toContain(`Saved feature choices to ${shown(settings)}.`);
     // The restart note comes after the choices are saved, not before.
     expect(text.indexOf("Next steps")).toBeGreaterThan(text.indexOf("Saved feature choices"));
   });
@@ -446,13 +456,17 @@ async function doctorFixOutput(): Promise<string> {
   return output.join("");
 }
 
-function stubFetch(respond: (url: string, binaryUrl: string | null) => Response): void {
-  let binaryUrl: string | null = null;
+function stubFetch(respond: (url: string) => Response): void {
   globalThis.fetch = (async (input: string | URL | Request) => {
-    const url = String(input instanceof Request ? input.url : input);
-    if (!url.endsWith("checksums.sha256")) binaryUrl = url;
-    return respond(url, binaryUrl);
+    return respond(String(input instanceof Request ? input.url : input));
   }) as typeof fetch;
+}
+
+function downloadManifest(rawHash: string, gzipHash: string): string {
+  const platform = `${process.platform}-${process.arch}`;
+  const names = [PLATFORM_ASSET_MAP[platform]];
+  if (process.platform === "win32") names.push(`aft-mxc-launch-${platform}.exe`);
+  return names.map((name) => `${rawHash}  ${name}\n${gzipHash}  ${name}.gz\n`).join("");
 }
 
 function downloadFailureLine(text: string): string {
@@ -466,7 +480,7 @@ describe("B3: doctor --fix names the real download failure", () => {
     stubFetch(() => new Response("unreachable", { status: 500 }));
     const line = downloadFailureLine(await doctorFixOutput());
     expect(line).toContain("permission denied");
-    expect(line).toContain(`Fix: chmod u+w ${process.env.AFT_CACHE_DIR}`);
+    expect(line).toContain(`Fix: chmod u+w ${shown(process.env.AFT_CACHE_DIR as string)}`);
     expect(line).not.toContain("no matching release asset");
   });
 
@@ -480,17 +494,23 @@ describe("B3: doctor --fix names the real download failure", () => {
   });
 
   test("missing asset: a 404 says the release has no binary for this platform", async () => {
-    stubFetch(() => new Response("Not Found", { status: 404, statusText: "Not Found" }));
+    stubFetch((url) =>
+      url.endsWith("checksums.sha256")
+        ? new Response(downloadManifest("0".repeat(64), "1".repeat(64)))
+        : new Response("Not Found", { status: 404, statusText: "Not Found" }),
+    );
     const line = downloadFailureLine(await doctorFixOutput());
     expect(line).toContain("has no binary for");
     expect(line).toContain("HTTP 404");
   });
 
   test("checksum: a mismatched download is reported as a checksum failure", async () => {
-    stubFetch((url, binaryUrl) =>
+    const gzip = gzipSync("not really a binary");
+    const gzipHash = createHash("sha256").update(gzip).digest("hex");
+    stubFetch((url) =>
       url.endsWith("checksums.sha256")
-        ? new Response(`${"0".repeat(64)}  ${(binaryUrl ?? "").split("/").at(-1)}\n`)
-        : new Response("not really a binary"),
+        ? new Response(downloadManifest("0".repeat(64), gzipHash))
+        : new Response(gzip),
     );
     const line = downloadFailureLine(await doctorFixOutput());
     expect(line).toContain("failed checksum verification");

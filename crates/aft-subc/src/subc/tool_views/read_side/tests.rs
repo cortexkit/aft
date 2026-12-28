@@ -68,6 +68,11 @@ fn bash_status_minor_bump_keeps_the_old_row_view_and_publishes_the_new_pin() {
         next_properties.remove("extend_timeout").unwrap()["type"],
         "integer"
     );
+    assert!(
+        next["template_revision"].as_u64().unwrap()
+            > previous["template_revision"].as_u64().unwrap()
+    );
+    next["template_revision"] = previous["template_revision"].clone();
     assert_eq!(*previous, next);
 }
 

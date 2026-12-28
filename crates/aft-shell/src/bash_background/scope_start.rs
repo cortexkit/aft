@@ -21,7 +21,7 @@ use std::{
 };
 
 /// The variables that tell a client where the user's systemd manager listens.
-pub(super) const SESSION_KEYS: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+pub(crate) const SESSION_KEYS: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
 /// `systemd-run` sets this variable for the command it starts, whatever its own
 /// environment holds, so an isolated environment always has to be restored.

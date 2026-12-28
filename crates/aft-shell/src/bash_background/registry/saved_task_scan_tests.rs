@@ -736,7 +736,8 @@ fn saved_task_scan_saves_an_ended_task_only_if_its_record_ended() {
         registry
             .insert_rehydrated_task(running, paths, true)
             .unwrap();
-        registry.task(&task_id(number)).unwrap().mark_terminal_now();
+        let task = registry.task(&task_id(number)).unwrap();
+        task.mark_terminal_now(&mut task.lock_state().unwrap().metadata);
     }
     let ended = record("session", 1, Some(&wanted), BgTaskStatus::Completed);
     let paths = registry.task(&task_id(1)).unwrap().paths.clone();

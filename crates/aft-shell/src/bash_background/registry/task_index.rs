@@ -118,10 +118,18 @@ impl BgTask {
         )
     }
     pub(super) fn snapshot(&self, preview_bytes: usize) -> BgTaskSnapshot {
+        self.snapshot_with_display(preview_bytes, true)
+    }
+
+    pub(super) fn snapshot_with_display(
+        &self,
+        preview_bytes: usize,
+        include_display_text: bool,
+    ) -> BgTaskSnapshot {
         let state = self
             .lock_state()
             .unwrap_or_else(|poison| poison.into_inner());
-        self.snapshot_locked(&state, preview_bytes)
+        self.snapshot_locked_with_display(&state, preview_bytes, include_display_text)
     }
 
     pub(super) fn publish_runon_launch_state(&self, state: &BgTaskState) {
@@ -160,6 +168,15 @@ impl BgTask {
         state: &BgTaskState,
         preview_bytes: usize,
     ) -> BgTaskSnapshot {
+        self.snapshot_locked_with_display(state, preview_bytes, true)
+    }
+
+    fn snapshot_locked_with_display(
+        &self,
+        state: &BgTaskState,
+        preview_bytes: usize,
+        include_display_text: bool,
+    ) -> BgTaskSnapshot {
         let metadata = &state.metadata;
         let duration_ms = metadata.duration_ms.or_else(|| {
             metadata
@@ -168,13 +185,19 @@ impl BgTask {
                 .then(|| self.elapsed_for_metadata(metadata).as_millis() as u64)
         });
         let (output_preview, output_truncated) = self.poll_output_preview(state, preview_bytes);
-        let (display_command, description) = self.cached_display_text(state);
+        let (display_command, description) = if include_display_text {
+            self.cached_display_text(state)
+        } else {
+            (None, None)
+        };
         BgTaskSnapshot {
             execution_mode: metadata.execution_mode.clone(),
             sudo_refusal: metadata.sudo_refusal.clone(),
             app_launch_blocked: metadata.app_launch_blocked,
             missed_login: metadata.missed_login.clone(),
             saved_key_write_refused: metadata.saved_key_write_refused,
+            macos_exec_refusal: metadata.macos_exec_refusal,
+            settings_protection_notice: metadata.settings_protection_notice,
             changed_files: None,
             info: BgTaskInfo {
                 task_id: self.task_id.clone(),
@@ -198,6 +221,8 @@ impl BgTask {
             finished_at: metadata.finished_at,
             exit_code: metadata.exit_code,
             timeout_cleanup: metadata.timeout_cleanup,
+            timeout_waiting_on_local_approval: metadata.timeout_waiting_on_local_approval,
+            ssh_disconnect_after_question: metadata.ssh_disconnect_after_question,
             exit_marker_unavailable: metadata.exit_marker_unavailable.clone(),
             child_pid: metadata.child_pid,
             workdir: metadata.workdir.display().to_string(),
