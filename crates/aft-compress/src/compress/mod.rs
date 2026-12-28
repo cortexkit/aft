@@ -47,6 +47,7 @@ pub mod tree;
 pub mod trust;
 pub mod tsc;
 pub mod vitest;
+pub mod wrapper_failures;
 
 use aft_base::project_permission::ProjectLookup;
 use aft_base::{
@@ -729,7 +730,12 @@ fn compress_with_registry_exit_code_inner(
                 let result = if compressor.runs_the_tool_itself(dispatch_cmd) {
                     compressor.compress_with_output_probe(dispatch_cmd, &output_probe, exit_code)
                 } else {
-                    compressor.compress_output_probe_match(&output_probe, exit_code)
+                    let mut result =
+                        compressor.compress_output_probe_match(&output_probe, exit_code);
+                    if matches!(exit_code, Some(code) if code != 0) {
+                        wrapper_failures::restore(output_probe.output(), &mut result.text);
+                    }
+                    result
                 };
                 return shape_match_result(command, &output_probe, result, exit_code);
             }
@@ -820,7 +826,8 @@ fn failure_preserving_result(
         return GenericCompressor.compress_with_exit_code(command, stripped_raw_output, exit_code);
     }
 
-    let missing = missing_raw_failure_signal_lines(stripped_raw_output, &result.text);
+    let mut missing = missing_raw_failure_signal_lines(stripped_raw_output, &result.text);
+    missing.retain(|line| !wrapper_failures::is_passing_line(line));
     if missing.is_empty() {
         result
     } else {
