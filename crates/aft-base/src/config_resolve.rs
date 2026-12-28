@@ -28,9 +28,11 @@ use crate::feature_config;
 use crate::harness::Harness;
 use crate::jsonc::strip_jsonc;
 
+mod local_history;
 mod parsed;
 mod provider_env;
 pub mod schema;
+pub use local_history::{read_local_history_switch, LocalHistorySwitch, SwitchValue};
 pub(crate) use parsed::ParsedConfigDocument;
 
 const FOREGROUND_WAIT_WINDOW_DEFAULT_MS: u64 = 15_000;
@@ -948,7 +950,7 @@ impl<'de> Deserialize<'de> for RawPiToolPresentation {
 #[serde(default)]
 pub struct RawBackup {
     #[schemars(
-        description = "Keep backups of the files agents edit, so you can undo their changes."
+        description = "Save earlier versions of files so a Fonso can undo changes or restore a checkpoint. Turning this off stops new copies. It does not delete earlier ones. Changes made while it is off cannot be undone with AFT."
     )]
     pub enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_positive_usize")]
@@ -1296,7 +1298,11 @@ fn resolve_parsed_config<'a>(
                 warning.code
             );
         }
-        parsed.push((tier, raw));
+        parsed.push((
+            tier,
+            raw,
+            local_history::written_switches(tier, doc, harness),
+        ));
     }
 
     // The absent-base default applies exactly once, to the user base, before
@@ -1307,11 +1313,12 @@ fn resolve_parsed_config<'a>(
             .map(|name| (*name).to_string())
             .collect::<Vec<_>>()
     };
-    if !parsed.iter().any(|(tier, _)| tier.tier == "user") {
+    if !parsed.iter().any(|(tier, _, _)| tier.tier == "user") {
         merged.disabled_tools = Some(default_disabled());
     }
 
-    for (tier, mut raw) in parsed {
+    let mut history_ceiling = false;
+    for (tier, mut raw, (base_switch, host_switch)) in parsed {
         let is_user = tier.tier == "user";
         if is_user && raw.disabled_tools.is_none() {
             raw.disabled_tools = Some(default_disabled());
@@ -1363,6 +1370,15 @@ fn resolve_parsed_config<'a>(
         sanitize_formatter_map(&mut raw, "formatter", &tier.tier, &mut warnings);
 
         if is_user {
+            history_ceiling |= base_switch == SwitchValue::Value(false);
+            if matches!(base_switch, SwitchValue::Unusable)
+                || matches!(
+                    host_switch,
+                    SwitchValue::Value(false) | SwitchValue::Unusable
+                )
+            {
+                raw.backup.get_or_insert_with(RawBackup::default).enabled = Some(false);
+            }
             user_head = user_head.or(raw
                 .sandbox
                 .as_ref()
@@ -1404,6 +1420,9 @@ fn resolve_parsed_config<'a>(
         }
     }
 
+    if history_ceiling {
+        merged.backup.get_or_insert_with(RawBackup::default).enabled = Some(false);
+    }
     let mut config = cache_location_checked_config(tiers.clone(), &mut warnings);
     let mut errors = apply_resolved_config(&merged, &mut config, &mut warnings, mode)
         .err()

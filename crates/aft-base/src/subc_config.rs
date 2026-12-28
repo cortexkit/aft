@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 mod approved;
 mod bind_cache;
 mod prepared;
-pub use approved::ApprovedUser;
+pub use approved::{ApprovedUser, ApprovedUserSnapshot, UserViewProvenance};
 pub use bind_cache::BindConfigCache;
 pub use prepared::{
     current_prepared_bind_config, read_bounded_config, with_prepared_bind_config,
