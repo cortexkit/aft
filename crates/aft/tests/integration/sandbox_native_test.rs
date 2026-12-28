@@ -523,14 +523,14 @@ fn cortexkit_floor_background_output_is_captured() {
     );
 }
 
-fn foreground_env(aft: &mut AftProcess, id: &str, env: Value) -> Value {
+fn foreground_env(aft: &mut AftProcess, id: &str, command: &str, env: Value) -> Value {
     aft.send(
         &json!({
             "id": id,
             "method": "bash",
             "session_id": "native-sandbox-session",
             "params": {
-                "command": "/usr/bin/env",
+                "command": command,
                 "foreground_orchestrate": true,
                 "permissions_requested": true,
                 // Approve both the original spelling and the program name
@@ -834,7 +834,7 @@ fn native_sandbox_lets_macos_cargo_fetch_through_git_unless_configured() {
     let configured = configure_native(&mut aft, &project, &storage, true);
     assert_eq!(configured["success"], true, "{configured:?}");
     let setting = |aft: &mut AftProcess, id: &str, env: Value| {
-        let response = foreground_env(aft, id, env);
+        let response = foreground_env(aft, id, "/usr/bin/env", env);
         assert_eq!(response["status"], "completed", "{response:?}");
         response["output"]
             .as_str()
@@ -913,7 +913,12 @@ fn native_sandbox_filters_ambient_environment_but_disabled_mode_preserves_it() {
         "SUBC_REQUEST_CREDENTIAL": "request-smuggled-future-secret"
     });
 
-    let sandboxed = foreground_env(&mut aft, "native-filtered-environment", request_env.clone());
+    let sandboxed = foreground_env(
+        &mut aft,
+        "native-filtered-environment",
+        "/usr/bin/env",
+        request_env.clone(),
+    );
     assert_eq!(
         sandboxed["status"], "completed",
         "sandboxed env: {sandboxed:?}"
@@ -1005,12 +1010,22 @@ fn native_sandbox_filters_ambient_environment_but_disabled_mode_preserves_it() {
 
     let disabled = configure_native(&mut aft, &project, &storage, false);
     assert_eq!(disabled["success"], true, "disable failed: {disabled:?}");
-    let unsandboxed = foreground_env(&mut aft, "disabled-inherited-environment", request_env);
+    let unsandboxed = foreground_env(
+        &mut aft,
+        "disabled-inherited-environment",
+        "/usr/bin/env > ./child-environment; /usr/bin/env",
+        request_env,
+    );
     assert_eq!(
         unsandboxed["status"], "completed",
         "unsandboxed env: {unsandboxed:?}"
     );
     let unsandboxed_output = unsandboxed["output"].as_str().unwrap_or_default();
+    let child_env = std::fs::read_to_string(project.join("child-environment")).unwrap();
+    assert!(child_env
+        .lines()
+        .any(|line| line == "AWS_SECRET_ACCESS_KEY=ambient-cloud-secret"));
+    assert!(!unsandboxed_output.contains("ambient-cloud-secret"));
     assert!(
         unsandboxed_output
             .lines()
@@ -1020,7 +1035,6 @@ fn native_sandbox_filters_ambient_environment_but_disabled_mode_preserves_it() {
     for expected in [
         format!("LD_PRELOAD={loader_hook}"),
         "BASH_ENV=/untrusted/bash-env".to_string(),
-        "AWS_SECRET_ACCESS_KEY=ambient-cloud-secret".to_string(),
         "AFT_REQUEST_ENV_TEST=request-value".to_string(),
     ] {
         assert!(

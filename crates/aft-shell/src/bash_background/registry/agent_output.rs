@@ -66,6 +66,27 @@ pub(super) fn mask_text<'a>(
     }
 }
 
+pub(super) fn mask_text_bounded_ticket<'a>(
+    text: &'a str,
+    secrets: &SecretValues,
+    ticket: Option<&str>,
+) -> Result<Cow<'a, str>, UnavailablePreview> {
+    match mask_text(text, secrets, ticket) {
+        Ok(text) => Ok(text),
+        Err(_) => {
+            let masked = mask_text(text, secrets, None)?;
+            let ticket_masked =
+                crate::log_redact::shells_ticket_range(&masked, 0..masked.len(), ticket)
+                    .map_err(|_| UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD))?;
+            if ticket_masked == masked {
+                Ok(masked)
+            } else {
+                Ok(Cow::Owned(ticket_masked))
+            }
+        }
+    }
+}
+
 pub(super) fn capture_prefixes(buffer: &BgBuffer) -> [u64; 2] {
     [StreamKind::Stdout, StreamKind::Stderr].map(|stream| {
         buffer
@@ -151,8 +172,10 @@ impl BgTaskRegistry {
         preview_bytes: usize,
     ) -> (String, bool) {
         match self.pipe_tail(task_id, session_id, paths, live, preview_bytes) {
-            Ok((text, omitted)) if omitted > 0 => {
-                (format!("...<truncated {omitted} bytes>...\n{text}"), true)
+            Ok((mut text, omitted)) if omitted > 0 => {
+                let header = super::super::escape_output::header_len(text.as_bytes());
+                text.insert_str(header, &format!("...<truncated {omitted} bytes>...\n"));
+                (text, true)
             }
             Ok((text, _)) => (text, false),
             Err(error) => (error.reason.to_owned(), true),

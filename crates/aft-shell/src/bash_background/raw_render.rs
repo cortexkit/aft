@@ -30,7 +30,7 @@ pub(super) fn disclose_read_gaps(cache: &mut TerminalOutputCache, gaps: &[String
     }
 }
 
-fn render_raw_read(
+pub(super) fn render_raw_read(
     raw: BoundedRead,
     buffer: &BgBuffer,
     disk_truncation: DiskTruncation,

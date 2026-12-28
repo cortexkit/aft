@@ -1,5 +1,6 @@
 //! Task status, observations, and snapshots used by background task queries.
 
+use super::completion_preview::{RESTART_PREVIEW_WITHHELD, TRUNCATED_PREVIEW_WITHHELD};
 use super::task_types::CachedTaskDisplayText;
 use super::*;
 
@@ -479,6 +480,42 @@ impl BgTaskRegistry {
         validate_task_id(task_id).ok()?;
         let task = self.task_for_session(task_id, session_id)?;
         Some(self.snapshot_with_terminal_cache(&task, preview_bytes))
+    }
+
+    /// Prefer the bounded completion preview for an owning terminal watch.
+    pub fn apply_terminal_watch_preview(&self, session_id: &str, snapshot: &mut BgTaskSnapshot) {
+        if !snapshot.info.status.is_terminal() || snapshot.info.mode != BgMode::Pipes {
+            return;
+        }
+        let Some(task) = self.task_for_session(&snapshot.info.task_id, session_id) else {
+            return;
+        };
+        let Ok(state) = task.lock_state() else {
+            return;
+        };
+        let metadata = state.metadata.clone();
+        drop(state);
+        let mut preview = self.saved_completion_preview(&metadata).unwrap_or_else(|| {
+            let cache = self.ensure_terminal_output_cache(&task);
+            self.completion_output(&metadata, cache.as_ref(), Some(&task.paths))
+        });
+        if [RESTART_PREVIEW_WITHHELD, TRUNCATED_PREVIEW_WITHHELD]
+            .iter()
+            .any(|reason| preview.output_preview.lines().any(|line| line == *reason))
+        {
+            return;
+        }
+        if snapshot.info.status == BgTaskStatus::Failed {
+            self.deduplicate_remote_refusal(
+                &metadata,
+                &mut preview.output_preview,
+                &mut snapshot.info.status_reason,
+                true,
+            );
+        }
+        snapshot.output_preview = preview.output_preview;
+        snapshot.output_truncated = preview.output_truncated;
+        snapshot.bash_output_list_envelope = preview.bash_output_list_envelope;
     }
 
     /// Read existing task facts and output without adopting, polling, renewing,

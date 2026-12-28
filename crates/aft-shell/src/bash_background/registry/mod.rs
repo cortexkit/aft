@@ -173,6 +173,7 @@ pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, Se
 #[path = "../secret_custody.rs"]
 mod secret_custody;
 mod terminal_preview;
+mod terminal_reply;
 #[path = "../terminal_transition.rs"]
 mod terminal_transition;
 use saved_delivery::list_delivery_gaps;

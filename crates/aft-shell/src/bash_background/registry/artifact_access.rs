@@ -310,40 +310,47 @@ impl BgTaskRegistry {
         let mut unavailable_lines = 0_u64;
         let mut last_unavailable_line = None;
         let mut context_notice = false;
-        let mut append =
-            |start: usize,
-             rendered: Result<(String, bool), completion_preview::UnavailablePreview>| {
-                match rendered {
-                    Ok((part, same_source)) => {
-                        authorized &= same_source;
-                        if authorized {
-                            display.push_str(&part);
-                            shown = true;
-                        }
-                        text.push_str(&part);
-                        content.push_str(&part);
-                    }
-                    Err(unavailable) if unavailable.line_limit => {
-                        let line = bytes[..start]
-                            .iter()
-                            .rposition(|byte| *byte == b'\n')
-                            .map_or(0, |index| index + 1);
-                        if last_unavailable_line != Some(line) {
-                            unavailable_lines = unavailable_lines.saturating_add(1);
-                            last_unavailable_line = Some(line);
-                        }
-                    }
-                    Err(unavailable) if !context_notice => {
-                        if !text.is_empty() && !text.ends_with('\n') {
-                            text.push('\n');
-                        }
-                        text.push_str(unavailable.reason);
+        let mut append = |start: usize,
+                          rendered: Result<
+            (String, bool, bool),
+            completion_preview::UnavailablePreview,
+        >| {
+            match rendered {
+                Ok((part, same_source, skipped_prefix)) => {
+                    if skipped_prefix && !context_notice {
+                        text.push_str(completion_preview::TRUNCATED_PREVIEW_WITHHELD);
                         text.push('\n');
                         context_notice = true;
                     }
-                    Err(_) => {}
+                    authorized &= same_source;
+                    if authorized {
+                        display.push_str(&part);
+                        shown |= !skipped_prefix || !part.is_empty();
+                    }
+                    text.push_str(&part);
+                    content.push_str(&part);
                 }
-            };
+                Err(unavailable) if unavailable.line_limit => {
+                    let line = bytes[..start]
+                        .iter()
+                        .rposition(|byte| *byte == b'\n')
+                        .map_or(0, |index| index + 1);
+                    if last_unavailable_line != Some(line) {
+                        unavailable_lines = unavailable_lines.saturating_add(1);
+                        last_unavailable_line = Some(line);
+                    }
+                }
+                Err(unavailable) if !context_notice => {
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(unavailable.reason);
+                    text.push('\n');
+                    context_notice = true;
+                }
+                Err(_) => {}
+            }
+        };
         let render = |start, end| {
             self.masked_agent_page_range(
                 task_id,
@@ -421,9 +428,10 @@ impl BgTaskRegistry {
         from: u64,
         to: u64,
         scope: Option<(&str, Option<&TaskPaths>)>,
-    ) -> Result<(String, bool), completion_preview::UnavailablePreview> {
+    ) -> Result<(String, bool, bool), completion_preview::UnavailablePreview> {
         use super::completion_preview::{
             watch_preview_source_range, UnavailablePreview, TRUNCATED_PREVIEW_WITHHELD,
+            WATCH_PREVIEW_LINE_CAP_BYTES,
         };
         let unavailable = || UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD);
         let task = self.task(id);
@@ -452,7 +460,7 @@ impl BgTaskRegistry {
         let (mut file, len, removed) = super::super::capture_cut::sample_with_cut(paths, artifact)
             .map_err(|_| unavailable())?;
         let len = usize::try_from(len).map_err(|_| unavailable())?;
-        let (from, to) = (
+        let (mut from, to) = (
             usize::try_from(from).map_err(|_| unavailable())?,
             usize::try_from(to).map_err(|_| unavailable())?,
         );
@@ -466,9 +474,21 @@ impl BgTaskRegistry {
         if bytes.len() != source.len() {
             return Err(unavailable());
         }
-        if source.start == 0 && removed != 0 && !bytes[..from].contains(&b'\n') {
-            // This prefix is missing even if the remaining line is short.
-            return Err(unavailable());
+        let mut skipped_prefix = false;
+        if source.start == 0 && removed != 0 {
+            // After a disk cut, the leading line may be part of a credential.
+            let prefix = &bytes[..bytes.len().min(WATCH_PREVIEW_LINE_CAP_BYTES)];
+            let skip = prefix
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(prefix.len(), |newline| newline + 1);
+            if from < skip {
+                skipped_prefix = true;
+                if to <= skip {
+                    return Ok((String::new(), live.is_some(), true));
+                }
+                from = skip;
+            }
         }
         if source.end == len {
             // The capture can stop inside a credential that no rule for a
@@ -485,15 +505,31 @@ impl BgTaskRegistry {
                 return Err(unavailable());
             }
         }
-        let (text, _) = Self::mask_window_with_values(
+        let range = from - source.start..to - source.start;
+        let boundaries = (source.start == 0, source.end == len);
+        if source.start > 0
+            && completion_preview::agent_uses_line_halo(&bytes, range.clone(), boundaries)
+        {
+            // A long line can start before both halos. Check for an earlier
+            // multiline credential before projecting what remains of it.
+            let prior = completion_preview::capture_reads::prior_format_markers(
+                &mut file,
+                source.start as u64,
+            )
+            .ok_or_else(unavailable)?;
+            let before = String::from_utf8_lossy(&bytes[..from - source.start]);
+            if !completion_preview::multiline_prefix_is_known(&before, prior) {
+                return Err(unavailable());
+            }
+        }
+        let text = Self::mask_agent_stream_window(
             &bytes,
-            from - source.start..to - source.start,
-            source.start == 0 && removed == 0,
-            source.end == len,
+            range,
+            boundaries,
             &values,
             metadata.completion_ticket_digest.as_deref(),
         )?;
-        Ok((text, live.is_some()))
+        Ok((text, live.is_some(), skipped_prefix))
     }
 
     pub fn masked_watch_range(

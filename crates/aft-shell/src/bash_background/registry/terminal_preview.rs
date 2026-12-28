@@ -130,31 +130,13 @@ impl BgTaskRegistry {
             {
                 git_blob::render(buffer, &raw, disk_truncation, artifact_access)
             } else {
-                // Keep the launch notice outside the compressor: it is not tool
-                // output and some filters replace or reorder the entire stream.
-                let header_len =
-                    super::super::escape_output::header_len(&raw.text.as_bytes()[..stdout_end]);
-                let (header, body) = raw.text.split_at(header_len);
-                let endings =
-                    stream_endings([&raw.text[header_len..stdout_end], &raw.text[stdout_end..]]);
-                let mut compressed =
-                    self.compress_output(&metadata.command, body.to_owned(), metadata.exit_code);
-                // Restore the last lines from stdout and stderr before capping the preview.
-                let final_lines = restore_stream_endings(&mut compressed, &endings);
-                compressed.text.insert_str(0, header);
-                compressed.input_line_count += usize::from(header_len > 0);
-                if header_len > 0 {
-                    compressed.offset_start_line =
-                        compressed.offset_start_line.map(|line| line + 1);
-                }
-                render_compressed_with_recovery(
+                self.render_compressed_sample(
+                    metadata,
                     buffer,
-                    compressed,
-                    final_lines,
-                    raw.truncated,
+                    &raw,
+                    stdout_end,
                     disk_truncation,
                     artifact_access,
-                    matches!(metadata.exit_code, Some(code) if code != 0),
                 )
             };
             raw_render::disclose_read_gaps(&mut cache, &raw.read_gaps);
@@ -166,6 +148,41 @@ impl BgTaskRegistry {
         append_pipeline_warning(&mut rendered, metadata, paths);
         rendered.read_only_note = source_read_only_note_for(metadata, buffer);
         rendered
+    }
+
+    pub(super) fn render_compressed_sample(
+        &self,
+        metadata: &PersistedTask,
+        buffer: &BgBuffer,
+        raw: &super::super::buffer::BoundedRead,
+        stdout_end: usize,
+        disk_truncation: DiskTruncation,
+        artifact_access: ArtifactRecoveryAccess,
+    ) -> TerminalOutputCache {
+        // Keep the launch notice outside the compressor: it is not tool
+        // output and some filters replace or reorder the entire stream.
+        let header_len =
+            super::super::escape_output::header_len(&raw.text.as_bytes()[..stdout_end]);
+        let (header, body) = raw.text.split_at(header_len);
+        let endings = stream_endings([&raw.text[header_len..stdout_end], &raw.text[stdout_end..]]);
+        let mut compressed =
+            self.compress_output(&metadata.command, body.to_owned(), metadata.exit_code);
+        // Restore the last lines from stdout and stderr before capping the preview.
+        let final_lines = restore_stream_endings(&mut compressed, &endings);
+        compressed.text.insert_str(0, header);
+        compressed.input_line_count += usize::from(header_len > 0);
+        if header_len > 0 {
+            compressed.offset_start_line = compressed.offset_start_line.map(|line| line + 1);
+        }
+        render_compressed_with_recovery(
+            buffer,
+            compressed,
+            final_lines,
+            raw.truncated,
+            disk_truncation,
+            artifact_access,
+            matches!(metadata.exit_code, Some(code) if code != 0),
+        )
     }
 
     pub(super) fn ensure_terminal_output_cache(

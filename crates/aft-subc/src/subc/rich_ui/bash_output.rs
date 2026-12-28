@@ -123,8 +123,7 @@ pub(super) fn handle(req: &RawRequest, ctx: &AppContext, harness: &str, args: &V
         };
         params["output_offset"] = offsets.stdout.into();
         params["stderr_offset"] = offsets.stderr.into();
-        let response =
-            crate::commands::bash_status::handle_with_observation_only(&request, ctx, true);
+        let response = crate::commands::bash_status::handle_shell_pane_output(&request, ctx);
         if !response.success {
             return Err(response.data["code"]
                 .as_str()

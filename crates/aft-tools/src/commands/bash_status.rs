@@ -96,6 +96,21 @@ pub fn handle_with_task_scopes(
     observation_only: bool,
     scopes: &[Option<&subc_protocol::scope::ScopeStamp>],
 ) -> Response {
+    handle_projected(req, ctx, observation_only, scopes, false)
+}
+
+/// Internal byte transport for the app's shell pane, not an agent reply.
+pub fn handle_shell_pane_output(req: &RawRequest, ctx: &AppContext) -> Response {
+    handle_projected(req, ctx, true, &[None], true)
+}
+
+fn handle_projected(
+    req: &RawRequest,
+    ctx: &AppContext,
+    observation_only: bool,
+    scopes: &[Option<&subc_protocol::scope::ScopeStamp>],
+    shell_pane: bool,
+) -> Response {
     let raw_params = req
         .params
         .get("params")
@@ -401,6 +416,7 @@ pub fn handle_with_task_scopes(
                         artifact,
                         offset,
                         page_text_budget,
+                        shell_pane,
                     ) {
                         Ok((page, text, content)) => {
                             data["output_page_text"] = json!(text);
@@ -409,8 +425,13 @@ pub fn handle_with_task_scopes(
                             {
                                 data["pty_raw"] = json!(&content);
                             }
+                            let bytes = if shell_pane {
+                                &page.bytes
+                            } else {
+                                content.as_bytes()
+                            };
                             data["output_chunk_base64"] =
-                                json!(base64::engine::general_purpose::STANDARD.encode(content));
+                                json!(base64::engine::general_purpose::STANDARD.encode(bytes));
                             data["output_next_offset"] = json!(page.next_offset);
                             data["output_has_more"] = json!(page.has_more);
                             if page.removed_prefix > 0 {
@@ -434,12 +455,17 @@ pub fn handle_with_task_scopes(
                             crate::bash_background::persistence::TaskArtifact::Stderr,
                             offset,
                             page_text_budget,
+                            shell_pane,
                         ) {
                             Ok((page, text, content)) => {
                                 data["stderr_page_text"] = json!(text);
-                                data["stderr_chunk_base64"] = json!(
-                                    base64::engine::general_purpose::STANDARD.encode(content)
-                                );
+                                let bytes = if shell_pane {
+                                    &page.bytes
+                                } else {
+                                    content.as_bytes()
+                                };
+                                data["stderr_chunk_base64"] =
+                                    json!(base64::engine::general_purpose::STANDARD.encode(bytes));
                                 data["stderr_next_offset"] = json!(page.next_offset);
                                 data["stderr_has_more"] = json!(page.has_more);
                                 if page.removed_prefix > 0 {
@@ -715,6 +741,7 @@ fn read_status_artifact_page(
     artifact: crate::bash_background::persistence::TaskArtifact,
     offset: u64,
     text_budget: usize,
+    shell_pane: bool,
 ) -> Result<
     (
         crate::bash_background::registry::ArtifactPage,
@@ -752,7 +779,15 @@ fn read_status_artifact_page(
         .map_or(page.bytes.len(), |newline| newline + 1);
     let mut end = status_page_endpoint(&page.bytes, text_budget.min(line_end));
     let (text, display, content) = loop {
-        let (text, display, content) = pages.render(ctx, artifact, start, &page.bytes[..end]);
+        let (text, display, content) = if shell_pane {
+            (
+                String::from_utf8_lossy(&page.bytes[..end]).into_owned(),
+                None,
+                String::new(),
+            )
+        } else {
+            pages.render(ctx, artifact, start, &page.bytes[..end])
+        };
         if text.len() <= text_budget && crate::tool_output::line_count(&text) <= line_budget {
             break (text, display, content);
         }
@@ -1006,6 +1041,73 @@ mod tests {
     }
 
     #[test]
+    fn agent_live_page_waits_for_the_host_of_an_incomplete_url() {
+        use std::io::Write as _;
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        fs::write(
+            &fixture.running.stdout,
+            "ready\nhttps://user:synthetic-password",
+        )
+        .unwrap();
+        let page = || {
+            fixture
+                .observed_reply(serde_json::json!({"output_offset": 0}))
+                .0
+                .data["output_page_text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let first = page();
+        assert!(
+            first.contains("ready")
+                && first.contains("withheld")
+                && !first.contains("synthetic-password"),
+            "{first:?}"
+        );
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&fixture.running.stdout)
+            .unwrap()
+            .write_all(b"@example.invalid\n")
+            .unwrap();
+        assert_eq!(
+            page(),
+            "ready\nhttps://user:<REDACTED_SECRET>@example.invalid\n"
+        );
+    }
+
+    #[test]
+    fn agent_raw_pty_masks_a_key_inside_a_long_line_and_across_a_chunk_edge() {
+        use crate::bash_background::persistence::{read_task, write_task, BgMode};
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let mut metadata = read_task(&fixture.running.json).unwrap();
+        metadata.mode = BgMode::Pty;
+        write_task(&fixture.running.json, &metadata).unwrap();
+        let key = format!("ghp_{}", "X".repeat(48));
+        for at in [120, 4090] {
+            let output = format!("{} {key} {}\n", ".".repeat(at), ".".repeat(20 * 1024 - at));
+            fs::write(&fixture.running.pty, &output).unwrap();
+            let expected = output.replace(&key, "<REDACTED_SECRET>");
+            for params in [
+                serde_json::json!({"output_mode":"raw"}),
+                serde_json::json!({"output_mode":"raw", "output_offset":0}),
+            ] {
+                let (response, _) = fixture.observed_reply(params);
+                let text = response.data["pty_raw"].as_str().unwrap();
+                let end = response.data["output_next_offset"]
+                    .as_u64()
+                    .map_or(output.len(), |end| end as usize);
+                assert!(end > at + key.len(), "{response:?}");
+                assert_eq!(
+                    text,
+                    &expected[..end - (key.len() - "<REDACTED_SECRET>".len())]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn agent_output_page_base64_is_masked_but_offsets_count_raw_bytes() {
         use base64::Engine as _;
         let fixture = RestoreFixture::new(Harness::Opencode);
@@ -1021,13 +1123,9 @@ mod tests {
                 .decode(response.data[key].as_str().unwrap())
                 .unwrap()
         };
-        assert!(response.data["output_page_text"]
-            .as_str()
-            .unwrap()
-            .contains("not shown"));
         assert_eq!(
             decode("output_chunk_base64"),
-            b"<REDACTED_SECRET>\r\nnext\r\n"
+            format!("{}\n<REDACTED_SECRET>\r\nnext\r\n", ".".repeat(9 * 1024)).as_bytes()
         );
         assert_eq!(
             decode("stderr_chunk_base64"),

@@ -494,6 +494,87 @@ pub(super) fn sampled_capture_needs_full_mask(
     Some(false)
 }
 
+/// A terminal reply can re-render bounded input. Scan even past the disk cap
+/// without making an oversized line a reason to allocate the entire capture.
+pub(in super::super) fn terminal_capture_needs_mask(
+    buffer: &BgBuffer,
+    secrets: &SecretValues,
+    plain_blob: bool,
+    ticket: Option<&str>,
+) -> Option<bool> {
+    use super::WATCH_PREVIEW_LINE_CAP_BYTES as HALO;
+    if secrets.has_multiline_value() || secrets.longest_value_len() > HALO {
+        return Some(true);
+    }
+    let needs_mask = |text: &str| {
+        use super::super::agent_output::mask_text_bounded_ticket;
+        !matches!(
+            mask_text_bounded_ticket(text, secrets, ticket),
+            Ok(Cow::Borrowed(_))
+        ) || crate::log_redact::has_private_key_marker(text)
+            || json_secret_crosses_boundary(text)
+    };
+    // Keep streams apart: the output budget can cut either stream, and the
+    // synthesized separator is not part of either credential context.
+    for stream in [StreamKind::Stdout, StreamKind::Stderr] {
+        let (mut file, len, removed) = buffer.sample_for_display(stream).ok()?;
+        if removed > 0 {
+            // The first retained line might only contain the end of a secret.
+            // The bounded renderer omits that prefix before giving it to the compressor.
+            return Some(true);
+        }
+        let step = scan_chunk_bytes().max(2 * HALO as u64);
+        let mut start = 0;
+        while start < len {
+            let end = (start + step).min(len);
+            let bytes = file.read_range(start, end - start).ok()?;
+            if bytes.len() as u64 != end - start {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            if needs_mask(&text)
+                || (!plain_blob
+                    && bytes.contains(&b'\r')
+                    && needs_mask(&window_text(&bytes, false)))
+            {
+                return Some(true);
+            }
+            if end == len {
+                break;
+            }
+            start = end - HALO as u64;
+        }
+    }
+    Some(false)
+}
+
+pub(in super::super) fn prior_format_markers(
+    file: &mut ValidatedArtifact,
+    len: u64,
+) -> Option<(bool, bool)> {
+    let mut quotes = false;
+    let mut key = false;
+    let mut start = 0;
+    let overlap = crate::log_redact::shells_format_scan_overlap() as u64;
+    while start < len {
+        let end = (start + SCAN_CHUNK_BYTES).min(len);
+        let bytes = file.read_range(start, end - start).ok()?;
+        if bytes.len() as u64 != end - start {
+            return None;
+        }
+        if (!quotes && bytes.contains(&b'"')) || (!key && bytes.contains(&b'-')) {
+            let text = String::from_utf8_lossy(&bytes);
+            quotes |= json_secret_crosses_boundary(&text);
+            key |= crate::log_redact::has_private_key_marker(&text);
+        }
+        if end == len || (quotes && key) {
+            break;
+        }
+        start = end - overlap;
+    }
+    Some((quotes, key))
+}
+
 /// The start and end of the capture in the same display form as the cache.
 pub(crate) enum RawEdges {
     /// The whole capture, which was short enough to keep.

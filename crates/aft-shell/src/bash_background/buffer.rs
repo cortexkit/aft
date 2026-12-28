@@ -345,7 +345,7 @@ impl BgBuffer {
     ) -> (BoundedRead, usize) {
         match self {
             Self::Pipes { stdout, stderr } => {
-                read_two_file_head_tail(stdout, stderr, max_bytes, head_bytes, tail_bytes)
+                read_two_file_head_tail(stdout, stderr, max_bytes, head_bytes, tail_bytes, None)
             }
             Self::Pty { combined } => {
                 let read = read_single_file_head_tail(combined, max_bytes, head_bytes, tail_bytes)
@@ -354,6 +354,26 @@ impl BgBuffer {
                 (read, boundary)
             }
         }
+    }
+
+    pub(super) fn project_pipe_head_tail(
+        &self,
+        (max, head, tail): (usize, usize, usize),
+        project: &dyn Fn(StreamKind, &mut ValidatedArtifact, u64, std::ops::Range<u64>) -> String,
+    ) -> (BoundedRead, usize) {
+        let Self::Pipes { stdout, stderr } = self else {
+            return (empty_bounded_read(), 0);
+        };
+        let stdout_project = |file: &mut _, len, kept| project(StreamKind::Stdout, file, len, kept);
+        let stderr_project = |file: &mut _, len, kept| project(StreamKind::Stderr, file, len, kept);
+        read_two_file_head_tail(
+            stdout,
+            stderr,
+            max,
+            head,
+            tail,
+            Some([&stdout_project, &stderr_project]),
+        )
     }
 
     pub fn read_stream_bounded(&self, stream: StreamKind, max_bytes: usize) -> BoundedRead {
@@ -527,10 +547,13 @@ fn tail_read_key(buffer: &BgBuffer) -> &Path {
 
 #[cfg(test)]
 fn bump_tail_read_count(buffer: &BgBuffer) {
+    bump_tail_read_count_for_path(tail_read_key(buffer));
+}
+
+#[cfg(test)]
+pub(super) fn bump_tail_read_count_for_path(path: &Path) {
     if let Ok(mut reads) = tail_reads().lock() {
-        *reads
-            .entry(tail_read_key(buffer).to_path_buf())
-            .or_default() += 1;
+        *reads.entry(path.to_path_buf()).or_default() += 1;
     }
 }
 
@@ -722,11 +745,33 @@ fn read_single_file_head_tail(
     head_bytes: usize,
     tail_bytes: usize,
 ) -> io::Result<BoundedRead> {
-    let (mut file, total_bytes) = source.sampled()?;
+    let (file, total_bytes) = source.sampled()?;
+    read_sampled_head_tail(
+        source,
+        file,
+        total_bytes,
+        (max_bytes, head_bytes, tail_bytes),
+        None,
+    )
+}
+
+type ProjectSample<'a> = &'a dyn Fn(&mut ValidatedArtifact, u64, std::ops::Range<u64>) -> String;
+
+fn read_sampled_head_tail(
+    source: &ArtifactSource,
+    mut file: ValidatedArtifact,
+    total_bytes: u64,
+    (max_bytes, head_bytes, tail_bytes): (usize, usize, usize),
+    project: Option<ProjectSample<'_>>,
+) -> io::Result<BoundedRead> {
     if total_bytes <= max_bytes as u64 {
-        let bytes = source.read_range(&mut file, 0, total_bytes)?;
+        let text = if let Some(project) = project {
+            project(&mut file, total_bytes, 0..total_bytes)
+        } else {
+            String::from_utf8_lossy(&source.read_range(&mut file, 0, total_bytes)?).into_owned()
+        };
         return Ok(BoundedRead {
-            text: String::from_utf8_lossy(&bytes).into_owned(),
+            text,
             truncated: false,
             total_bytes,
             read_gaps: Vec::new(),
@@ -754,6 +799,20 @@ fn read_single_file_head_tail(
     .start;
     head.truncate(head_end);
     tail.drain(..tail_start);
+    if let Some(project) = project {
+        let head = align_end_to_utf8(head);
+        let tail = align_start_to_utf8(tail);
+        let tail_start = total_bytes - tail.len() as u64;
+        let omitted = tail_start.saturating_sub(head.len() as u64);
+        let head = project(&mut file, total_bytes, 0..head.len() as u64);
+        let tail = project(&mut file, total_bytes, tail_start..total_bytes);
+        return Ok(BoundedRead {
+            text: join_head_tail_bytes(head.into_bytes(), tail.into_bytes(), omitted),
+            truncated: true,
+            total_bytes,
+            read_gaps: Vec::new(),
+        });
+    }
     let omitted = total_bytes.saturating_sub((head.len() + tail.len()) as u64);
     Ok(BoundedRead {
         text: join_head_tail_bytes(align_end_to_utf8(head), align_start_to_utf8(tail), omitted),
@@ -769,6 +828,7 @@ fn read_two_file_head_tail(
     max_bytes: usize,
     head_bytes: usize,
     tail_bytes: usize,
+    project: Option<[ProjectSample<'_>; 2]>,
 ) -> (BoundedRead, usize) {
     // `first` is stdout and `second` stderr. A failed open or read still
     // renders as an empty stream, but is named in `read_gaps`.
@@ -796,18 +856,23 @@ fn read_two_file_head_tail(
                             source: &ArtifactSource,
                             file: Option<&mut ValidatedArtifact>,
                             len: u64| {
-            file.map(|file| source.read_range(file, 0, len))
+            let Some(file) = file else {
+                return String::new();
+            };
+            if let Some(project) = project {
+                return project[index](file, len, 0..len);
+            }
+            Some(source.read_range(file, 0, len))
                 .transpose()
                 .unwrap_or_else(|error| {
                     note(index, &error);
                     None
                 })
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_default()
         };
-        let first_bytes = read_all(0, first, first_file.as_mut(), first_len);
-        let second_bytes = read_all(1, second, second_file.as_mut(), second_len);
-        let first_text = String::from_utf8_lossy(&first_bytes);
-        let second_text = String::from_utf8_lossy(&second_bytes);
+        let first_text = read_all(0, first, first_file.as_mut(), first_len);
+        let second_text = read_all(1, second, second_file.as_mut(), second_len);
         let boundary = first_text.len();
         // Like the capped join, never let stderr continue stdout's unfinished
         // last line; a stdout that ends its line needs no separator.
@@ -834,18 +899,28 @@ fn read_two_file_head_tail(
     let second_remaining = second_len.saturating_sub(second_head as u64);
     let (first_tail, second_tail) =
         split_stream_budget(first_remaining, second_remaining, tail_budget);
-    let first_read =
-        read_single_file_head_tail(first, first_head + first_tail, first_head, first_tail)
-            .unwrap_or_else(|error| {
-                note(0, &error);
-                empty_bounded_read()
-            });
-    let second_read =
-        read_single_file_head_tail(second, second_head + second_tail, second_head, second_tail)
-            .unwrap_or_else(|error| {
-                note(1, &error);
-                empty_bounded_read()
-            });
+    let mut read = |index: usize, source: &ArtifactSource, file, len, head, tail| {
+        let result = if let Some(project) = project {
+            let Some(file) = file else {
+                return empty_bounded_read();
+            };
+            read_sampled_head_tail(
+                source,
+                file,
+                len,
+                (head + tail, head, tail),
+                Some(project[index]),
+            )
+        } else {
+            read_single_file_head_tail(source, head + tail, head, tail)
+        };
+        result.unwrap_or_else(|error| {
+            note(index, &error);
+            empty_bounded_read()
+        })
+    };
+    let first_read = read(0, first, first_file, first_len, first_head, first_tail);
+    let second_read = read(1, second, second_file, second_len, second_head, second_tail);
     let boundary = first_read.text.len();
     (
         BoundedRead {
@@ -860,7 +935,7 @@ fn read_two_file_head_tail(
 
 /// The line that names a capture that could not be read, so a failed read is
 /// never mistaken for a command that printed nothing.
-fn read_gap(stream: &str, error: &io::Error) -> String {
+pub(super) fn read_gap(stream: &str, error: &io::Error) -> String {
     format!("[{stream} could not be read ({error}); the output above may be incomplete]")
 }
 

@@ -1339,6 +1339,7 @@ impl WatchJob {
                             &scan.buffer,
                             found.range(),
                             (starts_capture, ends_capture),
+                            (artifact, scan.base),
                         );
                     }
                     let reply_match = if matches!(pattern, WaitPattern::Substring(..)) {
@@ -1352,6 +1353,7 @@ impl WatchJob {
                             &scan.buffer,
                             found.range(),
                             (starts_capture, ends_capture),
+                            (artifact, scan.base),
                         )
                     };
                     return Some((reply_match, scan.base + found.start() as u64, label));
@@ -1377,7 +1379,11 @@ impl WatchJob {
 
     /// The watch result, rendered the way the plugins render it for the same
     /// role, plus the task's own kill deadline.
-    fn reply(&self, id: &str, snapshot: BgTaskSnapshot, waited: &Waited) -> Response {
+    fn reply(&self, id: &str, mut snapshot: BgTaskSnapshot, waited: &Waited) -> Response {
+        if !self.observation_only {
+            self.registry
+                .apply_terminal_watch_preview(&self.session, &mut snapshot);
+        }
         let mut text = self.render(&snapshot, waited);
         if matches!(waited.reason, WaitReason::Timeout)
             && !snapshot.info.status.is_terminal()
@@ -2200,11 +2206,22 @@ mod tests {
     /// still there, and every page says how many are gone.
     #[test]
     fn status_pages_after_a_cut_name_the_removed_bytes_and_continue() {
-        let output: Vec<u8> = (0..3 * PAGE).map(|at| b'a' + (at / 7 % 26) as u8).collect();
+        use base64::Engine as _;
+        let output: Vec<u8> = (0..3 * PAGE)
+            .map(|at| {
+                if at % 31 == 30 {
+                    b'\n'
+                } else {
+                    b'a' + (at / 7 % 26) as u8
+                }
+            })
+            .collect();
         let (dir, _job) = terminal_watch_with_stdout(&output);
         cut_fixture_stdout(&dir, 1024);
         let ctx = context(dir.path(), dir.path());
         let removed = output.len() - 1024;
+        let first_full_line =
+            removed + output[removed..].iter().position(|&b| b == b'\n').unwrap() + 1;
         for (offset, first) in [
             (0, removed),
             (24, removed + 24),
@@ -2224,8 +2241,17 @@ mod tests {
                     &ctx,
                 )
             });
-            let expected = std::str::from_utf8(&output[first..]).unwrap();
-            assert_eq!(reply.data["output_page_text"], expected, "offset {offset}");
+            let expected = &output[first.max(first_full_line)..];
+            let content = base64::engine::general_purpose::STANDARD
+                .decode(reply.data["output_chunk_base64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(content, expected, "offset {offset}");
+            if first < first_full_line {
+                assert!(reply.data["output_page_text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("withheld"));
+            }
             assert_eq!(reply.data["output_next_offset"], 1024);
             assert_eq!(reply.data["output_has_more"], false);
             let rendered = crate::subc_format::format_response_with_context(
