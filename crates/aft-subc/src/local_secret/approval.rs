@@ -1115,7 +1115,8 @@ impl Broker {
     }
 }
 
-/// Only for a person's own "no".
+/// The decision for this request on a card that AFT filed for the vault. The
+/// outer error says that the answer doesn't name this request exactly once.
 fn vault_decision<'a>(
     record: &'a Value,
     request_id: &str,
@@ -1135,6 +1136,7 @@ fn vault_decision<'a>(
     }
 }
 
+/// Only for a person's own "no".
 fn declined(program: Program) -> Refusal<'static> {
     Refusal::SecretDeclined { program }
 }

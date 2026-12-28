@@ -65,7 +65,7 @@ impl SudoLease {
         if marks.len() == MAX_MARKS && !marks.contains_key(&self.key) {
             let oldest = *marks.iter().min_by_key(|(_, end)| *end).unwrap().0;
             marks.remove(&oldest);
-            crate::slog_warn!("local sudo: oldest unused vault approval mark dropped");
+            tracing::warn!("local sudo: oldest unused vault approval mark dropped");
         }
         marks.insert(self.key, now + MARK_LIFETIME);
     }
