@@ -61,12 +61,7 @@ pub(crate) fn create(ctx: &dyn SandboxHost, ttl: Duration) -> (String, PathBuf) 
     save_provider_approval(
         ctx,
         &id,
-        ProviderApprovalSnapshot {
-            input: HashMap::new(),
-            environment: ChildEnvironment::new(),
-            failure: None,
-            preflight_layout: Some(layout),
-        },
+        ProviderApprovalSnapshot::new(HashMap::new(), ChildEnvironment::new(), None, Some(layout)),
     );
     (id, path)
 }
