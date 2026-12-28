@@ -157,16 +157,30 @@ export function buildSafetySections(args: unknown, payload: unknown, theme: Them
   }
 
   if (op === "purge") {
-    const pruned = asRecords(response.checkpoints_pruned)
+    const prunedCheckpoints = asRecords(response.checkpoints_pruned);
+    const pruned = prunedCheckpoints
       .map((entry) => asString(entry.name))
       .filter((name): name is string => Boolean(name));
     const dropped = Array.isArray(response.checkpoints_dropped)
       ? response.checkpoints_dropped.filter((name): name is string => typeof name === "string")
       : [];
     const failures = asRecords(response.failures);
+    const complete = response.complete === true && failures.length === 0;
+    const undoEntriesRemoved = asNumber(response.undo_entries_removed) ?? 0;
+    const removed =
+      undoEntriesRemoved > 0 ||
+      (asNumber(response.undo_stacks_removed) ?? 0) > 0 ||
+      prunedCheckpoints.some((entry) => (asNumber(entry.files_removed) ?? 0) > 0) ||
+      dropped.length > 0;
+    let prefix = "";
+    if (removed) {
+      prefix = complete
+        ? "This cannot be undone: the copies are gone from the undo history on this computer. "
+        : "This cannot be undone. ";
+    }
     return [
-      `${theme.fg("success", "purged")} ${theme.fg("accent", shortenPath(asString(response.path) ?? path ?? "(path)"))}`,
-      `${theme.fg("muted", "undo backups removed")} ${asNumber(response.undo_entries_removed) ?? 0}`,
+      `${theme.fg(complete ? "success" : "warning", "purged")} ${theme.fg("accent", shortenPath(asString(response.path) ?? path ?? "(path)"))}${complete ? "" : " (incomplete)"}`,
+      `${theme.fg("muted", "undo backups removed")} ${undoEntriesRemoved}`,
       pruned.length > 0 ? `${theme.fg("muted", "checkpoints pruned")} ${pruned.join(", ")}` : "",
       dropped.length > 0 ? `${theme.fg("muted", "checkpoints dropped")} ${dropped.join(", ")}` : "",
       failures.length > 0
@@ -174,7 +188,7 @@ export function buildSafetySections(args: unknown, payload: unknown, theme: Them
         : "",
       theme.fg(
         "warning",
-        "This cannot be undone: the copies are gone from the undo history on this computer. An earlier move, archive or backup of this chat may still hold one. If the file held a secret, change that secret.",
+        `${prefix}An earlier move, archive or backup of this chat may still hold one. If the file held a secret, change that secret.`,
       ),
     ].filter((section) => section.length > 0);
   }

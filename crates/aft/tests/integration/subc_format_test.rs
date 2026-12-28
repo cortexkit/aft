@@ -239,7 +239,12 @@ fn bash_running_remote_job_status_matches_typescript_golden_fixture() {
 
 #[test]
 fn safety_purge_format_matches_typescript_golden_fixtures() {
-    for case in ["safety_purge", "safety_purge_partial"] {
+    for case in [
+        "safety_purge",
+        "safety_purge_partial",
+        "safety_purge_partial_checkpoint_only",
+        "safety_purge_partial_no_removals",
+    ] {
         if let Some(failure) = assert_case(&fixtures_root().join(case)) {
             panic!("{failure}");
         }

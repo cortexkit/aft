@@ -89,35 +89,83 @@ describe("safety renderer", () => {
     expect(output).toContain(`the content before the restore is saved as checkpoint '${saved}'`);
   });
 
-  for (const complete of [true, false]) {
-    test(`renderSafetyResult explains local purge scope (complete: ${complete})`, () => {
+  const purgeAdvice =
+    "An earlier move, archive or backup of this chat may still hold one. If the file held a secret, change that secret.";
+  const completePurge =
+    "This cannot be undone: the copies are gone from the undo history on this computer.";
+  const partialPurge = "This cannot be undone.";
+  const purgeCases = [
+    {
+      name: "complete with removals",
+      response: { complete: true, undo_entries_removed: 3 },
+      incomplete: false,
+      footer: `${completePurge} ${purgeAdvice}`,
+    },
+    {
+      name: "incomplete with undo removals",
+      response: { complete: false, undo_entries_removed: 3 },
+      incomplete: true,
+      footer: `${partialPurge} ${purgeAdvice}`,
+    },
+    {
+      name: "checkpoint-only removals with a reported failure",
+      response: {
+        complete: true,
+        checkpoints_pruned: [{ name: "pre-edit", files_removed: 1 }],
+      },
+      incomplete: true,
+      footer: `${partialPurge} ${purgeAdvice}`,
+    },
+    {
+      name: "incomplete without removals",
+      response: { complete: false },
+      incomplete: true,
+      footer: purgeAdvice,
+    },
+    {
+      name: "complete without removals",
+      response: { complete: true },
+      incomplete: false,
+      footer: purgeAdvice,
+    },
+  ];
+  for (const { name, response, incomplete, footer } of purgeCases) {
+    test(`renderSafetyResult explains local purge scope: ${name}`, () => {
       const args = { op: "purge", path: "secret.env" };
+      const headerColors: string[] = [];
+      const theme = {
+        ...mockTheme,
+        fg(color: string, text: string) {
+          if (text === "purged") headerColors.push(color);
+          return text;
+        },
+      } as typeof mockTheme;
       const output = renderToString(
         renderSafetyResult(
           makeResult("", {
             path: "secret.env",
-            undo_entries_removed: 3,
-            complete,
-            failures: complete
-              ? []
-              : [{ target: "checkpoint only-secret", error: "permission denied" }],
+            ...response,
+            failures: incomplete
+              ? [{ target: "checkpoint only-secret", error: "permission denied" }]
+              : [],
           }),
           args,
-          mockTheme,
+          theme,
           makeContext(args),
         ),
       );
       expect(output).toContain("purged secret.env");
-      expect(output).toContain("undo backups removed 3");
-      if (complete) {
-        expect(output).not.toContain("not removed");
-      } else {
+      expect(output).toContain(`undo backups removed ${response.undo_entries_removed ?? 0}`);
+      expect(headerColors).toEqual([incomplete ? "warning" : "success"]);
+      if (incomplete) {
+        expect(output).toContain("purged secret.env (incomplete)");
         expect(output).toContain("not removed");
         expect(output).toContain("checkpoint only-secret: permission denied");
+      } else {
+        expect(output).not.toContain("(incomplete)");
+        expect(output).not.toContain("not removed");
       }
-      expect(output).toContain(
-        "This cannot be undone: the copies are gone from the undo history on this computer. An earlier move, archive or backup of this chat may still hold one. If the file held a secret, change that secret.",
-      );
+      expect(output.split("\n").at(-1)?.trim()).toBe(footer);
     });
   }
 
