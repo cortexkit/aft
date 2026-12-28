@@ -72,6 +72,7 @@ fn restored_database_does_not_restore_revoked_grants_or_used_once_answers_or_rer
             &db,
             &program_grants::NewGrant {
                 project_root: dir.path(),
+                project_id: None,
                 worktrees: &[],
                 programs: &[dir.path().join("tool")],
                 card_ref: "card",

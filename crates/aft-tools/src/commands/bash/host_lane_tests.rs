@@ -55,6 +55,7 @@ fn grant(ctx: &AppContext, root: &Path, trees: &[PathBuf], programs: &[&str]) ->
     let conn = db.lock().unwrap();
     program_grants::insert(&conn, &NewGrant {
         project_root: root,
+        project_id: None,
         worktrees: trees,
         programs: &programs,
         card_ref: "fixture-card",
@@ -451,6 +452,7 @@ fn sandbox_escape_list_refuses_a_launch_path_the_agent_can_plant_in() {
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o555)).unwrap();
     program_grants::insert(&ctx.db().unwrap().lock().unwrap(), &NewGrant {
         project_root: &project,
+        project_id: None,
         worktrees: &[],
         programs: &[tool.clone()],
         card_ref: "fixture-card",
@@ -522,6 +524,7 @@ fn drained_project() -> (tempfile::TempDir, PathBuf, PathBuf, AppContext, impl D
 fn grant_paths(ctx: &AppContext, root: &Path, programs: &[PathBuf]) {
     program_grants::insert(&ctx.db().unwrap().lock().unwrap(), &NewGrant {
         project_root: root,
+        project_id: None,
         worktrees: &[],
         programs,
         card_ref: "fixture-card",

@@ -2435,6 +2435,7 @@ mod revoke_policy;
 mod route_lifetime;
 mod worker_server_sandbox;
 pub use route_lifetime::MeaningOpenerGuard;
+mod filter_registry;
 #[path = "context/runtime_handles.rs"]
 mod runtime_handles;
 mod watcher_matcher;
@@ -3344,49 +3345,6 @@ impl AppContext {
         });
         self.bash_compress_flag
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Read-only snapshot of the TOML filter registry, loaded on demand.
-    pub fn filter_registry(&self) -> Arc<compress::toml_filter::FilterRegistry> {
-        self.request_filter_registry_load(false);
-        self.filter_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Returns the shared handle used by the Bash watchdog to load and read
-    /// filters without retaining the context.
-    pub fn shared_filter_registry(&self) -> compress::SharedFilterRegistry {
-        drop(self.filter_registry());
-        self.filter_registry.clone()
-    }
-
-    /// Eagerly reload the TOML filters after configure or a trust change.
-    pub fn reset_filter_registry(&self) {
-        self.request_filter_registry_load(true);
-        drop(self.filter_registry.read());
-    }
-
-    fn request_filter_registry_load(&self, eager: bool) {
-        if let Some(generation) = self.filter_registry.generation_needing_paths(eager) {
-            let config = self.config_unpinned();
-            self.filter_registry
-                .reset(self.filter_registry_paths(&config), Some(generation));
-        }
-    }
-
-    fn filter_registry_paths(&self, config: &Config) -> compress::FilterRegistryPaths {
-        compress::FilterRegistryPaths {
-            // Configure publishes the new harness before updating its runtime mirror.
-            harness: config
-                .harness
-                .clone()
-                .or_else(|| self.harness_opt())
-                .unwrap_or(Harness::Opencode),
-            storage_dir: config.storage_dir.clone(),
-            project_root: config.project_root.clone(),
-            project_filters: config.bash.project_filters,
-        }
     }
 
     #[cfg(test)]

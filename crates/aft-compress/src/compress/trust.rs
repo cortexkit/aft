@@ -4,7 +4,7 @@
 //! because a malicious repository could ship a filter that lies about output
 //! (e.g. strips real test failures and replaces them with `tests: ok`).
 //!
-//! Trust is keyed by canonicalized project root path. Users opt in via
+//! Trust is saved at the canonicalized project root and follows registered projects. Users opt in via
 //! `aft doctor filters trust` (CLI) which calls into [`trust_project`] /
 //! [`untrust_project`].
 //!
@@ -22,6 +22,26 @@ use aft_base::project_trust_journal::{Decision, Replay};
 use aft_base::{fs_lock, private_storage};
 
 const TRUST_FILE: &str = "trusted-filter-projects.json";
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChangeStamp([Option<(u64, std::time::SystemTime)>; 2]);
+
+impl ChangeStamp {
+    pub fn read(storage: &Path) -> Self {
+        Self(
+            [TRUST_FILE, aft_base::project_trust_journal::FILE_NAME].map(|file| {
+                let metadata = fs::metadata(storage.join(file)).ok()?;
+                Some((metadata.len(), metadata.modified().ok()?))
+            }),
+        )
+    }
+}
+
+mod identity;
+pub use identity::{
+    is_project_env_trusted_for, is_project_trusted_for, trust_project_for, untrust_project_for,
+    PROJECT_IDS_FILE,
+};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct TrustState {
@@ -194,6 +214,14 @@ fn read_bounded(path: &Path) -> Option<String> {
 /// Add a project to the trusted set. Returns Ok if the file was updated (or
 /// already trusted).
 pub fn trust_project(storage_dir: &Path, project_root: &Path) -> Result<(), String> {
+    trust_project_for(storage_dir, project_root, None)
+}
+
+fn trust_path_with_id(
+    storage_dir: &Path,
+    project_root: &Path,
+    project_id: Option<&str>,
+) -> Result<(), String> {
     let canonical = project_root
         .canonicalize()
         .map_err(|e| format!("canonicalize {}: {e}", project_root.display()))?;
@@ -201,6 +229,7 @@ pub fn trust_project(storage_dir: &Path, project_root: &Path) -> Result<(), Stri
     with_trust_lock(storage_dir, || {
         let mut replay = Replay::read(storage_dir)?;
         let mut state = load_raw(storage_dir).unwrap_or_default();
+        identity::save_binding(storage_dir, &project, project_id)?;
         state.trusted_projects.insert(project.to_string());
         // Publish the grant before lifting its veto so an interrupted trust
         // cannot activate an old grant restored from a backup.
@@ -215,19 +244,11 @@ pub fn trust_project(storage_dir: &Path, project_root: &Path) -> Result<(), Stri
 
 /// Withdraw trust even if it was inherited or the file no longer has the grant.
 pub fn untrust_project(storage_dir: &Path, project_root: &Path) -> Result<(), String> {
-    let canonical = project_root
-        .canonicalize()
-        .map_err(|e| format!("canonicalize {}: {e}", project_root.display()))?;
-    let project = canonical.to_string_lossy();
-    with_trust_lock(storage_dir, || {
-        // The withdrawal must already hold if publication of the new list is
-        // interrupted, even for readers still looking at the old trust file.
-        Replay::read(storage_dir)?.record(storage_dir, &project, Decision::Untrust)?;
-        let mut state = load_raw(storage_dir).unwrap_or_default();
-        state.trusted_projects.remove(project.as_ref());
-        save(storage_dir, &state)
-    })
-    .map_err(|error| error.to_string())
+    untrust_project_for(
+        storage_dir,
+        project_root,
+        &aft_base::project_permission::ProjectLookup::Standalone,
+    )
 }
 
 /// List all trusted project paths (for `aft doctor filters trust --list`).

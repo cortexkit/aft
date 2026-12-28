@@ -1,6 +1,7 @@
 use super::*;
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 use crate::db::{self, access_asks, access_grants, remote_grant_rows, sandbox_escape_records};
+use aft_base::project_permission::ProjectIndex;
 
 fn scope(agent: &str) -> ScopeKey {
     ScopeKey {
@@ -29,6 +30,7 @@ fn save(
         conn,
         &NewGrant {
             project_root: root,
+            project_id: None,
             worktrees,
             programs,
             card_ref,
@@ -45,6 +47,124 @@ fn assert_program_id(id: &str) {
     let hex = id.strip_prefix("aftg_").unwrap();
     assert_eq!(hex.len(), 24);
     assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+}
+
+fn covers(
+    conn: &Connection,
+    root: &Path,
+    programs: &[PathBuf],
+    verify: impl FnMut(&Path) -> bool,
+) -> rusqlite::Result<bool> {
+    super::covers(conn, root, &ProjectLookup::Standalone, programs, verify)
+}
+
+#[test]
+fn program_grants_follow_registered_identity_not_the_old_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = db::open(&dir.path().join("aft.db")).unwrap();
+    let old = dir.path().join("old");
+    let moved = dir.path().join("moved");
+    let tree = dir.path().join("linked");
+    let programs = [dir.path().join("program")];
+    insert(
+        &conn,
+        &NewGrant {
+            project_root: &old,
+            project_id: Some("pj-first"),
+            worktrees: std::slice::from_ref(&tree),
+            programs: &programs,
+            card_ref: "card",
+            scope: &scope("head"),
+            holder: &GrantHolder::Agent { agent_id: None },
+        },
+    )
+    .unwrap();
+    let project = |id: &str, worktree_of: Option<PathBuf>| {
+        let mut index = ProjectIndex::default();
+        index.add_root("pj-first", moved.clone(), vec![old.clone()]);
+        index.add_root("pj-later", old.clone(), vec![]);
+        ProjectLookup::Resolved {
+            id: Some(id.into()),
+            worktree_of,
+            index,
+        }
+    };
+    let check = |path, lookup, live_tree| {
+        super::covers(&conn, path, lookup, &programs, |source| {
+            live_tree && source == moved
+        })
+        .unwrap()
+    };
+    assert!(!check(&old, &project("pj-later", None), false));
+    assert!(check(&moved, &project("pj-first", None), false));
+    assert!(check(
+        &tree,
+        &project("pj-first", Some(moved.clone())),
+        true
+    ));
+    assert!(!check(
+        &tree,
+        &project("pj-first", Some(moved.clone())),
+        false
+    ));
+    assert!(!check(&tree, &project("pj-later", Some(old.clone())), true));
+    assert!(!check(&old, &ProjectLookup::Unavailable, false));
+}
+
+#[test]
+fn program_grants_bind_legacy_paths_only_to_a_unique_registered_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = db::open(&dir.path().join("aft.db")).unwrap();
+    let old = dir.path().join("old");
+    let moved = dir.path().join("moved");
+    let programs = [dir.path().join("program")];
+    let id = save(&conn, &old, &[], &programs, "head", "card");
+    // Path-derived ids from another writer must be treated like NULL.
+    conn.execute(
+        "UPDATE program_grants SET project_id='pj-implicit1-test' WHERE id=?1",
+        [&id],
+    )
+    .unwrap();
+    let check = |root, id: &str, ambiguous| {
+        let mut index = ProjectIndex::default();
+        index.add_root("pj-first", moved.clone(), vec![old.clone()]);
+        if ambiguous {
+            index.add_root("pj-later", old.clone(), vec![]);
+        }
+        let lookup = ProjectLookup::Resolved {
+            id: Some(id.into()),
+            worktree_of: None,
+            index,
+        };
+        super::covers(&conn, root, &lookup, &programs, |_| false).unwrap()
+    };
+    assert!(!check(&moved, "pj-first", true));
+    assert!(!check(&old, "pj-later", true));
+    assert_eq!(
+        list(&conn, None).unwrap()[0].project_id.as_deref(),
+        Some("pj-implicit1-test")
+    );
+    assert!(check(&moved, "pj-first", false));
+    assert_eq!(
+        list(&conn, None).unwrap()[0].project_id.as_deref(),
+        Some("pj-first")
+    );
+    assert!(check(&moved, "pj-first", true));
+    assert!(!check(&old, "pj-later", true));
+}
+
+#[test]
+fn program_grants_install_adds_id_to_the_original_table() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(DDL).unwrap();
+    conn.execute_batch("ALTER TABLE program_grants DROP COLUMN project_id")
+        .unwrap();
+    conn.execute_batch("INSERT INTO program_grants (id, project_root, worktrees, programs, granted_at_ms, card_ref, scope_owner, scope_ref, scope_epoch, worker) VALUES ('old','/old','[]','[]',1,'card','owner','head','1',0)").unwrap();
+    assert!(list(&conn, None).unwrap()[0].project_id.is_none());
+    install(&conn).unwrap();
+    install(&conn).unwrap();
+    assert!(has_project_id(&conn).unwrap());
+    assert!(list(&conn, None).unwrap()[0].project_id.is_none());
 }
 
 #[test]

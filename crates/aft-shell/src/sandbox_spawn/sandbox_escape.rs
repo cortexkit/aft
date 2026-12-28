@@ -159,6 +159,7 @@ fn paths_for_offer<'a>(paths: impl ExactSizeIterator<Item = &'a PathBuf>) -> Opt
 #[derive(Debug)]
 pub struct ProgramOffer {
     pub member: AlwaysPrograms,
+    pub project_id: Option<String>,
     save: std::sync::OnceLock<()>,
     watch: std::sync::OnceLock<()>,
 }
@@ -250,6 +251,7 @@ pub struct ProgramOfferDraft {
     grant_id: String,
     member: AlwaysPrograms,
     saved: std::sync::Arc<SavedAuthority>,
+    project_id: Option<String>,
 }
 
 /// Reads the project's worktree registrations, so call it with the database
@@ -268,11 +270,27 @@ pub fn draft_program_offer(
         grant_id: grant_id.to_owned(),
         member: AlwaysPrograms::for_project(&root, &basis.programs)?,
         saved: basis.saved,
+        project_id: None,
     })
 }
 
 #[cfg(unix)]
 impl ProgramOfferDraft {
+    pub fn identify(
+        mut self,
+        lookup: impl FnOnce(&Path) -> aft_base::project_permission::ProjectLookup,
+    ) -> Option<Self> {
+        let project = lookup(Path::new(&self.member.project_root));
+        if matches!(
+            project,
+            aft_base::project_permission::ProjectLookup::Unavailable
+        ) {
+            return None;
+        }
+        self.project_id = project.id().map(str::to_owned);
+        Some(self)
+    }
+
     pub fn grant_id(&self) -> &str {
         &self.grant_id
     }
@@ -297,6 +315,7 @@ impl ProgramOfferDraft {
         grant.escape_card.programs.take()?;
         let offer = std::sync::Arc::new(ProgramOffer {
             member: self.member,
+            project_id: self.project_id,
             save: Default::default(),
             watch: Default::default(),
         });
