@@ -745,6 +745,8 @@ pub struct BgTaskSnapshot {
     pub timeout_cleanup: Option<super::process::TimeoutCleanup>,
     #[serde(skip)]
     pub timeout_waiting_on_local_approval: bool,
+    #[serde(skip)]
+    pub ssh_disconnect_after_question: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_marker_unavailable: Option<String>,
     pub child_pid: Option<u32>,
@@ -833,10 +835,11 @@ pub struct BgTaskSnapshot {
 }
 
 impl BgTaskSnapshot {
-    pub fn timeout_approval_note(&self) -> Option<&'static str> {
-        completion_preview::timeout_approval_note(
+    pub fn approval_ending_note(&self) -> Option<&'static str> {
+        completion_preview::approval_ending_note(
             &self.info.status,
             self.timeout_waiting_on_local_approval,
+            self.ssh_disconnect_after_question,
         )
     }
     /// The line for a stop, by a time limit or anything else, that could not

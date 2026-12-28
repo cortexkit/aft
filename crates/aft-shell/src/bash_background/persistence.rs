@@ -646,6 +646,9 @@ pub struct PersistedTask {
     /// A local-secret card was still open when the command's timeout fired.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) timeout_waiting_on_local_approval: bool,
+    /// Captured stderr showed an SSH disconnect after a local sign-in question.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) ssh_disconnect_after_question: bool,
     /// What a local stop could verify about the command's processes, distinct
     /// from the command's exit status. Saved records already use this name, from
     /// when only time limits checked.
@@ -851,6 +854,7 @@ impl PersistedTask {
             group_kill_sent: false,
             timeout_cleanup: None,
             timeout_waiting_on_local_approval: false,
+            ssh_disconnect_after_question: false,
             group_member_identities: Vec::new(),
             group_member_identities_truncated: false,
             completion_delivered: !notify_on_completion,
@@ -960,6 +964,7 @@ impl PersistedTask {
         let finished_at = unix_millis();
         self.status = status;
         self.timeout_waiting_on_local_approval &= self.status == BgTaskStatus::TimedOut;
+        self.ssh_disconnect_after_question &= self.status == BgTaskStatus::Failed;
         self.exit_code = exit_code;
         self.finished_at = Some(finished_at);
         self.duration_ms = Some(finished_at.saturating_sub(self.started_at));
@@ -1078,6 +1083,7 @@ impl From<BashTaskRow> for PersistedTask {
             group_kill_sent: false,
             timeout_cleanup: None,
             timeout_waiting_on_local_approval: false,
+            ssh_disconnect_after_question: false,
             group_member_identities: Vec::new(),
             group_member_identities_truncated: false,
             completion_delivered: row.completion_delivered,

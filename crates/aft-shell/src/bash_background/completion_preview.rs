@@ -120,9 +120,11 @@ pub(super) fn append_ending_notices(
     envelope: Option<&ListEnvelope>,
 ) {
     let trailer = envelope.map(aft_compress::bash_list_surface::envelope_trailer);
-    if let Some(note) =
-        timeout_approval_note(&metadata.status, metadata.timeout_waiting_on_local_approval)
-    {
+    if let Some(note) = approval_ending_note(
+        &metadata.status,
+        metadata.timeout_waiting_on_local_approval,
+        metadata.ssh_disconnect_after_question,
+    ) {
         crate::local_secret::refusal::append_ending_line(output_preview, note, trailer.as_deref());
     }
     if let Some(refusal) = &metadata.sudo_refusal {
@@ -140,9 +142,16 @@ pub(super) fn append_ending_notices(
     secret_custody::append_lines(output_preview, &metadata.saved_key_lines, envelope);
 }
 
-pub(super) fn timeout_approval_note(status: &BgTaskStatus, waiting: bool) -> Option<&'static str> {
-    (waiting && *status == BgTaskStatus::TimedOut)
-        .then_some("It was still waiting for the person's answer to the card.")
+pub(super) fn approval_ending_note(
+    status: &BgTaskStatus,
+    waiting: bool,
+    ssh_disconnect: bool,
+) -> Option<&'static str> {
+    match status {
+        BgTaskStatus::TimedOut if waiting => Some("It was still waiting for the person's answer to the card."),
+        BgTaskStatus::Failed if ssh_disconnect => Some("SSH reported a lost connection after the sign-in question. Check what ran before trying again."),
+        _ => None,
+    }
 }
 
 impl BgCompletion {

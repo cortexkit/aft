@@ -562,7 +562,7 @@ pub(crate) fn append_ending_notices(
         .bash_output_list_envelope
         .as_ref()
         .map(crate::list_surfaces::bash::envelope_trailer);
-    if let Some(note) = snapshot.timeout_approval_note() {
+    if let Some(note) = snapshot.approval_ending_note() {
         crate::local_secret::refusal::append_ending_line(
             &mut snapshot.output_preview,
             note,

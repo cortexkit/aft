@@ -2748,5 +2748,6 @@ mod legacy_root_task_repair_tests {
 pub mod progress;
 #[doc(hidden)]
 pub mod secrets;
+mod ssh_disconnect;
 #[doc(hidden)]
 pub use pty_input::{PtyWriteError, INPUT_DEADLINE};
