@@ -114,27 +114,25 @@ mod tests {
     fn permission_project_worktree_resolves_to_the_relocated_checkout() {
         let reply = serde_json::from_str(
             r#"{
-            "via":"worktree", "worktreeOf":"/fixture/moved", "projectId":"pj-first",
-            "canonicalRoot":"/fixture/linked", "gone":false, "generation":7,
-            "incarnation":"fixture", "workspaceId":null, "workspaceRoot":null, "projectName":null
+            "via":"worktree", "worktreeOf":"/work/orchard-2027", "projectId":"pj-0123456789abcdef",
+            "canonicalRoot":"/work/linked", "gone":false, "generation":3,
+            "incarnation":"0123456789abcdef", "workspaceId":null, "workspaceRoot":null, "projectName":null
         }"#,
         )
         .unwrap();
-        let projects = serde_json::from_str(
-            r#"{
-            "generation":7, "incarnation":"fixture", "projects":[{
-                "projectId":"pj-first", "implicit":false, "roots":["/fixture/moved"],
-                "rootRecords":[{"root":"/fixture/moved", "replacedRoots":["/fixture/old"]}]
-            }]
-        }"#,
+        let projects = serde_json::from_str::<cortexkit_project_identity::Outcome<Enumerate>>(
+            include_str!("../../tests/fixtures/agent_data/project-relocate-v1/enumerate.json"),
         )
         .unwrap();
-        let lookup = resolved(reply, projects);
-        assert_eq!(lookup.id(), Some("pj-first"));
-        assert_eq!(lookup.worktree_of(), Some(Path::new("/fixture/moved")));
+        let cortexkit_project_identity::Outcome::Success(projects) = projects else {
+            panic!("the enumeration fixture must be a successful reply");
+        };
+        let lookup = resolved(reply, projects.result);
+        assert_eq!(lookup.id(), Some("pj-0123456789abcdef"));
+        assert_eq!(lookup.worktree_of(), Some(Path::new("/work/orchard-2027")));
         assert_eq!(
-            lookup.legacy_binding(Path::new("/fixture/old"), None),
-            Some("pj-first")
+            lookup.legacy_binding(Path::new("/work/orchard"), None),
+            Some("pj-0123456789abcdef")
         );
     }
 }

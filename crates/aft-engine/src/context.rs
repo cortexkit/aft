@@ -3347,26 +3347,6 @@ impl AppContext {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(test)]
-    pub fn filter_registry_rebuild_count_for_test(&self) -> u64 {
-        self.filter_registry.rebuild_count_for_test()
-    }
-
-    /// Whether the compiled filter registry is resident.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn filter_registry_loaded(&self) -> bool {
-        self.filter_registry.is_loaded()
-    }
-
-    /// Remove an idle root's compiled filters. A foreground read or the next
-    /// background Bash spawn repopulates the cache. Immutable compiled builtin
-    /// regexes remain shared by the process.
-    pub(crate) fn take_filter_registry(&self) -> Arc<compress::toml_filter::FilterRegistry> {
-        let registry = self.filter_registry.release();
-        self.filter_registry_released.store(true, Ordering::Release);
-        registry
-    }
-
     /// Load the filters again if idle eviction took them. A background bash
     /// task's output is compressed on the watchdog thread through the shared
     /// handle, which cannot discover the inputs for a released registry. A root
@@ -4921,7 +4901,7 @@ impl AppContext {
         // Keep derived backend, view and watcher state in the same order as snapshots.
         // Acquire before the config lock; effects may read config after the swap.
         let _publication = self.config_publication.lock();
-        let (next, project_root_changed) = {
+        let (next, project_root_changed, refresh_filters) = {
             let mut guard = self
                 .config
                 .write()
@@ -4950,19 +4930,17 @@ impl AppContext {
             // that spelling is the memo key for containment-root resolution.
             let changed = guard.project_root.as_ref().map(|root| root.as_os_str())
                 != next.project_root.as_ref().map(|root| root.as_os_str());
-            if guard.bash.project_filters != next.bash.project_filters {
-                // Configure and live reload both publish here. Defer file reads
-                // to the next foreground or background compression.
-                self.filter_registry
-                    .reset(self.filter_registry_paths(&next), None);
-            }
+            let refresh_filters = self.stage_filter_registry_for_config(&guard, &next, changed);
             if guard.sandbox.read_deny != next.sandbox.read_deny {
                 self.forget_status_bar_counts();
             }
             *guard = Arc::clone(&next);
             crate::config_live::publish_process_settings(&next);
-            (next, changed)
+            (next, changed, refresh_filters)
         };
+        if refresh_filters {
+            self.request_filter_registry_load(true);
+        }
         if replace_pin {
             replace_pinned_config(self.config_pin_key(), &next);
         }

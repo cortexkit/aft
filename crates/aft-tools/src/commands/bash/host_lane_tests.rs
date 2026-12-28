@@ -177,6 +177,26 @@ fn sandbox_escape_list_uses_live_coverage_and_never_replaces_a_spent_token() {
 }
 
 #[test]
+fn sandbox_escape_list_uses_a_card_if_the_configured_project_service_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    let ctx = context(&project, &dir.path().join("storage"));
+    grant(&ctx, &project, &[], &["seq"]);
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let _reader = gate.start_for_test();
+    gate.drain_for_test();
+    let request = request("seq 2");
+    assert_header(&output(&ctx, &request, &launch(&request, &ctx)));
+
+    ctx.app().set_subc_connection_file(dir.path().join("missing-subc-connection.json"));
+    let mut next = request.clone();
+    next.session_id = Some("second-session".into());
+    card(&launch(&next, &ctx));
+}
+
+#[test]
 fn sandbox_escape_list_header_survives_compression_and_status_truncation() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");

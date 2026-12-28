@@ -1,0 +1,30 @@
+{
+  "result": {
+    "generation": 3,
+    "incarnation": "0123456789abcdef",
+    "projects": [
+      {
+        "implicit": false,
+        "name": "Orchard",
+        "projectId": "pj-0123456789abcdef",
+        "refKind": "local",
+        "rootRecords": [
+          {
+            "approval": {"journalSeq": 3, "state": "approved"},
+            "fileId": "123:1",
+            "identity": "bound",
+            "incarnation": {"kind": "token", "value": "00000000000000000000000000000002"},
+            "registrationEpoch": "0000000000000003",
+            "registrationRevision": "rev1:3:0000000000000002",
+            "remotes": [],
+            "replacedRoots": ["/work/orchard"],
+            "root": "/work/orchard-2027"
+          }
+        ],
+        "roots": ["/work/orchard-2027"],
+        "sharedRepositories": []
+      }
+    ],
+    "workspaces": []
+  }
+}

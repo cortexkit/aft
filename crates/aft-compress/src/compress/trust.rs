@@ -23,7 +23,7 @@ use aft_base::{fs_lock, private_storage};
 
 const TRUST_FILE: &str = "trusted-filter-projects.json";
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ChangeStamp([Option<(u64, std::time::SystemTime)>; 2]);
 
 impl ChangeStamp {
