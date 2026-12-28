@@ -355,8 +355,7 @@ pub(super) struct Combined {
 }
 
 impl Combined {
-    /// Pin the sampled files once for the scan. Reading through their handles
-    /// avoids revalidating the task bundle on every window.
+    /// Validate and pin the capture files once for all scan windows.
     pub(super) fn open(buffer: &BgBuffer) -> Option<Self> {
         let (stdout_file, stdout, stdout_removed) =
             buffer.sample_for_display(StreamKind::Stdout).ok()?;

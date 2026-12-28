@@ -1328,11 +1328,11 @@ impl WatchJob {
                     && scan.has_more
                     && found.end() == scan.buffer.len();
                 if !end_dependent {
+                    // A capped file may begin mid-credential, and a live
+                    // stream may end before the rest of a credential arrives.
+                    let starts_capture = scan.base == 0 && page.removed_prefix == 0;
+                    let ends_capture = snapshot.info.status.is_terminal() && !scan.has_more;
                     if let Some(masked_match) = masked_match {
-                        // A capped file's new first byte is not necessarily the
-                        // start of a line or of a credential in the original output.
-                        let starts_capture = scan.base == 0 && page.removed_prefix == 0;
-                        let ends_capture = snapshot.info.status.is_terminal() && !scan.has_more;
                         *masked_match = self.registry.masked_watch_match(
                             &self.task_id,
                             &self.session,
@@ -1351,7 +1351,7 @@ impl WatchJob {
                             &self.storage_dir,
                             &scan.buffer,
                             found.range(),
-                            (scan.base == 0 && page.removed_prefix == 0, !scan.has_more),
+                            (starts_capture, ends_capture),
                         )
                     };
                     return Some((reply_match, scan.base + found.start() as u64, label));

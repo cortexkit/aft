@@ -194,6 +194,20 @@ fn agent_output_watch_matches_raw_but_only_echoes_the_literal_pattern() {
     );
     assert_eq!(reply.data["waited"]["match"], "ghp_0000");
     assert!(!reply.data.to_string().contains(&key));
+
+    append(&subject.paths().stdout, b"cfat_XXXXXXXXXX");
+    let mut watch = subject.job(None);
+    watch.pattern = Some(WaitPattern::Regex(
+        regex::bytes::Regex::new(r"cfat_X+").unwrap(),
+    ));
+    let waited = watch.wait(&cancellation).unwrap();
+    let reply = watch.reply(
+        "in-flight",
+        watch.observed_status(PREVIEW_BYTES).unwrap(),
+        &waited,
+    );
+    assert_eq!(reply.data["waited"]["match"], "<REDACTED_SECRET>");
+    assert!(!reply.data.to_string().contains("cfat_XXXXXXXXXX"));
 }
 
 /// Runs `event` after a few looks that found nothing. The very next look has

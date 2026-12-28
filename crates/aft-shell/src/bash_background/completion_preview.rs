@@ -756,9 +756,11 @@ impl BgTaskRegistry {
                     WATCH_PREVIEW_LINE_CAP_BYTES,
                 )
             });
-        result
-            .map(|(matched, _)| matched)
-            .unwrap_or_else(|unavailable| unavailable.reason.into())
+        match result {
+            Ok((matched, _)) => matched,
+            Err(error) if error.restart => error.reason.into(),
+            Err(_) => crate::log_redact::SECRET_PLACEHOLDER.into(),
+        }
     }
 
     pub(super) fn render_watch_preview_window_with_source(
