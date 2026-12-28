@@ -17,9 +17,11 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
+mod places;
 mod programs;
 mod vault;
 
+pub use places::CredentialPlaces;
 pub use programs::LoginProgram;
 
 use crate::policy_path::{contains_resolved, PolicyPaths};
@@ -182,6 +184,7 @@ pub fn cargo_credential_denies(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoginFloor {
     paths: Vec<PathBuf>,
+    vault: Vec<PathBuf>,
     /// Each Cargo home's `credentials`: a name that only starts like this is
     /// closed too, such as `credentials.toml.new`.
     cargo: Vec<PathBuf>,
@@ -217,12 +220,14 @@ impl LoginFloor {
         getenv: impl Fn(&str) -> Option<OsString>,
     ) -> Self {
         let mut logins = BTreeSet::new();
+        let mut vaults = BTreeSet::new();
         let mut cargo_homes = BTreeSet::new();
         for home in [Some(home), account].into_iter().flatten() {
             if !home.is_absolute() {
                 continue;
             }
             logins.extend(home_logins(home, &getenv));
+            vaults.extend(vault::locations(home, &getenv));
             // `resolved` below resolves the links, and falls back to the
             // written path where the sandbox would refuse to start.
             let (overrides, cargo) =
@@ -250,8 +255,10 @@ impl LoginFloor {
         let sorted = |paths: BTreeSet<PathBuf>| paths.into_iter().collect();
         let paths = sorted(logins.into_iter().flat_map(&mut names).collect());
         let agent = sorted(agent.flat_map(&mut names).collect());
+        let vault = sorted(vaults.into_iter().flat_map(&mut names).collect());
         Self {
             paths,
+            vault,
             agent,
             cargo: sorted(
                 cargo_homes
@@ -275,6 +282,16 @@ impl LoginFloor {
             .find(|login| contains_resolved(path, login))
             .or_else(|| self.cargo.iter().find(|prefix| starts_like(path, prefix)))
             .map(PathBuf::as_path)
+    }
+
+    /// The login wording does not describe the vault, even when its key file
+    /// is outside CortexKit's directories.
+    pub(crate) fn is_personal_login(&self, path: &Path) -> bool {
+        self.holding(path).is_some()
+            && !self
+                .vault
+                .iter()
+                .any(|vault| contains_resolved(path, vault))
     }
 
     /// A login at or below `folder`, with its links resolved.
@@ -667,6 +684,13 @@ mod login_floor_tests {
                 policy.decide_command_target(AccessOperation::Read, closed),
                 AccessDecision::Deny(_)
             ));
+            assert_eq!(
+                policy.floor_denial_message(AccessOperation::Read, closed, closed, false),
+                format!(
+                    "path '{}' is denied by the access policy floor",
+                    closed.display()
+                )
+            );
         }
         let beside = home.join("keys/notes.txt");
         std::fs::write(&beside, "open").unwrap();

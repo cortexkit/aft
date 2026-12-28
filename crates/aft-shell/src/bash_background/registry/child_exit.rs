@@ -389,9 +389,10 @@ impl BgTaskRegistry {
         let mut retired_pty_runtime = None;
         // Read the output before taking the lock for the transition.
         let found = match marker {
-            ExitMarker::Code(code) if code != 0 => task
+            ExitMarker::Code(code) => task
                 .lock_state()
                 .ok()
+                .filter(|state| code != 0 || state.metadata.closed_logins.is_some())
                 .map(|state| {
                     let enforced = state.io_handles.as_ref().map(TaskIoHandles::enforced);
                     (state.metadata.clone(), state.buffer.clone(), enforced)

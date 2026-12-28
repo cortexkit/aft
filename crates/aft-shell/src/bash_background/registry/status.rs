@@ -129,7 +129,7 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         execution_mode: metadata.execution_mode.clone(),
         sudo_refusal: metadata.sudo_refusal.clone(),
         app_launch_blocked: metadata.app_launch_blocked,
-        missed_login: metadata.missed_login,
+        missed_login: metadata.missed_login.clone(),
         saved_key_write_refused: metadata.saved_key_write_refused,
         changed_files: None,
         info: BgTaskInfo {

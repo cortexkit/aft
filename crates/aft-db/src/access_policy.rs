@@ -1460,6 +1460,10 @@ impl AccessPolicy {
                 return message;
             }
             match floor.rule {
+                FloorRule::CredentialPath if self.logins.is_personal_login(&floor.path) => {
+                    let path = original.display();
+                    return format!("'{path}' is among the person's saved keys and logins. AFT never opens those for an agent. If you need something from it, ask the person.");
+                }
                 FloorRule::AftStorage => return aft_storage_denial_message(original.display()),
                 FloorRule::CortexkitModuleState => {
                     // The state-folder name comes from the resolved path, even through an alias.
@@ -2642,7 +2646,7 @@ mod tests {
             (".local/state/cortexkit/alfonso/state.json", "path '<path>' is in the alfonso module's state folder. AFT's file tools never open it. Use the alfonso module's own commands, or ask the agent that owns it."),
             (".local/share/cortexkit/aft/aft.db", "path '<path>' is in AFT's own storage, which file tools never open. For a shell task's output, use bash_status."),
             ("denied", "path '<path>' is denied by the access policy floor"),
-            (".ssh/id_ed25519", "path '<path>' is denied by the access policy floor"),
+            (".ssh/id_ed25519", "'<path>' is among the person's saved keys and logins. AFT never opens those for an agent. If you need something from it, ask the person."),
             (".local/share/cortexkit/run/subc-connection.json", "path '<path>' is denied by the access policy floor"),
             (".local/state/cortexkit", "path '<path>' is denied by the access policy floor"),
         ] {

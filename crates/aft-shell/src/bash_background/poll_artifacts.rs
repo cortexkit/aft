@@ -243,16 +243,7 @@ impl TaskPollObservations {
 
 impl BgTask {
     pub(super) fn sandbox_marker_present(&self) -> bool {
-        const MARKER: &[u8] = b"sandbox_unavailable";
-        // An empty marker is created at launch. Only positive observations
-        // need to resolve the layout and read the marker's contents.
-        #[cfg(test)]
-        super::super::persistence::work_counts::record_stat();
-        fs::symlink_metadata(&self.paths.sandbox_unavailable)
-            .is_ok_and(|m| m.is_file() && m.len() == MARKER.len() as u64)
-            && open_task_artifact(&self.paths, TaskArtifact::SandboxUnavailable)
-                .and_then(|mut file| file.read_all())
-                .is_ok_and(|bytes| bytes == MARKER)
+        super::super::persistence::sandbox_marker_present(&self.paths)
     }
 
     pub(super) fn poll_output_preview(

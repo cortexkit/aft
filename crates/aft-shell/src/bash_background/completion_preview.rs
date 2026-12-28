@@ -126,7 +126,7 @@ pub(super) fn append_ending_notices(
     sandbox_refusal::append_notices(
         output_preview,
         metadata.app_launch_blocked,
-        metadata.missed_login,
+        metadata.missed_login.as_ref(),
         metadata.saved_key_write_refused,
         trailer.as_deref(),
     );

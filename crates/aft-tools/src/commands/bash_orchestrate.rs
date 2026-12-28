@@ -1447,7 +1447,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
             sandbox_refusal::append_notices(
                 &mut output,
                 snapshot.app_launch_blocked,
-                snapshot.missed_login,
+                snapshot.missed_login.as_ref(),
                 snapshot.saved_key_write_refused,
                 None,
             );
@@ -1466,7 +1466,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
             sandbox_refusal::append_notices(
                 &mut output,
                 snapshot.app_launch_blocked,
-                snapshot.missed_login,
+                snapshot.missed_login.as_ref(),
                 snapshot.saved_key_write_refused,
                 None,
             );
@@ -2136,7 +2136,7 @@ mod tests {
         let program = aft_db::login_files::LoginProgram::Gh;
         let closed = "AFT's sandbox keeps the person's saved logins closed to this shell, so `gh` finds none, even if they are logged in.";
         for can_ask in [true, false] {
-            let missed = MissedLogin { program, can_ask };
+            let missed = MissedLogin::Program { program, can_ask };
             let line = if can_ask {
                 format!("{closed} {WAY_OUT}")
             } else {
@@ -2155,6 +2155,26 @@ mod tests {
             crate::commands::bash_status::append_ending_notices(&mut snapshot);
             assert_eq!(snapshot.output_preview, format!("command output\n{line}"));
         }
+    }
+
+    #[test]
+    fn closed_login_place_renders_after_success_in_foreground_and_status() {
+        use crate::bash_background::closed_login::MissedLogin;
+        let line = "AFT's sandbox keeps ~/.ssh closed to this shell, so its files look as if they weren't there.";
+        let mut snapshot = snapshot("listing", false, None, BgTaskStatus::Completed, Some(0));
+        snapshot.missed_login = Some(MissedLogin::Place {
+            place: "~/.ssh".into(),
+            can_ask: false,
+        });
+        let foreground = foreground_result_response("closed", snapshot.clone());
+        let output = foreground.data["output"].as_str().unwrap();
+        assert_eq!(output.matches(line).count(), 1, "{output}");
+        assert!(
+            output.contains(&format!("listing\n{line}\n[task bash-test]")),
+            "{output}"
+        );
+        crate::commands::bash_status::append_ending_notices(&mut snapshot);
+        assert_eq!(snapshot.output_preview, format!("listing\n{line}"));
     }
 
     #[test]
