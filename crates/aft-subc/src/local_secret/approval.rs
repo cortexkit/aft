@@ -316,16 +316,18 @@ impl Broker {
         // The vault does not distinguish an identical command from the first
         // one. Hold its slot until the vault answers the first prompt or the
         // approval is dropped, so another command cannot use it first.
-        let acquire = self.sudo_grants.acquire(&wire);
-        tokio::pin!(acquire);
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(CARD_OPEN_MS as u64);
-        let lease = loop {
-            tokio::select! {
-                lease = &mut acquire => break lease,
-                () = tokio::time::sleep(Duration::from_millis(25)) => {
-                    self.check(Program::Sudo)?;
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(nothing(Program::Sudo, NothingGiven::SudoNotStarted));
+        let lease = {
+            let acquire = self.sudo_grants.acquire(&wire);
+            tokio::pin!(acquire);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(CARD_OPEN_MS as u64);
+            loop {
+                tokio::select! {
+                    lease = &mut acquire => break lease,
+                    () = tokio::time::sleep(Duration::from_millis(25)) => {
+                        self.check(Program::Sudo)?;
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(nothing(Program::Sudo, NothingGiven::SudoNotStarted));
+                        }
                     }
                 }
             }
