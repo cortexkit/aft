@@ -248,6 +248,9 @@ pub(super) fn ready_end(bytes: &[u8], values: &SecretValues) -> usize {
     })
 }
 
+/// An address that ends inside its password, before the `@` that the masking
+/// rule looks for. Up to five digits after the colon are a port, and `[` starts
+/// an IPv6 address.
 fn unfinished_url_password_at_end(text: &str) -> bool {
     let word = text.rsplit(char::is_whitespace).next().unwrap_or_default();
     let Some((_, authority)) = word.rsplit_once("://") else {
