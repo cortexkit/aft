@@ -59,6 +59,7 @@ class Refused(Exception):
 def needed_artifacts(commit: str) -> list[str]:
     return [
         "installer-assets",
+        "direct-downloads",
         f"tested-darwin-arm64-{commit}", f"signed-darwin-x64-{commit}",
         f"tested-win32-x64-{commit}", f"tested-linux-x64-{commit}",
         "linux-arm64", "win32-arm64",

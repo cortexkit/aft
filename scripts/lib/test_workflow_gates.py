@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -764,6 +765,57 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         self.assertEqual(pr_job["if"], "${{ github.event_name == 'pull_request' }}")
         for key in ("manifest-paths", "target", "features", "program-name"):
             self.assertEqual(pr_step["with"][key], linux["with"][key])
+
+    def test_direct_downloads_ship_only_after_the_installer_checks_the_tested_bytes(self) -> None:
+        jobs = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]
+        build = jobs["installer-assets"]["steps"]
+        publish = jobs["github-release"]["steps"]
+        pack, save, fetch, check = (
+            "Pack and verify direct downloads", "Save tested direct downloads",
+            "Download tested direct downloads", "Verify direct downloads against tested programs",
+        )
+        steps = {step.get("name"): step for step in build + publish}
+        for job, names in ((build, ["Prepare installer binaries", pack, save]),
+                           (publish, ["Prepare release assets", fetch, check, "Generate checksums", "Create GitHub Release"])):
+            positions = [job.index(steps[name]) for name in names]
+            self.assertEqual(positions, sorted(positions))
+        for name in (pack, save, fetch, check):
+            self.assertNotIn("if", steps[name])
+            self.assertNotIn("continue-on-error", steps[name])
+        self.assertEqual(steps[save]["with"]["name"], "direct-downloads")
+        self.assertEqual(steps[save]["with"]["path"], "direct-downloads/*.gz")
+        self.assertEqual(steps[fetch]["with"], {
+            "run-id": "${{ needs.tested-run.outputs.run_id }}", "github-token": "${{ github.token }}",
+            "name": "direct-downloads", "path": "release-assets",
+        })
+
+        def run(name):
+            command = steps[name]["run"].replace("scripts/direct-downloads.mjs", shlex.quote(str(self.root / "scripts/direct-downloads.mjs")))
+            return subprocess.run(["bash", "-ec", command], cwd=self.workdir, capture_output=True, text=True)
+
+        binaries = [f"aft-{os_name}-{arch}" for os_name in ("darwin", "linux") for arch in ("arm64", "x64")]
+        binaries += [f"{name}-win32-{arch}.exe" for name in ("aft", "aft-mxc-launch") for arch in ("arm64", "x64")]
+        for name in binaries:
+            (self.output / name).write_bytes(name.encode())
+        result = run(pack)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        packed = self.workdir / "direct-downloads"
+        self.assertEqual({p.name for p in packed.iterdir()}, {name + ".gz" for name in binaries})
+        for name in binaries:
+            archive = packed / (name + ".gz")
+            self.assertEqual(gzip.decompress(archive.read_bytes()), name.encode())
+            archive.rename(self.output / archive.name)
+        for step in (check, "Generate checksums"):
+            result = run(step)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set((self.output / "checksums.sha256").read_text().splitlines()), {
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}" for path in self.output.glob("aft-*")
+        })
+        (self.output / "aft-win32-x64.exe.gz").write_bytes(gzip.compress(b"different program"))
+        self.assertNotEqual(run(check).returncode, 0)
+        with (self.output / "aft-win32-x64.exe").open("wb") as program:
+            program.truncate(256 * 1024 * 1024 + 1)
+        self.assertIn("268435457", run(check).stderr)
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("zip", "shasum", "sha256sum")), "requires release host ZIP and checksum tools")
     def test_release_workflow_publishes_each_windows_launcher_and_checksum(self) -> None:

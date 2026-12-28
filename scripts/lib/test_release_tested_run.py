@@ -100,7 +100,7 @@ class TestedRunTests(unittest.TestCase):
             "run_attempt": 1, "html_url": f"https://github.com/{REPO}/actions/runs/{number}",
             "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO}, **changes,
         }
-        names = ["installer-assets", "linux-arm64", "win32-arm64", "linux-arm64-debug", "linux-x64-debug",
+        names = ["installer-assets", "direct-downloads", "linux-arm64", "win32-arm64", "linux-arm64-debug", "linux-x64-debug",
                  "windows-arm64-pdb", "windows-x64-pdb", f"shipped-linux-x64-{commit}"]
         names += [f"{name}-{commit}" for name in
                   ("tested-darwin-arm64", "signed-darwin-x64", "tested-win32-x64", "tested-linux-x64")]
@@ -201,7 +201,7 @@ class TestedRunTests(unittest.TestCase):
         self.add_run(1)
         artifacts = self.state["artifacts"]["1"]
         needed = [artifact for artifact in artifacts if not artifact["name"].startswith("shipped-")]
-        self.assertEqual(len(needed), 11)
+        self.assertEqual(len(needed), 12)
         for artifact in needed:
             with self.subTest(artifact=artifact["name"]):
                 artifact["expired"] = True

@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { readBinaryIdentity, writeBinaryIdentitySidecar } from "../binary-identity.js";
 import {
   __setNpmPlatformPackageForTests,
@@ -26,6 +27,7 @@ import { acquireEnv } from "./test-utils/env-guard.js";
 
 const version = "1.2.3";
 const launcherName = "aft-mxc-launch.exe";
+const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 const arch = Object.getOwnPropertyDescriptor(process, "arch")!;
 
@@ -40,11 +42,7 @@ let flatBinary: string;
 function writeTrustedFixture(path: string, bytes: string, fixtureVersion = version): void {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, bytes);
-  writeBinaryIdentitySidecar(
-    path,
-    fixtureVersion,
-    createHash("sha256").update(bytes).digest("hex"),
-  );
+  writeBinaryIdentitySidecar(path, fixtureVersion, sha256(bytes));
 }
 
 beforeEach(async () => {
@@ -138,20 +136,24 @@ test("Windows GitHub fallback verifies and caches the ARM64 binary and launcher 
     ["aft-win32-arm64.exe", "GitHub ARM binary"],
     ["aft-mxc-launch-win32-arm64.exe", "GitHub ARM launcher"],
   ]);
+  const compressed = new Map([...assets].map(([name, bytes]) => [`${name}.gz`, gzipSync(bytes)]));
   const checksums = [...assets]
-    .map(([name, bytes]) => `${createHash("sha256").update(bytes).digest("hex")}  ${name}\n`)
+    .map(
+      ([name, bytes]) =>
+        `${sha256(bytes)}  ${name}\n${sha256(compressed.get(`${name}.gz`)!)}  ${name}.gz\n`,
+    )
     .join("");
   const fetched: string[] = [];
   const fetchMock = spyOn(globalThis, "fetch").mockImplementation(async (url) => {
     const name = String(url).split(`/releases/download/v${version}/`)[1];
     if (!name) return new Response(null, { status: 404 });
     fetched.push(name);
-    const bytes = name === "checksums.sha256" ? checksums : assets.get(name);
+    const bytes = name === "checksums.sha256" ? checksums : compressed.get(name);
     return bytes ? new Response(bytes) : new Response(null, { status: 404 });
   });
   try {
     await expect(findBinary(version)).resolves.toBe(cachedBinary);
-    expect(fetched.sort()).toEqual([...assets.keys(), "checksums.sha256"].sort());
+    expect(fetched.sort()).toEqual([...compressed.keys(), "checksums.sha256"].sort());
     expect(readFileSync(cachedBinary, "utf8")).toBe("GitHub ARM binary");
     expect(readFileSync(cachedLauncher, "utf8")).toBe("GitHub ARM launcher");
     for (const path of [cachedBinary, cachedLauncher]) {
@@ -166,21 +168,34 @@ test("Windows GitHub fallback verifies and caches the ARM64 binary and launcher 
   }
 });
 
-for (const failure of ["absent asset", "missing checksum", "wrong checksum"]) {
+for (const failure of [
+  "absent asset",
+  "missing checksum",
+  "missing gzip checksum",
+  "wrong checksum",
+]) {
   test(`Windows GitHub fallback does not publish an executable pair with a ${failure}`, async () => {
     __setNpmPlatformPackageForTests(() => null);
     const binary = "release ARM binary";
-    const sha256 = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+    const binaryGzip = gzipSync(binary);
+    const launcherGzip = gzipSync("wrong launcher");
     const checksums =
       `${sha256(binary)}  aft-win32-arm64.exe\n` +
+      `${sha256(binaryGzip)}  aft-win32-arm64.exe.gz\n` +
       (failure === "missing checksum"
         ? ""
-        : `${sha256("expected launcher")}  aft-mxc-launch-win32-arm64.exe\n`);
+        : `${sha256("expected launcher")}  aft-mxc-launch-win32-arm64.exe\n`) +
+      (failure === "missing gzip checksum"
+        ? ""
+        : `${sha256(launcherGzip)}  aft-mxc-launch-win32-arm64.exe.gz\n`);
     const fetchMock = spyOn(globalThis, "fetch").mockImplementation(async (url) => {
       if (String(url).endsWith("/checksums.sha256")) return new Response(checksums);
-      if (String(url).endsWith("/aft-win32-arm64.exe")) return new Response(binary);
-      if (String(url).endsWith("/aft-mxc-launch-win32-arm64.exe") && failure !== "absent asset") {
-        return new Response("wrong launcher");
+      if (String(url).endsWith("/aft-win32-arm64.exe.gz")) return new Response(binaryGzip);
+      if (
+        String(url).endsWith("/aft-mxc-launch-win32-arm64.exe.gz") &&
+        failure !== "absent asset"
+      ) {
+        return new Response(launcherGzip);
       }
       return new Response(null, { status: 404 });
     });

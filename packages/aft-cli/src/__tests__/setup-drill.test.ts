@@ -8,6 +8,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -19,6 +20,8 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { PassThrough, Writable } from "node:stream";
+import { gzipSync } from "node:zlib";
+import { PLATFORM_ASSET_MAP } from "@cortexkit/aft-bridge";
 import { linkCachedExecutable } from "../../../aft-bridge/src/__tests__/test-utils/cached-executable.js";
 
 import { OpenCodeAdapter } from "../adapters/opencode.js";
@@ -453,13 +456,17 @@ async function doctorFixOutput(): Promise<string> {
   return output.join("");
 }
 
-function stubFetch(respond: (url: string, binaryUrl: string | null) => Response): void {
-  let binaryUrl: string | null = null;
+function stubFetch(respond: (url: string) => Response): void {
   globalThis.fetch = (async (input: string | URL | Request) => {
-    const url = String(input instanceof Request ? input.url : input);
-    if (!url.endsWith("checksums.sha256")) binaryUrl = url;
-    return respond(url, binaryUrl);
+    return respond(String(input instanceof Request ? input.url : input));
   }) as typeof fetch;
+}
+
+function downloadManifest(rawHash: string, gzipHash: string): string {
+  const platform = `${process.platform}-${process.arch}`;
+  const names = [PLATFORM_ASSET_MAP[platform]];
+  if (process.platform === "win32") names.push(`aft-mxc-launch-${platform}.exe`);
+  return names.map((name) => `${rawHash}  ${name}\n${gzipHash}  ${name}.gz\n`).join("");
 }
 
 function downloadFailureLine(text: string): string {
@@ -487,17 +494,23 @@ describe("B3: doctor --fix names the real download failure", () => {
   });
 
   test("missing asset: a 404 says the release has no binary for this platform", async () => {
-    stubFetch(() => new Response("Not Found", { status: 404, statusText: "Not Found" }));
+    stubFetch((url) =>
+      url.endsWith("checksums.sha256")
+        ? new Response(downloadManifest("0".repeat(64), "1".repeat(64)))
+        : new Response("Not Found", { status: 404, statusText: "Not Found" }),
+    );
     const line = downloadFailureLine(await doctorFixOutput());
     expect(line).toContain("has no binary for");
     expect(line).toContain("HTTP 404");
   });
 
   test("checksum: a mismatched download is reported as a checksum failure", async () => {
-    stubFetch((url, binaryUrl) =>
+    const gzip = gzipSync("not really a binary");
+    const gzipHash = createHash("sha256").update(gzip).digest("hex");
+    stubFetch((url) =>
       url.endsWith("checksums.sha256")
-        ? new Response(`${"0".repeat(64)}  ${(binaryUrl ?? "").split("/").at(-1)}\n`)
-        : new Response("not really a binary"),
+        ? new Response(downloadManifest("0".repeat(64), gzipHash))
+        : new Response(gzip),
     );
     const line = downloadFailureLine(await doctorFixOutput());
     expect(line).toContain("failed checksum verification");

@@ -1811,8 +1811,23 @@ jobs:
           cp artifacts/linux-arm64/aft release-assets/aft-linux-arm64
           for arch in arm64 x64; do
             cp "artifacts/win32-$arch/aft.exe" "release-assets/aft-win32-$arch.exe"
+            cp "artifacts/win32-$arch/aft-mxc-launch.exe" "release-assets/aft-mxc-launch-win32-$arch.exe"
           done
           chmod +x release-assets/aft-*
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Pack and verify direct downloads
+        run: node scripts/direct-downloads.mjs pack release-assets direct-downloads
+      - name: Save tested direct downloads
+        uses: actions/upload-artifact@v4
+        with:
+          name: direct-downloads
+          path: direct-downloads/*.gz
+          compression-level: 0
+          retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
+          if-no-files-found: error
 
       - name: Install the shipped Rust versions for notices
         env:
@@ -2144,6 +2159,19 @@ jobs:
             cp "artifacts/win32-$arch/aft-mxc-launch.exe" "release-assets/aft-mxc-launch-win32-$arch.exe"
           done
           chmod +x release-assets/aft-*
+
+      - name: Download tested direct downloads
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ needs.tested-run.outputs.run_id }}
+          github-token: ${{ github.token }}
+          name: direct-downloads
+          path: release-assets
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Verify direct downloads against tested programs
+        run: node scripts/direct-downloads.mjs check release-assets release-assets
 
       - name: Generate checksums
         run: |

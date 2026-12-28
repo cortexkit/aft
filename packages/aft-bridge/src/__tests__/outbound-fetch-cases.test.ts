@@ -14,6 +14,7 @@ const CASES = [
   "address-with-the-proxys-certificate",
   "address-with-its-own-certificate",
   "compressed-answer",
+  "backpressure-with-delayed-consumer",
   "odd-status",
   "endless-head",
   "silent-after-connect",
