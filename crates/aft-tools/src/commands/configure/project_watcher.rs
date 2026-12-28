@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) static WATCHER_GENERATION: AtomicU64 = AtomicU64::new(0);
+static WATCHER_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 pub(super) fn start_project_watcher_with<W, E, F>(
