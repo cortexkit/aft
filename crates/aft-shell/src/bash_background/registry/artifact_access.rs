@@ -383,19 +383,20 @@ impl BgTaskRegistry {
             // Source boundaries must not bisect a character: the mask renderer
             // deliberately widens ranges, which would otherwise repeat it.
             let rendered = render(start, end);
-            let split = bytes[start..end]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map(|index| start + index + 1);
             if matches!(&rendered, Err(unavailable) if !unavailable.restart)
-                && split.is_some_and(|split| split < end)
+                && bytes[start..end]
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&bytes[start..end])
+                    .contains(&b'\n')
             {
-                let split = split.unwrap();
-                // A chunk may include the tail of an over-limit line and short
-                // complete lines. Preserve the short lines instead of discarding
-                // them with the unavailable tail; each read retains its halo.
-                append(start, render(start, split));
-                append(split, render(split, end));
+                // A chunk may mix a partial or over-limit line with short
+                // complete lines. Retry the lines separately, with the halo.
+                let mut from = start;
+                for line in bytes[start..end].split_inclusive(|byte| *byte == b'\n') {
+                    let to = from + line.len();
+                    append(from, render(from, to));
+                    from = to;
+                }
             } else {
                 append(start, rendered);
             }
@@ -462,6 +463,10 @@ impl BgTaskRegistry {
             .read_range(source.start as u64, source.len() as u64)
             .map_err(|_| unavailable())?;
         if bytes.len() != source.len() {
+            return Err(unavailable());
+        }
+        if source.start == 0 && removed != 0 && !bytes[..from].contains(&b'\n') {
+            // This prefix is missing even if the remaining line is short.
             return Err(unavailable());
         }
         let (text, _) = Self::mask_window_with_values(

@@ -1091,7 +1091,7 @@ impl BgTaskRegistry {
                 return partial_preview();
             };
             for (removed, text) in prefixes.into_iter().zip([stdout, stderr]) {
-                if removed > 0 && !text.is_empty() {
+                if (removed > 0 || prefixes == [0, 0]) && !text.is_empty() {
                     let start = text.find('\n').map_or(text.len(), |index| index + 1);
                     text.drain(..start);
                     skipped += start;

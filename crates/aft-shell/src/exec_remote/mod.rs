@@ -11,7 +11,6 @@ pub mod policy;
 pub(crate) mod read_only_note;
 mod reply;
 mod request;
-pub(crate) use request::denied_environment_name;
 mod sibling_read_policy;
 pub use sibling_read_policy::SiblingReadPolicy;
 mod stream;

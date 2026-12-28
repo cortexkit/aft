@@ -32,7 +32,7 @@ pub(super) enum PtyCapture<'a> {
         session_id: &'a str,
     },
     /// A capture file opened from the task's bundle on disk.
-    Disk(ValidatedArtifact),
+    Disk(ValidatedArtifact, u64),
 }
 
 impl PtyCapture<'_> {
@@ -46,12 +46,12 @@ impl PtyCapture<'_> {
                 .bash_background()
                 .read_artifact_page(task_id, session_id, TaskArtifact::Pty, u64::MAX)
                 .map(|page| page.next_offset),
-            Self::Disk(file) => file.len().map_err(|error| error.to_string()),
+            Self::Disk(file, _) => file.len().map_err(|error| error.to_string()),
         }
     }
 
     /// Up to one page, or two when looking for context before the raw tail.
-    fn read_page(&mut self, offset: u64, context: bool) -> Result<(Vec<u8>, bool), String> {
+    fn read_page(&mut self, offset: u64, context: bool) -> Result<(Vec<u8>, bool, u64), String> {
         match self {
             Self::Registry {
                 ctx,
@@ -69,15 +69,15 @@ impl PtyCapture<'_> {
                 } else {
                     registry.read_artifact_page(task_id, session_id, TaskArtifact::Pty, offset)
                 }?;
-                Ok((page.bytes, page.has_more))
+                Ok((page.bytes, page.has_more, page.removed_prefix))
             }
-            Self::Disk(file) => {
+            Self::Disk(file, cut) => {
                 let cap = ARTIFACT_PAGE_BYTES * if context { 2 } else { 1 };
                 let bytes = file
                     .read_range(offset, cap as u64)
                     .map_err(|error| error.to_string())?;
                 let more = bytes.len() == cap;
-                Ok((bytes, more))
+                Ok((bytes, more, *cut))
             }
         }
     }
@@ -91,21 +91,36 @@ struct Screen {
     offset: u64,
     /// The last parsed bytes, up to [`FINGERPRINT_BYTES`].
     fingerprint: Vec<u8>,
+    removed_prefix: u64,
+    discarding_partial_line: bool,
+    skipped_fragment: usize,
 }
 
 impl Screen {
     fn new(rows: u16, cols: u16) -> Self {
         Self {
-            parser: vt100::Parser::new(rows, cols, 0),
+            parser: vt100::Parser::new(rows, cols, 1),
             rows,
             cols,
             offset: 0,
             fingerprint: Vec::new(),
+            removed_prefix: 0,
+            discarding_partial_line: false,
+            skipped_fragment: 0,
         }
     }
 
     fn feed(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
+        let visible = if self.discarding_partial_line {
+            let end = bytes.iter().position(|byte| *byte == b'\n');
+            self.discarding_partial_line = end.is_none();
+            let skipped = end.map_or(bytes.len(), |index| index + 1);
+            self.skipped_fragment += skipped;
+            &bytes[skipped..]
+        } else {
+            bytes
+        };
+        self.parser.process(visible);
         self.offset += bytes.len() as u64;
         self.fingerprint
             .extend_from_slice(&bytes[bytes.len().saturating_sub(FINGERPRINT_BYTES)..]);
@@ -162,7 +177,7 @@ pub(super) fn render_screen(
     capture: &mut PtyCapture<'_>,
     rows: u16,
     cols: u16,
-    project: impl FnOnce(&vt100::Screen, u16, u16) -> String,
+    project: impl FnOnce(&mut vt100::Screen, u16, u16) -> String,
     project_raw: impl FnOnce(&RawTail) -> String,
 ) -> Result<String, String> {
     let slot = screen_for(key);
@@ -172,13 +187,16 @@ pub(super) fn render_screen(
         .unwrap_or_else(|| Screen::new(rows, cols));
     // The first page starts at the fingerprint, so one read both confirms
     // the capture still holds the parsed bytes and returns the new ones.
-    let (mut page, mut more) =
+    let (mut page, mut more, removed) =
         capture.read_page(screen.offset - screen.fingerprint.len() as u64, false)?;
-    if page.starts_with(&screen.fingerprint) {
+    if removed == screen.removed_prefix && page.starts_with(&screen.fingerprint) {
         page.drain(..screen.fingerprint.len());
     } else {
         screen = Screen::new(rows, cols);
-        (page, more) = capture.read_page(0, false)?;
+        let (initial, has_more, removed) = capture.read_page(0, false)?;
+        (page, more) = (initial, has_more);
+        screen.removed_prefix = removed;
+        screen.discarding_partial_line = removed > 0;
     }
     loop {
         if !page.is_empty() && catch_unwind(AssertUnwindSafe(|| screen.feed(&page))).is_err() {
@@ -189,9 +207,24 @@ pub(super) fn render_screen(
         if !more {
             break;
         }
-        (page, more) = capture.read_page(screen.offset, false)?;
+        let (next, has_more, removed) = capture.read_page(screen.offset, false)?;
+        if removed != screen.removed_prefix {
+            screen = Screen::new(rows, cols);
+            let (initial, has_more, removed) = capture.read_page(0, false)?;
+            (page, more) = (initial, has_more);
+            screen.removed_prefix = removed;
+            screen.discarding_partial_line = removed > 0;
+        } else {
+            (page, more) = (next, has_more);
+        }
     }
-    let rendered = project(screen.parser.screen(), rows, cols);
+    let mut rendered = project(screen.parser.screen_mut(), rows, cols);
+    if screen.skipped_fragment > 0 {
+        rendered.insert_str(
+            0,
+            &format!("...<truncated {} bytes>...\n", screen.skipped_fragment),
+        );
+    }
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(screen);
     Ok(rendered)
 }
@@ -235,7 +268,7 @@ impl RawTail {
 pub(super) fn raw_tail(capture: &mut PtyCapture<'_>) -> Result<RawTail, String> {
     let len = capture.len()?;
     let context = len.saturating_sub(2 * ARTIFACT_PAGE_BYTES as u64);
-    let (mut bytes, _) = capture.read_page(context, true)?;
+    let (mut bytes, _, _) = capture.read_page(context, true)?;
     bytes.truncate((len - context) as usize);
     let start =
         ((len - context).saturating_sub(ARTIFACT_PAGE_BYTES as u64) as usize).min(bytes.len());

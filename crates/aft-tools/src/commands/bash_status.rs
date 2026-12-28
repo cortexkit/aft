@@ -635,12 +635,12 @@ fn maybe_render_pty_screen(
         return None;
     }
     let (mut capture, key) = match disk_paths {
-        Some(paths) => match crate::bash_background::persistence::open_task_artifact(
+        Some(paths) => match crate::bash_background::capture_cut::sample_with_cut(
             paths,
             crate::bash_background::persistence::TaskArtifact::Pty,
         ) {
-            Ok(file) => (
-                pty_view::PtyCapture::Disk(file),
+            Ok((file, _, removed)) => (
+                pty_view::PtyCapture::Disk(file, removed),
                 format!("file:{}", paths.pty.display()),
             ),
             Err(error) => {

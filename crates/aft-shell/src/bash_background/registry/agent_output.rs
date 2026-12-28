@@ -21,9 +21,8 @@ pub(super) fn agent_secret_values(
     }) {
         return Ok(values);
     }
-    if metadata
-        .completion_has_secret_placeholders
-        .unwrap_or_else(|| !super::super::secrets::labels(&metadata.command).is_empty())
+    if metadata.completion_has_secret_placeholders == Some(true)
+        || secret_rules::placeholder::contains_placeholder_prefix_loose(&metadata.command)
     {
         return Err(UnavailablePreview::restart());
     }
@@ -77,7 +76,7 @@ impl BgTaskRegistry {
         id: &str,
         session: &str,
         paths: Option<&TaskPaths>,
-        screen: &aft_base::pty_render::ParsedScreen,
+        screen: &mut aft_base::pty_render::ParsedScreen,
         rows: u16,
         cols: u16,
     ) -> String {
