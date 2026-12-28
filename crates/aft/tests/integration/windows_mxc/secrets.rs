@@ -818,6 +818,7 @@ impl Approved {
                 project_root: calls.fixture.project.clone(),
                 session: SESSION.into(),
                 task_id: None,
+                approval_waits: None,
                 argv: Vec::new(),
                 workdir: calls.fixture.project.display().to_string(),
                 purpose: String::new(),

@@ -223,6 +223,7 @@ fn fixture(agent_keys: Vec<ssh_key::PrivateKey>, enrolled: Vec<(SshTarget, Vault
         project_root: root.path().to_owned(),
         session: "ssh-test".into(),
         task_id: Some("bash-ssh".into()),
+        approval_waits: None,
         argv: vec!["git".into(), "push".into()],
         workdir: root.path().display().to_string(),
         purpose: "must not appear on ssh cards".into(),

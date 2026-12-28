@@ -1246,6 +1246,7 @@ fn handle_with_preflight(
                     .unwrap_or_else(|| spawn_workdir.clone()),
                 session: req.session().into(),
                 task_id: None,
+                approval_waits: None,
                 argv: Vec::new(),
                 workdir: String::new(),
                 purpose: String::new(),

@@ -112,6 +112,9 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
             rendered.push(' ');
             rendered.push_str(reason);
         }
+        if let Some(note) = snapshot.timeout_approval_note() {
+            push_line(&mut rendered, note);
+        }
     }
     if let Some(warning) = snapshot.timeout_cleanup_warning() {
         push_line(&mut rendered, warning);
@@ -2016,6 +2019,7 @@ mod tests {
             finished_at: None,
             exit_code,
             timeout_cleanup: None,
+            timeout_waiting_on_local_approval: false,
             child_pid: None,
             workdir: "/tmp".to_string(),
             output_preview: output_preview.to_string(),
