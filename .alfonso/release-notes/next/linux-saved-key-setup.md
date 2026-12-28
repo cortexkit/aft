@@ -1,0 +1,1 @@
+- On Linux, `ck doctor` and the agent now point to the same short setup command when saved keys need memory protection.

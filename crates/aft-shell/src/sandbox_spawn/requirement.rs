@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(open_memory_refusal(ProgramMemory::Protected), None);
         assert_eq!(
             open_memory_refusal(ProgramMemory::Open).unwrap(),
-            "This command uses a saved key, but this computer lets programs read each other's memory, so saved keys stay closed. No command was started. Ask the person to run this once: `echo 'kernel.yama.ptrace_scope = 1' | sudo tee /etc/sysctl.d/60-cortexkit.conf && sudo sysctl -p /etc/sysctl.d/60-cortexkit.conf`. After that, try again."
+            "This command uses a saved key, but this computer lets programs read each other's memory, so saved keys stay closed. No command was started. Ask the person to run this once: `ck setup operator-prompt`. After that, try again."
         );
         assert_eq!(
             open_memory_refusal(ProgramMemory::NoProtection).unwrap(),

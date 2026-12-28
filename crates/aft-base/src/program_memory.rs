@@ -3,9 +3,8 @@
 //! program may, which is how Debian, Red Hat and their relatives come. A saved
 //! key stands in AFT's memory while a command uses it.
 
-/// Switches the protection on for good. CortexKit's setup writes the same
-/// file. One line for bash, zsh and fish alike.
-pub const PROTECT_COMMAND: &str = "echo 'kernel.yama.ptrace_scope = 1' | sudo tee /etc/sysctl.d/60-cortexkit.conf && sudo sysctl -p /etc/sysctl.d/60-cortexkit.conf";
+/// Keep the doctor and the saved-key refusal in step with CortexKit setup.
+pub const PROTECT_COMMAND: &str = "ck setup operator-prompt";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProgramMemory {
