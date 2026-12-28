@@ -1071,10 +1071,7 @@ mod tests {
             .unwrap()
             .write_all(b"@example.invalid\n")
             .unwrap();
-        assert_eq!(
-            page(),
-            "ready\nhttps://user:<REDACTED_SECRET>@example.invalid\n"
-        );
+        assert_eq!(page(), "ready\nhttps://***@example.invalid\n");
     }
 
     #[test]

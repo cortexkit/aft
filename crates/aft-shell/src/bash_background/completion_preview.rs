@@ -301,8 +301,11 @@ pub(super) const RESTART_WATCH_PREVIEW_WITHHELD: &str =
 pub(super) const TRUNCATED_PREVIEW_WITHHELD: &str =
     "Output preview withheld because intact output is unavailable for credential masking; use bash_status.";
 
-/// Prefer whole lines for masking; ranges within longer lines use this much
-/// surrounding context on each side instead.
+/// Prefer whole lines for masking. At a cut, this much surrounding context
+/// covers the bounded formats and exact values, including JSON secret values.
+/// Longer JSON values are not credentials for this projection; if a field
+/// seen in the window is still open at its end, withhold the intersecting
+/// range. Private-key blocks use their own marker and body-line checks.
 pub(super) const WATCH_PREVIEW_LINE_CAP_BYTES: usize =
     super::super::watch_lines::MASKING_LINE_CAP_BYTES;
 
@@ -678,7 +681,7 @@ impl BgTaskRegistry {
         bytes: &[u8],
         range: std::ops::Range<usize>,
         capture_boundaries: (bool, bool),
-        capture: (TaskArtifact, u64),
+        capture_offset: u64,
     ) -> Option<String> {
         if range.len() > WATCH_PREVIEW_LINE_CAP_BYTES {
             return None;
@@ -702,13 +705,7 @@ impl BgTaskRegistry {
             )
         };
         let (starts_capture, ends_capture) = capture_boundaries;
-        if !watch_prefix_is_known(
-            &task.paths,
-            capture,
-            bytes,
-            range.clone(),
-            capture_boundaries,
-        ) {
+        if !watch_starts_after_cut_fragment(capture_offset, bytes, range.start, starts_capture) {
             return None;
         }
         let guard = task.completion_secrets.lock().ok()?;
@@ -736,18 +733,16 @@ impl BgTaskRegistry {
         bytes: &[u8],
         range: std::ops::Range<usize>,
         capture_boundaries: (bool, bool),
-        capture: (TaskArtifact, u64),
+        capture_offset: u64,
     ) -> String {
         let task = self.task_for_session(task_id, session_id);
-        let paths = task
-            .is_none()
-            .then(|| resolve_task_layout(&session_tasks_dir(storage, session_id), task_id).ok())
-            .flatten();
         let metadata = task
             .as_ref()
             .and_then(|task| task.lock_state().ok().map(|state| state.metadata.clone()))
             .or_else(|| {
-                let metadata = read_task_at(paths.as_ref()?).ok()?;
+                let resolved =
+                    resolve_task_layout(&session_tasks_dir(storage, session_id), task_id).ok()?;
+                let metadata = read_task_at(&resolved).ok()?;
                 (metadata.task_id == task_id
                     && metadata.session_id == session_id
                     && super::super::TaskIdentity::allows_current(
@@ -762,13 +757,12 @@ impl BgTaskRegistry {
             .ok_or_else(|| UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD))
             .and_then(|metadata| {
                 let values = super::agent_output::agent_secret_values(&metadata, task.as_deref())?;
-                let paths = task
-                    .as_ref()
-                    .map(|task| &task.paths)
-                    .or_else(|| paths.as_ref().map(|layout| &layout.paths));
-                if !paths.is_some_and(|paths| {
-                    watch_prefix_is_known(paths, capture, bytes, range.clone(), capture_boundaries)
-                }) {
+                if !watch_starts_after_cut_fragment(
+                    capture_offset,
+                    bytes,
+                    range.start,
+                    capture_boundaries.0,
+                ) {
                     return Err(UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD));
                 }
                 Self::mask_bounded_preview(
@@ -934,6 +928,56 @@ impl BgTaskRegistry {
         let values = secrets.redact_stream_range(&text[region], &mut range);
         crate::log_redact::shells_ticket_range(&values, range, ticket)
             .map_err(|_| UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD))
+    }
+
+    /// Project a retained terminal sample before combining its pieces or
+    /// compressing them. Each input already has the credential halo at its cuts.
+    pub(super) fn mask_sample_window(
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        starts_capture: bool,
+        ends_capture: bool,
+        secrets: &crate::log_redact::SecretValues,
+        ticket: Option<&str>,
+    ) -> Option<String> {
+        let text = String::from_utf8_lossy(bytes);
+        let range = if matches!(text, Cow::Borrowed(_)) {
+            range
+        } else {
+            lossy_watch_offset(bytes, range.start, true)
+                ..lossy_watch_offset(bytes, range.end, false)
+        };
+        let start = ceil_char_boundary(&text, range.start);
+        let mut range = start..floor_char_boundary(&text, range.end).max(start);
+        if crate::log_redact::json_secret_value_open_at_end(&text, range.end) {
+            // A whole finished stream can mask through EOF. If the file was
+            // cut here, the visible part cannot be released on its own.
+            return (starts_capture && ends_capture && range == (0..text.len()))
+                .then(|| {
+                    super::agent_output::mask_text_bounded_ticket(&text, secrets, ticket)
+                        .ok()
+                        .map(Cow::into_owned)
+                })
+                .flatten();
+        }
+        if !starts_capture && !crate::log_redact::has_private_key_marker(&text[..range.start]) {
+            let first_line = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+            let last_line = text[range.end..]
+                .find('\n')
+                .map_or(text.len(), |i| range.end + i);
+            let shown_lines = &text[first_line..last_line];
+            let unmarked = shown_lines
+                .split_once("PRIVATE KEY-----")
+                .map_or(shown_lines, |(before, _)| before);
+            if unmarked
+                .lines()
+                .any(crate::log_redact::looks_like_private_key_body)
+            {
+                return None;
+            }
+        }
+        let values = secrets.redact_stream_range(&text, &mut range);
+        crate::log_redact::shells_ticket_range(&values, range, ticket).ok()
     }
 
     pub(super) fn shell_mask_window_with_values(
@@ -1341,60 +1385,21 @@ pub(super) fn multiline_prefix_is_known(prefix: &str, prior: (bool, bool)) -> bo
     !prior.1 || crate::log_redact::shells_private_boundary_before(prefix, prefix.len())
 }
 
-pub(super) fn agent_uses_line_halo(
+fn watch_starts_after_cut_fragment(
+    from: u64,
     bytes: &[u8],
-    range: std::ops::Range<usize>,
-    (starts_capture, ends_capture): (bool, bool),
+    match_start: usize,
+    starts_capture: bool,
 ) -> bool {
-    let start = bytes[..range.start]
+    if starts_capture || from != 0 {
+        return true;
+    }
+    let limit = WATCH_PREVIEW_LINE_CAP_BYTES.min(bytes.len());
+    let skipped = bytes[..limit]
         .iter()
-        .rposition(|&b| b == b'\n')
-        .map(|i| i + 1)
-        .or(starts_capture.then_some(0));
-    let end = if bytes[..range.end].last() == Some(&b'\n') {
-        Some(range.end)
-    } else {
-        bytes[range.end..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|i| range.end + i + 1)
-            .or(ends_capture.then_some(bytes.len()))
-    };
-    start
-        .zip(end)
-        .is_none_or(|(start, end)| end - start > WATCH_PREVIEW_LINE_CAP_BYTES)
-}
-
-fn watch_prefix_is_known(
-    paths: &TaskPaths,
-    (artifact, from): (TaskArtifact, u64),
-    bytes: &[u8],
-    range: std::ops::Range<usize>,
-    boundaries: (bool, bool),
-) -> bool {
-    if boundaries.0 {
-        return true;
-    }
-    if from == 0 {
-        let limit = WATCH_PREVIEW_LINE_CAP_BYTES.min(bytes.len());
-        let skipped = bytes[..limit]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(limit, |i| i + 1);
-        if range.start < skipped {
-            return false;
-        }
-    }
-    if from == 0 || !agent_uses_line_halo(bytes, range.clone(), boundaries) {
-        return true;
-    }
-    let Ok((mut file, len, _)) = super::super::capture_cut::sample_with_cut(paths, artifact) else {
-        return false;
-    };
-    len >= from + bytes.len() as u64
-        && capture_reads::prior_format_markers(&mut file, from).is_some_and(|prior| {
-            multiline_prefix_is_known(&String::from_utf8_lossy(&bytes[..range.start]), prior)
-        })
+        .position(|&b| b == b'\n')
+        .map_or(limit, |i| i + 1);
+    match_start >= skipped
 }
 
 /// The window of the capture to read for rendering a watch match at `range`:
@@ -1443,19 +1448,19 @@ fn agent_mask_region(
     let halo = WATCH_PREVIEW_LINE_CAP_BYTES;
     let start = floor_char_boundary(text, range.start.saturating_sub(halo));
     let end = ceil_char_boundary(text, (range.end + halo).min(text.len()));
-    let before = &text[..start];
-    let prior = (
-        crate::log_redact::json_secret_value_open_at_end(before, before.len())
-            || crate::log_redact::json_secret_label_open_at_end(before),
-        crate::log_redact::has_private_key_marker(before),
-    );
     if (!starts_capture && range.start - start < halo && !text[start..range.start].contains('\n'))
         || (!ends_capture
             && end - range.end < halo
             && !text[range.end..end].contains('\n')
             && !text[range.clone()].ends_with('\n'))
         || crate::log_redact::json_secret_value_open_at_end(&text[start..end], end - start)
-        || !multiline_prefix_is_known(&text[start..range.start], prior)
+        || !multiline_prefix_is_known(
+            &text[start..range.start],
+            (
+                false,
+                crate::log_redact::has_private_key_marker(&text[..start]),
+            ),
+        )
     {
         return Err(unavailable());
     }

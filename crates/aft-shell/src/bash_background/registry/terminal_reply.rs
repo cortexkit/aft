@@ -1,11 +1,10 @@
 //! Redact terminal replies without changing the app's capture or terminal cache.
 
 use super::agent_output::{capture_prefixes, mask_text_bounded_ticket};
-use super::completion_preview::{
-    capture_reads, TRUNCATED_PREVIEW_WITHHELD, WATCH_PREVIEW_LINE_CAP_BYTES,
-};
+use super::completion_preview::{TRUNCATED_PREVIEW_WITHHELD, WATCH_PREVIEW_LINE_CAP_BYTES};
 use super::*;
 use crate::log_redact::SecretValues;
+use std::cell::Cell;
 use std::ops::Range;
 
 impl BgTaskRegistry {
@@ -37,38 +36,45 @@ impl BgTaskRegistry {
             stderr_prefix_bytes: removed[1],
             combined_prefix_bytes: if removed == [0, 0] { recorded_cut } else { 0 },
         };
-        if removed == [0, 0]
-            && recorded_cut == 0
-            && capture_reads::terminal_capture_needs_mask(buffer, secrets, plain_blob, ticket)
-                == Some(false)
-        {
-            return mask(&cache.output_preview)
-                .map(|text| (text, cache.output_truncated))
-                .unwrap_or_else(|error| (error.reason.into(), true));
-        }
-
         let budget = match cache.kind {
-            TerminalOutputKind::Compressed => (
+            TerminalOutputKind::Compressed | TerminalOutputKind::PlainBlob { .. } => (
                 COMPRESS_INPUT_CAP_BYTES,
                 COMPRESS_INPUT_HEAD_BYTES,
                 COMPRESS_INPUT_TAIL_BYTES,
             ),
-            TerminalOutputKind::PlainBlob { .. } => {
-                (FINAL_OUTPUT_BODY_CAP_BYTES, FINAL_OUTPUT_BODY_CAP_BYTES, 0)
-            }
             _ => (
                 RAW_PASSTHROUGH_CAP_BYTES,
                 RAW_PASSTHROUGH_HEAD_BYTES,
                 RAW_PASSTHROUGH_TAIL_BYTES,
             ),
         };
-        let (mut raw, stdout_end) =
+        // Inspect only the source pieces the renderer sampled, plus the
+        // credential halo. A clean sample reuses the already rendered preview.
+        let changed = Cell::new(false);
+        let (mut raw, mut stdout_end) =
             buffer.project_pipe_head_tail(budget, &|stream, file, len, range| {
                 let index = usize::from(matches!(stream, StreamKind::Stderr));
                 let cut = removed[index] > 0 || (removed == [0, 0] && recorded_cut > 0);
-                read_masked_piece(file, len, range, cut, plain_blob, secrets, ticket)
-                    .unwrap_or_else(|| TRUNCATED_PREVIEW_WITHHELD.to_owned())
+                let (text, piece_changed) =
+                    project_capture_piece(file, len, range, cut, plain_blob, secrets, ticket);
+                changed.set(changed.get() || piece_changed);
+                text
             });
+        if secrets.has_multiline_value() {
+            let mut boundary = stdout_end..stdout_end;
+            if let std::borrow::Cow::Owned(text) =
+                secrets.redact_stream_range(&raw.text, &mut boundary)
+            {
+                stdout_end = boundary.start;
+                raw.text = text;
+                changed.set(true);
+            }
+        }
+        if !changed.get() && raw.read_gaps.is_empty() {
+            return mask(&cache.output_preview)
+                .map(|text| (text, cache.output_truncated))
+                .unwrap_or_else(|error| (error.reason.into(), true));
+        }
         let gaps = std::mem::take(&mut raw.read_gaps);
         let mut rendered = match cache.kind {
             TerminalOutputKind::Compressed => self.render_compressed_sample(
@@ -103,6 +109,19 @@ impl BgTaskRegistry {
     }
 }
 
+pub(super) fn project_capture_piece(
+    file: &mut super::super::persistence::ValidatedArtifact,
+    len: u64,
+    range: Range<u64>,
+    cut: bool,
+    plain_blob: bool,
+    secrets: &SecretValues,
+    ticket: Option<&str>,
+) -> (String, bool) {
+    read_masked_piece(file, len, range, cut, plain_blob, secrets, ticket)
+        .unwrap_or_else(|| (TRUNCATED_PREVIEW_WITHHELD.to_owned(), true))
+}
+
 fn read_masked_piece(
     file: &mut super::super::persistence::ValidatedArtifact,
     len: u64,
@@ -111,10 +130,11 @@ fn read_masked_piece(
     plain_blob: bool,
     secrets: &SecretValues,
     ticket: Option<&str>,
-) -> Option<String> {
+) -> Option<(String, bool)> {
+    // The sample uses the same credential-length bound as status pages.
     const HALO: u64 = WATCH_PREVIEW_LINE_CAP_BYTES as u64;
     if range.is_empty() {
-        return Some(String::new());
+        return Some((String::new(), false));
     }
     if secrets.longest_value_len() > HALO as usize {
         return None;
@@ -137,34 +157,25 @@ fn read_masked_piece(
     if bytes.len() as u64 != end - start {
         return None;
     }
-    // A JSON field or private key can start further back than the local halo.
-    // The shell projection uses the same prefix check before releasing a range.
-    let prior = capture_reads::prior_format_markers(file, start)?;
     let source_range = (range.start - start) as usize..(range.end - start) as usize;
-    let mut output = if range.start == 0 && range.end == len {
-        mask_text_bounded_ticket(&String::from_utf8_lossy(&bytes), secrets, ticket)
-            .ok()?
-            .into_owned()
-    } else {
-        BgTaskRegistry::shell_mask_window_with_values(
-            &bytes,
-            source_range,
-            start == 0,
-            end == len,
-            true,
-            prior,
-            secrets,
-            ticket,
-        )?
-    };
+    let raw = String::from_utf8_lossy(&bytes[source_range.clone()]);
+    let mut output = BgTaskRegistry::mask_sample_window(
+        &bytes,
+        source_range,
+        start == 0 && !cut,
+        end == len,
+        secrets,
+        ticket,
+    )?;
+    let mut changed = skipped > 0 || raw != output;
     if !plain_blob && output.contains('\r') {
         normalize_piped_display_output(&mut output);
-        output = mask_text_bounded_ticket(&output, secrets, ticket)
-            .ok()?
-            .into_owned();
+        let masked = mask_text_bounded_ticket(&output, secrets, ticket).ok()?;
+        changed |= matches!(&masked, std::borrow::Cow::Owned(_));
+        output = masked.into_owned();
     }
     if skipped > 0 {
         output.insert_str(0, &format!("...<truncated {skipped} bytes>...\n"));
     }
-    Some(output)
+    Some((output, changed))
 }

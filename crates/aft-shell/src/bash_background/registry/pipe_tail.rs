@@ -53,6 +53,9 @@ impl BgTaskRegistry {
         let stderr = sample_with_cut(paths, TaskArtifact::Stderr);
         let stdout_len = stdout.as_ref().map_or(0, |(_, len, _)| *len);
         let stderr_len = stderr.as_ref().map_or(0, |(_, len, _)| *len);
+        if stdout.is_ok() && stderr.is_ok() && stdout_len == 0 && stderr_len == 0 {
+            return Ok((String::new(), 0));
+        }
         let separator = usize::from(stdout_len != 0 && stderr_len != 0);
         let (stdout_budget, stderr_budget) = buffer::split_stream_budget(
             stdout_len,
@@ -410,10 +413,7 @@ mod tests {
             .write_all(b"@example.invalid\nhttp://localhost:8080")
             .unwrap();
         let text = render();
-        assert!(
-            text.contains("user:<REDACTED_SECRET>@example.invalid"),
-            "{text:?}"
-        );
+        assert!(text.contains("https://***@example.invalid"), "{text:?}");
         assert!(text.ends_with("http://localhost:8080"), "{text:?}");
         assert!(!text.contains("synthetic-password"), "{text:?}");
     }

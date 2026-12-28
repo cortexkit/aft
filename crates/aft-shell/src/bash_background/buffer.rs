@@ -1185,7 +1185,11 @@ mod tests {
             let text = match operation {
                 0 => read_source_bounded(&source, 8).unwrap().text,
                 1 => read_single_file_head_tail(&source, 8, 4, 4).unwrap().text,
-                2 => read_two_file_head_tail(&source, &other, 8, 4, 4).0.text,
+                2 => {
+                    read_two_file_head_tail(&source, &other, 8, 4, 4, None)
+                        .0
+                        .text
+                }
                 _ => read_two_file_tails(&source, &other, 8).0,
             };
             assert!(

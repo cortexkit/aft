@@ -507,21 +507,6 @@ impl BgTaskRegistry {
         }
         let range = from - source.start..to - source.start;
         let boundaries = (source.start == 0, source.end == len);
-        if source.start > 0
-            && completion_preview::agent_uses_line_halo(&bytes, range.clone(), boundaries)
-        {
-            // A long line can start before both halos. Check for an earlier
-            // multiline credential before projecting what remains of it.
-            let prior = completion_preview::capture_reads::prior_format_markers(
-                &mut file,
-                source.start as u64,
-            )
-            .ok_or_else(unavailable)?;
-            let before = String::from_utf8_lossy(&bytes[..from - source.start]);
-            if !completion_preview::multiline_prefix_is_known(&before, prior) {
-                return Err(unavailable());
-            }
-        }
         let text = Self::mask_agent_stream_window(
             &bytes,
             range,

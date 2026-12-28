@@ -1339,7 +1339,7 @@ impl WatchJob {
                             &scan.buffer,
                             found.range(),
                             (starts_capture, ends_capture),
-                            (artifact, scan.base),
+                            scan.base,
                         );
                     }
                     let reply_match = if matches!(pattern, WaitPattern::Substring(..)) {
@@ -1353,7 +1353,7 @@ impl WatchJob {
                             &scan.buffer,
                             found.range(),
                             (starts_capture, ends_capture),
-                            (artifact, scan.base),
+                            scan.base,
                         )
                     };
                     return Some((reply_match, scan.base + found.start() as u64, label));
