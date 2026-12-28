@@ -414,8 +414,12 @@ fn window_text(bytes: &[u8], plain_blob: bool) -> String {
 
 /// Whether masking a window of whole lines changes it, or a credential that
 /// crosses a newline may cross the window's edge.
-fn window_needs_mask(text: &str, secrets: &SecretValues) -> bool {
-    matches!(secrets.redact(text), Cow::Owned(_))
+fn window_needs_mask(text: &str, secrets: &SecretValues, ticket: Option<&str>) -> bool {
+    matches!(secrets.redact_output(text), Cow::Owned(_))
+        || !matches!(
+            crate::log_redact::redact_ticket_digest(text, ticket),
+            Ok(Cow::Borrowed(_))
+        )
         || crate::log_redact::has_private_key_marker(text)
         || crate::log_redact::json_secret_value_open_at_end(text, text.len())
         || crate::log_redact::json_secret_label_open_at_end(text)
@@ -434,6 +438,7 @@ pub(crate) fn capture_needs_full_mask(
     buffer: &BgBuffer,
     secrets: &SecretValues,
     plain_blob: bool,
+    ticket: Option<&str>,
 ) -> Option<bool> {
     let capture = Combined::open(buffer)?;
     if secrets.has_multiline_value() {
@@ -454,7 +459,12 @@ pub(crate) fn capture_needs_full_mask(
                 None => continue,
             }
         };
-        if window_needs_mask(&window_text(&pending[..end], plain_blob), secrets) {
+        let bytes = &pending[..end];
+        if window_needs_mask(&window_text(bytes, plain_blob), secrets, ticket)
+            || (!plain_blob
+                && bytes.contains(&b'\r')
+                && window_needs_mask(&String::from_utf8_lossy(bytes), secrets, ticket))
+        {
             return Some(true);
         }
         pending.drain(..end);

@@ -117,7 +117,7 @@ impl Screen {
 /// Each capture's screen, with the use count of its latest poll.
 #[derive(Default)]
 struct Screens {
-    by_capture: HashMap<String, (Arc<Mutex<Screen>>, u64)>,
+    by_capture: HashMap<String, (Arc<Mutex<Option<Screen>>>, u64)>,
     uses: u64,
 }
 
@@ -125,7 +125,7 @@ static SCREENS: LazyLock<Mutex<Screens>> = LazyLock::new(Default::default);
 
 /// The screen kept for `key`, created for `rows` by `cols` if there is none.
 /// Evicts the least recently used screen when the cache is full.
-fn screen_for(key: &str, rows: u16, cols: u16) -> Arc<Mutex<Screen>> {
+fn screen_for(key: &str) -> Arc<Mutex<Option<Screen>>> {
     let mut screens = SCREENS.lock().unwrap_or_else(PoisonError::into_inner);
     screens.uses += 1;
     let uses = screens.uses;
@@ -142,7 +142,7 @@ fn screen_for(key: &str, rows: u16, cols: u16) -> Arc<Mutex<Screen>> {
     let (screen, last_used) = screens
         .by_capture
         .entry(key.to_string())
-        .or_insert_with(|| (Arc::new(Mutex::new(Screen::new(rows, cols))), 0));
+        .or_insert_with(|| (Arc::new(Mutex::new(None)), 0));
     *last_used = uses;
     Arc::clone(screen)
 }
@@ -162,12 +162,14 @@ pub(super) fn render_screen(
     capture: &mut PtyCapture<'_>,
     rows: u16,
     cols: u16,
+    project: impl FnOnce(&vt100::Screen, u16, u16) -> String,
+    project_raw: impl FnOnce(&RawTail) -> String,
 ) -> Result<String, String> {
-    let screen = screen_for(key, rows, cols);
-    let mut screen = screen.lock().unwrap_or_else(PoisonError::into_inner);
-    if screen.rows != rows || screen.cols != cols {
-        *screen = Screen::new(rows, cols);
-    }
+    let slot = screen_for(key);
+    let previous = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let mut screen = previous
+        .filter(|screen| screen.rows == rows && screen.cols == cols)
+        .unwrap_or_else(|| Screen::new(rows, cols));
     // The first page starts at the fingerprint, so one read both confirms
     // the capture still holds the parsed bytes and returns the new ones.
     let (mut page, mut more) =
@@ -175,34 +177,35 @@ pub(super) fn render_screen(
     if page.starts_with(&screen.fingerprint) {
         page.drain(..screen.fingerprint.len());
     } else {
-        *screen = Screen::new(rows, cols);
+        screen = Screen::new(rows, cols);
         (page, more) = capture.read_page(0, false)?;
     }
     loop {
         if !page.is_empty() && catch_unwind(AssertUnwindSafe(|| screen.feed(&page))).is_err() {
             drop(screen);
             forget_screen(key);
-            return render_fallback(capture);
+            return render_fallback(capture, project_raw);
         }
         if !more {
             break;
         }
         (page, more) = capture.read_page(screen.offset, false)?;
     }
-    Ok(crate::pty_render::render_parsed_screen(
-        screen.parser.screen(),
-        rows,
-        cols,
-    ))
+    let rendered = project(screen.parser.screen(), rows, cols);
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(screen);
+    Ok(rendered)
 }
 
 /// The raw-bytes fallback the screen renderer shows when the terminal
 /// emulator panics.
-fn render_fallback(capture: &mut PtyCapture<'_>) -> Result<String, String> {
+fn render_fallback(
+    capture: &mut PtyCapture<'_>,
+    project: impl FnOnce(&RawTail) -> String,
+) -> Result<String, String> {
     let tail = raw_tail(capture)?;
     let total = tail.omitted + tail.bytes.len() as u64;
     Ok(crate::pty_render::render_raw_tail_fallback(
-        &tail.bytes,
+        project(&tail).as_bytes(),
         total as usize,
     ))
 }
@@ -217,10 +220,9 @@ pub(super) struct RawTail {
 impl RawTail {
     /// The tail as `bash_status` shows it, led by a note naming the left-out
     /// bytes when there are any.
-    pub(super) fn text(&self) -> String {
-        let text = String::from_utf8_lossy(&self.bytes);
+    pub(super) fn text(&self, text: String) -> String {
         if self.omitted == 0 {
-            return text.into_owned();
+            return text;
         }
         format!(
             "[PTY raw output: showing the last {} of {} bytes; read earlier bytes with output_offset.]\n{text}",

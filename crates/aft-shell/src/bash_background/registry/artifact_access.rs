@@ -286,7 +286,7 @@ impl BgTaskRegistry {
         from: u64,
         bytes: &[u8],
     ) -> String {
-        self.masked_status_page_with_display(task_id, artifact, from, bytes, None)
+        self.masked_status_page_with_display(task_id, artifact, from, bytes, None, false)
             .0
     }
 
@@ -298,13 +298,15 @@ impl BgTaskRegistry {
         artifact: TaskArtifact,
         from: u64,
         bytes: &[u8],
-        display_scope: Option<(&str, Option<&Path>)>,
-    ) -> (String, Option<String>) {
+        scope: Option<(&str, Option<&TaskPaths>)>,
+        capture_display: bool,
+    ) -> (String, Option<String>, String) {
         const MASK_CHUNK_BYTES: usize = 4 * 1024;
         let mut text = String::new();
         let mut display = String::new();
+        let mut content = String::new();
         let mut shown = bytes.is_empty();
-        let mut authorized = display_scope.is_some();
+        let mut authorized = capture_display;
         let mut unavailable_lines = 0_u64;
         let mut last_unavailable_line = None;
         let mut context_notice = false;
@@ -319,6 +321,7 @@ impl BgTaskRegistry {
                             shown = true;
                         }
                         text.push_str(&part);
+                        content.push_str(&part);
                     }
                     Err(unavailable) if unavailable.line_limit => {
                         let line = bytes[..start]
@@ -342,12 +345,12 @@ impl BgTaskRegistry {
                 }
             };
         let render = |start, end| {
-            self.masked_watch_range_with_scope(
+            self.masked_agent_page_range(
                 task_id,
                 artifact,
                 from + start as u64,
                 from + end as u64,
-                display_scope,
+                scope,
             )
         };
         let mut start = 0;
@@ -384,7 +387,7 @@ impl BgTaskRegistry {
                 .iter()
                 .position(|byte| *byte == b'\n')
                 .map(|index| start + index + 1);
-            if matches!(&rendered, Err(unavailable) if unavailable.line_limit)
+            if matches!(&rendered, Err(unavailable) if !unavailable.restart)
                 && split.is_some_and(|split| split < end)
             {
                 let split = split.unwrap();
@@ -406,7 +409,70 @@ impl BgTaskRegistry {
                 unavailable_lines,
             ));
         }
-        (text, (shown && authorized).then_some(display))
+        (text, (shown && authorized).then_some(display), content)
+    }
+
+    fn masked_agent_page_range(
+        &self,
+        id: &str,
+        artifact: TaskArtifact,
+        from: u64,
+        to: u64,
+        scope: Option<(&str, Option<&TaskPaths>)>,
+    ) -> Result<(String, bool), completion_preview::UnavailablePreview> {
+        use super::completion_preview::{
+            watch_preview_source_range, UnavailablePreview, TRUNCATED_PREVIEW_WITHHELD,
+        };
+        let unavailable = || UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD);
+        let task = self.task(id);
+        let paths = scope
+            .and_then(|(_, paths)| paths)
+            .or_else(|| task.as_ref().map(|task| &task.paths))
+            .ok_or_else(unavailable)?;
+        let live = task.as_deref().filter(|task| task.paths.dir == paths.dir);
+        let metadata = if let Some(task) = live {
+            task.lock_state()
+                .map_err(|_| unavailable())?
+                .metadata
+                .clone()
+        } else {
+            let resolved =
+                resolve_task_layout(&paths.session_dir, id).map_err(|_| unavailable())?;
+            read_task_at(&resolved).map_err(|_| unavailable())?
+        };
+        if scope.is_some_and(|(session, _)| session != metadata.session_id)
+            || metadata.task_id != id
+            || !super::super::TaskIdentity::allows_current(metadata.launching_identity.as_ref())
+        {
+            return Err(unavailable());
+        }
+        let values = super::agent_output::agent_secret_values(&metadata, live)?;
+        let (mut file, len, removed) = super::super::capture_cut::sample_with_cut(paths, artifact)
+            .map_err(|_| unavailable())?;
+        let len = usize::try_from(len).map_err(|_| unavailable())?;
+        let (from, to) = (
+            usize::try_from(from).map_err(|_| unavailable())?,
+            usize::try_from(to).map_err(|_| unavailable())?,
+        );
+        if to > len || from > to {
+            return Err(unavailable());
+        }
+        let source = watch_preview_source_range(from..to, len).ok_or_else(unavailable)?;
+        let bytes = file
+            .read_range(source.start as u64, source.len() as u64)
+            .map_err(|_| unavailable())?;
+        if bytes.len() != source.len() {
+            return Err(unavailable());
+        }
+        let (text, _) = Self::mask_window_with_values(
+            &bytes,
+            from - source.start..to - source.start,
+            source.start == 0 && removed == 0,
+            source.end == len,
+            &values,
+            metadata.completion_ticket_digest.as_deref(),
+        )?;
+        Ok((text, live.is_some()))
     }
 
     pub fn masked_watch_range(

@@ -108,7 +108,7 @@ fn notice_scan_finds_clean_captures_clean_and_every_secret_window() {
         let secrets = task.completion_secrets.lock().unwrap();
         let secrets = secrets.as_ref().unwrap();
         assert_eq!(
-            capture_needs_full_mask(&buffer, secrets, false),
+            capture_needs_full_mask(&buffer, secrets, false, None),
             Some(false)
         );
         // Every placement of the value, including across each read edge.
@@ -117,7 +117,7 @@ fn notice_scan_finds_clean_captures_clean_and_every_secret_window() {
             text.insert_str(at, secret);
             std::fs::write(&task.paths.stdout, &text).unwrap();
             assert_eq!(
-                capture_needs_full_mask(&buffer, secrets, false),
+                capture_needs_full_mask(&buffer, secrets, false, None),
                 Some(true),
                 "chunk {chunk}, value at {at}"
             );

@@ -694,24 +694,71 @@ impl BgTaskRegistry {
             return None;
         }
         let task = self.task_for_session(task_id, session_id)?;
-        let ticket_digest = task
-            .lock_state()
-            .ok()?
-            .metadata
-            .completion_ticket_digest
-            .clone();
+        let (ticket_digest, restart_safe) = {
+            let state = task.lock_state().ok()?;
+            (
+                state.metadata.completion_ticket_digest.clone(),
+                state.metadata.has_safe_completion_redaction_after_restart(),
+            )
+        };
         let (starts_capture, ends_capture) = capture_boundaries;
         let guard = task.completion_secrets.lock().ok()?;
+        let empty = crate::log_redact::SecretValues::default();
         Self::mask_window_with_values(
             bytes,
             range,
             starts_capture,
             ends_capture,
-            guard.as_ref()?,
+            guard.as_ref().or_else(|| restart_safe.then_some(&empty))?,
             ticket_digest.as_deref(),
         )
         .ok()
         .map(|(matched, _)| matched)
+    }
+
+    /// Project the match while its scan context is intact. Matching itself
+    /// always runs against the original capture.
+    #[doc(hidden)]
+    pub fn agent_watch_match(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        storage: &Path,
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        capture_boundaries: (bool, bool),
+    ) -> String {
+        let task = self.task_for_session(task_id, session_id);
+        let metadata = task
+            .as_ref()
+            .and_then(|task| task.lock_state().ok().map(|state| state.metadata.clone()))
+            .or_else(|| {
+                let resolved =
+                    resolve_task_layout(&session_tasks_dir(storage, session_id), task_id).ok()?;
+                let metadata = read_task_at(&resolved).ok()?;
+                (metadata.task_id == task_id
+                    && metadata.session_id == session_id
+                    && super::super::TaskIdentity::allows_current(
+                        metadata.launching_identity.as_ref(),
+                    ))
+                .then_some(metadata)
+            });
+        let result = metadata
+            .ok_or_else(|| UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD))
+            .and_then(|metadata| {
+                let values = super::agent_output::agent_secret_values(&metadata, task.as_deref())?;
+                Self::mask_bounded_preview(
+                    bytes,
+                    range,
+                    capture_boundaries,
+                    &values,
+                    metadata.completion_ticket_digest.as_deref(),
+                    WATCH_PREVIEW_LINE_CAP_BYTES,
+                )
+            });
+        result
+            .map(|(matched, _)| matched)
+            .unwrap_or_else(|unavailable| unavailable.reason.into())
     }
 
     pub(super) fn render_watch_preview_window_with_source(
@@ -723,15 +770,23 @@ impl BgTaskRegistry {
         ends_capture: bool,
     ) -> Result<((String, String), Arc<BgTask>), UnavailablePreview> {
         let task = self.task(task_id).ok_or_else(UnavailablePreview::restart)?;
-        let ticket_digest = task
+        let (ticket_digest, restart_safe) = task
             .lock_state()
             .ok()
-            .and_then(|state| state.metadata.completion_ticket_digest.clone());
+            .map(|state| {
+                (
+                    state.metadata.completion_ticket_digest.clone(),
+                    state.metadata.has_safe_completion_redaction_after_restart(),
+                )
+            })
+            .unwrap_or_default();
+        let empty = crate::log_redact::SecretValues::default();
         let rendered = {
             task.completion_secrets
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
+                .or_else(|| restart_safe.then_some(&empty))
                 .ok_or_else(UnavailablePreview::restart)
                 .and_then(|secrets| {
                     Self::mask_window_with_values(
@@ -803,7 +858,7 @@ impl BgTaskRegistry {
         let text = &text[region];
         // Exact environment values need their complete spelling before the
         // smaller ticket-only window is selected.
-        let masked_values = secrets.redact_range(text, Some(&mut range));
+        let masked_values = secrets.redact_output_range(text, Some(&mut range));
         let text = masked_values.as_ref();
         // Hash the displayed context plus 31 bytes on either side, enough to
         // include any 32-hex ticket crossing a display boundary.
@@ -933,6 +988,10 @@ impl BgTaskRegistry {
         if cache.output_preview.is_empty() {
             return (String::new(), cache.output_truncated);
         }
+        if cache.kind == TerminalOutputKind::Structured && cache.output_truncated {
+            // This branch contains only the generated artifact pointer.
+            return (cache.output_preview.clone(), true);
+        }
         let (text, truncated, _) = self.masked_terminal_preview(metadata, cache, paths, false);
         (text, truncated)
     }
@@ -945,17 +1004,26 @@ impl BgTaskRegistry {
         notice: bool,
     ) -> (String, bool, Option<usize>) {
         let task = self.task(&metadata.task_id);
-        let guard = task.as_ref().map(|task| {
+        let live_values = task.as_ref().and_then(|task| {
             task.completion_secrets
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
         });
         let empty_secrets = crate::log_redact::SecretValues::default();
-        let secrets = guard.as_deref().and_then(Option::as_ref).or_else(|| {
-            metadata
-                .has_safe_completion_redaction_after_restart()
-                .then_some(&empty_secrets)
-        });
+        let rebuilt;
+        let secrets = if notice {
+            live_values.as_ref().or_else(|| {
+                metadata
+                    .has_safe_completion_redaction_after_restart()
+                    .then_some(&empty_secrets)
+            })
+        } else if let Some(values) = live_values.as_ref() {
+            Some(values)
+        } else {
+            rebuilt = super::agent_output::agent_secret_values(metadata, None).ok();
+            rebuilt.as_ref()
+        };
         let Some(secrets) = secrets else {
             return withheld_preview(RESTART_PREVIEW_WITHHELD, cache);
         };
@@ -964,44 +1032,103 @@ impl BgTaskRegistry {
                 matches!(cache.kind, TerminalOutputKind::PlainBlob { .. }).then_some(0);
             return (String::new(), cache.output_truncated, blob_lines);
         }
-        if cache
-            .recovery
-            .as_ref()
-            .is_some_and(|recovery| recovery.disk_truncated_prefix_bytes > 0)
-        {
-            return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
-        }
         let Some(paths) = task.as_ref().map(|task| &task.paths).or(paths) else {
             return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
         };
         let buffer = BgBuffer::registered(paths, BgMode::Pipes);
+        let prefixes = super::agent_output::capture_prefixes(&buffer);
+        let capture_lost_prefix = prefixes != [0, 0]
+            || cache
+                .recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.disk_truncated_prefix_bytes > 0);
+        if notice && capture_lost_prefix {
+            return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
+        }
         let plain_blob = matches!(cache.kind, TerminalOutputKind::PlainBlob { .. });
+        let ticket = (!notice)
+            .then_some(metadata.completion_ticket_digest.as_deref())
+            .flatten();
+        let partial_preview = || {
+            if notice {
+                withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache)
+            } else {
+                let (preview, _) = self.agent_pipe_preview(
+                    &metadata.task_id,
+                    &metadata.session_id,
+                    Some(paths),
+                    false,
+                    RUNNING_OUTPUT_PREVIEW_BYTES,
+                );
+                (preview, true, None)
+            }
+        };
+        if !notice && cache.kind == TerminalOutputKind::Structured {
+            return match super::agent_output::mask_text(&cache.output_preview, secrets, ticket) {
+                Ok(text) => (text.into_owned(), false, None),
+                Err(_) => partial_preview(),
+            };
+        }
         // Most captures hold nothing to mask. A scan of bounded windows proves
         // that without holding the whole capture in memory; only a capture
         // that may hold a credential is read whole and masked as one text.
-        let mut full = match capture_reads::capture_needs_full_mask(&buffer, secrets, plain_blob) {
-            None => return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache),
+        let needs_mask = if capture_lost_prefix {
+            Some(true)
+        } else {
+            capture_reads::capture_needs_full_mask(&buffer, secrets, plain_blob, ticket)
+        };
+        let mut full = match needs_mask {
+            None => return partial_preview(),
             Some(false) => None,
             Some(true) => match buffer.read_complete_for_notice() {
                 Some(streams) => Some(streams),
-                None => return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache),
+                None => return partial_preview(),
             },
         };
+        let mut skipped = 0;
+        if capture_lost_prefix {
+            let Some((stdout, stderr)) = &mut full else {
+                return partial_preview();
+            };
+            for (removed, text) in prefixes.into_iter().zip([stdout, stderr]) {
+                if removed > 0 && !text.is_empty() {
+                    let start = text.find('\n').map_or(text.len(), |index| index + 1);
+                    text.drain(..start);
+                    skipped += start;
+                }
+            }
+        }
         let scanned_clean = full.is_none();
         let mut raw = full
             .as_ref()
             .map(|(stdout, stderr)| combine_streams(stdout, stderr))
             .unwrap_or_default();
+        let mut changed_before_normalizing = false;
+        if !plain_blob && raw.contains('\r') {
+            match super::agent_output::mask_text(&raw, secrets, ticket) {
+                Ok(Cow::Owned(text)) => {
+                    raw = text;
+                    changed_before_normalizing = true;
+                }
+                Ok(Cow::Borrowed(_)) => {}
+                Err(_) => return partial_preview(),
+            }
+        }
         if !plain_blob {
             normalize_piped_display_output(&mut raw);
         }
-        let masked_raw = secrets.redact(&raw);
-        let secret_redaction_changed = matches!(&masked_raw, Cow::Owned(_));
+        let Ok(masked_raw) = super::agent_output::mask_text(&raw, secrets, ticket) else {
+            return partial_preview();
+        };
+        let secret_redaction_changed =
+            changed_before_normalizing || skipped > 0 || matches!(&masked_raw, Cow::Owned(_));
         let mut safe_cache = cache.clone();
         if let Some(recovery) = &mut safe_cache.recovery {
             for line in &mut recovery.final_lines {
-                let masked_values = secrets.redact(line);
-                *line = masked_values.into_owned();
+                *line = match super::agent_output::mask_text(line, secrets, ticket) {
+                    Ok(line) => line.into_owned(),
+                    Err(_) => return partial_preview(),
+                };
             }
         }
         if secret_redaction_changed {
@@ -1014,11 +1141,15 @@ impl BgTaskRegistry {
                 // verdict. Each stream is masked the same way as the body, so
                 // a restored line carries placeholders, never the credential.
                 let (stdout, stderr) = full.take().unwrap_or_default();
-                let [stdout, stderr] = [stdout, stderr].map(|mut stream| {
+                let [stdout, stderr] = [stdout, stderr].map(|stream| {
+                    let mut stream =
+                        super::agent_output::mask_text(&stream, secrets, ticket)?.into_owned();
                     normalize_piped_display_output(&mut stream);
-                    let masked_values = secrets.redact(&stream);
-                    masked_values.into_owned()
+                    super::agent_output::mask_text(&stream, secrets, ticket).map(Cow::into_owned)
                 });
+                let (Ok(stdout), Ok(stderr)) = (stdout, stderr) else {
+                    return partial_preview();
+                };
                 let endings = stream_endings([&stdout, &stderr]);
                 let mut compressed =
                     self.compress_output(&metadata.command, masked, metadata.exit_code);
@@ -1060,7 +1191,13 @@ impl BgTaskRegistry {
                 task.as_ref().map(|task| &task.paths),
             );
         }
-        let masked_values = secrets.redact(&safe_cache.output_preview);
+        if skipped > 0 {
+            safe_cache
+                .output_preview
+                .insert_str(0, &format!("...<truncated {skipped} bytes>...\n"));
+            safe_cache.output_truncated = true;
+        }
+        let masked_values = secrets.redact_output(&safe_cache.output_preview);
         safe_cache.output_preview = masked_values.into_owned();
         let (preview, truncated) = if notice {
             completion_preview_pieces_for_cache(&safe_cache, metadata.exit_code)
@@ -1082,7 +1219,11 @@ impl BgTaskRegistry {
             ),
             _ => None,
         };
-        let Some(digest) = metadata.completion_ticket_digest.as_deref() else {
+        let Some(digest) = metadata
+            .completion_ticket_digest
+            .as_deref()
+            .filter(|_| notice)
+        else {
             return (preview.text, truncated, blob_lines);
         };
         let intact_cache = !safe_cache

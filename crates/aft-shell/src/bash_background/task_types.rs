@@ -89,7 +89,8 @@ pub struct BgTask {
     pub(super) drain_reply: BashDrainReplyCache,
     /// Cache construction is serialized independently of task state: renderers
     /// can read artifacts and invoke callbacks without holding the state lock.
-    pub(super) terminal_render: Mutex<()>,
+    pub(super) terminal_render: Mutex<bool>,
+    pub(super) terminal_render_ready: std::sync::Condvar,
     /// Notified, with `state` locked, when a kill clears
     /// `BgTaskState::kill_in_flight`. Readers that must answer with a settled
     /// status wait on it instead of holding `state` across the kill.
@@ -291,6 +292,7 @@ pub struct BgTaskState {
     pub(crate) kill_in_flight: bool,
     pub(crate) buffer: BgBuffer,
     pub(super) terminal_output_cache: Option<TerminalOutputCache>,
+    pub(super) agent_terminal_preview: Option<(String, bool)>,
     pub(super) terminal_output_revision: u64,
     // The terminal render is immutable until invalidated. Keep its payload
     // total outside the render so the estimate's existing size formula stays

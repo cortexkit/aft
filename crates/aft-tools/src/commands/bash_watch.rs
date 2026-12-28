@@ -1341,11 +1341,20 @@ impl WatchJob {
                             (starts_capture, ends_capture),
                         );
                     }
-                    return Some((
-                        String::from_utf8_lossy(found.as_bytes()).into_owned(),
-                        scan.base + found.start() as u64,
-                        label,
-                    ));
+                    let reply_match = if matches!(pattern, WaitPattern::Substring(..)) {
+                        // A literal match can only repeat the caller's own pattern.
+                        String::from_utf8_lossy(found.as_bytes()).into_owned()
+                    } else {
+                        self.registry.agent_watch_match(
+                            &self.task_id,
+                            &self.session,
+                            &self.storage_dir,
+                            &scan.buffer,
+                            found.range(),
+                            (scan.base == 0 && page.removed_prefix == 0, !scan.has_more),
+                        )
+                    };
+                    return Some((reply_match, scan.base + found.start() as u64, label));
                 }
                 scan.deferred = true;
             }
@@ -1368,11 +1377,7 @@ impl WatchJob {
 
     /// The watch result, rendered the way the plugins render it for the same
     /// role, plus the task's own kill deadline.
-    fn reply(&self, id: &str, mut snapshot: BgTaskSnapshot, waited: &Waited) -> Response {
-        if !self.observation_only {
-            self.registry
-                .apply_terminal_watch_preview(&self.session, &mut snapshot);
-        }
+    fn reply(&self, id: &str, snapshot: BgTaskSnapshot, waited: &Waited) -> Response {
         let mut text = self.render(&snapshot, waited);
         if matches!(waited.reason, WaitReason::Timeout)
             && !snapshot.info.status.is_terminal()

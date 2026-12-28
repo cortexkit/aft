@@ -167,6 +167,35 @@ fn append(path: &std::path::Path, bytes: &[u8]) {
         .unwrap();
 }
 
+#[test]
+fn agent_output_watch_matches_raw_but_only_echoes_the_literal_pattern() {
+    let subject = Subject::local("printf 'ghp_%048d\\n' 0; sleep 60", HardKill::Default).ready();
+    let key = format!("ghp_{:048}", 0);
+    let mut watch = subject.job(None);
+    watch.pattern = Some(WaitPattern::Regex(
+        regex::bytes::Regex::new(r"ghp_[0-9]+").unwrap(),
+    ));
+    let cancellation = crate::executor::JobCancellation::new();
+    let waited = watch.wait(&cancellation).unwrap();
+    let reply = watch.reply(
+        "watch",
+        watch.observed_status(PREVIEW_BYTES).unwrap(),
+        &waited,
+    );
+    assert_eq!(reply.data["waited"]["match"], "<REDACTED_SECRET>");
+    assert!(!reply.data.to_string().contains(&key));
+
+    let watch = subject.job(Some("ghp_0000"));
+    let waited = watch.wait(&cancellation).unwrap();
+    let reply = watch.reply(
+        "literal",
+        watch.observed_status(PREVIEW_BYTES).unwrap(),
+        &waited,
+    );
+    assert_eq!(reply.data["waited"]["match"], "ghp_0000");
+    assert!(!reply.data.to_string().contains(&key));
+}
+
 /// Runs `event` after a few looks that found nothing. The very next look has
 /// to end the wait: looking a second time after the event fails the test.
 fn after_quiet_looks(event: impl FnOnce() + 'static) -> HookGuard {

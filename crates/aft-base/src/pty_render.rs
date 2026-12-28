@@ -1,4 +1,5 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
+pub use vt100::Screen as ParsedScreen;
 
 const FALLBACK_TAIL_BYTES: usize = 16 * 1024;
 
@@ -17,6 +18,10 @@ fn render_screen_inner(raw: &[u8], rows: u16, cols: u16) -> String {
 /// shows it: one line per row with trailing blanks and blank last rows
 /// removed.
 pub fn render_parsed_screen(screen: &vt100::Screen, rows: u16, cols: u16) -> String {
+    screen_lines(screen, rows, cols).join("\n")
+}
+
+fn screen_lines(screen: &vt100::Screen, rows: u16, cols: u16) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for y in 0..rows {
         let mut text = String::new();
@@ -38,7 +43,31 @@ pub fn render_parsed_screen(screen: &vt100::Screen, rows: u16, cols: u16) -> Str
     while lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
     }
-    lines.join("\n")
+    lines
+}
+
+/// A wrapped group is one logical line. Keep its original row breaks when
+/// projection does not change it, but never project separate pieces of a word.
+pub fn render_projected_screen(
+    screen: &ParsedScreen,
+    rows: u16,
+    cols: u16,
+    project: impl Fn(&str) -> String,
+) -> String {
+    let rows = screen_lines(screen, rows, cols);
+    let mut logical = String::new();
+    for (row, line) in rows.iter().enumerate() {
+        logical.push_str(line);
+        if row + 1 < rows.len() && !screen.row_wrapped(row as u16) {
+            logical.push('\n');
+        }
+    }
+    let projected = project(&logical);
+    if logical == projected {
+        rows.join("\n")
+    } else {
+        projected
+    }
 }
 
 pub fn render_raw_fallback(raw: &[u8]) -> String {

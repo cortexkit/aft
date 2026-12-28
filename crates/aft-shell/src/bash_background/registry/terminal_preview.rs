@@ -29,7 +29,38 @@ impl BgTaskState {
     pub(super) fn invalidate_terminal_preview(&mut self) {
         self.terminal_output_revision = self.terminal_output_revision.wrapping_add(1);
         self.terminal_output_cache = None;
+        self.agent_terminal_preview = None;
         self.terminal_output_cache_bytes = 0;
+    }
+}
+
+/// A single reader fills a task's cache, but neither the coordination mutex
+/// nor the task-state mutex is held during the read.
+pub(super) struct TerminalRender<'a>(&'a BgTask);
+
+impl<'a> TerminalRender<'a> {
+    pub(super) fn acquire(task: &'a BgTask) -> Self {
+        let active = task
+            .terminal_render
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut active = task
+            .terminal_render_ready
+            .wait_while(active, |active| *active)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = true;
+        Self(task)
+    }
+}
+
+impl Drop for TerminalRender<'_> {
+    fn drop(&mut self) {
+        *self
+            .0
+            .terminal_render
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        self.0.terminal_render_ready.notify_one();
     }
 }
 
@@ -141,11 +172,7 @@ impl BgTaskRegistry {
         &self,
         task: &Arc<BgTask>,
     ) -> Option<TerminalOutputCache> {
-        // A failed/panicked fill leaves the cache empty and must be retryable.
-        let _render = task
-            .terminal_render
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _render = TerminalRender::acquire(task);
         let (metadata, mut buffer, revision) = {
             let state = task.lock_state().ok()?;
             if !state.metadata.status.is_terminal() || state.metadata.mode == BgMode::Pty {
