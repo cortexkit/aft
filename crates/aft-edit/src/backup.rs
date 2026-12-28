@@ -5857,10 +5857,10 @@ mod tests {
             std::fs::metadata(&path).unwrap().modified().unwrap(),
             modified
         );
+        store.set_policy(Default::default());
         assert!(store.tracked_files("floor").unwrap().is_empty());
         let neighbor = root.path().join("neighbor.txt");
         std::fs::write(&neighbor, "normal").unwrap();
-        store.set_policy(Default::default());
         assert!(store
             .snapshot("floor", &neighbor, "normal")
             .unwrap()
