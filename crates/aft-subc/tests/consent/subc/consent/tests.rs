@@ -2728,14 +2728,17 @@ async fn consent_folder_grant_withdraws_sibling_after_delayed_request_reply() {
     std::fs::write(&a, "a contents\n").unwrap();
     std::fs::write(&b, "b contents\n").unwrap();
     let mut rx1 = f.send_read(&f.worker, &a, 903).await;
+    // A read that finds a sibling without a receipt first sends that sibling's
+    // request again. If b.txt came first, a.txt would wait for the held reply
+    // and never file its own card.
+    wait_for(|| f.asks().iter().any(|ask| ask.elicitation_id.is_some())).await;
     let mut rx2 = f.send_read(&f.worker, &b, 904).await;
     tokio::time::timeout(Duration::from_secs(30), received.notified())
         .await
         .expect("sibling card exists while its request reply is held");
-    // The two reads file their requests in either order, so b.txt's held
-    // reply can arrive before a.txt's request has been sent. Recovery can also
-    // resend a request under its original key before the first receipt is
-    // recorded, so wait for two distinct keys and count user asks by key.
+    // Recovery can resend a request under its original key before the first
+    // receipt is recorded, so wait for two distinct keys and count user asks by
+    // key.
     let requests_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let keys: std::collections::HashSet<String> = f

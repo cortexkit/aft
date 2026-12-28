@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 pub(super) fn main() -> i32 {
-    match run() {
+    match run(std::env::args_os().skip(2)) {
         Ok(code) => code,
         Err(error) => {
             debug(&format!("MXC task child setup failed: {error}"));
@@ -28,8 +28,7 @@ pub(super) fn main() -> i32 {
     }
 }
 
-fn run() -> io::Result<i32> {
-    let mut args = std::env::args_os().skip(2);
+fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<i32> {
     let (Some(scratch), Some(command_line), report, None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
@@ -169,4 +168,50 @@ pub(super) fn debug(message: &str) {
 
 fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
+}
+
+// A unit test, not an integration test: Cargo builds the launcher itself for an
+// integration test and puts it beside `aft.exe`, where every other test that
+// expects a build without a launcher would find it.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn task_child_reports_spawn_failure_but_not_shell_exit_78() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("aft-mxc-test-{}", std::process::id())));
+        fs::create_dir(&scratch.0).unwrap();
+        let report = scratch.0.join("report");
+        fs::write(&report, b"").unwrap();
+        let run_child = |line: String| {
+            run([
+                scratch.0.clone().into_os_string(),
+                line.into(),
+                report.clone().into_os_string(),
+            ]
+            .into_iter())
+        };
+
+        let missing = scratch.0.join("missing.exe");
+        run_child(format!("\"{}\"", missing.display())).unwrap_err();
+        assert_eq!(fs::read(&report).unwrap(), [1, 2, 0, 0, 0]);
+
+        fs::write(&report, b"").unwrap();
+        let cmd = std::env::var("ComSpec").unwrap();
+        assert_eq!(
+            run_child(format!("\"{cmd}\" /D /C exit 78")).unwrap(),
+            crate::task_child_failure::UNAVAILABLE_EXIT
+        );
+        assert!(fs::read(&report).unwrap().is_empty());
+    }
 }

@@ -1,12 +1,9 @@
 {
-  "slice_class": "engine_unwired",
+  "slice_class": "non_ranking",
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": [
-    "crates/aft/tests/integration/tool_call_parity_test.rs"
+    "harness-goldens"
   ],
-  "fenced_files": [
-    "crates/aft-shell/src/lib.rs"
-  ],
-  "note": "Fifteenth batch: shell repairs, ssh card paths, shared libraries, docs. Search candidates, scoring and rendering do not change; ranked rows must stay byte-identical to the committed reference."
+  "note": "Fifteenth batch: shell repairs, ssh card paths, shared libraries, docs. No file of the ranking changes."
 }
