@@ -2704,6 +2704,8 @@ pub enum RescanReason {
     BufferOverflow,
     KernelDropped,
     UserDropped,
+    NativeMailboxFull,
+    RawInboxFull,
     Unknown,
 }
 
@@ -2713,6 +2715,8 @@ impl RescanReason {
             Self::BufferOverflow => "buffer_overflow",
             Self::KernelDropped => "kernel_dropped",
             Self::UserDropped => "user_dropped",
+            Self::NativeMailboxFull => "native_mailbox_full",
+            Self::RawInboxFull => "raw_inbox_full",
             Self::Unknown => "unknown",
         }
     }
@@ -2724,6 +2728,8 @@ impl RescanReason {
             Some("rescan: buffer overflow") => Self::BufferOverflow,
             Some("rescan: kernel dropped") => Self::KernelDropped,
             Some("rescan: user dropped") => Self::UserDropped,
+            Some("rescan: native mailbox full") => Self::NativeMailboxFull,
+            Some("rescan: raw inbox full") => Self::RawInboxFull,
             _ => Self::Unknown,
         }
     }

@@ -772,7 +772,8 @@ impl ProjectWatcher {
                             // can undo a replacement watch installed by the repair.
                             retained_before_loss = backend_rx.retained_len();
                             native_loss_after_request = Some(repair.pending().unwrap_or(0));
-                            repair.note_loss(crate::watcher_filter::RescanReason::UserDropped);
+                            repair
+                                .note_loss(crate::watcher_filter::RescanReason::NativeMailboxFull);
                             if tx.send(Ok(mailbox::loss_event())).is_err() {
                                 return;
                             }
@@ -2321,11 +2322,17 @@ pub(super) mod tests {
             }
         };
         barrier();
+        let repair_slot = WatchRepairSlot::default();
+        watcher.install_watch_repair_slot(&repair_slot);
+        assert_eq!(
+            repair_slot.pending_native_recovery(),
+            Some((1, crate::watcher_filter::RescanReason::NativeMailboxFull))
+        );
         // Let the generation wake reach the backend before requesting its repair.
         generation.fetch_add(1, Ordering::Release);
         counters.wake_for_matcher(&generation);
         barrier();
-        let repair = watcher.request_watch_repair();
+        let repair = repair_slot.request_watch_repair();
         while !repair.is_complete() {
             assert!(Instant::now() < deadline, "repair never acknowledged");
             thread::sleep(Duration::from_millis(5));

@@ -167,10 +167,17 @@ pub(super) struct BackendWatchRepair {
     requested: AtomicU64,
     acknowledged: AtomicU64,
     stopped: AtomicBool,
-    // The low two bits hold the reason; the remaining bits are the sequence.
+    // The low bits hold the reason; the remaining bits are the sequence.
     native_loss: AtomicU64,
     repaired_through: AtomicU64,
 }
+
+#[cfg(target_os = "linux")]
+const LOSS_REASON_BITS: u32 = 3;
+#[cfg(target_os = "linux")]
+const LOSS_SEQUENCE_STEP: u64 = 1 << LOSS_REASON_BITS;
+#[cfg(target_os = "linux")]
+const LOSS_REASON_MASK: u64 = LOSS_SEQUENCE_STEP - 1;
 
 #[cfg(target_os = "linux")]
 impl BackendWatchRepair {
@@ -182,10 +189,14 @@ impl BackendWatchRepair {
             RescanReason::BufferOverflow => 1,
             RescanReason::KernelDropped => 2,
             RescanReason::UserDropped => 3,
+            RescanReason::NativeMailboxFull => 4,
+            RescanReason::RawInboxFull => 5,
         };
         let mut loss = self.native_loss.load(Ordering::Relaxed);
         loop {
-            let next = ((loss & !3).saturating_add(4) & !3) | reason;
+            let next = ((loss & !LOSS_REASON_MASK).saturating_add(LOSS_SEQUENCE_STEP)
+                & !LOSS_REASON_MASK)
+                | reason;
             match self.native_loss.compare_exchange_weak(
                 loss,
                 next,
@@ -200,14 +211,16 @@ impl BackendWatchRepair {
 
     fn pending_native_loss(&self) -> Option<(u64, RescanReason)> {
         let loss = self.native_loss.load(Ordering::Acquire);
-        let sequence = loss >> 2;
+        let sequence = loss >> LOSS_REASON_BITS;
         if sequence <= self.repaired_through.load(Ordering::Acquire) {
             return None;
         }
-        let reason = match loss & 3 {
+        let reason = match loss & LOSS_REASON_MASK {
             1 => RescanReason::BufferOverflow,
             2 => RescanReason::KernelDropped,
             3 => RescanReason::UserDropped,
+            4 => RescanReason::NativeMailboxFull,
+            5 => RescanReason::RawInboxFull,
             _ => RescanReason::Unknown,
         };
         Some((sequence, reason))

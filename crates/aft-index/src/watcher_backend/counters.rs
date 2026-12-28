@@ -118,6 +118,7 @@ pub struct WatcherCountersSnapshot {
     pub(crate) rescans_buffer_overflow_total: u64,
     #[doc(hidden)]
     pub rescans_kernel_dropped_total: u64,
+    /// Counts all user-space losses, including AFT's own full queues, not just macOS drops.
     #[doc(hidden)]
     pub rescans_user_dropped_total: u64,
     #[doc(hidden)]
@@ -742,7 +743,9 @@ impl WatcherCounters {
             crate::watcher_filter::RescanReason::KernelDropped => {
                 &self.rescans_kernel_dropped_total
             }
-            crate::watcher_filter::RescanReason::UserDropped => &self.rescans_user_dropped_total,
+            crate::watcher_filter::RescanReason::UserDropped
+            | crate::watcher_filter::RescanReason::NativeMailboxFull
+            | crate::watcher_filter::RescanReason::RawInboxFull => &self.rescans_user_dropped_total,
             crate::watcher_filter::RescanReason::Unknown => &self.rescans_unknown_total,
         }
         .fetch_add(1, Ordering::Relaxed);
@@ -853,6 +856,8 @@ mod watcher_loss_recovery_tests {
             RescanReason::BufferOverflow,
             RescanReason::KernelDropped,
             RescanReason::UserDropped,
+            RescanReason::NativeMailboxFull,
+            RescanReason::RawInboxFull,
             RescanReason::Unknown,
         ] {
             let counters = WatcherCounters::default();
@@ -878,6 +883,19 @@ mod watcher_loss_recovery_tests {
             assert!(!counters.snapshot().loss_unrecovered);
             assert_eq!(counters.snapshot().overflows_total, 1);
         }
+    }
+
+    #[test]
+    fn watcher_loss_recovery_user_drop_counter_includes_local_queues() {
+        let counters = WatcherCounters::default();
+        for reason in [
+            RescanReason::UserDropped,
+            RescanReason::NativeMailboxFull,
+            RescanReason::RawInboxFull,
+        ] {
+            counters.begin_rescan(reason);
+        }
+        assert_eq!(counters.snapshot().rescans_user_dropped_total, 3);
     }
 
     #[test]

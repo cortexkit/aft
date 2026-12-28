@@ -1357,7 +1357,10 @@ mod tests {
         );
 
         assert!(user[0].need_rescan());
-        assert_eq!(user[0].info(), Some("rescan: user dropped"));
+        assert_eq!(
+            crate::watcher_filter::RescanReason::from_event_info(user[0].info()).as_str(),
+            "user_dropped"
+        );
         assert!(kernel[0].need_rescan());
         assert_eq!(kernel[0].info(), Some("rescan: kernel dropped"));
         let wrapped = translate_event(fs::kFSEventStreamEventFlagEventIdsWrapped, path);

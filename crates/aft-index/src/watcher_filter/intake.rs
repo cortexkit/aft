@@ -403,7 +403,7 @@ mod tests {
         filter.run_until_stopped(raw_rx);
         assert_eq!(
             dispatch_rx.try_recv().unwrap(),
-            WatcherDispatchEvent::RescanRequired(RescanReason::UserDropped)
+            WatcherDispatchEvent::RescanRequired(RescanReason::RawInboxFull)
         );
         assert!(filter.raw_paths.is_empty());
         let totals = filter.config.counters.intake_totals();

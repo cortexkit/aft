@@ -116,7 +116,7 @@ impl Mailbox {
 pub(super) fn loss_event() -> notify::Event {
     notify::Event::new(notify::EventKind::Other)
         .set_flag(notify::event::Flag::Rescan)
-        .set_info("rescan: user dropped")
+        .set_info("rescan: native mailbox full")
 }
 
 #[cfg(target_os = "macos")]
@@ -146,6 +146,12 @@ mod tests {
         }
         let receive = || receiver.receive(Some(Instant::now()));
         assert!(matches!(receive(), Ok(Message::Loss)));
+        let event = loss_event();
+        assert!(event.need_rescan());
+        assert_eq!(
+            crate::watcher_filter::RescanReason::from_event_info(event.info()).as_str(),
+            "native_mailbox_full"
+        );
         assert!(matches!(receive(), Ok(Message::Wake)));
         for _ in 0..NATIVE_QUEUE_CAPACITY {
             assert!(matches!(receive(), Ok(Message::Events(_))));
