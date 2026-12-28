@@ -259,7 +259,7 @@ fn unfinished_url_password_at_end(text: &str) -> bool {
     !user.is_empty()
         && !password.is_empty()
         && !authority.contains(['@', '/', '?', '#'])
-        && !password.bytes().all(|byte| byte.is_ascii_digit())
+        && !(password.len() <= 5 && password.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn tail_start(bytes: &[u8], budget: usize, starts_capture: bool) -> usize {
@@ -416,6 +416,15 @@ mod tests {
         assert!(text.contains("https://***@example.invalid"), "{text:?}");
         assert!(text.ends_with("http://localhost:8080"), "{text:?}");
         assert!(!text.contains("synthetic-password"), "{text:?}");
+    }
+
+    #[test]
+    fn ready_end_holds_long_numeric_url_passwords_but_keeps_ports() {
+        let values = SecretValues::default();
+        let password = b"ready\nhttps://user:123456";
+        let port = b"ready\nhttp://localhost:65535";
+        assert_eq!(ready_end(password, &values), b"ready\n".len());
+        assert_eq!(ready_end(port, &values), port.len());
     }
 
     #[test]
