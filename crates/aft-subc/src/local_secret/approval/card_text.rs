@@ -4,13 +4,24 @@ use super::{
 };
 use crate::subc::card_words::{self as words, CardText};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 
 pub(super) fn sudo_label(user: &str, computer: &str) -> CardText {
     words::SUDO_PASSWORD.names(&[user, computer])
 }
 
 pub(super) fn passphrase_label(file: &str) -> CardText {
-    words::SSH_PASSPHRASE.names(&[file])
+    words::SSH_PASSPHRASE.names(&[&display_key_file(file)])
+}
+
+fn display_key_file(file: &str) -> Cow<'_, str> {
+    // The card should look like a local Windows path without changing the
+    // spelling ssh gave the key lookup.
+    if cfg!(windows) && std::path::Path::new(file).is_absolute() && file.contains('/') {
+        Cow::Owned(file.replace('/', "\\"))
+    } else {
+        Cow::Borrowed(file)
+    }
 }
 
 fn fact(label: CardText, value: CardText) -> [CardText; 2] {
@@ -78,7 +89,7 @@ pub(super) fn encode_card(
         }
         Card::Passphrase(request) => (
             words::SSH_PASSPHRASE_TITLE.names(&[
-                &request.file,
+                &display_key_file(&request.file),
                 &request.target.user,
                 &request.target.host,
             ]),
