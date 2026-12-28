@@ -8,17 +8,19 @@ it stays current and this document does not list them.
 
 ```text
 crates/aft/            `agent-file-tools`: the `aft` binary and library facade, auxiliary binaries, examples, integration tests
-crates/aft-tools/      `aft-tools`: native CLI, tool-call pipeline, and command handlers
-crates/aft-subc/       `aft-subc`: Subc daemon integration and tool catalog assets
+crates/aft-tools/      Native CLI, tool-call pipeline, and command handlers
+crates/aft-subc/       Subc daemon integration and tool catalog assets
 crates/aft-engine/     Runtime composition: project contexts, lifecycle, coordination and compatibility paths
 crates/aft-edit/       Edits, formatting, hashline, patches, backups and checkpoints
 crates/aft-index/      Search, indexes, embeddings, list-envelope surfaces and file watchers
 crates/aft-inspect/    Inspection, language servers and alert state
+crates/aft-lsp-install/ Managed language server installation
 crates/aft-github/     GitHub reads, the gh shim, worker-jail canary and worker broker client/protocol
 crates/aft-shell/      Shell tasks, sandbox spawning, remote execution and worker broker provisioning
+crates/aft-mxc-launch/ Windows sandbox launcher program
 crates/aft-base/       Shared foundation: protocol, config, executor, locks and process-group supervision
 crates/aft-compress/   Shell output compression, declarative filters and the bash output list envelope
-crates/aft-net/        URL fetching (`url_fetch.rs`), secret consent (`secret/`), the secret proxy (`secret_proxy/`) and local-secret policy (`local_secret/`)
+crates/aft-net/        URL fetching, secret consent, the secret proxy and local-secret policy
 crates/aft-db/         SQLite stores (`aft.db`), access policy, sandbox profile, write ledger
 crates/aft-parse/      Syntax parsing, grammars, imports, fuzzy/line matchers, call-graph resolution
 crates/aft-store/      Index store formats: segments, family lifecycle, text, content records, call graph, vectors
@@ -35,7 +37,7 @@ docs/                  User and design documentation (tools, config, CLI, design
 licenses/              Third-party license texts and component list for release notices
 spec/                  Feature-config specification material
 spikes/                Throwaway prototypes kept for reference
-assets/                Repository images
+assets/                Generated config schema and settings declaration, repository images
 .github/workflows/     CI, release, and PR gate workflows
 ```
 

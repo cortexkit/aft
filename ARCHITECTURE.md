@@ -122,10 +122,10 @@ and without local task IDs.
 
 **Scopes and runs.** The daemon stamps each route as a head, worker, flow, or
 code-mode run, choosing its catalog, saved grants, and process ownership. AFT
-kills a scope's shells only when `scope.describe` confirms the scope ended, not
-when a route closes or a module restarts. Code mode runs with the access of the
-head or worker it serves, and its background commands belong to that agent.
-Flows get read-only operations on call-scoped routes, not general tools.
+kills a scope's shells only when `scope.describe` confirms the scope ended. Code
+mode runs with the access of the head or worker it serves, and its background
+commands belong to that agent. Flows get read-only operations on call-scoped
+routes, not general tools.
 
 **Access policy.** `AppContext::validate_path` (writes) and
 `AppContext::validate_read_path` (reads) apply the policy from
@@ -150,14 +150,14 @@ builds, refreshes, and queries that state, reusing a close sibling checkout when
 possible. Text publishes first and updates on edits; `grep` and `glob` walk
 the folder until it is ready. The call graph refreshes when a checkout is bound
 or built, after two quiet minutes (except on roots only workers bind), or on
-demand, using the shared resolver in `aft-parse`; readers wait up to 30
-seconds and report building rather than serving an old graph. `aft_search`
-blends lexical and meaning results, with embeddings from fastembed, an
-OpenAI-compatible endpoint, Ollama, or Synapse. Parent-folder sessions query
-child checkouts; standing roots are indexed independently of sessions.
+demand; readers wait up to 30 seconds and report building rather than serving
+an old graph. `aft_search` blends lexical and meaning results, with embeddings
+from fastembed, an OpenAI-compatible endpoint, Ollama, or Synapse.
+Parent-folder sessions query child checkouts; standing roots are indexed
+independently of sessions.
 
 **Edit, patch, and hashline.** `aft-edit` provides the shared snapshot, mutate,
-diff, and validate path for writes, edits, and refactors. It runs configured
+diff, and validate path for writes, edits, and refactors, and runs configured
 formatters and checkers. `apply_patch` rejects invalid patches before
 execution. Replacements are atomic per file, not across a patch: successful
 changes are kept if another hunk fails, with snapshots available to undo them.
@@ -167,33 +167,32 @@ those tags as a two-phase transaction.
 **Bash.** `aft-shell` owns rewrite rules, permission scans, spawn policy, and
 foreground, background, and PTY execution. The engine dispatches accepted
 rewrites to AFT tools without falling back to native bash. `pkill`, `killall`
-and `kill` forms that provably hit unrelated programs are refused. The native launcher
-enforces the sandbox with Seatbelt on macOS. On Linux it uses bubblewrap mount
-isolation, layering Landlock in `strict` mode and falling back to direct
-Landlock when bubblewrap or user namespaces are unavailable. A required
-sandbox that cannot be enforced fails closed. Head agents and workers in subc mode can pass
-`escape_sandbox` to ask, through Cingulate, to run one command outside the
-sandbox (`crates/aft-subc/src/subc/sandbox_escape.rs`,
-`crates/aft-db/src/db/sandbox_escape_records.rs`). The child environment strips
-daemon credentials and puts the `gh` shim and managed git hooks on `PATH`.
-Foreground commands that outlast their wait window become background tasks.
-`aft-base` compresses finished output, using project filters only for trusted
-projects; running output stays raw.
+and `kill` forms that provably hit unrelated programs are refused. The native
+launcher enforces the sandbox with Seatbelt on macOS. On Linux it uses
+bubblewrap, layering Landlock in `strict` mode and falling back to Landlock
+alone when bubblewrap or user namespaces are unavailable. On Windows the
+`aft-mxc-launch` program runs commands in an MXC sandbox, without PTY support.
+A required sandbox that cannot be enforced fails closed. Head agents and
+workers in subc mode can pass `escape_sandbox` to ask, through Cingulate, to
+run one command outside it (`crates/aft-subc/src/subc/sandbox_escape.rs`). The
+child environment strips daemon credentials and puts the `gh` shim and managed
+git hooks on `PATH`. Foreground commands that outlast their wait window become
+background tasks. `aft-base` and `aft-compress` handle output: finished output
+is compressed, using project filters only for trusted projects; running output
+stays raw.
 
 **Remote execution.** With user-tier `remote_exec.enabled`, `aft-shell` sends
 bash calls with `runon` to the daemon's `exec-remote/v1` capability. The job gets
 a copy of the checkout; only output, exit status, and files in `return_paths`
 come back. AFT refuses commands that would edit tracked files before submitting
-them. Secret resolution and the proxy live in `aft-net`; the daemon consent
-adapter lives in `aft-subc`.
+them.
 
 **Local secrets.** With user-tier `secrets.local.enabled` (off by default), a
 local command can use SSH keys, git credentials or a sudo password without
 seeing them. Each use needs a daemon approval or saved rule. `aft-shell` holds
 the material (per-call ssh agent, git proxy route, direct sudo outside the
 sandbox) and masks output. Remote and PTY commands are ineligible, and sudo
-must run in the foreground. `aft-net` holds policy and wire codecs, `aft-subc`
-the consent flow, `aft-db` pending cards and rules.
+must run in the foreground.
 
 **Inspect.** `crates/aft-inspect/src/inspect/` reports diagnostics, metrics,
 and TODOs, plus cross-file results such as dead code, unused exports, duplicates,
@@ -211,23 +210,26 @@ missing servers.
 
 **Config and trust.** AFT reads user and project JSONC, each with optional
 harness overrides. In subc mode it reads the project file itself and gets
-approved user settings from `config.gate`, or from the user file when the gate
-is unavailable. `crates/aft-base/src/config_resolve.rs` merges the two tiers:
-project values may tighten security settings but not weaken them. The daemon
-edge grants first-party binds full replies; reserved modules qualify only for
-checked module and harness pairs. Untrusted binds get text-only replies,
-forced project-root restriction, no bash-state observation, and bash only after
-a host grant. See [docs/config.md](docs/config.md).
+approved user settings through `config.gate`. It reads the user file itself
+only without the gate, or when the service refuses the file and settings
+approval is off. With approval on, AFT tells the service which agent changed a
+settings file.
+`crates/aft-base/src/config_resolve.rs` merges the two tiers: project values may
+tighten security settings but not weaken them. The daemon edge grants
+first-party binds full replies; reserved modules qualify only for checked
+module and harness pairs. Untrusted binds get text-only replies, forced
+project-root restriction, no bash-state observation, and bash only after a host
+grant. See [docs/config.md](docs/config.md).
 
 **`gh` shim and GitHub reads.** `aft-github` owns the shim that the binary runs
 as `gh` or `aft gh-shim`. The list of commands for bots is built into AFT, and
 Service Connections says which bot owns a repository. Reads pass through to the
 real `gh`. A write whose owner can't be established is refused with exit 86; it
-never runs under the person's login instead. Bot writes use a per-command relay ticket bound to the
-launching session, not daemon credentials in the child. With `github.read`, the
-read and navigation tools fetch issues and pull requests, number discussion
-entries, and disclose when they fall back to the last good SQLite render. See
-[docs/gh-shim.md](docs/gh-shim.md).
+never runs under the person's login instead. Bot writes use a per-command relay
+ticket bound to the launching session, not daemon credentials in the child. With
+`github.read`, the read and navigation tools fetch issues and pull requests,
+number discussion entries, and disclose when they fall back to the last good
+SQLite render. See [docs/gh-shim.md](docs/gh-shim.md).
 
 **Apps: display records and page bundles.** The daemon edge keeps display
 records, checks app reads against the caller's session and scope, and serves
@@ -238,9 +240,8 @@ private snapshot under the agent's read policy.
 **Backups and checkpoints.** `aft-edit` records bounded undo snapshots per
 session and path; `aft_safety undo` pops them. Named checkpoints are scoped to
 the session, with count and retention limits. For a managed head chat, both
-belong to its agent rather than the chat (`backup/namespace.rs`). The same crate's
-`crates/aft-edit/src/agent_data/` carries both kinds of session data through
-engram's session door.
+belong to its agent rather than the chat (`backup/namespace.rs`).
+`crates/aft-edit/src/agent_data/` carries both through engram's session door.
 
 **Health and alerts.** `aft-inspect` ingests authoritative LSP diagnostics.
 `aft-tools` tracks what is new per session and root, appends reminders and the
@@ -362,17 +363,11 @@ The canonical field list is the `Response` doc comment in
 
 ## Further reading
 
-- [docs/tools.md](docs/tools.md): every agent tool and its parameters
-- [docs/config.md](docs/config.md): config keys, trust tiers,
-  [native sandbox](docs/config.md#native-command-sandbox),
-  [GitHub integration](docs/config.md#github-integration), LSP
-- [docs/cli.md](docs/cli.md): the `aft` and `npx @cortexkit/aft` CLIs
-- [docs/hashline.md](docs/hashline.md): hashline patch grammar
-- [docs/gh-shim.md](docs/gh-shim.md): `gh` shim routing and refusals
-- [docs/health-digest.md](docs/health-digest.md): the `health.digest` operation
-- [docs/memory-census.md](docs/memory-census.md): memory attribution
-- [docs/design/subc-readiness-warmup.md](docs/design/subc-readiness-warmup.md): subc readiness and warmup
-- [docs/design/opencode-v2-plugin-playbook.md](docs/design/opencode-v2-plugin-playbook.md): OpenCode V2 plugin
-- [docs/investigations/watcher-backends-reference.md](docs/investigations/watcher-backends-reference.md): watcher backends
-- [docs/health-freshness.md](docs/health-freshness.md): how fresh health data is, and what "unknown" means
-- [docs/benchmarks.md](docs/benchmarks.md): benchmarks
+[CLIs](docs/cli.md) · [hashline grammar](docs/hashline.md) ·
+[`health.digest`](docs/health-digest.md) ·
+[health freshness](docs/health-freshness.md) ·
+[memory attribution](docs/memory-census.md) ·
+[subc readiness and warmup](docs/design/subc-readiness-warmup.md) ·
+[OpenCode V2 plugin](docs/design/opencode-v2-plugin-playbook.md) ·
+[watcher backends](docs/investigations/watcher-backends-reference.md) ·
+[benchmarks](docs/benchmarks.md)
