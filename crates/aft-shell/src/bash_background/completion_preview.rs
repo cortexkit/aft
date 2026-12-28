@@ -949,7 +949,8 @@ impl BgTaskRegistry {
         };
         let start = ceil_char_boundary(&text, range.start);
         let mut range = start..floor_char_boundary(&text, range.end).max(start);
-        if crate::log_redact::json_secret_value_open_at_end(&text, range.end) {
+        let needs_format = crate::log_redact::shells_may_need_format_context(&text);
+        if needs_format && crate::log_redact::json_secret_value_open_at_end(&text, range.end) {
             // A whole finished stream can mask through EOF. If the file was
             // cut here, the visible part cannot be released on its own.
             return (starts_capture && ends_capture && range == (0..text.len()))
@@ -976,7 +977,11 @@ impl BgTaskRegistry {
                 return None;
             }
         }
-        let values = secrets.redact_stream_range(&text, &mut range);
+        let values = if needs_format || !secrets.is_empty() {
+            secrets.redact_stream_range(&text, &mut range)
+        } else {
+            Cow::Borrowed(text.as_ref())
+        };
         crate::log_redact::shells_ticket_range(&values, range, ticket).ok()
     }
 

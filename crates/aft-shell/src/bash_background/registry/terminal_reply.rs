@@ -27,8 +27,8 @@ impl BgTaskRegistry {
         }
         let plain_blob = matches!(cache.kind, TerminalOutputKind::PlainBlob { .. });
         let removed = capture_prefixes(buffer);
-        // The legacy flat layout has no on-disk cut record. Keep the stream
-        // identity from this render's cap so cutting stdout cannot hide stderr.
+        // Older task files do not record removed prefixes on disk. Keep the
+        // cache's per-stream counts so cutting stdout cannot hide intact stderr.
         let mut disk = cache
             .recovery
             .as_ref()
