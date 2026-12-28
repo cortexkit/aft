@@ -20,7 +20,7 @@ const IDLE_INBOX_SLOTS: usize = 256;
 
 /// The event info that marks an inbox overflow, in the vocabulary
 /// [`super::RescanReason::from_event_info`] already reads.
-pub(super) const RAW_INBOX_OVERFLOW_INFO: &str = "rescan: user dropped";
+pub(super) const RAW_INBOX_OVERFLOW_INFO: &str = "rescan: raw inbox full";
 
 type RawEvent = notify::Result<notify::Event>;
 

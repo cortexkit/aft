@@ -21,6 +21,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::checkout::StatEvidence;
 
+#[cfg(all(test, unix))]
+thread_local! {
+    pub(crate) static METADATA_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, unix))]
+fn symlink_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
+    METADATA_CALLS.with(|calls| calls.set(calls.get() + 1));
+    std::fs::symlink_metadata(path)
+}
+
+#[cfg(not(all(test, unix)))]
+use std::fs::symlink_metadata;
+
 /// Coarser than any filesystem clock AFT supports: FAT's two seconds.
 pub const RACY_WINDOW_NS: i64 = 2_000_000_000;
 
@@ -42,12 +56,21 @@ pub fn now_ns() -> i64 {
 ///
 /// When the path cannot be described.
 pub fn observe(path: &Path) -> io::Result<Option<StatEvidence>> {
-    let metadata = std::fs::symlink_metadata(path)?;
+    Ok(observe_with_metadata(path)?.map(|(evidence, _)| evidence))
+}
+
+/// Keeps the metadata alongside the evidence for callers that also need the
+/// file's mode from the same observation.
+pub(crate) fn observe_with_metadata(
+    path: &Path,
+) -> io::Result<Option<(StatEvidence, std::fs::Metadata)>> {
+    let metadata = symlink_metadata(path)?;
     if !metadata.file_type().is_file() {
         return Ok(None);
     }
     let observed_ns = now_ns();
-    platform::evidence(path, &metadata, observed_ns).map(Some)
+    let evidence = platform::evidence(path, &metadata, observed_ns)?;
+    Ok(Some((evidence, metadata)))
 }
 
 impl StatEvidence {
