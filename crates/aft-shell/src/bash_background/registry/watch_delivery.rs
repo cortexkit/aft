@@ -8,17 +8,21 @@ impl BgTaskRegistry {
             return None;
         }
         // Do not load a finished task from disk just to label a notice.
-        let compact_tasks::Registered::Full(task) = self.registered_task(&frame.task_id)? else {
-            return None;
-        };
+        let task = self
+            .inner
+            .tasks
+            .try_lock()
+            .ok()?
+            .get(&frame.task_id)
+            .cloned()?;
         // A replayed pattern match can come from a different harness than the active registry.
         if task.session_id != frame.session_id
             || task.launching_identity != frame.launching_identity
         {
             return None;
         }
-        let state = task.lock_state().ok()?;
-        task.cached_display_text(&state).0
+        let state = task.state.try_lock().ok()?;
+        status::notice_display_command(&state.metadata, Some(&task))
     }
 
     pub fn pending_pattern_matches_for_session(

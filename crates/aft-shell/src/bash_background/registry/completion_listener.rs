@@ -82,6 +82,7 @@ pub struct BgCompletion {
     pub status: BgTaskStatus,
     pub exit_code: Option<i64>,
     pub command: String,
+    /// Bounded, redacted label for OpenCode notices, not the command sent to the model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_command: Option<String>,
     /// Small head+tail preview of the cached terminal render at completion time,

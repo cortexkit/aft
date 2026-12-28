@@ -1329,11 +1329,19 @@ impl BgTaskRegistry {
     }
 
     pub(crate) fn completion_snapshot_for_task(&self, task: &Arc<BgTask>) -> Option<BgCompletion> {
-        let snapshot = self.snapshot_with_terminal_cache(task, RUNNING_OUTPUT_PREVIEW_BYTES);
+        // Completion notices do not carry the full display text used by status replies.
+        let snapshot = self.snapshot_with_terminal_cache_using(task, || {
+            task.snapshot_with_display(RUNNING_OUTPUT_PREVIEW_BYTES, false)
+        });
         if !snapshot.info.status.is_terminal() {
             return None;
         }
-        let metadata = task.lock_state().ok()?.metadata.clone();
+        let (metadata, display_command) = {
+            let state = task.lock_state().ok()?;
+            let metadata = &state.metadata;
+            let display_command = status::completion_display_command(metadata, Some(task));
+            (metadata.clone(), display_command)
+        };
         let (output_preview, output_truncated, bash_output_list_envelope) =
             if let Some(saved) = self.saved_completion_preview(&metadata) {
                 (
@@ -1399,7 +1407,7 @@ impl BgTaskRegistry {
             status: snapshot.info.status,
             exit_code: snapshot.exit_code,
             command: snapshot.info.command,
-            display_command: snapshot.display_command,
+            display_command,
             output_preview,
             bash_output_list_envelope,
             output_truncated,
