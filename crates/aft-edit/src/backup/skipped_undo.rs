@@ -10,6 +10,7 @@ use std::thread::ThreadId;
 use serde::{Deserialize, Serialize};
 
 use super::{
+    boundary::{history_append_refused, HistoryAdmission, HistoryGeneration},
     canonicalize_key, request_session, session_record, BackupEntryHead, BackupSkippedReason,
     BackupStore,
 };
@@ -27,6 +28,7 @@ const SAVED_LIMIT: usize = 100;
 
 #[derive(Debug, Clone)]
 pub(super) struct SkippedBackup {
+    pub(super) generation: HistoryGeneration,
     pub(super) path: PathBuf,
     pub(super) op_id: Option<String>,
     pub(super) reason: BackupSkippedReason,
@@ -40,6 +42,8 @@ pub(super) struct SkippedBackup {
 /// can be larger than what JSON readers take as a number.
 #[derive(Serialize, Deserialize)]
 struct SavedSkip {
+    #[serde(default, skip_serializing_if = "HistoryGeneration::is_initial")]
+    history_generation: HistoryGeneration,
     path: String,
     op_id: Option<String>,
     reason: BackupSkippedReason,
@@ -49,6 +53,7 @@ struct SavedSkip {
 impl SavedSkip {
     fn of(skip: &SkippedBackup) -> Self {
         Self {
+            history_generation: skip.generation,
             path: skip.path.display().to_string(),
             op_id: skip.op_id.clone(),
             reason: skip.reason,
@@ -58,6 +63,7 @@ impl SavedSkip {
 
     fn skip(self) -> Option<SkippedBackup> {
         Some(SkippedBackup {
+            generation: self.history_generation,
             path: self.path.into(),
             op_id: self.op_id,
             reason: self.reason,
@@ -77,6 +83,13 @@ impl BackupStore {
         op_id: Option<&str>,
         reason: BackupSkippedReason,
     ) {
+        let admitted = self.history_admission();
+        let Ok(generation) = admitted.require_generation() else {
+            return;
+        };
+        if !self.append_allowed(admitted) {
+            return;
+        }
         let (_, candidate) = self.next_id_and_order();
         let session_order = self.session_order_lock(session);
         let mut highest = session_order.as_ref().map(|order| {
@@ -94,6 +107,7 @@ impl BackupStore {
             .entry(self.skipped_session(session))
             .or_default()
             .push(SkippedBackup {
+                generation,
                 path: canonicalize_key(path),
                 op_id: op_id.map(str::to_string),
                 reason,
@@ -108,13 +122,20 @@ impl BackupStore {
         op_id: &str,
         path: Option<&Path>,
     ) -> Option<BackupSkippedReason> {
+        let current = self.history_admission();
+        if matches!(current.require_generation(), Err(AftError::BackupsDisabled))
+            || history_append_refused()
+        {
+            return Some(BackupSkippedReason::Disabled);
+        }
         let key = path.map(canonicalize_key);
         self.skipped_backups
             .get(&self.skipped_session(&request_session(session).ok()?))?
             .iter()
             .rev()
             .find(|skip| {
-                skip.op_id.as_deref() == Some(op_id)
+                skip.generation == current.generation()
+                    && skip.op_id.as_deref() == Some(op_id)
                     && key.as_ref().is_none_or(|key| &skip.path == key)
             })
             .map(|skip| skip.reason)
@@ -127,6 +148,15 @@ impl BackupStore {
     /// The session's changes without a backup: the saved ones, and those of
     /// requests that still run.
     pub(super) fn skips(&self, session: &str) -> Vec<SkippedBackup> {
+        let Ok(generation) = self.history_admission().require_generation() else {
+            return Vec::new();
+        };
+        let mut skips = self.all_skips(session);
+        skips.retain(|skip| skip.generation == generation);
+        skips
+    }
+
+    pub(super) fn all_skips(&self, session: &str) -> Vec<SkippedBackup> {
         let mut skips = self.saved_skips(session);
         skips.extend(
             self.skipped_backups
@@ -161,7 +191,7 @@ impl BackupStore {
         // Most sessions have no record, and then no lock is needed.
         if self.saved_skips(session).iter().any(&matches) {
             if let Err(error) =
-                self.change_saved_skips(session, |saved| saved.retain(|skip| !matches(skip)))
+                self.change_saved_skips(session, None, |saved| saved.retain(|skip| !matches(skip)))
             {
                 crate::slog_warn!("record of changes without a backup not updated: {error}");
             }
@@ -171,6 +201,10 @@ impl BackupStore {
     /// Save what the requests that ended on this thread changed without a
     /// backup. `ended` selects their namespace and session.
     pub(super) fn save_skips(&mut self, ended: impl Fn(&Option<String>, &str) -> bool) {
+        let admitted = self.history_admission();
+        let Ok(generation) = admitted.require_generation() else {
+            return;
+        };
         let thread = Some(std::thread::current().id());
         let sessions = self
             .skipped_backups
@@ -182,15 +216,23 @@ impl BackupStore {
             .collect::<Vec<_>>();
         for key in sessions {
             // Without any history there, undo has no older change to take back.
-            if self.session_dir(&key.1).is_none_or(|dir| !dir.is_dir()) {
-                continue;
-            }
             let ended = self.skipped_backups[&key]
                 .iter()
-                .filter(|skip| skip.owner == thread)
+                .filter(|skip| skip.owner == thread && skip.generation == generation)
                 .cloned()
                 .collect::<Vec<_>>();
-            match self.change_saved_skips(&key.1, |saved| saved.extend(ended)) {
+            if !ended.is_empty()
+                && self.append_allowed(admitted)
+                && self.session_dir(&key.1).is_none_or(|dir| !dir.is_dir())
+            {
+                continue;
+            }
+            let result = if ended.is_empty() || !self.append_allowed(admitted) {
+                Ok(())
+            } else {
+                self.change_saved_skips(&key.1, Some(admitted), |saved| saved.extend(ended))
+            };
+            match result {
                 Ok(()) => {
                     if let Some(skips) = self.skipped_backups.get_mut(&key) {
                         skips.retain(|skip| skip.owner != thread);
@@ -209,6 +251,7 @@ impl BackupStore {
     fn change_saved_skips(
         &self,
         session: &str,
+        admitted: Option<HistoryAdmission>,
         change: impl FnOnce(&mut Vec<SkippedBackup>),
     ) -> Result<(), AftError> {
         let Some(dir) = self.session_dir(session) else {
@@ -216,6 +259,9 @@ impl BackupStore {
         };
         let file = dir.join(FILE_NAME);
         let _lock = self.acquire_stack_disk_lock(session, &file)?;
+        if admitted.is_some_and(|admitted| !self.append_allowed(admitted)) {
+            return Ok(());
+        }
         let mut skips = self.saved_skips(session);
         change(&mut skips);
         skips.sort_by_key(|skip| skip.order);
@@ -238,6 +284,7 @@ impl BackupStore {
     }
 
     fn latest_skip_for_undo(&self, session: &str, path: Option<&Path>) -> Option<SkippedBackup> {
+        let generation = self.history_admission().require_generation().ok()?;
         let key = path.map(canonicalize_key);
         let skip = self
             .skips(session)
@@ -249,7 +296,12 @@ impl BackupStore {
         let key = path.map(|path| self.undo_key(session, path));
         let disk_head = if let Some(key) = key.as_ref() {
             self.read_stack_heads_from_disk(session, key)
-                .and_then(|mut heads| heads.pop())
+                .and_then(|heads| {
+                    heads
+                        .into_iter()
+                        .rev()
+                        .find(|head| head.history_generation == generation)
+                })
         } else {
             let mut heads = HashMap::new();
             if let Err(error) = self.merge_disk_stack_heads(session, &mut heads) {
@@ -263,11 +315,11 @@ impl BackupStore {
                 .get(session)
                 .filter(|_| self.resident_matches_request())?;
             if let Some(key) = key.as_ref() {
-                files.get(key).and_then(|stack| stack.last())
+                files.get(key).and_then(|stack| self.eligible_top(stack))
             } else {
                 files
                     .values()
-                    .filter_map(|stack| stack.last())
+                    .filter_map(|stack| self.eligible_top(stack))
                     .max_by_key(|entry| entry.order)
             }
             .map(BackupEntryHead::from_entry)
@@ -288,6 +340,9 @@ impl BackupStore {
         let session = &*request_session(session).ok()?;
         let latest = self.latest_skip_for_undo(session, path)?;
         self.forget_skips(session, |skip| {
+            if skip.generation != latest.generation {
+                return false;
+            }
             if path.is_none() && latest.op_id.is_some() {
                 skip.op_id == latest.op_id
             } else {

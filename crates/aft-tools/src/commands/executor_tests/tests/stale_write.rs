@@ -131,7 +131,8 @@ fn race_paths(tool: Tool, hard_link: bool) {
         let history = contexts[index]
             .backup()
             .lock()
-            .history(&session, if index == 0 { &path } else { &other_path });
+            .try_history(&session, if index == 0 { &path } else { &other_path })
+            .unwrap();
         if reply.success {
             assert_winner(tool, &path, index + 2);
             assert_eq!(history.len(), 1, "winner has its normal undo snapshot");
@@ -285,7 +286,7 @@ fn stale_write_single_writer_keeps_normal_undo() {
         assert!(reply.success, "{tool:?}: {reply:?}");
         assert_winner(tool, &path, 2);
         let mut backup = ctx.backup().lock();
-        let history = backup.history(req.session(), &path);
+        let history = backup.try_history(req.session(), &path).unwrap();
         assert_eq!(history.len(), 1, "{tool:?}");
         assert_eq!(history[0].content().unwrap(), ORIGINAL);
         backup.record_post_mutation_states();
@@ -295,7 +296,7 @@ fn stale_write_single_writer_keeps_normal_undo() {
             ORIGINAL,
             "{tool:?}"
         );
-        assert!(backup.history(req.session(), &path).is_empty());
+        assert!(backup.try_history(req.session(), &path).unwrap().is_empty());
     }
 }
 
@@ -325,7 +326,12 @@ fn stale_write_after_backup_discards_undo() {
         std::fs::read_to_string(&path).unwrap(),
         "// external winner\n"
     );
-    assert!(ctx.backup().lock().history(req.session(), &path).is_empty());
+    assert!(ctx
+        .backup()
+        .lock()
+        .try_history(req.session(), &path)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -347,7 +353,12 @@ fn stale_write_binary_original_is_also_observed() {
     let reply = run(&req, &ctx);
     assert_eq!(reply.data["code"], "file_changed_since_read", "{reply:?}");
     assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xaa]);
-    assert!(ctx.backup().lock().history(req.session(), &path).is_empty());
+    assert!(ctx
+        .backup()
+        .lock()
+        .try_history(req.session(), &path)
+        .unwrap()
+        .is_empty());
 }
 
 /// Saves `text` at `path` when the new content is ready in a temporary file and
@@ -394,7 +405,12 @@ fn stale_write_keeps_a_save_made_right_before_the_replacement() {
                 "{tool:?}: {reply:?}"
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), SAVED, "{tool:?}");
-            assert!(ctx.backup().lock().history(req.session(), &path).is_empty());
+            assert!(ctx
+                .backup()
+                .lock()
+                .try_history(req.session(), &path)
+                .unwrap()
+                .is_empty());
         }
     }
 }
@@ -436,7 +452,8 @@ fn stale_write_patch_keeps_a_save_made_right_before_the_replacement() {
         assert!(ctx
             .backup()
             .lock()
-            .history(req.session(), &saved)
+            .try_history(req.session(), &saved)
+            .unwrap()
             .is_empty());
     }
 }
@@ -479,7 +496,12 @@ fn stale_write_patch_multifile_refuses_before_any_write_or_delete() {
         "// external winner\n"
     );
     assert!(!created.exists());
-    assert!(ctx.backup().lock().tracked_files(req.session()).is_empty());
+    assert!(ctx
+        .backup()
+        .lock()
+        .tracked_files(req.session())
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -499,7 +521,12 @@ fn stale_write_patch_delete_observes_version() {
         std::fs::read_to_string(path).unwrap(),
         "// external winner\n"
     );
-    assert!(ctx.backup().lock().tracked_files(req.session()).is_empty());
+    assert!(ctx
+        .backup()
+        .lock()
+        .tracked_files(req.session())
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -521,7 +548,12 @@ fn stale_write_creates_must_still_be_absent() {
             std::fs::read_to_string(path).unwrap(),
             "// created by someone else\n"
         );
-        assert!(ctx.backup().lock().tracked_files(req.session()).is_empty());
+        assert!(ctx
+            .backup()
+            .lock()
+            .tracked_files(req.session())
+            .unwrap()
+            .is_empty());
     }
 }
 

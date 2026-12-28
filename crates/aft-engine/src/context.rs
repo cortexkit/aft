@@ -10344,7 +10344,14 @@ mod callgraph_store_for_ops_tests {
         assert!(ctx.evict_idle_artifacts());
         assert_eq!(ctx.backup().lock().resident_entry_count(), 0);
 
-        assert_eq!(ctx.backup().lock().history("session", &path).len(), 1);
+        assert_eq!(
+            ctx.backup()
+                .lock()
+                .try_history("session", &path)
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(ctx.backup().lock().resident_entry_count(), 0);
         ctx.backup()
             .lock()
@@ -10359,7 +10366,14 @@ mod callgraph_store_for_ops_tests {
         }
         assert!(ctx.try_evict_idle_artifacts());
         assert_eq!(ctx.backup().lock().resident_entry_count(), 0);
-        assert_eq!(ctx.backup().lock().history("session", &path).len(), 2);
+        assert_eq!(
+            ctx.backup()
+                .lock()
+                .try_history("session", &path)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }
 

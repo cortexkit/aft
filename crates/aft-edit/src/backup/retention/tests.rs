@@ -163,7 +163,7 @@ fn undo_history_stays_for_72_hours() {
 
     // The process still knows the removed session, which starts anew.
     edited_session(&mut store, "idle", &path);
-    assert_eq!(store.history("idle", &path).len(), 1);
+    assert_eq!(store.try_history("idle", &path).unwrap().len(), 1);
     assert_eq!(sweep(storage.path()), totals(1, 0));
     store.restore_latest("idle", &path).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "before");
@@ -355,7 +355,7 @@ fn colliding_edit_records_post_state_while_detached_removal_is_parked() {
     store.record_post_mutation_states();
     let mut reopened = open_store(storage.path());
     assert_eq!(
-        reopened.history("live", &path)[0].post_state,
+        reopened.try_history("live", &path).unwrap()[0].post_state,
         Some(PathFingerprint::of_path(&path))
     );
     reopened.restore_latest("live", &path).unwrap();

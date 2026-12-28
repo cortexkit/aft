@@ -110,8 +110,8 @@ fn final_directory_symlink_purge_selects_only_the_link_entry() {
     );
     assert!(report.is_complete(), "{:?}", report.failures);
     assert_eq!(report.removed.stacks, 1);
-    assert_eq!(live.lock().history(S1, &target_file).len(), 1);
-    assert!(live.lock().history(S1, &link).is_empty());
+    assert_eq!(live.lock().try_history(S1, &target_file).unwrap().len(), 1);
+    assert!(live.lock().try_history(S1, &link).unwrap().is_empty());
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn dry_run_reports_counts_and_removes_nothing() {
     assert_eq!(report.examined.db_stacks, 1);
     assert!(report.is_complete());
 
-    assert_eq!(live.lock().history(S1, &file).len(), 2);
+    assert_eq!(live.lock().try_history(S1, &file).unwrap().len(), 2);
     assert!(fx.stack_dir(S1, &file).join("meta.json").is_file());
     assert_eq!(fx.db_stacks().len(), 1);
 }
@@ -198,10 +198,10 @@ fn directory_path_purges_exactly_the_entries_under_it_in_every_session() {
         vec![S1.to_string(), S2.to_string()]
     );
     let mut store = live.lock();
-    assert!(store.history(S1, &inside).is_empty());
-    assert!(store.history(S2, &inside).is_empty());
-    assert!(store.history(S1, &nested).is_empty());
-    assert_eq!(store.history(S1, &sibling).len(), 1);
+    assert!(store.try_history(S1, &inside).unwrap().is_empty());
+    assert!(store.try_history(S2, &inside).unwrap().is_empty());
+    assert!(store.try_history(S1, &nested).unwrap().is_empty());
+    assert_eq!(store.try_history(S1, &sibling).unwrap().len(), 1);
     assert_eq!(
         store.restore_latest(S2, &inside).unwrap_err().code(),
         "no_undo_history"
@@ -230,8 +230,8 @@ fn session_narrows_a_path_purge() {
     assert_eq!(report.removed.stacks, 1);
     assert_eq!(report.removed.sessions, vec![S1.to_string()]);
     let store = live.lock();
-    assert!(store.history(S1, &inside).is_empty());
-    assert_eq!(store.history(S2, &inside).len(), 1);
+    assert!(store.try_history(S1, &inside).unwrap().is_empty());
+    assert_eq!(store.try_history(S2, &inside).unwrap().len(), 1);
     let remaining = fx.db_stacks();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].session_id, S2);
@@ -297,9 +297,9 @@ fn session_filter_purges_only_that_session() {
     assert_eq!(report.removed.stacks, 2);
     assert_eq!(report.removed.sessions, vec![S1.to_string()]);
     let store = live.lock();
-    assert!(store.history(S1, &first).is_empty());
-    assert!(store.history(S1, &second).is_empty());
-    assert_eq!(store.history(S2, &first).len(), 1);
+    assert!(store.try_history(S1, &first).unwrap().is_empty());
+    assert!(store.try_history(S1, &second).unwrap().is_empty());
+    assert_eq!(store.try_history(S2, &first).unwrap().len(), 1);
     assert!(fx.db_stacks().iter().all(|stack| stack.session_id == S2));
 }
 
@@ -335,7 +335,7 @@ fn purge_leaves_no_files_rows_or_cached_history() {
         0
     );
     assert!(store.in_memory_stack_keys().is_empty());
-    assert!(store.history(S1, &file).is_empty());
+    assert!(store.try_history(S1, &file).unwrap().is_empty());
     assert_eq!(
         store.preview_latest_path(S1, &file).unwrap_err().code(),
         "no_undo_history"
@@ -504,13 +504,13 @@ fn session_path_purge_removes_only_the_calling_sessions_stacks() {
     assert_eq!(report.removed.entries, 2);
     assert_eq!(report.removed.sessions, vec![S1.to_string()]);
     let mut store = live.lock();
-    assert!(store.history(S1, &secret).is_empty());
+    assert!(store.try_history(S1, &secret).unwrap().is_empty());
     assert_eq!(
         store.restore_latest(S1, &secret).unwrap_err().code(),
         "no_undo_history"
     );
-    assert_eq!(store.history(S1, &nearby).len(), 1);
-    assert_eq!(store.history(S2, &secret).len(), 1);
+    assert_eq!(store.try_history(S1, &nearby).unwrap().len(), 1);
+    assert_eq!(store.try_history(S2, &secret).unwrap().len(), 1);
     assert!(!fx.stack_dir(S1, &secret).exists());
     assert!(fx.stack_dir(S2, &secret).join("meta.json").is_file());
     let mut remaining = fx
@@ -544,7 +544,7 @@ fn session_path_purge_of_a_store_without_storage_forgets_memory_stacks() {
     assert_eq!(report.removed.stacks, 1);
     assert_eq!(report.removed.entries, 1);
     let store = live.lock();
-    assert!(store.history(S1, &inside).is_empty());
-    assert_eq!(store.history(S1, &outside).len(), 1);
-    assert_eq!(store.history(S2, &inside).len(), 1);
+    assert!(store.try_history(S1, &inside).unwrap().is_empty());
+    assert_eq!(store.try_history(S1, &outside).unwrap().len(), 1);
+    assert_eq!(store.try_history(S2, &inside).unwrap().len(), 1);
 }

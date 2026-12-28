@@ -2079,7 +2079,8 @@ mod tests {
         assert!(ctx
             .backup()
             .lock()
-            .history(req.session(), &source)
+            .try_history(req.session(), &source)
+            .unwrap()
             .is_empty());
         (temp, response)
     }
@@ -2123,7 +2124,8 @@ mod tests {
         assert!(ctx
             .backup()
             .lock()
-            .history(req.session(), &source)
+            .try_history(req.session(), &source)
+            .unwrap()
             .is_empty());
     }
 

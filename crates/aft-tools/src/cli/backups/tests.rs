@@ -131,7 +131,7 @@ fn purge_goes_through_the_live_owner_and_its_next_undo_finds_no_history() {
         fs::write(&file, "v1").unwrap();
         owned.snapshot(SESSION, &file, "edit two").unwrap();
         fs::write(&file, "v2").unwrap();
-        assert_eq!(owned.history(SESSION, &file).len(), 2);
+        assert_eq!(owned.try_history(SESSION, &file).unwrap().len(), 2);
     }
     let (owner, handle) = spawn_owner(Arc::clone(&store), Arc::clone(&db));
 
@@ -153,7 +153,7 @@ fn purge_goes_through_the_live_owner_and_its_next_undo_finds_no_history() {
     // empty and undo must report no history rather than touch missing files.
     let mut owned = store.lock();
     assert!(
-        owned.history(SESSION, &file).is_empty(),
+        owned.try_history(SESSION, &file).unwrap().is_empty(),
         "owner still lists purged history; purge output:\n{output}"
     );
     assert_eq!(
@@ -212,7 +212,7 @@ fn dry_run_without_owner_reports_and_removes_nothing() {
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     let store = store_for(storage.path(), &db);
-    assert_eq!(store.history(SESSION, &file).len(), 1);
+    assert_eq!(store.try_history(SESSION, &file).unwrap().len(), 1);
 }
 
 #[test]
@@ -238,7 +238,7 @@ fn a_failed_owner_is_not_bypassed() {
     .unwrap_err();
     assert_eq!(error.exit_code(), 1);
     assert!(error.to_string().contains("simulated transport failure"));
-    assert_eq!(store.history(SESSION, &file).len(), 1);
+    assert_eq!(store.try_history(SESSION, &file).unwrap().len(), 1);
 }
 
 #[test]

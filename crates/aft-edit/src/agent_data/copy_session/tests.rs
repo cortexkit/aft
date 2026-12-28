@@ -326,7 +326,7 @@ fn copy_session_timing() {
             .collect()
     );
     for (file, path) in files.iter().enumerate() {
-        let entries = target.history("target", path);
+        let entries = target.try_history("target", path).unwrap();
         assert_eq!(
             entries.len(),
             (backups - file).div_ceil(files.len()),
@@ -338,7 +338,7 @@ fn copy_session_timing() {
         }
     }
     for path in &tombstones {
-        let entries = target.history("target", path);
+        let entries = target.try_history("target", path).unwrap();
         assert_eq!(entries.len(), 1, "{path:?}");
         assert_eq!(entries[0].kind, BackupEntryKind::Tombstone);
     }

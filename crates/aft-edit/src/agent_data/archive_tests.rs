@@ -231,7 +231,7 @@ impl Computer {
     fn undo_depth(&self, path: &Path) -> usize {
         let mut backups = BackupStore::new();
         backups.set_storage_dir_for_harness(self.storage.clone(), Harness::Pi);
-        backups.history("session", path).len()
+        backups.try_history("session", path).unwrap().len()
     }
 
     fn closed_copy_dir(&self) -> PathBuf {

@@ -354,7 +354,8 @@ fn test_rename_rollback_on_failure() {
     let history = ctx
         .backup()
         .lock()
-        .history(aft::protocol::DEFAULT_SESSION_ID, &main_rs);
+        .try_history(aft::protocol::DEFAULT_SESSION_ID, &main_rs)
+        .unwrap();
     assert!(
         history.is_empty(),
         "rollback should pop consumed backup entries"
@@ -390,7 +391,8 @@ fn test_rename_rollback_on_failure_when_backups_disabled() {
     assert!(ctx
         .backup()
         .lock()
-        .history(aft::protocol::DEFAULT_SESSION_ID, &main_rs)
+        .try_history(aft::protocol::DEFAULT_SESSION_ID, &main_rs)
+        .unwrap()
         .is_empty());
 }
 

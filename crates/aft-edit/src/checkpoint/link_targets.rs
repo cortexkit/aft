@@ -29,6 +29,7 @@ impl CheckpointStore {
         name: &str,
         paths: &[PathBuf],
     ) -> Result<Vec<PathBuf>, AftError> {
+        self.history_admission().require_named()?;
         let session = &*crate::backup::namespace::request_session(session)?;
         let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
         self.hydrate_for_read(session)?;

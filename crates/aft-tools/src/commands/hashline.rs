@@ -758,7 +758,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "omega\nbeta\n");
         assert!(response.data["op_id"].as_str().is_some());
         assert_eq!(
-            ctx.backup().lock().history(DEFAULT_SESSION_ID, &path).len(),
+            ctx.backup()
+                .lock()
+                .try_history(DEFAULT_SESSION_ID, &path)
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -920,7 +924,11 @@ mod tests {
         );
         assert_eq!(response.data["final_tags"].as_array().unwrap().len(), 1);
         assert_eq!(
-            ctx.backup().lock().history(DEFAULT_SESSION_ID, &path).len(),
+            ctx.backup()
+                .lock()
+                .try_history(DEFAULT_SESSION_ID, &path)
+                .unwrap()
+                .len(),
             1
         );
 
@@ -947,7 +955,8 @@ mod tests {
         assert!(ctx
             .backup()
             .lock()
-            .history(DEFAULT_SESSION_ID, &path)
+            .try_history(DEFAULT_SESSION_ID, &path)
+            .unwrap()
             .is_empty());
     }
 
@@ -1338,7 +1347,11 @@ mod tests {
             1
         );
         assert_eq!(
-            ctx.backup().lock().history(DEFAULT_SESSION_ID, &path).len(),
+            ctx.backup()
+                .lock()
+                .try_history(DEFAULT_SESSION_ID, &path)
+                .unwrap()
+                .len(),
             1
         );
     }

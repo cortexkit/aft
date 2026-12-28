@@ -195,7 +195,7 @@ mod incident_tests {
                 };
                 assert!(response.success, "{:?}", response.data);
                 let backup = ctx.backup().lock();
-                backup.history("native", &path);
+                backup.try_history("native", &path).unwrap();
                 assert_eq!(
                     backup.latest_skipped_reason_for_undo("native", None),
                     Some(crate::backup::BackupSkippedReason::Disabled)
@@ -712,6 +712,10 @@ fn delete_one_or_dir(
     let is_symlink = metadata.file_type().is_symlink();
     let is_dir = metadata.is_dir();
     let no_backup = forced_skip.or_else(|| no_backup_reason(ctx, &path, is_dir));
+    if no_backup.is_some() {
+        crate::backup::check_mutation_storage(&path)
+            .map_err(|error| Response::error(&req.id, error.code(), error.to_string()))?;
+    }
 
     if is_symlink && no_backup.is_none() {
         let unsupported = crate::commands::delete_tree::symlink_support(&path).map_err(|e| {
@@ -1408,6 +1412,11 @@ fn delete_directory(
     // child under the authorized root so a symlinked parent or `..` cannot
     // hide that the child is in CortexKit data.
     let entry_denial = |entry: &Path| {
+        if no_backup.is_some() {
+            if let Err(error) = crate::backup::check_mutation_storage(entry) {
+                return Some(error.to_string());
+            }
+        }
         let child = entry
             .strip_prefix(path)
             .expect("entry belongs to the walk root");

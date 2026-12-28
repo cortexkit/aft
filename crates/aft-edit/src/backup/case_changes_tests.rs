@@ -159,10 +159,16 @@ fn a_purge_by_the_newest_name_takes_the_steps_under_the_older_ones() {
 
         let store = store.into_inner();
         for name in ["Name.txt", "name.txt", "NAME.txt"] {
-            let left = store.history(SESSION, &fixture.path(name));
+            let left = store.try_history(SESSION, &fixture.path(name)).unwrap();
             assert!(left.is_empty(), "{name}, on disk: {on_disk}");
         }
-        assert_eq!(store.history(SESSION, &fixture.path("other.txt")).len(), 1);
+        assert_eq!(
+            store
+                .try_history(SESSION, &fixture.path("other.txt"))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
 
@@ -175,10 +181,12 @@ fn a_link_finds_the_change_of_case_of_its_file() {
     fixture.rename(&mut store, "Name.txt", "name.txt", "rename");
     std::os::unix::fs::symlink("name.txt", fixture.path("link")).unwrap();
 
-    let named = store.newest_step_path(SESSION, &fixture.path("link"));
+    let named = store
+        .newest_step_path(SESSION, &fixture.path("link"))
+        .unwrap();
 
     assert_eq!(named.file_name().unwrap(), "name.txt");
-    let steps = store.history(SESSION, &named);
+    let steps = store.try_history(SESSION, &named).unwrap();
     assert_eq!(steps.last().unwrap().op_id.as_deref(), Some("rename"));
 }
 
@@ -226,7 +234,7 @@ fn purge_checks_the_volume_for_an_old_spelling_without_an_aft_rename_step() {
         paths
     );
     if !one_file {
-        assert_eq!(store.lock().history(SESSION, &old).len(), 1);
+        assert_eq!(store.lock().try_history(SESSION, &old).unwrap().len(), 1);
     }
 }
 

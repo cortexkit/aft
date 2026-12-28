@@ -760,7 +760,7 @@ fn status_push_backup_inventory_cost_probe() {
         let start = ThreadCpuSample::now();
         for _ in 0..50 {
             assert_eq!(
-                std::hint::black_box(backup.tracked_files(DEFAULT_SESSION_ID)).len(),
+                std::hint::black_box(backup.tracked_files(DEFAULT_SESSION_ID).unwrap()).len(),
                 256
             );
         }
@@ -820,7 +820,7 @@ fn status_push_backup_listing_cost_probe() {
         .filter(|name| !is_path_hash(name))
         .collect::<Vec<_>>();
     others.sort();
-    let resident_keys = backup.tracked_files(DEFAULT_SESSION_ID);
+    let resident_keys = backup.tracked_files(DEFAULT_SESSION_ID).unwrap();
     eprintln!("session dir non-path-hash entries: {others:?}");
 
     let names_only = |resident: &[std::path::PathBuf]| -> usize {
@@ -881,7 +881,7 @@ fn status_push_backup_listing_cost_probe() {
             );
         };
         measure("tracked_files (unchanged)", &|| {
-            backup.tracked_files(DEFAULT_SESSION_ID).len()
+            backup.tracked_files(DEFAULT_SESSION_ID).unwrap().len()
         });
         measure("names only + hashed resident keys", &|| {
             names_only(&resident_now)

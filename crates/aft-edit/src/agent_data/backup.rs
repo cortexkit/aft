@@ -62,6 +62,10 @@ impl BackupStore {
         session: &str,
         keys: Vec<PathBuf>,
     ) -> Result<OwnedUndo, String> {
+        let generation = self
+            .history_admission()
+            .require_generation()
+            .map_err(|error| error.to_string())?;
         let mut groups = OwnedUndo::new();
         let mut count = 0usize;
         let mut bytes = 0u64;
@@ -69,7 +73,10 @@ impl BackupStore {
             self.ensure_stack_hydrated_locked(session, &key)
                 .map_err(|error| error.to_string())?;
             if let Some(stack) = self.entries.get(session).and_then(|files| files.get(&key)) {
-                for entry in stack {
+                for entry in stack
+                    .iter()
+                    .filter(|entry| entry.history_generation == generation)
+                {
                     count += 1;
                     if count > crate::agent_data::snapshot::ENTRY_LIMIT {
                         return Err("entry_limit".into());
@@ -182,6 +189,10 @@ impl BackupStore {
         session: &str,
         keys: Vec<PathBuf>,
     ) -> Result<BTreeMap<String, BTreeSet<PathBuf>>, String> {
+        let generation = self
+            .history_admission()
+            .require_generation()
+            .map_err(|error| error.to_string())?;
         let mut held: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
         for key in keys {
             self.ensure_stack_hydrated_locked(session, &key)
@@ -192,6 +203,7 @@ impl BackupStore {
                 .and_then(|files| files.get(&key))
                 .into_iter()
                 .flatten()
+                .filter(|entry| entry.history_generation == generation)
             {
                 held.entry(undo_group_id(entry))
                     .or_default()
@@ -207,6 +219,9 @@ impl BackupStore {
         keys: Vec<PathBuf>,
         planned: &BTreeSet<String>,
     ) -> Result<bool, String> {
+        self.history_admission()
+            .require_generation()
+            .map_err(|error| error.to_string())?;
         let mut seen = BTreeSet::new();
         let mut bytes = 0u64;
         for key in keys {
@@ -284,6 +299,9 @@ impl BackupStore {
         session: &str,
         allow_unpublished: bool,
     ) -> Result<Vec<PathBuf>, String> {
+        self.history_admission()
+            .require_generation()
+            .map_err(|error| error.to_string())?;
         let mut keys = HashSet::new();
         for key in self
             .entries
@@ -387,6 +405,10 @@ impl BackupStore {
         fence: Option<&CopyBackupFence>,
         copy: bool,
     ) -> Result<(), String> {
+        let admitted = self.history_admission();
+        let generation = admitted
+            .require_generation()
+            .map_err(|error| error.to_string())?;
         let mut stacks: HashMap<PathBuf, Vec<BackupEntry>> = HashMap::new();
         for (group, paths) in groups {
             let SnapshotGroup::Undo { id, files } = group else {
@@ -420,6 +442,7 @@ impl BackupStore {
                     .or_default()
                     .push(BackupEntry {
                         backup_id,
+                        history_generation: generation,
                         content: BackupContent::Captured(
                             file.before.clone().unwrap_or_default().into(),
                         ),
@@ -481,6 +504,9 @@ impl BackupStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
         for (path, stack) in &stacks {
+            if !self.append_allowed(admitted) {
+                return Err(AftError::BackupsDisabled.to_string());
+            }
             self.write_snapshot_to_disk_locked_with_db_plan(
                 session,
                 path,
@@ -506,6 +532,12 @@ impl BackupStore {
         target_store: &Self,
         to: &str,
     ) -> Result<Option<CopyBackupFence>, String> {
+        for store in [self, target_store] {
+            store
+                .history_admission()
+                .require_generation()
+                .map_err(|error| error.to_string())?;
+        }
         let namespace = self
             .storage_dir
             .as_deref()

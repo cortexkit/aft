@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use self::boundary::{HistoryAdmission, HistoryBoundary, HistoryGeneration};
+use self::entry_meta::*;
+
 use crate::db::TrackedConnection;
 use crate::db::{DbGuard, DbMutex};
 use aft_base::call_places;
@@ -16,11 +19,14 @@ use crate::error::AftError;
 use crate::fs_lock::AdvisoryLockGuard;
 use sha2::{Digest, Sha256};
 
+pub mod boundary;
 #[cfg(any(test, feature = "test-support"))]
 mod bridge_fixture;
 mod capture_reads;
 mod case_changes;
 mod depth;
+mod entry_meta;
+mod history_reads;
 #[cfg(test)]
 mod interrupted_step_tests;
 pub mod keys;
@@ -311,6 +317,7 @@ pub use crate::persisted_format::ORDINARY_BACKUP_SCHEMA_VERSION as ORDINARY_SCHE
 #[derive(Debug, Clone)]
 pub struct BackupEntry {
     pub backup_id: String,
+    history_generation: HistoryGeneration,
     content: BackupContent,
     pub timestamp: u64,
     pub order: u128,
@@ -639,6 +646,7 @@ impl DiskFileVersion {
 #[derive(Debug, Clone)]
 struct BackupEntryHead {
     order: u128,
+    history_generation: HistoryGeneration,
     op_id: Option<String>,
 }
 
@@ -646,6 +654,7 @@ impl BackupEntryHead {
     fn from_entry(entry: &BackupEntry) -> Self {
         Self {
             order: entry.order,
+            history_generation: entry.history_generation,
             op_id: entry.op_id.clone(),
         }
     }
@@ -653,6 +662,7 @@ impl BackupEntryHead {
     fn from_row(row: &BackupRow) -> Self {
         Self {
             order: row.order,
+            history_generation: generation_from_row(row),
             op_id: row.op_id.clone(),
         }
     }
@@ -778,8 +788,16 @@ impl TryFrom<BackupRow> for BackupEntry {
                 ),
             ));
         }
+        let row_generation = generation_from_restore_meta(row.restore_meta.as_deref());
         Ok(BackupEntry {
             backup_id: row.backup_id,
+            history_generation: if row_generation.is_initial() {
+                restore_metadata
+                    .as_ref()
+                    .map_or(row_generation, |meta| meta.history_generation)
+            } else {
+                row_generation
+            },
             content,
             timestamp: u64::try_from(row.created_at).unwrap_or_default(),
             order: row.order,
@@ -940,6 +958,7 @@ impl Default for BackupPolicy {
 #[derive(Debug)]
 pub struct BackupStore {
     portable_registry: Option<Arc<dyn crate::agent_data::ProjectRegistry>>,
+    boundary: Option<Arc<HistoryBoundary>>,
     /// session -> path -> entry stack
     entries: HashMap<String, HashMap<PathBuf, Vec<BackupEntry>>>,
     /// session -> path -> disk metadata
@@ -1053,6 +1072,7 @@ impl BackupStore {
     pub fn new() -> Self {
         BackupStore {
             portable_registry: None,
+            boundary: None,
             entries: HashMap::new(),
             disk_index: HashMap::new(),
             session_meta: HashMap::new(),
@@ -1125,6 +1145,36 @@ impl BackupStore {
 
     pub fn policy(&self) -> BackupPolicy {
         self.policy
+    }
+
+    pub fn use_history_boundary(&mut self, boundary: Arc<HistoryBoundary>) {
+        self.boundary = Some(boundary);
+    }
+
+    fn published_history(&self) -> HistoryAdmission {
+        self.boundary.as_ref().map_or_else(
+            || HistoryAdmission::legacy(self.policy.enabled),
+            |boundary| boundary.admit(self.policy.enabled),
+        )
+    }
+
+    pub fn history_admission(&self) -> HistoryAdmission {
+        boundary::admission_or(|| self.published_history())
+    }
+
+    fn append_allowed(&self, admitted: HistoryAdmission) -> bool {
+        if admitted.can_append(self.published_history()) {
+            return true;
+        }
+        boundary::mark_append_refused();
+        false
+    }
+
+    fn eligible_top<'a>(&self, stack: &'a [BackupEntry]) -> Option<&'a BackupEntry> {
+        let current = self.history_admission().generation();
+        stack
+            .iter()
+            .rfind(|entry| entry.history_generation == current)
     }
 
     /// Forget reconstructible stacks, not undo history or unfinished mutation
@@ -1269,6 +1319,9 @@ impl BackupStore {
     /// perform the maintenance; ordinary project binding does not enumerate the
     /// undo histories belonging to other sessions of the selected host.
     pub fn run_process_maintenance_once(&mut self) {
+        if self.history_admission().require_generation().is_err() {
+            return;
+        }
         // A busy namespace only defers the layout work here; the next backup
         // operation retries it.
         let _ = self.run_process_maintenance(None);
@@ -1286,6 +1339,7 @@ impl BackupStore {
     /// Root-repair failures other than a busy namespace (conflicts, active
     /// sessions, I/O errors) are logged by the repair and do not stop the restore.
     fn run_restore_maintenance(&mut self) -> Result<(), AftError> {
+        self.history_admission().require_generation()?;
         self.select_resident_namespace();
         self.retry_pending_operation_discard(CleanupLockWait::Bounded);
         self.run_waiting_maintenance("undo")
@@ -1507,9 +1561,9 @@ impl BackupStore {
         op_id: Option<&str>,
     ) -> Result<Option<String>, AftError> {
         let session = &*request_session(session)?;
-        if !self.prepare_snapshot(session, path, op_id, false)? {
+        let Some(admitted) = self.prepare_snapshot(session, path, op_id, false)? else {
             return Ok(None);
-        }
+        };
         let key = canonicalize_key(path);
         // Hydrating prior on-disk history before appending lets a snapshot
         // taken on a fresh store (post-restart) extend the existing stack and
@@ -1522,7 +1576,9 @@ impl BackupStore {
             backup_entry_from_path(path, id.clone(), order, description, op_id)?
         };
 
-        self.persist_new_entry_locked(session, &key, entry)?;
+        if !self.persist_new_entry_locked(session, &key, entry, admitted)? {
+            return Ok(None);
+        }
         self.touch_session(session);
 
         Ok(Some(id))
@@ -1539,15 +1595,17 @@ impl BackupStore {
         capture: &CapturedRegularFile,
     ) -> Result<Option<String>, AftError> {
         let session = &*request_session(session)?;
-        if !self.prepare_snapshot(session, path, op_id, false)? {
+        let Some(admitted) = self.prepare_snapshot(session, path, op_id, false)? else {
             return Ok(None);
-        }
+        };
         let key = canonicalize_key(path);
         let _disk_lock = self.begin_snapshot(session, &key)?;
         let (id, order) = self.next_id_and_order();
         let entry = backup_entry_from_capture(capture, id.clone(), order, description, op_id);
 
-        self.persist_new_entry_locked(session, &key, entry)?;
+        if !self.persist_new_entry_locked(session, &key, entry, admitted)? {
+            return Ok(None);
+        }
         self.touch_session(session);
 
         Ok(Some(id))
@@ -1589,11 +1647,10 @@ impl BackupStore {
         description: &str,
         op_id: &str,
     ) -> Result<Option<String>, AftError> {
-        let link_to = canonicalize_key(link_to);
         self.snapshot_built_entry(session, path, op_id, |id, order| {
             let mut entry = metadata_only_entry(id, order, description, Some(op_id));
             entry.kind = BackupEntryKind::HardLink;
-            entry.link_to = Some(link_to);
+            entry.link_to = Some(canonicalize_key(link_to));
             Ok(entry)
         })
     }
@@ -1634,7 +1691,17 @@ impl BackupStore {
             self.acquire_stack_disk_lock(session, key)?
         };
         let _hydrate = latency::time(latency::Part::Hydrate);
-        self.ensure_stack_hydrated_locked(session, key)?;
+        let disk_has_stack = self.load_from_disk_if_needed_locked(session, key)?;
+        if !disk_has_stack && !self.history_admission().generation().is_initial() {
+            // SQLite rows can outlive a disk index. Keep their IDs reserved
+            // even when the steps belong to another history generation.
+            if let Some(Err(message)) = self.load_from_db_if_present(session, key) {
+                return Err(AftError::IoError {
+                    path: key.display().to_string(),
+                    message,
+                });
+            }
+        }
         Ok(disk_lock)
     }
 
@@ -1648,9 +1715,9 @@ impl BackupStore {
         build: impl FnOnce(String, u128) -> Result<BackupEntry, AftError>,
     ) -> Result<Option<String>, AftError> {
         let session = &*request_session(session)?;
-        if !self.prepare_snapshot(session, path, Some(op_id), false)? {
+        let Some(admitted) = self.prepare_snapshot(session, path, Some(op_id), false)? else {
             return Ok(None);
-        }
+        };
         let key = canonicalize_key(path);
         let _disk_lock = self.begin_snapshot(session, &key)?;
         let (id, order) = self.next_id_and_order();
@@ -1658,7 +1725,9 @@ impl BackupStore {
             let _capture = latency::time(latency::Part::Capture);
             build(id.clone(), order)?
         };
-        self.persist_new_entry_locked(session, &key, entry)?;
+        if !self.persist_new_entry_locked(session, &key, entry, admitted)? {
+            return Ok(None);
+        }
         self.touch_session(session);
         Ok(Some(id))
     }
@@ -1677,6 +1746,7 @@ impl BackupStore {
         session: &str,
         save_external: &mut ExternalChangeSaver<'_>,
     ) -> Result<RestoredOperation, AftError> {
+        self.history_admission().require_generation()?;
         let session = &*request_session(session)?;
         self.run_restore_maintenance()?;
         let (disk_locks, plan) = self.select_last_operation_locked(session)?;
@@ -1690,6 +1760,7 @@ impl BackupStore {
     /// are released before this returns, so the caller can authorize the plan
     /// (which may wait for a person) without blocking other edits or undos.
     pub fn plan_last_operation(&mut self, session: &str) -> Result<OperationPlan, AftError> {
+        self.history_admission().require_generation()?;
         let session = &*request_session(session)?;
         self.run_restore_maintenance()?;
         let (disk_locks, plan) = self.select_last_operation_locked(session)?;
@@ -1710,6 +1781,7 @@ impl BackupStore {
         plan: &OperationPlan,
         save_external: &mut ExternalChangeSaver<'_>,
     ) -> Result<Option<RestoredOperation>, AftError> {
+        self.history_admission().require_generation()?;
         let session = &*request_session(session)?;
         self.select_resident_namespace();
         let (disk_locks, current) = self.select_last_operation_locked(session)?;
@@ -1791,7 +1863,7 @@ impl BackupStore {
                     .entries
                     .get(session)
                     .and_then(|files| files.get(key))
-                    .and_then(|stack| stack.last())
+                    .and_then(|stack| self.eligible_top(stack))
                 {
                     tops.push(entry.backup_id.clone());
                     if entry.kind == BackupEntryKind::Tombstone {
@@ -1872,7 +1944,7 @@ impl BackupStore {
                 .entries
                 .get(session)
                 .and_then(|files| files.get(key))
-                .and_then(|stack| stack.last())
+                .and_then(|stack| self.eligible_top(stack))
                 .cloned()
                 .ok_or_else(|| AftError::NoUndoHistory {
                     path: key.display().to_string(),
@@ -2125,6 +2197,7 @@ impl BackupStore {
         path: &Path,
         save_external: &mut ExternalChangeSaver<'_>,
     ) -> Result<RestoredLatest, AftError> {
+        self.history_admission().require_generation()?;
         let session = &*request_session(session)?;
         refuse_storage_path(path)?;
         self.run_restore_maintenance()?;
@@ -2196,7 +2269,8 @@ impl BackupStore {
             .entries
             .get(session)
             .and_then(|s| s.get(&key))
-            .map_or(false, |s| !s.is_empty());
+            .and_then(|stack| self.eligible_top(stack))
+            .is_some();
         if in_memory {
             let result =
                 self.restore_top_preserving_external_change(session, &key, path, save_external);
@@ -2237,6 +2311,7 @@ impl BackupStore {
         key: &Path,
         checkpoint: &str,
     ) -> Result<(), AftError> {
+        let current = self.history_admission().generation();
         let Some(mut stack) = self
             .entries
             .get_mut(session)
@@ -2244,237 +2319,28 @@ impl BackupStore {
         else {
             return Ok(());
         };
-        let Some(top) = stack.last_mut() else {
+        let Some(index) = stack
+            .iter()
+            .rposition(|entry| entry.history_generation == current)
+        else {
+            self.restore_in_memory_stack(session, key, Some(stack));
             return Ok(());
         };
-        top.external_change_checkpoint = Some(checkpoint.to_string());
+        stack[index].external_change_checkpoint = Some(checkpoint.to_string());
         let result = self.write_appended_snapshot_to_disk_locked(
             session,
             key,
             &stack,
             &[],
             None,
-            stack.last(),
+            stack.get(index),
         );
         self.restore_in_memory_stack(session, key, Some(stack));
         result
     }
 
-    /// Return the backup history for `(session, path)` (oldest first).
-    pub fn history(&self, session: &str, path: &Path) -> Vec<BackupEntry> {
-        let Ok(session) = request_session(session) else {
-            return Vec::new();
-        };
-        let session = &*session;
-        let key = self.undo_key(session, path);
-        let _disk_lock = match self.acquire_stack_disk_lock(session, &key) {
-            Ok(lock) => lock,
-            Err(error) => {
-                crate::slog_warn!(
-                    "backup disk read lock failed for {}: {}",
-                    key.display(),
-                    error
-                );
-                return Vec::new();
-            }
-        };
-
-        match self.read_stack_from_disk_unlocked(session, &key) {
-            Ok(Some(stack)) if !stack.is_empty() => return stack,
-            Ok(_) => {}
-            Err(error) => {
-                crate::slog_warn!("backup disk read failed for {}: {}", key.display(), error);
-                return Vec::new();
-            }
-        }
-
-        if let Some(stack) = self
-            .resident_matches_request()
-            .then(|| self.entries.get(session))
-            .flatten()
-            .and_then(|s| s.get(&key))
-            .cloned()
-        {
-            if !stack.is_empty() {
-                return stack;
-            }
-        }
-
-        match self.read_stack_from_db(session, &key) {
-            Some(Ok(stack)) if !stack.is_empty() => stack,
-            Some(Ok(_)) => Vec::new(),
-            Some(Err(error)) => {
-                crate::slog_warn!(
-                    "backup history DB lookup failed for session {} path {}: {}",
-                    session,
-                    key.display(),
-                    error
-                );
-                Vec::new()
-            }
-            None => Vec::new(),
-        }
-    }
-
-    /// Return the number of on-disk backup entries for `(session, file)`.
-    pub fn disk_history_count(&self, session: &str, path: &Path) -> usize {
-        let Ok(session) = request_session(session) else {
-            return 0;
-        };
-        let session = &*session;
-        let key = canonicalize_key(path);
-        // Metadata is atomically replaced. Do not take a second stack lock:
-        // snapshot callers may already hold the non-reentrant disk lease.
-        self.read_disk_meta_value(session, &key)
-            .ok()
-            .flatten()
-            .map_or(0, |(meta, _)| meta.count)
-    }
-
-    /// Best-effort tracked-file count input for status displays. Callers that
-    /// create restore points must use `try_tracked_files` instead.
-    pub fn tracked_files(&self, session: &str) -> Vec<PathBuf> {
-        self.try_tracked_files(session).unwrap_or_else(|error| {
-            crate::slog_warn!("backup path discovery failed for session {session}: {error}");
-            request_session(session)
-                .map(|key| self.cached_tracked_files(&key).into_iter().collect())
-                .unwrap_or_default()
-        })
-    }
-
-    /// Return the complete session path inventory or the discovery failure;
-    /// never let an incomplete scan become an empty or partial checkpoint.
-    pub fn try_tracked_files(&self, session: &str) -> Result<Vec<PathBuf>, AftError> {
-        let session = &*request_session(session)?;
-        let mut files = self.cached_tracked_files(session);
-        files.extend(self.read_session_disk_index(session)?.into_keys());
-        Ok(files.into_iter().collect())
-    }
-
-    fn cached_tracked_files(&self, session: &str) -> HashSet<PathBuf> {
-        if !self.resident_matches_request() {
-            return HashSet::new();
-        }
-        let mut files: std::collections::HashSet<PathBuf> = self
-            .entries
-            .get(session)
-            .map(|s| s.keys().cloned().collect())
-            .unwrap_or_default();
-        if let Some(disk) = self.disk_index.get(session) {
-            for key in disk.keys() {
-                files.insert(key.clone());
-            }
-        }
-        files
-    }
-
-    /// Preview the file path that `restore_latest` would write for `(session, path)`.
-    ///
-    /// This is intentionally read-only: it inspects DB/disk/in-memory backup metadata
-    /// without popping the undo stack or writing restored file contents.
-    pub fn preview_latest_path(&self, session: &str, path: &Path) -> Result<PathBuf, AftError> {
-        let session = &*request_session(session)?;
-        let key = self.undo_key(session, path);
-        if self.latest_head_for_key(session, &key).is_some() {
-            Ok(key)
-        } else {
-            Err(AftError::NoUndoHistory {
-                path: path.display().to_string(),
-            })
-        }
-    }
-
-    /// Preview the paths that `restore_last_operation` would touch for `session`.
-    ///
-    /// This mirrors the operation selection logic used by restore, but only reads
-    /// backup metadata. It includes tombstone targets because undoing a create
-    /// operation deletes those paths and therefore still requires write permission.
-    pub fn preview_last_operation_paths(&self, session: &str) -> Result<Vec<PathBuf>, AftError> {
-        let session = &*request_session(session)?;
-        let mut heads_by_path: HashMap<PathBuf, BackupEntryHead> = self
-            .resident_matches_request()
-            .then(|| self.entries.get(session))
-            .flatten()
-            .map(|files| {
-                files
-                    .iter()
-                    .filter_map(|(key, stack)| {
-                        stack
-                            .last()
-                            .map(|entry| (key.clone(), BackupEntryHead::from_entry(entry)))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        match self.read_latest_operation_heads_from_db(session) {
-            Some(Ok(db_heads)) if !db_heads.is_empty() => {
-                for (key, head) in db_heads {
-                    heads_by_path.insert(key, head);
-                }
-                self.merge_disk_stack_heads(session, &mut heads_by_path)?;
-            }
-            Some(Ok(_)) => {
-                crate::slog_info!(
-                    "backup latest operation preview DB miss for session {}; falling back to disk",
-                    session
-                );
-                self.merge_disk_stack_heads(session, &mut heads_by_path)?;
-            }
-            Some(Err(error)) => {
-                crate::slog_warn!(
-                    "backup latest operation preview DB lookup failed for session {}; falling back to disk: {}",
-                    session,
-                    error
-                );
-                self.merge_disk_stack_heads(session, &mut heads_by_path)?;
-            }
-            None => {
-                crate::slog_info!(
-                    "backup latest operation preview DB unavailable for session {}; falling back to disk",
-                    session
-                );
-                self.merge_disk_stack_heads(session, &mut heads_by_path)?;
-            }
-        }
-
-        let mut latest: Option<(u128, String)> = None;
-        for head in heads_by_path.values() {
-            if let Some(op_id) = &head.op_id {
-                if latest
-                    .as_ref()
-                    .map_or(true, |(latest_order, _)| head.order > *latest_order)
-                {
-                    latest = Some((head.order, op_id.clone()));
-                }
-            }
-        }
-
-        let Some((_, op_id)) = latest else {
-            return Err(AftError::NoUndoHistory {
-                path: "operation".to_string(),
-            });
-        };
-
-        let mut paths: Vec<PathBuf> = heads_by_path
-            .into_iter()
-            .filter_map(|(key, head)| {
-                (head.op_id.as_deref() == Some(op_id.as_str())).then_some(key)
-            })
-            .collect();
-        paths.sort();
-
-        if paths.is_empty() {
-            Err(AftError::NoUndoHistory {
-                path: "operation".to_string(),
-            })
-        } else {
-            Ok(paths)
-        }
-    }
-
-    /// Return all session namespaces that currently have any backup state
-    /// (memory or disk). Exposed for `/aft-status` aggregate reporting.
+    /// Return sessions with saved steps from any history generation.
+    #[cfg(test)]
     pub fn sessions_with_backups(&self) -> Vec<String> {
         let mut sessions: std::collections::HashSet<String> =
             self.entries.keys().cloned().collect();
@@ -2518,6 +2384,7 @@ impl BackupStore {
 
     /// Total on-disk bytes across all sessions (best-effort, reads metadata only).
     /// Used by `/aft-status` to surface storage footprint.
+    #[cfg(test)]
     pub fn total_disk_bytes(&self) -> u64 {
         let mut total = 0u64;
         for session in self.sessions_with_backups() {
@@ -2612,18 +2479,27 @@ impl BackupStore {
     }
 
     fn latest_head_for_key(&self, session: &str, key: &Path) -> Option<BackupEntryHead> {
+        let generation = self.history_admission().require_generation().ok()?;
         self.resident_matches_request()
             .then(|| self.entries.get(session))
             .flatten()
             .and_then(|files| files.get(key))
-            .and_then(|stack| stack.last())
+            .and_then(|stack| self.eligible_top(stack))
             .map(BackupEntryHead::from_entry)
             .or_else(|| {
                 self.read_stack_heads_from_disk(session, key)
-                    .and_then(|stack| stack.last().cloned())
+                    .and_then(|stack| {
+                        stack
+                            .into_iter()
+                            .rev()
+                            .find(|head| head.history_generation == generation)
+                    })
             })
             .or_else(|| match self.read_stack_heads_from_db(session, key) {
-                Some(Ok(stack)) if !stack.is_empty() => stack.last().cloned(),
+                Some(Ok(stack)) => stack
+                    .into_iter()
+                    .rev()
+                    .find(|head| head.history_generation == generation),
                 Some(Err(error)) => {
                     crate::slog_warn!(
                         "backup preview DB lookup failed for session {} path {}: {}",
@@ -2642,6 +2518,7 @@ impl BackupStore {
         session: &str,
         heads_by_path: &mut HashMap<PathBuf, BackupEntryHead>,
     ) -> Result<(), AftError> {
+        let generation = self.history_admission().require_generation()?;
         let deadline = backup_discovery_deadline();
         let disk_index = self.read_session_disk_index(session)?;
         if !disk_index.is_empty() {
@@ -2658,7 +2535,12 @@ impl BackupStore {
                     path: key.display().to_string(),
                     message,
                 })?;
-            if let Some(head) = heads.and_then(|stack| stack.last().cloned()) {
+            if let Some(head) = heads.and_then(|stack| {
+                stack
+                    .into_iter()
+                    .rev()
+                    .find(|head| head.history_generation == generation)
+            }) {
                 heads_by_path.insert(key, head);
             }
         }
@@ -2690,6 +2572,42 @@ impl BackupStore {
         )
     }
 
+    fn latest_db_operation_id(
+        &self,
+        conn: &rusqlite::Connection,
+        harness: &str,
+        session: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        let generation = self.history_admission().generation();
+        let Some(latest) = crate::db::backups::get_latest_operation_backup(conn, harness, session)?
+        else {
+            return Ok(None);
+        };
+        if generation_from_row(&latest) == generation {
+            return Ok(latest.op_id);
+        }
+        // The latest operation belongs to another generation. Look for an eligible head
+        // only on this fallback; a never-toggled store keeps its indexed query.
+        let mut best = None;
+        for stack in crate::db::backups::list_backup_stacks(conn, Some(harness), Some(session))? {
+            if let Some(head) =
+                crate::db::backups::list_backups(conn, harness, session, &stack.path_hash)?
+                    .into_iter()
+                    .rev()
+                    .find(|row| generation_from_row(row) == generation)
+            {
+                if head.op_id.is_some()
+                    && best
+                        .as_ref()
+                        .is_none_or(|best: &BackupRow| best.order < head.order)
+                {
+                    best = Some(head);
+                }
+            }
+        }
+        Ok(best.and_then(|row| row.op_id))
+    }
+
     fn read_latest_operation_heads_from_db(
         &self,
         session: &str,
@@ -2702,14 +2620,10 @@ impl BackupStore {
             Ok(conn) => conn,
             Err(_) => return Some(Err("db mutex poisoned".to_string())),
         };
-        let latest = match crate::db::backups::get_latest_operation_backup(&conn, &harness, session)
-        {
-            Ok(Some(row)) => row,
+        let op_id = match self.latest_db_operation_id(&conn, &harness, session) {
+            Ok(Some(op_id)) => op_id,
             Ok(None) => return Some(Ok(HashMap::new())),
             Err(error) => return Some(Err(error.to_string())),
-        };
-        let Some(op_id) = latest.op_id else {
-            return Some(Ok(HashMap::new()));
         };
         let rows = match crate::db::backups::list_backups_by_op(&conn, &harness, session, &op_id) {
             Ok(rows) => rows,
@@ -2738,7 +2652,12 @@ impl BackupStore {
             let Some(file_path) = rows.first().map(|row| row.file_path.clone()) else {
                 continue;
             };
-            let Some(head) = rows.last().map(BackupEntryHead::from_row) else {
+            let generation = self.history_admission().generation();
+            let Some(head) = rows
+                .iter()
+                .rfind(|row| generation_from_row(row) == generation)
+                .map(BackupEntryHead::from_row)
+            else {
                 continue;
             };
             heads.insert(PathBuf::from(file_path), head);
@@ -2761,16 +2680,14 @@ impl BackupStore {
             Err(_) => return Some(Err("db mutex poisoned".to_string())),
         };
         let path_hash = Self::path_hash(key);
-        Some(
-            crate::db::backups::list_backups(&conn, &harness, session, &path_hash)
+        let rows = crate::db::backups::list_backups(&conn, &harness, session, &path_hash);
+        drop(conn);
+        Some(rows.map_err(|error| error.to_string()).and_then(|rows| {
+            rows.into_iter()
+                .map(|row| self.backup_entry_from_db_row(row))
+                .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| error.to_string())
-                .and_then(|rows| {
-                    rows.into_iter()
-                        .map(|row| self.backup_entry_from_db_row(row))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|error| error.to_string())
-                }),
-        )
+        }))
     }
 
     fn load_from_db_if_present(
@@ -2802,14 +2719,10 @@ impl BackupStore {
             Ok(conn) => conn,
             Err(_) => return Some(Err("db mutex poisoned".to_string())),
         };
-        let latest = match crate::db::backups::get_latest_operation_backup(&conn, &harness, session)
-        {
-            Ok(Some(row)) => row,
+        let op_id = match self.latest_db_operation_id(&conn, &harness, session) {
+            Ok(Some(op_id)) => op_id,
             Ok(None) => return Some(Ok(false)),
             Err(error) => return Some(Err(error.to_string())),
-        };
-        let Some(op_id) = latest.op_id else {
-            return Some(Ok(false));
         };
         let rows = match crate::db::backups::list_backups_by_op(&conn, &harness, session, &op_id) {
             Ok(rows) => rows,
@@ -2828,19 +2741,19 @@ impl BackupStore {
                 Ok(conn) => conn,
                 Err(_) => return Some(Err("db mutex poisoned".to_string())),
             };
-            let loaded =
-                match crate::db::backups::list_backups(&conn, &harness, session, &path_hash) {
-                    Ok(rows) => {
-                        let file_path = rows.first().map(|row| row.file_path.clone());
-                        rows.into_iter()
-                            .map(|row| self.backup_entry_from_db_row(row))
-                            .collect::<Result<Vec<_>, _>>()
-                            .map(|stack| (file_path, stack))
-                            .map_err(|error| error.to_string())
-                    }
-                    Err(error) => Err(error.to_string()),
-                };
+            let rows = crate::db::backups::list_backups(&conn, &harness, session, &path_hash);
             drop(conn);
+            let loaded = match rows {
+                Ok(rows) => {
+                    let file_path = rows.first().map(|row| row.file_path.clone());
+                    rows.into_iter()
+                        .map(|row| self.backup_entry_from_db_row(row))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(|stack| (file_path, stack))
+                        .map_err(|error| error.to_string())
+                }
+                Err(error) => Err(error.to_string()),
+            };
             let (file_path, stack) = match loaded {
                 Ok((file_path, stack)) if !stack.is_empty() => (file_path, stack),
                 Ok(_) => continue,
@@ -2884,20 +2797,37 @@ impl BackupStore {
         session: &str,
         key: &Path,
         mut entry: BackupEntry,
-    ) -> Result<(), AftError> {
+        admitted: HistoryAdmission,
+    ) -> Result<bool, AftError> {
+        if !self.append_allowed(admitted) {
+            return Ok(false);
+        }
+        entry.history_generation = admitted.generation();
         let session_order = self.session_order_lock(session);
         let mut highest = session_order.as_ref().map(|order| {
             order
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        entry.order = self.order_above_session(session, entry.order, highest.as_deref_mut())?;
+        let proposed = self
+            .entries
+            .get(session)
+            .and_then(|files| files.get(key))
+            .and_then(|stack| stack.last())
+            .map_or(entry.order, |last| {
+                entry.order.max(last.order.saturating_add(1))
+            });
+        entry.order = self.order_above_session(session, proposed, highest.as_deref_mut())?;
         // The description is persisted with the entry everywhere it is stored,
         // so the run tag survives restarts without a schema change.
         if let Some(run_id) = REQUEST_RUN_ID.with(|slot| slot.borrow().clone()) {
             entry.description.push_str(&run_tag(&run_id));
         }
         let max_depth = self.policy.max_depth;
+        let captured_state = PathFingerprint::of_entry(&entry);
+        if !self.append_allowed(admitted) {
+            return Ok(false);
+        }
         // Detach the stack so persistence can borrow it while updating the rest of
         // the store. Keep evicted entries by ownership until the disk commit, which
         // lets a failed write rebuild the original order without cloning file data.
@@ -2907,9 +2837,10 @@ impl BackupStore {
             .and_then(|files| files.remove(key))
             .unwrap_or_default();
 
-        let captured_state = PathFingerprint::of_entry(&entry);
         entry.post_state = post_state::take_expected();
-        let previous = stack.last_mut();
+        let previous = stack
+            .last_mut()
+            .filter(|previous| previous.history_generation == entry.history_generation);
         let restamped_previous =
             self.link_to_previous(session, key, previous, &mut entry, &captured_state);
         let previous_id = stack.last().map(|previous| previous.backup_id.clone());
@@ -2968,6 +2899,7 @@ impl BackupStore {
                 new_entry_id,
                 op_id.clone(),
                 captured_state,
+                admitted,
             ));
             if let Some(op_id) = op_id {
                 let operation = BackupOperation {
@@ -3009,7 +2941,7 @@ impl BackupStore {
         if std::mem::take(&mut self.release_after_next_snapshot) {
             self.release_session_memory(session);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Cheap check that this process's copy of a stack is still what disk
@@ -3067,16 +2999,18 @@ impl BackupStore {
     }
 
     fn has_in_memory_entries(&self, session: &str) -> bool {
-        self.entries
-            .get(session)
-            .is_some_and(|files| files.values().any(|stack| !stack.is_empty()))
+        self.entries.get(session).is_some_and(|files| {
+            files
+                .values()
+                .any(|stack| self.eligible_top(stack).is_some())
+        })
     }
 
     fn latest_operation_id_from_memory(&self, session: &str) -> Option<String> {
         let mut latest: Option<(u128, String)> = None;
         if let Some(files) = self.entries.get(session) {
             for stack in files.values() {
-                if let Some(entry) = stack.last() {
+                if let Some(entry) = self.eligible_top(stack) {
                     if let Some(op_id) = &entry.op_id {
                         if latest
                             .as_ref()
@@ -3099,7 +3033,7 @@ impl BackupStore {
                 files
                     .iter()
                     .filter_map(|(key, stack)| {
-                        stack.last().and_then(|entry| {
+                        self.eligible_top(stack).and_then(|entry| {
                             (entry.op_id.as_deref() == Some(op_id)).then(|| key.clone())
                         })
                     })
@@ -3158,13 +3092,22 @@ impl BackupStore {
     }
 
     pub fn discard_operation_entries(&mut self, session: &str, op_id: &str) {
+        let admission = self.history_admission();
+        let Ok(generation) = admission.require_generation() else {
+            return;
+        };
+        if !self.append_allowed(admission) {
+            return;
+        }
         let Ok(session) = request_session(session) else {
             return;
         };
         let session = &*session;
         self.select_resident_namespace();
         let namespace = self.effective_storage_harness();
-        self.forget_skips(session, |skip| skip.op_id.as_deref() == Some(op_id));
+        self.forget_skips(session, |skip| {
+            skip.generation == generation && skip.op_id.as_deref() == Some(op_id)
+        });
         // Rolled-back mutations have no post-state to annotate. In particular,
         // annotation must not wait on a lease that cleanup just failed to take.
         self.pending_post_states.retain(|pending| {
@@ -3309,12 +3252,23 @@ impl BackupStore {
         op_id: &str,
         path: &Path,
     ) -> Result<(), AftError> {
+        let admission = self.history_admission();
+        let generation = match admission.require_generation() {
+            Ok(generation) => generation,
+            Err(AftError::BackupsDisabled) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !self.append_allowed(admission) {
+            return Ok(());
+        }
         let session = &*request_session(session)?;
         self.select_resident_namespace();
         let budget = BackupIoBudget::rollback_cleanup();
         let key = canonicalize_key(path);
         self.forget_skips(session, |skip| {
-            skip.op_id.as_deref() == Some(op_id) && skip.path == key
+            skip.generation == generation
+                && skip.op_id.as_deref() == Some(op_id)
+                && skip.path == key
         });
         self.discard_operation_entries_for_path(
             session,
@@ -3419,6 +3373,7 @@ impl BackupStore {
         key: &Path,
         path: &Path,
     ) -> Result<(BackupEntry, Option<String>), AftError> {
+        let generation = self.history_admission().require_generation()?;
         let registry = self.portable_registry.clone();
         let session_entries =
             self.entries
@@ -3432,12 +3387,13 @@ impl BackupStore {
                 path: path.display().to_string(),
             })?;
 
-        let mut entry = stack
-            .last()
-            .cloned()
+        let index = stack
+            .iter()
+            .rposition(|entry| entry.history_generation == generation)
             .ok_or_else(|| AftError::NoUndoHistory {
                 path: path.display().to_string(),
             })?;
+        let mut entry = stack[index].clone();
 
         if let Some(guard) = &entry.imported_guard {
             guard.check(path, registry.as_deref())?;
@@ -3467,7 +3423,7 @@ impl BackupStore {
             }
         }
 
-        stack.pop();
+        stack.remove(index);
         if stack.is_empty() {
             session_entries.remove(key);
             // Also prune the session map when its last file is gone.
@@ -3983,13 +3939,20 @@ impl BackupStore {
         path: &Path,
         op_id: Option<&str>,
         allow_missing: bool,
-    ) -> Result<bool, AftError> {
+    ) -> Result<Option<HistoryAdmission>, AftError> {
+        refuse_storage_path(path)?;
+        let admitted = self.history_admission();
+        match admitted.require_generation() {
+            Ok(_) if self.append_allowed(admitted) => {}
+            Ok(_) | Err(AftError::BackupsDisabled) => return Ok(None),
+            Err(error) => return Err(error),
+        }
         self.select_resident_namespace();
-        match self.should_snapshot_path(path, allow_missing)? {
-            SnapshotDecision::Capture => Ok(true),
+        match self.snapshot_size_and_path(path, allow_missing)? {
+            SnapshotDecision::Capture => Ok(Some(admitted)),
             SnapshotDecision::Skip(reason) => {
                 self.record_skipped_backup(session, path, op_id, reason);
-                Ok(false)
+                Ok(None)
             }
         }
     }
@@ -4000,7 +3963,15 @@ impl BackupStore {
         allow_missing: bool,
     ) -> Result<SnapshotDecision, AftError> {
         refuse_storage_path(path)?;
-        if !self.policy.enabled || self.policy.max_file_size == Some(0) {
+        self.snapshot_size_and_path(path, allow_missing)
+    }
+
+    fn snapshot_size_and_path(
+        &self,
+        path: &Path,
+        allow_missing: bool,
+    ) -> Result<SnapshotDecision, AftError> {
+        if self.policy.max_file_size == Some(0) {
             return Ok(SnapshotDecision::Skip(BackupSkippedReason::Disabled));
         }
         // Judge a symlink by the directory holding it: resolving the link
@@ -4041,8 +4012,13 @@ impl BackupStore {
     /// physically under its root, so it is under the same temp root).
     /// `None` means entries under `root` are backed up normally.
     pub fn whole_tree_skip_reason(&self, root: &Path) -> Option<BackupSkippedReason> {
-        if !self.policy.enabled || self.policy.max_file_size == Some(0) {
-            return Some(BackupSkippedReason::Disabled);
+        match self.history_admission().require_generation() {
+            Err(AftError::BackupsDisabled) => return Some(BackupSkippedReason::Disabled),
+            Err(_) => return None,
+            Ok(_) if self.policy.max_file_size == Some(0) => {
+                return Some(BackupSkippedReason::Disabled)
+            }
+            Ok(_) => {}
         }
         if self.temp_path_policy_applies() && crate::system_temp::is_system_temp_path(root) {
             return Some(BackupSkippedReason::TempPath);
@@ -4060,9 +4036,12 @@ impl BackupStore {
         op_id: &str,
         reason: BackupSkippedReason,
     ) {
-        if let Ok(session) = request_session(session) {
-            self.select_resident_namespace();
-            self.record_skipped_backup(&session, path, Some(op_id), reason);
+        let admission = self.history_admission();
+        if admission.require_generation().is_ok() && self.append_allowed(admission) {
+            if let Ok(session) = request_session(session) {
+                self.select_resident_namespace();
+                self.record_skipped_backup(&session, path, Some(op_id), reason);
+            }
         }
     }
 
@@ -5205,146 +5184,6 @@ pub fn new_op_id() -> String {
     format!("op-{}-{:08x}", current_timestamp() * 1000, rand)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BackupEntryDiskMetadata {
-    mode: Option<u32>,
-    link_target: Option<PathBuf>,
-    created_dirs: Vec<PathBuf>,
-    post_state: Option<PathFingerprint>,
-    external_change_before: bool,
-    external_change_checkpoint: Option<String>,
-    link_to: Option<PathBuf>,
-    hardlink_detached: bool,
-    imported_guard: Option<crate::agent_data::ImportedGuard>,
-}
-
-/// Refuse, by name, backup metadata (`meta.json` or the session marker) whose
-/// `schema_version` is above [`SCHEMA_VERSION`], or any of it while the storage
-/// root's reader floor is above this build. Only the version field is looked
-/// at, so a newer layout is never misread as an older one. `meta` is the
-/// already-parsed document when the caller has it; otherwise the file is read.
-fn check_backup_meta_format(
-    meta_path: &Path,
-    meta: Option<&serde_json::Value>,
-) -> Result<(), crate::persisted_format::UnsupportedPersistedFormat> {
-    let version = match meta {
-        Some(meta) => meta.get("schema_version").and_then(|value| value.as_u64()),
-        None => read_history_file(meta_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|meta| meta.get("schema_version")?.as_u64()),
-    };
-    check_backup_meta_version(meta_path, version)
-}
-
-fn check_backup_meta_version(
-    meta_path: &Path,
-    version: Option<u64>,
-) -> Result<(), crate::persisted_format::UnsupportedPersistedFormat> {
-    crate::persisted_format::gate(
-        crate::persisted_format::PersistedStore::BackupMeta,
-        meta_path,
-        meta_path,
-        version,
-    )
-}
-
-fn restore_metadata_json(entry: &BackupEntry) -> String {
-    let mut value = serde_json::json!({
-        "version": if entry.imported_guard.is_some() { DB_RESTORE_META_VERSION } else { ORDINARY_DB_RESTORE_META_VERSION },
-        "mode": entry.mode,
-        "link_target": entry.link_target.as_ref().map(|target| target.display().to_string()),
-        "created_dirs": entry
-            .created_dirs
-            .iter()
-            .map(|dir| dir.display().to_string())
-            .collect::<Vec<_>>(),
-        "post_state": entry.post_state.as_ref().map(PathFingerprint::to_meta_string),
-        "external_change_before": entry.external_change_before,
-        "external_change_checkpoint": entry.external_change_checkpoint,
-        "link_to": entry.link_to.as_ref().map(|key| key.display().to_string()),
-        "hardlink_detached": entry.hardlink_detached,
-    });
-    if let Some(guard) = &entry.imported_guard {
-        value["imported_guard"] = serde_json::json!(guard);
-    }
-    value.to_string()
-}
-
-fn restore_metadata_from_json(value: &str) -> Option<BackupEntryDiskMetadata> {
-    let value: serde_json::Value = serde_json::from_str(value).ok()?;
-    let version = value.get("version")?.as_u64()?;
-    if !(1..=u64::from(DB_RESTORE_META_VERSION)).contains(&version) {
-        return None;
-    }
-
-    let mode = value.get("mode")?;
-    if !mode.is_null()
-        && mode
-            .as_u64()
-            .and_then(|mode| u32::try_from(mode).ok())
-            .is_none()
-    {
-        return None;
-    }
-    let link_target = value.get("link_target")?;
-    if !link_target.is_null() && !link_target.is_string() {
-        return None;
-    }
-    if !value
-        .get("created_dirs")?
-        .as_array()?
-        .iter()
-        .all(serde_json::Value::is_string)
-    {
-        return None;
-    }
-    if version >= 2 {
-        let link_to = value.get("link_to")?;
-        if !link_to.is_null() && !link_to.is_string() {
-            return None;
-        }
-        value.get("hardlink_detached")?.as_bool()?;
-    }
-
-    Some(restore_metadata_fields(&value))
-}
-
-fn restore_metadata_fields(value: &serde_json::Value) -> BackupEntryDiskMetadata {
-    BackupEntryDiskMetadata {
-        mode: value
-            .get("mode")
-            .and_then(|value| value.as_u64())
-            .and_then(|mode| u32::try_from(mode).ok()),
-        link_target: value
-            .get("link_target")
-            .and_then(|value| value.as_str())
-            .map(PathBuf::from),
-        created_dirs: value
-            .get("created_dirs")
-            .and_then(|value| value.as_array())
-            .map(|dirs| {
-                dirs.iter()
-                    .filter_map(|dir| dir.as_str())
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        post_state: post_state_from_meta(value),
-        external_change_before: meta_flag(value, "external_change_before"),
-        external_change_checkpoint: meta_string(value, "external_change_checkpoint"),
-        link_to: value
-            .get("link_to")
-            .and_then(|value| value.as_str())
-            .map(PathBuf::from),
-        hardlink_detached: value
-            .get("hardlink_detached")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false),
-        imported_guard: crate::agent_data::ImportedGuard::from_meta(value.get("imported_guard")),
-    }
-}
-
 #[derive(Debug, Clone)]
 enum RestorePathState {
     Missing,
@@ -5362,6 +5201,11 @@ enum RestorePathState {
 // content read, including the read that preserves an external edit during undo.
 fn refuse_storage_path(path: &Path) -> Result<(), AftError> {
     refuse_storage_path_with_metadata(path, None)
+}
+
+/// Protect internal storage even when the caller can skip taking a snapshot.
+pub fn check_mutation_storage(path: &Path) -> Result<(), AftError> {
+    refuse_storage_path(path)
 }
 
 fn refuse_storage_path_with_metadata(
@@ -5473,6 +5317,7 @@ fn metadata_only_entry(
 ) -> BackupEntry {
     BackupEntry {
         backup_id: id,
+        history_generation: HistoryGeneration::default(),
         content: BackupContent::Captured(Arc::from([])),
         timestamp: current_timestamp(),
         order,
@@ -5682,228 +5527,6 @@ fn entry_kind_from_meta(entry_meta: Option<&serde_json::Value>) -> BackupEntryKi
         Some(kind) => BackupEntryKind::from_str_lossy(kind),
         None => BackupEntryKind::Content,
     }
-}
-
-fn backup_head_from_meta(entry_meta: Option<&serde_json::Value>, index: usize) -> BackupEntryHead {
-    let backup_id = entry_backup_id(entry_meta, index);
-    let timestamp = entry_meta
-        .and_then(|meta| meta.get("timestamp"))
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
-    let order = entry_meta
-        .and_then(|meta| meta.get("order"))
-        .and_then(parse_order_value)
-        .unwrap_or_else(|| legacy_entry_order(timestamp, &backup_id));
-    BackupEntryHead {
-        order,
-        op_id: entry_meta
-            .and_then(|meta| meta.get("op_id"))
-            .and_then(|value| value.as_str())
-            .map(str::to_string),
-    }
-}
-
-fn entry_backup_id(entry_meta: Option<&serde_json::Value>, index: usize) -> String {
-    entry_meta
-        .and_then(|meta| meta.get("backup_id"))
-        .and_then(|value| value.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("disk-{}", index))
-}
-
-fn entry_from_meta(
-    entry_meta: Option<&serde_json::Value>,
-    index: usize,
-    kind: BackupEntryKind,
-    content: BackupContent,
-) -> BackupEntry {
-    let backup_id = entry_backup_id(entry_meta, index);
-    let timestamp = entry_meta
-        .and_then(|meta| meta.get("timestamp"))
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
-    let order = entry_meta
-        .and_then(|meta| meta.get("order"))
-        .and_then(parse_order_value)
-        .unwrap_or_else(|| legacy_entry_order(timestamp, &backup_id));
-    let link_target = if kind == BackupEntryKind::Symlink {
-        entry_meta
-            .and_then(|meta| meta.get("link_target"))
-            .and_then(|value| value.as_str())
-            .map(PathBuf::from)
-            .or_else(|| {
-                let bytes = match &content {
-                    BackupContent::Captured(bytes) => Arc::clone(bytes),
-                    BackupContent::OnDisk { path, .. } => std::fs::read(path).ok()?.into(),
-                };
-                Some(PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()))
-            })
-    } else {
-        None
-    };
-    BackupEntry {
-        backup_id,
-        content,
-        timestamp,
-        order,
-        description: entry_meta
-            .and_then(|meta| meta.get("description"))
-            .and_then(|value| value.as_str())
-            .unwrap_or("restored from disk")
-            .to_string(),
-        op_id: entry_meta
-            .and_then(|meta| meta.get("op_id"))
-            .and_then(|value| value.as_str())
-            .map(str::to_string),
-        kind,
-        mode: entry_meta
-            .and_then(|meta| meta.get("mode"))
-            .and_then(|value| value.as_u64())
-            .and_then(|mode| u32::try_from(mode).ok()),
-        link_target,
-        created_dirs: entry_meta
-            .and_then(|meta| meta.get("created_dirs"))
-            .and_then(|value| value.as_array())
-            .map(|dirs| {
-                dirs.iter()
-                    .filter_map(|dir| dir.as_str())
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        post_state: entry_meta.and_then(post_state_from_meta),
-        external_change_before: entry_meta
-            .is_some_and(|meta| meta_flag(meta, "external_change_before")),
-        external_change_checkpoint: entry_meta
-            .and_then(|meta| meta_string(meta, "external_change_checkpoint")),
-        link_to: entry_meta
-            .and_then(|meta| meta.get("link_to"))
-            .and_then(|value| value.as_str())
-            .map(PathBuf::from),
-        renamed_to: entry_meta
-            .and_then(|meta| meta_string(meta, "renamed_to"))
-            .map(PathBuf::from),
-        hardlink_detached: entry_meta
-            .and_then(|meta| meta.get("hardlink_detached"))
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false),
-        imported_guard: crate::agent_data::ImportedGuard::from_meta(
-            entry_meta.and_then(|meta| meta.get("imported_guard")),
-        ),
-    }
-}
-
-fn post_state_from_meta(meta: &serde_json::Value) -> Option<PathFingerprint> {
-    meta.get("post_state")
-        .and_then(|value| value.as_str())
-        .and_then(PathFingerprint::from_meta_string)
-}
-
-fn meta_flag(meta: &serde_json::Value, name: &str) -> bool {
-    meta.get(name)
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
-}
-
-fn meta_string(meta: &serde_json::Value, name: &str) -> Option<String> {
-    meta.get(name)
-        .and_then(|value| value.as_str())
-        .map(str::to_string)
-}
-
-fn legacy_entry_from_meta(
-    dir: &Path,
-    entry_meta: Option<&serde_json::Value>,
-    index: usize,
-) -> Option<BackupEntry> {
-    let kind = entry_kind_from_meta(entry_meta);
-    let content = if kind.has_content_file() {
-        BackupContent::on_disk(dir.join(format!("{index}.bak"))).ok()?
-    } else {
-        BackupContent::Captured(Arc::from([]))
-    };
-    Some(entry_from_meta(entry_meta, index, kind, content))
-}
-
-fn content_path_from_meta(entry_meta: &serde_json::Value) -> Result<&str, String> {
-    let value = entry_meta
-        .get("content_path")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| "v2 backup entry missing content_path".to_string())?;
-    let path = Path::new(value);
-    let mut components = path.components();
-    match (components.next(), components.next()) {
-        (Some(std::path::Component::Normal(_)), None) => Ok(value),
-        _ => Err(format!("invalid backup content_path '{value}'")),
-    }
-}
-
-fn sanitize_backup_id(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn content_filename_for_entry(entry: &BackupEntry) -> Option<String> {
-    entry.kind.has_content_file().then(|| {
-        format!(
-            "bak_{}_{}.bak",
-            entry.order,
-            sanitize_backup_id(&entry.backup_id)
-        )
-    })
-}
-
-fn content_bytes_for_disk(entry: &BackupEntry) -> std::io::Result<Arc<[u8]>> {
-    Ok(match entry.kind {
-        BackupEntryKind::Content => return entry.content_bytes(),
-        BackupEntryKind::Symlink => Arc::from(
-            entry
-                .link_target
-                .as_ref()
-                .map(|target| target.as_os_str().to_string_lossy().as_bytes().to_vec())
-                .unwrap_or_default(),
-        ),
-        _ => Arc::from([]),
-    })
-}
-
-fn entry_meta_json(entry: &BackupEntry) -> serde_json::Value {
-    let mut value = serde_json::json!({
-        "backup_id": entry.backup_id,
-        "timestamp": entry.timestamp,
-        "order": entry.order.to_string(),
-        "description": entry.description,
-        "op_id": entry.op_id,
-        "kind": entry.kind.as_str(),
-        "content_path": content_filename_for_entry(entry),
-        "mode": entry.mode,
-        "link_target": entry.link_target.as_ref().map(|target| target.display().to_string()),
-        "created_dirs": entry
-            .created_dirs
-            .iter()
-            .map(|dir| dir.display().to_string())
-            .collect::<Vec<_>>(),
-        "post_state": entry.post_state.as_ref().map(PathFingerprint::to_meta_string),
-        "external_change_before": entry.external_change_before,
-        "external_change_checkpoint": entry.external_change_checkpoint,
-        "link_to": entry.link_to.as_ref().map(|key| key.display().to_string()),
-        "hardlink_detached": entry.hardlink_detached,
-    });
-    if let Some(renamed) = &entry.renamed_to {
-        value["renamed_to"] = serde_json::json!(renamed.display().to_string());
-    }
-    if let Some(guard) = &entry.imported_guard {
-        value["imported_guard"] = serde_json::json!(guard);
-    }
-    value
 }
 
 /// Creates `path` and any missing ancestors as owner-only directories (0700 on
@@ -6235,7 +5858,7 @@ mod tests {
             std::fs::metadata(&path).unwrap().modified().unwrap(),
             modified
         );
-        assert!(store.tracked_files("floor").is_empty());
+        assert!(store.tracked_files("floor").unwrap().is_empty());
         let neighbor = root.path().join("neighbor.txt");
         std::fs::write(&neighbor, "normal").unwrap();
         store.set_policy(Default::default());
@@ -6624,7 +6247,7 @@ mod tests {
             .unwrap();
         let reads = store.history_content_reads.load(Ordering::Relaxed);
         assert_eq!(reads, 0, "appending must not load historical bodies");
-        for entry in store.history(session, &path) {
+        for entry in store.try_history(session, &path).unwrap() {
             assert_eq!(&*entry.content_bytes().unwrap(), &bytes);
             assert_eq!(entry.content().unwrap(), String::from_utf8_lossy(&bytes));
         }
@@ -6686,7 +6309,10 @@ mod tests {
             store.record_post_mutation_states();
             if warm {
                 for path in &paths {
-                    assert_eq!(store.history("undo-work-count", path).len(), 20);
+                    assert_eq!(
+                        store.try_history("undo-work-count", path).unwrap().len(),
+                        20
+                    );
                 }
             } else {
                 store = BackupStore::new();
@@ -6971,6 +6597,7 @@ mod tests {
     fn db_mirror_entry(index: u128, kind: BackupEntryKind) -> BackupEntry {
         BackupEntry {
             backup_id: format!("backup-{index}"),
+            history_generation: HistoryGeneration::default(),
             content: BackupContent::Captured(format!("content-{index}").into_bytes().into()),
             timestamp: u64::try_from(index + 1).unwrap(),
             order: index + 1,
@@ -7026,6 +6653,7 @@ mod tests {
         assert_eq!(
             metadata,
             BackupEntryDiskMetadata {
+                history_generation: HistoryGeneration::default(),
                 mode: entry.mode,
                 link_target: entry.link_target,
                 created_dirs: entry.created_dirs,
@@ -7466,7 +7094,7 @@ mod tests {
         fs::write(&path, "v3").unwrap();
         store.snapshot(DEFAULT_SESSION_ID, &path, "third").unwrap();
 
-        let history = store.history(DEFAULT_SESSION_ID, &path);
+        let history = store.try_history(DEFAULT_SESSION_ID, &path).unwrap();
         assert_eq!(history.len(), 3);
         assert_eq!(history[0].content().unwrap(), "v1");
         assert_eq!(history[1].content().unwrap(), "v2");
@@ -7486,7 +7114,7 @@ mod tests {
         assert_eq!(entry.description, "second");
         assert_eq!(entry.content().unwrap(), "v2");
 
-        let history = store.history(DEFAULT_SESSION_ID, &path);
+        let history = store.try_history(DEFAULT_SESSION_ID, &path).unwrap();
         assert_eq!(history.len(), 1);
     }
 
@@ -7494,7 +7122,10 @@ mod tests {
     fn empty_history_returns_empty_vec() {
         let store = BackupStore::new();
         let path = Path::new("/tmp/aft_backup_tests/nonexistent_history.txt");
-        assert!(store.history(DEFAULT_SESSION_ID, path).is_empty());
+        assert!(store
+            .try_history(DEFAULT_SESSION_ID, path)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -7512,7 +7143,7 @@ mod tests {
 
         store.snapshot(DEFAULT_SESSION_ID, &path1, "snap1").unwrap();
         store.snapshot(DEFAULT_SESSION_ID, &path2, "snap2").unwrap();
-        assert_eq!(store.tracked_files(DEFAULT_SESSION_ID).len(), 2);
+        assert_eq!(store.tracked_files(DEFAULT_SESSION_ID).unwrap().len(), 2);
     }
 
     #[test]
@@ -7523,16 +7154,16 @@ mod tests {
         store.snapshot("session_a", &path, "a's snapshot").unwrap();
 
         // Session B sees no history for this file.
-        assert!(store.history("session_b", &path).is_empty());
-        assert_eq!(store.tracked_files("session_b").len(), 0);
+        assert!(store.try_history("session_b", &path).unwrap().is_empty());
+        assert_eq!(store.tracked_files("session_b").unwrap().len(), 0);
 
         // Session B's restore_latest fails with NoUndoHistory.
         let err = store.restore_latest("session_b", &path);
         assert!(matches!(err, Err(AftError::NoUndoHistory { .. })));
 
         // Session A still sees its own snapshot.
-        assert_eq!(store.history("session_a", &path).len(), 1);
-        assert_eq!(store.tracked_files("session_a").len(), 1);
+        assert_eq!(store.try_history("session_a", &path).unwrap().len(), 1);
+        assert_eq!(store.tracked_files("session_a").unwrap().len(), 1);
     }
 
     /// Durable stacks retain metadata, not one or two file bodies per edit.
@@ -7609,7 +7240,10 @@ mod tests {
                 } else {
                     store.release_memory();
                 }
-                assert_eq!(store.tracked_files("bytes"), vec![canonicalize_key(&path)]);
+                assert_eq!(
+                    store.tracked_files("bytes").unwrap(),
+                    vec![canonicalize_key(&path)]
+                );
                 assert_eq!(store.disk_history_count("bytes", &path), 1);
                 assert!(store.sessions_with_backups().contains(&"bytes".to_string()));
                 assert!(store.total_disk_bytes() > original.len() as u64);
@@ -7637,10 +7271,10 @@ mod tests {
         store.record_post_mutation_states();
         assert!(!store.entries.contains_key("closed"));
         assert_eq!(
-            store.history("closed", &path)[0].post_state,
+            store.try_history("closed", &path).unwrap()[0].post_state,
             Some(PathFingerprint::of_bytes(b"changed"))
         );
-        assert_eq!(store.history("other", &path).len(), 1);
+        assert_eq!(store.try_history("other", &path).unwrap().len(), 1);
 
         // A started call can reach its snapshot only after its route closes.
         store.release_session_memory("late");
@@ -7649,7 +7283,7 @@ mod tests {
         store.record_post_mutation_states();
         assert!(!store.entries.contains_key("late"));
         assert_eq!(
-            store.history("late", &path)[0].post_state,
+            store.try_history("late", &path).unwrap()[0].post_state,
             Some(PathFingerprint::of_bytes(b"late result"))
         );
     }
@@ -7892,7 +7526,7 @@ mod tests {
             );
             assert_eq!(store.disk_history_count(session, &key), 1);
             assert_eq!(
-                store.history(session, &path).len(),
+                store.try_history(session, &path).unwrap().len(),
                 1,
                 "timed-out cleanup must leave its stack intact at stage {held_stage}"
             );
@@ -7932,7 +7566,7 @@ mod tests {
                 "snapshot cleanup waited at stage {held_stage}: {elapsed:?}"
             );
             assert_eq!(store.pending_discards.len(), 1);
-            assert_eq!(store.history(session, &path).len(), 2);
+            assert_eq!(store.try_history(session, &path).unwrap().len(), 2);
         }
     }
 
@@ -7970,7 +7604,7 @@ mod tests {
             "snapshot waited for queued cleanup: {logs:?}"
         );
         assert_eq!(store.pending_discards.len(), 1);
-        assert_eq!(store.history(session, &path).len(), 2);
+        assert_eq!(store.try_history(session, &path).unwrap().len(), 2);
         assert!(
             !logs.iter().any(|line| line.starts_with("WARN ")
                 && line.contains("operation backup cleanup incomplete")),
@@ -8048,7 +7682,7 @@ mod tests {
         );
         store.record_post_mutation_states();
         assert_eq!(store.pending_discards.len(), 1);
-        assert_eq!(store.history(session, &path).len(), 3);
+        assert_eq!(store.try_history(session, &path).unwrap().len(), 3);
         assert_eq!(
             store.restore_last_operation(session).unwrap().op_id,
             "newer"
@@ -8081,7 +7715,7 @@ mod tests {
         with_request_harness("opencode", || {
             store.run_restore_maintenance().unwrap();
             assert!(store.pending_discards.is_empty());
-            assert_eq!(store.history("same-session", &path).len(), 1);
+            assert_eq!(store.try_history("same-session", &path).unwrap().len(), 1);
         });
     }
 
@@ -8144,7 +7778,7 @@ mod tests {
         assert!(retries[0].contains("allowance exhausted"), "{retry_logs:?}");
         assert_eq!(store.discard_paths_for_tests.len(), 2, "{retry_logs:?}");
         for path in &paths {
-            assert_eq!(store.history("retry-discard", path).len(), 2);
+            assert_eq!(store.try_history("retry-discard", path).unwrap().len(), 2);
         }
 
         // A fresh pass gets a new allowance. Keep its clock frozen so the test
@@ -8157,7 +7791,7 @@ mod tests {
             .is_some());
         assert!(store.pending_discards.is_empty());
         for path in &paths {
-            let history = store.history("retry-discard", path);
+            let history = store.try_history("retry-discard", path).unwrap();
             assert_eq!(history.len(), 1, "{path:?}");
             assert_eq!(history[0].op_id.as_deref(), Some("good"));
         }
@@ -8317,9 +7951,12 @@ mod tests {
         store.snapshot("session_b", &path, "b").unwrap();
 
         // Session A should be capped at MAX_UNDO_DEPTH.
-        assert_eq!(store.history("session_a", &path).len(), MAX_UNDO_DEPTH);
+        assert_eq!(
+            store.try_history("session_a", &path).unwrap().len(),
+            MAX_UNDO_DEPTH
+        );
         // Session B should still have its single entry.
-        assert_eq!(store.history("session_b", &path).len(), 1);
+        assert_eq!(store.try_history("session_b", &path).unwrap().len(), 1);
     }
 
     #[test]
@@ -8439,7 +8076,7 @@ mod tests {
         fs::write(&path, "v2").unwrap();
         store.record_post_mutation_states();
 
-        let history = store.history(DEFAULT_SESSION_ID, &path);
+        let history = store.try_history(DEFAULT_SESSION_ID, &path).unwrap();
         assert_eq!(
             history
                 .iter()
@@ -8478,7 +8115,7 @@ mod tests {
             .unwrap();
         store.record_post_mutation_states();
 
-        let history = store.history(DEFAULT_SESSION_ID, &path);
+        let history = store.try_history(DEFAULT_SESSION_ID, &path).unwrap();
         assert_eq!(
             history
                 .iter()
@@ -8539,7 +8176,10 @@ mod tests {
         let mut store = BackupStore::new();
         store.set_storage_dir(dir.clone());
         assert_eq!(
-            store.history(DEFAULT_SESSION_ID, &file_path).len(),
+            store
+                .try_history(DEFAULT_SESSION_ID, &file_path)
+                .unwrap()
+                .len(),
             2,
             "prior history was overwritten by the post-restart snapshot"
         );
@@ -8887,7 +8527,7 @@ mod tests {
             "{error}"
         );
         drop(gate);
-        assert_eq!(store.history("agent", &path).len(), 1);
+        assert_eq!(store.try_history("agent", &path).unwrap().len(), 1);
     }
 
     #[test]
@@ -9053,7 +8693,13 @@ mod tests {
         store.run_process_maintenance_once();
 
         assert!(repaired_session_entry.join("meta.json").exists());
-        assert_eq!(store.history(DEFAULT_SESSION_ID, &repaired_key).len(), 1);
+        assert_eq!(
+            store
+                .try_history(DEFAULT_SESSION_ID, &repaired_key)
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(!repaired_harness_entry.exists());
     }
 
@@ -9108,7 +8754,13 @@ mod tests {
             harness_backups.join(BackupStore::session_hash(DEFAULT_SESSION_ID));
         let migrated_dir = default_session_dir.join(BackupStore::path_hash(&movable_key));
         assert!(migrated_dir.join("meta.json").exists());
-        assert_eq!(store.history(DEFAULT_SESSION_ID, &movable_path).len(), 1);
+        assert_eq!(
+            store
+                .try_history(DEFAULT_SESSION_ID, &movable_path)
+                .unwrap()
+                .len(),
+            1
+        );
         let reads_after_migration = store.migration_backups_dir_reads_for_tests();
         assert_eq!(reads_after_migration, 1);
 
@@ -9128,7 +8780,10 @@ mod tests {
             fs::read_to_string(&movable_path).unwrap(),
             "original content"
         );
-        assert!(store.history(DEFAULT_SESSION_ID, &movable_path).is_empty());
+        assert!(store
+            .try_history(DEFAULT_SESSION_ID, &movable_path)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -9187,13 +8842,19 @@ mod tests {
             fs::read_to_string(migrated_dir.join("meta.json")).unwrap(),
             migrated_meta
         );
-        assert_eq!(store.history(DEFAULT_SESSION_ID, &path).len(), 1);
+        assert_eq!(
+            store.try_history(DEFAULT_SESSION_ID, &path).unwrap().len(),
+            1
+        );
 
         // A legacy entry never recorded what AFT left at the path.
         let saved = undo_saving_unrecognised(&mut store, DEFAULT_SESSION_ID, &path);
         assert_eq!(saved.as_deref(), Some("current content"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "original content");
-        assert!(store.history(DEFAULT_SESSION_ID, &path).is_empty());
+        assert!(store
+            .try_history(DEFAULT_SESSION_ID, &path)
+            .unwrap()
+            .is_empty());
     }
 
     /// A file with one legacy backup entry in the root `backups/` directory,
@@ -9322,7 +8983,10 @@ mod tests {
             .join("opencode/backups")
             .join(BackupStore::path_hash(&key))
             .exists());
-        assert!(store.history(DEFAULT_SESSION_ID, &path).is_empty());
+        assert!(store
+            .try_history(DEFAULT_SESSION_ID, &path)
+            .unwrap()
+            .is_empty());
     }
 
     thread_local! {
@@ -9472,7 +9136,10 @@ mod tests {
             .join("opencode/backups")
             .join(BackupStore::path_hash(&key))
             .exists());
-        assert!(store.history(DEFAULT_SESSION_ID, &path).is_empty());
+        assert!(store
+            .try_history(DEFAULT_SESSION_ID, &path)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -9526,7 +9193,7 @@ mod tests {
             "the check reached the seam between its two directory reads"
         );
         assert_eq!(
-            store.history(DEFAULT_SESSION_ID, &path).len(),
+            store.try_history(DEFAULT_SESSION_ID, &path).unwrap().len(),
             2,
             "the legacy entry must sit below the new snapshot in one stack"
         );
@@ -9630,7 +9297,7 @@ mod tests {
         store.set_storage_dir(dir_b.clone());
 
         assert_eq!(store.disk_history_count(DEFAULT_SESSION_ID, &file_path), 0);
-        assert!(store.tracked_files(DEFAULT_SESSION_ID).is_empty());
+        assert!(store.tracked_files(DEFAULT_SESSION_ID).unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
     }
@@ -9817,9 +9484,9 @@ mod tests {
         assert_eq!(fs::read_to_string(&path_b).unwrap(), "b-modified");
         assert_eq!(fs::read_to_string(&path_c).unwrap(), "c-modified");
 
-        let history_a = store.history(DEFAULT_SESSION_ID, &path_a);
-        let history_b = store.history(DEFAULT_SESSION_ID, &path_b);
-        let history_c = store.history(DEFAULT_SESSION_ID, &path_c);
+        let history_a = store.try_history(DEFAULT_SESSION_ID, &path_a).unwrap();
+        let history_b = store.try_history(DEFAULT_SESSION_ID, &path_b).unwrap();
+        let history_c = store.try_history(DEFAULT_SESSION_ID, &path_c).unwrap();
         assert_eq!(history_a.len(), 1);
         assert_eq!(history_b.len(), 1);
         assert_eq!(history_c.len(), 1);
@@ -9860,7 +9527,7 @@ mod tests {
 
     fn assert_stacks_untouched(store: &BackupStore, paths: &[&Path]) {
         for path in paths {
-            let history = store.history(DEFAULT_SESSION_ID, path);
+            let history = store.try_history(DEFAULT_SESSION_ID, path).unwrap();
             assert_eq!(history.len(), 1, "{}", path.display());
             assert!(history[0].external_change_checkpoint.is_none());
         }
@@ -10014,7 +9681,7 @@ mod tests {
             .unwrap();
         assert_eq!(first.external_change_checkpoint.as_deref(), Some("saved-0"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "A1");
-        let history = store.history(DEFAULT_SESSION_ID, &path);
+        let history = store.try_history(DEFAULT_SESSION_ID, &path).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(
             history[0].external_change_checkpoint.as_deref(),
@@ -10140,7 +9807,7 @@ mod tests {
         assert!(store
             .load_from_disk_if_needed(DEFAULT_SESSION_ID, &key)
             .unwrap());
-        let history = store.history(DEFAULT_SESSION_ID, &file_path);
+        let history = store.try_history(DEFAULT_SESSION_ID, &file_path).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].op_id, None);
 
@@ -10309,10 +9976,11 @@ mod tests {
         store.set_storage_dir(dir.clone());
 
         assert!(store
-            .history(
+            .try_history(
                 DEFAULT_SESSION_ID,
                 Path::new("/tmp/aft-malicious-overwrite-target.txt")
             )
+            .unwrap()
             .is_empty());
         assert!(store.sessions_with_backups().is_empty());
         let _ = fs::remove_dir_all(&dir);
@@ -10446,7 +10114,7 @@ mod tests {
         let mut store = BackupStore::new();
         store.set_storage_dir(dir.path().to_path_buf());
         assert_eq!(
-            store.history(DEFAULT_SESSION_ID, &path)[0]
+            store.try_history(DEFAULT_SESSION_ID, &path).unwrap()[0]
                 .content()
                 .unwrap(),
             "legacy"
@@ -10503,7 +10171,8 @@ mod tests {
         let mut fresh = BackupStore::new();
         fresh.set_storage_dir(storage.path().to_path_buf());
         let contents = fresh
-            .history(DEFAULT_SESSION_ID, &path)
+            .try_history(DEFAULT_SESSION_ID, &path)
+            .unwrap()
             .into_iter()
             .map(|entry| entry.content().unwrap())
             .collect::<Vec<_>>();
@@ -10564,7 +10233,8 @@ mod tests {
         let mut fresh = BackupStore::new();
         fresh.set_storage_dir(storage.path().to_path_buf());
         let contents = fresh
-            .history(session, &snapshot_path)
+            .try_history(session, &snapshot_path)
+            .unwrap()
             .into_iter()
             .map(|entry| entry.content().unwrap())
             .collect::<Vec<_>>();
@@ -10837,7 +10507,7 @@ mod tests {
             .unwrap()
             .unwrap();
         store.record_post_mutation_states();
-        let successful_stack = store.history(session, &path);
+        let successful_stack = store.try_history(session, &path).unwrap();
         assert_eq!(successful_stack.len(), 2);
         assert_eq!(successful_stack[0].description, "second");
         assert_eq!(successful_stack[1].description, "after failure");
@@ -10886,7 +10556,7 @@ mod tests {
             .unwrap()
             .unwrap();
         store.record_post_mutation_states();
-        let successful_stack = store.history(session, &tombstone);
+        let successful_stack = store.try_history(session, &tombstone).unwrap();
         assert_eq!(successful_stack.len(), 2);
         assert_eq!(successful_stack[0].op_id.as_deref(), Some("op-two"));
         assert_eq!(successful_stack[1].op_id.as_deref(), Some("op-four"));
@@ -10915,7 +10585,7 @@ mod tests {
         let third_id = store.snapshot(session, &path, "third").unwrap().unwrap();
         store.record_post_mutation_states();
 
-        let history = store.history(session, &path);
+        let history = store.try_history(session, &path).unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(
             history
@@ -10964,7 +10634,10 @@ mod tests {
         assert_eq!(meta_entry_count(&meta), Some(1));
         let mut fresh = BackupStore::new();
         fresh.set_storage_dir(storage.path().to_path_buf());
-        assert_eq!(fresh.history(DEFAULT_SESSION_ID, &path).len(), 1);
+        assert_eq!(
+            fresh.try_history(DEFAULT_SESSION_ID, &path).unwrap().len(),
+            1
+        );
     }
 
     #[test]
@@ -11036,7 +10709,10 @@ mod tests {
             .join(BackupStore::path_hash(&key));
         fs::write(stack_dir.join("bak_999_orphan.bak"), "orphan").unwrap();
 
-        assert_eq!(store.history(DEFAULT_SESSION_ID, &path).len(), 1);
+        assert_eq!(
+            store.try_history(DEFAULT_SESSION_ID, &path).unwrap().len(),
+            1
+        );
         fs::write(&path, "v1").unwrap();
         store
             .snapshot(DEFAULT_SESSION_ID, &path, "second")
@@ -11333,7 +11009,7 @@ mod edit_latency_tests {
             .expect("meta.json renamed");
         assert!(content_synced < meta_renamed, "{events:?}");
         // The stack is still complete and undoable.
-        assert_eq!(store.history("flush-order", &path).len(), 2);
+        assert_eq!(store.try_history("flush-order", &path).unwrap().len(), 2);
         store.restore_latest("flush-order", &path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "edited");
     }
@@ -11446,7 +11122,7 @@ mod edit_latency_tests {
                 .map(|id| id.is_some());
             let _ = done.send((result, started.elapsed()));
             released.recv().unwrap();
-            assert_eq!(store.history("held-mutex", &path).len(), 1);
+            assert_eq!(store.try_history("held-mutex", &path).unwrap().len(), 1);
             fs::write(&path, "edited once").unwrap();
             store.record_post_mutation_states();
             (store, path)
@@ -11524,7 +11200,7 @@ mod edit_latency_tests {
         );
         // The row write was given up; the disk stack, which undo reads, has it.
         assert_eq!(rows(&pool), 0);
-        assert_eq!(store.history("busy", &path).len(), 1);
+        assert_eq!(store.try_history("busy", &path).unwrap().len(), 1);
 
         fs::write(&path, "edited").unwrap();
         store

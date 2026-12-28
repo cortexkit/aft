@@ -56,6 +56,13 @@ impl BackupStore {
         path: &Path,
         source: &Path,
     ) -> Result<(), AftError> {
+        refuse_storage_path(path)?;
+        if matches!(
+            self.history_admission().require_generation(),
+            Err(AftError::BackupsDisabled)
+        ) {
+            return Ok(());
+        }
         let source = canonicalize_key(source);
         self.update_step(session, op_id, &canonicalize_key(path), |step| {
             step.link_to = Some(source);
@@ -72,9 +79,21 @@ impl BackupStore {
         key: &Path,
         change: impl FnOnce(&mut BackupEntry),
     ) -> Result<bool, AftError> {
+        let admission = self.history_admission();
+        let generation = match admission.require_generation() {
+            Ok(generation) => generation,
+            Err(AftError::BackupsDisabled) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !self.append_allowed(admission) {
+            return Ok(false);
+        }
         let session = &*request_session(session)?;
         self.select_resident_namespace();
         let _disk_lock = self.acquire_stack_disk_lock(session, key)?;
+        if !self.append_allowed(admission) {
+            return Ok(false);
+        }
         if !self.memory_stack_matches_disk(session, key) {
             self.ensure_stack_hydrated_locked(session, key)?;
         }
@@ -85,9 +104,9 @@ impl BackupStore {
         else {
             return Ok(false);
         };
-        let step = stack
-            .iter()
-            .rposition(|entry| entry.op_id.as_deref() == Some(op_id));
+        let step = stack.iter().rposition(|entry| {
+            entry.history_generation == generation && entry.op_id.as_deref() == Some(op_id)
+        });
         let mut result = Ok(());
         if let Some(step) = step {
             let before = stack[step].clone();
@@ -117,9 +136,9 @@ impl BackupStore {
         description: &str,
     ) -> Result<Option<String>, AftError> {
         let session = &*request_session(session)?;
-        if !self.prepare_snapshot(session, path, Some(op_id), true)? {
+        let Some(admitted) = self.prepare_snapshot(session, path, Some(op_id), true)? else {
             return Ok(None);
-        }
+        };
         let key = canonicalize_key(path);
         let _disk_lock = self.begin_snapshot(session, &key)?;
         let created_dirs = path.parent().map(missing_parent_dirs).unwrap_or_default();
@@ -129,7 +148,9 @@ impl BackupStore {
         entry.created_dirs = created_dirs;
         entry.link_to = moved_from.map(canonicalize_key);
 
-        self.persist_new_entry_locked(session, &key, entry)?;
+        if !self.persist_new_entry_locked(session, &key, entry, admitted)? {
+            return Ok(None);
+        }
         self.touch_session(session);
 
         Ok(Some(id))
@@ -154,7 +175,7 @@ impl BackupStore {
                 && !restoring.iter().any(|path| {
                     self.entries
                         .get(session)
-                        .and_then(|files| files.get(path)?.last())
+                        .and_then(|files| self.eligible_top(files.get(path)?))
                         .is_some_and(|entry| PathFingerprint::of_entry(entry) == *live)
                 });
         };
@@ -162,14 +183,22 @@ impl BackupStore {
             .entries
             .get(session)
             .and_then(|files| files.get(source))
-            .is_some_and(|stack| stack.iter().any(|entry| entry.op_id == top.op_id));
+            .is_some_and(|stack| {
+                stack.iter().any(|entry| {
+                    entry.history_generation == top.history_generation && entry.op_id == top.op_id
+                })
+            });
         // An operation undo already holds the source's stack lock, so read
         // without taking it. The history's index file is replaced atomically.
         let saved = || {
             self.read_stack_heads_from_disk_unlocked(session, source)
                 .ok()
                 .flatten()
-                .is_some_and(|heads| heads.iter().any(|head| head.op_id == top.op_id))
+                .is_some_and(|heads| {
+                    heads.iter().any(|head| {
+                        head.history_generation == top.history_generation && head.op_id == top.op_id
+                    })
+                })
         };
         !resident && !saved() && PathFingerprint::of_path(source) != *live
     }

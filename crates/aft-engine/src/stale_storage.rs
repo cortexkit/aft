@@ -322,7 +322,7 @@ mod tests {
         run_at(&mut work, &db, storage, &caches, start + REST);
         assert!(!idle.exists());
         assert!(used.is_dir());
-        assert_eq!(store.history("used", &file).len(), 2);
+        assert_eq!(store.try_history("used", &file).unwrap().len(), 2);
     }
 
     #[cfg(debug_assertions)]

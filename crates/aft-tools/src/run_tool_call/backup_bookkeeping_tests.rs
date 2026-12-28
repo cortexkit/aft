@@ -184,7 +184,7 @@ fn backup_bookkeeping_keeps_undo_entry_but_does_not_infer_skipped_reason() {
         "write", args, &format, &tool_ctx, &ctx, &dispatch, None, None,
     );
     assert!(result.response.success, "{:?}", result.response);
-    let history = ctx.backup().lock().history("writer", &path);
+    let history = ctx.backup().lock().try_history("writer", &path).unwrap();
     assert_eq!(history.len(), 1);
 
     // The wrapper cannot know which backup event belongs to a dispatched

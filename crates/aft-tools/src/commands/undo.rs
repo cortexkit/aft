@@ -42,7 +42,7 @@ mod audit_regressions {
             let mut backup = ctx.backup().lock();
             backup.permit_temp_path_snapshots_for_test();
             backup.snapshot(req.session(), &file, "original").unwrap();
-            assert_eq!(backup.history(req.session(), &file).len(), 1);
+            assert_eq!(backup.try_history(req.session(), &file).unwrap().len(), 1);
         }
         let checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _hook = install_authorization_hook_for_test(&req.id, {
@@ -141,7 +141,11 @@ mod audit_regressions {
                         file.display()
                     ));
                     assert_eq!(
-                        ctx.backup().lock().history(request.session(), &file).len(),
+                        ctx.backup()
+                            .lock()
+                            .try_history(request.session(), &file)
+                            .unwrap()
+                            .len(),
                         1
                     );
                 } else {
@@ -310,7 +314,11 @@ const ONLY_A_LINK_SAVED: &str =
 /// which was checked already. An edit through a link is saved for the file the
 /// link leads to, so undoing it writes there.
 fn step_location(ctx: &AppContext, req: &RawRequest, named: PathBuf) -> Result<PathBuf, Response> {
-    let step = ctx.backup().lock().newest_step_path(req.session(), &named);
+    let step = ctx
+        .backup()
+        .lock()
+        .newest_step_path(req.session(), &named)
+        .map_err(|error| Response::error(&req.id, error.code(), error.to_string()))?;
     if step == named {
         return Ok(named);
     }
@@ -629,9 +637,11 @@ pub fn handle_undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
 
     match preview {
         Ok(paths)
-            if paths
-                .iter()
-                .all(|path| backup.newest_step_is_only_a_link(req.session(), path)) =>
+            if paths.iter().all(|path| {
+                backup
+                    .newest_step_is_only_a_link(req.session(), path)
+                    .unwrap_or(false)
+            }) =>
         {
             undo_unavailable_preview(req, &paths, ONLY_A_LINK)
         }

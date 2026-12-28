@@ -1033,7 +1033,8 @@ mod rollback_tests {
             let backup = ctx.backup().lock();
             files.each_ref().map(|file| {
                 backup
-                    .history(session, file)
+                    .try_history(session, file)
+                    .unwrap()
                     .into_iter()
                     .map(|entry| entry.backup_id)
                     .collect::<Vec<_>>()
