@@ -1016,22 +1016,27 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
 }
 
 /// Reply text for `aft_safety` op `purge`: what was removed, what could not
-/// be, and that none of it can be recovered.
+/// be, and where copies may still exist.
 fn format_safety_purge(response: &serde_json::Map<String, Value>) -> String {
     let path = json_string_field(response, "path").unwrap_or_else(|| "(path)".to_string());
     let stacks = number_field(response, "undo_stacks_removed").unwrap_or(0);
     let entries = number_field(response, "undo_entries_removed").unwrap_or(0);
-    let complete = response.get("complete").and_then(Value::as_bool) != Some(false);
+    let failures = records_field(response, "failures");
+    let reported_complete = response.get("complete").and_then(Value::as_bool) == Some(true);
+    let complete = reported_complete && failures.is_empty();
+    let mut removed = stacks > 0 || entries > 0;
     let mut lines = vec![if complete {
         format!("purged {}", shorten_path(&path))
     } else {
         format!("purged {} (incomplete)", shorten_path(&path))
     }];
-    lines.push(if stacks == 0 {
-        "undo: no backups of this session held this path".to_string()
-    } else {
-        format!("undo: removed {entries} backup(s) of {stacks} file(s)")
-    });
+    if removed {
+        lines.push(format!(
+            "undo: removed {entries} backup(s) of {stacks} file(s)"
+        ));
+    } else if complete {
+        lines.push("undo: no backups of this session held this path".to_string());
+    }
     let pruned = records_field(response, "checkpoints_pruned")
         .iter()
         .filter_map(|record| {
@@ -1040,11 +1045,13 @@ fn format_safety_purge(response: &serde_json::Map<String, Value>) -> String {
                 .get("files_removed")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            removed |= files > 0;
             Some(format!("{name} ({files} file(s) removed)"))
         })
         .collect::<Vec<_>>();
     let dropped = string_array(response.get("checkpoints_dropped"));
-    if pruned.is_empty() && dropped.is_empty() {
+    removed |= !dropped.is_empty();
+    if pruned.is_empty() && dropped.is_empty() && complete {
         lines.push("checkpoints: none of this session's checkpoints held this path".to_string());
     } else {
         if !pruned.is_empty() {
@@ -1054,7 +1061,7 @@ fn format_safety_purge(response: &serde_json::Map<String, Value>) -> String {
             lines.push(format!("checkpoints dropped: {}", dropped.join(", ")));
         }
     }
-    for failure in records_field(response, "failures") {
+    for failure in failures {
         let target = failure
             .get("target")
             .and_then(Value::as_str)
@@ -1065,10 +1072,14 @@ fn format_safety_purge(response: &serde_json::Map<String, Value>) -> String {
             .unwrap_or("unknown error");
         lines.push(format!("not removed: {target}: {error}"));
     }
-    lines.push(format!(
-        "This cannot be undone: the removed copies are gone and {} undo or restore cannot bring them back.",
-        aft_base::host_tool_names::reply_tool_name("aft_safety")
-    ));
+    let prefix = match (complete, removed) {
+        (_, false) => "",
+        (false, true) => "This cannot be undone. ",
+        (true, true) => {
+            "This cannot be undone: the copies are gone from the undo history on this computer. "
+        }
+    };
+    lines.push(format!("{prefix}An earlier move, archive or backup of this chat may still hold one. If the file held a secret, change that secret."));
     lines.join("\n")
 }
 

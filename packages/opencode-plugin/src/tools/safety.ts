@@ -65,7 +65,7 @@ export function safetyTools(ctx: PluginContext): Record<string, ToolDefinition> 
         "- 'checkpoint': Save a named snapshot (on disk across restarts; expires in 14 days; may contain secrets). Explicit files may be untracked/gitignored; omit for backup-tracked files. Requires 'name'.\n" +
         "- 'restore': Restore files to a previously saved checkpoint. Optional 'path'/'files' scopes the restore; omitted scope restores the whole checkpoint. Requires 'name'.\n" +
         "- 'list': List all available checkpoints, or every saved file in the checkpoint given by 'name'. Does not restore files.\n" +
-        "- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory); cannot be undone.\n\n" +
+        "- 'purge': Permanently delete this session's undo backups and checkpoint copies of 'path' (a file, or everything under a directory) from this computer's undo history; cannot be undone.\n\n" +
         "Each op requires specific parameters — see parameter descriptions for requirements.\n\n" +
         "Use checkpoint before risky multi-file changes. Use undo for quick single-file rollback.",
       // Parameters are Zod-optional because different ops need different subsets.

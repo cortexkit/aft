@@ -457,7 +457,8 @@ const BashStatusParams = Type.Object({
     Type.Integer({
       minimum: 1,
       maximum: Number.MAX_SAFE_INTEGER,
-      description: "Add this many milliseconds to the running task's kill limit.",
+      description:
+        "Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.",
     }),
   ),
   output_offset: Type.Optional(

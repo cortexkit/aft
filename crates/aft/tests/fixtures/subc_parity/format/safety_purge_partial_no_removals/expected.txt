@@ -1,0 +1,3 @@
+purged <PROJECT_ROOT>/secret.env (incomplete)
+not removed: checkpoint only-secret: permission denied
+An earlier move, archive or backup of this chat may still hold one. If the file held a secret, change that secret.
