@@ -213,6 +213,8 @@ Delete the user and project config files listed above, then delete the data root
 
 **Downloaded-binary and LSP cache** (`AFT_CACHE_DIR`): if unset, POSIX uses `${XDG_CACHE_HOME}/aft/` when `XDG_CACHE_HOME` is set, otherwise `~/.cache/aft/`. Windows uses `%LOCALAPPDATA%/aft/`, then `%APPDATA%/aft/`, then `%USERPROFILE%/AppData/Local/aft/`. The `bin/`, `lsp-packages/`, and `lsp-binaries/` subdirectories are under this root.
 
+When the CLI or a plugin downloads a program directly from GitHub, it unpacks the gzip stream and checks both the download and the executable against `checksums.sha256` before installing it. Releases through 0.77.2 supplied only uncompressed standalone programs. The limits are 200 MiB per compressed file and 256 MiB per executable. Clearing the cache does not change these limits.
+
 The backup store treats its on-disk tree as authoritative across processes; deleting the storage root permanently deletes undo history for past edits, but does not delete project files.
 
 ## CPU profile
