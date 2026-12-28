@@ -146,6 +146,7 @@ export function redactSecrets(content: string): string {
   );
   sanitized = sanitized.replace(/\bgithub_pat_[A-Za-z0-9_]+\b/g, SECRET_PLACEHOLDER);
   sanitized = sanitized.replace(/\bgh[pousr]_[A-Za-z0-9_]{16,}\b/g, SECRET_PLACEHOLDER);
+  sanitized = sanitized.replace(/cf(?:at|ut|k|oat)_[A-Za-z0-9_-]{16,}/g, SECRET_PLACEHOLDER);
   sanitized = sanitized.replace(
     /\bsk-(?:live-)?[A-Za-z0-9][A-Za-z0-9_-]{7,}\b/g,
     SECRET_PLACEHOLDER,
