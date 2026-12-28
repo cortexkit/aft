@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Command notices, settings messages, undo wording and finished task retention do not change search requests or ranked results. Only the safety and bash_status descriptions change in the tool schemas."
+}
