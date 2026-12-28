@@ -29,6 +29,7 @@ fn program_grant(programs: Vec<PathBuf>, worktrees: Vec<PathBuf>) -> program_gra
         }
         .into(),
         project_root: "/Users/example/garden".into(),
+        project_id: None,
         worktrees,
         programs,
         granted_at_ms: 1_000_000,

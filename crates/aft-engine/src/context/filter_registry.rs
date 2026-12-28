@@ -1,0 +1,139 @@
+use std::sync::{atomic::Ordering, Arc};
+
+use aft_base::config::ProjectFilters;
+use aft_base::harness::Harness;
+use aft_base::project_permission::ProjectLookup;
+
+use super::{compress, AppContext, Config};
+
+impl AppContext {
+    /// Read-only snapshot of the TOML filter registry, loaded on demand.
+    pub fn filter_registry(&self) -> Arc<compress::toml_filter::FilterRegistry> {
+        self.request_filter_registry_load(false);
+        self.filter_registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The Bash watchdog uses this handle without retaining the context.
+    pub fn shared_filter_registry(&self) -> compress::SharedFilterRegistry {
+        drop(self.filter_registry());
+        self.filter_registry.clone()
+    }
+
+    pub fn reset_filter_registry(&self) {
+        self.request_filter_registry_load(true);
+        drop(self.filter_registry.read());
+    }
+
+    #[cfg(test)]
+    pub fn filter_registry_rebuild_count_for_test(&self) -> u64 {
+        self.filter_registry.rebuild_count_for_test()
+    }
+
+    /// Whether the compiled filter registry is resident.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn filter_registry_loaded(&self) -> bool {
+        self.filter_registry.is_loaded()
+    }
+
+    /// Remove an idle root's compiled filters. A foreground read or the next
+    /// background Bash spawn repopulates the cache. Immutable compiled builtin
+    /// regexes remain shared by the process.
+    pub(crate) fn take_filter_registry(&self) -> Arc<compress::toml_filter::FilterRegistry> {
+        let registry = self.filter_registry.release();
+        self.filter_registry_released.store(true, Ordering::Release);
+        registry
+    }
+
+    pub(super) fn stage_filter_registry_for_config(
+        &self,
+        old: &Config,
+        new: &Config,
+        root_changed: bool,
+    ) -> bool {
+        if !root_changed
+            && old.storage_dir == new.storage_dir
+            && old.bash.project_filters == new.bash.project_filters
+        {
+            return false;
+        }
+        // Invalidate the old project's filters before publishing the new
+        // config. The trust lookup runs after releasing the config lock.
+        let mut paths = self.filter_registry_paths(new);
+        paths.project_trust = Some(false);
+        let _ = self
+            .filter_registry
+            .reset_for_project(paths, None, Some(Default::default()));
+        true
+    }
+
+    pub fn project_env_permission(&self) -> Arc<ProjectLookup> {
+        self.request_filter_registry_load(false);
+        self.filter_registry
+            .project_lookup()
+            .unwrap_or_else(|| Arc::new(ProjectLookup::Standalone))
+    }
+
+    pub(super) fn request_filter_registry_load(&self, eager: bool) {
+        let config = self.config_unpinned();
+        let Some(generation) = self
+            .filter_registry
+            .generation_needing_paths(eager)
+            .or_else(|| {
+                self.filter_registry
+                    .generation_after_trust_change(config.storage_dir.as_deref()?)
+            })
+        else {
+            return;
+        };
+        let mut paths = self.filter_registry_paths(&config);
+        let Some((connection, root, storage)) = paths
+            .project_root
+            .clone()
+            .zip(paths.storage_dir.clone())
+            .and_then(|(root, storage)| {
+                Some((self.project_permission_connection()?, root, storage))
+            })
+        else {
+            self.filter_registry.reset(paths, Some(generation));
+            return;
+        };
+        if paths.project_filters == ProjectFilters::TrustedOnly {
+            paths.project_trust = Some(false);
+        }
+        let stamp = compress::trust::ChangeStamp::read(&storage);
+        let registry = self.filter_registry.clone();
+        let Some(generation) =
+            registry.reset_for_project(paths.clone(), Some(generation), Some(stamp))
+        else {
+            return;
+        };
+        // Until the registry answers, the same root can use built-in and user filters.
+        std::thread::spawn(move || {
+            let project =
+                aft_edit::agent_data::permission_projects::lookup(Some(connection), &root);
+            let trusted = paths.project_filters == ProjectFilters::TrustedOnly
+                && compress::trust::is_project_trusted_for(Some(&storage), &root, &project);
+            registry.finish_project_lookup(generation, paths, project, trusted);
+            if trusted {
+                crate::engram_catalog::refresh_catalog(&storage);
+            }
+        });
+    }
+
+    fn filter_registry_paths(&self, config: &Config) -> compress::FilterRegistryPaths {
+        compress::FilterRegistryPaths {
+            // Configure publishes the new harness before updating its runtime mirror.
+            harness: config
+                .harness
+                .clone()
+                .or_else(|| self.harness_opt())
+                .unwrap_or(Harness::Opencode),
+            storage_dir: config.storage_dir.clone(),
+            project_root: config.project_root.clone(),
+            project_filters: config.bash.project_filters,
+            project_trust: None,
+        }
+    }
+}

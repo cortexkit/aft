@@ -55,6 +55,7 @@ fn grant(ctx: &AppContext, root: &Path, trees: &[PathBuf], programs: &[&str]) ->
     let conn = db.lock().unwrap();
     program_grants::insert(&conn, &NewGrant {
         project_root: root,
+        project_id: None,
         worktrees: trees,
         programs: &programs,
         card_ref: "fixture-card",
@@ -173,6 +174,26 @@ fn sandbox_escape_list_uses_live_coverage_and_never_replaces_a_spent_token() {
     assert_eq!(program_grants::revoke_through(&db.lock().unwrap(), &duplicate, Some(0)).unwrap(), Revoke::Revoked(()));
     assert_eq!(program_grants::revoke_through(&db.lock().unwrap(), &second, Some(i64::MAX)).unwrap(), Revoke::Revoked(()));
     card(&launch(&other_session, &ctx));
+}
+
+#[test]
+fn sandbox_escape_list_uses_a_card_if_the_configured_project_service_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    let ctx = context(&project, &dir.path().join("storage"));
+    grant(&ctx, &project, &[], &["seq"]);
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let _reader = gate.start_for_test();
+    gate.drain_for_test();
+    let request = request("seq 2");
+    assert_header(&output(&ctx, &request, &launch(&request, &ctx)));
+
+    ctx.app().set_subc_connection_file(dir.path().join("missing-subc-connection.json"));
+    let mut next = request.clone();
+    next.session_id = Some("second-session".into());
+    card(&launch(&next, &ctx));
 }
 
 #[test]
@@ -451,6 +472,7 @@ fn sandbox_escape_list_refuses_a_launch_path_the_agent_can_plant_in() {
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o555)).unwrap();
     program_grants::insert(&ctx.db().unwrap().lock().unwrap(), &NewGrant {
         project_root: &project,
+        project_id: None,
         worktrees: &[],
         programs: &[tool.clone()],
         card_ref: "fixture-card",
@@ -522,6 +544,7 @@ fn drained_project() -> (tempfile::TempDir, PathBuf, PathBuf, AppContext, impl D
 fn grant_paths(ctx: &AppContext, root: &Path, programs: &[PathBuf]) {
     program_grants::insert(&ctx.db().unwrap().lock().unwrap(), &NewGrant {
         project_root: root,
+        project_id: None,
         worktrees: &[],
         programs,
         card_ref: "fixture-card",

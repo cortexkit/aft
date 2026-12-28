@@ -170,6 +170,7 @@ pub mod program_memory;
 pub mod progress_sender;
 pub mod project_content;
 #[doc(hidden)]
+pub mod project_permission;
 pub mod project_trust_journal;
 pub mod project_walk;
 pub mod protocol;

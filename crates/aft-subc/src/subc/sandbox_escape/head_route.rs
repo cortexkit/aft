@@ -534,7 +534,14 @@ async fn forward(call: &HeldCall, prep: &mut Prepared) -> Option<Hold> {
     presence::mark_everyday(&mut prep.request, everyday);
     let key = prep.key.clone();
     let call_key = prep.call_key.clone();
-    let request = stored_request(&prep.request, Some(&call.identity));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut request = stored_request(&prep.request, Some(&call.identity));
+    #[cfg(unix)]
+    program_offer::retain_project_id(
+        &mut request,
+        call.executor.actor_context(&call.identity.root).as_deref(),
+        &prep.grant,
+    );
     match with_db(call, move |conn, _| {
         asks::replace_request(conn, &key, &call_key, &request)
     })

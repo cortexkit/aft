@@ -2711,7 +2711,8 @@ fn handle_configure_inner(
                     configure_database_runtime: false,
                     refresh_project_runtime: false,
                     sync_bash_compress_flag: false,
-                    reset_filter_registry: false,
+                    reset_filter_registry: first_session_bind
+                        && ctx.app().subc_connection_file().is_some(),
                     clear_failed_spawns: false,
                     supersede_search_artifact_persistence: false,
                     supersede_semantic_artifact_persistence: false,
@@ -2921,7 +2922,8 @@ fn handle_configure_inner(
                 configure_database_runtime: false,
                 refresh_project_runtime: false,
                 sync_bash_compress_flag: false,
-                reset_filter_registry: false,
+                reset_filter_registry: first_session_bind
+                    && ctx.app().subc_connection_file().is_some(),
                 clear_failed_spawns: false,
                 supersede_search_artifact_persistence: false,
                 supersede_semantic_artifact_persistence: false,
@@ -3446,7 +3448,8 @@ fn handle_configure_inner(
         configure_database_runtime: true,
         refresh_project_runtime,
         sync_bash_compress_flag,
-        reset_filter_registry: !equivalent_warm_config,
+        reset_filter_registry: !equivalent_warm_config
+            || (first_session_bind && ctx.app().subc_connection_file().is_some()),
         clear_failed_spawns: !equivalent_warm_config,
         supersede_search_artifact_persistence: !equivalent_warm_config,
         supersede_semantic_artifact_persistence: !equivalent_warm_config && !semantic_build_adopted,

@@ -1479,7 +1479,12 @@ fn project_env_trusted(ctx: &AppContext) -> bool {
     };
     let staged = crate::bash_background::task_storage_dir(ctx);
     let storage = ctx.storage_dir();
-    crate::compress::trust::is_project_env_trusted_with_staged(&storage, &root, Some(&staged))
+    crate::compress::trust::is_project_env_trusted_for(
+        &storage,
+        &root,
+        Some(&staged),
+        &ctx.project_env_permission(),
+    )
 }
 
 fn blocked_env_var(env: &HashMap<String, String>) -> Option<&str> {

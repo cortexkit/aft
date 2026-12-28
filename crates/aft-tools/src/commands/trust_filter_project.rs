@@ -33,8 +33,10 @@ pub fn handle_trust_filter_project(req: &RawRequest, ctx: &AppContext) -> Respon
         }
     };
 
-    match crate::compress::trust::trust_project(&storage_dir, &project_root) {
+    let project = ctx.project_permission_lookup(&project_root);
+    match crate::compress::trust::trust_project_for(&storage_dir, &project_root, project.id()) {
         Ok(()) => {
+            aft_engine::engram_catalog::refresh_catalog(&storage_dir);
             ctx.reset_filter_registry();
             Response::success(&req.id, serde_json::json!({ "trusted": true }))
         }
