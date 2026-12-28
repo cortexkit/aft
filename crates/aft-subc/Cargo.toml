@@ -77,7 +77,7 @@ rustls.workspace = true
 # runs only at the --subc transport edge; AFT's command core stays synchronous.
 cortexkit-persona = "=0.3.1"
 cortexkit-role-tool-provider = "=0.15.46"
-cortexkit-role-llm-runner = "=0.10.101"
+cortexkit-role-llm-runner = "=0.10.102"
 cortexkit-role-tool-display = "=0.1.19"
 cortexkit-role-agent-data = "=0.5.5"
 cortexkit-role-agent-orchestrator = "=0.3.0"
@@ -86,12 +86,12 @@ cortexkit-project-identity = "=0.1.7"
 cortexkit-claustrum-client = { version = "=0.27.0", default-features = false, features = ["consumer"] }
 jsonschema = { version = "0.33", default-features = false }
 serde_path_to_error = "0.1"
-subc-protocol = "=0.40.20"
+subc-protocol = "=0.40.23"
 cortexkit-causes = "=0.1.3"
 cortexkit-store = "=0.5.15"
-subc-control = "=0.52.29"
+subc-control = "=0.52.30"
 subc-transport = "=0.20.4"
-subc-client-rs = "=0.52.38"
+subc-client-rs = "=0.52.40"
 subc-config = "=0.2.19"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
@@ -141,10 +141,10 @@ aft-net = { path = "../aft-net", version = "0.77.1", features = ["test-support"]
 aft-db = { path = "../aft-db", version = "0.77.1", features = ["test-support"] }
 cortexkit-test-support = "=0.1.20"
 cortexkit-role-tool-provider = { version = "=0.15.46", features = ["test-vectors"] }
-cortexkit-role-llm-runner = { version = "=0.10.101", features = ["test-vectors"] }
+cortexkit-role-llm-runner = { version = "=0.10.102", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.5.5", features = ["test-vectors"] }
 cortexkit-role-agent-orchestrator = { version = "=0.3.0", features = ["test-vectors"] }
-subc-client-rs = { version = "=0.52.38", features = ["test-support"] }
+subc-client-rs = { version = "=0.52.40", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util", "process"] }
 tempfile = "3"
 filetime = "0.2"

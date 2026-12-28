@@ -2261,6 +2261,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-restore"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ded77572b52a30c08ca6cc23722611db64ca34de266b560fda72ca33b80bf589"
+dependencies = [
+ "cortexkit-causes",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2 0.10.9",
+ "subc-os",
+ "tempfile",
+]
+
+[[package]]
 name = "cortexkit-rich-ui-syntax"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2310,9 +2325,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.101"
+version = "0.10.102"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69cf9a21dccba66afe983ebf034d4916d8cc510eabe4cf99f1e1d37647009024"
+checksum = "f4834a1ebdc063113455b20625acd6283121d7f2add367d758e3467d6202ab81"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -7061,9 +7076,9 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.52.38"
+version = "0.52.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9695b9639ff1dd705a6509b2cf5604eecf01a8e38698b50853b9f9174da62e5"
+checksum = "abb6f093b318c22fc3c42eb0bbb3332e5a1dc75ad1ba9f431badfb53febe105c"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -7096,9 +7111,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.52.29"
+version = "0.52.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef3556b75f1518685f05275698952b6cd3907f2ef7e939c1eae5e5c220b9b941"
+checksum = "195a549d3c9f13305f71b66d55a31b03f7294f6091661cf817201b5f1b338a69"
 dependencies = [
  "serde",
  "serde_json",
@@ -7108,11 +7123,12 @@ dependencies = [
 
 [[package]]
 name = "subc-daemon"
-version = "0.78.0"
+version = "0.79.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad008e1ba35c41a53e03f4224dd6df74a8e5c490d9bf67149f241c6bceb559ca"
+checksum = "db7c9b34343494994707ed25b1ac5090f7eaa4276254b5950bdcb09b2f866d12"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "cortexkit-causes",
  "cortexkit-fleet-records",
  "cortexkit-log",
@@ -7187,9 +7203,9 @@ dependencies = [
 
 [[package]]
 name = "subc-presence"
-version = "0.2.16"
+version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6131370e2c944f9dee3e06b4eb743b86a377b939439660aaf254b288c378167"
+checksum = "e60ebdceb5e6048f13976b675afdcc8c5d4cab870248d95a33e5f5571a4e3da3"
 dependencies = [
  "block2",
  "objc2",
@@ -7205,12 +7221,13 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.40.20"
+version = "0.40.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09681c613f0c5afa6d0f9d51b7ad62ee4dff7773c40a508d7972e16c940ac9bb"
+checksum = "b1504bb64dd8a7db1dfd7582c63bd33e736c8ed179bca28307423e43c658daaf"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
+ "cortexkit-restore",
  "serde",
  "serde_json",
  "sha2 0.10.9",
