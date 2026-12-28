@@ -24,6 +24,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(crate) mod history_runtime;
 mod local_history;
 pub mod schema;
 mod watch_sync;
@@ -93,6 +94,29 @@ pub fn finish_configure(ctx: &AppContext, success: bool) {
     ctx.begin_configure_ack_step("config_sources_commit");
     {
         let _reload = ctx.config_live().reload_lock.lock();
+        let config = ctx.config();
+        let prepared = crate::subc_config::current_prepared_bind_config();
+        let observation = if let Some(prepared) = prepared.as_ref() {
+            prepared
+                .history_user()
+                .map(history_runtime::Observation::prepared)
+        } else if let Some(source) = &sources.approved_user {
+            Some(history_runtime::Observation::approved(
+                source,
+                source.user_snapshot_with_provenance(),
+            ))
+        } else {
+            history_runtime::Observation::standalone(
+                &sources.user,
+                ctx.app().subc_connection_file().is_some(),
+            )
+        };
+        let runtime = ctx.bind_history_runtime(&storage_of(&config));
+        if let Some(Err(error)) = finish_history_commit(ctx, &runtime, || {
+            ctx.while_config_current(&config, || runtime.commit(observation, true))
+        }) {
+            crate::slog_warn!("could not commit local history at bind: {error}");
+        }
         let snapshot_id = sources.prepared_bind_snapshot_id.unwrap_or(0);
         *ctx.config_live().sources.lock() = Some(sources);
         ctx.config_live()
@@ -111,6 +135,171 @@ pub fn finish_configure(ctx: &AppContext, success: bool) {
     } else {
         ctx.begin_configure_ack_step("config_watches");
         sync_config_watches(ctx);
+    }
+}
+
+fn storage_of(config: &Config) -> PathBuf {
+    crate::storage_path::storage_dir(config.storage_dir.as_deref())
+}
+
+fn finish_history_commit<R>(
+    ctx: &AppContext,
+    runtime: &Arc<history_runtime::StorageHistory>,
+    commit: impl FnOnce() -> R,
+) -> R {
+    let before = runtime.is_off();
+    let result = commit();
+    if !before && runtime.is_off() {
+        ctx.release_history_caches();
+        release_actor_history_caches(&ctx.app(), runtime, Some(ctx));
+    }
+    result
+}
+
+fn release_actor_history_caches(
+    app: &crate::context::App,
+    runtime: &Arc<history_runtime::StorageHistory>,
+    except: Option<&AppContext>,
+) {
+    if let Some(contexts) = app.try_memory_contexts() {
+        for (_, actor) in contexts {
+            if except.is_none_or(|ctx| !std::ptr::eq(actor.as_ref(), ctx))
+                && actor
+                    .config_live()
+                    .history
+                    .read()
+                    .as_ref()
+                    .is_some_and(|other| Arc::ptr_eq(other, runtime))
+            {
+                actor.release_history_caches();
+            }
+        }
+    }
+}
+
+/// Establish the standalone storage state even before the first project bind.
+pub fn start_standalone_history(ctx: &AppContext, user_path: Option<PathBuf>) {
+    let _reload = ctx.config_live().reload_lock.lock();
+    let tier = TierSource {
+        tier: "user",
+        path: user_path,
+        text: None,
+        from_file: true,
+    };
+    let source = match read_tier(&tier) {
+        TierRead::Use(tier) => history_runtime::Observation::standalone(&tier, false),
+        TierRead::Error(_) => None,
+    };
+    if let Err(error) = commit_history(ctx, source) {
+        crate::slog_warn!("could not commit local history at startup: {error}");
+    }
+}
+
+/// Called once per approved user update, including when there are no project actors.
+pub fn commit_daemon_history(
+    ctx: &AppContext,
+    user: &crate::subc_config::ApprovedUser,
+    pending: bool,
+) -> std::io::Result<()> {
+    let _reload = ctx.config_live().reload_lock.lock();
+    commit_history(ctx, Some(daemon_history_observation(user, pending)))
+}
+
+pub fn replace_daemon_history(
+    ctx: &AppContext,
+    user: &crate::subc_config::ApprovedUser,
+    tier: ConfigTier,
+    provenance: crate::subc_config::UserViewProvenance,
+    pending: bool,
+) -> std::io::Result<()> {
+    let _reload = ctx.config_live().reload_lock.lock();
+    user.replace_with_provenance(tier, provenance);
+    commit_history(ctx, Some(daemon_history_observation(user, pending)))
+}
+
+fn daemon_history_observation(
+    user: &crate::subc_config::ApprovedUser,
+    pending: bool,
+) -> history_runtime::Observation {
+    let source = history_runtime::Observation::approved(user, user.user_snapshot_with_provenance());
+    if pending {
+        source.pending()
+    } else {
+        source
+    }
+}
+
+/// A refused view is still the exact user document for purposes of stopping
+/// history. It is not installed as the effective settings of a project.
+pub fn commit_rejected_daemon_history(
+    ctx: &AppContext,
+    user: &crate::subc_config::ApprovedUser,
+    rejected: crate::subc_config::ApprovedUserSnapshot,
+) -> std::io::Result<()> {
+    let _reload = ctx.config_live().reload_lock.lock();
+    commit_history(
+        ctx,
+        Some(history_runtime::Observation::approved(user, rejected).rejected()),
+    )
+}
+
+fn commit_history(
+    ctx: &AppContext,
+    source: Option<history_runtime::Observation>,
+) -> std::io::Result<()> {
+    let runtime = ctx.bind_history_runtime(&storage_of(&ctx.config_unpinned()));
+    finish_history_commit(ctx, &runtime, || runtime.commit(source, false))
+}
+
+/// Keep the bind refusal intact, but apply the switch from the exact observation
+/// that was refused rather than re-reading the file on the error path.
+pub fn observe_rejected_history_bind(
+    app: &crate::context::App,
+    storage: &Path,
+    error: &crate::subc_config::ConfigObservationError,
+) {
+    let Some(user) = error.history_user().filter(|(source, _)| source.is_none()) else {
+        return;
+    };
+    let runtime = app.history_roots().at(storage);
+    let was_off = runtime.is_off();
+    if let Err(error) = runtime.commit(
+        Some(history_runtime::Observation::prepared(user).rejected()),
+        false,
+    ) {
+        crate::slog_warn!("could not commit local history for a refused bind: {error}");
+    }
+    if !was_off && runtime.is_off() {
+        release_actor_history_caches(app, &runtime, None);
+    }
+}
+
+pub fn observe_rejected_standalone_history(ctx: &AppContext, sources: &ConfigSources) {
+    if sources.approved_user.is_some() {
+        return;
+    }
+    let _reload = ctx.config_live().reload_lock.lock();
+    if let Err(error) = commit_history(
+        ctx,
+        history_runtime::Observation::standalone(&sources.user, false)
+            .map(history_runtime::Observation::rejected),
+    ) {
+        crate::slog_warn!("could not commit local history for a refused bind: {error}");
+    }
+}
+
+fn commit_rejected_history(
+    ctx: &AppContext,
+    config: &Arc<Config>,
+    source: Option<history_runtime::Observation>,
+) {
+    let runtime = ctx.bind_history_runtime(&storage_of(config));
+    if let Some(Err(error)) = finish_history_commit(ctx, &runtime, || {
+        ctx.while_config_current(config, || {
+            runtime.commit(source.map(history_runtime::Observation::rejected), false)
+        })
+    }) {
+        crate::slog_warn!("could not commit local history for a rejected reload: {error}");
     }
 }
 
@@ -137,6 +326,7 @@ pub struct ConfigLiveState {
     /// configure's recording of what it applied, so a reload in flight cannot
     /// set `project_hold_active` after a configure cleared it.
     reload_lock: parking_lot::Mutex<()>,
+    history: parking_lot::RwLock<Option<Arc<history_runtime::StorageHistory>>>,
 }
 
 #[derive(Default)]
@@ -627,7 +817,8 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         published.harness.as_ref(),
         mode,
     );
-    let keep_history_off = || history.keep_off(ctx, &published);
+    let managed_history = sources.approved_user.is_some();
+    let keep_history_off = || history.keep_off(ctx, &published, managed_history);
     // A malformed on-disk project edit must not prevent an approved user
     // change from applying. The project watcher validates that edit separately.
     let project_read = if approved_only {
@@ -691,6 +882,23 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         && head_source_unchanged
         && history.enabled_after(published.backup.enabled) == published.backup.enabled
     {
+        // The base local-history setting can change without changing the
+        // flattened config, for example while the bound host is opted out.
+        if !managed_history {
+            let runtime = ctx.bind_history_runtime(&storage_of(&published));
+            let result = finish_history_commit(ctx, &runtime, || {
+                ctx.while_config_current(&published, || {
+                    runtime.commit(history.observation.clone(), false)
+                })
+            });
+            if let Some(Err(error)) = result {
+                return keep_last_good(
+                    ctx,
+                    &root_label,
+                    format!("could not commit local history: {error}"),
+                );
+            }
+        }
         // The texts match, but a tier relayed on the wire may now come from
         // its file; record that so a later deletion of the file is noticed.
         if let Some(record) = state.sources.lock().as_mut() {
@@ -828,15 +1036,56 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             live.applied.push("experimental.lsp_ty");
             live.deferred.retain(|key| *key != "experimental.lsp_ty");
         }
+        let runtime = (!managed_history).then(|| ctx.bind_history_runtime(&storage_of(&published)));
         if !live.should_publish(&published) {
+            if let Some(runtime) = &runtime {
+                let result = finish_history_commit(ctx, runtime, || {
+                    ctx.while_config_current(&published, || {
+                        runtime.commit(history.observation.clone(), false)
+                    })
+                });
+                if let Some(Err(error)) = result {
+                    return keep_last_good(
+                        ctx,
+                        &root_label,
+                        format!("could not commit local history: {error}"),
+                    );
+                }
+            }
             ctx.app()
                 .post_lsp_install_settings(installer_read_sequence, &live.next);
             break (live.applied, live.deferred, dropped, held);
         }
-        if let Some(next) = ctx.publish_config_if_current_retaining(&published, live.next) {
+        let mut history_result = Ok(());
+        let publish = || {
+            ctx.publish_config_after_check(&published, live.next, || {
+                // Validate again under the publication barrier; a configure that
+                // won the race must not leave the losing candidate's generation.
+                if !history.is_current(&published) {
+                    return false;
+                }
+                if let Some(runtime) = &runtime {
+                    history_result = runtime.commit(history.observation.clone(), false);
+                }
+                true
+            })
+        };
+        let next = if let Some(runtime) = &runtime {
+            finish_history_commit(ctx, runtime, publish)
+        } else {
+            publish()
+        };
+        if let Some(next) = next {
             ctx.app()
                 .post_lsp_install_settings(installer_read_sequence, &next);
             push_live_setters(ctx, &published, &next);
+            if let Err(error) = history_result {
+                return keep_last_good(
+                    ctx,
+                    &root_label,
+                    format!("could not commit local history: {error}"),
+                );
+            }
             break (live.applied, live.deferred, dropped, held);
         }
         if attempts >= 2 {

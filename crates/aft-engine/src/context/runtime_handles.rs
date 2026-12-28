@@ -22,6 +22,10 @@ pub(super) struct SubcConnection {
 }
 
 impl App {
+    pub(crate) fn history_roots(&self) -> &crate::config_live::history_runtime::HistoryRoots {
+        &self.history_roots
+    }
+
     /// Keep the notice claimed even when a project actor is released and rebound.
     pub fn claim_ignored_project_settings_notice(&self, root: &Path) -> bool {
         self.subc_connection
@@ -115,6 +119,49 @@ pub(super) fn history_stores(app: &App, config: &Config) -> (BackupStore, Checkp
 }
 
 impl AppContext {
+    pub(crate) fn publish_config_after_check(
+        &self,
+        expected: &Arc<Config>,
+        next: Config,
+        check: impl FnOnce() -> bool,
+    ) -> Option<Arc<Config>> {
+        self.publish_config(
+            |current| (Arc::ptr_eq(expected, current) && check()).then_some(next),
+            false,
+        )
+    }
+
+    /// Run a commit only while its config candidate is still current, without
+    /// holding the config reader lock across the durable write.
+    pub(crate) fn while_config_current<R>(
+        &self,
+        expected: &Arc<Config>,
+        run: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let _publication = self.config_publication.lock();
+        Arc::ptr_eq(expected, &self.config_unpinned()).then(run)
+    }
+
+    /// Route teardown must not wait for a request holding the backup mutex.
+    pub fn release_backup_session_in_background(
+        self: &Arc<Self>,
+        session: String,
+    ) -> std::thread::JoinHandle<()> {
+        let ctx = Arc::clone(self);
+        std::thread::spawn(move || ctx.backup.lock().release_session_memory(&session))
+    }
+
+    /// Select the checkpoint namespace without I/O or a store lock. Moving
+    /// pre-configure checkpoints stays with the store's next operation.
+    pub fn request_checkpoint_namespace(
+        &self,
+        storage_dir: PathBuf,
+        harness: crate::harness::Harness,
+    ) {
+        self.checkpoint_namespace_request
+            .request(storage_dir, harness);
+    }
+
     pub fn bash_background(&self) -> &BgTaskRegistry {
         &self.bash_background
     }

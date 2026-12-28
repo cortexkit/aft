@@ -2355,6 +2355,15 @@ fn handle_configure_inner(
     };
     let config_dropped_keys = config_diagnostics.dropped;
     if !config_diagnostics.errors.is_empty() {
+        if bind_config.is_none() {
+            let sources = crate::config_live::ConfigSources::from_configure(
+                parse_cortexkit_user_config_path(params).ok().flatten(),
+                &root_path,
+                &tiers,
+                &next_config,
+            );
+            crate::config_live::observe_rejected_standalone_history(ctx, &sources);
+        }
         // The whole candidate is rejected before anything is published or any
         // index work starts; the context keeps its last-good configuration.
         return Response::error(
@@ -3181,8 +3190,9 @@ fn handle_configure_inner(
     ctx.begin_configure_ack_step("backup_policy");
     {
         let mut backup = ctx.backup().lock();
+        let enabled = backup.policy().enabled;
         backup.set_policy(crate::backup::BackupPolicy {
-            enabled: next_config.backup.enabled.unwrap_or(true),
+            enabled,
             max_depth: next_config
                 .backup
                 .max_depth

@@ -55,9 +55,10 @@ fn entry_markers(entry: &BackupEntry) -> Vec<&'static str> {
 /// `external_change_checkpoint` names the checkpoint an undo saved when it
 /// stopped at this entry and found the file changed outside AFT.
 pub fn handle_edit_history(req: &RawRequest, ctx: &AppContext) -> Response {
-    if let Err(error) = ctx.backup().lock().history_admission().require_generation() {
-        return Response::error(&req.id, error.code(), error.to_string());
-    }
+    super::history_access::with_access(req, ctx, "edit_history", || edit_history(req, ctx))
+}
+
+fn edit_history(req: &RawRequest, ctx: &AppContext) -> Response {
     let file = match req.params.get("file").and_then(|v| v.as_str()) {
         Some(f) => f,
         None => {

@@ -415,12 +415,14 @@ pub(super) fn authorization_hook_for_test(req_id: &str) {
 /// releases them, authorizes the plan, then restores only if the plan is
 /// still current, planning again (a bounded number of times) if not.
 pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
-    let mut evicted = Vec::new();
-    let mut response = undo(req, ctx, &mut evicted);
-    if !evicted.is_empty() {
-        response.data["evicted"] = serde_json::json!(evicted);
-    }
-    response
+    super::history_access::with_access(req, ctx, "undo", || {
+        let mut evicted = Vec::new();
+        let mut response = undo(req, ctx, &mut evicted);
+        if !evicted.is_empty() {
+            response.data["evicted"] = serde_json::json!(evicted);
+        }
+        response
+    })
 }
 
 fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Response {
@@ -595,6 +597,10 @@ fn undo_unavailable_preview(req: &RawRequest, paths: &[PathBuf], reason: &str) -
 /// otherwise previews the most recent operation in the session.
 /// Returns: `{ paths, count }` on success, or `no_undo_history` error.
 pub fn handle_undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
+    super::history_access::with_access(req, ctx, "undo_preview", || undo_preview(req, ctx))
+}
+
+fn undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
     let path = match req
         .params
         .get("file")

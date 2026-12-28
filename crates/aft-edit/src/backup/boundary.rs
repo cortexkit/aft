@@ -168,7 +168,7 @@ impl HistoryAdmission {
     }
 
     pub fn require_named(self) -> Result<(), AftError> {
-        if !self.host_enabled || self.boundary.off() {
+        if !self.host_enabled || (self.boundary.off() && self.boundary.flags & READ_FAILED == 0) {
             return Err(AftError::BackupsDisabled);
         }
         if !self.boundary.enabled() {

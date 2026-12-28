@@ -1,4 +1,4 @@
-use super::{tier_for, TierRead};
+use super::{history_runtime::Observation, tier_for, TierRead};
 use crate::config::Config;
 use crate::config_resolve::{
     read_local_history_switch, ConfigMode, LocalHistorySwitch, SwitchValue,
@@ -13,6 +13,7 @@ pub(super) struct HistoryReload<'a> {
     observed: Option<LocalHistorySwitch>,
     verified: bool,
     harness: Option<Harness>,
+    pub(super) observation: Option<Observation>,
 }
 
 impl<'a> HistoryReload<'a> {
@@ -46,6 +47,13 @@ impl<'a> HistoryReload<'a> {
             observed,
             verified,
             harness: harness.cloned(),
+            observation: match (approved, read) {
+                (Some((source, user)), _) => Some(Observation::approved(source, user.clone())),
+                (None, TierRead::Use(user)) => {
+                    Observation::standalone(user, matches!(mode, ConfigMode::Subc(_)))
+                }
+                _ => None,
+            },
         }
     }
 
@@ -96,15 +104,23 @@ impl<'a> HistoryReload<'a> {
 
     /// Even a rejected reload can apply a readable off; leave every other
     /// setting and the reload's error outcome alone.
-    pub(super) fn keep_off(&self, ctx: &AppContext, published: &Arc<Config>) {
-        if !self.explicitly_off()
-            || published.backup.enabled == Some(false)
-            || !self.is_current(published)
-        {
-            return;
+    pub(super) fn keep_off(&self, ctx: &AppContext, published: &Arc<Config>, managed: bool) {
+        if self.is_current(published) {
+            let mut next = published.as_ref().clone();
+            if self.explicitly_off() {
+                next.backup.enabled = Some(false);
+            }
+            let commit = || {
+                if !managed {
+                    super::commit_rejected_history(ctx, published, self.observation.clone());
+                }
+                self.is_current(published)
+            };
+            if next.backup.enabled != published.backup.enabled && commit() {
+                let _ = ctx.publish_config_if_current_retaining(published, next);
+            } else if next.backup.enabled == published.backup.enabled {
+                commit();
+            }
         }
-        let mut next = published.as_ref().clone();
-        next.backup.enabled = Some(false);
-        let _ = ctx.publish_config_if_current_retaining(published, next);
     }
 }

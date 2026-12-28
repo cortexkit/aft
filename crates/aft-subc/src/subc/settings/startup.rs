@@ -358,7 +358,7 @@ pub(super) async fn drive_first_view(
             }
             let mut rewrite = true;
             let mut ask_until = None;
-            let (mut view, recovery, file_notice) = loop {
+            let (mut view, recovery, mut file_notice) = loop {
                 match request_reply(control, &ConfigGetRequest::new()).await {
                     Err(error) if own_file::is_file_refusal(&error) => {
                         if let readiness::ControlError::Refused { code, .. } = &error {
@@ -405,6 +405,7 @@ pub(super) async fn drive_first_view(
                     view = recovery
                         .filter(|view| view.status == ConfigStatus::Active)
                         .ok_or(reason)?;
+                    file_notice = None;
                     let candidate = view.clone();
                     let ctx = ctx.clone();
                     let overrides = control.metrics.text_overrides.clone();
@@ -420,11 +421,32 @@ pub(super) async fn drive_first_view(
             .await
             .map_err(|_| Waiting::CatalogUnavailable)?
             .map_err(|_| Waiting::CatalogUnavailable)?;
-            report(control, &view, Ok(())).await?;
-            Ok::<_, FirstViewError>(Arc::new(
-                Session::new(schema.clone(), ctx.clone(), tier, view, project_views)
-                    .with_user_file(input.user_file.clone(), file_notice),
-            ))
+            let session = Arc::new(
+                Session::new(
+                    schema.clone(),
+                    ctx.clone(),
+                    tier,
+                    view.clone(),
+                    project_views,
+                )
+                .with_user_file(input.user_file.clone(), file_notice),
+            );
+            let startup_ctx = ctx.clone();
+            let user = session.user().clone();
+            let pending = history_view_pending(&view);
+            let history = tokio::task::spawn_blocking(move || {
+                crate::config_live::commit_daemon_history(&startup_ctx, &user, pending)
+            })
+            .await;
+            let result = match history {
+                Ok(Ok(())) => Ok(()),
+                result => {
+                    log::warn!("could not initialize local history: {result:?}");
+                    Err(Waiting::ApplyFailed.as_str())
+                }
+            };
+            report(control, &view, result).await?;
+            Ok::<_, FirstViewError>(session)
         };
         tokio::pin!(fetch);
         let mut changed = false;

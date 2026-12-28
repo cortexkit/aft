@@ -136,6 +136,31 @@ pub(in crate::subc) fn run<R>(
     dispatch: impl FnOnce(RawRequest) -> R,
     refuse: impl FnOnce(Response) -> R,
 ) -> R {
+    use crate::backup::boundary::{current_history_admission, with_history_admission};
+    let admission = ctx.admit_local_history(Some(&identity.harness));
+    if let Some(response) = crate::commands::history_access::refusal(
+        admission,
+        &request.command,
+        &request.params,
+        &request.id,
+    ) {
+        return refuse(response);
+    }
+    let run = || run_with_lease(identity, ctx, request, dispatch, refuse);
+    if current_history_admission().is_some() {
+        run()
+    } else {
+        with_history_admission(admission, run)
+    }
+}
+
+fn run_with_lease<R>(
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+    request: RawRequest,
+    dispatch: impl FnOnce(RawRequest) -> R,
+    refuse: impl FnOnce(Response) -> R,
+) -> R {
     let Some(route) = head(identity).filter(|_| !is_unrelated(&request.command)) else {
         return namespace::with_request_harness(&identity.harness, || dispatch(request));
     };
@@ -144,6 +169,14 @@ pub(in crate::subc) fn run<R>(
         .strip_prefix("aft_")
         .unwrap_or(&request.command);
     let read_only = is_history_read(command);
+    if command == "status"
+        && ctx
+            .admit_local_history(Some(&identity.harness))
+            .require_named()
+            .is_err()
+    {
+        return namespace::with_request_harness(&identity.harness, || dispatch(request));
+    }
     if request.session() != route.native.session {
         return refuse(Response::error(
             &request.id,

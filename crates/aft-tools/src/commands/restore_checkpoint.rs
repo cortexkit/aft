@@ -19,9 +19,11 @@ use std::path::PathBuf;
 /// If the requested checkpoint is missing, mention possible loss during a restart
 /// only when loading persisted checkpoints found none for this session.
 pub fn handle_restore_checkpoint(req: &RawRequest, ctx: &AppContext) -> Response {
-    match handle_restore_checkpoint_impl(req, ctx) {
-        Ok(resp) | Err(resp) => resp,
-    }
+    super::history_access::with_access(req, ctx, "restore_checkpoint", || {
+        match handle_restore_checkpoint_impl(req, ctx) {
+            Ok(resp) | Err(resp) => resp,
+        }
+    })
 }
 
 fn handle_restore_checkpoint_impl(

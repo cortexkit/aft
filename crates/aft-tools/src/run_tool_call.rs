@@ -735,6 +735,19 @@ fn prepare_tool_call_inner(
             );
         }
     };
+    if let Some(admission) = crate::backup::boundary::current_history_admission() {
+        if let Some(response) =
+            crate::commands::history_access::refusal(admission, bare_name, &args, &ctx.request_id)
+        {
+            return Err(refusal_result(
+                bare_name,
+                format_context,
+                response,
+                false,
+                phase_trace,
+            ));
+        }
+    }
     // Refuse disabled calls before hashline registration or translation. The
     // only ambiguous case is a native-looking task call with a padded taskId;
     // recheck that classification after normalizing the keys below.

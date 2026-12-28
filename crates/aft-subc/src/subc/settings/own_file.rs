@@ -55,6 +55,7 @@ pub(super) struct FileNotice {
     pub(super) detail: String,
     pub(super) reason: Reason,
     pub(super) skipped: Option<cortexkit_causes::Value>,
+    backup_enabled_omitted: bool,
 }
 
 impl FileNotice {
@@ -63,7 +64,17 @@ impl FileNotice {
             detail: detail.into(),
             reason: Reason::SettingsFileUnread,
             skipped: None,
+            backup_enabled_omitted: false,
         }
+    }
+}
+
+pub(super) fn history_provenance(
+    notice: Option<&FileNotice>,
+) -> crate::subc_config::UserViewProvenance {
+    crate::subc_config::UserViewProvenance {
+        verified: notice.is_none_or(|notice| notice.reason == Reason::SettingsEntriesSkipped),
+        backup_enabled_omitted: notice.is_some_and(|notice| notice.backup_enabled_omitted),
     }
 }
 
@@ -166,6 +177,10 @@ fn own_view(schema: &Schema, path: &Path) -> OwnView {
                 Reason::SettingsEntriesSkipped
             },
             skipped: (!whole_file).then(|| skipped_names(&left_out)),
+            // Use the full list of refused pointers, not the capped display names.
+            backup_enabled_omitted: left_out
+                .iter()
+                .any(|entry| matches!(entry.as_str(), "/" | "/backup" | "/backup/enabled")),
         },
     }
 }

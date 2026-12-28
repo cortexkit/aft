@@ -234,7 +234,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             crate::edit::mutation::lock_files(&paths)
         });
         let mut backups = ctx.backup().lock();
-        let backups_enabled = backups.policy().enabled;
+        let backups_enabled = backups.history_admission().require_named().is_ok();
         let mut execute = ExecuteContext {
             session: req.session(),
             backups: &mut backups,
