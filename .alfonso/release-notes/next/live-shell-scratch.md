@@ -1,1 +1,0 @@
-- A command that runs for more than a day keeps its temporary folder when an older state of AFT's data was restored meanwhile.
