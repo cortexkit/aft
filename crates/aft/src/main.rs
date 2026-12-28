@@ -943,7 +943,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     aft::subc::register_tool_callbacks();
     let app = App::default_shared();
     let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), Config::default()));
-    aft::config_live::start_standalone_history(
+    aft::config_live::reload_file_history(
         &ctx,
         aft::subc_config::startup_cortexkit_user_config_path(),
     );
@@ -1892,8 +1892,21 @@ fn with_standalone_history(
     ctx: &AppContext,
     run: impl FnOnce(RawRequest) -> Response,
 ) -> Response {
-    use aft::backup::boundary::{current_history_admission, with_history_admission};
+    use aft::backup::boundary::current_history_admission;
+    let (name, params) = standalone_history_inputs(&req);
+    if !aft::commands::history_access::uses_history(name, params) {
+        return run(req);
+    }
     let admission = ctx.admit_local_history(ctx.config().harness.as_ref());
+    if let Some(response) = aft::commands::history_access::refusal(admission, name, params, &req.id)
+    {
+        return response;
+    }
+    let install = current_history_admission().is_none().then_some(admission);
+    run_with_history(install, || run(req))
+}
+
+fn standalone_history_inputs(req: &RawRequest) -> (&str, &serde_json::Value) {
     let name = tool_call_name(&req).unwrap_or(&req.command);
     let params = if req.command == "tool_call" {
         req.params
@@ -1903,14 +1916,27 @@ fn with_standalone_history(
     } else {
         &req.params
     };
-    if let Some(response) = aft::commands::history_access::refusal(admission, name, params, &req.id)
-    {
-        return response;
-    }
-    if current_history_admission().is_some() {
-        run(req)
+    (name, params)
+}
+
+fn standalone_offload_history(
+    req: &RawRequest,
+    ctx: &AppContext,
+    config: &Config,
+) -> Option<aft::backup::boundary::HistoryAdmission> {
+    let (name, params) = standalone_history_inputs(req);
+    aft::commands::history_access::uses_history(name, params)
+        .then(|| ctx.admit_local_history(config.harness.as_ref()))
+}
+
+fn run_with_history<R>(
+    admission: Option<aft::backup::boundary::HistoryAdmission>,
+    run: impl FnOnce() -> R,
+) -> R {
+    if let Some(admission) = admission {
+        aft::backup::boundary::with_history_admission(admission, run)
     } else {
-        with_history_admission(admission, || run(req))
+        run()
     }
 }
 
@@ -1935,8 +1961,9 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     let (watcher_pending, callgraph_pending) =
         aft::response_finalize::query_pending(ctx, &req.command);
     let requester = (req.id.clone(), req.session().to_owned());
-    let _finish_undo_steps = (!aft::run_tool_call::is_read_only_request(&req))
-        .then(|| aft::run_tool_call::FinishUndoSteps(ctx));
+    let _finish_undo_steps = (req.command != "configure"
+        && !aft::run_tool_call::is_read_only_request(&req))
+    .then(|| aft::run_tool_call::FinishUndoSteps(ctx));
     let close_data_walks = matches!(
         req.command.as_str(),
         "grep" | "glob" | "semantic_search" | "outline" | "zoom"
@@ -2202,12 +2229,12 @@ fn handle_dispatch_deferred(req: RawRequest, ctx: Arc<AppContext>) -> DispatchOu
     let disconnected_request_id = request_id.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     let admitted_config = ctx.config();
-    let history = ctx.admit_local_history(admitted_config.harness.as_ref());
+    let history = standalone_offload_history(&req, &ctx, &admitted_config);
     let ask_route = aft::access_policy::capture_ask_route();
     #[cfg(test)]
     let probe = DEFERRED_DISPATCH_PROBE.with(|probe| probe.borrow_mut().take());
     thread::spawn(move || {
-        aft::backup::boundary::with_history_admission(history, || {
+        run_with_history(history, || {
             let _ask_route = ask_route.install();
             let _cancellation = aft::executor::install_job_cancellation(worker_cancellation);
             let _config_pin = ctx.pin_config_to(admitted_config);
@@ -2494,10 +2521,10 @@ fn dispatch_with_offloaded_validation(req: RawRequest, ctx: Arc<AppContext>) -> 
     let (tx, rx) = mpsc::channel::<OffloadedEditEvent>();
     let started_tx = tx.clone();
     let admitted_config = ctx.config();
-    let history = ctx.admit_local_history(admitted_config.harness.as_ref());
+    let history = standalone_offload_history(&req, &ctx, &admitted_config);
     let ask_route = aft::access_policy::capture_ask_route();
     thread::spawn(move || {
-        aft::backup::boundary::with_history_admission(history, || {
+        run_with_history(history, || {
             let _ask_route = ask_route.install();
             let _wake = CompletionWake(Some(wake_standalone_loop_for_deferred_response));
             let tx = tx;
@@ -4916,8 +4943,25 @@ mod watcher_filter_tests {
                 &ctx,
             );
             assert!(!response.success, "{command} unexpectedly succeeded");
-            assert_eq!(response.data["code"], "backups_disabled");
+            assert_eq!(
+                response.data,
+                serde_json::json!({
+                    "code": "backups_disabled",
+                    "message": "Local history is off on this computer."
+                })
+            );
         }
+        let wrapped = dispatch(
+            RawRequest {
+                id: "wrapped-history".into(),
+                command: "tool_call".into(),
+                params: serde_json::json!({"name":"aft_safety", "arguments":{"op":"history", "path":"issue://invalid"}}),
+                session_id: None,
+                lsp_hints: None,
+            },
+            &ctx,
+        );
+        assert_eq!(wrapped.data["code"], "backups_disabled");
     }
 
     #[test]

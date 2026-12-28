@@ -208,6 +208,18 @@ impl StorageHistory {
         )
     }
 
+    fn peek(&self, harness: &Harness) -> Option<HistoryAdmission> {
+        let base = self.boundary.admit(true);
+        if matches!(
+            base.require_named(),
+            Err(crate::error::AftError::BackupsDisabled)
+        ) {
+            return Some(base);
+        }
+        let policy = self.policy.try_lock()?;
+        Some(self.boundary.admit(*policy.hosts.get(harness)?))
+    }
+
     fn admit(&self, ctx: &AppContext, harness: Option<&Harness>, retry: bool) -> HistoryAdmission {
         if self.is_off() && !self.boundary.needs_read_retry() {
             return self.boundary.admit(false);
@@ -238,7 +250,7 @@ impl StorageHistory {
                         .is_none_or(Observation::current)
                         .then_some(setting)
                 });
-                if let Err(error) = result {
+                if let Err(ref error) = result {
                     crate::slog_warn!("could not retry local history settings: {error}");
                 }
                 policy.retry = self.boundary.needs_read_retry().then_some(setting);
@@ -250,6 +262,13 @@ impl StorageHistory {
 }
 
 impl AppContext {
+    /// Transport preflight may report a known refusal, but it does not wait
+    /// behind a settings change or perform the record's retry on the frame loop.
+    pub fn peek_local_history(&self, harness: &Harness) -> Option<HistoryAdmission> {
+        let runtime = self.config_live().history.try_read()?.clone()?;
+        runtime.peek(harness)
+    }
+
     pub(super) fn bind_history_runtime(&self, storage: &Path) -> Arc<StorageHistory> {
         let runtime = self.app().history_roots().at(storage);
         let state = &self.config_live().history;

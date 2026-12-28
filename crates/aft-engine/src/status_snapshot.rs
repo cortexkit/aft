@@ -352,6 +352,11 @@ impl AppContext {
         use crate::backup::boundary::{current_history_admission, with_history_admission};
         let history = current_history_admission()
             .unwrap_or_else(|| self.history_for(config.harness.as_ref(), false));
+        let backups_enabled = kind != StatusSnapshotKind::Operator
+            && !matches!(
+                history.require_named(),
+                Err(crate::error::AftError::BackupsDisabled)
+            );
         let (checkpoint_total, session_checkpoints, session_tracked_files) =
             with_history_admission(history, || {
                 let named_available = history.require_named().is_ok();

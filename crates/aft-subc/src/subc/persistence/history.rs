@@ -137,6 +137,9 @@ pub(in crate::subc) fn run<R>(
     refuse: impl FnOnce(Response) -> R,
 ) -> R {
     use crate::backup::boundary::{current_history_admission, with_history_admission};
+    if is_unrelated(&request.command) {
+        return namespace::with_request_harness(&identity.harness, || dispatch(request));
+    }
     let admission = ctx.admit_local_history(Some(&identity.harness));
     if let Some(response) = crate::commands::history_access::refusal(
         admission,
@@ -161,7 +164,7 @@ fn run_with_lease<R>(
     dispatch: impl FnOnce(RawRequest) -> R,
     refuse: impl FnOnce(Response) -> R,
 ) -> R {
-    let Some(route) = head(identity).filter(|_| !is_unrelated(&request.command)) else {
+    let Some(route) = head(identity) else {
         return namespace::with_request_harness(&identity.harness, || dispatch(request));
     };
     let command = request
@@ -419,6 +422,42 @@ mod tests {
             invoke_route(&new, "undo").data["code"],
             "undo_session_moved"
         );
+
+        let user = crate::subc_config::ApprovedUser::new(crate::config_resolve::ConfigTier {
+            tier: "user".into(),
+            source: "synthetic settings".into(),
+            doc: r#"{"backup":{"enabled":false}}"#.into(),
+        });
+        crate::config_live::commit_daemon_history(&ctx, &user, false).unwrap();
+        let held = AgentHistory::enter(
+            &ctx.storage_dir(),
+            &ctx.db().unwrap(),
+            &head(&returned).unwrap(),
+            Access::Write,
+        )
+        .unwrap();
+        for route in [&new, &returned] {
+            for command in [
+                "undo",
+                "undo_preview",
+                "edit_history",
+                "checkpoint",
+                "checkpoint_paths",
+                "restore_checkpoint",
+                "list_checkpoints",
+            ] {
+                assert_eq!(
+                    invoke_route(route, command).data,
+                    json!({
+                        "code":"backups_disabled", "message":"Local history is off on this computer."
+                    })
+                );
+            }
+            assert!(invoke_route(route, "status").success);
+        }
+        drop(held);
+        assert!(invoke_route(&returned, "write").success);
+        assert!(invoke_route(&returned, "safety_purge").success);
     }
 
     #[test]

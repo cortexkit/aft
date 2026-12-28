@@ -117,6 +117,7 @@ pub fn finish_configure(ctx: &AppContext, success: bool) {
         }) {
             crate::slog_warn!("could not commit local history at bind: {error}");
         }
+        ctx.history_for(config.harness.as_ref(), false);
         let snapshot_id = sources.prepared_bind_snapshot_id.unwrap_or(0);
         *ctx.config_live().sources.lock() = Some(sources);
         ctx.config_live()
@@ -177,8 +178,8 @@ fn release_actor_history_caches(
     }
 }
 
-/// Establish the standalone storage state even before the first project bind.
-pub fn start_standalone_history(ctx: &AppContext, user_path: Option<PathBuf>) {
+/// Observe the user file in standalone or when the daemon does not serve settings.
+pub fn reload_file_history(ctx: &AppContext, user_path: Option<PathBuf>) {
     let _reload = ctx.config_live().reload_lock.lock();
     let tier = TierSource {
         tier: "user",
@@ -187,11 +188,14 @@ pub fn start_standalone_history(ctx: &AppContext, user_path: Option<PathBuf>) {
         from_file: true,
     };
     let source = match read_tier(&tier) {
-        TierRead::Use(tier) => history_runtime::Observation::standalone(&tier, false),
+        TierRead::Use(tier) => history_runtime::Observation::standalone(
+            &tier,
+            ctx.app().subc_connection_file().is_some(),
+        ),
         TierRead::Error(_) => None,
     };
     if let Err(error) = commit_history(ctx, source) {
-        crate::slog_warn!("could not commit local history at startup: {error}");
+        crate::slog_warn!("could not commit local history from the user file: {error}");
     }
 }
 
@@ -968,7 +972,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             mode,
         );
         if !diagnostics.errors.is_empty() {
-            history.keep_off(ctx, &published);
+            history.keep_off(ctx, &published, managed_history);
             return keep_last_good(
                 ctx,
                 &root_label,

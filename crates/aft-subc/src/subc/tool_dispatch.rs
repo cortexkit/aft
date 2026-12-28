@@ -1270,7 +1270,17 @@ pub(super) async fn handle_tool_call_with_capabilities(
             &identity.disabled_tools,
         )
     };
-    if let Some(response) = disabled_refusal
+    let history_refusal = executor.actor_context(&identity.root).and_then(|ctx| {
+        crate::commands::history_access::off_refusal(
+            &ctx,
+            &identity.harness,
+            &bare_name,
+            &arguments,
+            &request_id,
+        )
+    });
+    if let Some(response) = history_refusal
+        .or(disabled_refusal)
         .or_else(|| {
             executor
                 .actor_context(&identity.root)

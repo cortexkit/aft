@@ -136,12 +136,16 @@ impl LegacySettings {
         executor: &Arc<Executor>,
         control: &readiness::DaemonControl,
     ) -> Self {
+        if path.is_none() {
+            crate::config_live::reload_file_history(ctx, None);
+        }
         let _watch = path.map(|path| {
             let ctx = ctx.clone();
             let executor = Arc::downgrade(executor);
             let registry = control.metrics.text_overrides.clone();
             let watched = path.to_path_buf();
             let reload = move || {
+                crate::config_live::reload_file_history(&ctx, Some(watched.clone()));
                 match crate::subc_config::catalog_user_config(Some(&watched)) {
                     Ok(config) => {
                         registry.configure(&config);
@@ -391,10 +395,22 @@ pub(super) async fn drive_first_view(
                 }
             };
             let candidate = view.clone();
+            let provenance = own_file::history_provenance(file_notice.as_ref());
             let apply_ctx = ctx.clone();
             let overrides = control.metrics.text_overrides.clone();
             let applied = tokio::task::spawn_blocking(move || {
-                apply_initial(&apply_ctx, &candidate, &overrides)
+                let result = apply_initial(&apply_ctx, &candidate, &overrides);
+                if matches!(result, Err(Waiting::InvalidSettingsView)) && !history_view_pending(&candidate) {
+                    let user = ApprovedUser::new_with_provenance(ConfigTier {
+                        tier: "user".into(),
+                        source: "Subconscious settings".into(),
+                        doc: candidate.effective.to_string(),
+                    }, provenance);
+                    if let Err(error) = crate::config_live::commit_rejected_daemon_history(&apply_ctx, &user, user.user_snapshot_with_provenance()) {
+                        log::warn!("could not commit local history from the refused settings at startup: {error}");
+                    }
+                }
+                result
             })
             .await
             .unwrap_or(Err(Waiting::ApplyFailed));

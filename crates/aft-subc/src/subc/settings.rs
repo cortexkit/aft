@@ -477,7 +477,14 @@ impl Session {
         let overrides = control.metrics.text_overrides.clone();
         let result = tokio::task::spawn_blocking(move || {
             let pending = history_view_pending(&candidate);
-            let (tier, config) = match resolve_user(&candidate) {
+            let resolved = resolve_user(&candidate).and_then(|(tier, config)| {
+                if crate::config_resolve::strict_tier_error(&tier, None).is_some() {
+                    Err(startup::Waiting::InvalidSettingsView)
+                } else {
+                    Ok((tier, config))
+                }
+            });
+            let (tier, config) = match resolved {
                 Ok(valid) => valid,
                 Err(reason) => {
                     if !pending {
