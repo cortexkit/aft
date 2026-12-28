@@ -36,7 +36,7 @@ test.each([
   ["failed", null, "Failed: bun test", true],
   ["timed_out", null, "Timed out: bun test", true],
   ["killed", 137, "Killed: bun test", false],
-  ["fate_unknown", null, "Ended while AFT restarted: bun test", false],
+  ["fate_unknown", null, "Outcome unknown: bun test", false],
 ] as const)("shows %s (exit %s) with the right title and error marks", async (status, exit, title, error) => {
   const notice = await deliver([command(status, exit)]);
   expect(notice?.description).toBe(title);

@@ -127,7 +127,7 @@ function completionNotice(
     case "killed":
       return { description: `Killed: ${command}` };
     case "fate_unknown":
-      return { description: `Ended while AFT restarted: ${command}` };
+      return { description: `Outcome unknown: ${command}` };
     default:
       return { description };
   }
