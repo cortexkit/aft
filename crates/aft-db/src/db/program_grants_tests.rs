@@ -89,7 +89,7 @@ fn program_grants_follow_registered_identity_not_the_old_path() {
             index,
         }
     };
-    let check = |path, lookup, live_tree| {
+    let check = |path: &Path, lookup: &ProjectLookup, live_tree: bool| {
         super::covers(&conn, path, lookup, &programs, |source| {
             live_tree && source == moved
         })
