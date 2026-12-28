@@ -14,8 +14,9 @@
 //! entry back to the watchdog, which schedules the deletion on the scratch
 //! cleanup worker exactly as it did when deletion happened at exit. A record
 //! that is pruned, or a session scope that ends, releases the scratch early.
-//! As before, the stale sweep in `sandbox_spawn/task_temp.rs` reclaims, after
-//! a day, scratch whose task record is gone or was never replayed.
+//! The stale sweep in `sandbox_spawn/task_temp.rs` waits at least a day for
+//! scratch whose task was never replayed; a missing task record isn't proof
+//! that a command has stopped.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

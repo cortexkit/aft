@@ -175,6 +175,23 @@ impl BgTaskRegistry {
             }
         };
 
+        #[cfg(windows)]
+        if should_sample
+            && task.lock_state().is_ok_and(|state| {
+                state.metadata.sandbox_native && state.metadata.exit_code == Some(78)
+            })
+        {
+            use crate::sandbox_spawn::start_failure::{
+                read_start_failure_marker, StartFailureMarker,
+            };
+            if let Some(StartFailureMarker::WindowsShellStart(win32_error)) =
+                open_task_artifact(&task.paths, TaskArtifact::SandboxUnavailable)
+                    .ok()
+                    .and_then(read_start_failure_marker)
+            {
+                tracing::warn!(task_id = %task.task_id, code = "shell_start", win32_error, "MXC task child setup failed");
+            }
+        }
         #[cfg(target_os = "linux")]
         self.settle_project_controls(task);
         if let Some(capture) = &task.changed_files {

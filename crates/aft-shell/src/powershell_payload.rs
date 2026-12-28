@@ -23,6 +23,9 @@ pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) 
         concat!(
             "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); ",
             "$OutputEncoding = [Console]::OutputEncoding; ",
+            // Piped output can be returned without ANSI stripping. The variable
+            // is not available in Windows PowerShell or early PowerShell 7.
+            "if (Test-Path variable:PSStyle) {{ $PSStyle.OutputRendering = 'PlainText' }}; ",
             "$global:LASTEXITCODE = $null; $aftError = $null; ",
             "$aftOut = {{ Out-Default }}.GetSteppablePipeline(); $aftOut.Begin($true); ",
             "try {{ Invoke-Expression {command} | & {{ process {{ $aftOut.Process($_) }} }}; ",
@@ -37,4 +40,40 @@ pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) 
         command = powershell_single_quote(command),
         marker = marker
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powershell_piped_payload_sets_plain_text_before_formatting() {
+        let payload = powershell_payload("Get-Process", None);
+        let settings = payload
+            .find("if (Test-Path variable:PSStyle) { $PSStyle.OutputRendering = 'PlainText' }")
+            .unwrap();
+        assert!(settings < payload.find("Out-Default").unwrap());
+    }
+
+    #[test]
+    fn powershell_piped_payload_suppresses_table_colors() {
+        let binary = if cfg!(windows) { "pwsh.exe" } else { "pwsh" };
+        let Ok(pwsh) = which::which(binary) else {
+            eprintln!("skipping PowerShell output test: pwsh is not installed");
+            return;
+        };
+        let script = format!(
+            "if (Test-Path variable:PSStyle) {{ $PSStyle.OutputRendering = 'ANSI' }}; {}",
+            powershell_payload("Get-Item .", None)
+        );
+        let output = std::process::Command::new(pwsh)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Directory:"), "{text:?}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    }
 }

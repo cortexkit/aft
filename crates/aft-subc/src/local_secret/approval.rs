@@ -3384,6 +3384,29 @@ mod tests {
     }
 
     #[test]
+    fn card_words_local_secret_displays_native_key_path() {
+        let original = r"C:\Users\Jörg Müller\.ssh/id_pass";
+        let request = SshPassphraseRequest {
+            file: original.into(),
+            target: target(),
+        };
+        let label = card_text::passphrase_label(&request.file);
+        let key = SealedText::new("passphrase", &label.english, 4096).unwrap();
+        let params = encode_card(&context(), Card::Passphrase(&request), Some(&key)).unwrap();
+        let displayed = if cfg!(windows) {
+            r"C:\Users\Jörg Müller\.ssh\id_pass"
+        } else {
+            original
+        };
+        assert!(params["title"].as_str().unwrap().contains(displayed));
+        assert_eq!(
+            params["inputs"][0]["label"],
+            format!("Passphrase for key {displayed}")
+        );
+        assert_eq!(request.file, original);
+    }
+
+    #[test]
     fn card_words_local_secret_omits_all_words_for_an_unrepresentable_file_name() {
         let request = SshPassphraseRequest {
             file: format!("/{}", "x".repeat(400)),

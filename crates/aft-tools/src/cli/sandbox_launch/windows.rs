@@ -103,15 +103,18 @@ impl Launch {
         };
         // Windows assigns container TEMP/TMP during process creation. Run the
         // bootstrap under the existing policy before it starts this command.
-        let command_line = if self.first_program {
-            self.command_line.clone()
-        } else {
+        let report = (!self.first_program)
+            .then(|| scratch.join(format!(".aft-mxc-child-{}", std::process::id())));
+        let command_line = if let Some(report) = &report {
             format!(
-                "{} --task-child {} {}",
+                "{} --task-child {} {} {}",
                 quote_path(&executable)?,
                 quote_path(&scratch)?,
                 windows_mxc::quote_command_arg(&self.command_line),
+                quote_path(report)?,
             )
+        } else {
+            self.command_line.clone()
         };
         let egress = mxc_policy::Egress::Allow;
         #[cfg(feature = "test-hooks")]
@@ -158,6 +161,9 @@ impl Launch {
         if let Some(marker) = &self.bash_start_marker {
             payload["bash_start_marker"] = json!(marker);
         }
+        if let Some(path) = &report {
+            payload["task_child_report"] = json!(path);
+        }
         let data = serde_json::to_vec(&payload)?;
         let mut child = Command::new(launcher)
             .arg("--launch")
@@ -171,7 +177,10 @@ impl Launch {
         }
         let code = child.wait()?.code().unwrap_or(1);
         if code == super::SANDBOX_UNAVAILABLE_EXIT_CODE
-            && std::fs::read(&self.failure).is_ok_and(|bytes| bytes == b"sandbox_unavailable")
+            && std::fs::File::open(&self.failure)
+                .ok()
+                .and_then(aft::sandbox_spawn::start_failure::read_start_failure_marker)
+                .is_some()
         {
             eprintln!("{}", windows_mxc::START_FAILED);
         }

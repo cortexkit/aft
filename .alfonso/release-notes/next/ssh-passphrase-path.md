@@ -1,0 +1,1 @@
+- Windows: the question for an SSH key's passphrase shows the path with Windows separators.

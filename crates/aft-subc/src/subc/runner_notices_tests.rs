@@ -2057,6 +2057,34 @@ fn runner_vector(name: &str) -> Value {
 }
 
 #[test]
+fn runner_notices_accept_spending_wait_replies() {
+    let vector = runner_vector("spending-unsettled.json");
+    let reply = |key| reply_body(&vector[key]).unwrap();
+    assert!(matches!(
+        decode_send_reply(&reply("pending_send"), true),
+        Outcome::Pending
+    ));
+    assert!(matches!(
+        decode_send_reply(&reply("send_status"), true),
+        Outcome::NotDelivered(reason) if reason == "spending_unsettled"
+    ));
+}
+
+#[test]
+fn runner_notices_read_run_status_with_model_change() {
+    let vector = runner_vector("mid-run-model.json");
+    for (sample, failed) in [("waiting", false), ("failed", true)] {
+        let bytes = reply_body(&vector["status"][sample]).unwrap();
+        let status: RunStatus = read_reply(&bytes).unwrap();
+        assert_eq!(status.state, "active");
+        assert!(status.error.is_none());
+        let change = status.model_change.expect("expected model change");
+        assert_eq!(change.running.model, "blue");
+        assert_eq!(change.failed.is_some(), failed);
+    }
+}
+
+#[test]
 fn runner_notices_refusals_that_the_person_can_end_count_as_not_delivered() {
     let errors = runner_vector("errors.json");
     let spending = runner_vector("on-spend-limit.json");

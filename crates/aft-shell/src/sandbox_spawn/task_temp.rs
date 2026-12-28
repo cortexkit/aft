@@ -16,6 +16,7 @@ use crate::task_temp_reads::{
 const SWEEP_BUDGET: usize = 128;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+const UNKNOWN_ORPHAN_AFTER: Duration = STALE_AFTER.saturating_mul(7);
 
 /// Provider preflights have their own namespace so restart cleanup can inspect
 /// process identities without changing ordinary task scratch retention.
@@ -405,7 +406,6 @@ fn sweep_stale(
     cursor: &mut Option<ReadDir>,
     now: SystemTime,
 ) -> io::Result<usize> {
-    use std::os::unix::ffi::OsStringExt;
     parent.verify_identity()?;
     if cursor.is_none() {
         *cursor = Some(fs::read_dir(&parent.path)?);
@@ -426,67 +426,116 @@ fn sweep_stale(
         if !task_name(task) {
             continue;
         }
-        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+        let scratch = parent.path.join(task);
+        // When the directory exists, age the directory, not its owner file:
+        // the command may have written scratch more recently than launch.
+        let metadata = match fs::symlink_metadata(&scratch) {
+            Ok(_) if name != task => continue,
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && name != task => {
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                metadata
+            }
+            Err(_) => continue,
+        };
+        let Ok(modified) = metadata.modified() else {
             continue;
         };
+        let age = now.duration_since(modified).unwrap_or_default();
         if metadata.file_type().is_symlink()
             || metadata.uid() != unsafe { libc::geteuid() }
-            || now.duration_since(metadata.modified()?).unwrap_or_default() < STALE_AFTER
+            || age < STALE_AFTER
         {
             continue;
         }
         let owner_path = parent.path.join(format!("{task}.owner"));
-        let owner = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&owner_path);
-        let stale = match owner {
-            Ok(mut owner) => {
-                if !owner.metadata()?.is_file() {
-                    continue;
-                }
-                let mut bytes = Vec::new();
-                owner.read_to_end(&mut bytes)?;
-                let io_path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-                // A crash can leave the newly created owner file empty.
-                if !io_path.is_absolute()
-                    || matches!(fs::symlink_metadata(&io_path), Err(error) if error.kind() == io::ErrorKind::NotFound)
-                {
-                    true
-                } else {
-                    // Retained task records keep their IO bundle for days after exit.
-                    // Use the validated task-record reader, and keep unknown
-                    // records or terminal leaders with surviving descendants.
-                    let record = io_path
-                        .parent()
-                        .map(|task| task.join("control/metadata.json"));
-                    record
-                        .and_then(|path| crate::bash_background::persistence::read_task(&path).ok())
-                        .is_some_and(|metadata| {
-                            // A long-running command can exit with already-old
-                            // scratch. Give terminal output enrichment time to
-                            // finish before another process's stale sweep reclaims it.
-                            let finished = SystemTime::UNIX_EPOCH
-                                + Duration::from_millis(
-                                    metadata.finished_at.unwrap_or(metadata.started_at),
-                                );
-                            metadata.sandbox_temp_dir.as_deref()
-                                == Some(parent.path.join(task).as_path())
-                                && now.duration_since(finished).unwrap_or_default() >= STALE_AFTER
-                                && crate::bash_background::persistence::task_temp_quiescent(
-                                    &metadata,
-                                )
-                        })
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-            Err(_) => false,
-        };
-        if stale {
+        if may_remove_stale(&scratch, &owner_path, age, now) {
             let _ = parent.remove(task);
         }
     }
     Ok(inspected)
+}
+
+fn may_remove_stale(scratch: &Path, owner_path: &Path, age: Duration, now: SystemTime) -> bool {
+    use crate::bash_background::persistence::{read_task, task_temp_quiescent};
+    use crate::process_identity::ProcessLiveness;
+    use std::os::unix::ffi::OsStringExt;
+
+    const MAX_OWNER_BYTES: u64 = 16 * 1024;
+    let owner = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(owner_path);
+    let io_path = owner.ok().and_then(|file| {
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_OWNER_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_OWNER_BYTES {
+            return None;
+        }
+        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        path.is_absolute().then_some(path)
+    });
+    let orphan = io_path.as_ref().is_none_or(|path| {
+        matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    });
+    let fallback = orphan && age >= UNKNOWN_ORPHAN_AFTER;
+    // Losing the I/O directory need not lose its sibling control record.
+    let bundle = io_path.as_deref().and_then(Path::parent);
+    let record = bundle
+        .and_then(|bundle| read_task(&bundle.join("control/metadata.json")).ok())
+        .filter(|record| record.sandbox_temp_dir.as_deref() == Some(scratch));
+
+    #[cfg(target_os = "linux")]
+    let scope_liveness = bundle
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .map_or(ProcessLiveness::Unknown, |task_id| {
+            let cgroup = record
+                .as_ref()
+                .and_then(|record| record.memory_policy.as_ref())
+                .and_then(|policy| policy.cgroup.as_deref());
+            crate::bash_background::task_scope::scratch_scope_liveness(task_id, cgroup)
+        });
+    #[cfg(target_os = "linux")]
+    if scope_liveness == ProcessLiveness::Alive {
+        return false;
+    }
+
+    let Some(record) = record else {
+        return fallback;
+    };
+    if record.is_terminal() {
+        // An old directory may belong to a command that only just exited.
+        let finished = SystemTime::UNIX_EPOCH
+            + Duration::from_millis(record.finished_at.unwrap_or(record.started_at));
+        if now.duration_since(finished).unwrap_or_default() < STALE_AFTER {
+            return false;
+        }
+        // The scope of an ended task is normally gone, so an unknown scope says
+        // nothing here; the recorded processes decide.
+        if task_temp_quiescent(&record) {
+            return true;
+        }
+    }
+
+    // With no I/O bundle, only fall back to age when neither the recorded
+    // child nor its process group still gives positive evidence of activity.
+    fallback
+        && !record.child_pid.is_some_and(|pid| {
+            crate::bash_background::process::recorded_process_liveness(pid, record.started_at)
+                == ProcessLiveness::Alive
+        })
+        && !record.pgid.filter(|&pgid| pgid > 0).is_some_and(|pgid| {
+            (unsafe { libc::killpg(pgid, 0) }) == 0
+                || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        })
 }
 
 #[cfg(test)]
@@ -534,7 +583,7 @@ fn task_temp_resumes_stale_sweep_only_after_one_minute() {
     let parent = Parent::open(&fixture.path().join("scratch")).unwrap();
     let account = ScratchParents::below(fixture.path());
     let mut sweep = LaunchSweep::default();
-    let now = SystemTime::now() + STALE_AFTER * 2;
+    let now = SystemTime::now() + UNKNOWN_ORPHAN_AFTER * 2;
     let tick = Instant::now();
     let first = parent
         .allocate(&fixture.path().join("missing-first-io"))
@@ -781,6 +830,92 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_task_temp_sweep_checks_process_record_even_without_io() {
+        use crate::bash_background::{persistence, BgTaskStatus};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, Command, Stdio};
+
+        struct Running(Child);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                drop(self.0.stdin.take());
+                let _ = self.0.wait();
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let parent = Parent::open(&root.path().join("scratch")).unwrap();
+        let paths =
+            persistence::create_task_layout(root.path(), "session", "bash-0000000000000001")
+                .unwrap()
+                .paths;
+        let scratch = parent.allocate(&paths.io_dir).unwrap();
+        let mut metadata = persistence::PersistedTask::starting(
+            paths.task_id.clone(),
+            "session".into(),
+            "read hold".into(),
+            root.path().into(),
+            None,
+            None,
+            false,
+            false,
+        );
+        let child = Running(
+            Command::new("/bin/sh")
+                .args(["-c", "read hold"])
+                .stdin(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        metadata.sandbox_temp_dir = Some(scratch.clone());
+        metadata.mark_running(child.0.id(), child.0.id() as i32);
+        persistence::write_task(&paths.json, &metadata).unwrap();
+        fs::remove_dir(&paths.io_dir).unwrap();
+        let later = SystemTime::now() + UNKNOWN_ORPHAN_AFTER + Duration::from_secs(1);
+        sweep_stale(&parent, &mut None, later).unwrap();
+        assert!(scratch.is_dir(), "a live process lost its scratch");
+
+        drop(child);
+        metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+        persistence::write_task(&paths.json, &metadata).unwrap();
+        sweep_stale(&parent, &mut None, later).unwrap();
+        assert!(!scratch.exists(), "a stopped process kept stale scratch");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_task_temp_sweep_keeps_populated_scope_without_bundle() {
+        use crate::bash_background::task_scope::{scope_unit, with_local_recovery_mount_for_test};
+
+        let root = tempfile::tempdir().unwrap();
+        let parent = Parent::open(&root.path().join("scratch")).unwrap();
+        let id = "bash-0000000000000001";
+        let scratch = parent.allocate(&root.path().join(id).join("io")).unwrap();
+        let manager = root
+            .path()
+            .join(format!("user@{}.service", unsafe { libc::geteuid() }));
+        let cgroup = manager.join("aft.slice").join(scope_unit(id).unwrap());
+        fs::create_dir_all(&cgroup).unwrap();
+        let events = cgroup.join("cgroup.events");
+        let now = SystemTime::now();
+        with_local_recovery_mount_for_test(
+            manager.join("daemon.scope"),
+            root.path().into(),
+            || {
+                fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+                sweep_stale(&parent, &mut None, now + UNKNOWN_ORPHAN_AFTER * 2).unwrap();
+                assert!(scratch.is_dir());
+                fs::remove_file(events).unwrap();
+                sweep_stale(&parent, &mut None, now + STALE_AFTER * 2).unwrap();
+                assert!(scratch.is_dir(), "no readable scope is not proof of death");
+                sweep_stale(&parent, &mut None, now + UNKNOWN_ORPHAN_AFTER * 2).unwrap();
+                assert!(!scratch.exists());
+            },
+        );
+    }
+
+    #[test]
     fn sandbox_task_temp_sweep_reclaims_terminal_records_from_older_cards() {
         use crate::bash_background::{persistence, BgTaskStatus};
         let root = tempfile::tempdir().unwrap();
@@ -869,7 +1004,16 @@ mod tests {
         );
         assert!(orphan.exists());
         cursor = None;
-        let future = fresh + STALE_AFTER + Duration::from_secs(1);
+        let uncertain = fresh + STALE_AFTER + Duration::from_secs(1);
+        loop {
+            assert!(sweep_stale(&parent, &mut cursor, uncertain).unwrap() <= SWEEP_BUDGET);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(orphan.is_dir());
+        assert!(torn.is_dir());
+        let future = fresh + UNKNOWN_ORPHAN_AFTER + Duration::from_secs(1);
         assert_eq!(
             sweep_stale(&parent, &mut cursor, future).unwrap(),
             SWEEP_BUDGET

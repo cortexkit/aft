@@ -368,9 +368,15 @@ async fn encrypted_file_cards_name_the_file_and_every_signature_needs_new_input(
     let cards = f.cards.requests.lock().unwrap();
     assert_eq!(cards.len(), 2);
     // The card is checked as serialized JSON, where a Windows path's
-    // backslashes are escaped; escape the expected line the same way.
-    let passphrase_line =
-        serde_json::to_string(&format!("Passphrase for key {}", path.display())).unwrap();
+    // backslashes are escaped; escape the expected line the same way. The card
+    // also writes a Windows path with backslashes only, and the test's folder
+    // can come with slashes.
+    let shown = if cfg!(windows) {
+        path.display().to_string().replace('/', "\\")
+    } else {
+        path.display().to_string()
+    };
+    let passphrase_line = serde_json::to_string(&format!("Passphrase for key {shown}")).unwrap();
     let passphrase_line = passphrase_line.trim_matches('"');
     for card in cards.iter() {
         let text = card.to_string();

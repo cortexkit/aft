@@ -1,4 +1,5 @@
 use crate::startup_retry::{self, Attempt, Output};
+use crate::task_child_failure;
 use mxc_sdk::v1::{self, dev, MxcProcess, SpawnStdio, WaitResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -25,6 +26,7 @@ struct Launch {
     cancel: PathBuf,
     exit: PathBuf,
     failure: PathBuf,
+    task_child_report: Option<PathBuf>,
 }
 
 pub(super) fn main() -> i32 {
@@ -84,6 +86,19 @@ impl Launch {
             return Err(io::Error::other("invalid MXC Bash start marker").into());
         }
         let _memory = self.memory_mib.map(memory::join).transpose()?;
+        // Keep the file opened before the container starts; the command may
+        // replace the path, so do not reopen it.
+        let report = self
+            .task_child_report
+            .as_ref()
+            .map(|path| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)?;
+                std::fs::File::open(path)
+            })
+            .transpose()?;
         let request = serde_json::to_string(&self.request)?;
         let code = startup_retry::once(
             self.bash_start_marker.is_some(),
@@ -95,6 +110,10 @@ impl Launch {
                 )
             },
         )?;
+        if let Some(record) = task_child_failure::reported_failure(code, report) {
+            let marker = [b"sandbox_unavailable".as_slice(), &record].concat();
+            std::fs::write(&self.failure, marker)?;
+        }
         std::fs::write(&self.exit, code.to_string())?;
         Ok(code)
     }
