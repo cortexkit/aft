@@ -36,6 +36,7 @@ mod tests {
             "live_process_count.rs",
             "mod.rs",
             "persisted_exit_recovery.rs",
+            "pipe_tail.rs",
             "promotion.rs",
             "pty_capture.rs",
             "recovered_output.rs",

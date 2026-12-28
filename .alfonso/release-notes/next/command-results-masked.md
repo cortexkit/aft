@@ -1,0 +1,1 @@
+- Known kinds of keys, tokens and passwords are masked in every command result that an agent gets, no longer only in previews of finished background commands. Saved output files stay unchanged.

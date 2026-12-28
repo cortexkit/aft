@@ -3,5 +3,5 @@
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": ["harness-goldens"],
-  "note": "Masked command output, the raw preview of running commands and the version 0.77.3 do not change search requests or ranked results."
+  "note": "Masked command results do not change search requests or ranked results."
 }
