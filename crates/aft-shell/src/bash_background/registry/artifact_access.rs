@@ -290,8 +290,8 @@ impl BgTaskRegistry {
             .0
     }
 
-    /// Keep the reply renderer unchanged. The optional display projection shares
-    /// its reads, but uses only authorized, successfully masked text, not notices.
+    /// The display record uses the same masked capture text as the reply,
+    /// without notices and only when the caller can record that task's text.
     pub fn masked_status_page_with_display(
         &self,
         task_id: &str,
