@@ -16,8 +16,8 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, sep } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { linkCachedExecutable } from "../../../aft-bridge/src/__tests__/test-utils/cached-executable.js";
 
@@ -55,6 +55,12 @@ const originalLog = console.log;
 const originalError = console.error;
 const lockedDirs: string[] = [];
 let sandbox = "";
+
+// Some runners put their temporary directory under the user's home.
+function shown(path: string): string {
+  const home = homedir();
+  return path.startsWith(home + sep) ? `~${path.slice(home.length)}` : path;
+}
 
 beforeEach(() => {
   sandbox = mkdtempSync(join(tmpdir(), "aft-cli-drill-"));
@@ -246,8 +252,8 @@ describe("B1: a config file the user cannot write", () => {
     const text = output.join("");
     expect(thrown).toBeNull();
     expect(code).toBe(1);
-    expect(text).toContain(`Cannot write ${join(root, "opencode.json")}: permission denied.`);
-    expect(text).toContain(`Fix: chmod u+w ${root}`);
+    expect(text).toContain(`Cannot write ${shown(join(root, "opencode.json"))}: permission denied.`);
+    expect(text).toContain(`Fix: chmod u+w ${shown(root)}`);
     expect(text).not.toContain("    at ");
     // The feature choices do not need opencode.json, so they are still made.
     expect(seen).toEqual(["wizard"]);
@@ -307,9 +313,8 @@ describe("B2: setup on a machine with no binary", () => {
     );
     expect(answers.selections.aft_outline).toBe(true);
     // The save line names the file the binary reported writing.
-    expect(text).toContain(
-      `Saved feature choices to ${join(process.env.XDG_CONFIG_HOME as string, "cortexkit", "aft.jsonc")}.`,
-    );
+    const settings = join(process.env.XDG_CONFIG_HOME as string, "cortexkit", "aft.jsonc");
+    expect(text).toContain(`Saved feature choices to ${shown(settings)}.`);
     // The restart note comes after the choices are saved, not before.
     expect(text.indexOf("Next steps")).toBeGreaterThan(text.indexOf("Saved feature choices"));
   });
@@ -466,7 +471,7 @@ describe("B3: doctor --fix names the real download failure", () => {
     stubFetch(() => new Response("unreachable", { status: 500 }));
     const line = downloadFailureLine(await doctorFixOutput());
     expect(line).toContain("permission denied");
-    expect(line).toContain(`Fix: chmod u+w ${process.env.AFT_CACHE_DIR}`);
+    expect(line).toContain(`Fix: chmod u+w ${shown(process.env.AFT_CACHE_DIR as string)}`);
     expect(line).not.toContain("no matching release asset");
   });
 
