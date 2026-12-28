@@ -214,7 +214,7 @@ pub(crate) fn prepare_local(
 /// The refusal for a failed `step`. The person reads only that the call's
 /// sign-ins could not be prepared, so the log has to say why.
 fn unavailable(step: &str, error: &str) -> String {
-    tracing::warn!(step = %step, error = %error, "a command's sign-ins could not be prepared");
+    tracing::warn!(code = %step, error = %error, "a command's sign-ins could not be prepared");
     PROXY_UNAVAILABLE.to_owned()
 }
 
