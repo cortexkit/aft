@@ -19,7 +19,7 @@ pub(super) async fn hold_bash_task(
         json!({"description":"Wait across a runner restart", "command":held_command(&pid_path, &release), "wait":true,"timeout":60000}),
     ).await;
     let pid = read_pid(&pid_path).await;
-    yield_reason_until_accepted(stream, inbox, 1, 200, &key, "runner_restart").await;
+    yield_restart_until_accepted(stream, inbox, 1, 200, &key).await;
     let held = answer(
         &inbox
             .reply(stream, 1, 100, Duration::from_secs(5), "restart hold")
@@ -97,7 +97,8 @@ fn held_release_entry_is_the_live_person_handoff_reply() {
         call(stream, 1, 50, "bash", &live_key,
             json!({"description":"Wait across a runner restart", "command":held_command(&root.join("live-handoff.pid"), &live_release), "wait":true, "timeout":60000}),
         ).await;
-        yield_until_accepted(stream, &mut inbox, 1, 60, &live_key).await;
+        let handoff = serde_json::to_vec(&yield_body(&live_key, PERSON_MESSAGE)).unwrap();
+        request_handoff(stream, &mut inbox, 1, 60, &handoff).await;
         let live = body(
             &inbox
                 .reply(stream, 1, 50, Duration::from_secs(5), "live handoff")
