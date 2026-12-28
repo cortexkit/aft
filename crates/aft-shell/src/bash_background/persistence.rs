@@ -480,6 +480,9 @@ pub struct PersistedTask {
     pub saved_key_write_refused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_exec_refusal: Option<super::sandbox_refusal::MacosExecRefusal>,
+    /// Settings files changed while the service was known to protect them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settings_protection_notice: bool,
     /// AFT's lines about saved keys that the command's requests named and didn't
     /// get. The proxy that counted them stops with the command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -880,6 +883,7 @@ impl PersistedTask {
             sandbox_confines_saved_keys: false,
             saved_key_write_refused: false,
             macos_exec_refusal: None,
+            settings_protection_notice: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
             sandbox_temp_dir: None,
@@ -1109,6 +1113,7 @@ impl From<BashTaskRow> for PersistedTask {
             sandbox_confines_saved_keys: false,
             saved_key_write_refused: false,
             macos_exec_refusal: None,
+            settings_protection_notice: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
             sandbox_temp_dir: None,

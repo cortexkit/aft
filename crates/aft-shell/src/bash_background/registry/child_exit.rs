@@ -280,7 +280,7 @@ impl BgTaskRegistry {
         if let Ok(metadata) = updated {
             state.pending_terminal_override = None;
             state.metadata = metadata;
-            task.mark_terminal_now();
+            task.mark_terminal_now(&mut state.metadata);
             return true;
         }
         false
@@ -530,7 +530,7 @@ impl BgTaskRegistry {
                     observed
                 }
             };
-            task.mark_terminal_now();
+            task.mark_terminal_now(&mut state.metadata);
             // A reader waiting out an in-flight kill can answer now.
             task.kill_settled.notify_all();
             match &mut state.runtime {

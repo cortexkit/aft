@@ -1478,6 +1478,16 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
             push_line(&mut output, &task_line);
             (output, None)
         };
+    if snapshot.settings_protection_notice {
+        let trailer = foreground_envelope
+            .as_ref()
+            .map(crate::list_surfaces::bash::envelope_trailer);
+        crate::local_secret::refusal::append_ending_line(
+            &mut output,
+            aft_base::settings_notes::PROTECTION_NOTICE,
+            trailer.as_deref(),
+        );
+    }
     if let Some(report) = &snapshot.changed_files {
         push_line(&mut output, &report.text);
     }
@@ -2003,6 +2013,7 @@ mod tests {
             missed_login: None,
             saved_key_write_refused: false,
             macos_exec_refusal: None,
+            settings_protection_notice: false,
             changed_files: None,
             exit_marker_unavailable: None,
             info: BgTaskInfo {

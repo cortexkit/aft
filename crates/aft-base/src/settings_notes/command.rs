@@ -119,14 +119,14 @@ impl CommandWatch {
         *lock(&self.before) = self.look();
     }
 
-    /// The command has ended: report each settings file that differs. Only the
-    /// first call does something.
-    pub fn ended(&self) {
+    /// Report each settings file that differs and return whether the result
+    /// should mention protection. Only the first call does anything.
+    pub fn ended(&self) -> bool {
         let Some(mut before) = lock(&self.before).take() else {
-            return;
+            return false;
         };
         let Some(after) = self.look() else {
-            return;
+            return false;
         };
         let mut differing = Vec::new();
         for (path, now) in after {
@@ -147,12 +147,17 @@ impl CommandWatch {
                 after: None,
             })
         });
+        let mut protection_on = None;
         for change in differing.into_iter().chain(gone) {
             if change.before != change.after {
+                if change.path.to_str().is_some() {
+                    protection_on.get_or_insert_with(|| self.reporter.protection_on());
+                }
                 self.reporter
                     .report(change.note(By::Command, self.description.clone()));
             }
         }
+        protection_on.unwrap_or(false)
     }
 }
 

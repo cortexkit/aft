@@ -132,6 +132,7 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         missed_login: metadata.missed_login.clone(),
         saved_key_write_refused: metadata.saved_key_write_refused,
         macos_exec_refusal: metadata.macos_exec_refusal,
+        settings_protection_notice: metadata.settings_protection_notice,
         changed_files: None,
         info: BgTaskInfo {
             task_id: metadata.task_id,

@@ -5,6 +5,7 @@ use subc_protocol::scope::ScopeStamp;
 /// The service's side of one connection.
 struct Service {
     ctx: Arc<AppContext>,
+    control: Arc<readiness::DaemonControl>,
     written: mpsc::Receiver<WriterFrame>,
     replies: readiness::PendingControlReplies,
     notes: Option<EditNotes>,
@@ -32,6 +33,7 @@ impl Service {
         )));
         Self {
             notes: Some(EditNotes::start(&ctx.app(), &control)),
+            control,
             identity: route_identity(&root, "settings-notes"),
             ctx,
             written,
@@ -75,6 +77,145 @@ impl Service {
         let frame = Frame::build(FrameType::Response, control_flags(), 0, 0, corr, body).unwrap();
         assert!(self.replies.resolve(frame));
     }
+}
+
+const PROTECTION_LINE: &str = "Settings protection is on. If this change needs approval, it takes effect only after the person approves it. The card usually appears within about half a minute.";
+
+impl Service {
+    async fn watch_protection(&mut self) -> (super::super::approval::ApprovalWatch, u64) {
+        let watch = super::super::approval::ApprovalWatch::start(
+            (true, true),
+            &self.ctx.app(),
+            &self.control,
+        );
+        let (corr, body) = self.request().await;
+        assert_eq!(body, json!({"op": "config.watch", "modules": ["aft"]}));
+        (watch, corr)
+    }
+
+    async fn announce_protection(&self, corr: u64, on: bool) {
+        let body = json!({"op": "config.watch", "event": "resync", "modules": [], "stamped": on});
+        let frame = Frame::build(
+            FrameType::StreamData,
+            control_flags(),
+            0,
+            0,
+            corr,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        assert!(self.replies.resolve(frame));
+        let approval = self.ctx.app().settings_approval().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while approval.announced_on() != on {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn write_result(&self, path: &Path, versions: &[&[u8]]) -> String {
+        let root = self._dir.path();
+        let _recording = record(&self.ctx, &self.identity, BindTrust::FirstParty);
+        let args = json!({"path": path, "content": "{}"});
+        let format = crate::subc_format::FormatContext::from_tool_call("write", &args, root);
+        let ctx = crate::run_tool_call::ToolCallContext {
+            project_root: root.to_path_buf(),
+            request_id: "settings-result".into(),
+            standard_edit_grammar: true,
+            ..Default::default()
+        };
+        let crate::run_tool_call::ToolCallOutcome::Unary(result) =
+            crate::run_tool_call::run_tool_call(
+                "write",
+                args,
+                &format,
+                &ctx,
+                &self.ctx,
+                &|request, _| {
+                    for version in versions {
+                        let watched = aft_base::settings_notes::watch(path);
+                        std::fs::write(path, version).unwrap();
+                        if let Some(watched) = watched {
+                            watched.wrote(version);
+                        }
+                    }
+                    Response::error(&request.id, "write_failed", "A later step failed.")
+                },
+                None,
+                None,
+            );
+        assert!(!result.response.success);
+        result.text
+    }
+}
+
+#[tokio::test]
+async fn settings_protection_result_only_follows_an_attributed_change_and_daemon_state() {
+    let mut service = Service::start(&[EDIT_NOTE]);
+    let (_watch, corr) = service.watch_protection().await;
+    let folder = service._dir.path().join(".cortexkit");
+    std::fs::create_dir(&folder).unwrap();
+    let settings = folder.join("aft.jsonc");
+    let ordinary = service._dir.path().join("aft.jsonc");
+
+    for (state, version, expected) in [
+        (None, b"1", 0),
+        (Some(true), b"2", 1),
+        (Some(false), b"3", 0),
+    ] {
+        if let Some(on) = state {
+            service.announce_protection(corr, on).await;
+        }
+        let text = service.write_result(&settings, &[version]);
+        assert_eq!(
+            text.lines().filter(|line| *line == PROTECTION_LINE).count(),
+            expected,
+            "{text}"
+        );
+        let (note, body) = service.request().await;
+        assert_eq!(body["op"], EDIT_NOTE);
+        assert_eq!(body["by"], "tool");
+        service.answer(note);
+    }
+
+    service.announce_protection(corr, true).await;
+    // No write, identical bytes, a rolled-back write, and an ordinary file.
+    for (path, versions) in [
+        (&settings, &[][..]),
+        (&settings, &[&b"3"[..]][..]),
+        (&settings, &[&b"4"[..], &b"3"[..]][..]),
+        (&ordinary, &[&b"4"[..]][..]),
+    ] {
+        assert!(!service
+            .write_result(path, versions)
+            .contains(PROTECTION_LINE));
+    }
+
+    {
+        use aft_base::settings_notes::{expect_command, take_command};
+        let _recording = record(&service.ctx, &service.identity, BindTrust::FirstParty);
+        expect_command(&[], &[], std::slice::from_ref(&settings), None);
+        let command = take_command().unwrap();
+        command.starts();
+        std::fs::write(&settings, "changed by a command").unwrap();
+        assert!(command.ended());
+        assert!(!command.ended(), "the observation is not reported twice");
+    }
+    let (note, body) = service.request().await;
+    assert_eq!(body["op"], EDIT_NOTE);
+    assert_eq!(body["by"], "command");
+    service.answer(note);
+
+    service.notes.take();
+    assert!(!service
+        .write_result(&settings, &[b"5"])
+        .contains(PROTECTION_LINE));
+    assert!(
+        service.written.try_recv().is_err(),
+        "no extra daemon requests"
+    );
 }
 
 fn head(agent: &str) -> Value {

@@ -725,6 +725,8 @@ pub struct BgTaskSnapshot {
     pub saved_key_write_refused: bool,
     #[serde(skip)]
     pub macos_exec_refusal: Option<super::sandbox_refusal::MacosExecRefusal>,
+    #[serde(skip)]
+    pub settings_protection_notice: bool,
     #[serde(
         rename = "_bash_changed_files",
         skip_serializing_if = "Option::is_none"

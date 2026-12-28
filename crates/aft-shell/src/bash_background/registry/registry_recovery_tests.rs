@@ -1899,7 +1899,7 @@ fn standalone_same_project_multi_session_replay_preserves_earlier_session_delive
     // Session A's background completion task completes.
     let comp_handle = registry.task_for_session(&task_comp, "session-a").unwrap();
     fs::write(&comp_handle.paths.exit, "0\n").unwrap();
-    comp_handle.mark_terminal_now();
+    comp_handle.mark_terminal_now(&mut comp_handle.lock_state().unwrap().metadata);
     comp_handle.lock_state().unwrap().metadata.mark_terminal(
         BgTaskStatus::Completed,
         Some(0),

@@ -844,7 +844,7 @@ impl BgTaskRegistry {
                     }
 
                     state.pending_terminal_override = None;
-                    task.mark_terminal_now();
+                    task.mark_terminal_now(&mut state.metadata);
                     match &mut state.runtime {
                         // Exit marker already present: the child finished on its
                         // own before this kill observed it. Reap it rather than
@@ -1254,7 +1254,7 @@ impl BgTaskRegistry {
                     }
 
                     state.pending_terminal_override = None;
-                    task.mark_terminal_now();
+                    task.mark_terminal_now(&mut state.metadata);
                     saves.record(
                         &task,
                         self.persist_task_locked(&task, &state.metadata, &mut db),

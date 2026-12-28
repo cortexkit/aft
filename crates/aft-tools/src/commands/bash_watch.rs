@@ -1529,6 +1529,16 @@ impl WatchJob {
             text.push('\n');
             text.push_str(&snapshot.output_preview);
         }
+        let protection = aft_base::settings_notes::PROTECTION_NOTICE;
+        if snapshot.settings_protection_notice
+            && !snapshot
+                .output_preview
+                .lines()
+                .any(|line| line == protection)
+        {
+            text.push('\n');
+            text.push_str(protection);
+        }
         if !deadline.is_empty() {
             text.push('\n');
             text.push_str(deadline);

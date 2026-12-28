@@ -302,6 +302,13 @@ pub fn format_response_with_context(
         }
         text.push_str(crate::edit::DIFF_OMITTED_NOTICE);
     }
+    if response.notices.settings_protection {
+        crate::local_secret::refusal::append_ending_line(
+            &mut text,
+            aft_base::settings_notes::PROTECTION_NOTICE,
+            None,
+        );
+    }
     text
 }
 

@@ -168,12 +168,21 @@ impl Caller {
     }
 
     fn find(self, app: &App) -> Option<Author> {
+        self.find_author(app, true)
+    }
+
+    fn find_author(self, app: &App, may_wait: bool) -> Option<Author> {
         let (scope, works_for) = match self {
             Self::Known(author) => return Some(author),
             Self::Worker { scope, works_for } => (scope, works_for),
         };
         let db = app.db()?;
-        let holder = access_grant_rows::holder_for_scope(&*db.lock().ok()?, &scope).ok()??;
+        let db = if may_wait {
+            db.lock().ok()?
+        } else {
+            db.try_lock().ok()?
+        };
+        let holder = access_grant_rows::holder_for_scope(&*db, &scope).ok()??;
         let access_grant_rows::GrantHolder::Worker { agent_id, .. } = holder else {
             return None;
         };
@@ -202,6 +211,16 @@ impl Reporter for CallerNotes {
         };
         let (app, caller) = (self.app.clone(), self.caller.clone());
         outlet.send(note, Box::new(move || caller.find(&*app.upgrade()?)));
+    }
+
+    fn protection_on(&self) -> bool {
+        self.app.upgrade().is_some_and(|app| {
+            app.settings_notes().is_some()
+                && app
+                    .settings_approval()
+                    .is_some_and(|approval| approval.announced_on())
+                && self.caller.clone().find_author(&app, false).is_some()
+        })
     }
 }
 
