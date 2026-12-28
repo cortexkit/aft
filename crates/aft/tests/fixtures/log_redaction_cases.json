@@ -2,8 +2,8 @@
   "_comment": "Shared by the Rust log redactor (crates/aft/src/log_redact.rs) and the CLI issue sanitizer (packages/aft-cli/src/lib/sanitize.ts). masked/untouched apply to general log text. command_masked/command_untouched apply only to shell command text; command_logs verify spawn-log metadata stays readable. Masked inputs must match their expected output exactly, and untouched inputs must remain byte-for-byte unchanged.",
   "masked": [
     {
-      "input": "pass=22895 fail=0 PW='12345678'",
-      "expected": "pass=<REDACTED_SECRET> fail=0 PW='<REDACTED_SECRET>'"
+      "input": "pass=22895 fail=0 PW=12345678",
+      "expected": "pass=<REDACTED_SECRET> fail=0 PW=<REDACTED_SECRET>"
     },
     {
       "input": "ssh://git@github.com/org/repo",

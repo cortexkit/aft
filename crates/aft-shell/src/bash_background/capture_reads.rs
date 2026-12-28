@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary};
 
 use crate::bash_background::buffer::{BgBuffer, StreamKind, DISK_LIMIT_BYTES};
-use crate::bash_background::persistence::BgMode;
+use crate::bash_background::persistence::{BgMode, ValidatedArtifact};
 use crate::log_redact::SecretValues;
 
 /// Bytes read past the display detail's limit to finish the line that crosses it.
@@ -346,23 +346,33 @@ fn scan_display_middle(
 
 /// A task's pipe capture as the completion preview masks it: stdout, a newline
 /// when both streams have output, then stderr, as `combine_streams` joins them.
-struct Combined<'a> {
-    buffer: &'a BgBuffer,
+pub(super) struct Combined {
+    stdout_file: ValidatedArtifact,
+    stderr_file: ValidatedArtifact,
     stdout: u64,
     stderr: u64,
+    pub(super) removed: [u64; 2],
 }
 
-impl<'a> Combined<'a> {
-    /// `None` when a stream is unreadable or over the disk cap, the cases where
-    /// the whole-capture read returned nothing.
-    fn open(buffer: &'a BgBuffer) -> Option<Self> {
-        let stdout = buffer.stream_len_checked(StreamKind::Stdout).ok()?;
-        let stderr = buffer.stream_len_checked(StreamKind::Stderr).ok()?;
-        (stdout <= DISK_LIMIT_BYTES && stderr <= DISK_LIMIT_BYTES).then_some(Self {
-            buffer,
+impl Combined {
+    /// Pin the sampled files once for the scan. Reading through their handles
+    /// avoids revalidating the task bundle on every window.
+    pub(super) fn open(buffer: &BgBuffer) -> Option<Self> {
+        let (stdout_file, stdout, stdout_removed) =
+            buffer.sample_for_display(StreamKind::Stdout).ok()?;
+        let (stderr_file, stderr, stderr_removed) =
+            buffer.sample_for_display(StreamKind::Stderr).ok()?;
+        Some(Self {
+            stdout_file,
+            stderr_file,
             stdout,
             stderr,
+            removed: [stdout_removed, stderr_removed],
         })
+    }
+
+    fn within_disk_cap(&self) -> bool {
+        self.stdout <= DISK_LIMIT_BYTES && self.stderr <= DISK_LIMIT_BYTES
     }
 
     fn separator(&self) -> u64 {
@@ -373,17 +383,14 @@ impl<'a> Combined<'a> {
         self.stdout + self.separator() + self.stderr
     }
 
-    fn read(&self, start: u64, len: u64) -> Option<Vec<u8>> {
+    fn read(&mut self, start: u64, len: u64) -> Option<Vec<u8>> {
         let end = start.saturating_add(len).min(self.len());
-        let mut bytes = Vec::new();
-        if start < self.stdout {
+        let mut bytes = if start < self.stdout {
             let to = end.min(self.stdout);
-            bytes.extend(
-                self.buffer
-                    .read_stream_bytes(StreamKind::Stdout, start, to - start)
-                    .ok()?,
-            );
-        }
+            self.stdout_file.read_range(start, to - start).ok()?
+        } else {
+            Vec::new()
+        };
         if self.separator() == 1 && start <= self.stdout && self.stdout < end {
             bytes.push(b'\n');
         }
@@ -391,8 +398,8 @@ impl<'a> Combined<'a> {
         if end > stderr_start {
             let from = start.max(stderr_start);
             bytes.extend(
-                self.buffer
-                    .read_stream_bytes(StreamKind::Stderr, from - stderr_start, end - from)
+                self.stderr_file
+                    .read_range(from - stderr_start, end - from)
                     .ok()?,
             );
         }
@@ -440,7 +447,19 @@ pub(crate) fn capture_needs_full_mask(
     plain_blob: bool,
     ticket: Option<&str>,
 ) -> Option<bool> {
-    let capture = Combined::open(buffer)?;
+    let mut capture = Combined::open(buffer)?;
+    sampled_capture_needs_full_mask(&mut capture, secrets, plain_blob, ticket)
+}
+
+pub(super) fn sampled_capture_needs_full_mask(
+    capture: &mut Combined,
+    secrets: &SecretValues,
+    plain_blob: bool,
+    ticket: Option<&str>,
+) -> Option<bool> {
+    if !capture.within_disk_cap() {
+        return None;
+    }
     if secrets.has_multiline_value() {
         return Some(true);
     }
@@ -449,7 +468,11 @@ pub(crate) fn capture_needs_full_mask(
     while offset < capture.len() {
         let block = capture.read(offset, scan_chunk_bytes())?;
         offset += block.len() as u64;
-        pending.extend_from_slice(&block);
+        if pending.is_empty() {
+            pending = block;
+        } else {
+            pending.extend_from_slice(&block);
+        }
         let end = if offset >= capture.len() {
             pending.len()
         } else {
@@ -460,10 +483,10 @@ pub(crate) fn capture_needs_full_mask(
             }
         };
         let bytes = &pending[..end];
-        if window_needs_mask(&window_text(bytes, plain_blob), secrets, ticket)
+        if window_needs_mask(&String::from_utf8_lossy(bytes), secrets, ticket)
             || (!plain_blob
                 && bytes.contains(&b'\r')
-                && window_needs_mask(&String::from_utf8_lossy(bytes), secrets, ticket))
+                && window_needs_mask(&window_text(bytes, false), secrets, ticket))
         {
             return Some(true);
         }
@@ -492,7 +515,10 @@ pub(crate) fn read_raw_edges(
     // A char is at most four bytes, so a slice cut at `width` on a char
     // boundary from text this long always leaves text beyond the cut.
     let enough = width + 4;
-    let capture = Combined::open(buffer)?;
+    let mut capture = Combined::open(buffer)?;
+    if !capture.within_disk_cap() {
+        return None;
+    }
     let chunk = scan_chunk_bytes();
     let mut head = String::new();
     let mut offset = 0;
@@ -556,7 +582,7 @@ fn read_display_tail(
     mut cursor: u64,
     width: usize,
     plain_blob: bool,
-    read: impl Fn(u64, u64) -> Option<Vec<u8>>,
+    mut read: impl FnMut(u64, u64) -> Option<Vec<u8>>,
 ) -> Option<(String, bool)> {
     let chunk = scan_chunk_bytes();
     let mut tail = String::new();

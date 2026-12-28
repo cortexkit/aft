@@ -1,5 +1,6 @@
 use super::super::test_support::insert_terminal_piped_task;
 use super::*;
+use crate::bash_background::persistence::create_task_layout;
 use crate::log_redact::SECRET_PLACEHOLDER;
 use std::sync::atomic::AtomicUsize;
 
@@ -65,14 +66,32 @@ fn agent_output_drops_a_capture_fragment_but_keeps_later_lines() {
     let registry = BgTaskRegistry::default();
     let root = tempfile::tempdir().unwrap();
     let input = format!("before {KEY}\n{KEY}\nready\n");
-    let (id, task) = insert_terminal_piped_task(&registry, &root, "cmd", &input, "", false);
+    let id = random_slug();
+    let layout = create_task_layout(root.path(), SESSION, &id).unwrap();
+    let mut metadata = PersistedTask::starting(
+        id.clone(),
+        SESSION.into(),
+        "cmd".into(),
+        root.path().into(),
+        Some(root.path().into()),
+        None,
+        false,
+        false,
+    );
+    metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+    write_task_at(&layout, &metadata).unwrap();
+    fs::write(&layout.paths.stdout, &input).unwrap();
+    fs::write(&layout.paths.stderr, "").unwrap();
     let retained = KEY.len() * 2 + "\n\nready\n".len() - 13;
     super::super::super::persistence::replace_artifact_with_tail(
-        &task.paths,
+        &layout.paths,
         TaskArtifact::Stdout,
         retained as u64,
     )
     .unwrap();
+    registry
+        .insert_rehydrated_task(metadata, layout.paths.clone(), true)
+        .unwrap();
     let snapshot = registry.status(&id, SESSION, None, None, 8192).unwrap();
     assert!(snapshot.output_truncated);
     assert!(snapshot.output_preview.contains("ready"));
@@ -82,7 +101,7 @@ fn agent_output_drops_a_capture_fragment_but_keeps_later_lines() {
         snapshot.output_preview.contains("not shown")
             || snapshot.output_preview.contains("truncated")
     );
-    assert!(fs::read_to_string(&task.paths.stdout)
+    assert!(fs::read_to_string(&layout.paths.stdout)
         .unwrap()
         .contains(KEY));
 }

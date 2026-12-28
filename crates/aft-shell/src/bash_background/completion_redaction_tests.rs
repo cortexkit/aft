@@ -347,10 +347,11 @@ fn cargo_notice_with_unmapped_ending(ending: &str) -> String {
     let recovery = cache.recovery.as_ref().unwrap();
     assert!(recovery.byte_truncated);
     assert_eq!(recovery.disk_truncated_prefix_bytes, 0);
-    assert!(registry
-        .terminal_preview_for_reply(&metadata, &cache, Some(&task.paths))
-        .0
-        .starts_with(completion_preview::TRUNCATED_PREVIEW_WITHHELD));
+    let (reply, _) = registry.terminal_preview_for_reply(&metadata, &cache, Some(&task.paths));
+    assert!(reply.contains(RAW_ENDING_VERDICT), "{reply}");
+    assert!(reply.contains(RAW_ENDING_STDERR), "{reply}");
+    assert!(!reply.contains(RAW_ENDING_TICKET), "{reply}");
+    assert!(!reply.contains(completion_preview::TRUNCATED_PREVIEW_WITHHELD));
 
     let (notice, truncated, _) =
         registry.completion_preview_for_notice(&metadata, &cache, Some(&task.paths));

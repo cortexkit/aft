@@ -1036,7 +1036,11 @@ impl BgTaskRegistry {
             return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
         };
         let buffer = BgBuffer::registered(paths, BgMode::Pipes);
-        let prefixes = super::agent_output::capture_prefixes(&buffer);
+        let mut capture = capture_reads::Combined::open(&buffer);
+        let prefixes = capture.as_ref().map_or_else(
+            || super::agent_output::capture_prefixes(&buffer),
+            |capture| capture.removed,
+        );
         let capture_lost_prefix = prefixes != [0, 0]
             || cache
                 .recovery
@@ -1075,7 +1079,9 @@ impl BgTaskRegistry {
         let needs_mask = if capture_lost_prefix {
             Some(true)
         } else {
-            capture_reads::capture_needs_full_mask(&buffer, secrets, plain_blob, ticket)
+            capture.as_mut().and_then(|capture| {
+                capture_reads::sampled_capture_needs_full_mask(capture, secrets, plain_blob, ticket)
+            })
         };
         let mut full = match needs_mask {
             None => return partial_preview(),
