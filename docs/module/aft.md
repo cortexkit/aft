@@ -374,6 +374,7 @@ The Settings page in the Alfonso apps shows these settings in the same order:
 
 - **File access:** `/file_access`
 - **Command sandbox:** `/sandbox`
+- **Sign-ins:** `/secrets`
 - **Shell commands:** `/bash`
 - **Edits:** `/edit_mode`, `/format_on_edit`, `/formatter`, `/formatter_timeout_secs`, `/validate_on_edit`, `/checker`, `/type_checker_timeout_secs`
 - **Undo backups:** `/backup`
@@ -497,6 +498,23 @@ A CortexKit safety level sets these AFT settings:
 - **Default:** `person`
 - **Set in:** user or project settings; a project can only choose a stricter value
 - **Applies:** at once
+
+### `/secrets`
+
+**Sign-ins.** Choose how a Fonso's commands use your sign-ins.
+
+### `/secrets/local`
+
+**Sign-in cards.** Cards for sudo, SSH and Git sign-ins.
+
+### `/secrets/local/enabled`
+
+**Ask before a Fonso's command uses your sign-ins.** When a command needs your password for sudo, your SSH key or your Git login, a card asks you. The command uses it, and the Fonso never sees it. On Windows there is no card for sudo. If the sandbox is off, a command can also use your SSH keys without a card.
+
+- **Values:** `true` or `false`
+- **Default:** `false`
+- **Set in:** your user settings only
+- **Applies:** after AFT restarts
 
 ### `/bash`
 
@@ -1655,18 +1673,6 @@ An old setting. Use the "Verify it's you" switch in the settings of Approvals in
 - **Set in:** your user settings only
 - **Applies:** when the coding app next starts
 - **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
-
-### `/secrets`
-
-Settings for a feature that isn't ready for use.
-
-### `/secrets/local`
-
-Settings for a feature that isn't ready for use.
-
-### `/secrets/local/enabled`
-
-For a feature that isn't ready for use. Leave it out.
 
 ### `/restrict_to_project_root`
 

@@ -48,10 +48,6 @@ const STACK_HIDDEN_SETTINGS: &[&str] = &[
     "bash.watch_sync_max_ms",
 ];
 
-// Keep local secret delivery configurable in files but off the Settings page
-// until its platform and card flows are verified.
-const UNRELEASED_SETTINGS: &[&str] = &["secrets", "secrets.local", "secrets.local.enabled"];
-
 // Approvals decides which cards need a check. AFT ignores this value, but it
 // declares the key: earlier versions wrote it to people's settings files, and
 // the daemon refuses the whole file over one key that the schema doesn't have.
@@ -62,7 +58,6 @@ fn hide_page_settings(fields: &mut Value) {
     for path in PLUGIN_ONLY_KEYS
         .iter()
         .chain(STACK_HIDDEN_SETTINGS)
-        .chain(UNRELEASED_SETTINGS)
         .chain(SETTINGS_OF_APPROVALS)
     {
         let pointer = format!("/{}", path.replace('.', "/properties/"));
