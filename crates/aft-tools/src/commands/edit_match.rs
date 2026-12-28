@@ -14,8 +14,8 @@ use super::content_target::{language_link, validate_content_path};
 use crate::access_policy::AccessOperation;
 use crate::backup::CapturedRegularFile;
 use crate::commands::multi_file::{
-    broke_syntax, discard_undo_steps_except, report_skipped_files, SkipReason, SkippedFile,
-    UnwrittenSteps,
+    broke_syntax, delete_rollback_checkpoint, discard_undo_steps_except, history_is_off,
+    report_skipped_files, save_rollback_checkpoint, SkipReason, SkippedFile, UnwrittenSteps,
 };
 use crate::commands::rollback_outcome::RollbackOutcome;
 use crate::context::AppContext;
@@ -888,14 +888,14 @@ fn roll_back_glob_edit(
     ctx: &AppContext,
     session: &str,
     op_id: &str,
-    checkpoint: &str,
+    checkpoint: Option<&str>,
     files: &[&Path],
     replaced: ReplacedFiles<'_>,
 ) -> Vec<(PathBuf, String)> {
     let left = replaced.restore(|_, _| {});
     discard_undo_steps_except(ctx, session, op_id, files.iter().copied(), &left);
     if left.is_empty() {
-        delete_glob_checkpoint(ctx, session, checkpoint);
+        delete_rollback_checkpoint(ctx, session, checkpoint);
     }
     left
 }
@@ -911,7 +911,7 @@ fn summarize_files(files: &[String]) -> String {
 
 /// What a rollback left behind, and where the old text is: the end of the error
 /// message, empty when every file is back.
-fn not_rolled_back_note(left: &[(PathBuf, String)], checkpoint: &str) -> String {
+fn not_rolled_back_note(left: &[(PathBuf, String)], checkpoint: Option<&str>) -> String {
     if left.is_empty() {
         return String::new();
     }
@@ -937,8 +937,10 @@ fn not_rolled_back_note(left: &[(PathBuf, String)], checkpoint: &str) -> String 
         note.push_str(". Rollback failed: ");
         note.push_str(&summarize_files(&failed));
     }
-    note.push_str("; recovery checkpoint: ");
-    note.push_str(checkpoint);
+    if let Some(checkpoint) = checkpoint {
+        note.push_str("; recovery checkpoint: ");
+        note.push_str(checkpoint);
+    }
     note
 }
 
@@ -1031,6 +1033,7 @@ fn handle_glob_edit_match_inner(
     let mut pending_locations = std::collections::HashSet::new();
     let needles = line_ending_variants(match_str);
 
+    let history_off = history_is_off(ctx);
     let judged = crate::context::confinement::judged_call();
     for path in &paths {
         // Floors protect content reads too. Root and write authorization belong
@@ -1047,10 +1050,14 @@ fn handle_glob_edit_match_inner(
             judged.record_candidate(path, location.clone());
         }
         let mut version = edit::mutation::Version::existing(path, std::sync::Arc::from([]));
-        let read = match CapturedRegularFile::read(path) {
-            Ok(Some(capture)) => Ok((capture.bytes().to_vec(), Some(capture))),
-            Ok(None) => call_places::read(path).map(|bytes| (bytes, None)),
-            Err(error) => Err(error),
+        let read = if history_off {
+            CapturedRegularFile::read_without_capture(path).map(|bytes| (bytes, None))
+        } else {
+            match CapturedRegularFile::read(path) {
+                Ok(Some(capture)) => Ok((capture.bytes().to_vec(), Some(capture))),
+                Ok(None) => call_places::read(path).map(|bytes| (bytes, None)),
+                Err(error) => Err(error),
+            }
         };
         let (bytes, capture) = match read {
             Ok(read) => read,
@@ -1210,27 +1217,17 @@ fn handle_glob_edit_match_inner(
                 .map(|capture| (edit.path.clone(), capture))
         })
         .collect::<HashMap<_, _>>();
-    let checkpoint_name = {
-        let name = unique_glob_checkpoint_name(&req.id);
-        let files = pending
-            .iter()
-            .map(|edit| edit.path.clone())
-            .collect::<Vec<_>>();
-        let checkpoint_result = {
-            let backup = ctx.backup().lock();
-            ctx.checkpoint().lock().create_from_captures(
-                req.session(),
-                &name,
-                files,
-                &backup,
-                &mut captures,
-            )
-        };
-        if let Err(e) = checkpoint_result {
-            return Response::error(&req.id, e.code(), e.to_string());
-        }
-        name
+    let checkpoint_name = match save_rollback_checkpoint(
+        ctx,
+        req.session(),
+        unique_glob_checkpoint_name(&req.id),
+        pending.iter().map(|edit| edit.path.clone()).collect(),
+        &mut captures,
+    ) {
+        Ok(name) => name,
+        Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
     };
+    let checkpoint_name = checkpoint_name.as_deref();
 
     let undo_steps = UnwrittenSteps::new(ctx, req.session(), op_id);
     for edit in &pending {
@@ -1251,7 +1248,7 @@ fn handle_glob_edit_match_inner(
                 }
             });
         if let Err(e) = backup_result {
-            delete_glob_checkpoint(ctx, req.session(), &checkpoint_name);
+            delete_rollback_checkpoint(ctx, req.session(), checkpoint_name);
             return Response::error(&req.id, e.code(), e.to_string());
         }
     }
@@ -1275,18 +1272,18 @@ fn handle_glob_edit_match_inner(
                 ctx,
                 req.session(),
                 op_id,
-                &checkpoint_name,
+                checkpoint_name,
                 &lock_paths,
                 replaced,
             );
             let outcome = RollbackOutcome::from_left(&left);
             let message = format!("failed to write {}: {error}", edit.file_str);
             let mut data = serde_json::json!({});
-            outcome.append_to(&mut data, &checkpoint_name);
+            outcome.append_to(&mut data, checkpoint_name);
             return Response::error_with_data(
                 &req.id,
                 error.code("write_error"),
-                outcome.failure_message(&message, &checkpoint_name),
+                outcome.failure_message(&message, checkpoint_name),
                 data,
             );
         }
@@ -1298,8 +1295,8 @@ fn handle_glob_edit_match_inner(
     // --- Phase 2: Format all changed files (after all writes are done) ---
     //
     // Atomicity rule for glob edit_match: if the replacement+format pass breaks
-    // the syntax of ANY file, we restore the entire batch from the pre-edit
-    // checkpoint and return an error. A file that already failed to parse
+    // the syntax of ANY file, restore the original text held by this call and
+    // return an error. A file that already failed to parse
     // before the edit is not the replacement's fault and doesn't count. The
     // agent then sees a clear "no files changed because the replacement would
     // have broken N file(s)" signal and can revise the replacement instead of
@@ -1317,7 +1314,7 @@ fn handle_glob_edit_match_inner(
             ctx,
             req.session(),
             op_id,
-            &checkpoint_name,
+            checkpoint_name,
             &lock_paths,
             replaced,
         )
@@ -1347,7 +1344,7 @@ fn handle_glob_edit_match_inner(
         let syntax = match check_edited_file_syntax(edit.language_path()) {
             Ok(valid) => valid,
             Err(e) => {
-                let note = not_rolled_back_note(&roll_back(replaced), &checkpoint_name);
+                let note = not_rolled_back_note(&roll_back(replaced), checkpoint_name);
                 return Response::error(&req.id, e.code(), format!("{e}{note}"));
             }
         };
@@ -1388,8 +1385,7 @@ fn handle_glob_edit_match_inner(
     }
 
     // If any file's post-edit content is syntax-invalid, roll the entire
-    // batch back to the pre-edit checkpoint. Don't leave the project in a
-    // partially-broken state across many files at once.
+    // batch back wherever the files still hold what this call wrote.
     if !syntax_failures.is_empty() {
         let left = roll_back(replaced);
         // Re-notify LSP so any cached diagnostics for the rolled-back
@@ -1400,8 +1396,8 @@ fn handle_glob_edit_match_inner(
             }
         }
         let mut data = serde_json::json!({ "rollback_succeeded": left.is_empty() });
-        if !left.is_empty() {
-            data["recovery_checkpoint"] = serde_json::json!(checkpoint_name);
+        if let Some(checkpoint) = checkpoint_name.filter(|_| !left.is_empty()) {
+            data["recovery_checkpoint"] = serde_json::json!(checkpoint);
         }
         return Response::error_with_data(
             &req.id,
@@ -1417,13 +1413,13 @@ fn handle_glob_edit_match_inner(
                     ""
                 },
                 summarize_files(&syntax_failures),
-                not_rolled_back_note(&left, &checkpoint_name),
+                not_rolled_back_note(&left, checkpoint_name),
             ),
             data,
         );
     }
 
-    delete_glob_checkpoint(ctx, req.session(), &checkpoint_name);
+    delete_rollback_checkpoint(ctx, req.session(), checkpoint_name);
 
     log::debug!(
         "edit_match (glob): {} replacements across {} files",
@@ -1883,10 +1879,6 @@ mod tests {
             outside_modified
         );
     }
-}
-
-fn delete_glob_checkpoint(ctx: &AppContext, session: &str, name: &str) {
-    ctx.checkpoint().lock().delete(session, name);
 }
 
 fn validate_glob_edit_path(

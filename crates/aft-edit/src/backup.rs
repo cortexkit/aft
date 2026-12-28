@@ -552,23 +552,23 @@ pub struct CapturedRegularFile {
 }
 
 impl CapturedRegularFile {
-    pub fn read(path: &Path) -> std::io::Result<Option<Self>> {
+    fn read_preimage(path: &Path) -> std::io::Result<Option<(std::fs::Metadata, Vec<u8>)>> {
         let before = std::fs::symlink_metadata(path)?;
         if !before.is_file() {
             return Ok(None);
         }
 
-        let mut bytes: Arc<[u8]> = read_captured_content(path, &before)?.into();
+        let mut bytes = read_captured_content(path, &before)?;
         let mut metadata = std::fs::symlink_metadata(path)?;
         if !same_capture_stat(&before, &metadata) {
             if !metadata.is_file() {
                 return Ok(None);
             }
-            bytes = read_captured_content(path, &metadata)?.into();
+            bytes = read_captured_content(path, &metadata)?;
             metadata = std::fs::symlink_metadata(path)?;
         }
 
-        Ok(Some(Self { metadata, bytes }))
+        Ok(Some((metadata, bytes)))
     }
 
     pub fn read_text(path: &Path) -> std::io::Result<Option<(Self, String)>> {
@@ -4005,19 +4005,19 @@ impl BackupStore {
         }
     }
 
-    /// Why no entry under `root` would be backed up, when that holds for the
-    /// whole tree: backups are disabled, or `root` lies under a system temp
-    /// directory (every entry of a tree walked without following links is
-    /// physically under its root, so it is under the same temp root).
-    /// `None` means entries under `root` are backed up normally.
+    /// Why this whole tree qualifies for the unbacked delete path even with
+    /// history enabled: a zero size limit or a system temporary directory.
+    /// Turning history off alone does not exempt a tree from normal preflight.
     pub fn whole_tree_skip_reason(&self, root: &Path) -> Option<BackupSkippedReason> {
         match self.history_admission().require_generation() {
-            Err(AftError::BackupsDisabled) => return Some(BackupSkippedReason::Disabled),
-            Err(_) => return None,
-            Ok(_) if self.policy.max_file_size == Some(0) => {
-                return Some(BackupSkippedReason::Disabled)
+            Ok(_) | Err(AftError::BackupsDisabled) => {}
+            Err(_) => {
+                // Keep the normal delete path if the history state couldn't be read.
+                return None;
             }
-            Ok(_) => {}
+        }
+        if self.policy.max_file_size == Some(0) {
+            return Some(BackupSkippedReason::Disabled);
         }
         if self.temp_path_policy_applies() && crate::system_temp::is_system_temp_path(root) {
             return Some(BackupSkippedReason::TempPath);

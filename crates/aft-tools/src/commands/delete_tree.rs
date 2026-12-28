@@ -26,9 +26,6 @@ pub(crate) struct RecursiveDeleteBackupBudget {
     /// The backup store's per-file limit; larger files are skipped by the
     /// store and so cost no copy.
     per_file_limit: Option<u64>,
-    /// Whether backups are captured at all. With backups disabled by user
-    /// config nothing is copied, so there is nothing to bound.
-    pub(crate) enabled: bool,
 }
 
 impl RecursiveDeleteBackupBudget {
@@ -41,7 +38,6 @@ impl RecursiveDeleteBackupBudget {
             files_left: max_files,
             bytes_left: max_bytes,
             per_file_limit: policy.max_file_size,
-            enabled: policy.enabled && policy.max_file_size != Some(0),
         }
     }
 }
@@ -243,7 +239,7 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn count_entry(&mut self) -> Result<(), CollectError> {
         self.manifest.entries_counted += 1;
-        if self.budget.enabled && self.manifest.entries_counted > self.budget.files_left {
+        if self.manifest.entries_counted > self.budget.files_left {
             return Err(self.over_budget(BudgetLimit::Files));
         }
         Ok(())
@@ -254,7 +250,7 @@ impl Walk<'_> {
             return Ok(());
         }
         self.manifest.bytes_counted = self.manifest.bytes_counted.saturating_add(len);
-        if self.budget.enabled && self.manifest.bytes_counted > self.budget.bytes_left {
+        if self.manifest.bytes_counted > self.budget.bytes_left {
             return Err(self.over_budget(BudgetLimit::Bytes));
         }
         Ok(())
@@ -1235,7 +1231,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_backups_leave_the_walk_unbounded() {
+    fn history_off_does_not_remove_tree_walk_bounds() {
         let dir = tempfile::tempdir().unwrap();
         write_tree(dir.path(), 30, 16);
 
@@ -1243,8 +1239,20 @@ mod tests {
             enabled: false,
             ..BackupPolicy::default()
         };
-        let manifest = walk(dir.path(), disabled, 1, 1).unwrap();
-        assert_eq!(files(&manifest), 30);
+        assert!(matches!(
+            walk(dir.path(), disabled, 1, u64::MAX),
+            Err(CollectError::OverBudget(BudgetExceeded {
+                limit: BudgetLimit::Files,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            walk(dir.path(), disabled, 100, 1),
+            Err(CollectError::OverBudget(BudgetExceeded {
+                limit: BudgetLimit::Bytes,
+                ..
+            }))
+        ));
     }
 
     #[cfg(unix)]
