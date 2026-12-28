@@ -87,11 +87,13 @@ fn permissions_words_never_shorten_programs_or_checkouts_to_fit() {
         };
         let (last, first) = paths.split_last().unwrap();
         let mut expected = english.to_owned();
-        for path in first {
+        for (i, path) in first.iter().enumerate() {
+            if i > 0 {
+                expected.push_str(", ");
+            }
             expected.push_str(path.to_str().unwrap());
-            expected.push_str(", ");
         }
-        expected.push_str("and ");
+        expected.push_str(" and ");
         expected.push_str(last.to_str().unwrap());
         assert_eq!(row["scope_label"], expected);
         assert!(row.get("words").is_none());

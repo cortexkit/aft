@@ -59,12 +59,8 @@ pub(crate) fn check_text_with_english(english: &Value, words: &Value, catalog: &
                 assert_eq!(*total, names.len() as u64, "a row must list all its names");
                 for (i, name) in names.iter().enumerate() {
                     if i > 0 {
-                        if names.len() > 2 {
-                            english_from_phrase.push_str(", ");
-                        }
-                        if i + 1 == names.len() {
-                            english_from_phrase.push_str(if i == 1 { " and " } else { "and " });
-                        }
+                        let separator = if i + 1 == names.len() { " and " } else { ", " };
+                        english_from_phrase.push_str(separator);
                     }
                     english_from_phrase.push_str(name);
                 }

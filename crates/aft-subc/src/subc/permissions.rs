@@ -436,8 +436,7 @@ fn paths_value(paths: &[PathBuf]) -> (String, PhraseValue) {
     let english = match names.as_slice() {
         [] => String::new(),
         [only] => only.clone(),
-        [first, last] => format!("{first} and {last}"),
-        [first @ .., last] => format!("{}, and {last}", first.join(", ")),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
     };
     (english, PhraseValue::names(names, paths.len() as u64))
 }

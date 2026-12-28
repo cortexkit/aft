@@ -195,7 +195,7 @@
       "id": "aftg_programs_and_checkouts",
       "module": "aft",
       "scope": "programs",
-      "scope_label": "Can run outside the sandbox: /opt/bin/plant, /opt/bin/water, and /opt/bin/prune. Also in these checkouts: /Users/example/garden-spring and /Users/example/garden-summer",
+      "scope_label": "Can run outside the sandbox: /opt/bin/plant, /opt/bin/water and /opt/bin/prune. Also in these checkouts: /Users/example/garden-spring and /Users/example/garden-summer",
       "source": "person",
       "subject_label": "garden",
       "words": {
