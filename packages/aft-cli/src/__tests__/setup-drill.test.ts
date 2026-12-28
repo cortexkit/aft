@@ -252,7 +252,9 @@ describe("B1: a config file the user cannot write", () => {
     const text = output.join("");
     expect(thrown).toBeNull();
     expect(code).toBe(1);
-    expect(text).toContain(`Cannot write ${shown(join(root, "opencode.json"))}: permission denied.`);
+    expect(text).toContain(
+      `Cannot write ${shown(join(root, "opencode.json"))}: permission denied.`,
+    );
     expect(text).toContain(`Fix: chmod u+w ${shown(root)}`);
     expect(text).not.toContain("    at ");
     // The feature choices do not need opencode.json, so they are still made.
