@@ -139,22 +139,40 @@ impl TailWindow {
         if end == 0 {
             return Ok((String::new(), 0));
         }
-        let start = tail_start(&self.bytes[..end], self.budget, self.source_start == 0);
-        let (text, _) = BgTaskRegistry::mask_bounded_preview(
-            &self.bytes,
-            start..end,
-            (self.source_start == 0, true),
-            values,
-            digest,
-            WATCH_PREVIEW_SOURCE_BYTES,
-        )?;
-        // Lossy UTF-8 conversion and redaction placeholders can grow the text.
-        let extra = tail_start(text.as_bytes(), self.budget, true);
-        Ok((
-            text[extra..].to_owned(),
-            self.source_start
-                .saturating_add(start as u64 + extra as u64),
-        ))
+        let raw = &self.bytes[..end];
+        let mut start = tail_start(raw, self.budget, self.source_start == 0);
+        let render = |start| {
+            if start == end {
+                return Ok(String::new());
+            }
+            BgTaskRegistry::mask_bounded_preview(
+                &self.bytes,
+                start..end,
+                (self.source_start == 0, true),
+                values,
+                digest,
+                WATCH_PREVIEW_SOURCE_BYTES,
+            )
+            .map(|(text, _)| text)
+        };
+        let mut text = render(start)?;
+        if text.len() > self.budget {
+            // Find the extra cut in raw coordinates. Replacement characters and
+            // placeholders can be longer than the bytes that produced them.
+            let (mut low, mut high) = (start + 1, end);
+            while low < high {
+                let middle = low + (high - low) / 2;
+                let candidate = tail_start(raw, end - middle, true);
+                if render(candidate)?.len() <= self.budget {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            start = tail_start(raw, end - high, true);
+            text = render(start)?;
+        }
+        Ok((text, self.source_start.saturating_add(start as u64)))
     }
 }
 
@@ -173,6 +191,7 @@ fn ready_end(bytes: &[u8], values: &SecretValues) -> usize {
         .into_iter()
         .chain(open_json)
         .chain(unfinished_key_word_at_end(&text).then_some(bytes.len()))
+        .chain(unfinished_url_password_at_end(&text).then_some(bytes.len()))
         .min();
     unfinished_start.map_or(bytes.len(), |start| {
         bytes[..start]
@@ -182,13 +201,42 @@ fn ready_end(bytes: &[u8], values: &SecretValues) -> usize {
     })
 }
 
+/// An address that ends inside its password, before the `@` that the masking
+/// rule looks for. Up to five digits after the colon are a port.
+fn unfinished_url_password_at_end(text: &str) -> bool {
+    let word = text.rsplit(char::is_whitespace).next().unwrap_or_default();
+    let Some((_, authority)) = word.rsplit_once("://") else {
+        return false;
+    };
+    let Some((user, password)) = authority.split_once(':') else {
+        return false;
+    };
+    !user.is_empty()
+        && !password.is_empty()
+        && !authority.contains(['@', '/', '?', '#'])
+        && !(password.len() <= 5 && password.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 fn tail_start(bytes: &[u8], budget: usize, starts_capture: bool) -> usize {
     let mut start = bytes.len().saturating_sub(budget);
     if start == 0 && starts_capture {
         return start;
     }
-    while bytes.get(start).is_some_and(|byte| byte & 0xC0 == 0x80) {
-        start += 1;
+    if bytes.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
+        let lead = (start.saturating_sub(3)..start)
+            .rev()
+            .find(|&at| bytes[at] & 0xc0 != 0x80);
+        if let Some(lead) = lead {
+            let width = bytes[lead].leading_ones() as usize;
+            if (2..=4).contains(&width)
+                && lead + width > start
+                && bytes
+                    .get(lead..lead + width)
+                    .is_some_and(|ch| std::str::from_utf8(ch).is_ok())
+            {
+                start = lead + width;
+            }
+        }
     }
     if start == 0 || bytes[start - 1] != b'\n' {
         let tail = &bytes[start..];
@@ -297,6 +345,55 @@ mod tests {
             ),
             6
         );
+    }
+
+    #[test]
+    fn running_raw_preview_holds_an_unfinished_url_password_until_the_host_arrives() {
+        use std::io::Write as _;
+        let registry = BgTaskRegistry::default();
+        let root = tempfile::tempdir().unwrap();
+        let output = "ready\nhttps://user:synthetic-password";
+        let (id, task) = insert_terminal_piped_task(&registry, &root, "cmd", output, "", false);
+        let render = || {
+            registry
+                .masked_pipe_tail(&id, "session", None, true)
+                .unwrap()
+                .0
+        };
+        assert_eq!(render(), "ready\n");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&task.paths.stdout)
+            .unwrap()
+            .write_all(b"@example.invalid\nhttp://localhost:8080")
+            .unwrap();
+        let text = render();
+        assert!(text.contains("https://***@example.invalid"), "{text:?}");
+        assert!(text.ends_with("http://localhost:8080"), "{text:?}");
+        assert!(!text.contains("synthetic-password"), "{text:?}");
+    }
+
+    #[test]
+    fn running_raw_preview_tells_a_port_from_a_password_of_digits() {
+        let values = SecretValues::default();
+        let port = b"ready\nhttp://localhost:65535";
+        assert_eq!(ready_end(port, &values), port.len());
+        assert_eq!(ready_end(b"ready\nhttps://user:123456", &values), 6);
+    }
+
+    #[test]
+    fn tail_omission_counts_raw_invalid_utf8_bytes() {
+        let bytes = vec![0x80; RUNNING_OUTPUT_PREVIEW_BYTES];
+        let (text, omitted) = TailWindow {
+            bytes,
+            source_start: 0,
+            budget: RUNNING_OUTPUT_PREVIEW_BYTES,
+        }
+        .render(&SecretValues::default(), None, false)
+        .unwrap();
+        let shown = RUNNING_OUTPUT_PREVIEW_BYTES / '\u{fffd}'.len_utf8();
+        assert_eq!(text, "\u{fffd}".repeat(shown));
+        assert_eq!(omitted, (RUNNING_OUTPUT_PREVIEW_BYTES - shown) as u64);
     }
 
     #[test]
