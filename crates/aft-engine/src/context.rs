@@ -4885,27 +4885,6 @@ impl AppContext {
         Arc::clone(&*guard)
     }
 
-    /// Atomically publish a fully-built configuration snapshot.
-    ///
-    /// Which language servers apply to the project (the diagnostics
-    /// authority behind the status bar) is recomputed on a background
-    /// thread, never here: that walks the whole project tree and then waits
-    /// for the language-server manager lock, and configure publishes on the
-    /// bind path, where a large or busy checkout made route binds miss their
-    /// deadline. Until the walk finishes, the status bar reports diagnostics
-    /// as pending for a new root, and keeps the previous result on a rebind
-    /// of the same root.
-    pub fn set_config(&self, config: Config) {
-        let previous_root = self.config_unpinned().project_root.clone();
-        // Configure publishes this way, and it runs inside a pinned request:
-        // it must see its own publication for the rest of that request.
-        let _ = self.publish_config(|_| Some(config), true);
-        let config = self.config();
-        let root_changed = previous_root.as_deref() != config.project_root.as_deref();
-        self.refresh_applicability_for_config(config, root_changed);
-        self.note_request();
-    }
-
     /// Publish `config` only if the published snapshot is still `expected`.
     /// A live config reload builds its snapshot from the one it read, so it
     /// must not overwrite a configure that published in between.

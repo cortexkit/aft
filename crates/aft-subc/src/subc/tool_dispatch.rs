@@ -367,7 +367,7 @@ impl PlainToolRun {
                 // Undo history and named checkpoints belong to the issuing route,
                 // not to whichever harness configured this shared root last.
                 let harness = identity_for_run.harness.clone();
-                let admission = ctx.admit_local_history(Some(&harness));
+                let admission = persistence::history::admit(ctx, &harness);
                 // A codemode program's edits are tagged with its run.
                 crate::backup::with_request_harness(&harness, || {
                     crate::backup::with_request_run(run_id, || {
@@ -1987,7 +1987,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                             .run_owner
                             .as_ref()
                             .map(|owner| owner.run_id.clone());
-                        let admission = ctx.admit_local_history(Some(&identity_for_run.harness));
+                        let admission = persistence::history::admit(ctx, &identity_for_run.harness);
                         crate::backup::with_request_run(run_id.as_deref(), || {
                             crate::backup::boundary::with_history_admission(admission, || {
                                 if matches!(bind_trust, BindTrust::Untrusted) {

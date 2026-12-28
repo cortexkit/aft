@@ -151,7 +151,7 @@ fn finish_history_commit<R>(
     let before = runtime.is_off();
     let result = commit();
     if !before && runtime.is_off() {
-        ctx.release_history_caches();
+        ctx.schedule_history_cache_release();
         release_actor_history_caches(&ctx.app(), runtime, Some(ctx));
     }
     result
@@ -172,7 +172,7 @@ fn release_actor_history_caches(
                     .as_ref()
                     .is_some_and(|other| Arc::ptr_eq(other, runtime))
             {
-                actor.release_history_caches();
+                actor.schedule_history_cache_release();
             }
         }
     }
@@ -331,6 +331,8 @@ pub struct ConfigLiveState {
     /// set `project_hold_active` after a configure cleared it.
     reload_lock: parking_lot::Mutex<()>,
     history: parking_lot::RwLock<Option<Arc<history_runtime::StorageHistory>>>,
+    history_cache_release_pending: AtomicBool,
+    bind_config_revision: AtomicU64,
 }
 
 #[derive(Default)]
@@ -340,6 +342,10 @@ struct ContextWatches {
 }
 
 impl ConfigLiveState {
+    pub(crate) fn note_full_config_publication(&self) {
+        self.bind_config_revision.fetch_add(1, Ordering::Release);
+    }
+
     #[doc(hidden)]
     pub fn applied_bind_snapshot(&self) -> Option<u64> {
         match self.applied_bind_snapshot.load(Ordering::Acquire) {
@@ -782,6 +788,7 @@ fn reload_config_inner(ctx: &AppContext) -> ReloadOutcome {
 
 fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutcome {
     let state = ctx.config_live();
+    let bind_revision = state.bind_config_revision.load(Ordering::Acquire);
     let Some(sources) = state.sources() else {
         return ReloadOutcome::NotConfigured;
     };
@@ -820,6 +827,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         approved.as_ref(),
         published.harness.as_ref(),
         mode,
+        bind_revision,
     );
     let managed_history = sources.approved_user.is_some();
     let keep_history_off = || history.keep_off(ctx, &published, managed_history);
@@ -886,6 +894,9 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         && head_source_unchanged
         && history.enabled_after(published.backup.enabled) == published.backup.enabled
     {
+        if !history.is_current(ctx, &published) {
+            return ReloadOutcome::Unchanged;
+        }
         // The base local-history setting can change without changing the
         // flattened config, for example while the bound host is opted out.
         if !managed_history {
@@ -1016,7 +1027,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         } else {
             Vec::new()
         };
-        if !history.is_current(&published) {
+        if !history.is_current(ctx, &published) {
             return ReloadOutcome::Unchanged;
         }
         candidate.backup.enabled = history.enabled_after(published.backup.enabled);
@@ -1065,7 +1076,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             ctx.publish_config_after_check(&published, live.next, || {
                 // Validate again under the publication barrier; a configure that
                 // won the race must not leave the losing candidate's generation.
-                if !history.is_current(&published) {
+                if !history.is_current(ctx, &published) {
                     return false;
                 }
                 if let Some(runtime) = &runtime {

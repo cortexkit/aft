@@ -389,6 +389,36 @@ fn local_history_daemon_retry_finishes_enable_before_next_operation() {
 }
 
 #[test]
+fn local_history_losing_reload_cannot_fence_a_newer_bind() {
+    let fixture = OutsideProjectFiles::new(OutsideProject::Ask);
+    let ctx = &fixture.ctx;
+    reload_file_history(ctx, Some(fixture.user.clone()));
+    let current = ctx.config_unpinned();
+    let before = ctx.admit_local_history(None).require_generation().unwrap();
+    let mut user = ctx.config_live().sources().unwrap().user;
+    user.text = Some(r#"{"backup":{"enabled":false}}"#.into());
+    let observed = local_history::HistoryReload::read(
+        &TierRead::Use(user),
+        None,
+        current.harness.as_ref(),
+        ConfigMode::Standalone,
+        ctx.config_live()
+            .bind_config_revision
+            .load(Ordering::Acquire),
+    );
+    let mut next = current.as_ref().clone();
+    next.format_on_edit = !next.format_on_edit;
+    ctx.set_config(next);
+    let _reload = ctx.config_live().reload_lock.lock();
+    observed.keep_off(ctx, &ctx.config_unpinned(), false);
+    assert_eq!(
+        ctx.admit_local_history(None).require_generation().unwrap(),
+        before
+    );
+    assert!(!ctx.storage_dir().join("history-boundary.json").exists());
+}
+
+#[test]
 fn local_history_failed_reload_applies_only_off() {
     for (bad_setting, reason_fragment) in [
         (json!({"backup":{"max_depth":0}}), "positive"),

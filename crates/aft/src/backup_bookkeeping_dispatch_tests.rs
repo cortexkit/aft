@@ -174,7 +174,7 @@ fn local_history_late_multifile_patch_never_joins_the_new_generation() {
     use serde_json::json;
     use std::fs;
 
-    for fallback in [false, true] {
+    for (fallback, after_read) in [(false, false), (true, false), (false, true), (true, true)] {
         let (root, ctx) = fixture();
         let storage = ctx.storage_dir();
         let user = root.path().join("user.jsonc");
@@ -202,15 +202,43 @@ fn local_history_late_multifile_patch_never_joins_the_new_generation() {
         let (resume, resumed) = mpsc::sync_channel(1);
         std::thread::scope(|scope| {
             let worker_ctx = &ctx;
+            let gate_path = a.clone();
             let late = patch("*** Begin Patch\n*** Update File: a.txt\n@@\n-other\n+late\n*** Update File: b.txt\n@@\n-original\n+late\n*** End Patch");
             let worker = scope.spawn(move || {
-                DISPATCH_CONFIG_PROBE.with(|probe| {
-                    *probe.borrow_mut() = Some(Box::new(move |_| {
-                        paused.send(()).unwrap();
-                        resumed.recv_timeout(Duration::from_secs(30)).unwrap();
-                    }))
-                });
-                dispatch(late, worker_ctx)
+                if after_read {
+                    let worker = std::thread::current().id();
+                    let hold = std::sync::Mutex::new(Some((paused, resumed)));
+                    aft::edit::mutation::set_before_check(
+                        &gate_path,
+                        Some(Arc::new(move || {
+                            if std::thread::current().id() == worker {
+                                if let Some((paused, resumed)) = hold.lock().unwrap().take() {
+                                    paused.send(()).unwrap();
+                                    resumed.recv_timeout(Duration::from_secs(30)).unwrap();
+                                }
+                            }
+                        })),
+                    );
+                } else {
+                    DISPATCH_CONFIG_PROBE.with(|probe| {
+                        *probe.borrow_mut() = Some(Box::new(move |_| {
+                            paused.send(()).unwrap();
+                            resumed.recv_timeout(Duration::from_secs(30)).unwrap();
+                        }));
+                    });
+                }
+                let unscoped = aft::backup::boundary::unscoped_history_accesses_for_test;
+                let before = unscoped();
+                let result = dispatch(late, worker_ctx);
+                assert_eq!(
+                    unscoped(),
+                    before,
+                    "patch accessed a store without its admitted policy"
+                );
+                if after_read {
+                    aft::edit::mutation::set_before_check(&gate_path, None);
+                }
+                result
             });
             waiting.recv_timeout(Duration::from_secs(30)).unwrap();
             set_history(r#"{"backup":{"enabled":false}}"#);
@@ -224,18 +252,32 @@ fn local_history_late_multifile_patch_never_joins_the_new_generation() {
             resume.send(()).unwrap();
             assert!(current.success, "{current:?}");
             let late = worker.join().unwrap();
-            assert!(late.success, "{late:?}");
-            assert_eq!(late.data["backup_skipped_reason"], "disabled", "{late:?}");
+            if after_read {
+                assert!(!late.success, "{late:?}");
+                assert_eq!(late.data["code"], "file_changed_since_read", "{late:?}");
+            } else {
+                assert!(late.success, "{late:?}");
+                assert_eq!(late.data["backup_skipped_reason"], "disabled", "{late:?}");
+            }
         });
-        assert_eq!(fs::read_to_string(&a).unwrap(), "late\n");
-        assert_eq!(fs::read_to_string(&b).unwrap(), "late\n");
+        assert_eq!(
+            fs::read_to_string(&a).unwrap(),
+            if after_read { "other\n" } else { "late\n" }
+        );
+        let expected_b = if after_read { "original\n" } else { "late\n" };
+        assert_eq!(fs::read_to_string(&b).unwrap(), expected_b);
         if fallback {
             let mut removed = 0;
-            for entry in walkdir::WalkDir::new(&storage) {
-                let entry = entry.unwrap();
-                if entry.file_name() == "meta.json" {
-                    fs::remove_file(entry.path()).unwrap();
-                    removed += 1;
+            let mut directories = vec![storage];
+            while let Some(directory) = directories.pop() {
+                for entry in fs::read_dir(directory).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_dir() {
+                        directories.push(entry.path());
+                    } else if entry.file_name() == "meta.json" {
+                        fs::remove_file(entry.path()).unwrap();
+                        removed += 1;
+                    }
                 }
             }
             assert!(removed > 0);
@@ -243,14 +285,15 @@ fn local_history_late_multifile_patch_never_joins_the_new_generation() {
         }
         let undone = dispatch(undo_a(), &ctx);
         assert!(undone.success, "{undone:?}");
-        assert!(
+        assert_eq!(
             undone.data["external_change_checkpoint"].is_string(),
+            !after_read,
             "{undone:?}"
         );
         assert_eq!(fs::read_to_string(&a).unwrap(), "original\n");
         assert!(!dispatch(undo_a(), &ctx).success);
         assert!(!dispatch(request("undo", json!({"file": "b.txt"})), &ctx).success);
-        assert_eq!(fs::read_to_string(&b).unwrap(), "late\n");
+        assert_eq!(fs::read_to_string(&b).unwrap(), expected_b);
     }
 }
 

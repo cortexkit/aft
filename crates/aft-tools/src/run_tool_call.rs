@@ -54,6 +54,7 @@ pub struct FinishUndoSteps<'a>(pub &'a AppContext);
 impl Drop for FinishUndoSteps<'_> {
     fn drop(&mut self) {
         self.0.backup().lock().finish_undo_steps();
+        self.0.complete_history_cache_release();
     }
 }
 

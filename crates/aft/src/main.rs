@@ -1897,6 +1897,7 @@ fn with_standalone_history(
     if !aft::commands::history_access::uses_history(name, params) {
         return run(req);
     }
+    let _config = ctx.pin_config();
     let admission = ctx.admit_local_history(ctx.config().harness.as_ref());
     if let Some(response) = aft::commands::history_access::refusal(admission, name, params, &req.id)
     {

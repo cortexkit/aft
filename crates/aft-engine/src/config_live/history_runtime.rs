@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -84,10 +85,6 @@ impl Observation {
         self.user.tier.doc = "{}".into();
         self.accepted = false;
         self
-    }
-
-    pub(super) fn is_current(&self) -> bool {
-        self.current()
     }
 
     fn mode(&self) -> ConfigMode<'static> {
@@ -295,6 +292,7 @@ impl AppContext {
     }
 
     pub(crate) fn history_for(&self, harness: Option<&Harness>, retry: bool) -> HistoryAdmission {
+        self.complete_history_cache_release();
         let runtime = self.config_live().history.read().clone();
         if let Some(runtime) = runtime {
             return runtime.admit(self, harness, retry);
@@ -312,8 +310,31 @@ impl AppContext {
         }
     }
 
-    pub(super) fn release_history_caches(&self) {
-        self.backup().lock().release_memory();
-        self.checkpoint().lock().release_history_cache();
+    pub(super) fn schedule_history_cache_release(&self) {
+        self.config_live()
+            .history_cache_release_pending
+            .store(true, Ordering::Release);
+        self.complete_history_cache_release();
+    }
+
+    /// Toggles must not wait for a store held by an in-flight writer. Its
+    /// completion or the next history admission retries the memory release.
+    #[doc(hidden)]
+    pub fn complete_history_cache_release(&self) {
+        let pending = &self.config_live().history_cache_release_pending;
+        if !pending.load(Ordering::Acquire) || !pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let backup = self
+            .backup()
+            .try_lock()
+            .map(|mut store| store.release_memory());
+        let checkpoints = self
+            .checkpoint()
+            .try_lock()
+            .map(|mut store| store.release_history_cache());
+        if backup.is_none() || checkpoints.is_none() {
+            pending.store(true, Ordering::Release);
+        }
     }
 }

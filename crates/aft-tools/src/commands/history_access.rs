@@ -61,13 +61,13 @@ pub fn refusal(
 /// must reach the executor, where its unfinished commit can be retried.
 pub fn off_refusal(
     ctx: &AppContext,
-    harness: &crate::harness::Harness,
+    harness: &str,
     command: &str,
     params: &serde_json::Value,
     id: &str,
 ) -> Option<Response> {
     needs_generation(command, params)?;
-    let admission = ctx.peek_local_history(harness)?;
+    let admission = ctx.peek_local_history(&harness.parse().ok()?)?;
     refusal(admission, command, params, id)
         .filter(|response| response.data["code"] == "backups_disabled")
 }

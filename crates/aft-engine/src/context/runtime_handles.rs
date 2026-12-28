@@ -119,6 +119,25 @@ pub(super) fn history_stores(app: &App, config: &Config) -> (BackupStore, Checkp
 }
 
 impl AppContext {
+    /// Publish a complete bind, then refresh which language servers apply on
+    /// a worker so a large project's applicability scan cannot delay its ack.
+    pub fn set_config(&self, config: Config) {
+        let previous_root = self.config_unpinned().project_root.clone();
+        // A live reload must not retry a candidate built before a newer bind.
+        // Mark the bind within the publication lock, alongside the config swap.
+        let _ = self.publish_config(
+            |_| {
+                self.config_live.note_full_config_publication();
+                Some(config)
+            },
+            true,
+        );
+        let config = self.config();
+        let root_changed = previous_root.as_deref() != config.project_root.as_deref();
+        self.refresh_applicability_for_config(config, root_changed);
+        self.note_request();
+    }
+
     pub(crate) fn publish_config_after_check(
         &self,
         expected: &Arc<Config>,

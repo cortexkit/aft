@@ -3191,7 +3191,7 @@ fn handle_configure_inner(
     {
         let mut backup = ctx.backup().lock();
         let enabled = backup.policy().enabled;
-        backup.set_policy(crate::backup::BackupPolicy {
+        let policy = crate::backup::BackupPolicy {
             enabled,
             max_depth: next_config
                 .backup
@@ -3203,7 +3203,10 @@ fn handle_configure_inner(
                     .max_file_size
                     .unwrap_or(crate::config::DEFAULT_MAX_BACKUP_FILE_SIZE),
             ),
-        });
+        };
+        if policy != backup.policy() {
+            backup.set_policy(policy);
+        }
         backup.set_db_harness(harness.clone());
         // Select the undo store's disk namespace here, before the configure
         // reply, rather than in the deferred maintenance job. The database can
