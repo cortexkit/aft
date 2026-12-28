@@ -4,7 +4,7 @@ pub(crate) mod capture;
 use crate::bash_background::persistence::BgMode;
 use crate::bash_background::registry::{BgTaskSnapshot, ExtendHardKillError};
 use crate::context::AppContext;
-use crate::protocol::{RawRequest, Response};
+use crate::protocol::{BgTaskStatus, RawRequest, Response};
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::json;
@@ -293,6 +293,34 @@ pub fn handle_with_task_scopes(
             // is added only while the task is not terminal; a terminal task's
             // reply is returned without it.
             let in_flight = !snapshot.info.status.is_terminal();
+            let running_raw = if snapshot.info.mode == BgMode::Pipes
+                && snapshot.info.status == BgTaskStatus::Running
+                && output_mode.as_deref() == Some("raw")
+                && output_offset.is_none()
+                && stderr_offset.is_none()
+                && !(inputs_captured == Some(false)
+                    && matches!(snapshot.phase, None | Some("submitting")))
+            {
+                let tail = ctx.bash_background().masked_pipe_tail(
+                    &task_id,
+                    task_session,
+                    disk_paths.as_ref(),
+                    true,
+                );
+                let (preview, truncated) = match tail {
+                    Ok((text, omitted)) if !text.is_empty() && omitted > 0 => {
+                        (format!("...<truncated {omitted} bytes>...\n{text}"), true)
+                    }
+                    Ok((text, _)) => (text, false),
+                    Err(reason) => (reason.to_owned(), true),
+                };
+                // The ordinary structured status tail is not a masked display.
+                snapshot.output_preview.clear();
+                snapshot.output_truncated = truncated;
+                Some(preview)
+            } else {
+                None
+            };
             // A byte-paged read returns only its page below. Rendering the PTY
             // screen would replay the whole PTY log on every page, so the
             // screen is skipped; unless raw-only output was asked for, a note
@@ -355,6 +383,9 @@ pub fn handle_with_task_scopes(
                     STATUS_PAGE_TEXT_BYTES
                 };
                 let mut data = json!(snapshot);
+                if let Some(preview) = running_raw {
+                    data["running_output_preview"] = json!(preview);
+                }
                 let mut pages = capture::Pages::new(&task_id, task_session, disk_paths.as_ref());
                 if let Some(warning) = snapshot.timeout_cleanup_warning() {
                     data["timeout_cleanup_warning"] = json!(warning);
@@ -770,6 +801,115 @@ mod tests {
     const FUTURE_VERSION: u64 = crate::bash_background::persistence::SCHEMA_VERSION as u64 + 1;
 
     #[test]
+    fn running_raw_preview_is_opt_in_for_local_and_remote_pipes() {
+        use crate::bash_background::persistence::{read_task, write_task};
+
+        for remote in [false, true] {
+            let fixture = RestoreFixture::new(Harness::Opencode);
+            let stdout = "stdout verdict\n";
+            let stderr = "build failed: https://person:synthetic-credential@example.test\n";
+            fs::write(&fixture.running.stdout, stdout).unwrap();
+            fs::write(&fixture.running.stderr, stderr).unwrap();
+            if remote {
+                let mut metadata = read_task(&fixture.running.json).unwrap();
+                metadata.child_pid = None;
+                metadata.remote = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "explicit_runon": true,
+                        "accepted": true,
+                        "output_received": true,
+                        "job_id": "550e8400-e29b-41d4-a716-446655440000",
+                        "harness": "opencode",
+                        "session": SESSION,
+                        "stdout_len": stdout.len(),
+                        "stderr_len": stderr.len(),
+                        "cancel_requested": false,
+                    }))
+                    .unwrap(),
+                );
+                write_task(&fixture.running.json, &metadata).unwrap();
+            }
+            let (response, raw) =
+                fixture.observed_reply(serde_json::json!({ "output_mode": "raw" }));
+            assert_eq!(response.data["status"], "running", "{response:?}");
+            assert_eq!(response.data["output_preview"], "");
+            assert!(raw.contains(stdout), "{raw:?}");
+            assert!(raw.contains("build failed:"), "{raw:?}");
+            assert_eq!(
+                raw.contains("remote job 550e8400-e29b-41d4-a716-446655440000"),
+                remote
+            );
+            assert!(!response.data.to_string().contains("synthetic-credential"));
+            assert!(!raw.contains("synthetic-credential"));
+            assert!(
+                raw.ends_with("A completion reminder will be delivered automatically; don't poll.")
+            );
+            for mode in [
+                serde_json::json!({}),
+                serde_json::json!({ "output_mode": "screen" }),
+                serde_json::json!({ "output_mode": "both" }),
+            ] {
+                let (response, text) = fixture.observed_reply(mode);
+                assert!(response.data.get("running_output_preview").is_none());
+                assert!(response.data["output_preview"]
+                    .as_str()
+                    .unwrap()
+                    .contains("stdout verdict"));
+                assert!(!text.contains("stdout verdict"), "{text:?}");
+                assert!(!text.contains("build failed:"), "{text:?}");
+            }
+            for (offset, stream) in [("output_offset", "output"), ("stderr_offset", "stderr")] {
+                let mut params = serde_json::json!({ "output_mode": "raw" });
+                params[offset] = serde_json::json!(0);
+                let (page, text) = fixture.observed_reply(params);
+                assert!(page.data.get("running_output_preview").is_none());
+                assert!(text.contains(&format!("{stream} page")), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn running_raw_preview_withholds_lost_secrets_and_leaves_empty_text_unchanged() {
+        use crate::bash_background::persistence::{read_task, write_task};
+
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let mut metadata = read_task(&fixture.running.json).unwrap();
+        metadata.completion_has_env_secrets = Some(true);
+        metadata.completion_has_non_ticket_env_secrets = Some(true);
+        write_task(&fixture.running.json, &metadata).unwrap();
+        let params = serde_json::json!({ "output_mode": "raw" });
+        let (response, text) = fixture.observed_reply(params.clone());
+        assert!(
+            text.contains("this task's secret values aren't available after the daemon restarted"),
+            "{text:?}"
+        );
+        assert!(!response.data.to_string().contains("before restart"));
+
+        fs::write(&fixture.running.stdout, "").unwrap();
+        fs::write(&fixture.running.stderr, "").unwrap();
+        let (response, text) = fixture.observed_reply(params);
+        let (_, ordinary) = fixture.observed_reply(serde_json::json!({}));
+        assert_eq!(response.data["running_output_preview"], "");
+        assert_eq!(text, ordinary);
+    }
+
+    #[test]
+    fn running_raw_preview_keeps_pty_raw_text() {
+        use crate::bash_background::persistence::{read_task, write_task, BgMode};
+
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let mut metadata = read_task(&fixture.running.json).unwrap();
+        metadata.mode = BgMode::Pty;
+        write_task(&fixture.running.json, &metadata).unwrap();
+        fs::write(&fixture.running.pty, "terminal bytes\r\n").unwrap();
+        let (response, text) = fixture.observed_reply(serde_json::json!({ "output_mode": "raw" }));
+        assert!(response.data.get("running_output_preview").is_none());
+        assert_eq!(response.data["pty_raw"], "terminal bytes\r\n");
+        assert!(text.contains("terminal bytes\r\n"), "{text:?}");
+        assert!(text.contains("PTY task is still running."), "{text:?}");
+    }
+
+    #[test]
     fn extend_timeout_validates_input_and_refuses_finished_or_read_only_calls() {
         let fixture = RestoreFixture::new(Harness::Opencode);
         let call = |id, milliseconds, observation_only| {
@@ -974,6 +1114,19 @@ mod tests {
             }))
             .unwrap();
             super::handle(&request, &self.ctx)
+        }
+
+        fn observed_reply(&self, mut params: serde_json::Value) -> (Response, String) {
+            use crate::subc_format::{format_response_with_context, FormatContext};
+
+            params["task_id"] = serde_json::json!(RUNNING_TASK);
+            let context = FormatContext::from_tool_call("bash_status", &params, self.root.path());
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "raw-preview", "command": "bash_status", "session_id": SESSION, "params": params,
+            })).unwrap();
+            let response = super::handle_with_observation_only(&request, &self.ctx, true);
+            let text = format_response_with_context("bash_status", &response, &context);
+            (response, text)
         }
 
         fn assert_output(&self) {

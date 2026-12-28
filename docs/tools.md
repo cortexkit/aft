@@ -602,6 +602,9 @@ briefly exceed the limit.
 **`bash_status`** — snapshot of a background or PTY task's current state and output.
 Never waits. For PTY tasks, `outputMode` selects `screen` (vt100-rendered), `raw` (byte stream),
 or `both`.
+For running piped tasks, output is hidden by default. Explicit `outputMode: "raw"` without byte
+offsets shows up to the latest 8 KiB of masked output, when available. This works for both local
+and build-server jobs.
 Optional `outputOffset` / `stderrOffset` (`output_offset` / `stderr_offset` in Pi) read masked stdout/PTY or stderr pages from a byte offset and return the next offset.
 `extend_timeout`: Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.
 

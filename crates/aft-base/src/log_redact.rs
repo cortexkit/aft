@@ -111,13 +111,7 @@ pub fn aft_redactor(text: &str) -> Cow<'_, str> {
     redact_with_range(text, None, RangeMapping::Watch)
 }
 
-const SHELL_FORMAT_TRIGGERS: &[&str] = &[
-    "PRIVATE KEY-----",
-    "xox",
-    "x-api-key",
-    "\"",
-    "secret_access_key",
-    "authorization",
+const KEY_TOKEN_PREFIXES: &[&str] = &[
     "github_pat_",
     "ghp_",
     "gho_",
@@ -131,6 +125,20 @@ const SHELL_FORMAT_TRIGGERS: &[&str] = &[
     "AGPA",
     "AIDA",
     "AROA",
+    "xoxb-",
+    "xoxa-",
+    "xoxp-",
+    "xoxr-",
+    "xoxs-",
+];
+
+const SHELL_FORMAT_TRIGGERS: &[&str] = &[
+    "PRIVATE KEY-----",
+    "xox",
+    "x-api-key",
+    "\"",
+    "secret_access_key",
+    "authorization",
     "://",
     "?",
     "&",
@@ -145,16 +153,33 @@ const SHELL_FORMAT_TRIGGERS: &[&str] = &[
 pub fn shells_may_need_format_context(text: &str) -> bool {
     SHELL_FORMAT_TRIGGERS
         .iter()
+        .chain(KEY_TOKEN_PREFIXES)
         .any(|trigger| contains_ignore_ascii_case(text, trigger))
 }
 
 pub fn shells_format_scan_overlap() -> usize {
     SHELL_FORMAT_TRIGGERS
         .iter()
+        .chain(KEY_TOKEN_PREFIXES)
         .map(|trigger| trigger.len())
         .max()
         .unwrap_or(1)
         - 1
+}
+
+/// A word still being written can have a recognizable key prefix before the
+/// full value is long enough for the redactor. Complete matches are masked as
+/// usual, rather than delaying the line that contains them.
+pub fn unfinished_key_word_at_end(text: &str) -> bool {
+    let word = text
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    KEY_TOKEN_PREFIXES
+        .iter()
+        .any(|prefix| word.starts_with(prefix))
+        && matches!(aft_redactor(word), Cow::Borrowed(_))
 }
 
 static SHELL_PRIVATE_BOUNDARY: LazyLock<Regex> =
@@ -1268,6 +1293,23 @@ fn names_auth(key: &str) -> bool {
 }
 
 impl SecretValues {
+    /// Where a growing capture stops mid-value. Match only proper prefixes of
+    /// at least four characters so ordinary short suffixes don't hide output.
+    pub fn unfinished_value_start(&self, bytes: &[u8]) -> Option<usize> {
+        let last = *bytes.last()?;
+        self.values
+            .iter()
+            .filter_map(|value| {
+                let (prefix_min, _) = value.char_indices().nth(4)?;
+                let value = value.as_bytes();
+                (prefix_min..=bytes.len().min(value.len() - 1))
+                    .rev()
+                    .find(|&len| value[len - 1] == last && bytes.ends_with(&value[..len]))
+                    .map(|len| bytes.len() - len)
+            })
+            .min()
+    }
+
     /// An in-process version for redaction caches. Values are immutable; a
     /// replacement gets a new version, and all empty sets share version zero.
     pub fn generation(&self) -> u64 {
@@ -1482,23 +1524,28 @@ pub fn looks_like_private_key_body(line: &str) -> bool {
 /// at the end of `text`. Its closing quote, and so the match, may lie past the
 /// end of `text`; masking `text` alone would then show the value.
 pub fn json_secret_value_open_at_end(text: &str, before: usize) -> bool {
+    open_json_secret_value_start(text, before).is_some()
+}
+
+/// The first JSON secret field whose value remains open at the end of `text`.
+pub fn open_json_secret_value_start(text: &str, before: usize) -> Option<usize> {
     if !text.contains('"') {
-        return false;
+        return None;
     }
     SECRET_JSON_OPENING
         .find_iter(text)
         .take_while(|opening| opening.start() < before)
-        .any(|opening| {
+        .find_map(|opening| {
             // Mirror the value grammar `(?:\\.|[^"\\])+`: a backslash escapes
             // any character except a newline, and an unescaped quote closes it.
             let mut chars = text[opening.end()..].chars();
             loop {
                 match chars.next() {
-                    None => return true,
-                    Some('"') => return false,
+                    None => return Some(opening.start()),
+                    Some('"') => return None,
                     Some('\\') => match chars.next() {
-                        None => return true,
-                        Some('\n') => return false,
+                        None => return Some(opening.start()),
+                        Some('\n') => return None,
                         Some(_) => {}
                     },
                     Some(_) => {}

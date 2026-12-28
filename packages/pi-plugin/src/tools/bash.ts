@@ -565,6 +565,7 @@ interface BashStatusDetails {
   exit_code?: number;
   duration_ms?: number;
   output_preview?: string;
+  running_output_preview?: string;
   output_incomplete?: boolean;
   remote_result_warning?: string;
   status_reason?: string;
@@ -2030,9 +2031,14 @@ ${formatWaitSummary(taskId, details.waited, details, watchRole)}`;
     // through the piped-output compression/line renderer.
     text += await formatPtyStatus(extCtx, taskId, details, requestedOutputMode);
   } else {
-    if (isTerminalStatus(details.status) && details.output_preview) {
+    const preview = isTerminalStatus(details.status)
+      ? details.output_preview
+      : details.status === "running" && requestedOutputMode === "raw"
+        ? details.running_output_preview
+        : undefined;
+    if (preview) {
       text += `
-${details.output_preview}`;
+${preview}`;
     }
     if (details.remote_input_advice && !text.includes(details.remote_input_advice)) {
       text += `\n${details.remote_input_advice}`;
