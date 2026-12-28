@@ -630,7 +630,11 @@ pub fn is_escape(permission: &Permission) -> bool {
 }
 
 #[cfg(any(unix, windows))]
-pub(super) fn approve_worker_grant(call: &HeldCall, permission: &Permission) {
+pub(super) fn approve_worker_grant(
+    call: &HeldCall,
+    permission: &Permission,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] run_once: bool,
+) {
     #[cfg(windows)]
     if !access_grants::alfonso_worker(&call.identity) {
         return;
@@ -638,11 +642,56 @@ pub(super) fn approve_worker_grant(call: &HeldCall, permission: &Permission) {
     if let Permission::SandboxEscape { permissions, .. } = permission {
         if let Some(ctx) = call.executor.actor_context(&call.identity.root) {
             for grant in permissions {
+                #[cfg(target_os = "linux")]
+                if run_once {
+                    aft_engine::sandbox_spawn::sandbox_escape::approve_run_once_grant(
+                        ctx.as_ref(),
+                        grant,
+                    );
+                    continue;
+                }
                 aft_engine::sandbox_spawn::sandbox_escape::approve_worker_grant(
                     ctx.as_ref(),
                     grant,
                 );
             }
+        }
+    }
+}
+
+pub(super) fn answered_run_once(permission: &Permission, record: &Value, by_user: bool) -> bool {
+    cfg!(target_os = "linux")
+        && by_user
+        && is_escape(permission)
+        && record["state"].as_str() == Some("answered")
+        && record["answered_choice_id"].as_str() == Some(RUN_ONCE)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod run_once_session_tests {
+    use super::*;
+
+    #[test]
+    fn linux_run_once_session_requires_explicit_person_choice() {
+        let permission = Permission::SandboxEscape {
+            command: "/bin/pwd".into(),
+            cwd: "/fixture".into(),
+            permissions: vec!["esc_fixture".into()],
+            shell: "/bin/sh".into(),
+            escapes_level: "strict".into(),
+            background: false,
+            reason: "Fixture".into(),
+            partly_read: false,
+        };
+        for (choice, by_user, state, expected) in [
+            (Some(RUN_ONCE), true, "answered", true),
+            (Some(ALWAYS_PROGRAMS), true, "answered", false),
+            (None, true, "answered", false),
+            (Some(RUN_ONCE), false, "answered", false),
+            (Some(RUN_ONCE), true, "pending", false),
+        ] {
+            let record = json!({"state": state, "answered_choice_id": choice});
+            assert_eq!(answered_run_once(&permission, &record, by_user), expected);
         }
     }
 }

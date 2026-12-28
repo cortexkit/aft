@@ -265,77 +265,11 @@ struct EscalationGrant {
 }
 
 #[cfg(unix)]
-#[derive(Debug, Clone)]
-pub struct ProviderApprovalSnapshot {
-    pub input: HashMap<String, String>,
-    pub environment: ChildEnvironment,
-    pub failure: Option<String>,
-    pub preflight_layout: Option<Arc<crate::shell_env_provider::PreflightLayout>>,
-}
-
+mod provider_approval;
 #[cfg(unix)]
-pub fn save_provider_approval(ctx: &dyn SandboxHost, id: &str, snapshot: ProviderApprovalSnapshot) {
-    let mut store = ctx.escalation_grants().inner_lock();
-    if let Some(grant) = store.grants.get_mut(id) {
-        grant.provider_snapshot = Some(snapshot);
-    }
-    if !store.provider_timer_running {
-        store.provider_timer_running = true;
-        let owner = Arc::downgrade(ctx.escalation_grants());
-        std::thread::spawn(move || provider_grant_expiry_timer(owner));
-    }
-}
-
-#[cfg(unix)]
-// A cancelled approval prompt sends no denial event. Expire its frozen state
-// without requiring a later request; a weak owner never keeps a context alive.
-fn provider_grant_expiry_timer(owner: std::sync::Weak<EscalationGrantState>) {
-    loop {
-        let next = {
-            let Some(owner) = owner.upgrade() else {
-                return;
-            };
-            let mut store = owner.inner_lock();
-            let payloads = store.take_unclaimable_payloads(Instant::now());
-            let next = store
-                .grants
-                .values()
-                .filter(|grant| grant.provider_snapshot.is_some())
-                .map(|grant| grant.expires_at)
-                .min();
-            if next.is_none() {
-                store.provider_timer_running = false;
-            }
-            drop(store);
-            delete_unclaimable_payloads(payloads);
-            let _ = sweep_provider_temp_layouts();
-            next
-        };
-        let Some(next) = next else {
-            return;
-        };
-        std::thread::sleep(next.saturating_duration_since(Instant::now()));
-    }
-}
-
-#[cfg(unix)]
-pub fn frozen_provider_approval(
-    ctx: &dyn SandboxHost,
-    id: &str,
-    principal: &AuthenticatedPrincipal,
-    input: &HashMap<String, String>,
-) -> Option<ProviderApprovalSnapshot> {
-    let store = ctx.escalation_grants().inner_lock();
-    let grant = store.grants.get(id)?;
-    if grant.consumed || grant.expires_at <= Instant::now() || grant.principal != *principal {
-        return None;
-    }
-    grant
-        .provider_snapshot
-        .as_ref()
-        .filter(|snapshot| snapshot.input == *input)
-        .cloned()
-}
+pub use provider_approval::{
+    frozen_provider_approval, save_provider_approval, ProviderApprovalSnapshot,
+};
 
 #[cfg(any(unix, windows))]
 pub(crate) mod escalation_grant_type;
