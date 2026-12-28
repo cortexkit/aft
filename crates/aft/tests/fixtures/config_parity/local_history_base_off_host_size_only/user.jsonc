@@ -1,0 +1,13 @@
+{
+  "backup": {
+    "enabled": false,
+    "max_depth": 7
+  },
+  "harnesses": {
+    "pi": {
+      "backup": {
+        "max_file_size": 8192
+      }
+    }
+  }
+}

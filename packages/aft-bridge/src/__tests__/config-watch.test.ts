@@ -44,6 +44,7 @@ import {
 type TestConfig = {
   remote_exec?: { enabled?: boolean; project_off?: boolean; default_demand?: string };
   durability?: { macos_full_sync?: boolean };
+  backup?: { enabled?: boolean; max_depth?: number };
   lsp?: { idle_minutes?: number | "never"; max_servers?: number; worker_rust_analyzers?: number };
   file_access?: { outside_project?: OutsideProject };
   sandbox?: { escape?: SandboxEscape; profile?: { head: "strict" | "standard" } };
@@ -113,6 +114,18 @@ describe("applyLiveConfigKeys", () => {
     expect(removed.applied).toEqual(["durability.macos_full_sync"]);
     expect(removed.deferred).toEqual([]);
     expect(removed.config.durability?.macos_full_sync).toBeUndefined();
+  });
+  test("local history applies live but changing the undo depth requires a restart", () => {
+    const current: TestConfig = { backup: { enabled: true, max_depth: 20 } };
+    const off = applyLiveConfigKeys(current, { backup: { enabled: false, max_depth: 7 } }, KEYS);
+    expect(off.config.backup).toEqual({ enabled: false, max_depth: 20 });
+    expect(off.applied).toEqual(["backup.enabled"]);
+    expect(off.deferred).toEqual(["backup.max_depth"]);
+
+    const omitted = applyLiveConfigKeys(off.config, { backup: { max_depth: 20 } }, KEYS);
+    expect(omitted.config.backup).toEqual({ max_depth: 20 });
+    expect(omitted.applied).toEqual(["backup.enabled"]);
+    expect(omitted.deferred).toEqual([]);
   });
   test("inspect categories and LSP idle minutes apply live without deferral", () => {
     const current: TestConfig = {

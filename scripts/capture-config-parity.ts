@@ -19,6 +19,7 @@ import { resolveSandboxEscape } from "../packages/aft-bridge/src/settings-shape.
 import { createSharedPoolOptions, defaultBridgeBootstrapDependencies } from "../packages/opencode-plugin/src/bridge-bootstrap.js";
 import {
   ConfigRejectedError,
+  getConfigValidationErrors as openCodeValidationErrors,
   loadAftConfig as loadOpenCodeAftConfig,
   resolvedDisabledTools as openCodeDisabledTools,
   resolvedIndexes as openCodeIndexes,
@@ -33,6 +34,7 @@ import type { PluginContext } from "../packages/opencode-plugin/src/types.js";
 import {
   buildConfigTierConfigureParams as buildPiConfigureParams,
   ConfigRejectedError as PiConfigRejectedError,
+  getConfigValidationErrors as piValidationErrors,
   loadAftConfig as loadPiAftConfig,
   resolvedDisabledTools as piDisabledTools,
   resolvedIndexes as piIndexes,
@@ -53,6 +55,7 @@ interface ParityCase {
   user?: TierContent;
   project?: TierContent;
   localSecretsEnabled?: boolean;
+  compareBackup?: { validationError?: string };
   compareSandboxEscape?: "explicit" | "default";
   // Only for a user file whose retired boolean is rewritten by the binary.
   binaryOutsideProject?: "refuse";
@@ -175,6 +178,18 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
         harness === "pi" ? loadPiAftConfig(projectDir) : loadOpenCodeAftConfig(projectDir);
       strictEqual(expected.rejected, undefined, "fixture should have been rejected");
       assertSharedDecisions(merged, harness, expected, projectDir);
+      if (caseDef.compareBackup) {
+        deepStrictEqual(merged.backup, expected.backup, "backup setting and whole-block overrides");
+        const diagnostics = harness === "pi" ? piValidationErrors() : openCodeValidationErrors();
+        const errorPath = caseDef.compareBackup.validationError;
+        strictEqual(diagnostics.length, errorPath === undefined ? 0 : 1, "backup config diagnostics");
+        if (errorPath !== undefined) {
+          strictEqual(diagnostics[0]?.message.startsWith(`${errorPath}:`), true, "discarded backup field");
+        }
+        if (expected.format_on_edit !== undefined) {
+          strictEqual(merged.format_on_edit, expected.format_on_edit, "unrelated setting alongside invalid backup");
+        }
+      }
       if (harness === "pi") {
         const storageDir = join(userDir, "storage");
         const params = buildPiConfigureParams(projectDir, { storage_dir: storageDir });
@@ -597,6 +612,72 @@ const CASES: ParityCase[] = [
     name: "backup_project_larger_cap",
     user: { backup: {} },
     project: { backup: { max_file_size: 128 * 1024 * 1024 } },
+  },
+  {
+    name: "local_history_base_off_host_depth_only",
+    user: { backup: { enabled: false, max_file_size: 8192 }, harnesses: { opencode: { backup: { max_depth: 7 } } } },
+    compareBackup: {},
+  },
+  {
+    name: "local_history_base_off_host_size_only",
+    harness: "pi",
+    user: { backup: { enabled: false, max_depth: 7 }, harnesses: { pi: { backup: { max_file_size: 8192 } } } },
+    compareBackup: {},
+  },
+  {
+    name: "local_history_base_off_host_on",
+    harness: "pi",
+    user: { backup: { enabled: false, max_depth: 7 }, harnesses: { pi: { backup: { enabled: true } } } },
+    compareBackup: {},
+  },
+  {
+    name: "local_history_base_on_host_off",
+    harness: "pi",
+    user: { backup: { enabled: true }, harnesses: { pi: { backup: { enabled: false } } } },
+    compareBackup: {},
+  },
+  {
+    name: "local_history_base_size_host_depth_only",
+    user: { backup: { max_file_size: 8192 }, harnesses: { opencode: { backup: { max_depth: 7 } } } },
+    compareBackup: {},
+  },
+  {
+    name: "local_history_base_off_invalid_sibling",
+    user: { backup: { enabled: false, max_depth: "bad", max_file_size: 8192 }, format_on_edit: true },
+    compareBackup: { validationError: "backup.max_depth" },
+  },
+  {
+    name: "local_history_host_off_invalid_sibling",
+    harness: "pi",
+    user: {
+      backup: { enabled: true, max_file_size: 8192 },
+      format_on_edit: false,
+      harnesses: { pi: { backup: { enabled: false, max_depth: "bad", max_file_size: 4096 }, format_on_edit: true } },
+    },
+    compareBackup: { validationError: "harnesses.pi.backup.max_depth" },
+  },
+  {
+    name: "local_history_base_unusable",
+    user: { backup: { enabled: "off", max_depth: 7 }, harnesses: { opencode: { backup: { enabled: true } } } },
+    compareBackup: { validationError: "backup.enabled" },
+  },
+  ...(["opencode", "pi"] as const).map((harness) => ({
+    name: `local_history_pi_unusable_${harness}`,
+    harness,
+    user: { backup: { enabled: true }, harnesses: { pi: { backup: { enabled: 1, max_depth: 7 } } } },
+    compareBackup: harness === "pi" ? { validationError: "harnesses.pi.backup.enabled" } : {},
+  })),
+  {
+    name: "local_history_project_cannot_enable",
+    harness: "pi",
+    user: { backup: { enabled: false, max_file_size: 8192 } },
+    project: { harnesses: { pi: { backup: { enabled: true, max_file_size: 0 } } } },
+    compareBackup: {},
+  },
+  {
+    name: "local_history_project_cannot_disable",
+    project: { backup: { enabled: false, max_depth: 7, max_file_size: 0 } },
+    compareBackup: {},
   },
   {
     name: "disabled_tools_project_safe",
