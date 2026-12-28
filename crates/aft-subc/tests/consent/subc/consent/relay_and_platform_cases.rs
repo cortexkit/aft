@@ -1486,11 +1486,10 @@ async fn macos_permission_cards_deduplicate_and_withdraw_on_readable_probe() {
     let program = std::env::var(LISTED_NAME).unwrap_or_else(|_| "ck-aft".into());
     assert_eq!(requests[0]["program"], program);
     let steps = requests[0]["steps"].as_str().unwrap();
-    assert!(
-        steps.contains(&format!(": allow {program} access to this folder")),
-        "{steps}"
+    assert_eq!(
+        steps,
+        format!("In System Settings → Privacy & Security → Files and Folders, allow {program} to access this folder. Then try again.")
     );
-    assert!(!steps.to_lowercase().contains("agent"), "{steps}");
     assert!(f.fake.calls("consent.await").is_empty());
     assert!(f.fake.calls("consent.withdraw").is_empty());
     // A readable-again observation withdraws the existing card, even when a
