@@ -488,3 +488,24 @@ fn backward_clock_does_not_change_the_boundary_or_reuse_a_fenced_steps_order() {
     assert_ne!(new.backup_id, old.backup_id);
     assert_ne!(new.history_generation, old.history_generation);
 }
+
+#[test]
+fn unreadable_database_rows_do_not_refuse_an_edit_after_a_toggle() {
+    let mut f = Fixture::new();
+    f.commit(BoundarySetting::Off);
+    f.commit(BoundarySetting::On);
+    let file = f.file("a");
+    let conn = Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&f.storage.join("aft.db")).unwrap(),
+    ));
+    f.backup.set_db_pool(conn.clone());
+    f.backup.set_db_harness(crate::harness::Harness::Pi);
+    f.backup.set_db_project_key("boundary-project".into());
+    conn.lock()
+        .unwrap()
+        .execute_batch("ALTER TABLE backups RENAME TO unreadable_backups")
+        .unwrap();
+    assert!(f.edit(&file, "edited").is_some());
+    f.backup.restore_latest(SESSION, &file).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+}

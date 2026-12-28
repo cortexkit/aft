@@ -1694,12 +1694,11 @@ impl BackupStore {
         let disk_has_stack = self.load_from_disk_if_needed_locked(session, key)?;
         if !disk_has_stack && !self.history_admission().generation().is_initial() {
             // SQLite rows can outlive a disk index. Keep their IDs reserved
-            // even when the steps belong to another history generation.
-            if let Some(Err(message)) = self.load_from_db_if_present(session, key) {
-                return Err(AftError::IoError {
-                    path: key.display().to_string(),
-                    message,
-                });
+            // even when the steps belong to another history generation. If
+            // they can't be read, a reused ID only costs the new step its
+            // mirror row: undo reads the disk stack. The edit must go on.
+            if let Some(Err(error)) = self.load_from_db_if_present(session, key) {
+                crate::slog_warn!("older backup ids not reserved for {key:?}: {error}");
             }
         }
         Ok(disk_lock)
