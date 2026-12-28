@@ -219,7 +219,7 @@ pub(super) fn render_compressed_with_recovery(
         offset_hint_eligible: compressed.offset_hint_eligible,
         offset_start_line: compressed.offset_start_line,
         byte_truncated: input_truncated,
-        disk_truncated_prefix_bytes: disk_truncation.total_prefix_bytes(),
+        disk_truncation,
         output_path: output_path.clone(),
         stderr_path: stderr_path.clone(),
         include_stderr_path,

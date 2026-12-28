@@ -173,6 +173,7 @@ pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, Se
 #[path = "../secret_custody.rs"]
 mod secret_custody;
 mod terminal_preview;
+mod terminal_reply;
 #[path = "../terminal_transition.rs"]
 mod terminal_transition;
 use saved_delivery::list_delivery_gaps;
@@ -942,7 +943,7 @@ struct RecoveryContext {
     offset_hint_eligible: bool,
     offset_start_line: Option<usize>,
     byte_truncated: bool,
-    disk_truncated_prefix_bytes: u64,
+    disk_truncation: DiskTruncation,
     output_path: Option<String>,
     stderr_path: Option<String>,
     include_stderr_path: bool,
@@ -999,9 +1000,12 @@ fn completion_estimated_bytes(completion: &BgCompletion) -> u64 {
 }
 
 impl RecoveryContext {
+    fn disk_truncated_prefix_bytes(&self) -> u64 {
+        self.disk_truncation.total_prefix_bytes()
+    }
     fn has_visible_drop(&self) -> bool {
         self.byte_truncated
-            || self.disk_truncated_prefix_bytes > 0
+            || self.disk_truncated_prefix_bytes() > 0
             || self.had_inner_drop
             || !self.dropped_by_class.is_empty()
     }

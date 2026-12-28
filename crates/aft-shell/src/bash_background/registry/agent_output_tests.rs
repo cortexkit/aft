@@ -43,15 +43,23 @@ fn agent_output_terminal_cache_reuses_only_clean_summaries_and_never_changes_art
 fn agent_output_structured_result_masks_before_its_cut() {
     let registry = BgTaskRegistry::default();
     let root = tempfile::tempdir().unwrap();
-    let input = format!(
-        "{} {KEY} {}\nlast row\n",
-        ".".repeat(512 * 1024 - 15),
-        ".".repeat(600 * 1024)
-    );
+    let half = 512 * 1024;
+    let middle = 128 * 1024;
+    let mut input = ".".repeat(2 * half + middle);
+    // Both cuts bisect a credential. Only the head contains its first byte.
+    let protected = format!(" {KEY} ");
+    for boundary in [half, half + middle] {
+        let start = boundary - 15;
+        input.replace_range(start..start + protected.len(), &protected);
+    }
+    let end = "\nlast row\n";
+    input.replace_range(input.len() - end.len().., end);
     let (id, task) = insert_terminal_piped_task(&registry, &root, "cmd", &input, "", false);
     let result = registry.structured_output(&id, SESSION).unwrap();
     assert!(result.truncated);
     assert!(result.output.contains("last row"));
+    assert!(result.output.contains("[... 131072 bytes omitted ...]"));
+    assert_eq!(result.output.matches(SECRET_PLACEHOLDER).count(), 1);
     assert!(!result.output.contains("ghp_"));
     assert!(!result.output.contains("XXXXXXXX"));
     assert_eq!(

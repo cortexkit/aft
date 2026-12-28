@@ -8,9 +8,10 @@
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::PathBuf;
 
-use super::{ArtifactSource, BgBuffer, ValidatedArtifact};
+use super::{ArtifactSource, BgBuffer, DiskTruncation, ValidatedArtifact};
 
 /// Bytes copied per read while writing the combined file.
 const COPY_CHUNK_BYTES: u64 = 1024 * 1024;
@@ -36,6 +37,8 @@ enum Segment<'a> {
     /// The newline that keeps stderr from continuing stdout's unfinished last line.
     Separator,
 }
+
+type ProjectCapture<'a> = &'a dyn Fn(&mut ValidatedArtifact, u64, Range<u64>, bool) -> String;
 
 impl Segment<'_> {
     fn len(&self) -> u64 {
@@ -73,55 +76,39 @@ impl BgBuffer {
             &mut dyn FnMut(&mut File) -> io::Result<()>,
         ) -> io::Result<Option<PathBuf>>,
     ) -> io::Result<StructuredOutput> {
-        self.structured_output_for_reply(max_bytes, dropped_prefix_bytes, combined, None)
+        self.structured_output_for_reply(
+            max_bytes,
+            DiskTruncation {
+                combined_prefix_bytes: dropped_prefix_bytes,
+                ..DiskTruncation::default()
+            },
+            combined,
+            None,
+        )
     }
 
     pub(crate) fn structured_output_for_reply(
         &self,
         max_bytes: usize,
-        dropped_prefix_bytes: u64,
+        disk_truncation: DiskTruncation,
         combined: impl FnOnce(
             u64,
             &mut dyn FnMut(&mut File) -> io::Result<()>,
         ) -> io::Result<Option<PathBuf>>,
-        project: Option<&dyn Fn(&str) -> String>,
+        project: Option<ProjectCapture<'_>>,
     ) -> io::Result<StructuredOutput> {
-        let mut segments = self.output_segments()?;
+        let dropped_prefix_bytes = disk_truncation.total_prefix_bytes();
+        let mut segments = self.output_segments(disk_truncation)?;
         let total: u64 = segments.iter().map(Segment::len).sum();
-        let projected = if let Some(project) = project {
-            let mut input = Vec::new();
-            let mut skipped = 0;
-            for segment in &mut segments {
-                let mut bytes = segment.read(0, segment.len())?;
-                if matches!(segment, Segment::File { removed, .. } if *removed > 0)
-                    && !bytes.is_empty()
-                {
-                    let start = bytes
-                        .iter()
-                        .position(|byte| *byte == b'\n')
-                        .map_or(bytes.len(), |index| index + 1);
-                    bytes.drain(..start);
-                    skipped += start;
-                }
-                input.extend(bytes);
-            }
-            let mut output = project(&String::from_utf8_lossy(&input));
-            if skipped > 0 {
-                output.insert_str(0, &format!("...<truncated {skipped} bytes>...\n"));
-            }
-            Some(output.into_bytes())
-        } else {
-            None
-        };
-        let visible_total = projected.as_ref().map_or(total, |bytes| bytes.len() as u64);
         let max = max_bytes as u64;
-        if visible_total <= max {
-            let bytes = match projected {
-                Some(bytes) => bytes,
-                None => read_logical(&mut segments, 0, total)?,
+        if total <= max {
+            let output = if let Some(project) = project {
+                project_logical(&mut segments, 0..total, project)
+            } else {
+                String::from_utf8_lossy(&read_logical(&mut segments, 0, total)?).into_owned()
             };
             return Ok(StructuredOutput {
-                output: String::from_utf8_lossy(&bytes).into_owned(),
+                output,
                 truncated: dropped_prefix_bytes > 0,
                 full_output_path: None,
                 full_output_error: None,
@@ -129,39 +116,35 @@ impl BgBuffer {
         }
         let head_len = max / 2;
         let tail_len = max - head_len;
-        let (head, tail) = if let Some(projected) = &projected {
+        let (head, tail) = if let Some(project) = project {
             (
-                &projected[..head_len as usize],
-                &projected[(visible_total - tail_len) as usize..],
+                project_logical(&mut segments, 0..head_len, project),
+                project_logical(&mut segments, total - tail_len..total, project),
             )
         } else {
             let head = read_logical(&mut segments, 0, head_len)?;
             let tail = read_logical(&mut segments, total - tail_len, tail_len)?;
-            return finish_cut(
-                segments,
-                total,
-                dropped_prefix_bytes,
-                combined,
-                &head,
-                &tail,
-            );
+            (decode_head(&head), decode_tail(&tail))
         };
         finish_cut(
             segments,
-            visible_total,
+            total - max,
             dropped_prefix_bytes,
             combined,
-            head,
-            tail,
+            &head,
+            &tail,
         )
     }
 
-    fn output_segments(&self) -> io::Result<Vec<Segment<'_>>> {
+    fn output_segments(&self, disk_truncation: DiskTruncation) -> io::Result<Vec<Segment<'_>>> {
         match self {
-            Self::Pty { combined } => Ok(vec![open_segment(combined)?]),
+            Self::Pty { combined } => Ok(vec![open_segment(
+                combined,
+                disk_truncation.combined_prefix_bytes,
+            )?]),
             Self::Pipes { stdout, stderr } => {
-                let mut stdout = open_segment(stdout)?;
-                let stderr = open_segment(stderr)?;
+                let mut stdout = open_segment(stdout, disk_truncation.stdout_prefix_bytes)?;
+                let stderr = open_segment(stderr, disk_truncation.stderr_prefix_bytes)?;
                 let stdout_len = stdout.len();
                 let separate =
                     stdout_len > 0 && stderr.len() > 0 && stdout.read(stdout_len - 1, 1)? != b"\n";
@@ -178,21 +161,16 @@ impl BgBuffer {
 
 fn finish_cut(
     mut segments: Vec<Segment<'_>>,
-    visible_total: u64,
+    omitted: u64,
     dropped_prefix_bytes: u64,
     combined: impl FnOnce(
         u64,
         &mut dyn FnMut(&mut File) -> io::Result<()>,
     ) -> io::Result<Option<PathBuf>>,
-    head: &[u8],
-    tail: &[u8],
+    head: &str,
+    tail: &str,
 ) -> io::Result<StructuredOutput> {
-    let omitted = visible_total - head.len() as u64 - tail.len() as u64;
-    let output = format!(
-        "{}\n\n[... {omitted} bytes omitted ...]\n\n{}",
-        decode_head(head),
-        decode_tail(tail)
-    );
+    let output = format!("{head}\n\n[... {omitted} bytes omitted ...]\n\n{tail}");
     let mut result = StructuredOutput {
         output,
         truncated: true,
@@ -226,8 +204,44 @@ fn finish_cut(
     Ok(result)
 }
 
+/// Project just the head or tail of the logical output, keeping the capture
+/// boundaries so the masker can read its halo before adding a separator.
+fn project_logical(
+    segments: &mut [Segment<'_>],
+    range: Range<u64>,
+    project: ProjectCapture<'_>,
+) -> String {
+    let mut output = String::new();
+    let mut offset = 0;
+    for segment in segments {
+        let end = offset + segment.len();
+        let from = range.start.max(offset);
+        let to = range.end.min(end);
+        if from < to {
+            match segment {
+                Segment::File {
+                    file, len, removed, ..
+                } => {
+                    output.push_str(&project(
+                        file,
+                        *len,
+                        from - offset..to - offset,
+                        *removed > 0,
+                    ));
+                }
+                Segment::Separator => output.push('\n'),
+            }
+        }
+        offset = end;
+        if offset >= range.end {
+            break;
+        }
+    }
+    output
+}
+
 /// Open one capture and note its length now, so a later read cannot see more.
-fn open_segment(source: &ArtifactSource) -> io::Result<Segment<'_>> {
+fn open_segment(source: &ArtifactSource, cached_removed: u64) -> io::Result<Segment<'_>> {
     let (file, len, removed) = match source {
         ArtifactSource::Registered { paths, artifact } => {
             super::super::capture_cut::sample_with_cut(paths, *artifact)?
@@ -239,7 +253,7 @@ fn open_segment(source: &ArtifactSource) -> io::Result<Segment<'_>> {
         source,
         file,
         len,
-        removed,
+        removed: removed.max(cached_removed),
     })
 }
 

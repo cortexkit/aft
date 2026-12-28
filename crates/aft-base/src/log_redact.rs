@@ -202,13 +202,20 @@ const SHELL_FORMAT_TRIGGERS: &[&str] = &[
     "pass=",
 ];
 
+static SHELL_FORMAT_TRIGGER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    let alternatives: Vec<_> = SHELL_FORMAT_TRIGGERS
+        .iter()
+        .chain(KEY_TOKEN_PREFIXES)
+        .map(|trigger| regex::escape(trigger))
+        .collect();
+    let pattern = format!("(?i-u:{})", alternatives.join("|"));
+    compile(&pattern)
+});
+
 /// A conservative prefilter, not a second masker. A complete capture with no
 /// trigger cannot contain any format recognized by `redact_with_range`.
 pub fn shells_may_need_format_context(text: &str) -> bool {
-    SHELL_FORMAT_TRIGGERS
-        .iter()
-        .chain(KEY_TOKEN_PREFIXES)
-        .any(|trigger| contains_ignore_ascii_case(text, trigger))
+    SHELL_FORMAT_TRIGGER_PATTERN.is_match(text)
 }
 
 pub fn shells_format_scan_overlap() -> usize {

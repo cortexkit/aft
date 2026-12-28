@@ -625,7 +625,10 @@ fn unreadable_recovery(include_stderr_path: bool, prefix_bytes: u64) -> Recovery
         offset_hint_eligible: false,
         offset_start_line: None,
         byte_truncated: true,
-        disk_truncated_prefix_bytes: prefix_bytes,
+        disk_truncation: DiskTruncation {
+            stdout_prefix_bytes: prefix_bytes,
+            ..DiskTruncation::default()
+        },
         output_path: None,
         stderr_path: None,
         include_stderr_path,
@@ -647,7 +650,10 @@ fn recovery_marker_reports_disk_prefix_truncation_as_retained_output() {
         offset_hint_eligible: false,
         offset_start_line: None,
         byte_truncated: false,
-        disk_truncated_prefix_bytes: 4096,
+        disk_truncation: DiskTruncation {
+            stdout_prefix_bytes: 4096,
+            ..DiskTruncation::default()
+        },
         output_path: Some("/tmp/stdout".to_string()),
         stderr_path: None,
         include_stderr_path: false,
@@ -827,14 +833,22 @@ fn unknown_bash_result_withholds_output_when_restart_secrets_are_unavailable() {
         &registry,
         &dir,
         "printf output",
-        "opaque-deploy-credential\n",
+        "opaque-deploy-credential\nghp_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\n",
         "",
         false,
     );
     *task.completion_secrets.lock().unwrap() = None;
-    let frame = registry.unknown_bash_result_for_task(&id, "session");
-    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
-    let text = body["content"][0]["text"].as_str().unwrap();
+    let reply = || {
+        let frame = registry.unknown_bash_result_for_task(&id, "session");
+        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        body["content"][0]["text"].as_str().unwrap().to_owned()
+    };
+    let known_values_only = reply();
+    assert!(known_values_only.contains("opaque-deploy-credential"));
+    assert!(known_values_only.contains(crate::log_redact::SECRET_PLACEHOLDER));
+    assert!(!known_values_only.contains("ghp_"));
+    task.lock_state().unwrap().metadata.completion_has_secret_placeholders = Some(true);
+    let text = reply();
     assert!(
         text.contains(super::completion_preview::RESTART_PREVIEW_WITHHELD),
         "{text}"

@@ -210,6 +210,69 @@ fn agent_output_watch_matches_raw_but_only_echoes_the_literal_pattern() {
     assert!(!reply.data.to_string().contains("cfat_XXXXXXXXXX"));
 }
 
+#[test]
+fn agent_watch_masks_a_key_and_keeps_plain_matches_in_a_long_line() {
+    let subject = Subject::local("printf 'ready\\n'; sleep 60", HardKill::Default).ready();
+    let key = format!("ghp_{:048}", 0);
+    let path = subject.paths().stdout;
+    let first = format!(
+        "{} {key} first {}\n",
+        ".".repeat(120),
+        ".".repeat(20 * 1024)
+    );
+    append(&path, first.as_bytes());
+    // Put the raw page boundary at a space inside a JSON credential; the
+    // page reader does not move a boundary between separate words.
+    let page_bytes = crate::bash_background::registry::ARTIFACT_PAGE_BYTES;
+    let prefix = format!("{} {{\"password\":\"synthetic-key", ".".repeat(4000));
+    let filled = std::fs::metadata(&path).unwrap().len() as usize;
+    let gap = page_bytes - filled - prefix.len();
+    let filler: Vec<u8> = (0..gap)
+        .map(|i| {
+            if i % 16 == 15 || i == gap - 1 {
+                b'\n'
+            } else {
+                b'.'
+            }
+        })
+        .collect();
+    append(&path, &filler);
+    let second = format!(
+        "{prefix} across-page\"}} second {}\n",
+        ".".repeat(16 * 1024)
+    );
+    append(&path, second.as_bytes());
+    let first_page = subject
+        .registry
+        .read_artifact_page(&subject.task_id, SESSION, TaskArtifact::Stdout, 0)
+        .unwrap();
+    assert!(first_page.bytes.ends_with(b"\"password\":\"synthetic-key"));
+    for (pattern, expected) in [
+        (r"ghp_[0-9]+ first", "<REDACTED_SECRET> first"),
+        (
+            r"synthetic-key across-page",
+            "\"password\":\"<REDACTED_SECRET>\"",
+        ),
+        ("second", "second"),
+    ] {
+        let mut watch = subject.job(None);
+        watch.pattern = Some(WaitPattern::Regex(
+            regex::bytes::Regex::new(pattern).unwrap(),
+        ));
+        let waited = watch
+            .wait(&crate::executor::JobCancellation::new())
+            .unwrap();
+        let reply = watch.reply(
+            "long",
+            watch.observed_status(PREVIEW_BYTES).unwrap(),
+            &waited,
+        );
+        assert_eq!(reply.data["waited"]["match"], expected);
+        assert!(!reply.data.to_string().contains(&key));
+        assert!(!reply.data.to_string().contains("synthetic-key across-page"));
+    }
+}
+
 /// Runs `event` after a few looks that found nothing. The very next look has
 /// to end the wait: looking a second time after the event fails the test.
 fn after_quiet_looks(event: impl FnOnce() + 'static) -> HookGuard {

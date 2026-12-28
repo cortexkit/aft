@@ -440,6 +440,7 @@ fn window_needs_mask(text: &str, secrets: &SecretValues, ticket: Option<&str>) -
 /// caller masks the whole capture as before.
 ///
 /// `None` when the capture is unreadable or over the disk cap.
+#[cfg(test)]
 pub(crate) fn capture_needs_full_mask(
     buffer: &BgBuffer,
     secrets: &SecretValues,

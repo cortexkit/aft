@@ -47,10 +47,13 @@ impl BgTaskRegistry {
             (None, Some(paths)) => paths,
             _ => return Err(unavailable()),
         };
-        let sample = |artifact| sample_with_cut(paths, artifact).map_err(|_| unavailable());
-        let (stdout, stdout_len, stdout_cut) = sample(TaskArtifact::Stdout)?;
-        let (stderr, stderr_len, stderr_cut) = sample(TaskArtifact::Stderr)?;
-        if stdout_len == 0 && stderr_len == 0 {
+        #[cfg(test)]
+        buffer::bump_tail_read_count_for_path(&paths.stdout);
+        let stdout = sample_with_cut(paths, TaskArtifact::Stdout);
+        let stderr = sample_with_cut(paths, TaskArtifact::Stderr);
+        let stdout_len = stdout.as_ref().map_or(0, |(_, len, _)| *len);
+        let stderr_len = stderr.as_ref().map_or(0, |(_, len, _)| *len);
+        if stdout.is_ok() && stderr.is_ok() && stdout_len == 0 && stderr_len == 0 {
             return Ok((String::new(), 0));
         }
         let separator = usize::from(stdout_len != 0 && stderr_len != 0);
@@ -59,10 +62,6 @@ impl BgTaskRegistry {
             stderr_len,
             preview_bytes.saturating_sub(separator),
         );
-        let stdout = TailWindow::read(stdout, stdout_len, stdout_cut, stdout_budget)?;
-        let stderr = TailWindow::read(stderr, stderr_len, stderr_cut, stderr_budget)?;
-
-        // Capture reads above hold neither the task state nor its secrets.
         let metadata = if let Some(task) = &task {
             let state = task.lock_state().map_err(|_| unavailable())?;
             state.metadata.clone()
@@ -80,12 +79,49 @@ impl BgTaskRegistry {
         };
         let values = agent_secret_values(&metadata, task.as_deref())?;
         let digest = metadata.completion_ticket_digest.as_deref();
-        let (stdout, stdout_omitted) = stdout.render(&values, digest, capture_is_live)?;
-        let (stderr, stderr_omitted) = stderr.render(&values, digest, capture_is_live)?;
-        Ok((
-            buffer::combine_streams(&stdout, &stderr),
-            stdout_omitted.saturating_add(stderr_omitted),
-        ))
+        let mut gaps = Vec::new();
+        let mut render = |sample: std::io::Result<_>,
+                          budget: usize,
+                          label,
+                          preserve_header|
+         -> Result<_, UnavailablePreview> {
+            let (mut file, len, cut): (ValidatedArtifact, u64, u64) = match sample {
+                Ok(sample) => sample,
+                Err(error) => {
+                    gaps.push(buffer::read_gap(label, &error));
+                    return Ok((String::new(), 0));
+                }
+            };
+            let header = if preserve_header && cut == 0 && len > budget as u64 {
+                use super::super::escape_output::{header_len, MAX_HEADER_BYTES};
+                let bytes = file
+                    .read_range(0, len.min(MAX_HEADER_BYTES))
+                    .unwrap_or_default();
+                String::from_utf8_lossy(&bytes[..header_len(&bytes)]).into_owned()
+            } else {
+                String::new()
+            };
+            let window = match TailWindow::read(file, len, cut, budget.saturating_sub(header.len()))
+            {
+                Ok(window) => window,
+                Err(error) => {
+                    gaps.push(buffer::read_gap(label, &error));
+                    return Ok((String::new(), 0));
+                }
+            };
+            let (mut text, mut omitted) = window.render(&values, digest, capture_is_live)?;
+            if !header.is_empty() && omitted >= header.len() as u64 {
+                let masked = super::agent_output::mask_text(&header, &values, digest)?;
+                text.insert_str(0, &masked);
+                omitted -= header.len() as u64;
+            }
+            Ok((text, omitted))
+        };
+        let (stdout, stdout_omitted) = render(stdout, stdout_budget, "stdout", true)?;
+        let (stderr, stderr_omitted) = render(stderr, stderr_budget, "stderr", false)?;
+        let mut text = buffer::combine_streams(&stdout, &stderr);
+        buffer::push_read_gaps(&mut text, &gaps);
+        Ok((text, stdout_omitted.saturating_add(stderr_omitted)))
     }
 }
 
@@ -93,6 +129,7 @@ struct TailWindow {
     bytes: Vec<u8>,
     source_start: u64,
     budget: usize,
+    cut: u64,
 }
 
 impl TailWindow {
@@ -101,19 +138,17 @@ impl TailWindow {
         len: u64,
         removed: u64,
         budget: usize,
-    ) -> Result<Self, UnavailablePreview> {
-        let unavailable = || UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD);
+    ) -> std::io::Result<Self> {
         let source_start = len.saturating_sub(WATCH_PREVIEW_SOURCE_BYTES as u64);
-        let bytes = file
-            .read_range(source_start, len - source_start)
-            .map_err(|_| unavailable())?;
+        let bytes = file.read_range(source_start, len - source_start)?;
         if bytes.len() as u64 != len - source_start {
-            return Err(unavailable());
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
         Ok(Self {
             bytes,
             source_start: removed.saturating_add(source_start),
             budget,
+            cut: removed,
         })
     }
 
@@ -134,34 +169,55 @@ impl TailWindow {
         if end == 0 {
             return Ok((String::new(), 0));
         }
-        let whole_start = if self.source_start == 0 {
-            0
-        } else {
+        let whole_start = if self.cut != 0 && self.source_start == self.cut {
+            let cap = end.min(super::completion_preview::WATCH_PREVIEW_LINE_CAP_BYTES);
+            self.bytes[..cap]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(cap, |index| index + 1)
+        } else if self.source_start > self.cut {
+            // The bounded tail has no earlier context for its first line.
             self.bytes[..end]
                 .iter()
                 .position(|byte| *byte == b'\n')
                 .map_or(end, |index| index + 1)
+        } else {
+            0
         };
-        if whole_start == end {
-            return Ok((String::new(), self.source_start.saturating_add(end as u64)));
+        let raw = &self.bytes[..end];
+        let mut start = tail_start(raw, self.budget, self.source_start == 0).max(whole_start);
+        let render = |start| {
+            if start == end {
+                return Ok(String::new());
+            }
+            BgTaskRegistry::mask_bounded_preview(
+                &self.bytes,
+                start..end,
+                (self.source_start == self.cut, true),
+                values,
+                digest,
+                WATCH_PREVIEW_SOURCE_BYTES,
+            )
+            .map(|(text, _)| text)
+        };
+        let mut text = render(start)?;
+        if text.len() > self.budget {
+            // Find the extra cut in raw coordinates. Replacement characters and
+            // placeholders can be longer than the bytes that produced them.
+            let (mut low, mut high) = (start + 1, end);
+            while low < high {
+                let middle = low + (high - low) / 2;
+                let candidate = tail_start(raw, end - middle, true);
+                if render(candidate)?.len() <= self.budget {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            start = tail_start(raw, end - high, true);
+            text = render(start)?;
         }
-        let start =
-            tail_start(&self.bytes[..end], self.budget, self.source_start == 0).max(whole_start);
-        let (text, _) = BgTaskRegistry::mask_bounded_preview(
-            &self.bytes,
-            start..end,
-            (self.source_start == 0, true),
-            values,
-            digest,
-            WATCH_PREVIEW_SOURCE_BYTES,
-        )?;
-        // Lossy UTF-8 conversion and redaction placeholders can grow the text.
-        let extra = tail_start(text.as_bytes(), self.budget, true);
-        Ok((
-            text[extra..].to_owned(),
-            self.source_start
-                .saturating_add(start as u64 + extra as u64),
-        ))
+        Ok((text, self.source_start.saturating_add(start as u64)))
     }
 }
 
@@ -182,6 +238,7 @@ pub(super) fn ready_end(bytes: &[u8], values: &SecretValues) -> usize {
         .into_iter()
         .chain(open_json)
         .chain(unfinished_key_word_at_end(&text).then_some(bytes.len()))
+        .chain(unfinished_url_password_at_end(&text).then_some(bytes.len()))
         .min();
     unfinished_start.map_or(bytes.len(), |start| {
         bytes[..start]
@@ -191,13 +248,43 @@ pub(super) fn ready_end(bytes: &[u8], values: &SecretValues) -> usize {
     })
 }
 
+fn unfinished_url_password_at_end(text: &str) -> bool {
+    let word = text.rsplit(char::is_whitespace).next().unwrap_or_default();
+    let Some((_, authority)) = word.rsplit_once("://") else {
+        return false;
+    };
+    if authority.starts_with('[') {
+        return false;
+    }
+    let Some((user, password)) = authority.split_once(':') else {
+        return false;
+    };
+    !user.is_empty()
+        && !password.is_empty()
+        && !authority.contains(['@', '/', '?', '#'])
+        && !(password.len() <= 5 && password.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 fn tail_start(bytes: &[u8], budget: usize, starts_capture: bool) -> usize {
     let mut start = bytes.len().saturating_sub(budget);
     if start == 0 && starts_capture {
         return start;
     }
-    while bytes.get(start).is_some_and(|byte| byte & 0xC0 == 0x80) {
-        start += 1;
+    if bytes.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
+        let lead = (start.saturating_sub(3)..start)
+            .rev()
+            .find(|&at| bytes[at] & 0xc0 != 0x80);
+        if let Some(lead) = lead {
+            let width = bytes[lead].leading_ones() as usize;
+            if (2..=4).contains(&width)
+                && lead + width > start
+                && bytes
+                    .get(lead..lead + width)
+                    .is_some_and(|ch| std::str::from_utf8(ch).is_ok())
+            {
+                start = lead + width;
+            }
+        }
     }
     if start == 0 || bytes[start - 1] != b'\n' {
         let tail = &bytes[start..];
@@ -306,6 +393,72 @@ mod tests {
             ),
             6
         );
+    }
+
+    #[test]
+    fn running_raw_preview_holds_an_unfinished_url_password_until_the_host_arrives() {
+        use std::io::Write as _;
+        let registry = BgTaskRegistry::default();
+        let root = tempfile::tempdir().unwrap();
+        let output = "ready\nhttps://user:synthetic-password";
+        let (id, task) = insert_terminal_piped_task(&registry, &root, "cmd", output, "", false);
+        let render = || {
+            registry
+                .masked_pipe_tail(&id, "session", None, true)
+                .unwrap()
+                .0
+        };
+        assert_eq!(render(), "ready\n");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&task.paths.stdout)
+            .unwrap()
+            .write_all(b"@example.invalid\nhttp://localhost:8080")
+            .unwrap();
+        let text = render();
+        assert!(text.contains("https://***@example.invalid"), "{text:?}");
+        assert!(text.ends_with("http://localhost:8080"), "{text:?}");
+        assert!(!text.contains("synthetic-password"), "{text:?}");
+    }
+
+    #[test]
+    fn ready_end_holds_long_numeric_url_passwords_but_keeps_ports() {
+        let values = SecretValues::default();
+        let password = b"ready\nhttps://user:123456";
+        let port = b"ready\nhttp://localhost:65535";
+        assert_eq!(ready_end(password, &values), b"ready\n".len());
+        assert_eq!(ready_end(port, &values), port.len());
+    }
+
+    #[test]
+    fn ready_end_keeps_bracketed_ipv6_authorities() {
+        let values = SecretValues::default();
+        for complete in [
+            b"ready\nhttp://[::1]:8080".as_slice(),
+            b"ready\nhttps://user:pass@[::1]".as_slice(),
+        ] {
+            assert_eq!(ready_end(complete, &values), complete.len());
+        }
+        assert_eq!(
+            ready_end(b"ready\nhttps://user:secret", &values),
+            b"ready\n".len()
+        );
+    }
+
+    #[test]
+    fn tail_omission_counts_raw_invalid_utf8_bytes() {
+        let bytes = vec![0x80; RUNNING_OUTPUT_PREVIEW_BYTES];
+        let (text, omitted) = TailWindow {
+            bytes,
+            source_start: 0,
+            budget: RUNNING_OUTPUT_PREVIEW_BYTES,
+            cut: 0,
+        }
+        .render(&SecretValues::default(), None, false)
+        .unwrap();
+        let shown = RUNNING_OUTPUT_PREVIEW_BYTES / '\u{fffd}'.len_utf8();
+        assert_eq!(text, "\u{fffd}".repeat(shown));
+        assert_eq!(omitted, (RUNNING_OUTPUT_PREVIEW_BYTES - shown) as u64);
     }
 
     #[test]
