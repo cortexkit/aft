@@ -240,11 +240,15 @@ impl LspManager {
                 continue;
             }
 
+            let uri = path.selection_uri()?;
+            if let Err(err) = self.release_document_uri(&key, &path, &uri) {
+                first_error.get_or_insert(err);
+                continue;
+            }
             let version = self
                 .documents
                 .get(&key)
                 .map_or(FIRST_VERSION, DocumentStore::next_open_version);
-            let uri = path.selection_uri()?;
             let language_id = language_id_for_path(path.selected(), Some(content)).to_string();
             let mut sync_order = None;
             if let Some(client) = self.clients.get_mut(&key) {

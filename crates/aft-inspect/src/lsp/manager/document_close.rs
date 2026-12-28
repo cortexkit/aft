@@ -152,6 +152,19 @@ impl LspManager {
         )
     }
 
+    /// Close a document whose name the server is about to get for another file.
+    pub(super) fn close_replaced_document(
+        &mut self,
+        key: &ServerKey,
+        canonical_path: &Path,
+    ) -> Result<(), LspError> {
+        self.close_documents_at_path(
+            canonical_path,
+            std::slice::from_ref(key),
+            DocumentClose::DiscardDiagnostics,
+        )
+    }
+
     fn close_documents_at_path(
         &mut self,
         canonical_path: &Path,

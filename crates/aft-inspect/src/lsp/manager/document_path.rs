@@ -87,6 +87,10 @@ impl LspManager {
         let language_id = language_id_for_path(path.selected(), Some(&content)).to_string();
         let mut opened = Vec::with_capacity(targets.len());
         for key in targets {
+            if let Err(err) = self.release_document_uri(&key, path, &uri) {
+                let _ = self.close_inspect_documents(&canonical_path, &opened);
+                return Err(err);
+            }
             self.invalidate_diagnostic_content_for_open(&key, &canonical_path, &content);
             let version = self
                 .documents
@@ -152,6 +156,31 @@ impl LspManager {
             .and_then(|store| store.alias_uri(canonical))
             .cloned()
             .map_or_else(|| uri_for_path(canonical), Ok)
+    }
+
+    /// Close another file's document that the server still has under `uri`.
+    /// A link that now leads elsewhere, or that a file replaced or was replaced
+    /// by, gives one name to two files in turn. A server may have only one open
+    /// document per name.
+    pub(super) fn release_document_uri(
+        &mut self,
+        key: &ServerKey,
+        path: &DocumentPath,
+        uri: &lsp_types::Uri,
+    ) -> Result<(), LspError> {
+        let Some(store) = self.documents.get(key) else {
+            return Ok(());
+        };
+        let linked = store.canonical_for_alias(uri).map(Path::to_path_buf);
+        // Not `uri_to_path`: it follows the link to the new file.
+        let name = path.selected();
+        let plain = store.alias_uri(name).is_none().then(|| name.to_path_buf());
+        for previous in [linked, plain].into_iter().flatten() {
+            if previous != path.canonical {
+                self.close_replaced_document(key, &previous)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn diagnostic_path(&self, key: &ServerKey, uri: &lsp_types::Uri) -> Option<PathBuf> {
