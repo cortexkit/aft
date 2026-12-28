@@ -432,27 +432,46 @@ fn config_settings_hides_plugin_only_settings_but_accepts_their_values() {
 }
 
 #[test]
-fn config_settings_hides_local_secrets_but_accepts_user_opt_in() {
+fn config_settings_shows_sign_in_switch_as_user_only_opt_in() {
     let schema = validated();
     let declaration = settings_declaration();
-    for path in [
-        "/properties/secrets",
-        "/properties/secrets/properties/local",
-        "/properties/secrets/properties/local/properties/enabled",
-    ] {
-        for served in [&declaration, schema.normalized()] {
-            let node = served.pointer(path).expect("local secret setting exists");
-            assert_eq!(node["x-ck-hidden"], true, "{path}");
-            assert!(node.get("x-ck-level").is_none(), "{path}");
+    for served in [&declaration, schema.normalized()] {
+        let sign_ins = &served["properties"]["secrets"];
+        let cards = &sign_ins["properties"]["local"];
+        let toggle = &cards["properties"]["enabled"];
+        for (node, title) in [
+            (sign_ins, "Sign-ins"),
+            (cards, "Sign-in cards"),
+            (toggle, "Ask before a Fonso's command uses your sign-ins"),
+        ] {
+            assert_ne!(node["x-ck-hidden"], true, "{title}");
+            assert_eq!(node["title"], title);
+            assert_eq!(node["x-ck-level"], "expert", "{title}");
+            assert_eq!(node["x-ck-layers"], json!(["user"]), "{title}");
+            assert!(node.get("x-ck-guards").is_none(), "{title}");
+            assert!(node.get("x-ck-safety").is_none(), "{title}");
         }
+        assert_eq!(toggle["description"], "When a command needs your password for sudo, your SSH key or your Git login, a card asks you. The command uses it, and the Fonso never sees it. On Windows there is no card for sudo. If the sandbox is off, a command can also use your SSH keys without a card.");
+        assert_eq!(toggle["type"], "boolean");
+        assert_eq!(toggle["default"], false);
+        assert_eq!(toggle["x-ck-apply"], "module_restart");
     }
+
+    let opt_in = json!({"secrets": {"local": {"enabled": true}}});
+    let context = ValidationContext::new("aft", None);
     schema
+        .validate_layer(Layer::User, &opt_in, &context)
+        .expect("the user can turn on sign-in cards");
+    for layer in [Layer::Workspace, Layer::Project] {
+        assert!(schema.validate_layer(layer, &opt_in, &context).is_err());
+    }
+    assert!(schema
         .validate_layer(
             Layer::User,
-            &json!({"secrets": {"local": {"enabled": true}}}),
-            &ValidationContext::new("aft", None),
+            &json!({"harnesses": {"opencode": opt_in}}),
+            &context,
         )
-        .expect("hidden local settings still accept user opt-in");
+        .is_err());
 }
 
 #[test]
@@ -486,9 +505,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    // The page excludes secrets, secrets.local, secrets.local.enabled, approvals
-    // and approvals.card_check.
-    assert_eq!(counts, [15, 77, 30]);
+    assert_eq!(counts, [15, 77, 33]);
 
     for (path, expected) in [
         ("indexes", "simple"),
@@ -1768,6 +1785,7 @@ fn config_settings_page_order_and_sections() {
             [
                 (10, "file_access", None),
                 (20, "sandbox", None),
+                (21, "secrets", None),
                 (30, "bash", None),
                 (40, "edit_mode", Some("Edits")),
                 (41, "format_on_edit", Some("Edits")),

@@ -1,0 +1,1 @@
+- AFT's new Sign-ins switch asks before a Fonso's command uses sudo, SSH or Git sign-ins. It's off by default. Windows has no sudo card.

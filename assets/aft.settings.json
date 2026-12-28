@@ -2723,35 +2723,36 @@
           "type": "object",
           "properties": {
             "enabled": {
-              "description": "Turns on approval-gated local secrets for sudo, ssh signing and git over HTTPS. Off by default. Only the base of the user config may set it; project files and harness blocks are ignored. A change takes effect after AFT restarts. On Linux a shell can still reach the user's own ssh agent socket directly, so the ssh approval there is a convenience, not a protection. A git command's own -c credential.helper=… option can bypass the credential helper list AFT clears in agent shells.",
+              "description": "When a command needs your password for sudo, your SSH key or your Git login, a card asks you. The command uses it, and the Fonso never sees it. On Windows there is no card for sudo. If the sandbox is off, a command can also use your SSH keys without a card.",
               "type": "boolean",
-              "title": "Enable local secret delivery",
+              "title": "Ask before a Fonso's command uses your sign-ins",
               "x-ck-layers": [
                 "user"
               ],
               "x-ck-apply": "module_restart",
-              "x-ck-required": false,
-              "x-ck-hidden": true
+              "default": false,
+              "x-ck-level": "expert"
             }
           },
           "unevaluatedProperties": false,
-          "title": "Local secret delivery",
+          "title": "Sign-in cards",
           "x-ck-layers": [
             "user"
           ],
           "x-ck-apply": "live",
-          "x-ck-required": false,
-          "x-ck-hidden": true
+          "description": "Cards for sudo, SSH and Git sign-ins.",
+          "x-ck-level": "expert"
         }
       },
       "unevaluatedProperties": false,
-      "title": "Secrets",
+      "title": "Sign-ins",
       "x-ck-layers": [
         "user"
       ],
       "x-ck-apply": "live",
-      "x-ck-required": false,
-      "x-ck-hidden": true
+      "description": "Choose how a Fonso's commands use your sign-ins.",
+      "x-ck-level": "expert",
+      "x-ck-order": 21
     },
     "remote_exec": {
       "description": "Run commands on a remote build server when an agent asks for it.",
