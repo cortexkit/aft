@@ -33,6 +33,7 @@ pub mod local_secret;
 pub mod output_store;
 #[doc(hidden)]
 pub mod pinned_config;
+mod powershell_payload;
 pub mod sandbox_spawn;
 pub mod saved_outputs;
 pub mod secret_proxy;
