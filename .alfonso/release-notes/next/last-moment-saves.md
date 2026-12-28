@@ -1,3 +1,0 @@
-- A file that your editor saves at the same moment is no longer overwritten when an agent deletes or appends, or when a checkpoint comes back.
-- `aft_safety purge` also removes the history of a file whose name changed only in upper and lower case.
-- `aft doctor filters` also offers projects that bring only environment defaults, and worktrees that are trusted through their main checkout.

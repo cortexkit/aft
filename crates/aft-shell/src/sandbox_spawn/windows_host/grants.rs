@@ -182,6 +182,8 @@ mod tests {
             )
         });
         assert!(matches!(approved, SpawnPlan::WindowsHost(_)));
+        // With sign-ins switched on, this command must still start.
+        assert!(!approved.takes_local_delivery());
         let replay = with_worker_jail(true, || {
             resolve(
                 &ctx,

@@ -120,6 +120,18 @@ impl SpawnPlan {
         Ok(())
     }
 
+    /// Whether AFT can hand a call's sign-ins to this start. A command that the
+    /// person let run outside the Windows sandbox starts from a fixed, verified
+    /// invocation: its environment can't name the call's proxy or ssh agent. It
+    /// runs with the person's own programs and gets nothing from AFT.
+    pub(crate) fn takes_local_delivery(&self) -> bool {
+        #[cfg(windows)]
+        if matches!(self, Self::WindowsHost(_)) {
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn enable_local_secret_proxy(&mut self, port: u16, bundle: &Path) -> Result<(), ()> {
         #[cfg(not(unix))]
         let _ = port;

@@ -301,8 +301,14 @@ async fn consent_answer_race_cancelled_call_with_a_lost_reply_leaves_the_card_to
     .await;
     assert_eq!(f.asks().len(), 1);
     assert!(!left(&f), "nobody knows yet whether it was answered");
-    swept(&f, |now| Ok(recorded(LASTING_ALLOW, now))).await;
-    assert!(permitted(&f));
+    // The cancelled call saves its last use on another thread, and a sweep
+    // leaves its card alone until that is done. AFT sweeps every minute, so
+    // sweep again here, too.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !permitted(&f) {
+        assert!(Instant::now() < deadline, "{:?}", f.asks());
+        swept(&f, |now| Ok(recorded(LASTING_ALLOW, now))).await;
+    }
 }
 
 /// The answer reached the call, which claimed it, and only then the call is

@@ -102,6 +102,9 @@ pub(crate) fn prepare_local(
     let Some(call) = LOCAL_CALL.with(|slot| slot.borrow().clone()) else {
         return Ok(None);
     };
+    if !plan.takes_local_delivery() {
+        return Ok(None);
+    }
     // Git's and ssh's approval cards name this task in AFT's log.
     GIT_CONTEXT.with(|slot| {
         if let Some((context, _)) = slot.borrow_mut().as_mut() {
@@ -174,17 +177,16 @@ pub(crate) fn prepare_local(
     };
     #[cfg(not(any(test, feature = "test-support")))]
     let proxy = SecretProxy::start_local(config, delivery);
-    let proxy = proxy.map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+    let proxy = proxy.map_err(|error| unavailable("proxy", &format!("{error:?}")))?;
     let bundle = task.paths.control_dir.join("git-trust.pem");
-    write_bundle(&bundle, proxy.ca_pem()).map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+    write_bundle(&bundle, proxy.ca_pem()).map_err(|()| unavailable("trust bundle", ""))?;
     // The public bundle is read-only and outside the call's writable roots.
     // Host-tier and sandbox-off calls share AFT's OS user and can undo that bit,
     // changing only their own trust. The CA signer stays in daemon memory.
-    let mut permissions = std::fs::metadata(&bundle)
-        .map_err(|_| PROXY_UNAVAILABLE.to_owned())?
-        .permissions();
+    let read_only = |error: std::io::Error| unavailable("read-only bundle", &error.to_string());
+    let mut permissions = std::fs::metadata(&bundle).map_err(read_only)?.permissions();
     permissions.set_readonly(true);
-    std::fs::set_permissions(&bundle, permissions).map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+    std::fs::set_permissions(&bundle, permissions).map_err(read_only)?;
     let runtime = Arc::new(Mutex::new(Runtime {
         ssh: None,
         ended_ssh_lines: Vec::new(),
@@ -197,16 +199,23 @@ pub(crate) fn prepare_local(
         local: true,
     }));
     plan.enable_local_secret_proxy(runtime.lock().unwrap().proxy.address().port(), &bundle)
-        .map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+        .map_err(|()| unavailable("sandbox plan", ""))?;
     runtime.lock().unwrap().ssh = Some(
         ssh::Runtime::prepare(plan, &call, command, env, workdir, &task.paths)
-            .map_err(|_| PROXY_UNAVAILABLE.to_owned())?,
+            .map_err(|()| unavailable("ssh", ""))?,
     );
     #[cfg(unix)]
     plan.prepared_task()
         .ok_or_else(|| PROXY_UNAVAILABLE.to_owned())?
         .set_secret_runtime(runtime.clone());
     Ok(Some(runtime))
+}
+
+/// The refusal for a failed `step`. The person reads only that the call's
+/// sign-ins could not be prepared, so the log has to say why.
+fn unavailable(step: &str, error: &str) -> String {
+    tracing::warn!(code = %step, error = %error, "a command's sign-ins could not be prepared");
+    PROXY_UNAVAILABLE.to_owned()
 }
 
 fn resolve_remote_https(
@@ -516,7 +525,7 @@ impl Runtime {
     ) -> Result<(), String> {
         self.proxy
             .arm_job(pid, job)
-            .map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+            .map_err(|error| unavailable("process", &format!("{error:?}")))?;
         self.arm_ssh()?;
         self.armed = true;
         Ok(())

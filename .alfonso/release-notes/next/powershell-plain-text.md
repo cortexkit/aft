@@ -1,1 +1,0 @@
-- PowerShell 7: tables that an agent reads no longer contain colour codes.
