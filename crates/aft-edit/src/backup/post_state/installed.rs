@@ -9,11 +9,13 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use crate::backup::boundary::{current_history_admission, HistoryGeneration};
 use crate::backup::{canonicalize_key, PathFingerprint};
 
 /// One undo step whose mutation has not finished.
 #[derive(Debug)]
 pub(in crate::backup) struct OpenStep {
+    generation: HistoryGeneration,
     /// What the path held when the step was saved.
     before: PathFingerprint,
     /// The last content AFT installed since then.
@@ -47,8 +49,13 @@ thread_local! {
 }
 
 /// Note what this thread writes at `key` until the returned step is dropped.
-pub(super) fn open(key: &Path, before: PathFingerprint) -> Arc<OpenStep> {
+pub(super) fn open(
+    key: &Path,
+    before: PathFingerprint,
+    generation: HistoryGeneration,
+) -> Arc<OpenStep> {
     let step = Arc::new(OpenStep {
+        generation,
         before,
         installed: Mutex::new(None),
     });
@@ -61,6 +68,10 @@ pub(super) fn open(key: &Path, before: PathFingerprint) -> Arc<OpenStep> {
 
 /// The open step for `path`. Without any open step, `path` is not looked at.
 fn step_at(path: &Path) -> Option<Arc<OpenStep>> {
+    let generation = match current_history_admission() {
+        Some(admission) => Some(admission.require_generation().ok()?),
+        None => None,
+    };
     OPEN.with_borrow(|open| {
         if !open.iter().any(|(_, step)| step.strong_count() > 0) {
             return None;
@@ -69,7 +80,8 @@ fn step_at(path: &Path) -> Option<Arc<OpenStep>> {
         open.iter()
             .rev()
             .filter(|(open_key, _)| *open_key == key)
-            .find_map(|(_, step)| step.upgrade())
+            .filter_map(|(_, step)| step.upgrade())
+            .find(|step| generation.is_none_or(|generation| step.generation == generation))
     })
 }
 

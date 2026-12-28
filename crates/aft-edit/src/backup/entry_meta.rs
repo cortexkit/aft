@@ -1,9 +1,11 @@
 //! Disk and database codecs for backup entry metadata.
 
 use super::*;
+use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BackupEntryDiskMetadata {
+    pub(super) history_generation: HistoryGeneration,
     pub(super) mode: Option<u32>,
     pub(super) link_target: Option<PathBuf>,
     pub(super) created_dirs: Vec<PathBuf>,
@@ -13,6 +15,48 @@ pub(super) struct BackupEntryDiskMetadata {
     pub(super) link_to: Option<PathBuf>,
     pub(super) hardlink_detached: bool,
     pub(super) imported_guard: Option<crate::agent_data::ImportedGuard>,
+}
+
+fn generation_from_meta(meta: Option<&serde_json::Value>) -> HistoryGeneration {
+    match meta.and_then(|meta| meta.get("history_generation")) {
+        None => HistoryGeneration::default(),
+        Some(value) => HistoryGeneration::deserialize(value).unwrap_or(HistoryGeneration::INVALID),
+    }
+}
+
+pub(super) fn generation_from_restore_meta(value: Option<&str>) -> HistoryGeneration {
+    generation_from_meta(
+        value
+            .and_then(|value| serde_json::from_str(value).ok())
+            .as_ref(),
+    )
+}
+
+pub(super) fn generation_from_row(row: &BackupRow) -> HistoryGeneration {
+    generation_from_restore_meta(row.restore_meta.as_deref())
+}
+
+pub(super) fn stack_has_generation(
+    meta: &serde_json::Value,
+    count: usize,
+    generation: HistoryGeneration,
+) -> bool {
+    let entries = meta.get("entries").and_then(serde_json::Value::as_array);
+    // Older layouts can have a count but no per-entry metadata.
+    if generation.is_initial() && entries.is_none_or(|entries| entries.len() < count) {
+        return true;
+    }
+    entries.is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| generation_from_meta(Some(entry)) == generation)
+    })
+}
+
+fn add_generation(meta: &mut serde_json::Value, generation: HistoryGeneration) {
+    if !generation.is_initial() {
+        meta["history_generation"] = serde_json::json!(generation);
+    }
 }
 
 /// Refuse, by name, backup metadata (`meta.json` or the session marker) whose
@@ -65,6 +109,7 @@ pub(super) fn restore_metadata_json(entry: &BackupEntry) -> String {
     if let Some(guard) = &entry.imported_guard {
         value["imported_guard"] = serde_json::json!(guard);
     }
+    add_generation(&mut value, entry.history_generation);
     value.to_string()
 }
 
@@ -109,6 +154,7 @@ pub(super) fn restore_metadata_from_json(value: &str) -> Option<BackupEntryDiskM
 
 pub(super) fn restore_metadata_fields(value: &serde_json::Value) -> BackupEntryDiskMetadata {
     BackupEntryDiskMetadata {
+        history_generation: generation_from_meta(Some(value)),
         mode: value
             .get("mode")
             .and_then(|value| value.as_u64())
@@ -141,6 +187,7 @@ pub(super) fn restore_metadata_fields(value: &serde_json::Value) -> BackupEntryD
         imported_guard: crate::agent_data::ImportedGuard::from_meta(value.get("imported_guard")),
     }
 }
+
 pub(super) fn backup_head_from_meta(
     entry_meta: Option<&serde_json::Value>,
     index: usize,
@@ -156,6 +203,7 @@ pub(super) fn backup_head_from_meta(
         .unwrap_or_else(|| legacy_entry_order(timestamp, &backup_id));
     BackupEntryHead {
         order,
+        history_generation: generation_from_meta(entry_meta),
         op_id: entry_meta
             .and_then(|meta| meta.get("op_id"))
             .and_then(|value| value.as_str())
@@ -203,6 +251,7 @@ pub(super) fn entry_from_meta(
     };
     BackupEntry {
         backup_id,
+        history_generation: generation_from_meta(entry_meta),
         content,
         timestamp,
         order,
@@ -363,5 +412,6 @@ pub(super) fn entry_meta_json(entry: &BackupEntry) -> serde_json::Value {
     if let Some(guard) = &entry.imported_guard {
         value["imported_guard"] = serde_json::json!(guard);
     }
+    add_generation(&mut value, entry.history_generation);
     value
 }

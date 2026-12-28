@@ -1547,7 +1547,7 @@ mod tests {
                 }
             ));
             assert!(!journaled);
-            assert!(backups.history(SESSION, &path).is_empty());
+            assert!(backups.try_history(SESSION, &path).unwrap().is_empty());
         }
     }
 
@@ -2324,7 +2324,7 @@ mod tests {
         );
         assert_eq!(result.stop_reason, Some("hashline_baseline_drift"));
         assert!(result.op_id.is_none());
-        assert!(backups.history(SESSION, &dest).is_empty());
+        assert!(backups.try_history(SESSION, &dest).unwrap().is_empty());
         assert_eq!(fs::read(&source).unwrap(), b"source\n");
         assert_eq!(fs::read(&dest).unwrap(), b"independent work\n");
     }
@@ -2361,8 +2361,8 @@ mod tests {
             );
             assert!(!result.success, "{fault:?}");
             assert!(result.op_id.is_none(), "{fault:?}: {:?}", result.op_id);
-            assert!(backups.history(SESSION, &source).is_empty());
-            assert!(backups.history(SESSION, &dest).is_empty());
+            assert!(backups.try_history(SESSION, &source).unwrap().is_empty());
+            assert!(backups.try_history(SESSION, &dest).unwrap().is_empty());
             backups.record_post_mutation_states();
             let undo = backups.restore_last_operation(SESSION).unwrap();
             assert_eq!(undo.op_id, "previous-op");
@@ -2721,7 +2721,7 @@ mod tests {
             .map(|lines| lines.to_vec());
 
         let backups = backup_store(&temp.path().join("backups"));
-        let tracked_before = backups.tracked_files(SESSION);
+        let tracked_before = backups.tracked_files(SESSION).unwrap();
         let mut snapshots = SnapshotStore::new();
         snapshots.publish(&path, snap.clone());
         let envelope = preview_transaction(plan);
@@ -2731,7 +2731,7 @@ mod tests {
         assert!(!envelope.registers_committed);
         assert_eq!(fs::read(&path).unwrap(), b"preview\n");
         assert!(!dest.exists());
-        assert_eq!(backups.tracked_files(SESSION), tracked_before);
+        assert_eq!(backups.tracked_files(SESSION).unwrap(), tracked_before);
         assert!(snapshots.lookup(&path, &snap.tag).is_ok());
         assert_eq!(
             registers

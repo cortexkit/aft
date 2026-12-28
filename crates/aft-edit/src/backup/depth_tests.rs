@@ -49,7 +49,8 @@ impl Fixture {
 
     fn steps(&self, store: &BackupStore) -> Vec<(String, Vec<u8>)> {
         store
-            .history(SESSION, &self.path)
+            .try_history(SESSION, &self.path)
+            .unwrap()
             .iter()
             .map(|entry| {
                 let bytes = entry.content_bytes().unwrap().to_vec();

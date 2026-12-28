@@ -256,7 +256,7 @@ fn imported_undo_preserves_destination_commit() {
         before,
         "refusal must write zero project bytes"
     );
-    assert_eq!(store.history("session-one", &path).len(), 1);
+    assert_eq!(store.try_history("session-one", &path).unwrap().len(), 1);
 }
 
 #[test]
@@ -1165,7 +1165,7 @@ fn agent_history_portable_import_assigns_distinct_backup_ids() {
     drop(store);
     let mut store = crate::backup::BackupStore::new();
     store.set_storage_dir_for_harness(root.join("storage"), crate::harness::Harness::Pi);
-    let history = store.history("session", &path);
+    let history = store.try_history("session", &path).unwrap();
     assert_eq!(history.len(), 2);
     assert_ne!(history[0].backup_id, history[1].backup_id);
     assert_eq!(history[0].content_bytes().unwrap().as_ref(), b"old");
@@ -1411,7 +1411,7 @@ fn imported_undo_reads_back_through_ordinary_agent_paths() {
         drop(imported);
         let mut imported = BackupStore::new();
         imported.set_storage_dir_for_harness(storage, Harness::Pi);
-        let history = imported.history("imported", &lookup_path);
+        let history = imported.try_history("imported", &lookup_path).unwrap();
         assert_eq!(history.len(), 1, "ordinary history could not find import: agent={lookup_path:?}, projected={projected_path:?}, ordinary_preview={ordinary_preview:?}");
         assert_eq!(history[0].content_bytes().unwrap().as_ref(), b"before");
         assert_eq!(

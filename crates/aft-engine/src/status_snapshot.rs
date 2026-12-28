@@ -396,7 +396,11 @@ impl AppContext {
             // unknown; broadcasts discard the entire session on the wire.
             None
         } else {
-            Some(self.backup().lock().tracked_files(session_id).len())
+            self.backup()
+                .lock()
+                .tracked_files(session_id)
+                .ok()
+                .map(|paths| paths.len())
         };
         #[cfg(test)]
         cost.mark("checkpoints_and_backup");

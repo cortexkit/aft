@@ -148,7 +148,8 @@ fn backup_bookkeeping_wrapped_write_keeps_undo_entry_and_post_state() {
     assert_eq!(
         ctx.backup()
             .lock()
-            .history("backup-bookkeeping", &path)
+            .try_history("backup-bookkeeping", &path)
+            .unwrap()
             .len(),
         1
     );
@@ -287,7 +288,8 @@ fn every_ordinary_mutation_finishes_its_undo_step() {
             for entry in ctx
                 .backup()
                 .lock()
-                .history(session, &root.path().join(file))
+                .try_history(session, &root.path().join(file))
+                .unwrap()
             {
                 assert!(entry.post_state.is_some(), "{name}: {file} is unfinished");
             }

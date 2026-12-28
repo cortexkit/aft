@@ -1555,7 +1555,12 @@ mod tests {
                 response.data["code"], "file_changed_since_read",
                 "{response:?}"
             );
-            assert!(ctx.backup().lock().history(req.session(), &file).is_empty());
+            assert!(ctx
+                .backup()
+                .lock()
+                .try_history(req.session(), &file)
+                .unwrap()
+                .is_empty());
         }
     }
 
@@ -1588,7 +1593,11 @@ mod tests {
             Err(std::io::ErrorKind::PermissionDenied.into())
         });
         assert_eq!(response.data["code"], "write_error", "{response:?}");
-        let preview = ctx.backup().lock().history(req.session(), &file);
+        let preview = ctx
+            .backup()
+            .lock()
+            .try_history(req.session(), &file)
+            .unwrap();
         assert_eq!(preview.len(), 1);
         assert_eq!(fs::read(&file).unwrap(), b"current");
     }
@@ -1791,14 +1800,14 @@ mod tests {
 
         let backup = ctx.backup().lock();
         assert_eq!(
-            backup.history(request.session(), &first)[0]
+            backup.try_history(request.session(), &first).unwrap()[0]
                 .content_bytes()
                 .unwrap()
                 .as_ref(),
             b"first TARGET\n"
         );
         assert_eq!(
-            backup.history(request.session(), &second)[0]
+            backup.try_history(request.session(), &second).unwrap()[0]
                 .content_bytes()
                 .unwrap()
                 .as_ref(),
@@ -2744,7 +2753,7 @@ mod audit_regressions {
             response.data
         );
         let store = ctx.backup().lock();
-        let history = store.history(request.session(), &path);
+        let history = store.try_history(request.session(), &path).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content_bytes().unwrap().as_ref(), b"before");
     }

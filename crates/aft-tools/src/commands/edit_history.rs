@@ -55,6 +55,9 @@ fn entry_markers(entry: &BackupEntry) -> Vec<&'static str> {
 /// `external_change_checkpoint` names the checkpoint an undo saved when it
 /// stopped at this entry and found the file changed outside AFT.
 pub fn handle_edit_history(req: &RawRequest, ctx: &AppContext) -> Response {
+    if let Err(error) = ctx.backup().lock().history_admission().require_generation() {
+        return Response::error(&req.id, error.code(), error.to_string());
+    }
     let file = match req.params.get("file").and_then(|v| v.as_str()) {
         Some(f) => f,
         None => {
@@ -73,8 +76,13 @@ pub fn handle_edit_history(req: &RawRequest, ctx: &AppContext) -> Response {
     let resolved = ctx.resolve_relative_path(Path::new(file));
 
     let backup = ctx.backup().lock();
-    let resolved = backup.newest_step_path(req.session(), &resolved);
-    let history = backup.history(req.session(), &resolved);
+    let history = match backup
+        .newest_step_path(req.session(), &resolved)
+        .and_then(|resolved| backup.try_history(req.session(), &resolved))
+    {
+        Ok(history) => history,
+        Err(error) => return Response::error(&req.id, error.code(), error.to_string()),
+    };
     let generations = file_generations(&history);
     let current_generation = generations.last().copied().unwrap_or(0);
 
