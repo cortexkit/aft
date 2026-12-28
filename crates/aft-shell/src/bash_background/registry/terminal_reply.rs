@@ -27,15 +27,15 @@ impl BgTaskRegistry {
         }
         let plain_blob = matches!(cache.kind, TerminalOutputKind::PlainBlob { .. });
         let removed = capture_prefixes(buffer);
-        let recorded_cut = cache
+        // The legacy flat layout has no on-disk cut record. Keep the stream
+        // identity from this render's cap so cutting stdout cannot hide stderr.
+        let mut disk = cache
             .recovery
             .as_ref()
-            .map_or(0, |r| r.disk_truncated_prefix_bytes);
-        let disk = DiskTruncation {
-            stdout_prefix_bytes: removed[0],
-            stderr_prefix_bytes: removed[1],
-            combined_prefix_bytes: if removed == [0, 0] { recorded_cut } else { 0 },
-        };
+            .map(|r| r.disk_truncation)
+            .unwrap_or_default();
+        disk.stdout_prefix_bytes = removed[0].max(disk.stdout_prefix_bytes);
+        disk.stderr_prefix_bytes = removed[1].max(disk.stderr_prefix_bytes);
         let budget = match cache.kind {
             TerminalOutputKind::Compressed | TerminalOutputKind::PlainBlob { .. } => (
                 COMPRESS_INPUT_CAP_BYTES,
@@ -53,8 +53,10 @@ impl BgTaskRegistry {
         let changed = Cell::new(false);
         let (mut raw, mut stdout_end) =
             buffer.project_pipe_head_tail(budget, &|stream, file, len, range| {
-                let index = usize::from(matches!(stream, StreamKind::Stderr));
-                let cut = removed[index] > 0 || (removed == [0, 0] && recorded_cut > 0);
+                let cut = match stream {
+                    StreamKind::Stdout => disk.stdout_prefix_bytes > 0,
+                    StreamKind::Stderr => disk.stderr_prefix_bytes > 0,
+                };
                 let (text, piece_changed) =
                     project_capture_piece(file, len, range, cut, plain_blob, secrets, ticket);
                 changed.set(changed.get() || piece_changed);

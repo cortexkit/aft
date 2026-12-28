@@ -14,7 +14,7 @@ pub(super) fn recovery_marker(recovery: &RecoveryContext) -> Option<String> {
     if recovery.byte_truncated {
         parts.push("truncated output".to_string());
     }
-    let disk_truncated_prefix_bytes = recovery.disk_truncated_prefix_bytes;
+    let disk_truncated_prefix_bytes = recovery.disk_truncated_prefix_bytes();
     if disk_truncated_prefix_bytes > 0 {
         parts.push(format!(
             "truncated {disk_truncated_prefix_bytes} bytes from saved output prefix"
@@ -48,7 +48,7 @@ fn recovery_hint(recovery: &RecoveryContext) -> String {
     if !recovery.artifact_access.readable {
         let hint =
             bash_status_recovery_hint(&recovery.artifact_access, recovery.include_stderr_path);
-        return if recovery.disk_truncated_prefix_bytes > 0 {
+        return if recovery.disk_truncated_prefix_bytes() > 0 {
             format!("retained output: {hint}")
         } else {
             hint
@@ -92,7 +92,7 @@ fn recovery_hint(recovery: &RecoveryContext) -> String {
         .map(|path| format!("read {}", quote_path(path)))
         .collect::<Vec<_>>()
         .join(" and ");
-    if recovery.disk_truncated_prefix_bytes > 0 {
+    if recovery.disk_truncated_prefix_bytes() > 0 {
         format!("retained output: {reads}")
     } else {
         format!("full output: {reads}")

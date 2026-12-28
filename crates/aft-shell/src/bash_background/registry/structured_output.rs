@@ -24,15 +24,18 @@ impl BgTaskRegistry {
         };
         // The terminal render records how much of each capture the disk cap
         // removed.
-        let dropped_prefix_bytes = self
+        let mut disk = self
             .ensure_terminal_output_cache(&task)
             .and_then(|cache| cache.recovery)
-            .map_or(0, |recovery| recovery.disk_truncated_prefix_bytes)
-            .max(
-                super::agent_output::capture_prefixes(&buffer)
-                    .into_iter()
-                    .sum(),
-            );
+            .map(|recovery| recovery.disk_truncation)
+            .unwrap_or_default();
+        let removed = super::agent_output::capture_prefixes(&buffer);
+        if metadata.mode == BgMode::Pty {
+            disk.combined_prefix_bytes = removed[0].max(disk.combined_prefix_bytes);
+        } else {
+            disk.stdout_prefix_bytes = removed[0].max(disk.stdout_prefix_bytes);
+            disk.stderr_prefix_bytes = removed[1].max(disk.stderr_prefix_bytes);
+        }
         let paths = task.paths.clone();
         let omitted = |output| StructuredOutput {
             output,
@@ -48,7 +51,7 @@ impl BgTaskRegistry {
         let mut result = buffer
             .structured_output_for_reply(
                 STRUCTURED_OUTPUT_MAX_BYTES,
-                dropped_prefix_bytes,
+                disk,
                 |expected_len, copy| {
                     super::super::persistence::ensure_combined_artifact(&paths, expected_len, copy)
                 },

@@ -1094,7 +1094,7 @@ impl BgTaskRegistry {
             || cache
                 .recovery
                 .as_ref()
-                .is_some_and(|recovery| recovery.disk_truncated_prefix_bytes > 0);
+                .is_some_and(|recovery| recovery.disk_truncated_prefix_bytes() > 0);
         if capture_lost_prefix {
             return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
         }

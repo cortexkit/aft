@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::ops::Range;
 use std::path::PathBuf;
 
-use super::{ArtifactSource, BgBuffer, ValidatedArtifact};
+use super::{ArtifactSource, BgBuffer, DiskTruncation, ValidatedArtifact};
 
 /// Bytes copied per read while writing the combined file.
 const COPY_CHUNK_BYTES: u64 = 1024 * 1024;
@@ -76,20 +76,29 @@ impl BgBuffer {
             &mut dyn FnMut(&mut File) -> io::Result<()>,
         ) -> io::Result<Option<PathBuf>>,
     ) -> io::Result<StructuredOutput> {
-        self.structured_output_for_reply(max_bytes, dropped_prefix_bytes, combined, None)
+        self.structured_output_for_reply(
+            max_bytes,
+            DiskTruncation {
+                combined_prefix_bytes: dropped_prefix_bytes,
+                ..DiskTruncation::default()
+            },
+            combined,
+            None,
+        )
     }
 
     pub(crate) fn structured_output_for_reply(
         &self,
         max_bytes: usize,
-        dropped_prefix_bytes: u64,
+        disk_truncation: DiskTruncation,
         combined: impl FnOnce(
             u64,
             &mut dyn FnMut(&mut File) -> io::Result<()>,
         ) -> io::Result<Option<PathBuf>>,
         project: Option<ProjectCapture<'_>>,
     ) -> io::Result<StructuredOutput> {
-        let mut segments = self.output_segments()?;
+        let dropped_prefix_bytes = disk_truncation.total_prefix_bytes();
+        let mut segments = self.output_segments(disk_truncation)?;
         let total: u64 = segments.iter().map(Segment::len).sum();
         let max = max_bytes as u64;
         if total <= max {
@@ -127,12 +136,15 @@ impl BgBuffer {
         )
     }
 
-    fn output_segments(&self) -> io::Result<Vec<Segment<'_>>> {
+    fn output_segments(&self, disk_truncation: DiskTruncation) -> io::Result<Vec<Segment<'_>>> {
         match self {
-            Self::Pty { combined } => Ok(vec![open_segment(combined)?]),
+            Self::Pty { combined } => Ok(vec![open_segment(
+                combined,
+                disk_truncation.combined_prefix_bytes,
+            )?]),
             Self::Pipes { stdout, stderr } => {
-                let mut stdout = open_segment(stdout)?;
-                let stderr = open_segment(stderr)?;
+                let mut stdout = open_segment(stdout, disk_truncation.stdout_prefix_bytes)?;
+                let stderr = open_segment(stderr, disk_truncation.stderr_prefix_bytes)?;
                 let stdout_len = stdout.len();
                 let separate =
                     stdout_len > 0 && stderr.len() > 0 && stdout.read(stdout_len - 1, 1)? != b"\n";
@@ -229,7 +241,7 @@ fn project_logical(
 }
 
 /// Open one capture and note its length now, so a later read cannot see more.
-fn open_segment(source: &ArtifactSource) -> io::Result<Segment<'_>> {
+fn open_segment(source: &ArtifactSource, cached_removed: u64) -> io::Result<Segment<'_>> {
     let (file, len, removed) = match source {
         ArtifactSource::Registered { paths, artifact } => {
             super::super::capture_cut::sample_with_cut(paths, *artifact)?
@@ -241,7 +253,7 @@ fn open_segment(source: &ArtifactSource) -> io::Result<Segment<'_>> {
         source,
         file,
         len,
-        removed,
+        removed: removed.max(cached_removed),
     })
 }
 

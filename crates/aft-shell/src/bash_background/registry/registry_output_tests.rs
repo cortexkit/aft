@@ -625,7 +625,10 @@ fn unreadable_recovery(include_stderr_path: bool, prefix_bytes: u64) -> Recovery
         offset_hint_eligible: false,
         offset_start_line: None,
         byte_truncated: true,
-        disk_truncated_prefix_bytes: prefix_bytes,
+        disk_truncation: DiskTruncation {
+            stdout_prefix_bytes: prefix_bytes,
+            ..DiskTruncation::default()
+        },
         output_path: None,
         stderr_path: None,
         include_stderr_path,
@@ -647,7 +650,10 @@ fn recovery_marker_reports_disk_prefix_truncation_as_retained_output() {
         offset_hint_eligible: false,
         offset_start_line: None,
         byte_truncated: false,
-        disk_truncated_prefix_bytes: 4096,
+        disk_truncation: DiskTruncation {
+            stdout_prefix_bytes: 4096,
+            ..DiskTruncation::default()
+        },
         output_path: Some("/tmp/stdout".to_string()),
         stderr_path: None,
         include_stderr_path: false,
