@@ -136,6 +136,13 @@ print('both sockets reached')
             let output = child.wait_with_output().unwrap();
             let report = String::from_utf8_lossy(&output.stderr);
             eprintln!("mounts={mounts} with_helper={with_helper}: {report}");
+            #[cfg(target_os = "linux")]
+            if mounts && std::env::var_os("AFT_TEST_REQUIRE_BWRAP").is_some() {
+                assert!(
+                    report.contains(" backend=bwrap "),
+                    "the door probe requires active bubblewrap: {report}"
+                );
+            }
             written.unwrap();
             assert!(output.status.success(), "{output:?}");
             assert_eq!(output.stdout, b"both sockets reached\n");
