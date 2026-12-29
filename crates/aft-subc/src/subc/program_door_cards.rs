@@ -17,7 +17,6 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use subc_protocol::scope::ScopeSelector;
 
 #[path = "program_door_sudo_consent.rs"]
 mod sudo_consent;
@@ -27,7 +26,7 @@ pub(super) const COMMAND_NOTE_CAPABILITY: &str = "sandbox-escape-command-note/v1
 /// Bind every request and read to the same authenticated command route.
 pub struct DoorCards<'a> {
     pub transport: &'a dyn ConsentTransport,
-    pub scope: ScopeSelector,
+    pub scope: AuthorizationStamp,
     pub project_root: PathBuf,
     pub session: String,
 }
@@ -59,7 +58,7 @@ impl DoorCards<'_> {
 
     async fn prepare(&self, card: &Card) -> Result<PreparedCard, ConsentError> {
         if let Some(fingerprint) = card.sudo_fingerprint {
-            let params = sudo_consent::request(card, fingerprint)?;
+            let params = sudo_consent::request(card, fingerprint, &self.scope)?;
             return Ok(PreparedCard {
                 params,
                 fields: None,
@@ -140,7 +139,7 @@ impl DoorCards<'_> {
 
     fn call(&self, method: &'static str, params: Value, timeout: Duration) -> ConsentCall {
         ConsentCall::new(
-            self.scope.clone(),
+            self.scope.selector(),
             self.project_root.clone(),
             self.session.clone(),
             method,
@@ -205,7 +204,7 @@ impl QueuedDoorCards {
         }
         let cards = DoorCards {
             transport: self.transport.as_ref(),
-            scope: self.scope.selector(),
+            scope: self.scope.clone(),
             project_root: self.project_root.clone(),
             session: self.session.clone(),
         };
@@ -301,7 +300,7 @@ impl QueuedDoorCards {
     async fn report_execution(self: Arc<Self>, id: String, outcome: StartOutcome) {
         let cards = DoorCards {
             transport: self.transport.as_ref(),
-            scope: self.scope.selector(),
+            scope: self.scope.clone(),
             project_root: self.project_root.clone(),
             session: self.session.clone(),
         };
@@ -646,7 +645,7 @@ mod tests {
             })).unwrap();
             let cards = DoorCards {
                 transport: &transport,
-                scope: ScopeSelector::new(stamp.owner, stamp.scope_ref, Some(stamp.scope_epoch)),
+                scope: AuthorizationStamp::from(&stamp),
                 project_root: "/example/project".into(),
                 session: "program-door-card".into(),
             };

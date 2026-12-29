@@ -1,16 +1,26 @@
 use super::{
-    json, malformed, sandbox_escape, words, Card, CardAnswer, ConsentError, NegativeAnswer, Value,
+    json, malformed, sandbox_escape, words, AuthorizationStamp, Card, CardAnswer, ConsentError,
+    NegativeAnswer, Value,
 };
 use words::CardText;
 
 pub(super) const EXPIRES: u64 = 600_000;
 
-pub(super) fn request(card: &Card, fingerprint: bool) -> Result<Value, ConsentError> {
+pub(super) fn request(
+    card: &Card,
+    fingerprint: bool,
+    scope: &AuthorizationStamp,
+) -> Result<Value, ConsentError> {
     let (_, computer) = aft_engine::local_secret::sudo::invoking_identity();
-    params(card, fingerprint, &computer)
+    params(card, fingerprint, &computer, scope)
 }
 
-fn params(card: &Card, fingerprint: bool, computer: &str) -> Result<Value, ConsentError> {
+fn params(
+    card: &Card,
+    fingerprint: bool,
+    computer: &str,
+    scope: &AuthorizationStamp,
+) -> Result<Value, ConsentError> {
     let missing_words = || malformed("invalid sudo consent text");
     let title = words::SUDO_CONSENT_TITLE.names(&[computer]);
     let prompt = if fingerprint {
@@ -50,6 +60,7 @@ fn params(card: &Card, fingerprint: bool, computer: &str) -> Result<Value, Conse
         "options": options.iter().map(|(id, label, effect)| json!({"id": id, "label": label.english, "effect": effect})).collect::<Vec<_>>(),
         "default": "deny", "urgency": "normal", "on_expiry": "deny", "material_damage": true,
         "late_execution": "notify_only", "expires_in_ms": EXPIRES,
+        "scope": scope,
         "target": {"kind": "computer", "label": computer},
         "words": {
             "title": title.words.ok_or_else(missing_words)?, "prompt": prompt.words.ok_or_else(missing_words)?,
@@ -95,6 +106,12 @@ mod tests {
 
     #[test]
     fn program_door_sudo_consent_words_and_choices_are_the_same_at_every_level() {
+        let stamp = serde_json::from_value::<subc_protocol::scope::ScopeStamp>(json!({
+            "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+            "ref": "sudo-consent-folio", "scope_epoch": 1, "kind": "head", "owner_authorized": true
+        }))
+        .unwrap();
+        let scope = AuthorizationStamp::from(&stamp);
         for level in [SandboxMode::Off, SandboxMode::Strict] {
             for fingerprint in [false, true] {
                 let card = Card {
@@ -114,7 +131,8 @@ mod tests {
                     always: None,
                     sudo_fingerprint: Some(fingerprint),
                 };
-                let params = params(&card, fingerprint, "studio").unwrap();
+                let params = params(&card, fingerprint, "studio", &scope).unwrap();
+                assert_eq!(params["scope"], json!(scope));
                 assert_eq!(params["kind"], "consent");
                 assert_eq!(
                     params["title"],
