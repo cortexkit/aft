@@ -4307,9 +4307,12 @@ mod tests {
             let response = read_response(temp.path(), &path, params.clone());
             assert!(response.success, "{params}: {response:?}");
             let width = end.to_string().len();
-            let text: String = (start..=end)
+            let mut text: String = (start..=end)
                 .map(|n| format!("{n:>width$}: line {n}\n"))
                 .collect();
+            if let Some(total) = total {
+                text.push_str(&format!("\n(End of file - total {total} lines)"));
+            }
             assert_eq!(render_read(&response, true), text, "{params}");
             assert_eq!(response.data["lines_read"], end - start + 1);
             assert_eq!(response.data["total_lines"].as_u64(), total);
@@ -4414,10 +4417,11 @@ mod tests {
     }
 
     #[test]
-    fn whole_large_read_carries_soft_note_but_ranged_read_of_same_file_does_not() {
+    fn a_read_that_shows_the_last_line_names_the_end_of_the_file() {
         let temp = tempfile::tempdir().expect("tempdir");
         // Build a file that is large (>20KB soft threshold) yet still fits
         // under the 50KB truncation cap when read whole.
+        let end = "\n(End of file - total 600 lines)";
         let line = "y".repeat(40);
         let mut content = String::new();
         // ~600 lines * ~45 bytes ≈ 27KB: over the 20KB soft threshold, under
@@ -4427,17 +4431,21 @@ mod tests {
         }
         let path = write_fixture(temp.path(), "medium.txt", content.as_bytes());
 
-        // Whole read: not truncated, but large enough for the soft note.
+        // Whole read: complete, and large enough to doubt it.
         let whole = read_response(temp.path(), &path, json!({}));
         assert!(whole.success);
         assert_eq!(whole.data["truncated"], json!(false));
         let whole_text = render_read(&whole, false);
         assert!(
-            whole_text.contains(
-                "File is large; use startLine/endLine or offset/limit to read a section."
-            ),
-            "whole large read should carry the soft note, got: {whole_text}"
+            whole_text.ends_with(end) && !whole_text.contains("startLine"),
+            "a complete large read must name its end and no ranges, got: {whole_text}"
         );
+
+        // The last line of a document with a missing part is not its end.
+        let mut gap = whole;
+        gap.data["complete"] = json!(false);
+        assert!(!render_read(&gap, false).contains("End of file"));
+        assert!(!render_read(&gap, true).contains("End of file"));
 
         // Ranged read of the same file: no soft note, no truncation footer.
         let ranged = read_response(
@@ -4448,9 +4456,19 @@ mod tests {
         assert!(ranged.success);
         let ranged_text = render_read(&ranged, true);
         assert!(
-            !ranged_text.contains("File is large"),
-            "ranged read must not carry the soft note, got: {ranged_text}"
+            !ranged_text.contains("End of file"),
+            "lines follow this range, got: {ranged_text}"
         );
+        // A range up to the last line, or over it.
+        for last in [600, 900] {
+            let tail = read_response(
+                temp.path(),
+                &path,
+                json!({ "start_line": 590, "end_line": last }),
+            );
+            let tail_text = render_read(&tail, true);
+            assert!(tail_text.ends_with(end), "to line {last}: {tail_text}");
+        }
         assert!(
             !ranged_text.contains("Use startLine/endLine"),
             "ranged read must not carry the truncation footer, got: {ranged_text}"
