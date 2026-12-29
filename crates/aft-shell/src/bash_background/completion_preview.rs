@@ -929,8 +929,9 @@ impl BgTaskRegistry {
         ticket: Option<&str>,
     ) -> Result<String, UnavailablePreview> {
         let text = String::from_utf8_lossy(bytes);
-        let range = lossy_watch_offset(bytes, range.start, false)
+        let mut range = lossy_watch_offset(bytes, range.start, false)
             ..lossy_watch_offset(bytes, range.end, true);
+        align_page_range(&text, &mut range);
         let region = agent_mask_region(
             &text,
             &range,
@@ -940,6 +941,7 @@ impl BgTaskRegistry {
         )?;
         let mut range = range.start - region.start..range.end - region.start;
         let values = secrets.redact_stream_range(&text[region], &mut range);
+        align_page_range(&values, &mut range);
         crate::log_redact::shells_ticket_range(&values, range, ticket)
             .map_err(|_| UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD))
     }
@@ -2103,6 +2105,15 @@ fn withheld_preview(reason: &str, cache: &TerminalOutputCache) -> (String, bool,
 
 fn align_watch_range(text: &str, range: &mut std::ops::Range<usize>) {
     range.start = text.floor_char_boundary(range.start.min(text.len()));
+    range.end = text.ceil_char_boundary(range.end.min(text.len()).max(range.start));
+}
+
+/// Move both ends of a page to whole characters. A caller can ask for any byte
+/// offset, so a page can start or end inside a character. The page where a
+/// character starts shows all of it and the next page leaves it out; widening
+/// the start as `align_watch_range` does would show it on both.
+fn align_page_range(text: &str, range: &mut std::ops::Range<usize>) {
+    range.start = text.ceil_char_boundary(range.start.min(text.len()));
     range.end = text.ceil_char_boundary(range.end.min(text.len()).max(range.start));
 }
 
