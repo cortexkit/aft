@@ -137,14 +137,9 @@ fn git_hooks_keep_attribution_through_commit_amend_merge_and_rebase() {
         let Some(repo) = Repo::new(configured) else {
             continue;
         };
-        repo.git(&[
-            "commit",
-            "--quiet",
-            "--allow-empty",
-            "--no-verify",
-            "-m",
-            "governed",
-        ]);
+        fs::write(repo.root.join("governed"), "governed\n").unwrap();
+        repo.git(&["add", "governed"]);
+        repo.git(&["commit", "--quiet", "--no-verify", "-m", "governed"]);
         repo.assert_trailer(&repo.root);
         repo.git(&["commit", "--quiet", "--amend", "--no-edit"]);
         repo.assert_trailer(&repo.root);
@@ -219,20 +214,28 @@ fn git_hooks_run_directory_hooks_once_in_a_linked_worktree() {
         );
         for (hook, body) in [
             ("pre-commit", "printf 'pre-commit\\n'"),
-            ("prepare-commit-msg", "grep -q '^Co-authored-by: Pair Agent <pair@example.test>$' \"$1\" || exit 11\nprintf 'prepare-commit-msg\\n'"),
+            ("prepare-commit-msg", "if [ \"${CHECK_TRAILER:-}\" = yes ]; then grep -q '^Co-authored-by: Pair Agent <pair@example.test>$' \"$1\" || exit 11; fi\nprintf 'prepare-commit-msg\\n'"),
             ("reference-transaction", "printf 'reference-transaction:%s\\n' \"$1\""),
         ] {
             write_hook_if_changed(&hooks.join(hook), format!("#!/bin/sh\nexec >>\"$HOOK_LOG\"\n{body}\n").as_bytes()).unwrap();
         }
+        let mut plain = repo.plain.clone();
+        plain.insert("HOOK_LOG".into(), log.display().to_string());
+        let args = ["commit", "--quiet", "--allow-empty", "-m", "linked commit"];
+        repo.run(&worktree, &args, &plain);
+        let native_calls = fs::read_to_string(&log).unwrap();
+        assert!(native_calls
+            .starts_with("pre-commit\nprepare-commit-msg\nreference-transaction:prepared\n"));
+        assert!(native_calls.contains("reference-transaction:committed\n"));
+        fs::remove_file(&log).unwrap();
         let mut environment = repo.governed.clone();
         environment.insert("HOOK_LOG".into(), log.display().to_string());
-        repo.run(
-            &worktree,
-            &["commit", "--quiet", "--allow-empty", "-m", "linked commit"],
-            &environment,
-        );
+        environment.insert("CHECK_TRAILER".into(), "yes".into());
+        repo.run(&worktree, &args, &environment);
         repo.assert_trailer(&worktree);
-        assert_eq!(fs::read_to_string(log).unwrap(), "pre-commit\nprepare-commit-msg\nreference-transaction:prepared\nreference-transaction:committed\n");
+        // A linked worktree may have more than one ref transaction per commit.
+        // The governed run must not add another hook invocation to any phase.
+        assert_eq!(fs::read_to_string(log).unwrap(), native_calls);
     }
 }
 

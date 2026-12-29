@@ -3479,7 +3479,8 @@ mod tests {
         config.github.shim = false;
         config.git.co_author = TEST_CO_AUTHOR.to_string();
         let mut environment = HashMap::new();
-        inject(&config, storage, &mut environment, None).unwrap();
+        git_hook_version::with_answer(false, || inject(&config, storage, &mut environment, None))
+            .unwrap();
         environment
     }
 
