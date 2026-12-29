@@ -58,8 +58,7 @@ mod tests {
 
     #[test]
     fn windows_msys_refusal_matches_the_complete_fatal_diagnostic() {
-        const DIAGNOSTIC: &str =
-            r": *** fatal error - NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0S5-1888ae32e00d56aa): 0xC0000022";
+        const DIAGNOSTIC: &str = r": *** fatal error - NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0S5-1888ae32e00d56aa): 0xC0000022";
         for program in [
             "bash.exe",
             r"C:\Program Files\Git\usr\bin\sh.exe",
