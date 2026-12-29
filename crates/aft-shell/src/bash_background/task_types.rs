@@ -185,6 +185,7 @@ impl BgTask {
         }
         // Before anybody learns of the end and changes the files again.
         self.finish_settings_watch(metadata);
+        super::closed_login::drop_program_floor(metadata);
         self.terminal_published.store(true, Ordering::Release);
         self.remote_control.command_ended(&metadata.status);
     }

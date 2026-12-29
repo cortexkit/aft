@@ -70,6 +70,18 @@ fn native_program_hints_login_absolute_path_and_route_fallbacks() {
     }
 
     let _scope = can_ask_scope(true);
+    let (id, _) = f.launch(&absolute, Some(unexpected_question()));
+    assert_eq!(hint(&f, &id).as_deref(), Some(LOGIN_P4));
+    {
+        use bash_background::persistence::{resolve_task_layout, session_tasks_dir};
+        let task = resolve_task_layout(&session_tasks_dir(&f.storage, SESSION), &id).unwrap();
+        let saved = fs::read_to_string(&task.paths.json).unwrap();
+        assert!(saved.contains("floor_program"), "{saved}");
+        assert!(
+            !saved.contains(".azure"),
+            "the list of closed places must not stay in the record: {saved}"
+        );
+    }
     let elsewhere = f.project.join("vercel");
     fs::rename(f.path.join("vercel"), &elsewhere).unwrap();
     let command = format!("{} deploy", shell_path(&elsewhere));

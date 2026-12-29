@@ -130,6 +130,18 @@ pub(super) fn note_launch(
     });
 }
 
+/// Forget which places the launch closed once the command has ended. The outcome
+/// is decided by then, and the list would be most of the saved record.
+pub(super) fn drop_program_floor(metadata: &mut PersistedTask) {
+    if let Some(places) = metadata
+        .closed_logins
+        .as_mut()
+        .and_then(|closed| closed.places.as_mut())
+    {
+        places.programs = None;
+    }
+}
+
 pub(super) fn find_program_floor(
     metadata: &PersistedTask,
     lines: &[String],
