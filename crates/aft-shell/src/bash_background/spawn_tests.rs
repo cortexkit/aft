@@ -64,19 +64,29 @@ fn wait_done(registry: &BgTaskRegistry, id: &str) {
 }
 
 #[test]
-fn empty_cd_is_guarded_in_local_pipes_and_pty_without_changing_the_task_record() {
+fn empty_rm_and_empty_cd_are_guarded_in_local_pipes_and_pty_without_changing_the_task_record() {
     use super::super::{BashShell, HardKill, TaskSlot};
+    use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
     let work = temp.path().canonicalize().unwrap();
     let home = work.join("home");
     std::fs::create_dir(&home).unwrap();
-    let env = HashMap::from([("HOME".to_owned(), home.to_str().unwrap().to_owned())]);
+    let stand_in = work.join("rm");
+    std::fs::write(&stand_in, "#!/bin/sh\nprintf 'stand-in ran\\n'\n").unwrap();
+    std::fs::set_permissions(stand_in, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let env = HashMap::from([
+        ("HOME".to_owned(), home.to_str().unwrap().to_owned()),
+        ("TEST_BIN".to_owned(), work.to_str().unwrap().to_owned()),
+    ]);
     let registry = BgTaskRegistry::default();
     let shell = PathBuf::from("/bin/bash");
-    let command = "D=; cd $D; result=$?; pwd; exit \"$result\"";
+    let command = "PATH=${TEST_BIN:?}; export PATH; D=; cd $D; test \"$?\" = 1 || exit 99; rm -rf $D/Applications; result=$?; pwd; exit \"$result\"";
     let expected_err = format!(
-        "cd: the folder's name is empty, so this command stays in {}. (AFT keeps a cd without a name from going to the home folder.)\n",
+        concat!(
+            "cd: the folder's name is empty, so this command stays in {}. (AFT keeps a cd without a name from going to the home folder.)\n",
+            "rm: \"/Applications\" is a top folder of this computer, so nothing was deleted. (AFT checks this when a path begins with a variable, because an empty one makes it start at /.)\n",
+        ),
         work.display()
     );
     let expected_out = format!("{}\n", work.display());
