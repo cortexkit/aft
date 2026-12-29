@@ -159,12 +159,13 @@ fn undo_leaves_a_file_created_after_removing_the_link_it_was_replacing() {
     fs::write(&path, "original file").unwrap();
     let id = snapshot(&mut store, &path);
     fs::remove_file(&path).unwrap();
+    // Register the hook under the vacant name. While a symlink is in place,
+    // the hook lookup resolves to its target instead.
+    let _save = SaveAtLook::new(&path, 0, "new file");
     fs::write(&other, "link target").unwrap();
     std::os::unix::fs::symlink(&other, &path).unwrap();
     store.record_post_mutation_states();
 
-    // Let undo remove the link, then create a file before it publishes bytes.
-    let _save = SaveAtLook::new(&path, 1, "new file");
     let error = store.restore_latest(DEFAULT_SESSION_ID, &path).unwrap_err();
     assert_eq!(error.code(), "file_changed_since_read");
     assert!(error.to_string().contains("partial_rollback: true"));
