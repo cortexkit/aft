@@ -476,7 +476,18 @@ fn add_query_timings(phases: &mut GrepExecutionPhaseTimings, timings: GrepQueryP
     phases.query.bytes_verified += timings.bytes_verified;
 }
 
-fn keep_replayed_remainder(first: &mut GrepResult, mut replay: GrepResult) {
+fn use_replayed_answer(first: &mut GrepResult, mut replay: GrepResult) {
+    // The replay reads today's files, which may have changed since the first
+    // search. Only an incomplete replay needs the rows already in hand.
+    if !replay.scan_deadline_reached
+        && !replay.engine_capped
+        && !replay.index_sources_unavailable
+        && replay.index_read_gaps.is_empty()
+        && replay.missing_on_disk == 0
+    {
+        *first = replay;
+        return;
+    }
     let rows = first
         .matches
         .iter()
@@ -488,14 +499,12 @@ fn keep_replayed_remainder(first: &mut GrepResult, mut replay: GrepResult) {
     first.matches.append(&mut replay.matches);
     std::mem::swap(&mut first.matches, &mut replay.matches);
     replay.file_kinds.extend(first.file_kinds.drain());
-    if replay.scan_deadline_reached || replay.engine_capped {
-        replay.total_matches = replay
-            .total_matches
-            .max(first.total_matches)
-            .max(replay.matches.len());
-        replay.files_searched = replay.files_searched.max(first.files_searched);
-        replay.files_with_matches = replay.files_with_matches.max(first.files_with_matches);
-    }
+    replay.total_matches = replay
+        .total_matches
+        .max(first.total_matches)
+        .max(replay.matches.len());
+    replay.files_searched = replay.files_searched.max(first.files_searched);
+    replay.files_with_matches = replay.files_with_matches.max(first.files_with_matches);
     *first = replay;
 }
 
@@ -874,7 +883,7 @@ pub fn grep_fan_out(
                         out_of_time = whole.scan_deadline_reached;
                         note_rows_gone(&project_root, &result.matches);
                         note_rows_gone(&project_root, &whole.matches);
-                        keep_replayed_remainder(&mut result, whole);
+                        use_replayed_answer(&mut result, whole);
                         released = true;
                     }
                     // Marked the way the search of a single repository is when
