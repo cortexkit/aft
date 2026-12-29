@@ -17,7 +17,9 @@ pub(super) fn take_not_offered(envelope: &mut Value) -> Vec<String> {
     if let Some(names) = parse_not_offered(&value) {
         return names;
     }
-    log::warn!("subc tool call: ignoring malformed tools_not_offered");
+    tracing::warn!(
+        "a call named the tools that its app lacks in an unknown form; the list is ignored"
+    );
     Vec::new()
 }
 
