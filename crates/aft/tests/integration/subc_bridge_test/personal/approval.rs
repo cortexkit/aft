@@ -184,7 +184,7 @@ fn personal_inspect_releases_the_last_executor_thread_for_another_chat() {
             .await;
 
             let (occupied, occupying) = std::sync::mpsc::channel();
-            let (release_worker, held) = std::sync::mpsc::channel();
+            let (release_worker, held) = std::sync::mpsc::channel::<()>();
             let _blocker = executor.submit(
                 ProjectRootId::from_path(&root2).unwrap(),
                 Lane::PureRead,
