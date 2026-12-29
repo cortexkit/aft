@@ -2,6 +2,122 @@
   "_comment": "Shared by the Rust log redactor (crates/aft/src/log_redact.rs) and the CLI issue sanitizer (packages/aft-cli/src/lib/sanitize.ts). masked/untouched apply to general log text. command_masked/command_untouched apply only to shell command text; command_logs verify spawn-log metadata stays readable. Masked inputs must match their expected output exactly, and untouched inputs must remain byte-for-byte unchanged.",
   "masked": [
     {
+      "input": "Groq rejected (gsk\u005fAb2CAb2CAb2CAb2CAb2CAb2CAb2CAb2CAb2CAb2C)",
+      "expected": "Groq rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "xAI rejected (xai\u002dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3d)",
+      "expected": "xAI rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Stripe signing rejected (whsec\u005fAb+/Ab+/Ab+/Ab+/Ab+/Ab+/==)",
+      "expected": "Stripe signing rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "GitLab PAT rejected (glpat\u002dAb2-Ab2-Ab2-Ab2-Ab2-)",
+      "expected": "GitLab PAT rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "GitLab routable rejected (glpat\u002dA1b2A1b2A1b2A1b2A1b2A1b2A1b2.a1b2c3d4e)",
+      "expected": "GitLab routable rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "GitLab trigger rejected (glptt\u002db2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2)",
+      "expected": "GitLab trigger rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "GitLab deploy rejected (gldt\u002dZ-_7Z-_7Z-_7Z-_7Z-_7)",
+      "expected": "GitLab deploy rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "npm rejected (npm\u005fA1b2A1b2A1b2A1b2A1b2A1b2A1b2A1b2A1b2)",
+      "expected": "npm rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Hugging Face rejected (hf\u005faBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB)",
+      "expected": "Hugging Face rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Stripe secret live rejected (sk_live\u005fA1b2A1b2A1b2A1b2A1b2A1b2)",
+      "expected": "Stripe secret live rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Stripe secret test rejected (sk_test\u005fC3d4C3d4C3d4C3d4C3d4C3d4)",
+      "expected": "Stripe secret test rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Stripe restricted live rejected (rk_live\u005fE5f6E5f6E5f6E5f6E5f6E5f6)",
+      "expected": "Stripe restricted live rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Stripe restricted test rejected (rk_test\u005fG7h8G7h8G7h8G7h8G7h8G7h8)",
+      "expected": "Stripe restricted test rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Google rejected (AIz\u0061B-1_dB-1_dB-1_dB-1_dB-1_dB-1_dB-1_d)",
+      "expected": "Google rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Vault service rejected (hvs\u002eUV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4)",
+      "expected": "Vault service rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Vault batch rejected (hvb\u002eUV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4)",
+      "expected": "Vault batch rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Docker personal rejected (dckr_pat\u005fAb9Ab9Ab9Ab9Ab9Ab9Ab9Ab9Ab9)",
+      "expected": "Docker personal rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Docker organization rejected (dckr_oat\u005fCd8Cd8Cd8Cd8Cd8Cd8Cd8Cd8Cd8)",
+      "expected": "Docker organization rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "PyPI rejected (pypi\u002dAgEIcHlwaS5vcmcAb_c9-Ab_c9-Ab_c9-Ab_c9-Ab_c9-Ab_c9-Ab_c9-Ab_c9-Ab_c9-)",
+      "expected": "PyPI rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "DigitalOcean personal rejected (dop_v1\u005f0abcd1230abcd1230abcd1230abcd1230abcd1230abcd1230abcd1230abcd123)",
+      "expected": "DigitalOcean personal rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "DigitalOcean OAuth rejected (doo_v1\u005f45def67845def67845def67845def67845def67845def67845def67845def678)",
+      "expected": "DigitalOcean OAuth rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Shopify rejected (shpat\u005fAB12cd34AB12cd34AB12cd34AB12cd34)",
+      "expected": "Shopify rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "SendGrid rejected (SG\u002ea-B_a-B_a-B_a-B_a-B_cD.f-G_f-G_f-G_f-G_f-G_f-G_f-G_f-G_f-G_f-G_ijk)",
+      "expected": "SendGrid rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Linear rejected (lin_api\u005fAb09Ab09Ab09Ab09Ab09Ab09Ab09Ab09Ab09Ab09)",
+      "expected": "Linear rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Notion rejected (ntn\u005f01234567890ABCdeABCdeABCdeABCdeABCdeABCdeABCde)",
+      "expected": "Notion rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Supabase rejected (sbp\u005fa1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4)",
+      "expected": "Supabase rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Supabase OAuth rejected (sbp\u005foauth_a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4)",
+      "expected": "Supabase OAuth rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "NVIDIA rejected (nvapi\u002da_B-C3a_B-C3a_B-C3a_B-C3a_B-C3)",
+      "expected": "NVIDIA rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "age rejected (AGE-SECRET-KEY\u002d1QPZRY9X8GFQPZRY9X8GFQPZRY9X8GFQPZRY9X8GFQPZRY9X8GF2TVDW0S3)",
+      "expected": "age rejected (<REDACTED_SECRET>)"
+    },
+    {
       "input": "pass=22895 fail=0 PW=12345678",
       "expected": "pass=<REDACTED_SECRET> fail=0 PW=<REDACTED_SECRET>"
     },
@@ -66,7 +182,7 @@
       "expected": "GET https://maps.example.com/api?api_key=<REDACTED_SECRET>"
     },
     {
-      "input": "GET https://maps.example.com/api?key=AIzaSyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUv&q=x",
+      "input": "GET https://maps.example.com/api?key=AIz\u0061SyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUv&q=x",
       "expected": "GET https://maps.example.com/api?key=<REDACTED_SECRET>&q=x"
     },
     {
@@ -124,6 +240,38 @@
   ],
   "command_logs": [
     {
+      "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=curl -H \"X-Auth-Token: plain value 123\" https://example.invalid",
+      "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=curl -H \"X-Auth-Token: <REDACTED_SECRET>\" https://example.invalid"
+    },
+    {
+      "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=curl --header='X-Goog-API-Key: opaque value' https://example.invalid",
+      "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=curl --header='X-Goog-API-Key: <REDACTED_SECRET>' https://example.invalid"
+    },
+    {
+      "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=wget --header 'X-Custom-Secret: opaque value' https://example.invalid",
+      "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=wget --header 'X-Custom-Secret: <REDACTED_SECRET>' https://example.invalid"
+    },
+    {
+      "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=gh api -H'Private-Token: opaque value' /user",
+      "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=gh api -H'Private-Token: <REDACTED_SECRET>' /user"
+    },
+    {
+      "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker login -u me -p 'plain value 123'",
+      "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker login -u me -p <REDACTED_SECRET>"
+    },
+    {
+      "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker login -psecret-value",
+      "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker login -p<REDACTED_SECRET>"
+    },
+    {
+      "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=curl -H 'Content-Type: application/json' https://example.invalid",
+      "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=curl -H 'Content-Type: application/json' https://example.invalid"
+    },
+    {
+      "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker run -p 8000:80 image",
+      "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker run -p 8000:80 image"
+    },
+    {
       "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=X=Ab3deFghIjklMnopQ curl http://127.0.0.1:4599/api/status",
       "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=X=<REDACTED_SECRET> curl http://127.0.0.1:4599/api/status"
     },
@@ -147,6 +295,20 @@
     "X=Ab3dEfGhIjKlMnO"
   ],
   "untouched": [
+    "gsk\u005fconfig whsec\u005ffixture xai\u002dsomething-very-long-to-show-up-in-a-path-even-with-hyphens",
+    "gsk\u005fAb2CAb2CAb2CAb2CAb2CAb2CAb2CAb2CAb2CAb2",
+    "xai\u002dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3",
+    "whsec\u005fAb+/Ab+/Ab+/Ab+/Ab+/Ab+",
+    "/work/tooling/npm\u005fconfig_cache /work/python/hf\u005fhub_download",
+    "sk_test\u005fhelper sk_live\u005fexample rk_test\u005fsample pk_live_A1b2A1b2A1b2A1b2A1b2A1b2",
+    "/node_modules/xai\u002dsomething /usr/include/nvapi\u002dtest.h /site/pypi\u002dsimple",
+    "glpat_config gldt\u002dhelp glptt\u002d0123 hvs\u002estatus hvb\u002eversion",
+    "dckr_pat\u005fhelp dckr_oat\u005flabel hf\u005fapi ntn\u005fstatus",
+    "AGE-SECRET-KEY\u002d1 AGE-SECRET-KEY\u002d1invalid",
+    "prenpm\u005fA1b2A1b2A1b2A1b2A1b2A1b2A1b2A1b2A1b2 npm\u005fA1b2A1b2A1b2A1b2A1b2A1b2A1b2A1b2A1b2_backup",
+    "npm\u005fA1b2A1b2A1b2A1b2A1b2A1b2A1b2A1b2A1b hf\u005fQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ sk_test\u005f123456789",
+    "ntn\u005fabcdefghijkABCdeABCdeABCdeABCdeABCdeABCdeABCde dop_v1\u005fg123g123g123g123g123g123g123g123g123g123g123g123g123g123g123g123",
+    "pypi\u002dAb_cd-Ab_cd-Ab_cd-Ab_cd-Ab_cd-Ab_cd-Ab_cd-Ab_cd-Ab_cd-Ab_cd-Ab_cd-Ab_cd-",
     "https://docs.rs\",\"author\":\"x@y",
     "['https://example.com:443','me@host']",
     "https://docs.rs'x@y https://docs.rs<x@y https://docs.rs>x@y https://docs.rs|x@y https://docs.rs\\x@y",

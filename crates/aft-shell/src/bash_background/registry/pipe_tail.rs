@@ -388,6 +388,30 @@ mod tests {
     }
 
     #[test]
+    fn running_raw_preview_waits_for_a_service_key_to_finish() {
+        for token in [
+            format!("npm_{}", "A1b2".repeat(9)),
+            format!("whsec_{}==", "Ab+/".repeat(6)),
+        ] {
+            let registry = BgTaskRegistry::default();
+            let root = tempfile::tempdir().unwrap();
+            let (id, task) = insert_terminal_piped_task(&registry, &root, "cmd", "", "", false);
+            let read = |len| {
+                fs::write(&task.paths.stdout, format!("ready\n{}", &token[..len])).unwrap();
+                registry
+                    .masked_pipe_tail(&id, "session", None, true)
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(read(token.len() / 2), "ready\n");
+            assert_eq!(
+                read(token.len()),
+                format!("ready\n{}", crate::log_redact::SECRET_PLACEHOLDER)
+            );
+        }
+    }
+
+    #[test]
     fn running_raw_preview_waits_for_an_open_json_secret() {
         assert_eq!(
             ready_end(

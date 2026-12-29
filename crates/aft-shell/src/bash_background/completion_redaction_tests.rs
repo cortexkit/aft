@@ -647,27 +647,29 @@ fn bash_background_completion_masks_all_common_formats() {
 
 #[test]
 fn bash_background_completion_masks_before_every_preview_cut() {
-    let token = format!("ghp_{}", "Q".repeat(36));
-    for compressed in [false, true] {
-        for prefix in [500, 6 * 1024 - 10, 20 * 1024 - 10] {
-            let input = format!(
-                "{} {token} {}\nTAIL\n",
-                "x".repeat(prefix),
-                "y".repeat(60 * 1024)
-            );
-            let preview = fixture_preview(&input, compressed, true);
-            assert!(
-                !preview.contains("ghp_"),
-                "prefix at cut {prefix}: {preview}"
-            );
-            assert!(
-                !preview.contains("QQQQ"),
-                "suffix at cut {prefix}: {preview}"
-            );
+    for key_prefix in ["ghp_", "npm_"] {
+        let token = format!("{key_prefix}{}", "Q".repeat(36));
+        for compressed in [false, true] {
+            for prefix in [500, 6 * 1024 - 10, 20 * 1024 - 10] {
+                let input = format!(
+                    "{} {token} {}\nTAIL\n",
+                    "x".repeat(prefix),
+                    "y".repeat(60 * 1024)
+                );
+                let preview = fixture_preview(&input, compressed, true);
+                assert!(
+                    !preview.contains(key_prefix),
+                    "prefix at cut {prefix}: {preview}"
+                );
+                assert!(
+                    !preview.contains("QQQQ"),
+                    "suffix at cut {prefix}: {preview}"
+                );
+            }
+            let input = format!("{} {token} {}\n", "x".repeat(30_000), "z".repeat(590));
+            let preview = fixture_preview(&input, compressed, false);
+            assert!(!preview.contains("QQQQ"), "tail cut: {preview}");
         }
-        let input = format!("{} {token} {}\n", "x".repeat(30_000), "z".repeat(590));
-        let preview = fixture_preview(&input, compressed, false);
-        assert!(!preview.contains("QQQQ"), "tail cut: {preview}");
     }
 }
 

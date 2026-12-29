@@ -50,6 +50,13 @@ describe("redactSecrets shared fixture", () => {
       expect(sanitizeContent(input)).toBe(expected.replaceAll("root=/project", "root=<PROJECT>"));
     }
   });
+
+  test("does not treat unrelated short options as HTTP headers", () => {
+    const command = "rg -H 'token: value with spaces' README.md";
+    const prefix = "bash spawned task=bgb_test cmd=";
+    expect(redactSecrets(`${prefix}${command}`)).toBe(`${prefix}${redactSecrets(command)}`);
+    expect(redactSecrets(`${prefix}${command}`)).toContain("with spaces");
+  });
 });
 
 describe("sanitizeContent", () => {
