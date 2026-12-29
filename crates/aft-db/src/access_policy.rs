@@ -716,9 +716,10 @@ enum FloorView {
 }
 
 #[derive(Clone, Copy)]
-enum PathCheck {
+enum PathCheck<'a> {
     Unresolved,
     Resolved,
+    Walk(&'a aft_base::live_db_files::WalkSidecarRefresh),
     DelegatedCapability,
 }
 
@@ -1194,6 +1195,23 @@ impl AccessPolicy {
         )
     }
 
+    /// Judge a resolved directory entry for enumeration, not for opening it.
+    #[doc(hidden)]
+    pub fn decide_walk_entry(
+        &self,
+        path: &Path,
+        sidecars: &aft_base::live_db_files::WalkSidecarRefresh,
+    ) -> AccessDecision {
+        self.decide_inner(
+            AccessOperation::Read,
+            path,
+            false,
+            PathCheck::Walk(sidecars),
+            self.linked_worktrees.as_ref(),
+            FloorView::FileTools,
+        )
+    }
+
     /// The decision for a target of a shell command, at its resolved location.
     /// Unlike a file tool's path, it can be a login that the command's sandbox
     /// closes or the person opens for one command.
@@ -1216,7 +1234,7 @@ impl AccessPolicy {
             AccessOperation::Read,
             location,
             false,
-            true,
+            PathCheck::Resolved,
             FloorView::FileTools,
         )
         .is_some()
@@ -1281,12 +1299,11 @@ impl AccessPolicy {
         operation: AccessOperation,
         path: &Path,
         owned_artifact: bool,
-        check: PathCheck,
+        check: PathCheck<'_>,
         linked_worktrees: Option<&linked_worktree::Project>,
         view: FloorView,
     ) -> AccessDecision {
-        let resolved = matches!(check, PathCheck::Resolved);
-        let floor = self.floor_for_path_using(operation, path, owned_artifact, resolved, view);
+        let floor = self.floor_for_path_using(operation, path, owned_artifact, check, view);
         if floor.is_some() {
             return AccessDecision::Deny(AccessDenial::Floor);
         }
@@ -1499,7 +1516,13 @@ impl AccessPolicy {
         path: &Path,
         owned_artifact: bool,
     ) -> Option<PolicyFloor> {
-        self.floor_for_path_using(operation, path, owned_artifact, false, FloorView::FileTools)
+        self.floor_for_path_using(
+            operation,
+            path,
+            owned_artifact,
+            PathCheck::Unresolved,
+            FloorView::FileTools,
+        )
     }
 
     fn floor_for_path_using(
@@ -1507,9 +1530,10 @@ impl AccessPolicy {
         operation: AccessOperation,
         path: &Path,
         owned_artifact: bool,
-        resolved: bool,
+        check: PathCheck<'_>,
         view: FloorView,
     ) -> Option<PolicyFloor> {
+        let resolved = matches!(check, PathCheck::Resolved | PathCheck::Walk(_));
         let contains = if resolved {
             floor_contains_resolved
         } else {
@@ -1560,7 +1584,10 @@ impl AccessPolicy {
             path,
         );
         if PATH_ONLY.with(std::cell::Cell::get) == PathOnly::Off
-            && crate::db::file_identity::is_live_sqlite_file(path)
+            && match check {
+                PathCheck::Walk(sidecars) => sidecars.is_live_file(path),
+                _ => crate::db::file_identity::is_live_sqlite_file(path),
+            }
         {
             return Some(PolicyFloor {
                 path: path.to_path_buf(),
@@ -1754,15 +1781,19 @@ impl AccessPolicy {
                 .chain(&self.saved_outputs)
             {
                 if floor_contains(floor, path) {
-                    if let Some(matched) =
-                        self.floor_for_path_using(operation, floor, false, false, view)
-                    {
+                    if let Some(matched) = self.floor_for_path_using(
+                        operation,
+                        floor,
+                        false,
+                        PathCheck::Unresolved,
+                        view,
+                    ) {
                         return Some(matched);
                     }
                 }
             }
         }
-        self.floor_for_path_using(operation, path, false, false, view)
+        self.floor_for_path_using(operation, path, false, PathCheck::Unresolved, view)
     }
 
     /// A tree replacement/unlink must not indirectly remove a denied descendant.

@@ -1954,6 +1954,7 @@ fn target_walk_builder(
     let confined = crate::data_layer::read_fence::ConfinedIgnoreRules::current(
         crate::data_layer::read_fence::SEARCH_IGNORE_FILES,
     );
+    let sidecars = aft_base::live_db_files::WalkSidecarRefresh::default();
     let ignore_root = ignore_ancestors.then(|| search_root.to_path_buf());
     let filter_root = paths.root();
     let directory_filter = match paths {
@@ -2025,7 +2026,14 @@ fn target_walk_builder(
             // loop rejects its name before it can become a result.
             return true;
         }
-        if crate::project_content::is_excluded_with_file_type(entry.path(), file_type.as_ref()) {
+        let sidecars = confined
+            .as_ref()
+            .map_or(&sidecars, |rules| rules.sidecar_refresh());
+        if crate::project_content::is_excluded_walk_entry(
+            entry.path(),
+            file_type.as_ref(),
+            sidecars,
+        ) {
             floor_disclosure.record_source_exclusion(entry.path());
             return false;
         }

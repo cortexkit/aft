@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 /// Most recent hazards retained for inspection. Bounded because a process that
 /// keeps replacing databases under open connections would otherwise grow this
@@ -530,6 +531,35 @@ impl RegisteredFiles {
 /// sidecars. `stat` inspects the inode without opening a descriptor, so it does
 /// not release SQLite's process-wide file locks.
 pub fn is_live_sqlite_file(path: &Path) -> bool {
+    is_live_sqlite_file_using(path, refresh_sidecar_identities)
+}
+
+// Walks only collect candidates; readers still check freshly before opening one.
+const WALK_SIDECAR_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+pub struct WalkSidecarRefresh(Mutex<Option<Instant>>);
+
+impl WalkSidecarRefresh {
+    pub fn is_live_file(&self, path: &Path) -> bool {
+        is_live_sqlite_file_using(path, || self.refresh())
+    }
+
+    fn refresh(&self) {
+        self.refresh_at(Instant::now);
+    }
+
+    fn refresh_at(&self, clock: impl FnOnce() -> Instant) {
+        let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let now = clock();
+        if last.is_none_or(|last| now.duration_since(last) >= WALK_SIDECAR_REFRESH_INTERVAL) {
+            refresh_sidecar_identities();
+            *last = Some(now);
+        }
+    }
+}
+
+fn is_live_sqlite_file_using(path: &Path, refresh: impl FnOnce()) -> bool {
     if is_registered_file_path(path) {
         return true;
     }
@@ -551,10 +581,11 @@ pub fn is_live_sqlite_file(path: &Path) -> bool {
             created: metadata.created().ok(),
         },
         links,
+        refresh,
     )
 }
 
-fn is_live_identity(identity: LiveFileIdentity, links: u64) -> bool {
+fn is_live_identity(identity: LiveFileIdentity, links: u64, refresh: impl FnOnce()) -> bool {
     let known = || {
         live_files()
             .read()
@@ -568,7 +599,7 @@ fn is_live_identity(identity: LiveFileIdentity, links: u64) -> bool {
     if links < 2 {
         return false;
     }
-    refresh_sidecar_identities();
+    refresh();
     known()
 }
 
@@ -576,12 +607,28 @@ pub fn is_live_sqlite_file_with_metadata(
     path: &Path,
     metadata: Option<&std::fs::Metadata>,
 ) -> bool {
+    is_live_sqlite_file_with_metadata_using(path, metadata, refresh_sidecar_identities)
+}
+
+pub(crate) fn is_live_sqlite_walk_entry_with_metadata(
+    path: &Path,
+    metadata: Option<&std::fs::Metadata>,
+    sidecars: &WalkSidecarRefresh,
+) -> bool {
+    is_live_sqlite_file_with_metadata_using(path, metadata, || sidecars.refresh())
+}
+
+fn is_live_sqlite_file_with_metadata_using(
+    path: &Path,
+    metadata: Option<&std::fs::Metadata>,
+    refresh: impl FnOnce(),
+) -> bool {
     #[cfg(windows)]
     {
         // On Windows, std::fs::Metadata omits the file index; crate::file_identity
         // reads it from a handle opened without data access.
         let _ = metadata;
-        return is_live_sqlite_file(path);
+        return is_live_sqlite_file_using(path, refresh);
     }
     #[cfg(not(windows))]
     {
@@ -593,7 +640,7 @@ pub fn is_live_sqlite_file_with_metadata(
                 return true;
             }
             let target = std::fs::metadata(path).ok();
-            return is_live_sqlite_file_with_metadata(&key, target.as_ref());
+            return is_live_sqlite_file_with_metadata_using(&key, target.as_ref(), refresh);
         }
         let Some(metadata) = metadata else {
             return false;
@@ -608,7 +655,7 @@ pub fn is_live_sqlite_file_with_metadata(
         };
         #[cfg(not(unix))]
         let links = 1;
-        is_live_identity(identity, links)
+        is_live_identity(identity, links, refresh)
     }
 }
 
@@ -770,6 +817,84 @@ mod tests {
     #[cfg(unix)]
     fn shm_path(path: &Path) -> PathBuf {
         PathBuf::from(format!("{}-shm", path.display()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_walk_refreshes_sidecars_once_per_interval() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let database = root.join("database.sqlite");
+        let connection = Connection::open(&database).unwrap();
+        let key = note_open(&database, "walk test");
+        let source = root.join("source.txt");
+        std::fs::write(&source, "ordinary source").unwrap();
+        let entries = root.join("entries");
+        std::fs::create_dir(&entries).unwrap();
+        for i in 0..64 {
+            std::fs::hard_link(&source, entries.join(format!("{i}.txt"))).unwrap();
+        }
+
+        let sidecars = WalkSidecarRefresh::default();
+        let start = Instant::now();
+        let walk_at = |elapsed| {
+            let counts = stat_probe::count(|| {
+                for entry in std::fs::read_dir(&entries).unwrap() {
+                    let path = entry.unwrap().path();
+                    assert!(!is_live_sqlite_file_using(&path, || {
+                        sidecars.refresh_at(|| start + Duration::from_millis(elapsed));
+                    }));
+                }
+            });
+            counts.get(&shm_path(&database)).copied().unwrap_or(0)
+        };
+
+        assert_eq!(walk_at(0), 1);
+        assert_eq!(walk_at(249), 0);
+        assert_eq!(walk_at(250), 1);
+        assert_eq!(walk_at(499), 0);
+        assert_eq!(walk_at(500), 1);
+        drop(connection);
+        note_close(&key, "walk test");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_walk_does_not_authorize_opening_a_new_sqlite_sidecar() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let sidecars = WalkSidecarRefresh::default();
+        let now = Instant::now();
+        sidecars.refresh_at(|| now);
+
+        let database = root.join("database.sqlite");
+        let connection = Connection::open(&database).unwrap();
+        let key = note_open(&database, "walk test");
+        connection
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE example (value TEXT);")
+            .unwrap();
+        let alias = root.join("source.txt");
+        std::fs::hard_link(shm_path(&database), &alias).unwrap();
+
+        // The walk does not refresh the sidecar list, even if no other check
+        // has recorded the hard-linked sidecar's identity yet.
+        let stats = stat_probe::count(|| {
+            is_live_sqlite_file_using(&alias, || sidecars.refresh_at(|| now));
+        });
+        let opens = crate::project_content::Probe::new(&root);
+        let result = crate::project_content::open(&alias);
+        drop(connection);
+        note_close(&key, "walk test");
+
+        assert!(!stats.contains_key(&shm_path(&database)));
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(
+            opens.paths().is_empty(),
+            "the reader must not open the alias"
+        );
     }
 
     /// The mechanism, stated as an executable fact about SQLite rather than as
