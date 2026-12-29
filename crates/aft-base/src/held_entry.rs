@@ -787,6 +787,9 @@ fn open_folder(location: &Path, _is_exact: bool) -> io::Result<PinnedDir> {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
 /// Open the folder at `location` so that nobody can rename it meanwhile.
 ///
 /// A link is refused. A folder where a disk is mounted has the same mark as a
@@ -796,7 +799,6 @@ fn open_folder(location: &Path, _is_exact: bool) -> io::Result<PinnedDir> {
 #[cfg(windows)]
 fn open_folder(location: &Path, is_exact: bool) -> io::Result<PinnedDir> {
     use crate::pinned_dir::FILE_FLAG_OPEN_REPARSE_POINT;
-    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
     let path = exact(location, is_exact);
     let mut file = open_unrenamable(&path, FILE_FLAG_OPEN_REPARSE_POINT)?;
     if reparse_tag(&file)? == Some(IO_REPARSE_TAG_MOUNT_POINT) {
@@ -839,7 +841,7 @@ fn open_unrenamable(path: &Path, flags: u32) -> io::Result<File> {
 
 /// The kind of mark that the opened file or folder has, if any.
 #[cfg(windows)]
-fn reparse_tag(file: &File) -> io::Result<Option<u32>> {
+pub(crate) fn reparse_tag(file: &File) -> io::Result<Option<u32>> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,

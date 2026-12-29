@@ -1792,6 +1792,25 @@ impl WalkCoverage {
             _ => true,
         }
     }
+
+    #[cfg(windows)]
+    fn allows_mount_point(
+        &self,
+        path: &Path,
+        boundary: Option<&crate::walk_boundary::DeviceBoundary>,
+    ) -> bool {
+        match boundary.map(|boundary| boundary.skips_mount_point(path)) {
+            Some(Ok(true)) => {
+                self.foreign_mounts.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Some(Err(error)) => {
+                self.record_error(path, error);
+                false
+            }
+            _ => true,
+        }
+    }
 }
 
 /// The whole-project walker semantic search sweeps with. Confined calls never
@@ -1935,6 +1954,7 @@ fn target_walk_builder(
     let confined = crate::data_layer::read_fence::ConfinedIgnoreRules::current(
         crate::data_layer::read_fence::SEARCH_IGNORE_FILES,
     );
+    let sidecars = aft_base::live_db_files::WalkSidecarRefresh::default();
     let ignore_root = ignore_ancestors.then(|| search_root.to_path_buf());
     let filter_root = paths.root();
     let directory_filter = match paths {
@@ -2006,7 +2026,14 @@ fn target_walk_builder(
             // loop rejects its name before it can become a result.
             return true;
         }
-        if crate::project_content::is_excluded_with_file_type(entry.path(), file_type.as_ref()) {
+        let sidecars = confined
+            .as_ref()
+            .map_or(&sidecars, |rules| rules.sidecar_refresh());
+        if crate::project_content::is_excluded_walk_entry(
+            entry.path(),
+            file_type.as_ref(),
+            sidecars,
+        ) {
             floor_disclosure.record_source_exclusion(entry.path());
             return false;
         }
@@ -2055,6 +2082,17 @@ fn target_walk_builder(
                 .is_some_and(|deny| deny.leaves_out(entry.path()))
         {
             return false;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            if entry.depth() > 0
+                && max_depth.is_none_or(|depth| entry.depth() < depth)
+                && file_type.as_ref().is_some_and(|kind| kind.is_symlink_dir())
+                && !coverage.allows_mount_point(entry.path(), boundary.as_ref())
+            {
+                return false;
+            }
         }
         // A directory at the depth limit is only named, never opened.
         // Probing its contents would turn a shallow ignore comparison
