@@ -474,6 +474,12 @@ export async function handlePushedBgLongRunning(
   await triggerWakeIfPending(drainContext, true);
 }
 
+export function existingBgReminderFreshness(
+  sessionID: string | undefined,
+): BashReminderFreshness | undefined {
+  return sessionBgStates.get(normalizeSessionID(sessionID))?.reminderFreshness;
+}
+
 export async function appendToolResultBgCompletions(
   drainContext: DrainContext,
   content: ContentBlock[],

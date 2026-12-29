@@ -37,6 +37,7 @@ import {
   maybeAppendGrepSearchHint,
   needsTools,
   parseBashWaitPattern,
+  pauseForWatchNews,
   refuseAftModuleOptionWithoutFallback,
   renderDescription,
   resolveBashTaskId,
@@ -73,6 +74,7 @@ import { type Static, Type } from "typebox";
 
 import {
   consumeBgCompletion,
+  existingBgReminderFreshness,
   markBgCompletionDelivered,
   markExplicitControl,
   markTaskWaiting,
@@ -84,7 +86,7 @@ import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js"
 import { flushLogs, sessionLog, sessionWarn } from "../logger.js";
 import { isNestedToolCall } from "../nested-calls.js";
 import { isPiWorkerSession } from "../session-kind.js";
-import { clearSyncWatchAbort, isSyncWatchAborted } from "../sync-watch-abort.js";
+import { clearSyncWatchAbort, isSyncWatchAborted, onSyncWatchAbort } from "../sync-watch-abort.js";
 import type { PluginContext } from "../types.js";
 import {
   BridgeError,
@@ -1794,6 +1796,11 @@ async function waitForBashStatus(
   // Clear any stale abort flag from a previous turn so it doesn't insta-abort
   // this new wait.
   clearSyncWatchAbort(sessionId);
+  // Another wait of this session can clear the flag before this wait reads it.
+  let messageHeard = false;
+  const stopHearing = onSyncWatchAbort(sessionId, () => {
+    messageHeard = true;
+  });
   if (waitForExit) markTaskWaiting(sessionId, taskId);
   let sawTerminal = false;
   let lastData: Record<string, unknown> | undefined;
@@ -1822,7 +1829,7 @@ async function waitForBashStatus(
         // non-timeout error still propagates.
         if (!isBridgeTransportTimeout(err)) throw err;
         busySince ??= watchClock.now();
-        if (isSyncWatchAborted(sessionId)) {
+        if (messageHeard || isSyncWatchAborted(sessionId)) {
           return withWaited(lastData ?? unavailableSnapshot(), waited("user_message"));
         }
         // A wait with no deadline still gives up on a bridge that has not
@@ -1872,7 +1879,7 @@ async function waitForBashStatus(
       // User-message abort: if the user sent a message while we were
       // blocking, convert this sync wait to an async watch so the agent's
       // turn ends promptly. The match/exit checks above win over abort.
-      if (isSyncWatchAborted(sessionId)) {
+      if (messageHeard || isSyncWatchAborted(sessionId)) {
         return withWaited(data, waited("user_message"));
       }
 
@@ -1884,9 +1891,21 @@ async function waitForBashStatus(
         return withWaited(data, waited("timeout", scan?.incomplete(false)));
       }
       if (outputPending) continue;
-      await pause(waitPastDeadline);
+      if (scan || waitPastDeadline) {
+        await pause(waitPastDeadline);
+        continue;
+      }
+      await pauseForWatchNews(elapsedMs(), deadline - watchClock.now(), {
+        taskId,
+        sessionID: sessionId,
+        // markTaskWaiting made the state of this session.
+        ends: existingBgReminderFreshness(sessionId),
+        messages: { isSyncWatchAborted, onSyncWatchAbort },
+        signal: abortSignal,
+      });
     }
   } finally {
+    stopHearing();
     if (waitForExit && !sawTerminal) unmarkTaskWaiting(sessionId, taskId);
   }
 }

@@ -4,5 +4,6 @@ export const {
   __resetSyncWatchAbortForTests,
   clearSyncWatchAbort,
   isSyncWatchAborted,
+  onSyncWatchAbort,
   signalSyncWatchAbort,
 } = createSyncWatchAbortStore();

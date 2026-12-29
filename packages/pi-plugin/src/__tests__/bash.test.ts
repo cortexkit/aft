@@ -8,7 +8,7 @@
  * - background task metadata tracking
  */
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -30,11 +30,19 @@ import {
   __resetBgNotificationStateForTests,
   appendToolResultBgCompletions,
   handlePushedBgCompletion,
+  handlePushedPatternMatch,
   sessionBgStates,
 } from "../bg-notifications.js";
+import * as syncWatchAbort from "../sync-watch-abort.js";
+import {
+  __resetSyncWatchAbortForTests,
+  clearSyncWatchAbort,
+  signalSyncWatchAbort,
+} from "../sync-watch-abort.js";
 import { BridgeError } from "../tools/_shared.js";
 import { createBashStatusTool, createBashWatchTool, registerBashTool } from "../tools/bash.js";
 import type { PluginContext } from "../types.js";
+import { useFakeWatchClock } from "./tool-test-utils.js";
 
 let projectRoot: string;
 
@@ -2971,6 +2979,161 @@ describe("bash tool adapter", () => {
       })) as { details: { waited?: { reason: string } } };
     expect(toolText(result)).toContain("task exited (completed, exit 0)");
     expect(result.details.waited?.reason).toBe("exited");
+  });
+
+  // ─── a watch waits for AFT's own report of the end ───
+
+  /** Watch a task of 60 s on simulated time. `at` runs once at that time. */
+  async function watchMinute(options: {
+    pattern?: string;
+    statusEndsAt?: number;
+    at?: { ms: number; run: (sessionID: string) => void };
+    onStatus?: (sessionID: string, now: number) => void;
+  }) {
+    __resetBgNotificationStateForTests();
+    __resetSyncWatchAbortForTests();
+    const sessionID = "s-end-report";
+    const { at } = options;
+    const clock = useFakeWatchClock(at && { ms: at.ms, run: () => at.run(sessionID) });
+    const listeners = { left: 0, most: 0 };
+    const { onSyncWatchAbort } = syncWatchAbort;
+    const listening = spyOn(syncWatchAbort, "onSyncWatchAbort").mockImplementation(
+      (session: string | undefined, listener: () => void) => {
+        const remove = onSyncWatchAbort(session, listener);
+        listeners.left += 1;
+        listeners.most = Math.max(listeners.most, listeners.left);
+        return () => {
+          listeners.left -= 1;
+          remove();
+        };
+      },
+    );
+    try {
+      let polls = 0;
+      let longestGap = 0;
+      let lastPoll = 0;
+      const bridge = {
+        send: async (command: string) => {
+          if (command !== "bash_status") return { success: true };
+          polls += 1;
+          longestGap = Math.max(longestGap, clock.now() - lastPoll);
+          lastPoll = clock.now();
+          options.onStatus?.(sessionID, lastPoll);
+          return clock.now() < (options.statusEndsAt ?? 60_000)
+            ? { success: true, status: "running", mode: "pipes" }
+            : { success: true, status: "completed", exit_code: 0, mode: "pipes" };
+        },
+      } as unknown as BinaryBridge;
+      const extCtx = {
+        cwd: projectRoot,
+        hasUI: true,
+        sessionManager: { getSessionId: () => sessionID },
+      };
+      const result = await createBashWatchTool(makeMockContext(bridge)).execute(
+        "call",
+        { task_id: "bash-minute", pattern: options.pattern, timeout_ms: 600_000 },
+        undefined,
+        undefined,
+        extCtx as never,
+      );
+      return { polls, longestGap, listeners, result: toolText(result), waited: clock.now() };
+    } finally {
+      listening.mockRestore();
+      clock.restore();
+      // A pushed match leaves a wake timer.
+      __resetBgNotificationStateForTests();
+    }
+  }
+
+  const pushContext = (sessionID: string) => ({
+    ctx: makeMockContext(makeMockBridge()),
+    directory: projectRoot,
+    sessionID,
+    runtime: { sendUserMessage: () => {} },
+  });
+
+  const reportEnd = (sessionID: string) =>
+    void handlePushedBgCompletion(pushContext(sessionID), {
+      task_id: "bash-minute",
+      status: "completed",
+      exit_code: 0,
+      command: "build",
+    });
+
+  /** AFT reports the end of a task that has a background watch as a match. */
+  const reportTaskExit = (sessionID: string) =>
+    void handlePushedPatternMatch(pushContext(sessionID), {
+      task_id: "bash-minute",
+      session_id: sessionID,
+      watch_id: "watch-minute",
+      match_text: "",
+      match_offset: 0,
+      context: "task exited",
+      once: true,
+      reason: "task_exit",
+    });
+
+  test("a watch without a pattern waits for the end report and seldom asks", async () => {
+    const run = await watchMinute({ at: { ms: 60_000, run: reportEnd } });
+    expect(run.result).toContain("task exited (completed, exit 0)");
+    expect(run.waited).toBe(60_000);
+    expect(run.polls).toBeLessThan(30);
+  });
+
+  test("the task_exit match of a background watch ends a watch without a pattern", async () => {
+    const run = await watchMinute({ at: { ms: 60_000, run: reportTaskExit } });
+    expect(run.result).toContain("task exited (completed, exit 0)");
+    expect(run.waited).toBe(60_000);
+    expect(run.polls).toBeLessThan(30);
+  });
+
+  test("a new message ends a watch that waits for the end report at once", async () => {
+    const run = await watchMinute({ at: { ms: 40_000, run: signalSyncWatchAbort } });
+    expect(run.result).toContain("interrupted because you sent a message");
+    expect(run.waited).toBe(40_000);
+  });
+
+  test("a watch whose end report never comes still sees the end", async () => {
+    const run = await watchMinute({ statusEndsAt: 110_000 });
+    expect(run.result).toContain("task exited (completed, exit 0)");
+    expect(run.longestGap).toBeLessThanOrEqual(10_000);
+    expect(run.polls).toBeLessThan(30);
+  });
+
+  test("a message that woke a watch ends it although a second watch cleared the flag", async () => {
+    const run = await watchMinute({
+      at: { ms: 40_000, run: signalSyncWatchAbort },
+      // The second watch starts while the status question of the first is on its way.
+      onStatus: (sessionID, now) => {
+        if (now >= 40_000) clearSyncWatchAbort(sessionID);
+      },
+    });
+    expect(run.result).toContain("interrupted because you sent a message");
+    expect(run.waited).toBe(40_000);
+  });
+
+  for (const timesOut of [false, true]) {
+    test(`a message during a status question that ${timesOut ? "times out" : "is answered"} ends the watch`, async () => {
+      let messageAt: number | undefined;
+      const run = await watchMinute({
+        onStatus: (sessionID, now) => {
+          if (now < 40_000) return;
+          messageAt ??= now;
+          signalSyncWatchAbort(sessionID);
+          // A second watch of the session starts before the reply.
+          clearSyncWatchAbort(sessionID);
+          if (timesOut) throw new BridgeTransportTimeoutError("bash_status", 5_000, "timed out");
+        },
+      });
+      expect(run.result).toContain("interrupted because you sent a message");
+      expect(run.waited).toBe(messageAt);
+      expect(run.listeners).toEqual({ left: 0, most: 2 });
+    });
+  }
+
+  test("a watch with a pattern reads the output at the usual pace", async () => {
+    const run = await watchMinute({ pattern: "READY", at: { ms: 60_000, run: reportEnd } });
+    expect(run.polls).toBeGreaterThan(200);
   });
 
   test("renderCall returns Text component", () => {
