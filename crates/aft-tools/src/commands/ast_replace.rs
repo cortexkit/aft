@@ -25,6 +25,10 @@ use crate::edit::guarded::ReplacedFiles;
 use crate::error::AftError;
 use crate::protocol::{RawRequest, Response};
 
+mod variadic_layout;
+#[cfg(test)]
+mod variadic_layout_tests;
+
 /// Reply to a dry run whose rewrite would leave at least one file with invalid
 /// syntax; `{files}` is replaced by the comma-separated file paths.
 const DRY_RUN_INVALID_REWRITE_MESSAGE: &str = "ast_replace: dry run: rewritten code failed syntax validation in {files}; apply would refuse this rewrite (no files were written)";
@@ -265,6 +269,10 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
     } else {
         None
     };
+    let variadic_layout = hdl
+        .is_none()
+        .then(|| variadic_layout::Layout::new(&pattern, &rewrite, &compiled_pattern))
+        .flatten();
 
     let scope = match within_deadline(deadline, || {
         collect_ast_files(
@@ -309,9 +317,10 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                 return Ok((false, None, None));
             };
             let mut edits = match document {
-                AstDocument::Linked(root) => {
-                    root.root().replace_all(&compiled_pattern, rewrite.as_str())
-                }
+                AstDocument::Linked(root) => root.root().replace_all(
+                    &compiled_pattern,
+                    variadic_layout::Rewrite::new(&rewrite, variadic_layout.as_ref(), &original),
+                ),
                 AstDocument::SystemVerilog(document) => hdl_rewrite
                     .as_ref()
                     .expect("validated HDL template")
@@ -324,13 +333,10 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
             let replacement_count = edits.len();
             // Apply edits in reverse byte-offset order to preserve positions.
             edits.sort_by(|a, b| b.position.cmp(&a.position));
-            // The rewrite is one text for files with different line endings.
-            let line_ending = crate::edit::LineEnding::dominant(&original);
-            for edit in &mut edits {
-                if let Ok(text) = std::str::from_utf8(&edit.inserted_text) {
-                    if let std::borrow::Cow::Owned(text) = line_ending.normalize(text) {
-                        edit.inserted_text = text.into_bytes();
-                    }
+            if lang.is_hdl() {
+                let line_ending = crate::edit::LineEnding::dominant(&original);
+                for edit in &mut edits {
+                    variadic_layout::normalize(&mut edit.inserted_text, line_ending);
                 }
             }
             let spans: Vec<(usize, usize, &[u8])> = edits
