@@ -1405,10 +1405,6 @@ fn delete_directory(
     no_backup: Option<crate::backup::BackupSkippedReason>,
     open_files: &mut OpenFileCheck,
 ) -> Result<serde_json::Value, DeleteError> {
-    let history_off = matches!(
-        ctx.backup().lock().history_admission().require_generation(),
-        Err(crate::error::AftError::BackupsDisabled)
-    );
     // A vanished mounted child can make std::fs::ReadDir::drop panic after
     // closedir returns ENXIO, aborting the daemon. Capture the root device
     // before walking so the walk never crosses it.
@@ -1427,7 +1423,7 @@ fn delete_directory(
     // child under the authorized root so a symlinked parent or `..` cannot
     // hide that the child is in CortexKit data.
     let entry_denial = |entry: &Path| {
-        if history_off || no_backup.is_some() {
+        if no_backup.is_some() {
             if let Err(error) = crate::backup::check_mutation_storage(entry) {
                 return Some(error.to_string());
             }
@@ -1445,11 +1441,7 @@ fn delete_directory(
             original,
             op_id,
             &boundary,
-            if history_off {
-                crate::backup::BackupSkippedReason::Disabled
-            } else {
-                reason
-            },
+            reason,
             &entry_denial,
             open_files,
         );
@@ -1494,134 +1486,7 @@ fn delete_directory(
     }
 
     track_deleted_tree_files(&manifest, path, identity);
-    let TreeBackups {
-        warnings,
-        backup_ids,
-        backed_up_paths,
-    } = if history_off {
-        TreeBackups::default()
-    } else {
-        capture_tree_backups(req, ctx, path, original, op_id, &manifest)?
-    };
-
-    #[cfg(debug_assertions)]
-    inject_entry_for_tests(path);
-
-    let mut authorize = |root: &Path| {
-        let (_, judged) = ctx.authorize_delete_location(&req.id, root)?;
-        open_files.check_tree(req, ctx, root, &judged, &manifest)?;
-        Ok(judged)
-    };
-    if let Err(mut stopped) = delete_recorded_tree(&manifest, &req.id, &mut authorize) {
-        if let Some(refusal) = stopped.refusal.take() {
-            // The root could not be bound to an authorized location, so
-            // nothing was deleted and no backup belongs in undo history.
-            discard_delete_backups(ctx, req.session(), op_id, &backed_up_paths);
-            return Err(DeleteError::Refused(refusal));
-        }
-        // Keep backups for entries that are gone, so undo can bring them back,
-        // and discard those for entries still present, so undo does not
-        // overwrite them with an older copy.
-        let not_deleted_paths = backed_up_paths
-            .iter()
-            .filter(|entry_path| std::fs::symlink_metadata(entry_path).is_ok())
-            .cloned()
-            .collect::<Vec<_>>();
-        discard_delete_backups(ctx, req.session(), op_id, &not_deleted_paths);
-        for entry in &manifest.entries {
-            if entry.kind != NodeKind::Directory && std::fs::symlink_metadata(&entry.path).is_err()
-            {
-                ctx.lsp_notify_watched_config_file(&entry.path, FileChangeType::DELETED);
-            }
-        }
-        crate::slog_warn!(
-            "delete_file stopped recursive delete of '{}' partway at '{}': {}",
-            original,
-            stopped.path.display(),
-            stopped.reason
-        );
-        let recovery = if history_off {
-            "No undo is available."
-        } else {
-            "Entries already removed can be restored with undo;"
-        };
-        return Err(Response::error_with_data(
-            req.id.clone(),
-            if stopped.cancelled { "request_cancelled" } else if stopped.changed { "path_changed" } else { "io_error" },
-            format!(
-                "delete_file: stopped deleting '{}' partway: could not remove '{}': {}. {} '{}' and whatever still holds it were left in place.",
-                original,
-                stopped.path.display(),
-                stopped.reason,
-                recovery,
-                stopped.path.display()
-            ),
-            serde_json::json!({
-                "partial": true,
-                "complete": false,
-                "files_deleted": stopped.files_deleted,
-                "directories_deleted": stopped.directories_deleted,
-                "remaining_entries": manifest.entries.len() - stopped.files_deleted - stopped.directories_deleted,
-                "remaining_root": original,
-                "stopped_at": stopped.path.display().to_string(),
-            }),
-        ).into());
-    }
-
-    budget.files_left = budget.files_left.saturating_sub(manifest.entries_counted);
-    budget.bytes_left = budget.bytes_left.saturating_sub(manifest.bytes_counted);
-
-    // Notify LSP for every entry that disappeared so watched-file diagnostics
-    // refresh.
-    let mut files_deleted = 0usize;
-    let mut directories_deleted = 0usize;
-    for entry in &manifest.entries {
-        if entry.kind == NodeKind::Directory {
-            directories_deleted += 1;
-        } else {
-            files_deleted += 1;
-            ctx.lsp_notify_watched_config_file(&entry.path, FileChangeType::DELETED);
-        }
-    }
-
-    log::debug!(
-        "delete_file: recursively removed directory '{}' ({} file(s), {} directories)",
-        original,
-        files_deleted,
-        directories_deleted
-    );
-
-    let mut result = serde_json::json!({
-        "file": original,
-        "deleted": true,
-        "is_directory": true,
-        "files_deleted": files_deleted,
-        "directories_deleted": directories_deleted,
-        "backup_ids": backup_ids,
-    });
-    if !warnings.is_empty() {
-        result["warnings"] = serde_json::json!(warnings);
-    }
-    edit::attach_backup_skipped_reason(&mut result, ctx, req.session(), op_id, None);
-    Ok(result)
-}
-
-#[derive(Default)]
-struct TreeBackups {
-    warnings: Vec<String>,
-    backup_ids: Vec<String>,
-    backed_up_paths: Vec<PathBuf>,
-}
-
-fn capture_tree_backups(
-    req: &RawRequest,
-    ctx: &AppContext,
-    path: &Path,
-    original: &str,
-    op_id: &str,
-    manifest: &TreeManifest,
-) -> Result<TreeBackups, DeleteError> {
-    let file_plan = plan_file_backups(manifest);
+    let file_plan = plan_file_backups(&manifest);
     let mut warnings = Vec::new();
     let mut backup_ids: Vec<String> = Vec::new();
     let mut backed_up_paths: Vec<PathBuf> = Vec::new();
@@ -1732,11 +1597,101 @@ fn capture_tree_backups(
         )
         .into());
     }
-    Ok(TreeBackups {
-        warnings,
-        backup_ids,
-        backed_up_paths,
-    })
+
+    #[cfg(debug_assertions)]
+    inject_entry_for_tests(path);
+
+    let mut authorize = |root: &Path| {
+        let (_, judged) = ctx.authorize_delete_location(&req.id, root)?;
+        open_files.check_tree(req, ctx, root, &judged, &manifest)?;
+        Ok(judged)
+    };
+    if let Err(mut stopped) = delete_recorded_tree(&manifest, &req.id, &mut authorize) {
+        if let Some(refusal) = stopped.refusal.take() {
+            // The root could not be bound to an authorized location, so
+            // nothing was deleted and no backup belongs in undo history.
+            discard_delete_backups(ctx, req.session(), op_id, &backed_up_paths);
+            return Err(DeleteError::Refused(refusal));
+        }
+        // Keep backups for entries that are gone, so undo can bring them back,
+        // and discard those for entries still present, so undo does not
+        // overwrite them with an older copy.
+        let not_deleted_paths = backed_up_paths
+            .iter()
+            .filter(|entry_path| std::fs::symlink_metadata(entry_path).is_ok())
+            .cloned()
+            .collect::<Vec<_>>();
+        discard_delete_backups(ctx, req.session(), op_id, &not_deleted_paths);
+        for entry in &manifest.entries {
+            if entry.kind != NodeKind::Directory && std::fs::symlink_metadata(&entry.path).is_err()
+            {
+                ctx.lsp_notify_watched_config_file(&entry.path, FileChangeType::DELETED);
+            }
+        }
+        crate::slog_warn!(
+            "delete_file stopped recursive delete of '{}' partway at '{}': {}",
+            original,
+            stopped.path.display(),
+            stopped.reason
+        );
+        return Err(Response::error_with_data(
+            req.id.clone(),
+            if stopped.cancelled { "request_cancelled" } else if stopped.changed { "path_changed" } else { "io_error" },
+            format!(
+                "delete_file: stopped deleting '{}' partway: could not remove '{}': {}. Entries already removed can be restored with undo; '{}' and whatever still holds it were left in place.",
+                original,
+                stopped.path.display(),
+                stopped.reason,
+                stopped.path.display()
+            ),
+            serde_json::json!({
+                "partial": true,
+                "complete": false,
+                "files_deleted": stopped.files_deleted,
+                "directories_deleted": stopped.directories_deleted,
+                "remaining_entries": manifest.entries.len() - stopped.files_deleted - stopped.directories_deleted,
+                "remaining_root": original,
+                "stopped_at": stopped.path.display().to_string(),
+            }),
+        ).into());
+    }
+
+    budget.files_left = budget.files_left.saturating_sub(manifest.entries_counted);
+    budget.bytes_left = budget.bytes_left.saturating_sub(manifest.bytes_counted);
+
+    // Notify LSP for every entry that disappeared so watched-file diagnostics
+    // refresh.
+    let mut files_deleted = 0usize;
+    let mut directories_deleted = 0usize;
+    for entry in &manifest.entries {
+        if entry.kind == NodeKind::Directory {
+            directories_deleted += 1;
+        } else {
+            files_deleted += 1;
+            ctx.lsp_notify_watched_config_file(&entry.path, FileChangeType::DELETED);
+        }
+    }
+
+    log::debug!(
+        "delete_file: recursively removed directory '{}' ({} file(s), {} directories)",
+        original,
+        files_deleted,
+        directories_deleted
+    );
+
+    let mut result = serde_json::json!({
+        "file": original,
+        "deleted": true,
+        "is_directory": true,
+        "files_deleted": files_deleted,
+        "directories_deleted": directories_deleted,
+        "backup_ids": backup_ids,
+    });
+    if !warnings.is_empty() {
+        result["warnings"] = serde_json::json!(warnings);
+    }
+    edit::attach_backup_skipped_reason(&mut result, ctx, req.session(), op_id, None);
+    Ok(result)
 }
 
 /// Test hook for the race between backup and removal: in debug builds, when
@@ -2077,8 +2032,16 @@ fn log_refusal(code: &str, target: &Path, counts: &[(UnsupportedKind, usize)]) {
 }
 
 fn budget_for_request(ctx: &AppContext) -> RecursiveDeleteBackupBudget {
+    let backup = ctx.backup().lock();
+    let policy = crate::backup::BackupPolicy {
+        enabled: !matches!(
+            backup.history_admission().require_generation(),
+            Err(crate::error::AftError::BackupsDisabled)
+        ),
+        ..backup.policy()
+    };
     RecursiveDeleteBackupBudget::new(
-        ctx.backup().lock().policy(),
+        policy,
         crate::backup::RECURSIVE_DELETE_BACKUP_MAX_FILES,
         crate::backup::RECURSIVE_DELETE_BACKUP_MAX_BYTES,
     )

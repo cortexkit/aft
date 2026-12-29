@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn patch_steering_is_renamed_only_for_a_non_default_name() {
-        let steer = "enable backups or use apply_patch for this destructive change";
+        let steer = "use apply_patch or another available non-hashline edit surface";
         assert_eq!(HostToolNames::default().name_patch_tool_in(steer), steer);
         let v2 = HostToolNames {
             bash: "shell".into(),
@@ -436,7 +436,7 @@ mod tests {
         };
         assert_eq!(
             v2.name_patch_tool_in(steer),
-            "enable backups or use patch for this destructive change"
+            "use patch or another available non-hashline edit surface"
         );
     }
 }

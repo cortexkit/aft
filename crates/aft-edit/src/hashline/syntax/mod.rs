@@ -63,7 +63,6 @@ pub enum HashlineRejectionCode {
     BoundaryIneligible,
     UntaggablePath,
     RegisterOverflow,
-    BackupUnavailable,
     ParseError,
 }
 
@@ -80,7 +79,6 @@ impl HashlineRejectionCode {
             Self::BoundaryIneligible => "hashline_boundary_ineligible",
             Self::UntaggablePath => "hashline_untaggable_path",
             Self::RegisterOverflow => "hashline_register_overflow",
-            Self::BackupUnavailable => "hashline_backup_unavailable",
             Self::ParseError => "hashline_parse_error",
         }
     }
@@ -232,14 +230,6 @@ impl HashlineRejection {
             message,
         )
     }
-
-    pub fn backup_unavailable(message: impl Into<String>) -> Self {
-        Self::new(
-            HashlineRejectionCode::BackupUnavailable,
-            RejectionStage::Baseline,
-            message,
-        )
-    }
 }
 
 impl fmt::Display for HashlineRejection {
@@ -283,9 +273,6 @@ fn steering_for(code: HashlineRejectionCode, stage: RejectionStage) -> &'static 
         }
         (HashlineRejectionCode::RegisterOverflow, _) => {
             "reduce register contents before retrying the patch"
-        }
-        (HashlineRejectionCode::BackupUnavailable, _) => {
-            "enable backups or use apply_patch for this destructive change"
         }
         (HashlineRejectionCode::ParseError, _) => {
             "submit only a hashline patch with tagged section headers and valid operations"

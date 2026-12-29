@@ -51,40 +51,6 @@ fn clear_syncs() {
 }
 
 #[test]
-fn history_off_tree_delete_keeps_the_entry_limit() {
-    let f = Fixture::new(2);
-    let path = f.tree.path();
-    let req: RawRequest = serde_json::from_value(serde_json::json!({
-        "id": "bounded-delete", "command": "delete_file", "file": path, "recursive": true,
-    }))
-    .unwrap();
-    for enabled in [true, false] {
-        let policy = crate::backup::BackupPolicy {
-            enabled,
-            ..Default::default()
-        };
-        f.ctx.backup().lock().set_policy(policy);
-        let mut budget = RecursiveDeleteBackupBudget::new(policy, 1, 1000);
-        let result = delete_directory(
-            &req,
-            &f.ctx,
-            (path, path),
-            path.to_str().unwrap(),
-            "bounded-delete",
-            &mut budget,
-            no_backup_reason(&f.ctx, path, true),
-            &mut OpenFileCheck::default(),
-        );
-        let Err(DeleteError::Failed(response)) = result else {
-            panic!("the tree exceeded the entry limit (history enabled: {enabled})");
-        };
-        assert_eq!(response.data["code"], "recursive_delete_backup_too_large");
-        assert!(path.join("leaf-0").exists());
-        assert!(path.join("leaf-1").exists());
-    }
-}
-
-#[test]
 #[cfg(unix)]
 fn backed_delete_commits_one_full_sync_before_unlink_and_restores_after_restart() {
     let fixture = Fixture::new(64);
