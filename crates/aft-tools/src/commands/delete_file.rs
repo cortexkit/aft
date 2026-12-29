@@ -2121,9 +2121,12 @@ fn over_budget_response(
             "delete_file: refusing to delete '{original}': its undo backup would record {counted} \
              (limit per call: {max_files} entries, counting files, directories and links, and {}); \
              counting stopped at the limit.{earlier} \
-             Nothing was deleted. Delete it in smaller pieces to keep undo, or, when no undo \
-             is needed, remove it with bash `rm -rf`.",
-            format_mib(max_bytes)
+              Nothing was deleted. Delete it in smaller pieces to keep undo{hint}.",
+            format_mib(max_bytes),
+            hint = aft_base::tool_gate::reply_hint(
+                "bash",
+                ", or, when no undo is needed, remove it with bash `rm -rf`"
+            ),
         ),
         serde_json::json!({
             "limit": match exceeded.limit {

@@ -163,16 +163,35 @@ impl ReplyToolAvailability {
 
     /// Capture the current request's policy when handing work to another thread.
     pub fn current() -> Option<Self> {
-        REPLY_AVAILABILITY.with(|value| value.borrow().clone())
+        REPLY_AVAILABILITY
+            .with(|value| value.borrow().clone())
+            .or_else(|| {
+                ASYNC_REPLY_AVAILABILITY
+                    .try_with(Clone::clone)
+                    .ok()
+                    .flatten()
+            })
     }
 
     pub fn enter(&self) -> ReplyToolAvailabilityScope {
         ReplyToolAvailabilityScope(REPLY_AVAILABILITY.replace(Some(self.clone())), PhantomData)
     }
+
+    /// Carry reply availability across awaits without leaving it on a worker thread.
+    pub async fn scope<T>(
+        availability: Option<Self>,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        ASYNC_REPLY_AVAILABILITY.scope(availability, future).await
+    }
 }
 
 thread_local! {
     static REPLY_AVAILABILITY: RefCell<Option<ReplyToolAvailability>> = const { RefCell::new(None) };
+}
+
+tokio::task_local! {
+    static ASYNC_REPLY_AVAILABILITY: Option<ReplyToolAvailability>;
 }
 
 /// Restores the previous request's availability; do not hold across an await.
@@ -204,11 +223,43 @@ pub fn reply_hint<'a>(name: &str, hint: &'a str) -> &'a str {
 pub fn reply_tool_available_with(name: &str, when_unscoped: impl FnOnce() -> bool) -> bool {
     REPLY_AVAILABILITY
         .with(|value| value.borrow().as_ref().map(|tools| tools.offers(name)))
+        .or_else(|| {
+            ASYNC_REPLY_AVAILABILITY
+                .try_with(|tools| tools.as_ref().map(|tools| tools.offers(name)))
+                .ok()
+                .flatten()
+        })
         .unwrap_or_else(when_unscoped)
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn reply_availability_is_local_to_each_async_reply() {
+        use super::*;
+        let both_started = tokio::sync::Barrier::new(2);
+        let reply = |disabled: &str| ReplyToolAvailability::configured(vec![disabled.into()]);
+        let (first, second) = tokio::join!(
+            ReplyToolAvailability::scope(Some(reply("bash_status")), async {
+                both_started.wait().await;
+                (
+                    reply_tool_available("bash_status"),
+                    reply_tool_available("bash_kill"),
+                )
+            }),
+            ReplyToolAvailability::scope(Some(reply("bash_kill")), async {
+                both_started.wait().await;
+                (
+                    reply_tool_available("bash_status"),
+                    reply_tool_available("bash_kill"),
+                )
+            }),
+        );
+        assert_eq!(first, (false, true));
+        assert_eq!(second, (true, false));
+        assert!(reply_tool_available("bash_status"));
+        assert!(reply_tool_available("bash_kill"));
+    }
     #[test]
     fn reply_availability_combines_route_disables_and_call_metadata() {
         use super::*;

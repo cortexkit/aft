@@ -820,6 +820,25 @@ mod tests {
     use aft_engine::test_bridge::search_misc::output::OutputFilesTest as _;
     use serde_json::{json, Value};
 
+    #[test]
+    fn reply_availability_omits_the_saved_result_read_hint_but_keeps_the_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = context(temp.path(), &temp.path().join("store"));
+        let response = Response::success("cap", json!({"text": "result"}));
+        let original = "a line of output\n".repeat(3_000);
+        for (off, suffix) in [
+            (vec![], "; read it with read and a line range]"),
+            (vec!["read".into()], "]"),
+        ] {
+            let _scope = aft_base::tool_gate::ReplyToolAvailability::configured(off).enter();
+            let mut text = original.clone();
+            cap(&ctx, "owner", "grep", &response, &mut text);
+            let (_, path) = text.rsplit_once("; full result saved to ").unwrap();
+            let path = path.strip_suffix(suffix).unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        }
+    }
+
     fn context(root: &Path, storage: &Path) -> AppContext {
         let ctx = crate::test_context(
             Box::new(crate::parser::TreeSitterProvider::new()),

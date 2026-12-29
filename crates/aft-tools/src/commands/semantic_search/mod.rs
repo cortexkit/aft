@@ -45,7 +45,9 @@ pub mod split_query;
 pub mod telemetry;
 pub mod trailer;
 pub use crate::search_state::waits;
-use reply_hints::unindexed_scan_text;
+#[cfg(test)]
+use reply_hints::RANK0_FULL_SYMBOL_NOTICE;
+use reply_hints::{append_rank0_full_symbol_notice, unindexed_scan_text};
 use trailer::fallback_search_envelope;
 
 pub use comparator::{r3_cmp, score_free_r3_cmp, CandidateResult, RankedTuple, SymbolOffsetRange};
@@ -219,8 +221,6 @@ const RANK0_FULL_SNIPPET_MAX_LINES: usize = 250;
 /// zoom/read — which is the entire point of the full-symbol expansion. It must
 /// never appear on a partial preview (ranks 1-2, or the >cap fallback that ends
 /// in "+N more lines"), where re-reading IS needed.
-const RANK0_FULL_SYMBOL_NOTICE: &str =
-    "full symbol shown as-is from disk; edit directly from this context — no need to re-read or zoom first";
 
 #[derive(Debug, Clone)]
 pub struct HybridResult {
@@ -3435,7 +3435,7 @@ fn disclose_anchored_admission(
             "reason": "exact corpus admission: at most 1048576 bytes, readable UTF-8 text"
         }),
     );
-    text.push_str(&format!("\nAnchored verification cut short: {excluded} of {examined} candidate files excluded by exact corpus admission (readable UTF-8 text, at most 1048576 bytes). Narrow to smaller text files or read a specific file range.\nshown {} of {examined} candidate files verified (corpus admission gap) · narrow: path, file range", examined - excluded));
+    text.push_str(&format!("\nAnchored verification cut short: {excluded} of {examined} candidate files excluded by exact corpus admission (readable UTF-8 text, at most 1048576 bytes). Narrow to smaller text files{hint}.\nshown {} of {examined} candidate files verified (corpus admission gap) · narrow: path, file range", examined - excluded, hint = aft_base::tool_gate::reply_hint("read", " or read a specific file range")));
 }
 
 /// The line of `file` that best shows why it matched `query`, as a 0-based
@@ -9100,14 +9100,6 @@ fn symbol_from_result(result: &HybridResult) -> Symbol {
     }
 }
 
-fn append_rank0_full_symbol_notice(content: String) -> String {
-    if content.is_empty() {
-        RANK0_FULL_SYMBOL_NOTICE.to_string()
-    } else {
-        format!("{content}\n{RANK0_FULL_SYMBOL_NOTICE}")
-    }
-}
-
 fn should_expand_rank0_snippet(rank: usize, result: &HybridResult, project_root: &Path) -> bool {
     rank == 0
         && result
@@ -9339,8 +9331,9 @@ fn format_result_sections_counted(
     let mut text = out.into_string();
     if cut {
         text.push_str(&format!(
-            "\n\n(Output reached the {max_bytes}-byte limit after {shown} of {} results; the rest were not printed. Narrow the query or lower topK, or read a listed file for its full text.)",
-            results.len()
+            "\n\n(Output reached the {max_bytes}-byte limit after {shown} of {} results; the rest were not printed. Narrow the query or lower topK{hint}.)",
+            results.len(),
+            hint = aft_base::tool_gate::reply_hint("read", ", or read a listed file for its full text"),
         ));
     }
     (text, shown)

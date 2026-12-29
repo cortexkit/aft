@@ -299,6 +299,14 @@ pub(super) const RESTART_PREVIEW_WITHHELD: &str =
 /// running task, so the notice names the output file to read instead.
 pub(super) const RESTART_WATCH_PREVIEW_WITHHELD: &str =
     "Output preview withheld: this task's secret values aren't available after the daemon restarted.";
+
+pub(super) fn restart_preview_withheld() -> &'static str {
+    if aft_base::tool_gate::reply_tool_available("bash_status") {
+        RESTART_PREVIEW_WITHHELD
+    } else {
+        RESTART_WATCH_PREVIEW_WITHHELD
+    }
+}
 pub(super) const TRUNCATED_PREVIEW_WITHHELD: &str =
     "Part of the output is left out here, because it could show part of a password or key. Read it again when the command has written more or has ended.";
 
@@ -338,7 +346,7 @@ impl UnavailablePreview {
         Self {
             line_limit: false,
             restart: true,
-            reason: RESTART_PREVIEW_WITHHELD,
+            reason: restart_preview_withheld(),
         }
     }
 }
@@ -1096,7 +1104,7 @@ impl BgTaskRegistry {
                 .then_some(&empty_secrets)
         });
         let Some(secrets) = secrets else {
-            return withheld_preview(RESTART_PREVIEW_WITHHELD, cache);
+            return withheld_preview(restart_preview_withheld(), cache);
         };
         if cache.output_preview.is_empty() {
             let blob_lines =

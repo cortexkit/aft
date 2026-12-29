@@ -1159,8 +1159,9 @@ fn truncate_rendered_text(text: &str, limit: usize) -> Cow<'_, str> {
     }
 
     let notice = format!(
-        "[response truncated at {} MiB: full output exceeds the transport frame limit; use offset/limit or write to a file]",
-        transport_limit_mib(limit)
+        "[response truncated at {} MiB: full output exceeds the transport frame limit; use offset/limit{hint}]",
+        transport_limit_mib(limit),
+        hint = crate::tool_gate::reply_hint("write", " or write to a file"),
     );
     let suffix = format!("\n{notice}");
     let capacity = limit.saturating_sub(suffix.len());
@@ -1765,6 +1766,12 @@ pub(super) fn build_tool_response_frame_with_limit(
     }
     let _alloc_label = crate::alloc_trace::scope(crate::alloc_trace::Label::FRAME_ENCODE, None);
     let policy = policy.into();
+    let _availability = result
+        .response
+        .notices
+        .reply_availability
+        .as_ref()
+        .map(|tools| tools.enter());
     let display = result
         .response
         .notices
@@ -1785,12 +1792,6 @@ pub(super) fn build_tool_response_frame_with_limit(
     let mut capped;
     let result = if aft_tools::tool_output::exceeds_limits(&result.text) {
         if let Some(scope) = &policy.output_scope {
-            let _availability = result
-                .response
-                .notices
-                .reply_availability
-                .as_ref()
-                .map(|tools| tools.enter());
             capped = ToolCallResult {
                 text: result.text.clone(),
                 response: Response {

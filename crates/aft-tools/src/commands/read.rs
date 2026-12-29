@@ -1534,6 +1534,24 @@ pub(crate) fn handle_github_zoom(
 #[cfg(test)]
 mod reply_tests {
     #[test]
+    fn reply_availability_preserves_the_clip_diagnostic_without_grep() {
+        for (off, hint) in [
+            (
+                vec![],
+                " Use grep in this file to find text beyond the clip.",
+            ),
+            (vec!["grep".into()], ""),
+        ] {
+            let _scope = aft_base::tool_gate::ReplyToolAvailability::configured(off).enter();
+            let mut output = String::new();
+            super::append_clipped_line_notice(&mut output, &mut None, &[2], Some(3));
+            assert_eq!(
+                output,
+                format!("\nAll lines in range shown (3); line 2 clipped at 2,000 bytes.{hint}\n")
+            );
+        }
+    }
+    #[test]
     fn reply_catalog_github_zoom_diff_refusal() {
         let ctx = crate::test_context(
             Box::new(crate::parser::TreeSitterProvider::new()),
@@ -2943,7 +2961,13 @@ fn append_clipped_line_notice(
         .map(usize::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    output.push_str(&format!("{label} {numbers} clipped at 2,000 bytes. Use grep in this file to find text beyond the clip.\n"));
+    let hint = aft_base::tool_gate::reply_hint(
+        "grep",
+        " Use grep in this file to find text beyond the clip.",
+    );
+    output.push_str(&format!(
+        "{label} {numbers} clipped at 2,000 bytes.{hint}\n"
+    ));
 }
 
 /// Handle directory listing.

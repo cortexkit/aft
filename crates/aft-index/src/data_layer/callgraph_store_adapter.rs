@@ -3375,20 +3375,38 @@ pub fn index_refusal_response(
 /// The callgraph index is turned off in the resolved configuration. Nothing
 /// was started; the user can enable `indexes.callgraph` to use this query.
 pub fn off_response(req_id: &str, _operation: &str) -> Response {
+    use aft_base::tool_gate::reply_tool_available;
+    let hint = match (reply_tool_available("zoom"), reply_tool_available("grep")) {
+        (true, true) => "Use zoom or grep for a local check, or ask",
+        (true, false) => "Use zoom for a local check, or ask",
+        (false, true) => "Use grep for a local check, or ask",
+        (false, false) => "Ask",
+    };
     callgraph_index_refusal(
         req_id,
         "callgraph_off",
-        "The call-graph index is off. Use zoom or grep for a local check, or ask the person to enable call-graph indexing.".into(),
+        format!("The call-graph index is off. {hint} the person to enable call-graph indexing."),
         IndexObservation::off(),
     )
 }
 
 /// Report a build in progress without promising a time for it to finish.
 pub fn building_response(req_id: &str) -> Response {
+    use aft_base::tool_gate::reply_tool_available;
+    let hint = match (reply_tool_available("zoom"), reply_tool_available("grep")) {
+        (true, true) => {
+            "; meanwhile zoom on the symbol or grep for its name, which don't give resolved callers"
+        }
+        (true, false) => "; meanwhile zoom on the symbol",
+        (false, true) => "; meanwhile grep for its name",
+        (false, false) => "",
+    };
     callgraph_index_refusal(
         req_id,
         "callgraph_building",
-        "The call graph for this folder is still being built. Retry in about a minute; meanwhile zoom on the symbol or grep for its name, which don't give resolved callers.".into(),
+        format!(
+            "The call graph for this folder is still being built. Retry in about a minute{hint}."
+        ),
         IndexObservation::building(),
     )
 }

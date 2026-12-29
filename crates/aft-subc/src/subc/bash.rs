@@ -1099,6 +1099,7 @@ fn retained_release_body(
 }
 
 fn detach_held_bash_sync(target: drain::BashDetachTarget, cancelled: bool) -> bool {
+    let _availability = target.format_context.enter_reply_availability();
     let mut stopped = false;
     if cancelled && target.server_completion {
         stopped = target
@@ -3091,7 +3092,9 @@ fn submit_admitted_bash(
     let poll_touch_tx = poll_touch_tx.clone();
     let task_metrics = Arc::clone(metrics);
     let root_for_task = root.clone();
-    tokio::spawn(async move {
+    use crate::tool_gate::ReplyToolAvailability;
+    let availability = format_context.reply_availability.clone();
+    let finish = async move {
         let _response_task = ResponseTaskGuard::new(&task_metrics);
         // A task exists before the runner copies inputs. Publish its detach
         // target now so cancellation and module replacement can return its ID.
@@ -3634,7 +3637,10 @@ fn submit_admitted_bash(
                 // a background task id: a later panic must still stop the module.
                 // Dropping a JoinHandle leaves that observer running, unlike
                 // dropping the future itself. Reserve the reply only once ready.
-                let mut wait_task = tokio::spawn(wait_future);
+                let mut wait_task = tokio::spawn(ReplyToolAvailability::scope(
+                    ReplyToolAvailability::current(),
+                    wait_future,
+                ));
                 let reply_deadline = if server_completion {
                     reply_budget.deadline
                 } else {
@@ -3713,7 +3719,8 @@ fn submit_admitted_bash(
                 .await;
             }
         }
-    });
+    };
+    tokio::spawn(ReplyToolAvailability::scope(availability, finish));
 }
 
 fn log_runon_refusal(route: RouteChannel, session: &str, response: &Response) {
@@ -3937,7 +3944,8 @@ fn startup_deadline_response(
             request_id,
             "outcome_unknown_startup_deadline",
             format!(
-                "bash startup exceeded its reply budget after the command started as task {task_id}; a server-owned call cannot be handed off, so a local task is stopped and may have run partly. Inspect it with bash_status {task_id}; never rerun the command automatically"
+                "bash startup exceeded its reply budget after the command started as task {task_id}; a server-owned call cannot be handed off, so a local task is stopped and may have run partly. {hint}",
+                hint = if crate::tool_gate::reply_tool_available("bash_status") { format!("Inspect it with bash_status {task_id}; never rerun the command automatically") } else { "Never rerun the command automatically".into() },
             ),
             json!({ "task_id": task_id }),
         ),

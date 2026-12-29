@@ -142,8 +142,9 @@ pub(super) fn remote_refusal_message(
             format!("runon refused: {reason}; command was not run")
         }
         Some(holder) if reason == "queue_wait_exceeded" => format!(
-            "runon refused: your earlier job {} in this workspace is still running (task {}); this command waited behind it until the runner's queue wait limit passed and was not run; wait for task {} to end (bash_status shows it), then retry",
-            holder.job_id, holder.task_id, holder.task_id
+            "runon refused: your earlier job {} in this workspace is still running (task {}); this command waited behind it until the runner's queue wait limit passed and was not run; wait for task {} to end{hint}, then retry",
+            holder.job_id, holder.task_id, holder.task_id,
+            hint = aft_base::tool_gate::reply_hint("bash_status", " (bash_status shows it)"),
         ),
         _ => {
             let platform = remote.requested_platform.as_ref().or(remote.accepted_platform.as_ref());

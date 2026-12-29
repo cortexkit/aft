@@ -1275,6 +1275,8 @@ pub fn handback_remote_bash(
 /// because no status does: a job can be shown as running, or as waiting for a
 /// build host, before any file is copied.
 pub const REMOTE_INPUT_CAPTURE_WARNING: &str = "The build server may still need your files. Don't edit them or remove the folder while bash_status shows this line.";
+const REMOTE_INPUT_CAPTURE_WARNING_WITHOUT_STATUS: &str =
+    "The build server may still need your files. Don't edit them or remove the folder.";
 
 /// Replaces [`REMOTE_INPUT_CAPTURE_WARNING`] once the build server says it has
 /// copied the files. A server that never says so keeps the warning.
@@ -1285,8 +1287,10 @@ pub const REMOTE_INPUTS_COPIED_NOTE: &str =
 pub fn remote_input_advice(copied: bool) -> &'static str {
     if copied {
         REMOTE_INPUTS_COPIED_NOTE
-    } else {
+    } else if aft_base::tool_gate::reply_tool_available("bash_status") {
         REMOTE_INPUT_CAPTURE_WARNING
+    } else {
+        REMOTE_INPUT_CAPTURE_WARNING_WITHOUT_STATUS
     }
 }
 
@@ -1295,9 +1299,13 @@ fn ending_input_advice(response: &Response) -> Option<&'static str> {
     let output = ["output", "output_preview"]
         .iter()
         .find_map(|field| response.data[*field].as_str())?;
-    [REMOTE_INPUTS_COPIED_NOTE, REMOTE_INPUT_CAPTURE_WARNING]
-        .into_iter()
-        .find(|advice| output.ends_with(advice))
+    [
+        REMOTE_INPUTS_COPIED_NOTE,
+        REMOTE_INPUT_CAPTURE_WARNING,
+        REMOTE_INPUT_CAPTURE_WARNING_WITHOUT_STATUS,
+    ]
+    .into_iter()
+    .find(|advice| output.ends_with(advice))
 }
 
 /// The field of a live task's reply that holds the text shown to the caller.
@@ -1318,8 +1326,14 @@ pub fn sync_input_advice(text: &mut String, response: &Response) {
     if text.contains(advice) {
         return;
     }
-    let older = remote_input_advice(advice != REMOTE_INPUTS_COPIED_NOTE);
-    if text.contains(older) {
+    let older = [
+        REMOTE_INPUTS_COPIED_NOTE,
+        REMOTE_INPUT_CAPTURE_WARNING,
+        REMOTE_INPUT_CAPTURE_WARNING_WITHOUT_STATUS,
+    ]
+    .into_iter()
+    .find(|older| text.contains(older));
+    if let Some(older) = older {
         *text = text.replace(older, advice);
     } else {
         text.push('\n');
@@ -1373,6 +1387,7 @@ pub fn with_input_advice(response: &Response, copied: bool) -> Response {
     let mut output = response.data[field].as_str().unwrap_or("").to_owned();
     if let Some(prefix) = output
         .strip_suffix(REMOTE_INPUT_CAPTURE_WARNING)
+        .or_else(|| output.strip_suffix(REMOTE_INPUT_CAPTURE_WARNING_WITHOUT_STATUS))
         .or_else(|| output.strip_suffix(REMOTE_INPUTS_COPIED_NOTE))
     {
         output = prefix.trim_end_matches('\n').to_owned();

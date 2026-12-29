@@ -1,6 +1,6 @@
 //! Task status, observations, and snapshots used by background task queries.
 
-use super::completion_preview::{RESTART_PREVIEW_WITHHELD, TRUNCATED_PREVIEW_WITHHELD};
+use super::completion_preview::{restart_preview_withheld, TRUNCATED_PREVIEW_WITHHELD};
 use super::task_types::CachedTaskDisplayText;
 use super::*;
 
@@ -497,11 +497,14 @@ impl BgTaskRegistry {
         };
         let metadata = state.metadata.clone();
         drop(state);
-        let mut preview = self.saved_completion_preview(&metadata).unwrap_or_else(|| {
+        let cached = super::super::recovery_hints::use_shared_recovery_preview()
+            .then(|| self.saved_completion_preview(&metadata))
+            .flatten();
+        let mut preview = cached.unwrap_or_else(|| {
             let cache = self.ensure_terminal_output_cache(&task);
             self.completion_output(&metadata, cache.as_ref(), Some(&task.paths))
         });
-        if [RESTART_PREVIEW_WITHHELD, TRUNCATED_PREVIEW_WITHHELD]
+        if [restart_preview_withheld(), TRUNCATED_PREVIEW_WITHHELD]
             .iter()
             .any(|reason| preview.output_preview.lines().any(|line| line == *reason))
         {

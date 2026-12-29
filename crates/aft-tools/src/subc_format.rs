@@ -1373,22 +1373,21 @@ fn format_bash_status(
         crate::commands::bash_orchestrate::append_input_advice(&mut text, data);
         if running {
             // Mirrors `runningTaskStatusHint` in the plugins.
-            text.push_str(
-                if worker_session
-                    && bash_watch_available
-                    && aft_base::tool_gate::reply_tool_available("bash_watch")
-                {
-                    "\nTo wait for it, call bash_watch; don't poll."
-                } else if worker_session {
-                    text.push_str("\nIt won't wake you when it finishes.");
-                    aft_base::tool_gate::reply_hint(
-                        "bash_status",
-                        " Use bash_status to check whether it has finished.",
-                    )
-                } else {
-                    "\nA completion reminder will be delivered automatically; don't poll."
-                },
-            );
+            let hint = if worker_session
+                && bash_watch_available
+                && aft_base::tool_gate::reply_tool_available("bash_watch")
+            {
+                "\nTo wait for it, call bash_watch; don't poll."
+            } else if worker_session {
+                text.push_str("\nIt won't wake you when it finishes.");
+                aft_base::tool_gate::reply_hint(
+                    "bash_status",
+                    " Use bash_status to check whether it has finished.",
+                )
+            } else {
+                "\nA completion reminder will be delivered automatically; don't poll."
+            };
+            text.push_str(hint);
         }
     }
     text
@@ -1424,9 +1423,11 @@ fn format_bash_kill(data: &Value) -> String {
             Some("runner confirmed cancellation" | "runner reports job already ended")
         )
     {
-        outcome.push_str(
-            "\nTermination not confirmed. Check bash_status before starting a replacement.",
-        );
+        outcome.push_str("\nTermination not confirmed.");
+        outcome.push_str(aft_base::tool_gate::reply_hint(
+            "bash_status",
+            " Check bash_status before starting a replacement.",
+        ));
     }
     for key in ["kill_state_warning", "bot_write_revocation_warning"] {
         if let Some(warning) = data.get(key).and_then(Value::as_str) {

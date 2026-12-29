@@ -2,6 +2,11 @@ use super::super::output::{json_output_pointer, quote_path, retained_json_output
 use super::{ArtifactRecoveryAccess, RecoveryContext};
 use aft_base::tool_gate::{reply_hint, reply_tool_available};
 
+/// A rendered shell preview may contain recovery instructions of its own.
+pub(in crate::bash_background) fn use_shared_recovery_preview() -> bool {
+    reply_tool_available("read") && reply_tool_available("bash_status")
+}
+
 pub(super) fn recovery_marker(recovery: &RecoveryContext) -> Option<String> {
     let mut parts = Vec::new();
     for (class, count) in &recovery.dropped_by_class {

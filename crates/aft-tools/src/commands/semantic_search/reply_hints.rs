@@ -1,6 +1,25 @@
 use super::{GrepResult, IndexStatus, Path};
 use aft_base::tool_gate::{reply_hint, reply_tool_available};
 
+pub(super) const RANK0_FULL_SYMBOL_NOTICE: &str =
+    "full symbol shown as-is from disk; edit directly from this context — no need to re-read or zoom first";
+
+pub(super) fn append_rank0_full_symbol_notice(content: String) -> String {
+    let notice = if reply_tool_available("zoom")
+        && reply_tool_available("read")
+        && reply_tool_available("edit")
+    {
+        RANK0_FULL_SYMBOL_NOTICE
+    } else {
+        "full symbol shown as-is from disk"
+    };
+    if content.is_empty() {
+        notice.to_string()
+    } else {
+        format!("{content}\n{notice}")
+    }
+}
+
 /// Reply text for a query against another project that has no AFT index: the
 /// lines holding the query's literal text, if any, then one plain paragraph
 /// saying that no index exists, how much of the project the literal scan

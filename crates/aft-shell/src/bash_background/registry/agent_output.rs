@@ -188,18 +188,20 @@ impl BgTaskRegistry {
         raw: &TerminalOutputCache,
     ) -> (String, bool) {
         let _render = super::terminal_preview::TerminalRender::acquire(task);
+        let use_cache = super::super::recovery_hints::use_shared_recovery_preview();
         let (metadata, revision) = {
             let Ok(state) = task.lock_state() else {
                 return (TRUNCATED_PREVIEW_WITHHELD.into(), true);
             };
-            if let Some(output) = &state.agent_terminal_preview {
+            if let Some(output) = state.agent_terminal_preview.as_ref().filter(|_| use_cache) {
                 return output.clone();
             }
             (state.metadata.clone(), state.terminal_output_revision)
         };
         let preview = self.terminal_preview_for_reply(&metadata, raw, Some(&task.paths));
         if let Ok(mut state) = task.lock_state() {
-            if state.terminal_output_revision == revision
+            if use_cache
+                && state.terminal_output_revision == revision
                 && state.terminal_output_cache.as_ref() == Some(raw)
             {
                 state.terminal_output_cache_bytes = state
