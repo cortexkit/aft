@@ -2,8 +2,13 @@ use super::*;
 use aft::config::SandboxMode;
 use aft::local_secret::caller::{CallSession, ProcessIdentity};
 use aft::local_secret::helper::Listener;
+use aft::local_secret::program_door::{self as door_protocol, Decision, EligibleDoor, Reply};
 use aft::local_secret::refusal::Program;
 use aft::sandbox_profile::{LocalSecretProfile, ProgramDoorProfile};
+use aft::secret::call_context::SecretScopeGuard;
+use aft::secret::{CallScopes, EligibilityForm, SecretScope};
+use std::ffi::OsStr;
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -18,6 +23,65 @@ fn helper(root: &Path, program: Program, reply: &'static [u8]) -> Listener {
     .unwrap()
 }
 
+fn door(level: SandboxMode, reference: &str, decision: Decision) -> Listener {
+    let stamp = serde_json::from_value(serde_json::json!({
+        "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+        "ref": reference, "scope_epoch": 1, "kind": "head", "owner_authorized": true
+    }))
+    .unwrap();
+    let scope = SecretScope::from_stamp(&stamp);
+    let _scope = SecretScopeGuard::install(Some(Ok((
+        CallScopes {
+            authorization: scope.clone(),
+            lifetime: scope,
+        },
+        EligibilityForm::DirectHead,
+    ))));
+    EligibleDoor::for_call(level, false, false, false)
+        .unwrap()
+        .bind([("TERM".into(), "xterm".into())].into(), decision)
+        .unwrap()
+}
+
+fn arm(door: &Listener, child: &std::process::Child) {
+    let leader = ProcessIdentity::of_spawned(child, Program::Door).unwrap();
+    // SAFETY: geteuid reads process metadata only.
+    let uid = unsafe { libc::geteuid() };
+    door.arm(CallSession::new(leader, uid, Program::Door).unwrap())
+        .unwrap();
+}
+
+const CLIENT: &str = r#"
+import array, base64, json, os, socket, struct, sys
+
+def encoded(text):
+    return base64.b64encode(text).decode('ascii')
+
+def request(program='vercel', args=[b'deploy\nnow\tplease']):
+    return dict(version=1, program=program, arguments=[encoded(arg) for arg in args],
+        working_directory=encoded(os.getcwdb()), environment=[
+            dict(state='value', name=encoded(b'TERM'), value=''),
+            dict(state='set', name=encoded(b'VERCEL_TOKEN'))])
+
+def send(conn, body, descriptors):
+    data = json.dumps(body).encode('ascii')
+    packet = struct.pack('!I', len(data)) + data
+    assert conn.sendmsg([packet], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+        array.array('i', descriptors))]) == len(packet)
+
+def reply(reader):
+    header = reader.read(4)
+    if not header:
+        return None
+    return json.loads(reader.read(struct.unpack('!I', header)[0]))
+
+def connect(path):
+    conn = socket.socket(socket.AF_UNIX)
+    conn.settimeout(8)
+    conn.connect(path)
+    return conn
+"#;
+
 #[test]
 fn native_program_door_coexists_with_both_kinds_of_ssh_agent() {
     skip_if_landlock_absent!();
@@ -27,8 +91,9 @@ fn native_program_door_coexists_with_both_kinds_of_ssh_agent() {
     fs::create_dir(&task_dir).unwrap();
     let upstream_path = task_dir.join("operator-agent.sock");
     let _upstream = UnixListener::bind(&upstream_path).unwrap();
-    let script = r#"
-import os, socket, sys
+    let script = format!(
+        "{CLIENT}{}",
+        r#"
 def reach(path, expected):
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(8)
@@ -36,13 +101,19 @@ def reach(path, expected):
         if expected:
             assert s.recv(1) == expected.encode(), path
 assert input() == 'armed'
-reach(sys.argv[1], 'D')
+with connect(sys.argv[1]) as conn, conn.makefile('rb') as reader:
+    folder = os.open('.', os.O_RDONLY)
+    send(conn, request(), [0, 1, 2, folder])
+    os.close(folder)
+    assert reply(reader) == {'type': 'received'}
+    assert reply(reader) == {'type': 'run_inside'}
 if len(sys.argv) > 2:
     reach(os.environ['SSH_AUTH_SOCK'], 'S')
 else:
     reach(os.environ['SSH_AUTH_SOCK'], None)
 print('both sockets reached')
-"#;
+"#
+    );
     let mounts: &[bool] = if cfg!(target_os = "linux") {
         &[false, true]
     } else {
@@ -50,7 +121,48 @@ print('both sockets reached')
     };
     for &mounts in mounts {
         for with_helper in [false, true] {
-            let door = helper(&root_path, Program::Git, b"D");
+            let expected_folder = fs::metadata(&task_dir).unwrap();
+            let door = door(
+                SandboxMode::Standard,
+                "native-probe",
+                Arc::new(move |start, mut connection| {
+                    use std::os::unix::fs::MetadataExt;
+                    let expected = (expected_folder.dev(), expected_folder.ino());
+                    Box::pin(async move {
+                        assert_eq!(start.request.program(), "vercel");
+                        assert_eq!(
+                            start.request.arguments().collect::<Vec<_>>(),
+                            [OsStr::new("deploy\nnow\tplease")]
+                        );
+                        assert_eq!(
+                            start.environment.get(OsStr::new("TERM")),
+                            Some(&Some("".into()))
+                        );
+                        assert_eq!(
+                            start.environment.get(OsStr::new("VERCEL_TOKEN")),
+                            Some(&None)
+                        );
+                        let fds = start.descriptors;
+                        for fd in [&fds.stdin, &fds.stdout, &fds.stderr, &fds.working_directory] {
+                            // SAFETY: `fd` is an owned, open descriptor.
+                            assert_ne!(
+                                unsafe { libc::fcntl(fd.as_fd().as_raw_fd(), libc::F_GETFD) }
+                                    & libc::FD_CLOEXEC,
+                                0
+                            );
+                        }
+                        let folder = fs::File::from(fds.working_directory).metadata().unwrap();
+                        assert_eq!((folder.dev(), folder.ino()), expected);
+                        fs::File::from(fds.stdout)
+                            .write_all(b"door stdout\n")
+                            .unwrap();
+                        fs::File::from(fds.stderr)
+                            .write_all(b"door stderr\n")
+                            .unwrap();
+                        door_protocol::send_reply(&mut connection, &Reply::RunInside).await
+                    })
+                }),
+            );
             let ssh = with_helper.then(|| helper(&root_path, Program::Ssh, b"S"));
             let mut profile = report_test_profile(&task_dir, SandboxMode::Standard);
             profile.program_door = Some(ProgramDoorProfile {
@@ -106,7 +218,7 @@ print('both sockets reached')
             child
                 .args(["sandbox-launch", "--profile-json"])
                 .arg(serde_json::to_string(&profile).unwrap())
-                .args(["--", "/usr/bin/python3", "-I", "-B", "-c", script])
+                .args(["--", "/usr/bin/python3", "-I", "-B", "-c", &script])
                 .arg(door.endpoint())
                 .env(
                     "SSH_AUTH_SOCK",
@@ -123,12 +235,11 @@ print('both sockets reached')
             let mut child = child.spawn().unwrap();
             #[cfg(target_os = "linux")]
             drop(_channel);
-            let leader = ProcessIdentity::of_spawned(&child, Program::Git).unwrap();
-            // SAFETY: geteuid reads process metadata only.
-            let uid = unsafe { libc::geteuid() };
-            door.arm(CallSession::new(leader, uid, Program::Git).unwrap())
-                .unwrap();
+            arm(&door, &child);
             if let Some(ssh) = &ssh {
+                let leader = ProcessIdentity::of_spawned(&child, Program::Ssh).unwrap();
+                // SAFETY: geteuid reads process metadata only.
+                let uid = unsafe { libc::geteuid() };
                 ssh.arm(CallSession::new(leader, uid, Program::Ssh).unwrap())
                     .unwrap();
             }
@@ -145,7 +256,159 @@ print('both sockets reached')
             }
             written.unwrap();
             assert!(output.status.success(), "{output:?}");
-            assert_eq!(output.stdout, b"both sockets reached\n");
+            assert_eq!(output.stdout, b"door stdout\nboth sockets reached\n");
+            assert!(report.contains("door stderr\n"));
         }
     }
+}
+
+fn client(script: &str) -> Command {
+    let script = format!("{CLIENT}{script}");
+    let mut command = Command::new("/usr/bin/python3");
+    command
+        .args(["-I", "-B", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: setsid changes only the child's session and is fork-safe.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    command
+}
+
+fn release(child: &mut std::process::Child, command: &[u8]) {
+    child.stdin.take().unwrap().write_all(command).unwrap();
+}
+
+#[test]
+fn native_program_door_rejects_another_heads_session_and_a_detached_child() {
+    let decision: Decision = Arc::new(|_, mut connection| {
+        Box::pin(async move { door_protocol::send_reply(&mut connection, &Reply::RunInside).await })
+    });
+    let first = door(SandboxMode::Standard, "first-head", decision.clone());
+    let second = door(SandboxMode::Standard, "second-head", decision);
+    let fixture = r#"
+assert input() == 'armed'
+
+def refused(path):
+    with connect(path) as conn:
+        # A caller from another session is rejected before the request read,
+        # not when the admitted reader's deadline expires.
+        conn.settimeout(2)
+        assert conn.recv(1) == b''
+
+with connect(os.environ['OWN_DOOR']) as conn, conn.makefile('rb') as reader:
+    folder = os.open('.', os.O_RDONLY)
+    send(conn, request(), [0, 1, 2, folder])
+    os.close(folder)
+    assert reply(reader)['type'] == 'received'
+    assert reply(reader)['type'] == 'run_inside'
+refused(os.environ['OTHER_DOOR'])
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    refused(os.environ['OWN_DOOR'])
+    os._exit(0)
+assert os.waitpid(pid, 0)[1] == 0
+"#;
+    let mut first_child = client("assert input() == 'stop'\n").spawn().unwrap();
+    arm(&first, &first_child);
+    let mut second_child = client(fixture)
+        .env("OWN_DOOR", second.endpoint())
+        .env("OTHER_DOOR", first.endpoint())
+        .spawn()
+        .unwrap();
+    arm(&second, &second_child);
+    release(&mut second_child, b"armed\n");
+    let result = second_child.wait_with_output().unwrap();
+    release(&mut first_child, b"stop\n");
+    assert!(first_child.wait_with_output().unwrap().status.success());
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn native_program_door_bounds_frames_and_acknowledges_before_deciding() {
+    let decision: Decision = Arc::new(|start, mut connection| {
+        Box::pin(async move {
+            // The waiting client sends this byte only after seeing Received.
+            let mut resume = [0];
+            connection.read_exact(&mut resume).await?;
+            assert_eq!(resume, *b"!");
+            assert_eq!(start.request.program(), "sudo");
+            door_protocol::send_reply(&mut connection, &Reply::RunInside).await
+        })
+    });
+    let door = door(SandboxMode::Off, "open-head", decision);
+    let fixture = r#"
+assert input() == 'armed'
+folder = os.open('.', os.O_RDONLY)
+fds = [0, 1, 2, folder]
+
+def bad(body, count=4):
+    with connect(sys.argv[1]) as conn, conn.makefile('rb') as reader:
+        # A separate socket lets the caller check that every received copy of
+        # the supplied descriptor was closed, including surplus copies.
+        peer, victim = socket.socketpair()
+        with peer, victim:
+            peer.settimeout(2)
+            send(conn, body, [victim.fileno()] * count)
+            victim.close()
+            try:
+                assert reply(reader) == {'type': 'refused', 'reason': {'type': 'protocol'}}
+            except ConnectionResetError:
+                # If the header was invalid the server need not drain the body.
+                assert count != 4
+            assert peer.recv(1) == b''
+
+bad(dict(request('sudo'), version=2))
+bad(dict(request('sudo'), unexpected=True))
+extra = request('sudo')
+extra['environment'][0]['unexpected'] = True
+bad(extra)
+bad(request('sudo'), 3)
+bad(request('sudo'), 5)
+bad(request('sudo'), 40)
+bad(request('vercel'))
+
+with connect(sys.argv[1]) as conn, conn.makefile('rb') as reader:
+    header = struct.pack('!I', 256 * 1024 - 4 + 1)
+    conn.sendmsg([header[:1]], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', fds))])
+    conn.sendall(header[1:])
+    assert reply(reader) == {'type': 'refused', 'reason': {'type': 'too_long'}}
+
+with connect(sys.argv[1]) as half, half.makefile('rb') as half_reader:
+    half.sendmsg([b'\0'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', fds))])
+    with connect(sys.argv[1]) as conn, conn.makefile('rb') as reader:
+        send(conn, request('sudo', [b'\xff']), fds)
+        assert reply(reader)['type'] == 'received'
+        assert reply(reader)['reason']['line'] == "`sudo` didn't start: its arguments hold characters that can't be shown to the person."
+
+    for length in [1995, 1996]:
+        with connect(sys.argv[1]) as conn, conn.makefile('rb') as reader:
+            send(conn, request('sudo', [b'x' * length]), fds)
+            assert reply(reader)['type'] == 'received'
+            if length == 1995:
+                conn.sendall(b'!')
+                assert reply(reader)['type'] == 'run_inside'
+            else:
+                assert reply(reader) == {'type': 'refused', 'reason': {'type': 'too_long'}}
+    assert reply(half_reader) == {'type': 'refused', 'reason': {'type': 'protocol'}}
+os.close(folder)
+"#;
+    let mut child = client(fixture).arg(door.endpoint()).spawn().unwrap();
+    arm(&door, &child);
+    release(&mut child, b"armed\n");
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }

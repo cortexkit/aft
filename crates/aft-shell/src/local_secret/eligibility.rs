@@ -40,24 +40,34 @@ pub fn decide(config: &Config, remote: bool, pty: bool, has_secret_placeholder: 
     if !super::setting::enabled(config) {
         return Decision::Disabled;
     }
-    if remote {
-        return Decision::Ineligible(SudoUnavailableReason::RemoteRun);
-    }
-    if pty {
-        return Decision::Ineligible(SudoUnavailableReason::InteractiveTerminal);
-    }
-    let (scopes, form) = match crate::secret::call_context::current_call_scopes() {
+    let (scopes, form) = match admitted(remote, pty, has_secret_placeholder) {
         Ok(admitted) => admitted,
-        Err(_) => return Decision::Ineligible(SudoUnavailableReason::NoVerifiedAgentScope),
+        Err(reason) => return Decision::Ineligible(reason),
     };
-    if has_secret_placeholder {
-        return Decision::Ineligible(SudoUnavailableReason::SecretPlaceholders);
-    }
     Decision::Eligible(EligibleCall {
         scopes,
         form,
         upstream_ssh_auth_sock: super::env_names::upstream_agent(&config.bash.env),
     })
+}
+
+pub(super) fn admitted(
+    remote: bool,
+    pty: bool,
+    has_secret_placeholder: bool,
+) -> Result<(CallScopes, EligibilityForm), SudoUnavailableReason> {
+    if remote {
+        return Err(SudoUnavailableReason::RemoteRun);
+    }
+    if pty {
+        return Err(SudoUnavailableReason::InteractiveTerminal);
+    }
+    let admitted = crate::secret::call_context::current_call_scopes()
+        .map_err(|_| SudoUnavailableReason::NoVerifiedAgentScope)?;
+    if has_secret_placeholder {
+        return Err(SudoUnavailableReason::SecretPlaceholders);
+    }
+    Ok(admitted)
 }
 
 #[cfg(test)]

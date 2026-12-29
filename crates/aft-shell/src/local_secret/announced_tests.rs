@@ -2,6 +2,7 @@ use super::*;
 use crate::local_secret::caller::{CallSession, ProcessIdentity};
 use crate::local_secret::helper::{Handler, Listener};
 use std::io::{Read, Write};
+use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -220,7 +221,7 @@ fn anything_else_is_refused_and_leaves_no_descriptor_open() {
     };
     refused("no pidfd", &valid, &[], true);
     refused("one more", &valid, &[&proof, &null], true);
-    refused("more than fit", &valid, &[&proof; MOST_DESCRIPTORS], true);
+    refused("more than fit", &valid, &[&proof; 40], true);
     refused("the wrong order", &valid, &[&proof], false);
     refused("no pidfd in its place", &valid, &[&null], true);
     refused("another process", &valid, &[&other.pidfd()], true);

@@ -12,18 +12,18 @@
 //! who connected, as the kernel does for a direct connection, and not which program
 //! uses the connection later. See the agent's own rules for a signature.
 
-use super::refusal::{Program, Refusal};
+use super::{
+    ancillary,
+    refusal::{Program, Refusal},
+};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 
 /// Longer than any valid message, so that a longer one is cut and refused.
 const LONGEST_MESSAGE: usize = 64;
-/// More than a valid message has, so that a few too many are counted. The kernel
-/// closes those beyond this room and marks the message as cut.
-const MOST_DESCRIPTORS: usize = 8;
 
 /// One connection to a call's helper.
 #[derive(Debug)]
@@ -123,62 +123,15 @@ impl Channel {
 /// Take one message without waiting for it.
 fn receive(channel: &impl AsRawFd) -> io::Result<Message> {
     let mut text = [0_u8; LONGEST_MESSAGE];
-    let mut part = libc::iovec {
-        iov_base: text.as_mut_ptr().cast(),
-        iov_len: text.len(),
-    };
-    // Numbers of eight bytes, because the kernel's headers in it need that alignment.
-    let mut control = [0_u64; 8 + MOST_DESCRIPTORS];
-    // SAFETY: every field may be zero, and the pointers set below outlive the call.
-    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_iov = &mut part;
-    message.msg_iovlen = 1;
-    message.msg_control = control.as_mut_ptr().cast();
-    // SAFETY: this only calculates a size, which is below that of `control`.
-    message.msg_controllen =
-        unsafe { libc::CMSG_SPACE((MOST_DESCRIPTORS * size_of::<RawFd>()) as u32) } as _;
-    // SAFETY: `message` describes live buffers with their sizes.
-    let length = unsafe {
-        libc::recvmsg(
-            channel.as_raw_fd(),
-            &mut message,
-            libc::MSG_CMSG_CLOEXEC | libc::MSG_DONTWAIT,
-        )
-    };
-    let Ok(length) = usize::try_from(length) else {
-        return Err(io::Error::last_os_error());
-    };
-    // Own every descriptor before anything is judged, so that each one closes.
-    let descriptors = take_descriptors(&message);
-    if length == 0 && message.msg_flags & libc::MSG_CTRUNC == 0 && descriptors.is_empty() {
+    let received = ancillary::receive(channel.as_raw_fd(), &mut text)?;
+    if received.truncated {
+        return Ok(Message::Malformed);
+    }
+    if received.bytes == 0 && received.descriptors.is_empty() {
         return Ok(Message::End);
     }
-    let whole = message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) == 0;
-    let connection = whole
-        .then(|| connection(&text[..length], descriptors))
-        .flatten();
+    let connection = connection(&text[..received.bytes], received.descriptors);
     Ok(connection.map_or(Message::Malformed, Message::Connection))
-}
-
-fn take_descriptors(message: &libc::msghdr) -> Vec<OwnedFd> {
-    let mut descriptors = Vec::new();
-    // SAFETY: the kernel filled the control buffer that `message` describes. Each
-    // number after a header of this type is a new descriptor of this process.
-    unsafe {
-        let mut header = libc::CMSG_FIRSTHDR(message);
-        while !header.is_null() {
-            if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
-                let size = ((*header).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
-                let numbers = libc::CMSG_DATA(header).cast::<RawFd>();
-                for index in 0..size / size_of::<RawFd>() {
-                    let number = numbers.add(index).read_unaligned();
-                    descriptors.push(OwnedFd::from_raw_fd(number));
-                }
-            }
-            header = libc::CMSG_NXTHDR(message, header);
-        }
-    }
-    descriptors
 }
 
 /// `ck-peer/1 <index> <pid>` with the connection and a pidfd of that process.

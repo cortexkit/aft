@@ -467,7 +467,7 @@ pub const fn refusal(code: &'static str, message: &'static str) -> Refusal {
     Refusal { code, message }
 }
 
-fn has_forbidden_command_character(command: &str) -> bool {
+pub(crate) fn has_forbidden_command_character(command: &str) -> bool {
     command.chars().any(|character| {
         (character.is_control() && !matches!(character, '\n' | '\t'))
             || matches!(
