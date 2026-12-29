@@ -228,7 +228,7 @@ pub(super) const DATABRICKS: &[LoginPlace] = &[
     ),
     login!(
         ".databricks/token-cache.json",
-        "https://github.com/databricks/databricks-sdk-go/tree/main/config/experimental"
+        "https://docs.databricks.com/aws/en/dev-tools/cli/authentication#token-storage"
     ),
 ];
 const SNOW_DOCS: &str =
@@ -269,6 +269,8 @@ pub(super) const SNOWSQL: &[LoginPlace] = &[login!(
 )];
 
 const VERCEL_DOCS: &str = "https://vercel.com/docs/project-configuration/global-configuration";
+const VERCEL_PATHS: &str =
+    "https://github.com/vercel/vercel/blob/main/packages/cli-config/src/paths.ts";
 pub(super) const VERCEL: &[LoginPlace] = &[
     login!(
         ".local/share/com.vercel.cli/auth.json",
@@ -279,6 +281,13 @@ pub(super) const VERCEL: &[LoginPlace] = &[
         "Library/Application Support/com.vercel.cli/auth.json",
         VERCEL_DOCS
     ),
+    login!(".now/auth.json", VERCEL_PATHS),
+    login!(
+        ".local/share/now/auth.json",
+        VERCEL_PATHS,
+        env_path(DATA, "now/auth.json")
+    ),
+    login!("Library/Application Support/now/auth.json", VERCEL_PATHS),
 ];
 pub(super) const WRANGLER: &[LoginPlace] = &[
     login!(
@@ -327,8 +336,9 @@ pub(super) const SUPABASE: &[LoginPlace] = &[login!(
 )];
 pub(super) const RENDER: &[LoginPlace] = &[login!(
     ".render/cli.yaml",
-    "https://render.com/docs/cli",
-    env_path("RENDER_CLI_CONFIG_PATH", "")
+    "https://github.com/render-oss/cli/blob/main/pkg/config/config.go",
+    env_path("RENDER_CLI_CONFIG_PATH", ""),
+    env_path("RENDER_CLI_CONFIG_DIR", "cli.yaml")
 )];
 pub(super) const EAS: &[LoginPlace] = &[login!(
     ".expo/state.json",
@@ -395,13 +405,20 @@ pub(super) const NEON: &[LoginPlace] = &[login!(
     "https://neon.com/docs/reference/cli-auth",
     env_path(XDG, "neonctl/credentials.json")
 )];
-pub(super) const TURSO: &[LoginPlace] = &[login!(
-    ".config/turso/settings.json",
-    "https://github.com/tursodatabase/turso-cli/tree/main/internal/config",
-    env_path(XDG, "turso/settings.json")
-)];
+const TURSO_DOCS: &str = "https://github.com/tursodatabase/turso-cli#settings";
+pub(super) const TURSO: &[LoginPlace] = &[
+    login!(
+        ".config/turso/settings.json",
+        TURSO_DOCS,
+        env_path(XDG, "turso/settings.json")
+    ),
+    login!(
+        "Library/Application Support/turso/settings.json",
+        TURSO_DOCS
+    ),
+];
 pub(super) const CLOUDFLARED: &[LoginPlace] = &[
-    login!(".cloudflared/cert.pem", "https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/tunnel-permissions/", env_path("TUNNEL_ORIGIN_CERT", "")),
+    login!(".cloudflared/cert.pem", "https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/tunnel-permissions/", env_path("TUNNEL_ORIGIN_CERT", ""), env_path("TUNNEL_CRED_FILE", "")),
 ];
 const NGROK_DOCS: &str = "https://ngrok.com/docs/agent/config";
 pub(super) const NGROK: &[LoginPlace] = &[
@@ -586,13 +603,14 @@ pub(super) const CODEX: &[LoginPlace] = &[login!(
     "https://developers.openai.com/codex/auth#login-caching",
     env_path("CODEX_HOME", "auth.json")
 )];
-pub(super) const GEMINI: &[LoginPlace] = &[login!(
-    ".gemini/oauth_creds.json",
-    "https://github.com/google-gemini/gemini-cli/tree/main/packages/core/src/code_assist",
-    env_path("GEMINI_CLI_HOME", ".gemini/oauth_creds.json")
-)];
+pub(super) const GEMINI: &[LoginPlace] = &[
+    login!(".gemini/oauth_creds.json", "https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/config/storage.ts", env_path("GEMINI_CLI_HOME", ".gemini/oauth_creds.json")),
+    login!(".gemini/gemini-credentials.json", "https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/services/fileKeychain.ts", env_path("GEMINI_CLI_HOME", ".gemini/gemini-credentials.json")),
+    login!(".gemini/mcp-oauth-tokens.json", "https://github.com/google-gemini/gemini-cli/blob/main/packages/cli/src/utils/sandboxUtils.ts", env_path("GEMINI_CLI_HOME", ".gemini/mcp-oauth-tokens.json")),
+    login!(".gemini/a2a-oauth-tokens.json", "https://github.com/google-gemini/gemini-cli/blob/main/packages/cli/src/utils/sandboxUtils.ts", env_path("GEMINI_CLI_HOME", ".gemini/a2a-oauth-tokens.json")),
+];
 pub(super) const OPENCODE: &[LoginPlace] = &[login!(
     ".local/share/opencode/auth.json",
-    "https://opencode.ai/docs/cli/",
+    "https://github.com/anomalyco/opencode/blob/dev/packages/opencode/src/auth/index.ts",
     env_path(DATA, "opencode/auth.json")
 )];

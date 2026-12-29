@@ -81,6 +81,25 @@ impl Program {
         )
     }
 
+    /// A login-store override is also a pointer. A program whose command sets
+    /// an XDG directory must not switch to the default login store when it
+    /// starts outside the sandbox.
+    pub fn pointing_kind(&self, name: &str) -> Option<PointingKind> {
+        if self.env.is_carrying(name) {
+            return None;
+        }
+        self.env.pointing_kind(name).or_else(|| {
+            self.login_places()
+                .flat_map(|place| place.overrides)
+                .find_map(|location| match location.base {
+                    LocationBase::Env(key) if key == name => Some(PointingKind::Path),
+                    LocationBase::EnvList(key) if key == name => Some(PointingKind::PathList),
+                    LocationBase::UnixEndpoint(key) if key == name => Some(PointingKind::Endpoint),
+                    _ => None,
+                })
+        })
+    }
+
     pub fn can_skip_without_login(&self, macos: bool) -> bool {
         (!self.own_logins.is_empty() || !self.uses_logins.is_empty())
             && self.service_places.is_empty()
@@ -146,7 +165,12 @@ impl ProgramEntry {
         closed_and_exists: impl FnMut(&Path) -> bool,
         login_exists: impl FnMut(&LoginPlace) -> bool,
     ) -> LoginDecision {
-        match self.program.env.decide(names, cwd, closed_and_exists) {
+        match self
+            .program
+            .env
+            .decide_with_pointers(names, cwd, closed_and_exists, |name| {
+                self.program.pointing_kind(name)
+            }) {
             EnvironmentDecision::InsideCarrying => LoginDecision::InsideCarrying,
             EnvironmentDecision::InsidePointing => LoginDecision::InsidePointing,
             EnvironmentDecision::AskWithPointers => LoginDecision::AskWithPointers,

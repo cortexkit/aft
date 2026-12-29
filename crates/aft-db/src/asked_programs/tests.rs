@@ -194,6 +194,8 @@ fn publishing_uses_the_subcommand_not_its_arguments() {
     for (name, args) in [
         ("npm", &["--prefix", "web", "publish"][..]),
         ("npm", &["--prefix=web", "pub"]),
+        ("npm", &["author", "add", "person", "package"]),
+        ("npm", &["dist-tags", "add", "pkg", "stable"]),
         ("npm", &["-wweb", "unpublish"]),
         ("pnpm", &["--filter", "app", "publish"]),
         ("pnpm", &["-Cweb", "dist-tag"]),
@@ -279,6 +281,12 @@ fn systemctl_only_exempts_read_commands_and_sops_and_age_need_decryption() {
     assert!(!asks("age", &["--", "-d"]));
     assert!(!asks("age", &["-o", "-d", "app.yml"]));
     assert!(asks("age", &["-i", "identity", "--decrypt", "app.age"]));
+    assert!(asks(
+        "age",
+        &["-identity", "identity", "-decrypt", "app.age"]
+    ));
+    assert!(asks("age", &["-d=true", "app.age"]));
+    assert!(!asks("age", &["-d", "--decrypt=false", "app.age"]));
 }
 
 #[test]
@@ -345,14 +353,15 @@ fn no_login_skips_only_when_a_listed_login_would_be_required() {
             .unwrap()
             .skip_without_login(args, macos, |place| existing.contains(&place.default.path))
     };
-    assert!(skipped("vercel", &["deploy"], false, &[]));
-    assert!(!skipped("vercel", &["login"], false, &[]));
+    assert!(skipped("netlify", &["deploy"], false, &[]));
+    assert!(!skipped("netlify", &["login"], false, &[]));
     assert!(!skipped(
-        "vercel",
+        "netlify",
         &["deploy"],
         false,
-        &[".local/share/com.vercel.cli/auth.json"]
+        &[".config/netlify/config.json"]
     ));
+    assert!(!skipped("vercel", &["deploy"], false, &[]));
     assert!(skipped("terraform", &["plan"], false, &[]));
     assert!(!skipped(
         "terraform",
@@ -430,12 +439,41 @@ fn carrying_names_precede_all_pointer_and_login_checks() {
         LoginDecision::Ask
     );
     assert_eq!(
-        vercel.login_decision(&["deploy"], [], cwd, false, |_| false, |_| false),
+        lookup("netlify").unwrap().login_decision(
+            &["deploy"],
+            [],
+            cwd,
+            false,
+            |_| false,
+            |_| false
+        ),
         LoginDecision::InsideNoLogin
     );
     assert!(entry.program.env.is_choosing("AWS_PROFILE"));
     assert!(entry.program.env.is_choosing("TF_WORKSPACE"));
     assert!(!entry.program.env.is_choosing("AWS_SECRET_ACCESS_KEY"));
+}
+
+#[test]
+fn a_command_setting_an_xdg_directory_does_not_fall_back_to_the_default_login() {
+    let vercel = lookup("vercel").unwrap();
+    assert_eq!(
+        vercel.program.pointing_kind("XDG_DATA_HOME"),
+        Some(PointingKind::Path)
+    );
+    assert_eq!(
+        lookup("codex").unwrap().program.pointing_kind("CODEX_HOME"),
+        None
+    );
+    let decision = vercel.login_decision(
+        &["deploy"],
+        [("XDG_DATA_HOME", Some(OsStr::new("state")))],
+        Path::new("/project"),
+        false,
+        |_| false,
+        |_| panic!("the pointing name decides even when the default login exists"),
+    );
+    assert_eq!(decision, LoginDecision::InsidePointing);
 }
 
 #[test]

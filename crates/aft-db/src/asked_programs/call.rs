@@ -247,13 +247,31 @@ fn sops_decrypts(options: GlobalOptions, mut args: &[impl AsRef<str>]) -> bool {
 }
 
 fn age_decrypts(options: GlobalOptions, mut args: &[impl AsRef<str>]) -> bool {
+    let mut decrypt = false;
+    let mut encrypt = false;
     while let Some(arg) = args.first().map(AsRef::as_ref) {
-        match arg {
-            "--decrypt" | "-d" => return true,
-            "--" | "-" => return false,
-            word if !word.starts_with('-') => return false,
-            _ => args = &args[options.option_words(args).unwrap_or(1)..],
+        if matches!(arg, "--" | "-") || !arg.starts_with('-') {
+            break;
         }
+        let flag = arg
+            .strip_prefix("--")
+            .or_else(|| arg.strip_prefix('-'))
+            .unwrap_or(arg);
+        let (name, value) = flag.split_once('=').unwrap_or((flag, "true"));
+        let state = match name {
+            "d" | "decrypt" => &mut decrypt,
+            "e" | "encrypt" => &mut encrypt,
+            _ => {
+                args = &args[options.option_words(args).unwrap_or(1)..];
+                continue;
+            }
+        };
+        *state = match value {
+            "1" | "t" | "T" | "true" | "TRUE" | "True" => true,
+            "0" | "f" | "F" | "false" | "FALSE" | "False" => false,
+            _ => return false,
+        };
+        args = &args[1..];
     }
-    false
+    decrypt && !encrypt
 }

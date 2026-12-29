@@ -85,14 +85,26 @@ impl EnvRules {
         &self,
         names: impl IntoIterator<Item = (&'a str, Option<&'a OsStr>)>,
         cwd: &Path,
+        closed_and_exists: impl FnMut(&Path) -> bool,
+    ) -> EnvironmentDecision {
+        self.decide_with_pointers(names, cwd, closed_and_exists, |name| {
+            self.pointing_kind(name)
+        })
+    }
+
+    pub(super) fn decide_with_pointers<'a>(
+        &self,
+        names: impl IntoIterator<Item = (&'a str, Option<&'a OsStr>)>,
+        cwd: &Path,
         mut closed_and_exists: impl FnMut(&Path) -> bool,
+        point: impl Fn(&str) -> Option<PointingKind>,
     ) -> EnvironmentDecision {
         let mut pointers = Vec::new();
         for (name, value) in names {
             if self.is_carrying(name) {
                 return EnvironmentDecision::InsideCarrying;
             }
-            if let Some(kind) = self.pointing_kind(name) {
+            if let Some(kind) = point(name) {
                 pointers.push((kind, value));
             }
         }
