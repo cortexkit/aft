@@ -1880,6 +1880,31 @@ mod shells_stream_tests {
     use super::*;
 
     #[test]
+    fn shells_v1_service_key_crossing_a_chunk_cut_is_masked_once() {
+        let token = format!("npm_{}", "Ab2c".repeat(9));
+        let raw = format!("before {token} after\n");
+        let cut = raw.find(&token).unwrap() + 16;
+        let values = crate::log_redact::SecretValues::default();
+        let render = |range| {
+            BgTaskRegistry::shell_mask_window_with_values(
+                raw.as_bytes(),
+                range,
+                true,
+                true,
+                false,
+                (false, false),
+                &values,
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            render(0..cut) + &render(cut..raw.len()),
+            format!("before {} after\n", crate::log_redact::SECRET_PLACEHOLDER),
+        );
+    }
+
+    #[test]
     fn shells_v1_generic_header_replacement_is_owned_by_one_raw_chunk() {
         let prefix = format!("{}\n", "x".repeat(61));
         let spaces = " ".repeat(200);
