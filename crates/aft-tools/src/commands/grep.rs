@@ -2539,7 +2539,7 @@ mod tests {
 
     #[test]
     fn zero_gap_grep_matches_the_same_rows_with_or_without_the_index() {
-        use aft_engine::test_bridge::display_data::data_layer::{runtime, surfaces};
+        use aft_engine::test_bridge::display_data::{data_layer, surfaces};
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2570,7 +2570,7 @@ mod tests {
             reply.data
         };
 
-        let hold = runtime::hold_builds_for_test(&root);
+        let hold = data_layer::runtime::hold_builds_for_test(&root);
         surfaces::bind_for_test(&ctx);
         let walked = grep(json!(root), "ready");
         assert_eq!(walked["index_status"], "Building");
@@ -2585,7 +2585,7 @@ mod tests {
         assert_eq!(grep(json!(log), "ready")["matches"], walked["matches"]);
         assert_eq!(grep(json!(root), "later .*ready")["total_matches"], 0);
         drop(hold);
-        surfaces::serve_text_only_for_test(&ctx);
+        data_layer::surfaces::serve_text_only_for_test(&ctx);
 
         let indexed = grep(json!(root), "ready");
         assert_eq!(indexed["index_status"], "Ready");
