@@ -52,7 +52,7 @@ pub(super) fn spawn_detached_child(
     masks: Option<&crate::local_secret::scrub::Sessions>,
     session_id: &str,
     capture_pipeline_status: bool,
-    #[cfg(unix)] guard_empty_cd: bool,
+    #[cfg(unix)] guard_empty_paths: bool,
     #[cfg(unix)] memory_gated: bool,
     #[cfg(windows)] suspend: bool,
     #[cfg(windows)] memory_capped: bool,
@@ -121,8 +121,8 @@ pub(super) fn spawn_detached_child(
             .command_text
             .to_str()
             .expect("prepared command is UTF-8");
-        let payload_command = if guard_empty_cd && !shell.is_powershell() {
-            crate::bash_permissions::empty_cd::guard(payload_command)
+        let payload_command = if guard_empty_paths && !shell.is_powershell() {
+            crate::bash_permissions::guard_empty_paths(payload_command)
         } else {
             std::borrow::Cow::Borrowed(payload_command)
         };
@@ -542,7 +542,7 @@ fn detached_shell_command_for(
     }
 
     let command = if matches!(shell, WindowsShell::Posix(_)) {
-        crate::bash_permissions::empty_cd::guard(command)
+        crate::bash_permissions::guard_empty_paths(command)
     } else {
         std::borrow::Cow::Borrowed(command)
     };
