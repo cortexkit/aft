@@ -179,6 +179,9 @@ pub struct Budget {
     // A default I/O budget gets back the time that `outside_budget` spends;
     // a caller's deadline doesn't move.
     excludes_waits: bool,
+    /// Where the deadline stops when waits are given back: the caller has gone
+    /// by then.
+    waits_until: Option<Instant>,
     failure: Arc<Mutex<Option<Failure>>>,
     failed: Arc<AtomicBool>,
     walk_partial: Arc<AtomicBool>,
@@ -231,6 +234,14 @@ impl Budget {
         budget.excludes_waits = false;
         budget
     }
+    /// Give the time that `outside_budget` spends back, up to the moment when
+    /// the caller stops waiting for its reply.
+    #[doc(hidden)]
+    pub fn without_waits_until(mut self, reply_deadline: Instant) -> Self {
+        self.excludes_waits = true;
+        self.waits_until = Some(reply_deadline.max(self.deadline));
+        self
+    }
     #[doc(hidden)]
     pub fn deadline_before_reply(&self, margin: Duration) -> Instant {
         if self.reply_margin_kept {
@@ -245,6 +256,7 @@ impl Budget {
             disclosure_only: false,
             deadline: Instant::now() + duration,
             excludes_waits: false,
+            waits_until: None,
             failure: Arc::new(Mutex::new(None)),
             failed: Arc::new(AtomicBool::new(false)),
             walk_partial: Arc::new(AtomicBool::new(false)),
@@ -1124,7 +1136,10 @@ fn give_back(elapsed: Duration) {
     CURRENT.with(|current| {
         if let Some(budget) = current.borrow_mut().as_mut() {
             if budget.excludes_waits {
-                budget.deadline += elapsed;
+                let deadline = budget.deadline + elapsed;
+                budget.deadline = budget
+                    .waits_until
+                    .map_or(deadline, |until| deadline.min(until));
             }
         }
     });
@@ -1144,7 +1159,21 @@ fn a_wait_outside_the_budget_leaves_the_reads_their_time() {
     assert!(after_wait(enter_if_absent(Duration::from_millis(50))));
     // The time limit of a caller holds for the wait, too.
     let caller = Budget::after(Duration::from_millis(50));
-    assert!(!after_wait(enter(Some(caller))));
+    assert!(!after_wait(enter(Some(caller.clone()))));
+    // A service call reads within its own time, but only while its caller waits.
+    let until = |after| Instant::now() + Duration::from_millis(after);
+    let call = |reply| {
+        enter(Some(
+            Budget::after(Duration::from_millis(50)).without_waits_until(until(reply)),
+        ))
+    };
+    assert!(after_wait(call(60_000)));
+    assert!(!after_wait(call(55)));
+    // A tighter limit inside the call holds for its waits, too.
+    let capped = Budget::after(Duration::from_millis(50))
+        .without_waits_until(until(60_000))
+        .capped(until(50));
+    assert!(!after_wait(enter(Some(capped))));
 }
 
 fn check_grammar_preparation_deadline(
