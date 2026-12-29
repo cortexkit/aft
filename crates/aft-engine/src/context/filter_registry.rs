@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::{atomic::Ordering, Arc};
 
 use aft_base::config::ProjectFilters;
@@ -77,49 +78,44 @@ impl AppContext {
 
     pub(super) fn request_filter_registry_load(&self, eager: bool) {
         let config = self.config_unpinned();
-        let Some(generation) = self
-            .filter_registry
+        let registry = &self.filter_registry;
+        let storage = config.storage_dir.as_deref();
+        let reload = registry
             .generation_needing_paths(eager)
-            .or_else(|| {
-                self.filter_registry
-                    .generation_after_trust_change(config.storage_dir.as_deref()?)
-            })
-        else {
-            return;
-        };
-        let mut paths = self.filter_registry_paths(&config);
-        let Some((connection, root, storage)) = paths
-            .project_root
-            .clone()
-            .zip(paths.storage_dir.clone())
-            .and_then(|(root, storage)| {
-                Some((self.project_permission_connection()?, root, storage))
-            })
-        else {
-            self.filter_registry.reset(paths, Some(generation));
-            return;
-        };
-        if paths.project_filters == ProjectFilters::TrustedOnly {
-            paths.project_trust = Some(false);
-        }
-        let stamp = compress::trust::ChangeStamp::read(&storage);
-        let registry = self.filter_registry.clone();
-        let Some(generation) =
-            registry.reset_for_project(paths.clone(), Some(generation), Some(stamp))
-        else {
-            return;
-        };
-        // Until the registry answers, the same root can use built-in and user filters.
-        std::thread::spawn(move || {
-            let project =
-                aft_edit::agent_data::permission_projects::lookup(Some(connection), &root);
-            let trusted = paths.project_filters == ProjectFilters::TrustedOnly
-                && compress::trust::is_project_trusted_for(Some(&storage), &root, &project);
-            registry.finish_project_lookup(generation, paths, project, trusted);
-            if trusted {
-                crate::engram_catalog::refresh_catalog(&storage);
+            .or_else(|| registry.generation_after_trust_change(storage?));
+        if let Some(generation) = reload {
+            let paths = self.filter_registry_paths(&config);
+            let Some(lookup) = self.filter_project_lookup(&paths) else {
+                registry.reset(paths, Some(generation));
+                return;
+            };
+            let stamp = compress::trust::ChangeStamp::read(&lookup.storage);
+            let paths = untrusted_until_answered(paths);
+            if let Some(generation) =
+                registry.reset_for_project(paths.clone(), Some(generation), Some(stamp))
+            {
+                lookup.start(registry.clone(), generation, paths);
             }
-        });
+        } else if let Some(generation) =
+            storage.and_then(|storage| registry.retry_failed_lookup(storage))
+        {
+            let paths = self.filter_registry_paths(&config);
+            if let Some(lookup) = self.filter_project_lookup(&paths) {
+                let paths = untrusted_until_answered(paths);
+                lookup.start(registry.clone(), generation, paths);
+            }
+        }
+    }
+
+    fn filter_project_lookup(
+        &self,
+        paths: &compress::FilterRegistryPaths,
+    ) -> Option<FilterProjectLookup> {
+        Some(FilterProjectLookup {
+            root: paths.project_root.clone()?,
+            storage: paths.storage_dir.clone()?,
+            connection: self.project_permission_connection()?,
+        })
     }
 
     fn filter_registry_paths(&self, config: &Config) -> compress::FilterRegistryPaths {
@@ -135,5 +131,48 @@ impl AppContext {
             project_filters: config.bash.project_filters,
             project_trust: None,
         }
+    }
+}
+
+/// Until the lookup answers, a root uses only built-in and user filters.
+fn untrusted_until_answered(
+    mut paths: compress::FilterRegistryPaths,
+) -> compress::FilterRegistryPaths {
+    if paths.project_filters == ProjectFilters::TrustedOnly {
+        paths.project_trust = Some(false);
+    }
+    paths
+}
+
+/// What is needed to ask which registered project a root belongs to.
+struct FilterProjectLookup {
+    root: PathBuf,
+    storage: PathBuf,
+    connection: PathBuf,
+}
+
+impl FilterProjectLookup {
+    fn start(
+        self,
+        registry: compress::SharedFilterRegistry,
+        generation: u64,
+        paths: compress::FilterRegistryPaths,
+    ) {
+        std::thread::spawn(move || {
+            let project = aft_edit::agent_data::permission_projects::lookup(
+                Some(self.connection),
+                &self.root,
+            );
+            let trusted = paths.project_filters == ProjectFilters::TrustedOnly
+                && compress::trust::is_project_trusted_for(
+                    Some(&self.storage),
+                    &self.root,
+                    &project,
+                );
+            registry.finish_project_lookup(generation, paths, project, trusted);
+            if trusted {
+                crate::engram_catalog::refresh_catalog(&self.storage);
+            }
+        });
     }
 }
