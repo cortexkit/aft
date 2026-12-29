@@ -1,12 +1,20 @@
 //! Private Linux launcher images, shared by daemons started from the same inode.
 
+use super::{create_task_lease, TASK_LEASE};
 use std::fs::{self, File, Metadata, Permissions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+mod cleanup;
+pub use cleanup::ImageCleanup;
+
+const IMAGES: &str = "aft-images";
+const PROGRAM: &str = "aft";
+const IMAGE_LOCK: &str = "image.lock";
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct PinIdentity(u64, u64);
 
 impl PinIdentity {
@@ -53,33 +61,28 @@ impl ImageKey {
             && (metadata.dev(), metadata.ino()) != (self.device, self.inode)
     }
 
-    pub(super) fn pin(&self, run: &Path, source: &File) -> io::Result<(PathBuf, PinIdentity)> {
-        self.pin_with(run, source, reflink)
+    pub(super) fn pin(
+        &self,
+        run: &Path,
+        source: &File,
+        owner: &Path,
+    ) -> io::Result<(PathBuf, PinIdentity)> {
+        self.pin_with(run, source, Some(owner), reflink)
     }
 
     fn pin_with(
         &self,
         run: &Path,
         source: &File,
+        owner: Option<&Path>,
         clone_image: impl FnOnce(&File, &File) -> io::Result<()>,
     ) -> io::Result<(PathBuf, PinIdentity)> {
-        let images = run.join("aft-images");
-        let directory = images.join(self.directory_name());
-        open_private_dir(&images)?;
-        open_private_dir(&directory)?;
-        // All publishers for an identity lock the same file. The lock file is
-        // never renamed or deleted, so waiters always lock the same inode.
-        let lock = crate::private_storage::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(directory.join("image.lock"))?;
-        lock.lock()?;
-        let destination = directory.join("aft");
+        let directory = image_directory(run, &self.directory_name())?;
+        let _lock = lock_for_publish(&directory)?;
+        let destination = directory.join(PROGRAM);
         match fs::symlink_metadata(&destination) {
             Ok(metadata) if self.matches_pin(&metadata) => {
+                retain_for_owner(&directory, owner)?;
                 return Ok((destination, PinIdentity::from_metadata(&metadata)));
             }
             Ok(_) => {}
@@ -100,14 +103,86 @@ impl ImageKey {
             let _ = fs::remove_file(&temporary);
         }
         result?;
-        // Surviving tasks can still resolve a pin by pathname, including after
-        // the owning daemon has exited. The daemon cannot prove global disuse
-        // from its own registry, so keep older pin directories intact.
-        log::debug!(
-            "retaining older Linux executable pins: live task references may be unobservable"
-        );
+        retain_for_owner(&directory, owner)?;
         let identity = PinIdentity::from_metadata(&destination.symlink_metadata()?);
         Ok((destination, identity))
+    }
+}
+
+fn image_directory(run: &Path, name: &str) -> io::Result<PathBuf> {
+    let images = run.join(IMAGES);
+    open_private_dir(&images)?;
+    let directory = images.join(name);
+    match directory.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => return Ok(directory),
+        Ok(_) => return Err(io::Error::other("Linux image path is not a directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // Publish the lease and its directory together. An existing directory
+    // without a lease can still be the target of an older task's symlink,
+    // even if its executable is missing and a daemon is about to repair it.
+    let staging = tempfile::Builder::new()
+        .prefix(".image-")
+        .tempdir_in(&images)?;
+    create_task_lease(staging.path())?;
+    let parent = crate::pinned_dir::PinnedDir::open(&images)?;
+    let from = staging.path().file_name().expect("image staging folder");
+    let entry = parent.repair_entry_for_rename(from)?;
+    match parent.repair_rename_entry_to(from, &entry, &parent, name.as_ref()) {
+        Ok(()) => Ok(directory),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if directory.symlink_metadata()?.is_dir() {
+                Ok(directory)
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn open_image_lock(directory: &Path, create: bool) -> io::Result<File> {
+    let file = crate::private_storage::options()
+        .read(true)
+        .write(true)
+        .create(create)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join(IMAGE_LOCK))?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Linux image lock is not a regular file"));
+    }
+    Ok(file)
+}
+
+fn lock_for_publish(directory: &Path) -> io::Result<File> {
+    // The lock file is never renamed or deleted, so publishers and sweepers
+    // always lock the same inode, even across a removal and republication.
+    let lock = open_image_lock(directory, true)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn retain_for_owner(directory: &Path, owner: Option<&Path>) -> io::Result<()> {
+    let Some(owner) = owner else { return Ok(()) };
+    let source = directory.join(TASK_LEASE);
+    let lease = match source.symlink_metadata() {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Err(io::Error::other("Linux image lease is not a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let target = owner.join(TASK_LEASE);
+    match fs::hard_link(source, &target) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let existing = target.symlink_metadata()?;
+            if PinIdentity::from_metadata(&lease).matches(&existing) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        result => result,
     }
 }
 
@@ -188,20 +263,18 @@ pub fn prepare_fixture_pin(source: &Path, seed: &Path, storage: &Path) -> io::Re
     let source = File::open(source)?;
     let key = ImageKey::new(&source)?;
     open_private_dir(seed)?;
-    let (seed_image, _) = key.pin(seed, &source)?;
+    let (seed_image, _) = key.pin_with(seed, &source, None, reflink)?;
 
     crate::private_storage::open_root(storage)?;
     let run = storage.canonicalize()?.join("run");
-    let images = run.join("aft-images");
-    let directory = images.join(key.directory_name());
-    for path in [&run, &images, &directory] {
-        open_private_dir(path)?;
-    }
+    open_private_dir(&run)?;
+    let directory = image_directory(&run, &key.directory_name())?;
+    let _lock = lock_for_publish(&directory)?;
 
     // Link only the closed, immutable copy, not the executable the fixture
     // starts. Publication by hard link is atomic; the daemon still verifies
     // the image at its usual protected pathname before using it.
-    match fs::hard_link(seed_image, directory.join("aft")) {
+    match fs::hard_link(seed_image, directory.join(PROGRAM)) {
         Ok(()) => Ok(()),
         // Restarts must not overwrite an existing pin. When roots are on
         // different mounts the daemon can still publish its own copy.

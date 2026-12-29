@@ -36,6 +36,8 @@ static SCHEDULE: Mutex<Schedule> = Mutex::new(Schedule {
         sessions_due: None,
         rows_due: None,
         caches: None,
+        #[cfg(target_os = "linux")]
+        images_due: None,
     }),
 });
 
@@ -52,6 +54,8 @@ struct Work {
     rows_due: Option<Instant>,
     /// By cache folder. `None` stands for an empty map.
     caches: Option<HashMap<PathBuf, CacheWork>>,
+    #[cfg(target_os = "linux")]
+    images_due: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -120,6 +124,13 @@ fn run_at(work: &mut Work, db: &DbMutex, storage: &Path, caches: &BTreeSet<PathB
     let due = |at: Option<Instant>| at.is_none_or(|at| now >= at);
     // A development build must not change the account's own storage.
     let allowed = |folder: &Path| !crate::production_storage::protected(folder);
+    #[cfg(target_os = "linux")]
+    if due(work.images_due) && allowed(storage) {
+        if let Err(error) = aft_base::pinned_executable::ImageCleanup::run(storage) {
+            log::debug!("could not sweep unused Linux executable pins: {error}");
+        }
+        work.images_due = Some(now + REST);
+    }
     if due(work.sessions_due) && allowed(storage) {
         let ran = work
             .sessions
