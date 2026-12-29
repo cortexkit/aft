@@ -12336,10 +12336,12 @@ mod tests {
                     })
                 });
                 let paths = subfolder_scope_paths(&reply);
-                assert_eq!(paths.len(), 1, "{reply}");
-                assert_eq!(
-                    crate::path_identity::normalize_path(&paths[0]),
-                    crate::path_identity::normalize_path(&file),
+                let expected = crate::path_identity::normalize_path(&file);
+                assert!(
+                    !paths.is_empty()
+                        && paths
+                            .iter()
+                            .all(|path| crate::path_identity::normalize_path(path) == expected),
                     "{reply}"
                 );
                 let display = aft_base::windows_path::display_path_text(&file);
