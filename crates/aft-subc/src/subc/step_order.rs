@@ -842,7 +842,7 @@ impl StepOrder {
     ) -> Admission {
         let request = request(&frame.frame);
         let now = Instant::now();
-        let limits = Limits::of(&frame);
+        let limits = Limits::of(&frame, owner);
         let job = build_job::is_job(&frame);
         let access = frame_access(&frame);
         let writes = access == FileAccess::Write;
@@ -1179,7 +1179,7 @@ impl StepOrder {
                     .values()
                     .filter_map(|waiter| {
                         if waiter.reads_only {
-                            (now < waiter.limits.other).then_some(waiter.limits.other)
+                            waiter.limits.next_for_reader(now)
                         } else {
                             Some(waiter.limits.next(now))
                         }

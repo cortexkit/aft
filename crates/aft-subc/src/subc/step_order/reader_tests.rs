@@ -1,3 +1,4 @@
+use super::build_job::READER_MAX_WAIT;
 use super::tests::{admit, identity, only_wait_log, poll_ready};
 use super::*;
 use serde_json::json;
@@ -315,6 +316,28 @@ async fn a_held_reader_sends_periodic_keepalives_until_the_session_stops() {
     advance(interval).await;
     assert!(poll_ready(&order).is_pending());
     assert!(sent().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_goes_on_before_a_caller_without_keepalives_gives_up() {
+    let order = StepOrder::default();
+    let mut owner = identity("runner");
+    start_command(&order, &owner);
+    follower(&order, &owner, 2, "read", json!({}));
+    advance(READER_MAX_WAIT - Duration::from_millis(1)).await;
+    assert!(poll_ready(&order).is_pending());
+    advance(Duration::from_millis(1)).await;
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
+    assert!(only_wait_log().contains("waited_ms=100000 release=deadline"));
+
+    let order = StepOrder::default();
+    Arc::get_mut(&mut owner.0).unwrap().call_keepalive = true;
+    start_command(&order, &owner);
+    follower(&order, &owner, 2, "read", json!({}));
+    advance(READER_MAX_WAIT * 3).await;
+    assert!(poll_ready(&order).is_pending());
+    order.terminal_reply(route_key(1, 1), 1);
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
 }
 
 #[tokio::test(start_paused = true)]

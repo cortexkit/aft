@@ -13,6 +13,10 @@ use crate::blocking_wait::ReplyBudget;
 /// The longest a job waits for earlier calls that may change files, counted
 /// from its receipt. It waits no longer than other calls for the rest.
 pub(super) const JOB_MAX_WAIT: Duration = Duration::from_secs(60);
+/// How long a file reader waits for a command of its step when its caller
+/// can't be told that it still waits. A runner without another limit gives up
+/// after 120 seconds, and the read needs a part of them.
+pub(super) const READER_MAX_WAIT: Duration = Duration::from_secs(100);
 
 const KEEPALIVE_INTERVAL: Duration =
     Duration::from_millis(cortexkit_role_tool_provider::KEEPALIVE_INTERVAL_MS);
@@ -80,14 +84,26 @@ pub(super) struct Limits {
     pub(super) other: Instant,
     /// For earlier calls that may change files.
     pub(super) writers: Instant,
+    /// The same for a call that only reads files. It has no limit when its
+    /// caller hears keepalives while it waits.
+    pub(super) reader: Option<Instant>,
 }
 
 impl Limits {
-    pub(super) fn of(frame: &DecodedFrame) -> Self {
+    pub(super) fn of(frame: &DecodedFrame, owner: &RouteIdentity) -> Self {
         let received_at = frame.phase_trace.received_at();
         let other = Instant::from_std(received_at) + MAX_WAIT;
+        // Leave a caller with a short deadline the time its answer needs.
+        let reader = (!owner.call_keepalive).then(|| {
+            let limit = received_at + READER_MAX_WAIT;
+            let answer_by = frame
+                .body()
+                .ok()
+                .filter(|body| body.get("deadline_ms").is_some())
+                .map(|body| ReplyBudget::from_envelope(received_at, body).deadline);
+            Instant::from_std(answer_by.map_or(limit, |by| limit.min(by))).max(other)
+        });
         let writers = if is_job(frame) {
-            // Leave a caller with a short deadline the time its answer needs.
             let answer_by = frame
                 .body()
                 .map(|body| ReplyBudget::from_envelope(received_at, body).deadline);
@@ -96,7 +112,19 @@ impl Limits {
         } else {
             other
         };
-        Self { other, writers }
+        Self {
+            other,
+            writers,
+            reader,
+        }
+    }
+
+    pub(super) fn next_for_reader(&self, now: Instant) -> Option<Instant> {
+        if now < self.other {
+            Some(self.other)
+        } else {
+            self.reader
+        }
     }
 
     pub(super) fn next(&self, now: Instant) -> Instant {

@@ -1,0 +1,1 @@
+- A read that waits for a long command of the same step is answered after 100 seconds with the file as it is then, when the program that runs the session would give up otherwise. Before, such a read could end without an answer.
