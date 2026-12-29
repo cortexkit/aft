@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
 pub(super) struct Admission {
@@ -61,17 +61,20 @@ impl Admission {
             return None;
         };
         let runtime = Handle::current();
-        let supported = runtime.block_on(async {
-            tokio::select! {
-                result = tokio::time::timeout(Duration::from_millis(500), transport.offers_sandbox_escape()) => result.unwrap_or(false),
-                _ = cancel.cancelled() => false,
+        if !offered_lately(metrics) {
+            let supported = runtime.block_on(async {
+                tokio::select! {
+                    result = tokio::time::timeout(Duration::from_millis(500), transport.offers_sandbox_escape()) => result.unwrap_or(false),
+                    _ = cancel.cancelled() => false,
+                }
+            });
+            if !supported {
+                if !cancel.connection.is_cancelled() && !cancel.route.is_cancelled() {
+                    unavailable(metrics, "approvals provider not available");
+                }
+                return None;
             }
-        });
-        if !supported {
-            if !cancel.connection.is_cancelled() && !cancel.route.is_cancelled() {
-                unavailable(metrics, "approvals provider not available");
-            }
-            return None;
+            *lock(metrics) = Some(Instant::now());
         }
         let owner = identity
             .run_owner
@@ -135,6 +138,22 @@ impl Admission {
         });
         Some(CallApproval { ask, sudo, grants })
     }
+}
+
+/// Every shell command of a main agent asks whether cards are possible, so a
+/// positive answer holds for a while. If the approvals service goes away within
+/// that time, the card fails and the program is refused like any unavailable one.
+const OFFER_HOLDS: Duration = Duration::from_secs(60);
+
+fn lock(metrics: &DispatchPathMetrics) -> std::sync::MutexGuard<'_, Option<Instant>> {
+    metrics
+        .program_door_offered
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn offered_lately(metrics: &DispatchPathMetrics) -> bool {
+    lock(metrics).is_some_and(|at| at.elapsed() < OFFER_HOLDS)
 }
 
 fn unavailable(metrics: &DispatchPathMetrics, reason: &'static str) {
