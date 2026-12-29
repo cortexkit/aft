@@ -20,6 +20,8 @@ fn native_program_closing_protects_services_and_logins_for_shells_that_can_ask()
     let other = f._root.path().join("c.sock");
     let _docker = UnixListener::bind(&real).unwrap();
     let _container = UnixListener::bind(&other).unwrap();
+    let control = f.project.join("ok.sock");
+    let _control = UnixListener::bind(&control).unwrap();
     let alias = home.join(".docker/run/docker.sock");
     fs::create_dir_all(alias.parent().unwrap()).unwrap();
     symlink(&real, &alias).unwrap();
@@ -54,6 +56,7 @@ fn native_program_closing_protects_services_and_logins_for_shells_that_can_ask()
     ]);
 
     let support = launcher_support(&f);
+    eprintln!("program closing backend: {support}");
     if std::env::var("AFT_TEST_REQUIRE_BWRAP").as_deref() == Ok("1") {
         assert_eq!(support, "bwrap");
     }
@@ -66,6 +69,7 @@ fn native_program_closing_protects_services_and_logins_for_shells_that_can_ask()
         let closed = offered || door;
         let socket_closed = closed || support == "landlock";
         let mut script = String::new();
+        let mut expected = Vec::new();
         for (path, name, should_read) in [
             (&login, "login", !closed),
             (&moved, "moved", !closed),
@@ -80,49 +84,34 @@ fn native_program_closing_protects_services_and_logins_for_shells_that_can_ask()
                 "if /usr/bin/grep -q closing-fixture {} 2>/dev/null; then echo '{name}=read'; else echo '{name}=closed'; fi\n",
                 shell_path(path),
             ));
-            script.push_str(&format!(
-                "# expected {name}={}\n",
-                if should_read { "read" } else { "closed" }
-            ));
+            let result = if should_read { "read" } else { "closed" };
+            expected.push(format!("{name}={result}"));
         }
-        for (path, name) in [
-            (&alias, "docker-alias"),
-            (&real, "docker-target"),
-            (&dynamic, "container-alias"),
-            (&other, "container-target"),
+        for (path, name, should_connect) in [
+            (&alias, "docker-alias", !socket_closed),
+            (&real, "docker-target", !socket_closed),
+            (&dynamic, "container-alias", !socket_closed),
+            (&other, "container-target", !socket_closed),
+            (&control, "project-control", true),
         ] {
             script.push_str(&format!(
                 "if /usr/bin/python3 -I -B -c 'import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' {} 2>/dev/null; then echo '{name}=connected'; else echo '{name}=blocked'; fi\n",
                 shell_path(path),
             ));
+            let result = if should_connect {
+                "connected"
+            } else {
+                "blocked"
+            };
+            expected.push(format!("{name}={result}"));
         }
-        let handler: Option<Decision> = door.then(|| Arc::new(|_, _| unreachable!()) as Decision);
+        let handler = door.then(|| -> Decision { Arc::new(|_, _| panic!("no shim called")) });
         let id = with_worker_jail(worker, || {
             let _scope = can_ask_scope(offered);
             f.launch_with_env(&script, handler, env.clone()).0
         });
         let out = f.finish(&id);
-        for expected in script
-            .lines()
-            .filter_map(|line| line.strip_prefix("# expected "))
-        {
-            assert!(
-                out.lines().any(|line| line == expected),
-                "{support}/{worker}/{offered}/{door}: missing {expected}: {out}"
-            );
-        }
-        let result = if socket_closed {
-            "blocked"
-        } else {
-            "connected"
-        };
-        for name in [
-            "docker-alias",
-            "docker-target",
-            "container-alias",
-            "container-target",
-        ] {
-            let expected = format!("{name}={result}");
+        for expected in expected {
             assert!(
                 out.lines().any(|line| line == expected),
                 "{support}/{worker}/{offered}/{door}: missing {expected}: {out}"

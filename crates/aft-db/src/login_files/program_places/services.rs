@@ -1,5 +1,5 @@
 use super::{paths, Path, PathBuf};
-use crate::asked_programs::{LocationBase, ServicePlace, PROGRAMS};
+use crate::asked_programs::{Location, LocationBase, ServicePlace, PROGRAMS};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
@@ -18,10 +18,18 @@ pub struct ServicePaths {
 pub fn program_service_paths(
     homes: &[&Path],
     roots: &[PathBuf],
-    getenv: impl Fn(&str) -> Option<OsString>,
+    values: impl Fn(&str) -> BTreeSet<OsString>,
 ) -> ServicePaths {
     let mut found = ServicePaths::default();
-    let locations = |location| paths(location, homes, roots, &getenv);
+    let locations = |location: Location| match location.base {
+        LocationBase::Env(key) | LocationBase::EnvList(key) | LocationBase::UnixEndpoint(key) => {
+            values(key)
+                .into_iter()
+                .flat_map(|value| paths(location, homes, roots, &|_| Some(value.clone())))
+                .collect()
+        }
+        _ => paths(location, homes, roots, &|_| None),
+    };
     let services = PROGRAMS.iter().flat_map(|program| program.service_places);
     for service in services {
         match *service {

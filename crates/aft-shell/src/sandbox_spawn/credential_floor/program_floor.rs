@@ -42,10 +42,16 @@ pub(crate) fn apply(
     // into the person's saved login. Protect the operator's locations instead.
     let mut logins = program_login_paths(&homes, &roots, inherited);
     logins.extend(program_login_paths(&homes, &roots, user));
-    let services = program_service_paths(&homes, &roots, |key| match key {
-        "XDG_RUNTIME_DIR" => start(key).or_else(|| inherited(key)),
-        "DOCKER_HOST" | "CONTAINER_HOST" => start(key),
-        _ => start(key).or_else(|| user(key)).or_else(|| inherited(key)),
+    let services = program_service_paths(&homes, &roots, |key| {
+        if matches!(key, "DOCKER_HOST" | "CONTAINER_HOST") {
+            return start(key).into_iter().collect();
+        }
+        // A call can select another service directory, but it does not open
+        // the one the operator's programs use.
+        [start(key), user(key), inherited(key)]
+            .into_iter()
+            .flatten()
+            .collect()
     });
     logins.extend(services.keys);
     let mut denies = resolve(logins, "program login or VM key")?;
@@ -141,7 +147,7 @@ fn split_linux_reads(
         listed.extend(
             previously_listed
                 .iter()
-                .filter(|path| paths.contains(path))
+                .filter(|path| paths.binary_search(path).is_ok())
                 .cloned(),
         );
         listed.sort_unstable();
