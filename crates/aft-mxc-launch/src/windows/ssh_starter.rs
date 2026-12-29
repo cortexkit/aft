@@ -1,5 +1,5 @@
 use super::task_child;
-use crate::ssh_arguments::{self, Kind};
+use crate::ssh_arguments::{self, KeyCopy, Kind};
 use serde::Deserialize;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -14,7 +14,7 @@ struct Config {
     ssh: PathBuf,
     known_hosts: String,
     starts: PathBuf,
-    keys: Vec<(String, String)>,
+    keys: Vec<KeyCopy>,
 }
 
 pub(super) fn run_if_starter() -> Option<i32> {
@@ -52,7 +52,7 @@ fn run(kind: Kind, config: &Path) -> io::Result<i32> {
             "the SSH starter needs absolute program paths",
         ));
     }
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let mut args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let options = ssh_arguments::options(kind, args.iter().map(|arg| arg.to_str()));
     let mut added = Vec::<OsString>::new();
     if options.use_known_hosts {
@@ -66,19 +66,15 @@ fn run(kind: Kind, config: &Path) -> io::Result<i32> {
                 .and_then(|mut file| file.write_all(b"."));
         }
     }
-    for (name, copy) in keys {
-        if options
-            .identities
-            .iter()
-            .any(|arg| ssh_arguments::names_key(arg, &name))
-        {
-            added.extend(["-i".into(), copy.into()]);
-        }
-    }
+    let (copies, replacements) = ssh_arguments::key_arguments(&options, &keys);
+    added.extend(copies);
     if kind != Kind::Ssh && !options.own_ssh {
         // scp/sftp pass -i/-o to their ssh. Use the already verified sibling
         // rather than a second starter or an installation found on a changed PATH.
         added.extend(["-S".into(), ssh.into_os_string()]);
+    }
+    for (at, replacement) in replacements {
+        args[at] = replacement;
     }
     let args = std::iter::once(program.as_os_str())
         .chain(added.iter().map(OsString::as_os_str))

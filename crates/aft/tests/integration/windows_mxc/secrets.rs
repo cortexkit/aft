@@ -1365,7 +1365,15 @@ fn windows_mxc_secrets_end_to_end_ssh_starter_uses_the_users_known_hosts_and_nam
             Some(agent.pipe.clone()),
         );
         if known {
-            if !failures.output(name, output, ssh_server::REPLY).is_empty() {
+            let stdout = failures.output(name, output, ssh_server::REPLY);
+            if !identity.is_empty() {
+                failures.check(
+                    "the named key doesn't warn about a closed file",
+                    !stdout.contains("Warning: Identity file"),
+                    &stdout,
+                );
+            }
+            if !stdout.is_empty() {
                 let result = server.join().unwrap();
                 failures.check(name, result.is_ok(), result);
             }

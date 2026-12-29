@@ -22,6 +22,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[path = "ssh_starter/identity_args.rs"]
+mod identity_args;
 #[cfg(unix)]
 #[path = "ssh_starter/unix.rs"]
 mod platform;
@@ -65,6 +67,11 @@ struct KeyCopy {
     copy: PathBuf,
     /// `copy`, as the starter passes it after `-i`.
     argument: String,
+    /// Prepended copies use a distinct spelling so approvals can omit them
+    /// without hiding an identity that replaced an argument in place.
+    prepended: String,
+    /// An absolute path in the client's own path syntax.
+    original: String,
     /// The text after `-o` that names the key file itself.
     real: String,
 }
@@ -79,22 +86,20 @@ impl KeyCopy {
         if argument.contains('%') {
             return None;
         }
+        let (folder, file) = argument.rsplit_once('/')?;
+        let prepended = format!("{folder}/./{file}");
         Some(Self {
             name: key.name.clone(),
+            prepended,
+            original: style.spell(&key.file)?,
             argument,
             real: style.identity_option(key)?,
             copy,
         })
     }
 
-    fn is_named_in(&self, argument: &str) -> bool {
-        #[cfg(windows)]
-        let argument = &argument.replace('\\', "/");
-        argument
-            .strip_suffix(".pub")
-            .unwrap_or(argument)
-            .strip_suffix(self.name.as_str())
-            .is_some_and(|folder| folder.ends_with(".ssh/"))
+    fn is_copy(&self, value: &str) -> bool {
+        self.argument == value || self.prepended == value
     }
 }
 
@@ -124,6 +129,7 @@ impl Starter {
                 Some((
                     platform::executable(&folder, name),
                     platform::program_text(binary.path())?,
+                    name,
                 ))
             })
             .collect::<Option<Vec<_>>>()?;
@@ -137,7 +143,7 @@ impl Starter {
             keys,
             programs: programs
                 .iter()
-                .flat_map(|(path, _)| platform::program_files(path))
+                .flat_map(|(path, _, _)| platform::program_files(path))
                 .collect(),
             ssh: platform::program_text(ssh.path())?,
             starts: temp.join(STARTS),
@@ -159,9 +165,16 @@ impl Starter {
                 platform::write_data(&key.copy, public)?;
             }
             crate::private_storage::create_dir(&starter.folder)?;
-            for (path, program) in &programs {
+            for (path, program, _name) in &programs {
                 #[cfg(unix)]
-                platform::install(path, program, &starter.option, &starts, &starter.keys)?;
+                platform::install(
+                    path,
+                    _name,
+                    program,
+                    &starter.option,
+                    &starts,
+                    &starter.keys,
+                )?;
                 #[cfg(windows)]
                 platform::install(path, program, &starter, &starts, launcher)?;
             }
@@ -205,9 +218,8 @@ impl Starter {
         platform::executable(&self.folder, "ssh")
     }
 
-    /// Undoes what the starter did to an ssh command line, so that an approval shows
-    /// what the call typed. A command line that the starter didn't write exactly like
-    /// this stays complete: the person must see every option that AFT didn't add.
+    /// Hide injected options and show substituted identities by their home paths,
+    /// so the approval describes the key the call intended to use.
     pub(crate) fn typed_command(&self, mut argv: Vec<String>) -> Vec<String> {
         let Some((_, mut typed)) = argv.split_first().filter(|(ssh, _)| **ssh == self.ssh) else {
             return argv;
@@ -217,21 +229,21 @@ impl Starter {
                 typed = rest;
             }
         }
-        let mut added = Vec::new();
-        for key in &self.keys {
-            if let [flag, copy, rest @ ..] = typed {
-                if flag == "-i" && *copy == key.argument {
-                    typed = rest;
-                    added.push(key);
-                }
+        while let [flag, copy, rest @ ..] = typed {
+            if flag != "-i" || !self.keys.iter().any(|key| key.prepended == *copy) {
+                break;
             }
+            typed = rest;
         }
-        // The starter adds a copy only for a key that the call names itself. Hiding
-        // another one would hide which key the login uses.
-        let named = |key: &KeyCopy| typed.iter().any(|argument| key.is_named_in(argument));
         let additions = argv.len() - 1 - typed.len();
-        if additions > 0 && added.into_iter().all(named) {
+        if additions > 0 {
             argv.splice(..=additions, ["ssh".to_owned()]);
+        }
+        if identity_args::rewrite(&mut argv, false, |value| {
+            let key = self.keys.iter().find(|key| key.is_copy(value))?;
+            Some(format!("~/.ssh/{}", key.name))
+        }) {
+            argv[0] = "ssh".to_owned();
         }
         argv
     }
@@ -240,13 +252,10 @@ impl Starter {
     /// that `ssh -G` names the files that AFT can unlock. In the sandbox, ssh drops a
     /// closed file after `-i`, but not one in this option.
     pub(crate) fn with_key_files(&self, mut argv: Vec<String>) -> Vec<String> {
-        for at in 1..argv.len() {
-            let key = self.keys.iter().find(|key| key.argument == argv[at]);
-            if let Some(key) = key.filter(|_| argv[at - 1] == "-i") {
-                argv[at - 1] = "-o".into();
-                argv[at] = key.real.clone();
-            }
-        }
+        identity_args::rewrite(&mut argv, true, |value| {
+            let key = self.keys.iter().find(|key| key.is_copy(value))?;
+            Some(key.real.clone())
+        });
         argv
     }
 
@@ -368,12 +377,17 @@ mod tests {
     }
 
     fn run_script_with(root: &Path, keys: &[KeyCopy], args: &[&str]) -> Vec<String> {
+        run_script_for("ssh", root, keys, args)
+    }
+
+    fn run_script_for(name: &str, root: &Path, keys: &[KeyCopy], args: &[&str]) -> Vec<String> {
         let program = root.join("real program's");
-        std::fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$$\" \"$@\"\n").unwrap();
+        std::fs::write(&program, "#!/bin/sh\nprintf '%s\\000' \"$$\" \"$@\"\n").unwrap();
         set_mode(&program, 0o700).unwrap();
         let path = root.join("starter");
         let starts = root.join("starts of 'this' call");
         let script = script(
+            name,
             program.to_str().unwrap(),
             "OPTION=\"a b\"",
             starts.to_str().unwrap(),
@@ -389,13 +403,14 @@ mod tests {
         let pid = child.id().to_string();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        let mut lines = String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        assert_eq!(lines.remove(0), pid, "the starter must become the program");
-        lines
+        let output = String::from_utf8(output.stdout).unwrap();
+        let mut words = output.strip_suffix('\0').unwrap().split('\0');
+        assert_eq!(
+            words.next(),
+            Some(pid.as_str()),
+            "the starter must become the program"
+        );
+        words.map(str::to_owned).collect()
     }
 
     #[test]
@@ -447,52 +462,100 @@ mod tests {
     }
 
     #[test]
-    fn the_starter_adds_the_copy_of_each_key_that_ssh_is_told_to_use() {
+    fn the_starter_replaces_each_identified_home_key_in_place() {
         let root = scratch();
         let keys = named(root.path(), &["id_x", "b"])
             .iter()
             .map(|key| KeyCopy::new(root.path(), key, &PathStyle()).unwrap())
             .collect::<Vec<_>>();
         let [x, b] = [0, 1].map(|n| keys[n].argument.as_str());
+        let absolute = keys[0].original.as_str();
+        let b_extra = keys[1].prepended.as_str();
+        let x_extra = keys[0].prepended.as_str();
+        let args_with_joined = format!("-vi{x}");
         let option = ["-o", "OPTION=\"a b\""];
-        for (args, copies) in [
-            (&["-i", "/h/.ssh/id_x", "host"][..], &["-i", x][..]),
-            (&["-i~/.ssh/id_x.pub", "host"], &["-i", x]),
-            (&["-4vi", "/h/.ssh/id_x", "host"], &["-i", x]),
-            (&["host", "-i", "/h/.ssh/id_x"], &["-i", x]),
-            (&["-o", "identityfile=~/.ssh/b", "host"], &["-i", b]),
-            (&["-oIDENTITYFILE ~/.ssh/b", "host"], &["-i", b]),
+        for (args, expected) in [
+            (&["-i", absolute, "host"][..], &["-i", x, "host"][..]),
+            (
+                &["-vi~/.ssh/id_x.pub", "host"],
+                &[&args_with_joined, "host"],
+            ),
+            (&["-4vi", "~/.ssh/id_x", "host"], &["-4vi", x, "host"]),
+            (
+                &["-i", "/h/.ssh/id_x", "host"],
+                &["-i", x_extra, "-i", "/h/.ssh/id_x", "host"],
+            ),
+            (
+                &["-o", "identityfile=~/.ssh/b", "host"],
+                &["-i", b_extra, "-o", "identityfile=~/.ssh/b", "host"],
+            ),
+            (
+                &["-oIDENTITYFILE ~/.ssh/b", "host"],
+                &["-i", b_extra, "-oIDENTITYFILE ~/.ssh/b", "host"],
+            ),
             (
                 &[
                     "-p",
                     "22",
                     "-i",
-                    "/h/.ssh/b",
+                    "~/.ssh/b",
                     "-v",
                     "-i",
-                    "/h/.ssh/id_x",
+                    absolute,
                     "h",
+                    "",
+                    "space and 'quotes'\nline",
+                    "-i",
+                    absolute,
+                    "",
                 ],
-                &["-i", x, "-i", b],
+                &[
+                    "-p",
+                    "22",
+                    "-i",
+                    b,
+                    "-v",
+                    "-i",
+                    x,
+                    "h",
+                    "",
+                    "space and 'quotes'\nline",
+                    "-i",
+                    absolute,
+                    "",
+                ],
             ),
-            // The rest doesn't tell this ssh to use the key.
-            (&["host", "ssh", "-i", "/h/.ssh/id_x", "next"], &[]),
-            (&["-p22", "host", "ssh", "-i", "/h/.ssh/id_x"], &[]),
-            (&["-v", "host", "ssh", "-i", "/h/.ssh/id_x"], &[]),
-            (&["-l", "i", "/h/.ssh/id_x"], &[]),
-            (&["-i", "/h/.ssh/id_xy", "host"], &[]),
-            (&["-i", "/h/.ssh/a/id_x", "host"], &[]),
-            (&["-o", "IdentityFileX=~/.ssh/b", "host"], &[]),
-            (&["-o", "ProxyCommand=x ~/.ssh/b", "host"], &[]),
-            (&["/h/.ssh/id_x", "host"], &[]),
         ] {
-            let expected = [&option[..], copies, args].concat();
-            assert_eq!(run_script_with(root.path(), &keys, args), expected);
-            // The call's own configuration file stays the only one that ssh reads.
-            let own = [&["-F", "own"], args].concat();
-            let expected = [copies, &own].concat();
-            assert_eq!(run_script_with(root.path(), &keys, &own), expected);
+            assert_eq!(
+                run_script_with(root.path(), &keys, args),
+                [&option[..], expected].concat(),
+                "{args:?}"
+            );
         }
+        for args in [
+            // The rest doesn't tell this ssh to use the key.
+            &["host", "-i", absolute][..],
+            &["host", "ssh", "-i", absolute, "next"],
+            &["--", "host", "-i", absolute],
+            &["-E", "-i", absolute, "host"],
+            &["-vE-i~/.ssh/id_x", "host"],
+            &["-l", "i", "/h/.ssh/id_x"],
+            &["-i", "", "host"],
+            &["-i", "/h/.ssh/id_xy", "host"],
+            &["-i", "/h/.ssh/a/id_x", "host"],
+            &["-o", "IdentityFileX=~/.ssh/b", "host"],
+            &["-o", "ProxyCommand=x ~/.ssh/b", "host"],
+        ] {
+            assert_eq!(
+                run_script_with(root.path(), &keys, args),
+                [&option[..], args].concat(),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            run_script_with(root.path(), &keys, &["-F", "own", "-i", absolute, "host"]),
+            ["-F", "own", "-i", x, "host"]
+        );
     }
 
     #[test]
@@ -503,15 +566,50 @@ mod tests {
                 KeyCopy::new(root.path(), &named(root.path(), &[name])[0], &PathStyle()).unwrap();
             let copy = key.argument.clone();
             let keys = [key];
-            let file = format!("/h/.ssh/{name}");
+            let file = keys[0].original.clone();
             assert_eq!(
                 run_script_with(root.path(), &keys, &["-i", &file, "host"])[2..],
-                ["-i", &copy, "-i", &file, "host"]
+                ["-i", &copy, "host"]
             );
             let other = run_script_with(root.path(), &keys, &["-i", "/h/.ssh/other", "host"]);
             assert_eq!(other[2..], ["-i", "/h/.ssh/other", "host"]);
         }
         assert!(!Path::new("planted").exists());
+    }
+
+    #[test]
+    fn copying_clients_use_their_own_option_shapes() {
+        let root = scratch();
+        let key =
+            KeyCopy::new(root.path(), &named(root.path(), &["id_x"])[0], &PathStyle()).unwrap();
+        for (name, args, expected) in [
+            (
+                "scp",
+                &["-DBIN", "-Bi", "~/.ssh/id_x", "local", "h:dest"][..],
+                vec!["-DBIN", "-Bi", &key.argument, "local", "h:dest"],
+            ),
+            (
+                "scp",
+                &["-p", "local", "h:dest", "-i", "~/.ssh/id_x"],
+                vec!["-p", "local", "h:dest", "-i", "~/.ssh/id_x"],
+            ),
+            (
+                "sftp",
+                &["-B", "-i", "~/.ssh/id_x", "h"],
+                vec!["-B", "-i", "~/.ssh/id_x", "h"],
+            ),
+            (
+                "sftp",
+                &["-pi", "~/.ssh/id_x", "h"],
+                vec!["-pi", &key.argument, "h"],
+            ),
+        ] {
+            assert_eq!(
+                run_script_for(name, root.path(), std::slice::from_ref(&key), args),
+                [&["-o", "OPTION=\"a b\""][..], &expected].concat(),
+                "{name} {args:?}"
+            );
+        }
     }
 
     #[test]
@@ -537,47 +635,112 @@ mod tests {
             assert!(starter.files().any(|file| file == copy));
             assert!(copy.metadata().unwrap().permissions().readonly());
         }
-        let [x, b] = [&copies[0], &copies[1]].map(|copy| copy.to_str().unwrap());
+        let [x, b] = [0, 1].map(|n| starter.keys[n].argument.as_str());
+        let b_extra = starter.keys[1].prepended.as_str();
         let (program, option) = (starter.ssh.as_str(), starter.option.as_str());
         let argv = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
-        let typed = [
-            "-i",
-            "~/.ssh/id_x",
-            "-o",
-            "IdentityFile=/h/.ssh/b.pub",
-            "host",
-        ];
-        for added in [
-            &["-o", option, "-i", x, "-i", b][..],
-            &["-o", option, "-i", b],
-            &["-i", x],
-        ] {
-            let shown = starter.typed_command(argv(&[&[program], added, &typed].concat()));
-            assert_eq!(shown, [&["ssh"], &typed[..]].concat(), "{added:?}");
-        }
-        for shown in [
-            // The call doesn't name this key, so the starter didn't add it.
-            argv(&[program, "-o", option, "-i", x, "host"]),
-            argv(&[program, "-i", x, "-i", "~/.ssh/b", "host"]),
-            argv(&["/other/ssh", "-i", x, "-i", "~/.ssh/id_x", "host"]),
-        ] {
-            assert_eq!(starter.typed_command(shown.clone()), shown);
-        }
-        // Only the starter's own additions disappear.
+        let config = "IdentityFile=/h/.ssh/b.pub";
+        let joined = format!("-vi{b}");
         assert_eq!(
-            starter.typed_command(argv(&[program, "-i", x, "-i", x, "-i", "~/.ssh/id_x"])),
-            ["ssh", "-i", x, "-i", "~/.ssh/id_x"]
-        );
-        let file = format!(
-            "IdentityFile=\"{}\"",
-            root.path().join(".ssh/id_x").display()
+            starter.typed_command(argv(&[
+                program, "-o", option, "-i", b_extra, "-i", x, &joined, "-o", config, "host"
+            ])),
+            [
+                "ssh",
+                "-i",
+                "~/.ssh/id_x",
+                "-vi~/.ssh/b",
+                "-o",
+                config,
+                "host"
+            ]
         );
         assert_eq!(
-            starter.with_key_files(argv(&[program, "-x", "-i", x, "host", "-i"])),
-            [program, "-x", "-o", &file, "host", "-i"]
+            starter.typed_command(argv(&[program, "-vi", x, "host", "-i", "~/.ssh/b"])),
+            ["ssh", "-vi", "~/.ssh/id_x", "host", "-i", "~/.ssh/b"]
+        );
+        assert_eq!(
+            starter.with_key_files(argv(&[
+                program, "-i", b_extra, "-x", "-i", x, &joined, "host", "-i", x
+            ])),
+            [
+                program,
+                "-o",
+                &starter.keys[1].real,
+                "-x",
+                "-o",
+                &starter.keys[0].real,
+                "-vo",
+                &starter.keys[1].real,
+                "host",
+                "-i",
+                x
+            ]
         );
         starter.remove();
         assert_eq!(std::fs::read_dir(&control).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn openssh_does_not_warn_about_the_replaced_missing_key() {
+        let root = scratch();
+        let root = root.path();
+        let control = root.join("control");
+        std::fs::create_dir(&control).unwrap();
+        let mut keys = named(root, &["id_x"]);
+        let (_, public) = test_key(3);
+        keys[0].public = format!(
+            "ssh-ed25519 {}\n",
+            base64::engine::general_purpose::STANDARD.encode(public)
+        );
+        let starter =
+            Starter::write(&control, root, &known_hosts(root, ""), &ssh(), &[], &keys).unwrap();
+        let missing = keys[0].file.to_str().unwrap();
+        assert!(!keys[0].file.exists());
+
+        let run = |program: &Path, args: &[&str]| {
+            let output = Command::new(program).args(args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{stderr}");
+            (String::from_utf8(output.stdout).unwrap(), stderr)
+        };
+        let args = ["-F", "/dev/null", "-G", "-i", missing, "server.test"];
+        let warning = format!("Warning: Identity file {missing} not accessible");
+        assert!(run(Path::new("/usr/bin/ssh"), &args).1.contains(&warning));
+        let (config, stderr) = run(&starter.executable(), &args);
+        assert!(!stderr.contains("Warning: Identity file"), "{stderr}");
+        let copy = &starter.keys[0].argument;
+        assert!(
+            config
+                .lines()
+                .any(|line| line == format!("identityfile {copy}")),
+            "{config}"
+        );
+
+        let probe = starter.with_key_files(
+            [
+                starter.ssh.as_str(),
+                "-F",
+                "/dev/null",
+                "-G",
+                "-i",
+                copy,
+                "server.test",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        );
+        let (config, stderr) = run(
+            Path::new("/usr/bin/ssh"),
+            &probe[1..].iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        assert!(!stderr.contains("Warning: Identity file"), "{stderr}");
+        assert!(
+            config
+                .lines()
+                .any(|line| line == format!("identityfile {missing}")),
+            "{config}"
+        );
     }
 
     #[test]

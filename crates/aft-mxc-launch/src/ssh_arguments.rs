@@ -6,13 +6,28 @@ pub(crate) enum Kind {
 }
 
 pub(crate) struct Options<'a> {
-    pub(crate) identities: Vec<&'a str>,
+    identities: Vec<Identity<'a>>,
     pub(crate) use_known_hosts: bool,
     pub(crate) jump: bool,
     pub(crate) own_ssh: bool,
 }
 
-/// Inspect SSH options only; the original arguments are always forwarded.
+struct Identity<'a> {
+    value: &'a str,
+    // The argument to replace and its option prefix, if joined. IdentityFile
+    // values keep their original argument and only get a prepended copy.
+    argument: Option<(usize, &'a str)>,
+}
+
+#[cfg_attr(windows, derive(serde::Deserialize))]
+pub(crate) struct KeyCopy {
+    pub(crate) name: String,
+    pub(crate) original: String,
+    pub(crate) copy: String,
+    pub(crate) prepended: String,
+}
+
+/// Inspect SSH options, not the remote command that follows the destination.
 pub(crate) fn options<'a>(kind: Kind, args: impl Iterator<Item = Option<&'a str>>) -> Options<'a> {
     let mut options = Options {
         identities: Vec::new(),
@@ -20,14 +35,14 @@ pub(crate) fn options<'a>(kind: Kind, args: impl Iterator<Item = Option<&'a str>
         jump: false,
         own_ssh: false,
     };
-    let with_value = match kind {
-        Kind::Ssh => "BbcDEeFIiJLlmOoPpQRSWw",
-        Kind::Scp => "cDFiJloPSX",
-        Kind::Sftp => "BbcDFiJloPRSsX",
+    let (flags_only, with_value) = match kind {
+        Kind::Ssh => ("46AaCfGgKkMNnqsTtVvXxYy", "BbcDEeFIiJLlmOoPpQRSWw"),
+        Kind::Scp => ("12346ABCTdfOpqRrstv", "DFJMPSciloX"),
+        Kind::Sftp => ("1246AafhNpqrvC", "cDilosSbBFJPRX"),
     };
-    let mut args = args;
+    let mut args = args.enumerate();
     let mut host_seen = false;
-    while let Some(Some(arg)) = args.next() {
+    'options: while let Some((at, Some(arg))) = args.next() {
         let flags = match arg.strip_prefix('-') {
             Some(flags) if !flags.is_empty() && flags != "-" => flags,
             Some(_) => break,
@@ -38,20 +53,28 @@ pub(crate) fn options<'a>(kind: Kind, args: impl Iterator<Item = Option<&'a str>
             None => break,
         };
         for (offset, flag) in flags.char_indices() {
-            if !with_value.contains(flag) {
+            if flags_only.contains(flag) {
                 continue;
             }
-            let inline = &flags[offset + flag.len_utf8()..];
-            let value = if inline.is_empty() {
-                args.next().flatten()
+            if !with_value.contains(flag) {
+                break 'options;
+            }
+            let end = offset + flag.len_utf8();
+            let inline = &flags[end..];
+            let (value, argument) = if inline.is_empty() {
+                let (at, value) = args.next().unwrap_or((at, None));
+                (value, (at, ""))
             } else {
-                Some(inline)
+                (Some(inline), (at, &arg[..1 + end]))
             };
             match (flag, value) {
                 ('F', _) => options.use_known_hosts = false,
                 ('J', _) => options.jump = true,
                 ('S', _) if kind != Kind::Ssh => options.own_ssh = true,
-                ('i', Some(value)) => options.identities.push(value),
+                ('i', Some(value)) if !host_seen => options.identities.push(Identity {
+                    value,
+                    argument: Some(argument),
+                }),
                 ('o', Some(value)) => {
                     let value = value.trim_start();
                     let split = value
@@ -62,12 +85,13 @@ pub(crate) fn options<'a>(kind: Kind, args: impl Iterator<Item = Option<&'a str>
                         options.use_known_hosts = false;
                     } else if name.eq_ignore_ascii_case("ProxyJump") {
                         options.jump = true;
-                    } else if name.eq_ignore_ascii_case("IdentityFile") {
-                        options.identities.push(
-                            value
+                    } else if !host_seen && name.eq_ignore_ascii_case("IdentityFile") {
+                        options.identities.push(Identity {
+                            value: value
                                 .trim_start_matches(|c: char| c == '=' || c.is_whitespace())
                                 .trim_matches('"'),
-                        );
+                            argument: None,
+                        });
                     }
                 }
                 _ => {}
@@ -78,12 +102,46 @@ pub(crate) fn options<'a>(kind: Kind, args: impl Iterator<Item = Option<&'a str>
     options
 }
 
-pub(crate) fn names_key(arg: &str, name: &str) -> bool {
+fn names_key(arg: &str, name: &str) -> bool {
     let Some((folder, file)) = arg.rsplit_once(['/', '\\']) else {
         return false;
     };
     let folder = folder.rsplit(['/', '\\']).next().unwrap_or(folder);
     folder == ".ssh" && file.strip_suffix(".pub").unwrap_or(file) == name
+}
+
+/// A suffix alone still gets the old prepended copy; it could refer to a key
+/// outside the real home, so the launcher must not replace it.
+pub(crate) fn key_arguments(
+    options: &Options<'_>,
+    keys: &[KeyCopy],
+) -> (Vec<OsString>, Vec<(usize, OsString)>) {
+    let mut added = Vec::new();
+    let mut replaced = Vec::new();
+    for key in keys {
+        let mut prepend = false;
+        let home = format!("~/.ssh/{}", key.name);
+        for identity in &options.identities {
+            if !names_key(identity.value, &key.name) {
+                continue;
+            }
+            let path = identity
+                .value
+                .strip_suffix(".pub")
+                .unwrap_or(identity.value);
+            if let Some((at, prefix)) = identity.argument {
+                if path == home || path.replace('\\', "/") == key.original {
+                    replaced.push((at, format!("{prefix}{}", key.copy).into()));
+                    continue;
+                }
+            }
+            prepend = true;
+        }
+        if prepend {
+            added.extend(["-i".into(), key.prepended.clone().into()]);
+        }
+    }
+    (added, replaced)
 }
 
 /// Quote UTF-16 for the Windows C runtime, without converting through Unicode
@@ -126,6 +184,7 @@ pub(crate) fn command_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     /// Decode the argument rules documented for the Windows C runtime. The
     /// executable name is separately quoted and may never itself contain `"`.
@@ -239,10 +298,10 @@ mod tests {
             let matched = opts
                 .identities
                 .iter()
-                .flat_map(|arg| {
+                .flat_map(|identity| {
                     ["work", "remote"]
                         .into_iter()
-                        .filter(move |name| names_key(arg, name))
+                        .filter(move |name| names_key(identity.value, name))
                 })
                 .collect::<Vec<_>>();
             assert_eq!(
@@ -253,4 +312,118 @@ mod tests {
         }
         assert!(!names_key("elsewhere/not.ssh/work", "work"));
     }
+
+    #[test]
+    fn ssh_starter_round_trips_only_in_place_identity_replacements() {
+        let keys = ["work", "other"].map(|name| KeyCopy {
+            name: name.into(),
+            original: format!("C:/home dir/.ssh/{name}"),
+            copy: format!("C:/control dir/keys/{name}.pub"),
+            prepended: format!("C:/control dir/keys/./{name}.pub"),
+        });
+        let [work, other] = &keys;
+        let joined = format!("-vi{}", work.copy);
+        let absolute = r"C:\home dir\.ssh\work";
+        let remote = ["", "literal 'and\" quotes\nnext", "-i", absolute, ""];
+        for (kind, input, expected) in [
+            (
+                Kind::Ssh,
+                [
+                    &[
+                        "-i",
+                        "~/.ssh/other",
+                        "-vi~/.ssh/work.pub",
+                        "-4vi",
+                        absolute,
+                        "host",
+                    ][..],
+                    &remote,
+                ]
+                .concat(),
+                [
+                    &["-i", &other.copy, &joined, "-4vi", &work.copy, "host"][..],
+                    &remote,
+                ]
+                .concat(),
+            ),
+            (
+                Kind::Ssh,
+                vec![
+                    "-i",
+                    r"D:\other\.ssh\work",
+                    "-oIdentityFile=~/.ssh/other",
+                    "host",
+                ],
+                vec![
+                    "-i",
+                    &work.prepended,
+                    "-i",
+                    &other.prepended,
+                    "-i",
+                    r"D:\other\.ssh\work",
+                    "-oIdentityFile=~/.ssh/other",
+                    "host",
+                ],
+            ),
+            (
+                Kind::Ssh,
+                vec!["-E", "-i", absolute, "host", "-i", absolute],
+                vec!["-E", "-i", absolute, "host", "-i", absolute],
+            ),
+            (
+                Kind::Ssh,
+                vec![
+                    "-vE-i~/.ssh/work",
+                    "-i",
+                    "~/.ssh/unknown",
+                    "--",
+                    "host",
+                    "-i",
+                    absolute,
+                ],
+                vec![
+                    "-vE-i~/.ssh/work",
+                    "-i",
+                    "~/.ssh/unknown",
+                    "--",
+                    "host",
+                    "-i",
+                    absolute,
+                ],
+            ),
+            (
+                Kind::Scp,
+                vec!["-Bi", absolute, "local", "h:dest", "-i", absolute],
+                vec!["-Bi", &work.copy, "local", "h:dest", "-i", absolute],
+            ),
+            (
+                Kind::Sftp,
+                vec!["-B", "-i", absolute, "host"],
+                vec!["-B", "-i", absolute, "host"],
+            ),
+            (
+                Kind::Sftp,
+                vec!["-pi", absolute, "host"],
+                vec!["-pi", &work.copy, "host"],
+            ),
+        ] {
+            let mut args = input.iter().map(OsString::from).collect::<Vec<_>>();
+            let (added, replacements) =
+                key_arguments(&options(kind, args.iter().map(|arg| arg.to_str())), &keys);
+            for (at, replacement) in replacements {
+                args[at] = replacement;
+            }
+            let forwarded = added.iter().chain(&args).map(OsString::as_os_str);
+            let units = |arg: &OsStr| arg.to_str().unwrap().encode_utf16().collect::<Vec<_>>();
+            assert_eq!(
+                crt_arguments(&command_line(forwarded.map(units))),
+                expected
+                    .iter()
+                    .map(|arg| units(OsStr::new(arg)))
+                    .collect::<Vec<_>>(),
+                "{input:?}"
+            );
+        }
+    }
 }
+use std::ffi::OsString;
