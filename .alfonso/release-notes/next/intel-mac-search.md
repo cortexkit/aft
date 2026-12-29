@@ -1,0 +1,1 @@
+- Intel Macs: search no longer suggests installing the Local AI Engine, which has no version for them.
