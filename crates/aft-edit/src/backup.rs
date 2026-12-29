@@ -4005,19 +4005,19 @@ impl BackupStore {
         }
     }
 
-    /// Why this whole tree qualifies for the unbacked delete path even with
-    /// history enabled: a zero size limit or a system temporary directory.
-    /// Turning history off alone does not exempt a tree from normal preflight.
+    /// Why no entry under `root` would be backed up, when that holds for the
+    /// whole tree: backups are disabled, or `root` lies under a system temp
+    /// directory (every entry of a tree walked without following links is
+    /// physically under its root, so it is under the same temp root).
+    /// `None` means entries under `root` are backed up normally.
     pub fn whole_tree_skip_reason(&self, root: &Path) -> Option<BackupSkippedReason> {
         match self.history_admission().require_generation() {
-            Ok(_) | Err(AftError::BackupsDisabled) => {}
-            Err(_) => {
-                // Keep the normal delete path if the history state couldn't be read.
-                return None;
+            Err(AftError::BackupsDisabled) => return Some(BackupSkippedReason::Disabled),
+            Err(_) => return None,
+            Ok(_) if self.policy.max_file_size == Some(0) => {
+                return Some(BackupSkippedReason::Disabled)
             }
-        }
-        if self.policy.max_file_size == Some(0) {
-            return Some(BackupSkippedReason::Disabled);
+            Ok(_) => {}
         }
         if self.temp_path_policy_applies() && crate::system_temp::is_system_temp_path(root) {
             return Some(BackupSkippedReason::TempPath);

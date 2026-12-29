@@ -577,43 +577,6 @@ mod tests {
     }
 
     #[test]
-    fn backup_refusal_names_each_callers_own_patch_tool() {
-        // One root, two callers interleaved: an OpenCode 2 session that sends
-        // its tool names on each request and a caller that sends none. Each
-        // reply names the caller's own patch tool, whatever the other did last.
-        let (_temp, _root, _path, ctx, tag) = registered_fixture("alpha\nbeta\n");
-        ctx.backup().lock().set_policy(crate::backup::BackupPolicy {
-            enabled: false,
-            ..Default::default()
-        });
-        let patch = format!("*** Begin Patch\n[sample.txt#{tag}]\nPUT 1:\n+omega\n*** End Patch");
-        let v2 = json!({ "patch": patch, "host_tool_names": { "bash": "shell", "apply_patch": "patch" } });
-        let default = json!({ "patch": patch });
-        for (params, expected) in [
-            (
-                &v2,
-                "enable backups or use patch for this destructive change",
-            ),
-            (
-                &default,
-                "enable backups or use apply_patch for this destructive change",
-            ),
-            (
-                &v2,
-                "enable backups or use patch for this destructive change",
-            ),
-            (
-                &default,
-                "enable backups or use apply_patch for this destructive change",
-            ),
-        ] {
-            let response = handle_edit(&request("hashline_edit", params.clone()), &ctx);
-            assert!(!response.success, "{}", response.data);
-            assert_eq!(response.data["steering"], expected, "{}", response.data);
-        }
-    }
-
-    #[test]
     fn host_tool_names_envelope_field_is_not_a_patch_argument() {
         let (_temp, _root, path, ctx, tag) = registered_fixture("alpha\nbeta\n");
         let patch = format!("*** Begin Patch\n[sample.txt#{tag}]\nPUT 1:\n+omega\n*** End Patch");

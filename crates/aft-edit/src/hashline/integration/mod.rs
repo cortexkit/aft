@@ -920,7 +920,6 @@ MV 'dest/new name.rs'";
             "hashline_boundary_ineligible",
             "hashline_untaggable_path",
             "hashline_register_overflow",
-            "hashline_backup_unavailable",
             "hashline_parse_error",
         ] {
             assert!(codes.contains(code), "missing {code}");
