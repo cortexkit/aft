@@ -1,5 +1,5 @@
 //! All saved grant stores share one id namespace on the Permissions page.
-use super::{program_grants, remote_grant_rows};
+use super::{door_grants, program_grants, remote_grant_rows};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 pub(super) fn writable(conn: &Connection) -> rusqlite::Result<bool> {
@@ -49,7 +49,11 @@ fn fresh(conn: &Connection, draw: impl Fn() -> String) -> rusqlite::Result<Strin
             [&id],
             |row| row.get(0),
         )?;
-        if !local && !program_grants::exists(conn, &id)? && !remote_grant_rows::exists(conn, &id)? {
+        if !local
+            && !program_grants::exists(conn, &id)?
+            && !door_grants::exists(conn, &id)?
+            && !remote_grant_rows::exists(conn, &id)?
+        {
             return Ok(id);
         }
     }

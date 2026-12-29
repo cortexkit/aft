@@ -35,6 +35,7 @@ pub mod compression_events;
 pub mod contention_probe;
 pub mod deferred_checkpoint;
 pub mod display_records;
+pub mod door_grants;
 pub mod gh_speech;
 pub mod github_read_cache;
 mod grant_ids;
@@ -766,6 +767,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
         gh_speech::install(&conn)?;
         sandbox_escape_records::install(&conn)?;
         program_grants::install(&conn)?;
+        door_grants::install(&conn)?;
         crate::local_secret::install(&conn)?;
         codemode_owners::install(&conn)?;
         access_scope_ends::install(&conn)?;
@@ -807,6 +809,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
             gh_speech::install(&conn)?;
             sandbox_escape_records::install(&conn)?;
             program_grants::install(&conn)?;
+            door_grants::install(&conn)?;
             crate::local_secret::install(&conn)?;
             codemode_owners::install(&conn)?;
             access_scope_ends::install(&conn)?;

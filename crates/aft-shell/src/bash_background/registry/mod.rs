@@ -14,6 +14,10 @@ mod launch;
 mod pipe_tail;
 #[cfg(unix)]
 mod program_starts;
+#[cfg(unix)]
+mod saved_door_grants;
+#[cfg(unix)]
+pub use saved_door_grants::{SavedDoorGrants, SavedDoorStart};
 mod recovery;
 mod replay_memo;
 mod scope_control;
