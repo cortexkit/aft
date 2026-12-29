@@ -149,7 +149,7 @@ const MSYS_CRASH: &str = concat!(
 );
 
 #[test]
-fn windows_msys_refusal_requires_a_failed_command_in_the_windows_sandbox() {
+fn windows_msys_refusal_requires_a_crash_in_the_windows_sandbox() {
     let registry = BgTaskRegistry::default();
     let dir = tempfile::tempdir().unwrap();
     let task = lifecycle_running_fixture(&registry, &dir);
@@ -172,7 +172,10 @@ fn windows_msys_refusal_requires_a_failed_command_in_the_windows_sandbox() {
         cfg!(windows)
     );
     assert!(!found(&metadata, Some(1), false));
-    assert!(!found(&metadata, Some(0), true));
+    assert!(
+        found(&metadata, Some(0), true),
+        "the last part of a chain can end well"
+    );
     assert!(!found(&metadata, None, true));
     metadata.app_launch_denied = false;
     assert!(!found(&metadata, Some(1), true));

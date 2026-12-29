@@ -159,7 +159,8 @@ impl Found {
         if exit_code.is_none()
             || metadata.remote.is_some()
             || !(paths
-                || failed && (app_launch || login || saved_key_write || macos_exec || windows_msys))
+                || windows_msys
+                || failed && (app_launch || login || saved_key_write || macos_exec))
         {
             return Self::default();
         }
@@ -179,7 +180,9 @@ impl Found {
             .closed_logins
             .as_ref()
             .is_some_and(|closed| closed.can_ask);
-        if failed && windows_msys {
+        // The exact crash line is proof enough. A chain such as
+        // `git commit; git log` ends well although the commit crashed.
+        if windows_msys {
             if let Some(refusal) = WindowsMsysRefusal::find(buffer, can_ask, SEARCHED_BYTES) {
                 // Git can report another error after its shell crashes. Explain
                 // the observed crash rather than infer a second cause.
@@ -188,6 +191,9 @@ impl Found {
                     ..Self::default()
                 };
             }
+        }
+        if !failed && !paths {
+            return Self::default();
         }
         let output = buffer
             .read_combined_head_tail(SEARCHED_BYTES, SEARCHED_BYTES / 2, SEARCHED_BYTES / 2)
