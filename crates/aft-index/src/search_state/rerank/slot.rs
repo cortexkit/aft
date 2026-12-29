@@ -10,11 +10,14 @@
 //! is installed (a build is running, failed, or reranking is off) it is not
 //! reranked, and nothing is committed for its list.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{RerankSettings, SelectedBackend, FIXTURE_PACK_ENV, RECORD_PACK_ENV};
 use crate::config::{Config, RerankBackendKind, SearchConfig, SemanticBackendConfig};
+use crate::ort_install::managed::{late_onnx_runtime_for_backend, WAITING_FOR_RUNTIME};
+use crate::semantic_index::LateOnnxRuntime;
 
 /// Quick attempts for one set of inputs before switching to search-driven probes.
 #[doc(hidden)]
@@ -41,7 +44,11 @@ pub struct BuildInputs {
     pub cache_unavailable: bool,
     pub(crate) cache_lease: Option<Arc<aft_db::root_cache::CacheLease>>,
     pub(crate) cache_epoch: u64,
+    pub(crate) ort_install_storage: Option<OrtInstallStorage>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OrtInstallStorage(Option<PathBuf>);
 
 impl BuildInputs {
     #[doc(hidden)]
@@ -65,6 +72,10 @@ impl BuildInputs {
             cache_unavailable: aft_db::root_cache::cache_unavailable(config).is_some(),
             cache_lease,
             cache_epoch: config.cache_epoch,
+            ort_install_storage: (under_subc
+                && config.indexes.semantic
+                && backend == Some(RerankBackendKind::Onnx))
+            .then(|| OrtInstallStorage(config.storage_dir.clone())),
         }
     }
 
@@ -86,12 +97,14 @@ type Builder =
 enum BuildFailure {
     Absent(String),
     Fault(String),
+    RuntimePending,
 }
 
 impl BuildFailure {
     fn reason(self) -> String {
         match self {
             Self::Absent(reason) | Self::Fault(reason) => reason,
+            Self::RuntimePending => WAITING_FOR_RUNTIME.to_owned(),
         }
     }
 }
@@ -282,6 +295,11 @@ fn build_with_retries(
                 current.installed = Installed::Ready(backend);
                 return;
             }
+            Err(BuildFailure::RuntimePending) => {
+                current.installed = Installed::NotReady(WAITING_FOR_RUNTIME.to_owned());
+                current.retry_at = Some(Instant::now() + BUILD_BACKOFF);
+                return;
+            }
             Err(BuildFailure::Absent(reason)) => {
                 if !current.absence_reported {
                     crate::slog_info!("rerank backend unavailable: {reason}");
@@ -313,6 +331,42 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod ort_install_tests {
+    use super::*;
+    use crate::config::{RerankConfig, SemanticBackend};
+
+    #[test]
+    fn onnx_reranking_can_provision_the_runtime_with_synapse_embeddings() {
+        let storage = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage_dir = Some(storage.path().to_owned());
+        config.indexes.semantic = true;
+        config.semantic.backend = SemanticBackend::Synapse;
+        assert!(BuildInputs::from_config(&config, true)
+            .ort_install_storage
+            .is_none());
+        config.search.rerank = Some(RerankConfig {
+            backend: Some(RerankBackendKind::Onnx),
+            ..Default::default()
+        });
+        assert_eq!(
+            BuildInputs::from_config(&config, true)
+                .ort_install_storage
+                .as_ref()
+                .and_then(|storage| storage.0.as_deref()),
+            Some(storage.path())
+        );
+        assert!(BuildInputs::from_config(&config, false)
+            .ort_install_storage
+            .is_none());
+        config.indexes.semantic = false;
+        assert!(BuildInputs::from_config(&config, true)
+            .ort_install_storage
+            .is_none());
+    }
 }
 
 /// The production constructor. Runs on the slot's build thread.
@@ -349,7 +403,24 @@ fn build(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, BuildFailure> 
             .map_err(BuildFailure::Fault)?;
             // Download and load now, so the backend is installed only once it
             // can score.
-            backend.ensure_loaded().map_err(BuildFailure::Fault)?;
+            if let Err(error) = backend.ensure_loaded() {
+                let Some(storage) = inputs
+                    .ort_install_storage
+                    .as_ref()
+                    .filter(|_| super::onnx::missing_runtime(&error))
+                else {
+                    return Err(BuildFailure::Fault(error));
+                };
+                let storage = aft_base::storage_path::storage_dir(storage.0.as_deref());
+                match late_onnx_runtime_for_backend(&storage, true) {
+                    LateOnnxRuntime::Absent => return Err(BuildFailure::Fault(error)),
+                    LateOnnxRuntime::Downloading => return Err(BuildFailure::RuntimePending),
+                    LateOnnxRuntime::Published(_) => {
+                        backend.retry_missing_runtime();
+                        backend.ensure_loaded().map_err(BuildFailure::Fault)?;
+                    }
+                }
+            }
             let backend: Arc<dyn super::RerankBackend> = backend;
             let backend = match crate::environment::non_empty_os_var(RECORD_PACK_ENV) {
                 Some(path) => super::fixture::recording(backend, path.into()),
