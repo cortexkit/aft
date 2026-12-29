@@ -23,6 +23,8 @@ pub(super) struct TrackedBindings {
     /// The followed name while it is a local of an inner function, and the id
     /// of that function. Outside it the name means something else.
     ends_with: Option<(usize, String)>,
+    /// The followed name if it is a callback's own parameter.
+    callback_parameter: Option<String>,
 }
 
 /// A local whose value the walk follows from where the function gives it one.
@@ -142,6 +144,21 @@ impl TrackedBindings {
     pub(super) fn shadow(&mut self, name: &str) {
         self.declare(name);
         self.kill(name);
+    }
+
+    /// The followed name is a callback's parameter, so entering that callback
+    /// must not end it.
+    pub(super) fn follow_callback_parameter(&mut self, name: &str) {
+        self.callback_parameter = Some(name.to_string());
+    }
+
+    /// Notes the parameters of a function inside the searched one.
+    pub(super) fn shadow_parameters(&mut self, names: &[String]) {
+        for name in names {
+            if self.callback_parameter.as_ref() != Some(name) {
+                self.shadow(name);
+            }
+        }
     }
 
     /// Applies the assignment or declaration `node` once its right side has
@@ -361,6 +378,44 @@ fn first_definition<'tree>(
         return ControlFlow::Break(definition);
     }
     ControlFlow::Continue(())
+}
+
+/// Whether `name` exists in the function at `node` only as the parameter of a
+/// callback inside it. As with a callback's locals, the function around it is
+/// the one to ask about.
+pub(super) fn is_callback_parameter(node: Node<'_>, source: &str, name: &str) -> bool {
+    let mut inner = Vec::new();
+    let function = if is_function(node) {
+        node
+    } else {
+        inner_functions(node, &mut inner);
+        inner.first().copied().unwrap_or(node)
+    };
+    !has_parameter(function, source, name)
+        && first_binding_is_a_parameter(function, source, name)
+            .break_value()
+            .unwrap_or(false)
+}
+
+fn first_binding_is_a_parameter(function: Node<'_>, source: &str, name: &str) -> ControlFlow<bool> {
+    if first_use(function, source, name, false).is_break() {
+        return ControlFlow::Break(false);
+    }
+    let mut inner = Vec::new();
+    inner_functions(function, &mut inner);
+    for function in inner {
+        if has_parameter(function, source, name) {
+            return ControlFlow::Break(true);
+        }
+        first_binding_is_a_parameter(function, source, name)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn has_parameter(function: Node<'_>, source: &str, name: &str) -> bool {
+    parameter_names(function, source)
+        .iter()
+        .any(|parameter| parameter == name)
 }
 
 /// Adds the functions below `node` to `found`, without those inside them.

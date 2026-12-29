@@ -46,6 +46,32 @@ fn trace_data_does_not_follow_outer_values_through_shadowing_parameters() {
 }
 
 #[test]
+fn trace_data_does_not_enter_a_shadowing_callback_of_an_arrow_function() {
+    let ts = "function inner_sink(shadow: number) {}\nfunction outer_sink(original: number) {}\nconst entry = (x: number) => { [0].forEach((x) => { inner_sink(x); }); outer_sink(x); };";
+    assert_eq!(sink_hops("lib.ts", ts), ["original"]);
+}
+
+#[test]
+fn trace_data_follows_a_parameter_that_only_a_callback_has() {
+    for (file, source) in [
+        ("lib.ts", "function sink(input: number) {}\nfunction entry(app: any) { app.get(\"/\", (x) => { sink(x); }); }"),
+        ("lib.ts", "function sink(input: number) {}\nconst entry = (app: any) => { app.get(\"/\", (x) => { sink(x); }); };"),
+        ("lib.ts", "function sink(input: number) {}\nfunction entry() { run(() => run((x) => sink(x))); }"),
+        ("src/lib.rs", "fn sink(input: i32) {}\nfn entry() { run(|x| { sink(x); }); }"),
+        ("lib.go", "package p\nfunc sink(input int) {}\nfunc entry() { run(func(x int) { sink(x) }) }\n"),
+        ("lib.py", "def sink(input): pass\ndef entry():\n    def inner(x):\n        sink(x)\n    run(inner)\n"),
+    ] {
+        assert_eq!(sink_hops(file, source), ["input~"], "{source}");
+    }
+}
+
+#[test]
+fn trace_data_keeps_an_outer_name_apart_from_a_later_callback_parameter() {
+    let ts = "let x = 1;\nfunction captured_sink(captured: number) {}\nfunction other_sink(other: number) {}\nfunction entry() { run(() => captured_sink(x)); run((x) => other_sink(x)); }";
+    assert_eq!(sink_hops("lib.ts", ts), ["captured~"]);
+}
+
+#[test]
 fn trace_data_follows_captures_in_callback_defaults_and_bodies() {
     let ts = "function default_sink(defaulted: number) {}\nfunction body_sink(captured: number) {}\nfunction entry(x: number) { [0].forEach((item = default_sink(x), copy = x) => body_sink(x)); }";
     assert_eq!(sink_hops("lib.ts", ts), ["defaulted", "captured"]);
