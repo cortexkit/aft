@@ -111,7 +111,12 @@ fn recover_bounded(
                     break;
                 }
                 if counts[id] == 1 && can_remove(id) {
-                    session.ensure_current_identity()?;
+                    if !session.same_identity(&PinnedDir::open(session_path)?)? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "pinned directory path identity changed",
+                        ));
+                    }
                     delete_pinned_task_tombstone(&session, name, &task, id)?;
                     removed += 1;
                 }

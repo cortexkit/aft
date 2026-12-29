@@ -2775,7 +2775,7 @@ pub mod tests {
             let task = format!("live-{i}");
             insert_eligible_retention_task(&conn, &task);
             conn.execute(
-                "UPDATE bash_tasks SET status = 'running' WHERE task_id = ?1",
+                "UPDATE bash_tasks SET status = 'running', session_id = 'session-1' WHERE task_id = ?1",
                 [&task],
             )
             .unwrap();
