@@ -302,14 +302,15 @@ fn local_proxy_client_fixture() {
 #[cfg(windows)]
 fn close_this_process_to_its_own_user() {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, LocalFree},
+        Foundation::{CloseHandle, LocalFree, LUID},
         Security::{
             AdjustTokenPrivileges,
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
             },
-            SetKernelObjectSecurity, DACL_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_ADJUST_PRIVILEGES,
+            LookupPrivilegeValueW, SetKernelObjectSecurity, DACL_SECURITY_INFORMATION,
+            LUID_AND_ATTRIBUTES, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_ADJUST_PRIVILEGES,
+            TOKEN_PRIVILEGES,
         },
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
@@ -342,11 +343,26 @@ fn close_this_process_to_its_own_user() {
             OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token),
             0
         );
+        // Only this one: without the right to pass through folders, which every
+        // Windows program has, the test couldn't even open its own image.
+        let debug: Vec<u16> = "SeDebugPrivilege\0".encode_utf16().collect();
+        let mut luid = LUID::default();
+        assert_ne!(
+            LookupPrivilegeValueW(std::ptr::null(), debug.as_ptr(), &mut luid),
+            0
+        );
+        let off = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: 0,
+            }],
+        };
         assert_ne!(
             AdjustTokenPrivileges(
                 token,
-                1,
-                std::ptr::null(),
+                0,
+                &off,
                 0,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
