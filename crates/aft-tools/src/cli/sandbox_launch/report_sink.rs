@@ -128,8 +128,6 @@ mod tests {
         let sink = ReportSink::open(Some(&path));
         assert!(!path.exists());
         let from = sink.descriptor().unwrap();
-        let to = inner_number(&sink).unwrap();
-        assert!(from >= LOWEST_DESCRIPTOR && to > from);
         let write = |fd: RawFd| {
             std::process::Command::new("/bin/bash")
                 .args(["-c", &format!("printf inner >&{fd}")])
@@ -138,8 +136,16 @@ mod tests {
                 .unwrap()
                 .success()
         };
-        assert!(!write(to), "nothing was passed yet");
-        assert!(pass_to_inner(from, to));
+        // Other tests of this process open and close files at the same time, so
+        // one of them can take the free number first. Then ask for the next.
+        let to = (0..100)
+            .find_map(|_| {
+                let to = inner_number(&sink).unwrap();
+                assert!(from >= LOWEST_DESCRIPTOR && to >= LOWEST_DESCRIPTOR && to != from);
+                assert!(!write(to), "nothing was passed yet");
+                pass_to_inner(from, to).then_some(to)
+            })
+            .expect("a free number was never left alone");
         assert!(!pass_to_inner(from, to), "the number is taken now");
         assert!(!write(from), "the launcher's own descriptor must close");
         assert!(write(to));
