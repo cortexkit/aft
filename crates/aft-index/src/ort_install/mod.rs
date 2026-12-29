@@ -12,7 +12,6 @@ use reqwest::Url;
 
 use crate::data_layer::checkout::disk_retry::SharedCacheDiskRetry;
 use crate::ort_pin::PINNED_ORT_LIBRARIES;
-use crate::{slog_info, slog_warn};
 
 mod http;
 mod lock;
@@ -204,10 +203,10 @@ async fn run(storage: &Path, pin: Pin) {
         };
         match result {
             Ok(Some(bytes)) => {
-                slog_info!(
-                    "ONNX Runtime installed (version={}, downloaded_bytes={})",
-                    pin.version,
-                    bytes
+                tracing::info!(
+                    version = pin.version,
+                    downloaded_bytes = bytes,
+                    "ONNX Runtime installed"
                 );
                 return;
             }
@@ -240,11 +239,7 @@ async fn run(storage: &Path, pin: Pin) {
 }
 
 fn log_failure(error: &io::Error, attempt: u32) {
-    slog_warn!(
-        "ONNX Runtime install failed (attempt={}, error={})",
-        attempt,
-        error
-    );
+    tracing::warn!(attempt, error = %error, "ONNX Runtime install failed");
 }
 
 fn check_cancel(cancelled: impl FnOnce() -> bool) -> io::Result<()> {
