@@ -3344,7 +3344,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         for name, job in held_jobs.items():
             with self.subTest(job=name):
                 steps = job["steps"]
-                self.assertEqual(len(steps), 5)
+                self.assertEqual(len(steps), 6)
                 self.assertEqual(steps[0], {"uses": "actions/checkout@v5", "id": "checkout"})
                 self.assertEqual(steps[1], {
                     "uses": "./.github/actions/native-ci-state",
@@ -3361,8 +3361,13 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                 self.assertNotIn("if", acquire)
                 self.assertEqual(release["if"], "always() && steps.python-preflight.outcome == 'success'")
                 work_budget = work_budgets[name]
-                self.assertGreaterEqual(int(job["timeout-minutes"]), work_budget + wait_minutes)
-                self.assertLessEqual(renewal_minutes + work_budget + cleanup_margin_minutes, lease_minutes)
+                # The disk is freed while the machine is still held.
+                free = steps[4]
+                self.assertEqual(free["if"], "always()")
+                free_budget = int(free["timeout-minutes"])
+                self.assertGreaterEqual(int(job["timeout-minutes"]), work_budget + free_budget + wait_minutes)
+                self.assertLessEqual(
+                    renewal_minutes + work_budget + free_budget + cleanup_margin_minutes, lease_minutes)
                 # An early grant can leave nearly the whole job timeout.
                 # All release work must be inside a separately timed step.
                 arch = name.removeprefix("build-darwin-")
