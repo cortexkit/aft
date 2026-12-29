@@ -457,8 +457,8 @@ pub struct PersistedTask {
     #[cfg(unix)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_door_results: Option<Vec<crate::local_secret::program_door::results::StartResult>>,
-    /// The AFT process that receives supervisor outcomes. Unlike `launch_owner`,
-    /// this stays in the record after the shell exits.
+    /// The AFT process that receives supervisor outcomes. The shell's launch
+    /// owner clears when the shell starts, but AFT still owns these receipts.
     #[cfg(unix)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_door_result_owner: Option<ProcessIdentity>,

@@ -123,6 +123,13 @@ fn control(paths: &TaskPaths) -> io::Result<std::sync::Arc<PinnedDir>> {
     Ok(task.dirs.control)
 }
 
+fn result_owner() -> Option<&'static ProcessIdentity> {
+    static OWNER: OnceLock<Option<ProcessIdentity>> = OnceLock::new();
+    OWNER
+        .get_or_init(|| ProcessIdentity::of(std::process::id()))
+        .as_ref()
+}
+
 fn saved_door_results(
     metadata: &PersistedTask,
     paths: &TaskPaths,
@@ -135,10 +142,8 @@ fn saved_door_results(
     let owned_here = metadata
         .program_door_result_owner
         .as_ref()
-        .is_some_and(|owner| {
-            owner.pid == std::process::id()
-                && ProcessIdentity::of(owner.pid).is_some_and(|current| current.same_process(owner))
-        });
+        .zip(result_owner())
+        .is_some_and(|(saved, current)| current.same_process(saved));
     let live = live_starts()
         .get(&paths.control_dir)
         .cloned()
@@ -312,6 +317,7 @@ impl BgTaskRegistry {
         omitted: &OmittedNames,
         audit: StartAudit,
     ) -> io::Result<()> {
+        let owner = result_owner().ok_or(io::ErrorKind::NotFound)?;
         let control = control(&task.paths)?;
         let mut random = [0; 8];
         getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
@@ -410,7 +416,7 @@ impl BgTaskRegistry {
                 let mut file = control.open_new_file(&name)?;
                 let write = (|| {
                     file.write_all(&serde_json::to_vec(&record)?)?;
-                    state.metadata.program_door_result_owner = state.metadata.launch_owner.clone();
+                    state.metadata.program_door_result_owner = Some(owner.clone());
                     state
                         .metadata
                         .program_door_results
@@ -448,8 +454,8 @@ impl BgTaskRegistry {
         let task = task.clone();
         staged.reap(move |status| {
             let outcome = receipt.outcome().unwrap_or(StartOutcome::OutcomeUnknown);
-            audit.settle(&program, outcome);
             registry.save_door_result(&task, &number, outcome);
+            audit.settle(&program, outcome);
             if status.is_some() {
                 forget(control.path(), &number);
                 let _ = control.remove_file(&name);
