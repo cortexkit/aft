@@ -50,7 +50,9 @@ pub(super) fn needs_guard(source: &str) -> bool {
     if !source.contains("rm") || !source.contains(['$', '`']) || !source.contains('/') {
         return false;
     }
-    let Some(tree) = scan::parse_tree(source) else {
+    // Quotes inside backticks can make a permission scan uncertain. The
+    // runtime guard can still inspect the operands the shell actually passes.
+    let Some(tree) = scan::parse_tree_best_effort(source) else {
         return false;
     };
 

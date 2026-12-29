@@ -146,6 +146,7 @@ fn empty_rm_refuses_the_whole_invocation_in_real_shells() {
         ("D=/; ( rm ${D}/etc )", "//etc", Some(top)),
         ("D=; f() { rm \"${D}/./etc//\"; }; f", "/./etc//", Some(top)),
         ("true && rm $(printf '')/var", "/var", Some(top)),
+        ("rm `printf ''`/var", "/var", Some(top)),
         ("D=; printf unused | rm $D/Users/", "/Users/", Some(top)),
         ("D=; rm $D/tmp/../etc", "/tmp/../etc", Some(top)),
         ("D=$HOME; rm -rf \"$D\"/", &home, Some(home_or_above)),
