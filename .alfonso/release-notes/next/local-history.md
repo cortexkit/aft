@@ -1,0 +1,1 @@
+Local history is on by default. Turn it off in your user settings to stop AFT from saving new undo steps and checkpoints on this computer. Existing copies stay until normal expiry or cleanup. Turning it back on starts a fresh undo sequence, and you can still restore unexpired checkpoints by name.

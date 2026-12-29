@@ -162,6 +162,18 @@ pub fn recent_top_writers() -> Vec<WriterRow> {
         .clone()
 }
 
+/// Attribute a logical file write only when the writer succeeds.
+pub fn credit_file_write(
+    domain: Domain,
+    path: &std::path::Path,
+    len: usize,
+    write: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    write()?;
+    credit(domain, path.display().to_string(), len as u64, 0);
+    Ok(())
+}
+
 /// Fold pending counters and a same-boundary process sample into minute rows.
 pub fn fold_minute(
     conn: &mut crate::db::TrackedConnection,
