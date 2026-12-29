@@ -536,6 +536,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "subc-client-rs",
  "subc-protocol",
  "subc-transport",
@@ -545,6 +546,7 @@ dependencies = [
  "tokio-util",
  "tower-layer",
  "tower-service",
+ "tracing",
  "url",
  "windows-sys 0.61.2",
  "x25519-dalek",
@@ -2272,9 +2274,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-restore"
-version = "0.1.7"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ded77572b52a30c08ca6cc23722611db64ca34de266b560fda72ca33b80bf589"
+checksum = "51c11ec5146a9e1b9b88f63f3363f5794c8b3b2a3d6ee41c830fa76877c9c206"
 dependencies = [
  "cortexkit-causes",
  "serde",
@@ -2473,9 +2475,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-windows-program-info"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d351be12b12a42d7e71d01f909ba0e2344b4e50d3dfe260d282610664fbab7b"
+checksum = "3bec8a3528ce09d58f93c6de26eaf13ffe54beed88e5b8604e3eadb2eddbdfbd"
 
 [[package]]
 name = "cortexkit-worktree-include"

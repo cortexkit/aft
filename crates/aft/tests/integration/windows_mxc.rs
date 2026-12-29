@@ -70,6 +70,10 @@ impl Fixture {
             env.extend([
                 ("HOME", home.as_os_str()),
                 ("USERPROFILE", home.as_os_str()),
+                // Git Bash asks this older pair first. A person's variables all
+                // name one folder; here the pair would name the runner's own.
+                ("HOMEDRIVE", OsStr::new("")),
+                ("HOMEPATH", OsStr::new("")),
             ]);
         }
         if deny_egress {
@@ -811,6 +815,15 @@ fn windows_mxc_git_works_with_a_gitconfig_and_per_worktree_settings() {
     std::fs::write(project.join("basket.txt"), "Korb").unwrap();
     let mut aft = fixture.daemon(false, 0);
     expect(&mut aft, COMMIT, "GIT_WORKED", 0);
+    expect(
+        &mut aft,
+        r"for ($i = 0; $i -lt [int]$env:GIT_CONFIG_COUNT; $i++) {
+            if ([Environment]::GetEnvironmentVariable('GIT_CONFIG_KEY_' + $i) -eq 'safe.directory' -and
+                [Environment]::GetEnvironmentVariable('GIT_CONFIG_VALUE_' + $i).Contains('*')) { exit 1 }
+        }; 'NO_WILDCARD'",
+        "NO_WILDCARD",
+        0,
+    );
     assert_eq!(
         person_git(&fixture, &project, &["log", "-1", "--format=%an %s"]).trim(),
         "Jörg Müller inner"

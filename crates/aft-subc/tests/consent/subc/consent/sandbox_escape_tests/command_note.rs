@@ -1,11 +1,12 @@
 use super::*;
 
+fn vector(path: &str) -> String {
+    let vectors = aft_base::test_support::manifest_dir().join("../../test-vectors");
+    std::fs::read_to_string(vectors.join(path)).unwrap()
+}
+
 fn sample() -> Value {
-    serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../test-vectors/aft-sandbox-escape-v1/command-note.json"
-    )))
-    .unwrap()
+    serde_json::from_str(&vector("aft-sandbox-escape-v1/command-note.json")).unwrap()
 }
 
 #[test]
@@ -20,10 +21,7 @@ fn sandbox_escape_command_note_vector_roundtrips() {
         "el_1"
     );
     let note = &file["params"]["sandbox_escape"]["command_note"];
-    let english = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../test-vectors/aft-card-words-v1/en.ftl"
-    ));
+    let english = vector("aft-card-words-v1/en.ftl");
     let phrase = format!(
         "{} = {}",
         note["words"]["code"].as_str().unwrap(),

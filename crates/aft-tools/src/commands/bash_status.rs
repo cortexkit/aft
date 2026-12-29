@@ -529,6 +529,8 @@ fn handle_projected(
                 response
             };
             response.notices.settings_protection = snapshot.settings_protection_notice;
+            response.notices.masked_shell_command =
+                snapshot.display_command.map(String::into_boxed_str);
             if inputs_captured == Some(false) && in_flight {
                 let mut response =
                     super::bash_orchestrate::with_input_advice(&response, inputs_copied);
@@ -620,6 +622,7 @@ pub(crate) fn append_ending_notices(
         snapshot.missed_login.as_ref(),
         snapshot.saved_key_write_refused,
         snapshot.macos_exec_refusal,
+        snapshot.windows_msys_refusal,
         trailer.as_deref(),
     );
 }
@@ -1038,6 +1041,39 @@ mod tests {
                 .unwrap();
             assert_eq!(bytes, b"first line\n");
             assert_eq!(response.data["output_next_offset"], output.len());
+        }
+    }
+
+    #[test]
+    fn agent_output_page_may_start_inside_a_character() {
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        // Long lines and more than one mask chunk, as test runners print them.
+        let output = format!("{}\n", "─".repeat(120)).repeat(40);
+        for path in [&fixture.running.stdout, &fixture.running.stderr] {
+            fs::write(path, &output).unwrap();
+        }
+        for offset in 8_695..8_702 {
+            let whole = (offset..).find(|&at| output.is_char_boundary(at)).unwrap();
+            for (parameter, page) in [
+                ("output_offset", "output_page_text"),
+                ("stderr_offset", "stderr_page_text"),
+            ] {
+                let (response, _) =
+                    fixture.observed_reply(serde_json::json!({ parameter: offset }));
+                assert!(response.success, "{response:?}");
+                assert_eq!(response.data[page], output[whole..], "{parameter} {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn agent_raw_preview_of_a_running_command_may_be_cut_inside_a_character() {
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        for shift in 0..4 {
+            let output = format!("{}{}\n", "x".repeat(shift), "─🙂é".repeat(4_000));
+            fs::write(&fixture.running.stdout, &output).unwrap();
+            let (response, _) = fixture.observed_reply(serde_json::json!({"output_mode": "raw"}));
+            assert!(response.success, "{response:?}");
         }
     }
 

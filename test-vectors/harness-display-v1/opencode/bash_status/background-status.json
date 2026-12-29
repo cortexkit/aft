@@ -1,0 +1,20 @@
+{
+  "tool": "bash_status",
+  "name": "background-status",
+  "args": {
+    "task_id": "bash-fixture"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "task_id": "bash-fixture",
+    "status": "running",
+    "mode": "pipes",
+    "duration_ms": 3000,
+    "output_preview": ""
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": null
+}

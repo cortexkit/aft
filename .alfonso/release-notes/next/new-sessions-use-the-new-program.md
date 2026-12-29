@@ -1,0 +1,1 @@
+- OpenCode 2: after an update of the AFT plugin, every project that you open starts the new AFT program. Before, it went on with the old one until you restarted OpenCode. A project that is already open keeps the old program until OpenCode closes or reloads it.

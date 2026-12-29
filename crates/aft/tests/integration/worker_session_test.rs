@@ -145,6 +145,37 @@ fn foreground_bash(
 
 #[cfg(unix)]
 #[test]
+fn managed_chat_standalone_removes_inherited_and_requested_mark() {
+    let project = tempfile::tempdir().unwrap();
+    let mut aft = AftProcess::spawn_with_env(&[(
+        "CORTEXKIT_MANAGED_CHAT",
+        std::ffi::OsStr::new("inherited"),
+    )]);
+    aft.configure(project.path());
+    let (result, _) = foreground_bash(
+        &mut aft,
+        "standalone-mark",
+        json!({
+            "command": "printf 'mark=%s\\n' \"${CORTEXKIT_MANAGED_CHAT-unset}\"",
+            "env": {"CORTEXKIT_MANAGED_CHAT": "fake"},
+            "timeout": 5000, "foreground_orchestrate": true, "wait": true,
+        }),
+        true,
+    );
+    assert_eq!(result["exit_code"], 0, "{result:?}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .any(|line| line == "mark=unset"),
+        "{result:?}"
+    );
+    assert!(aft.shutdown().success());
+}
+
+#[cfg(unix)]
+#[test]
 fn worker_shell_shims_refuse_subprocesses_but_leave_the_head_path_alone() {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();

@@ -1483,7 +1483,7 @@ fn catalog_before_runon_diagnostics(
         crate::bash_background::powershell_available(),
         (runon, config.revision_reads),
         config.bash.worker_wait_max_ms,
-        (confined, custody),
+        (confined, custody, false, &route.harness),
         head,
         None,
     )
@@ -2343,8 +2343,12 @@ fn stamped_host_heads_keep_role_tools_and_user_remote_runner() {
         );
 
         assert_eq!(
-            tool_provider::resolve_caller_role(Some("head"), stamped.scope.is_some(), false)
-                .unwrap(),
+            tool_provider::resolve_caller_role(
+                Some("head"),
+                stamped.scope.as_ref().map(|stamp| stamp.kind),
+                false
+            )
+            .unwrap(),
             tool_provider::CallerRole::Head
         );
         assert!(key(&stamped, Some("head")).is_none());
@@ -2616,6 +2620,17 @@ async fn exec_remote_catalog_route_fetch_then_call_after_restart_routes() {
     exercise_catalog_remote_bash(
         aft_engine::test_bridge::bash_remote::remote_wire::Script::Utf8,
         None,
+        Some("worker"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn presetless_worker_call_uses_saved_remote_policy() {
+    exercise_catalog_remote_bash(
+        aft_engine::test_bridge::bash_remote::remote_wire::Script::Utf8,
+        None,
+        None,
     )
     .await;
 }
@@ -2882,13 +2897,14 @@ async fn runon_subc_executor_refusal_returns_error_without_local_spawn() {
         (Script::WorkspaceSetupRefused, "workspace_setup_failed"),
         (Script::Refused, "future_refusal"),
     ] {
-        exercise_catalog_remote_bash(script, Some(reason)).await;
+        exercise_catalog_remote_bash(script, Some(reason), Some("worker")).await;
     }
 }
 
 async fn exercise_catalog_remote_bash(
     script: aft_engine::test_bridge::bash_remote::remote_wire::Script,
     refusal: Option<&str>,
+    preset: Option<&str>,
 ) {
     let daemon =
         aft_engine::test_bridge::bash_remote::remote_wire::daemon(script, "exec-remote/v1").await;
@@ -2955,16 +2971,17 @@ async fn exercise_catalog_remote_bash(
         &routes[&route_key(42, 1)],
     );
     assert_eq!(confinement.read, Ok(false));
+    let mut body = json!({"name":"bash","arguments":{"command":command,"description":"Check the remote shell route","runon":"linux"}});
+    if let Some(preset) = preset {
+        body["preset"] = json!(preset);
+    }
     let call = Frame::build(
         FrameType::Request,
         control_flags(),
         42,
         1,
         8,
-        serde_json::to_vec(
-            &json!({"name":"bash","preset":"worker","arguments":{"command":command,"description":"Check the remote shell route","runon":"linux"}}),
-        )
-        .unwrap(),
+        serde_json::to_vec(&body).unwrap(),
     )
     .unwrap();
     let (bash_tx, mut bash_rx) = mpsc::channel(8);
@@ -3902,6 +3919,67 @@ fn siblings_worker_fetch_counts_only_saved_grants() {
 const BROCA: &str = "reserved:broca";
 const CORE: &str = "reserved:prefrontal";
 
+#[tokio::test]
+async fn presetless_worker_restores_saved_folder_approval() {
+    let fixture = SiblingGrantFixture::new("head-for-revived-worker");
+    let mut worker = fixture_worker(&fixture, "revived-worker", BROCA);
+    let folder = fixture.path("granted/commons");
+    catalog(
+        json!({"preset":"worker", "params":{"allow_paths":[{"path":folder, "mode":"read"}]}}),
+        &worker,
+        &fixture.ctx,
+    )
+    .unwrap();
+    let root = fixture.path("head");
+    let storage = fixture.path("store");
+    let _dir = fixture.dir;
+    drop(fixture.ctx);
+    Arc::get_mut(&mut worker.0)
+        .unwrap()
+        .scope
+        .as_mut()
+        .unwrap()
+        .scope_epoch += 1;
+
+    let ctx = Arc::new(context(&root, &storage, None));
+    let scope = access_grants::policy_scope_key(&worker);
+    let grants =
+        || crate::db::access_grants::list(&ctx.db().unwrap().lock().unwrap(), &scope).unwrap();
+    assert!(grants().is_empty());
+    let executor = Executor::new();
+    assert!(executor.register_actor(worker.root.clone(), ctx.clone()));
+    let routes = HashMap::from([(route_key(41, 1), worker)]);
+    let decoded = DecodedFrame {
+        frame: Frame::build(
+            FrameType::Request,
+            control_flags(),
+            41,
+            1,
+            7,
+            serde_json::to_vec(
+                &json!({"name":"read", "arguments":{"path":folder.join("file.txt")}}),
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        phase_trace: PhaseTrace::new(Instant::now()),
+        parsed_body: Default::default(),
+        launch_restore: None,
+        confinement: None,
+        codemode_policies: None,
+    };
+    let mut waits = super::persistence::DatabaseWaits::default();
+    assert!(waits.restore_launch(decoded, &routes, &executor).is_ok());
+    assert!(matches!(waits.next().await.launch_restore, Some(Ok(()))));
+    let saved = grants();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].path, crate::policy_path::policy_path(&folder));
+    assert_eq!(
+        saved[0].operation,
+        crate::access_policy::AccessOperation::Read
+    );
+}
+
 /// A worker scope `scope_ref` of the fixture's head, carried by `principal`.
 fn fixture_worker(
     fixture: &SiblingGrantFixture,
@@ -4015,7 +4093,7 @@ fn siblings_worker_scope_fetches_still_refuse_ungranted_plans() {
             sibling_plan(&[&other], &[&other]),
             refused(
                 "plan_param_refused",
-                "allow_paths[0]: head_not_held. You don't have read access to this folder yourself, so you can't give it to a worker. Read something in it first. The person can then allow the folder on the permission card until your session ends. Then launch the worker again.".into(),
+                "allow_paths[0]: head_not_held. You don't have read access to this folder yourself, so you can't give it to a worker. Read something in it first. The person can then allow the folder on the permission card until your session ends. Then launch the worker again. If no card appears, launch the worker without this folder: the worker can ask for it itself.".into(),
             ),
         ),
     ];

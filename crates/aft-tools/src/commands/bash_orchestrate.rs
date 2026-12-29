@@ -1453,6 +1453,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
                 snapshot.missed_login.as_ref(),
                 snapshot.saved_key_write_refused,
                 snapshot.macos_exec_refusal,
+                snapshot.windows_msys_refusal,
                 None,
             );
             push_line(&mut output, &task_line);
@@ -1473,6 +1474,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
                 snapshot.missed_login.as_ref(),
                 snapshot.saved_key_write_refused,
                 snapshot.macos_exec_refusal,
+                snapshot.windows_msys_refusal,
                 None,
             );
             push_line(&mut output, &task_line);
@@ -1999,6 +2001,40 @@ mod tests {
         assert!(response.data["_bash_changed_files"].is_object());
     }
 
+    #[test]
+    fn windows_msys_refusal_appears_below_output_in_the_direct_reply_and_status() {
+        const CRASH: &str = r"git.exe: *** fatal error - NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0S5-example): 0xC0000022";
+        const NOTICE: &str = "Git hooks and Git Bash can't start in the sandbox with this Git for Windows. They work from version 2.98.0 on. Ask to run this command outside the sandbox.";
+        for with_envelope in [false, true] {
+            let mut task = snapshot(CRASH, false, None, BgTaskStatus::Failed, Some(1));
+            task.windows_msys_refusal = serde_json::from_value(json!({ "can_ask": true })).unwrap();
+            let trailer = if with_envelope {
+                let envelope = crate::list_surfaces::bash::build_bash_output_envelope(1, 2)
+                    .expect("one of two lines is a cut");
+                let trailer = format!(
+                    "\n{}",
+                    crate::list_surfaces::bash::envelope_trailer(&envelope)
+                );
+                task.output_preview.push_str(&trailer);
+                task.bash_output_list_envelope = Some(envelope);
+                trailer
+            } else {
+                String::new()
+            };
+
+            let reply = foreground_result_response("request", task.clone());
+            assert_eq!(
+                reply.data["output"],
+                format!("{CRASH}\n[exit code: 1]\n{NOTICE}\n[task bash-test]{trailer}")
+            );
+            assert_eq!(reply.data["output_preview"], format!("{CRASH}{trailer}"));
+            crate::commands::bash_status::append_ending_notices(&mut task);
+            assert_eq!(task.output_preview, format!("{CRASH}\n{NOTICE}{trailer}"));
+            let status = serde_json::to_value(task).unwrap();
+            assert!(status.get("windows_msys_refusal").is_none());
+        }
+    }
+
     fn snapshot(
         output_preview: &str,
         output_truncated: bool,
@@ -2013,6 +2049,7 @@ mod tests {
             missed_login: None,
             saved_key_write_refused: false,
             macos_exec_refusal: None,
+            windows_msys_refusal: None,
             settings_protection_notice: false,
             changed_files: None,
             exit_marker_unavailable: None,
@@ -2164,7 +2201,7 @@ mod tests {
 
     #[test]
     fn saved_key_write_notice_renders_once_in_foreground_and_status() {
-        const LINE: &str = "This command names a saved key, so it ran in a closed sandbox that may write in fewer places than other commands: mainly the project's folder and its own temporary folder.";
+        const LINE: &str = "This command ran in the closed sandbox, because its text names a saved key ({{ck-secret:…}}). There it can't read saved logins, and it can write only in the project, $TMPDIR and other allowed places.";
         let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
         snapshot.saved_key_write_refused = true;
         let foreground = foreground_result_response("refused", snapshot.clone());

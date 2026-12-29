@@ -32,8 +32,8 @@ BIN_DIR="$TMP_ROOT/bin"
 STATE="$TMP_ROOT/state"
 mkdir -p "$BIN_DIR" "$STATE"
 
-# Stub gh. `run list` answers from $STATE/runs.json, `run view <id>` from
-# $STATE/jobs-<id>.json, and the branch-protection API from
+# Stub gh. `run list` answers from $STATE/runs.json, a run's jobs from
+# $STATE/api-actions-runs-<id>-jobs.json, and the branch-protection API from
 # $STATE/protection.json (absent = HTTP 403, which is what the release
 # workflow's token gets). Each answer goes through the caller's --jq like real
 # gh does. Every call is logged to $STATE/gh-calls.
@@ -57,8 +57,8 @@ case "${1:-} ${2:-}" in
     [ -f "$STATE/fail-run-list" ] && { echo "HTTP 502" >&2; exit 1; }
     answer "$STATE/runs.json"
     ;;
-  "run view") answer "$STATE/jobs-$3.json" ;;
   api\ *)
+    [ "$2" = --paginate ] && shift
     case "$2" in
       */protection/required_status_checks)
         [ -f "$STATE/protection.json" ] || { echo "HTTP 403: Resource not accessible by integration" >&2; exit 1; }
@@ -134,7 +134,7 @@ write_jobs() {
   for pair in "$@"; do
     items+=("$(jq -cn --arg n "${pair%=*}" --arg c "${pair##*=}" '{name: $n, status: "completed", conclusion: $c}')")
   done
-  printf '{"jobs":[%s]}\n' "$(IFS=,; printf '%s' "${items[*]}")" > "$STATE/jobs-$id.json"
+  printf '{"jobs":[%s]}\n' "$(IFS=,; printf '%s' "${items[*]}")" > "$STATE/api-actions-runs-$id-jobs.json"
 }
 
 # Every job a fixture run normally carries: the three listed required checks,
@@ -301,7 +301,6 @@ write_train() { # <run id> <"name=conclusion"> ...
     updated_at: "2026-01-01T00:00:00Z", html_url: "https://github.com/example/repo/actions/runs/\($id)"}]}' \
     > "$STATE/api-actions-workflows-tests.yml-runs.json"
   write_jobs "$id" "$@"
-  mv "$STATE/jobs-$id.json" "$STATE/api-actions-runs-$id-jobs.json"
 }
 
 reset_state

@@ -475,11 +475,16 @@ pub struct PersistedTask {
     /// The launch used a strict sandbox because the command named a saved key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sandbox_confines_saved_keys: bool,
-    /// The command with a saved key failed and reported a refused write.
+    /// The saved key made the command's sandbox stricter than its usual level.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_saved_key_raised: bool,
+    /// The command with a saved key failed and reported a refusal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub saved_key_write_refused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_exec_refusal: Option<super::sandbox_refusal::MacosExecRefusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_msys_refusal: Option<super::sandbox_refusal::WindowsMsysRefusal>,
     /// Settings files changed while the service was known to protect them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settings_protection_notice: bool,
@@ -881,8 +886,10 @@ impl PersistedTask {
             closed_logins: None,
             missed_login: None,
             sandbox_confines_saved_keys: false,
+            sandbox_saved_key_raised: false,
             saved_key_write_refused: false,
             macos_exec_refusal: None,
+            windows_msys_refusal: None,
             settings_protection_notice: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
@@ -1111,8 +1118,10 @@ impl From<BashTaskRow> for PersistedTask {
             closed_logins: None,
             missed_login: None,
             sandbox_confines_saved_keys: false,
+            sandbox_saved_key_raised: false,
             saved_key_write_refused: false,
             macos_exec_refusal: None,
+            windows_msys_refusal: None,
             settings_protection_notice: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),

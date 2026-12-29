@@ -71,7 +71,7 @@ pub(super) enum AttachRead {
 }
 
 pub(super) fn replay_frame(
-    (frame, retained): (subc_protocol::Frame, bool),
+    (mut frame, retained): (subc_protocol::Frame, bool),
     policy: Option<ToolResponsePolicy>,
     image_alt: Option<&str>,
     source: Option<Vec<u8>>,
@@ -80,6 +80,7 @@ pub(super) fn replay_frame(
     let mut outgoing = if let Some(policy) = policy {
         WriterFrame::retained_tool_response_with_source(frame, policy, image_alt, source)
     } else {
+        super::super::harness_display_wire::take_from_frame(&mut frame);
         WriterFrame::plain(frame)
     };
     outgoing.retained_call_replay = retained;

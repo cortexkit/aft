@@ -142,6 +142,7 @@ impl Cursor {
                 match entry.file_type() {
                     Ok(kind) if kind.is_dir() => {}
                     Ok(_) => continue,
+                    Err(error) if removed(&error) => continue,
                     Err(error) => {
                         directory_read_errors = directory_read_errors.saturating_add(1);
                         unreadable_session_paths.push(session.clone());
@@ -160,6 +161,7 @@ impl Cursor {
                 };
                 match Entries::open(&session) {
                     Ok(entries) => self.tasks = Some((session, entries, stamp, true)),
+                    Err(error) if removed(&error) => {}
                     Err(error) => {
                         unreadable_sessions = unreadable_sessions.saturating_add(1);
                         unreadable_session_paths.push(session.clone());
@@ -189,6 +191,12 @@ pub(crate) enum Listing {
     Read(Option<super::gc_memo::Stamp>),
 }
 
+/// Another clean-up can remove a session's last task and its folder after this
+/// walk listed the name. Nothing is left to clean up there then.
+fn removed(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
 /// Count advancement at the actual iterator boundary, so eagerly collecting
 /// names before applying a task budget also trips the work-count regression.
 struct Entries(ReadDir);
@@ -209,4 +217,32 @@ impl Iterator for Entries {
         super::persistence::work_counts::record_gc_entry();
         self.0.next()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_session_folder_removed_during_the_walk_is_no_error() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["one", "two"] {
+        fs::create_dir(root.path().join(name)).unwrap();
+        fs::write(
+            root.path().join(name).join("bash-0123456789abcdef.json"),
+            "",
+        )
+        .unwrap();
+    }
+    let mut removed = None;
+    let mut cursor = Cursor::new(root.path()).unwrap();
+    let result = cursor.next_batch(|session| {
+        if removed.is_none() {
+            fs::remove_dir_all(session).unwrap();
+            removed = Some(session.to_path_buf());
+        }
+        Listing::Read(None)
+    });
+    assert!(cursor.finished);
+    assert_eq!(result.first_error, None);
+    assert_eq!(result.unreadable_sessions, 0);
+    assert_eq!(result.batches.len(), 1);
+    assert_ne!(Some(&result.batches[0].session), removed.as_ref());
 }

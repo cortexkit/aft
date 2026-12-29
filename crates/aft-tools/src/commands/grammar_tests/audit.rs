@@ -952,11 +952,14 @@ fn inspect_category(ctx: &AppContext, scope: &Path, category: &str) -> Response 
                 json!({"scope":[scope],"sections":[category]})
             };
             let response = ask(ctx, "inspect", params);
-            let deadline = response.data["code"] == "inspect_not_fresh"
-                && response.data["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("deadline elapsed"));
-            (!deadline).then_some(response)
+            // On a slow machine the grammar's own retry can publish while the
+            // category is counted. AFT then asks its caller to look again.
+            let again = response.data["code"] == "inspect_not_fresh"
+                && response.data["message"].as_str().is_some_and(|message| {
+                    message.contains("deadline elapsed")
+                        || message.contains("could not be stat-verified")
+                });
+            (!again).then_some(response)
         },
         "inspect category missed its deadline",
     )

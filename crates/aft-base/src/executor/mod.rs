@@ -1,3 +1,4 @@
+mod contained_panics;
 mod context;
 mod handle;
 mod queue_trace;
@@ -6,6 +7,7 @@ mod single_flight;
 mod work_index;
 #[cfg(test)]
 mod work_index_tests;
+use contained_panics::ContainedPanics;
 pub use context::{ExecutorApp, ExecutorContext};
 use queue_trace::QueueBlocker;
 pub use queue_trace::{current_queue_observation, QueueObservation};
@@ -2749,8 +2751,19 @@ fn panic_response(
     request_id: impl Into<String>,
     command: &str,
     payload: &(dyn std::any::Any + Send),
+    contained: bool,
 ) -> Response {
     let panic_message = panic_payload_message(payload);
+    if contained {
+        return Response::error(
+            request_id,
+            "internal_error",
+            format!(
+                "command '{command}' panicked: {panic_message}. AFT goes on. The same call would \
+                 fail again, so try another way."
+            ),
+        );
+    }
     Response::error(
         request_id,
         "actor_fatal",
@@ -3925,7 +3938,10 @@ pub fn current_thread_is_executor_worker() -> bool {
     IS_EXECUTOR_WORKER.with(std::cell::Cell::get)
 }
 
-fn worker_loop<C: ExecutorContext>(run_rx: Receiver<RunJob<C>>) {
+fn worker_loop<C: ExecutorContext>(
+    run_rx: Receiver<RunJob<C>>,
+    contained_panics: &ContainedPanics,
+) {
     IS_EXECUTOR_WORKER.with(|worker| worker.set(true));
     while let Ok(mut run_job) = run_rx.recv() {
         let response =
@@ -3951,6 +3967,7 @@ fn worker_loop<C: ExecutorContext>(run_rx: Receiver<RunJob<C>>) {
                 run_job.request_id.clone(),
                 &run_job.command,
                 payload.as_ref(),
+                contained_panics.contain(run_job.lane),
             ),
         };
 

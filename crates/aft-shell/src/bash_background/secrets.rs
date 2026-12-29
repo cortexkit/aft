@@ -389,6 +389,7 @@ pub fn refusal(id: &str, labels: &[String], code: &str, message: &str) -> Respon
 pub struct Preflight {
     pub(crate) plan: SpawnPlan,
     pub(crate) task: Option<super::persistence::ResolvedTask>,
+    pub(crate) key_raised_sandbox: bool,
     requirement: SandboxRequirement,
 }
 
@@ -418,7 +419,7 @@ pub fn preflight(
             ))
         })?;
     let principal = crate::sandbox_spawn::current_authenticated_principal();
-    let plan = crate::sandbox_spawn::resolve_command_sandbox_spawn(
+    let (plan, key_raised_sandbox) = crate::sandbox_spawn::resolve_command_sandbox_spawn_with_raise(
         ctx,
         &principal,
         RequestedSandboxTier::Native,
@@ -436,6 +437,7 @@ pub fn preflight(
     let preflight = Preflight {
         plan,
         task: Some(task),
+        key_raised_sandbox,
         requirement,
     };
     if let Some(message) = preflight.plan.refusal_message() {

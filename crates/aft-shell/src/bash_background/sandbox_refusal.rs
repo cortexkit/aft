@@ -11,6 +11,9 @@ use super::closed_login::{self, MissedLogin};
 use super::persistence::PersistedTask;
 use super::saved_key_write;
 
+mod windows_msys;
+pub use windows_msys::WindowsMsysRefusal;
+
 /// How much of the captured output is searched, half at each end.
 const SEARCHED_BYTES: usize = 1024 * 1024;
 
@@ -121,6 +124,7 @@ pub(super) struct Found {
     pub(super) login: Option<MissedLogin>,
     pub(super) saved_key_write: bool,
     pub(super) macos_exec_refusal: Option<MacosExecRefusal>,
+    pub(super) windows_msys_refusal: Option<WindowsMsysRefusal>,
 }
 
 impl Found {
@@ -131,19 +135,32 @@ impl Found {
         buffer: &BgBuffer,
         enforced: &Enforced,
     ) -> Self {
+        Self::search_on_host(metadata, exit_code, buffer, enforced, cfg!(windows))
+    }
+
+    pub(super) fn search_on_host(
+        metadata: &PersistedTask,
+        exit_code: Option<i64>,
+        buffer: &BgBuffer,
+        enforced: &Enforced,
+        windows: bool,
+    ) -> Self {
         let app_launch = app_launch_block::applies(metadata, enforced.mounts);
         let login = metadata.closed_logins.is_some();
         let paths = metadata
             .closed_logins
             .as_ref()
             .is_some_and(|closed| closed.places.is_some());
-        let saved_key_write = metadata.sandbox_confines_saved_keys;
+        let saved_key_write = metadata.sandbox_saved_key_raised;
         let failed = exit_code.is_some_and(|code| code != 0);
-        let macos_exec =
-            cfg!(target_os = "macos") && metadata.sandbox_native && metadata.app_launch_denied;
+        let confined = metadata.sandbox_native && metadata.app_launch_denied;
+        let macos_exec = cfg!(target_os = "macos") && confined;
+        let windows_msys = windows && confined;
         if exit_code.is_none()
             || metadata.remote.is_some()
-            || !(paths || failed && (app_launch || login || saved_key_write || macos_exec))
+            || !(paths
+                || windows_msys
+                || failed && (app_launch || login || saved_key_write || macos_exec))
         {
             return Self::default();
         }
@@ -159,6 +176,25 @@ impl Found {
         {
             return Self::default();
         }
+        let can_ask = metadata
+            .closed_logins
+            .as_ref()
+            .is_some_and(|closed| closed.can_ask);
+        // The exact crash line is proof enough. A chain such as
+        // `git commit; git log` ends well although the commit crashed.
+        if windows_msys {
+            if let Some(refusal) = WindowsMsysRefusal::find(buffer, can_ask, SEARCHED_BYTES) {
+                // Git can report another error after its shell crashes. Explain
+                // the observed crash rather than infer a second cause.
+                return Self {
+                    windows_msys_refusal: Some(refusal),
+                    ..Self::default()
+                };
+            }
+        }
+        if !failed && !paths {
+            return Self::default();
+        }
         let output = buffer
             .read_combined_head_tail(SEARCHED_BYTES, SEARCHED_BYTES / 2, SEARCHED_BYTES / 2)
             .text;
@@ -171,14 +207,9 @@ impl Found {
                 .or_else(|| closed_login::find_place(metadata, &lines, enforced, failed)),
             saved_key_write: failed && saved_key_write && saved_key_write::shown(&lines),
             macos_exec_refusal: (failed && macos_exec)
-                .then(|| {
-                    let can_ask = metadata
-                        .closed_logins
-                        .as_ref()
-                        .is_some_and(|closed| closed.can_ask);
-                    MacosExecRefusal::find(buffer, can_ask)
-                })
+                .then(|| MacosExecRefusal::find(buffer, can_ask))
                 .flatten(),
+            windows_msys_refusal: None,
         }
     }
 
@@ -187,6 +218,7 @@ impl Found {
         metadata.missed_login.clone_from(&self.login);
         metadata.saved_key_write_refused = self.saved_key_write;
         metadata.macos_exec_refusal = self.macos_exec_refusal;
+        metadata.windows_msys_refusal = self.windows_msys_refusal;
     }
 }
 
@@ -204,6 +236,7 @@ pub fn append_notices(
     missed_login: Option<&MissedLogin>,
     saved_key_write_refused: bool,
     macos_exec_refusal: Option<MacosExecRefusal>,
+    windows_msys_refusal: Option<WindowsMsysRefusal>,
     trailer: Option<&str>,
 ) {
     use crate::local_secret::refusal::append_ending_line;
@@ -217,6 +250,9 @@ pub fn append_notices(
         append_ending_line(output, saved_key_write::NOTICE, trailer);
     }
     if let Some(refusal) = macos_exec_refusal {
+        append_ending_line(output, &refusal.notice(), trailer);
+    }
+    if let Some(refusal) = windows_msys_refusal {
         append_ending_line(output, &refusal.notice(), trailer);
     }
 }

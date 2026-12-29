@@ -60,6 +60,8 @@ use ports::{BackupSnapshots, SnapshotRequest};
 
 mod c_preprocessor;
 mod checker_rewrites;
+#[doc(hidden)]
+pub mod display_diff;
 
 #[doc(hidden)]
 pub mod ports;
@@ -5264,11 +5266,18 @@ pub fn render_edit_diff(
     before: &str,
     after: &str,
 ) {
-    if wants_diff(params) {
+    let wants_counts = wants_diff(params);
+    let capture = display_diff::active();
+    if wants_counts || capture {
         let mut budget = DiffBudget::new(1);
         let (patch, info) = response_diff(params, file, before, after, &mut budget);
+        if capture {
+            display_diff::record(&info, before, after, patch.as_deref());
+        }
         result["metadata"] = serde_json::json!({ "diff": patch });
-        result["diff"] = info;
+        if wants_counts {
+            result["diff"] = info;
+        }
         budget.finish(result);
     } else {
         attach_mutation_diff(result, file, before, after);

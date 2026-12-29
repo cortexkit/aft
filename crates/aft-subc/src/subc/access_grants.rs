@@ -917,7 +917,7 @@ fn not_held_advice(head: &AccessPolicy, grant: &AccessGrant) -> String {
     };
     let mut advice = format!(". You don't have {access} access to this folder yourself, so you can't give it to a worker.");
     match head.decide_capability(grant.operation, grant.kind, &grant.path) {
-        AccessDecision::Ask => advice.push_str(&format!(" {first_step} The person can then allow the folder on the permission card until your session ends. Then launch the worker again.")),
+        AccessDecision::Ask => advice.push_str(&format!(" {first_step} The person can then allow the folder on the permission card until your session ends. Then launch the worker again. If no card appears, launch the worker without this folder: the worker can ask for it itself.")),
         AccessDecision::Deny(AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_)) => advice
             .push_str(" The person's settings don't allow access outside the project."),
         // No card can lift another denial, and it isn't about the setting.

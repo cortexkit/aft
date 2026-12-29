@@ -67,12 +67,12 @@ fn policy_key(identity: &RouteIdentity, preset: Option<&str>) -> Result<PolicyKe
 /// Catalog parameters can persist access settings even when the route has no
 /// saved worker policy. An unscoped head's plan preview needs no database.
 pub(super) fn catalog_needs_database(body: &Value, identity: &RouteIdentity) -> bool {
-    let preset = body.get("preset").and_then(Value::as_str).unwrap_or("head");
+    let preset = catalog_policy_preset(body, identity);
     catalog_preset_key(identity, preset).is_some() || catalog_needs_policy_database(body, identity)
 }
 
 fn catalog_needs_policy_database(body: &Value, identity: &RouteIdentity) -> bool {
-    let preset = body.get("preset").and_then(Value::as_str).unwrap_or("head");
+    let preset = catalog_policy_preset(body, identity);
     key(identity, Some("worker")).is_some()
         || body
             .get("params")
@@ -90,7 +90,7 @@ fn catalog_needs_policy_database(body: &Value, identity: &RouteIdentity) -> bool
 /// open does not refuse it: nothing is recorded or read then, and the catalog
 /// and the head's calls both use the standard edit grammar.
 pub(super) fn catalog_records_edit_mode(body: &Value, identity: &RouteIdentity) -> bool {
-    body.get("preset").and_then(Value::as_str).unwrap_or("head") == "head"
+    catalog_policy_preset(body, identity) == "head"
         && body
             .get("params")
             .and_then(|params| params.get("model"))
@@ -146,7 +146,7 @@ pub(super) fn catalog_with_overrides(
             .with_detail(json!({"retryable": refusal.data["retryable"]})));
         }
     }
-    let preset = body.get("preset").and_then(Value::as_str).unwrap_or("head");
+    let preset = catalog_policy_preset(&body, identity);
     let key = catalog_preset_key(identity, preset);
     let answer = catalog_inner(body, identity, ctx, overrides)?;
     if let Some(key) = key {
@@ -172,20 +172,33 @@ pub(super) fn catalog_with_overrides(
 }
 
 fn default_catalog_preset(identity: &RouteIdentity) -> tool_provider::CatalogPreset {
-    use subc_protocol::{call_mode::CallMode, scope::ScopeKind};
-    let worker = identity.scope.as_ref().is_some_and(|scope| {
-        scope.kind == ScopeKind::Worker
-            || (identity.call_mode == CallMode::Codemode
-                && matches!(
-                    codemode::run_kind(scope),
-                    Ok((codemode::RunKind::Worker { .. }, _))
-                ))
+    let worker_program = identity.scope.as_ref().is_some_and(|scope| {
+        identity.call_mode == subc_protocol::call_mode::CallMode::Codemode
+            && matches!(
+                codemode::run_kind(scope),
+                Ok((codemode::RunKind::Worker { .. }, _))
+            )
     });
-    if worker {
-        tool_provider::CatalogPreset::Worker
-    } else {
-        tool_provider::CatalogPreset::Head
-    }
+    tool_provider::resolve_discovery_role(
+        identity.scope.as_ref().map(|stamp| stamp.kind),
+        worker_program,
+    )
+    .preset()
+}
+
+fn catalog_policy_preset<'a>(body: &'a Value, identity: &RouteIdentity) -> &'a str {
+    body.get("preset")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            // A program may discover its owner's tools without a preset. That
+            // does not let it save policy as if it had named a worker preset.
+            tool_provider::resolve_discovery_role(
+                identity.scope.as_ref().map(|stamp| stamp.kind),
+                false,
+            )
+            .preset()
+            .name()
+        })
 }
 
 /// Whether a `preset` catalog fetched on this route may ask for root
@@ -282,16 +295,12 @@ fn catalog_inner(
     overrides: &tool_provider::text_overrides::Registry,
 ) -> Result<Value, subc_protocol::ErrorBody> {
     let needs_database = catalog_needs_policy_database(&body, identity);
-    let preset = body
-        .get("preset")
-        .and_then(Value::as_str)
-        .unwrap_or("head")
-        .to_owned();
+    let preset = catalog_policy_preset(&body, identity).to_owned();
     let original = take_catalog_routing_params(&mut body, &preset, Some(identity))?;
     let powershell = crate::bash_background::powershell_available();
     let worker_wait_max_ms = ctx.config().bash.worker_wait_max_ms;
-    // Keep the request's preset absent for discovery and persistence semantics;
-    // only the rendered catalog defaults to the route's stamped role.
+    // Keep an omitted preset absent on the request so discovery can advertise
+    // the available presets and select any host-specific tool subset.
     let (request, catalog_preset) = tool_provider::validate_catalog_request_with_default(
         body,
         default_catalog_preset(identity),
@@ -314,7 +323,7 @@ fn catalog_inner(
             &identity.disabled_tools,
             ctx.config().revision_reads,
             worker_wait_max_ms,
-            confined(ctx, identity)?,
+            (confined(ctx, identity)?, &identity.harness),
             tool_provider::HeadSettings::from_config(&ctx.config()),
             selected.as_ref(),
         );
@@ -370,6 +379,8 @@ fn catalog_inner(
                         flow_read::bind_principal_id(&identity.spawn_principal),
                         identity.scope.as_ref(),
                     ),
+                identity.personal_permissions(),
+                &identity.harness,
             ),
             head,
             selected.as_ref(),
@@ -1353,7 +1364,15 @@ mod preset_writer_tests {
         let storage = tempfile::tempdir().unwrap();
         let ctx = context(root.path(), storage.path(), true);
         let route = identity(root.path(), "reserved:broca");
-        catalog(json!({}), &route, &ctx).unwrap();
+        // A fetch that names no preset gets the one of its scope's kind.
+        let mut head = identity(root.path(), "reserved:broca");
+        Arc::get_mut(&mut head.0)
+            .unwrap()
+            .scope
+            .as_mut()
+            .unwrap()
+            .kind = subc_protocol::scope::ScopeKind::Head;
+        catalog(json!({}), &head, &ctx).unwrap();
         catalog(json!({"preset":"head"}), &route, &ctx).unwrap();
         for preset in ["worker", "reader"] {
             let mut unauthorized = identity(root.path(), "reserved:broca");
@@ -1373,6 +1392,8 @@ mod preset_writer_tests {
         assert_eq!(rows(&ctx), 0);
         catalog(json!({"preset":"reader"}), &route, &ctx).unwrap();
         assert_eq!(rows(&ctx), 1);
+        catalog(json!({}), &route, &ctx).unwrap();
+        assert_eq!(rows(&ctx), 2);
     }
 
     #[test]

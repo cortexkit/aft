@@ -131,7 +131,7 @@ fn metadata_catalog(
         false,
         (false, false),
         crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-        (false, false),
+        (false, false, false, ""),
         head,
         selected.as_ref(),
     )
@@ -164,6 +164,7 @@ pub(super) async fn handle_metadata_route_request(
         if let ManagementAdmission::ProjectFree {
             model_only,
             held_updates,
+            harness_display,
             ..
         } = &identity.admission
         {
@@ -178,6 +179,7 @@ pub(super) async fn handle_metadata_route_request(
                 principal_label(&identity.principal),
                 *model_only,
                 *held_updates,
+                *harness_display,
             );
             return Ok(());
         }
@@ -237,6 +239,7 @@ mod tests {
             legacy_root: None,
             model_only: false,
             held_updates: false,
+            harness_display: None,
         }
     }
 

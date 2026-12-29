@@ -1,0 +1,19 @@
+{
+  "tool": "edit",
+  "name": "failed",
+  "args": {
+    "path": "note.txt",
+    "oldString": "ältere",
+    "newString": "neuere"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": false,
+    "text": "Fixture reply",
+    "code": "no_match",
+    "message": "No match"
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": null
+}

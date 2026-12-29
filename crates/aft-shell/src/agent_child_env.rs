@@ -20,6 +20,8 @@ pub(crate) mod cargo_git_fetch;
 pub(crate) mod gradle_home;
 pub(crate) use gradle_home::launcher_environment;
 mod launch_names;
+#[doc(hidden)]
+pub mod managed_chat;
 #[cfg(test)]
 pub(crate) use launch_names::bounded_bash_names;
 #[cfg(unix)]
@@ -690,23 +692,32 @@ fn is_managed_git_hooks_path(value: &Path, storage_root: &Path) -> bool {
 }
 
 fn git_config_count<V: AsRef<std::ffi::OsStr>>(environment: &HashMap<String, V>) -> Option<usize> {
-    let Some(value) = environment.get("GIT_CONFIG_COUNT") else {
+    git_config_count_with(environment.len(), |name| {
+        environment.get(name).map(AsRef::as_ref)
+    })
+}
+
+pub(crate) fn git_config_count_with<'a>(
+    environment_len: usize,
+    get: impl Fn(&str) -> Option<&'a std::ffi::OsStr>,
+) -> Option<usize> {
+    let Some(value) = get("GIT_CONFIG_COUNT") else {
         return Some(0);
     };
-    let value = value.as_ref().to_str()?;
+    let value = value.to_str()?;
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     let count = value.parse::<usize>().ok()?;
     // Each counted entry needs both a key and value. This also bounds work on
     // malformed counts without imposing a new limit on valid Git configuration.
-    if count > environment.len() / 2 || count >= i32::MAX as usize {
+    if count > environment_len / 2 || count >= i32::MAX as usize {
         return None;
     }
     (0..count)
         .all(|index| {
-            environment.contains_key(&format!("GIT_CONFIG_KEY_{index}"))
-                && environment.contains_key(&format!("GIT_CONFIG_VALUE_{index}"))
+            get(&format!("GIT_CONFIG_KEY_{index}")).is_some()
+                && get(&format!("GIT_CONFIG_VALUE_{index}")).is_some()
         })
         .then_some(count)
 }
@@ -965,6 +976,7 @@ pub fn ensure_git_hooks(storage_root: &Path) -> Result<(), String> {
 /// the gh-shim invocation path (which legitimately reads the shims marker)
 /// dispatches before this runs.
 pub fn scrub_inherited_process_markers() {
+    std::env::remove_var(managed_chat::ENV);
     #[cfg(unix)]
     worker_shell::scrub_inherited_path();
     if let Some(stale) = crate::environment::non_empty_os_var(GH_SHIMS_DIR_ENV).map(PathBuf::from) {
@@ -1065,6 +1077,9 @@ pub fn apply_to_command(command: &mut Command, environment: &HashMap<String, Str
         command.env_remove(key);
     }
     command.envs(environment);
+    if !environment.contains_key(managed_chat::ENV) {
+        command.env_remove(managed_chat::ENV);
+    }
     command.env_remove(crate::shell_env_provider::REMOVALS_ENV);
     for name in crate::shell_env_provider::removals(environment) {
         command.env_remove(name);
@@ -1090,7 +1105,14 @@ pub fn apply_to_command(command: &mut Command, environment: &HashMap<String, Str
 /// Remove subc credentials from portable-pty's complete environment snapshot.
 /// CommandBuilder materializes the process environment when it is constructed,
 /// so filtering the builder covers Unix exec and Windows CreateProcess alike.
-pub(crate) fn scrub_pty_command(command: &mut portable_pty::CommandBuilder) {
+pub(crate) fn scrub_pty_command(
+    command: &mut portable_pty::CommandBuilder,
+    environment: Option<&HashMap<String, String>>,
+) {
+    command.env_remove(managed_chat::ENV);
+    if let Some(value) = environment.and_then(|env| env.get(managed_chat::ENV)) {
+        command.env(managed_chat::ENV, value);
+    }
     command.env_remove(crate::privacy_spawn::CONTROL_ENV);
     command.env_remove(crate::give_way::CONTROL_ENV);
     for key in crate::gh_shim_worker_broker::CHILD_KEYS {
@@ -2802,7 +2824,7 @@ mod tests {
             .any(|(key, value)| key == crate::privacy_spawn::CONTROL_ENV && value.is_none()));
         let mut pty = portable_pty::CommandBuilder::new("sh");
         pty.env(crate::privacy_spawn::CONTROL_ENV, "1");
-        scrub_pty_command(&mut pty);
+        scrub_pty_command(&mut pty, None);
         assert!(pty.get_env(crate::privacy_spawn::CONTROL_ENV).is_none());
     }
 
@@ -2825,7 +2847,7 @@ mod tests {
             .any(|(name, value)| name == key && value.is_none()));
         let mut pty = portable_pty::CommandBuilder::new("sh");
         pty.env(key, "1");
-        scrub_pty_command(&mut pty);
+        scrub_pty_command(&mut pty, None);
         assert!(pty.get_env(key).is_none());
         let base = crate::sandbox_spawn::sandboxed_child_environment(&environment, root.path());
         assert!(!base.contains_key(std::ffi::OsStr::new(key)));
@@ -2922,7 +2944,7 @@ mod tests {
         pty_command.env("SUBC_LAUNCH_NONCE_FD", "3:12345");
         pty_command.env("SUBC_FUTURE_CREDENTIAL", "future-secret");
         pty_command.env("CUSTOM", "kept");
-        scrub_pty_command(&mut pty_command);
+        scrub_pty_command(&mut pty_command, None);
         assert_eq!(
             pty_command.get_env("CUSTOM"),
             Some(std::ffi::OsStr::new("kept"))
@@ -3065,7 +3087,7 @@ mod tests {
             "every PTY spawn must use the scrubbed command factory"
         );
         assert!(
-            sandbox.contains("agent_child_env::scrub_pty_command(&mut command)"),
+            sandbox.contains("agent_child_env::scrub_pty_command(&mut command, Some(env))"),
             "the PTY command factory no longer scrubs child credentials"
         );
     }

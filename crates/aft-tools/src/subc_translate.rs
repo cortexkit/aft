@@ -1143,7 +1143,7 @@ fn expand_tilde(target: &str) -> Cow<'_, str> {
 /// resolution and permission checks as any literal path — the plugins apply
 /// the SAME decoding before their permission gates so both layers judge the
 /// identical target.
-fn decode_file_url(target: &str) -> Option<String> {
+pub(crate) fn decode_file_url(target: &str) -> Option<String> {
     let rest = target.strip_prefix("file:")?;
     let path_part = if let Some(after) = rest.strip_prefix("//") {
         let (authority, path) = match after.find('/') {

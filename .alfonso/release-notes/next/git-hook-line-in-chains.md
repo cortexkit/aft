@@ -1,0 +1,1 @@
+- Windows: the reason why a Git hook can't run in the sandbox also appears when a later part of the same command worked. Before, the agent saw only a crash message then.

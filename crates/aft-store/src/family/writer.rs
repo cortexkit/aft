@@ -351,6 +351,52 @@ mod build_scratch_tests {
         assert!(!torn.exists(), "startup removes a half-made workspace");
     }
 
+    /// Each checkout ever indexed made such a folder. When none ever went, a
+    /// project with many short-lived checkouts had thousands, and every
+    /// publication first opened and locked all of them.
+    #[test]
+    fn the_sweep_deletes_build_folders_that_no_build_used_for_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let family = Family::open(
+            dir.path(),
+            FamilyId::from_digest(Digest128::of(b"idle-build-folders")),
+        )
+        .unwrap();
+        let mut session = family.try_write().unwrap().unwrap();
+        let mut scratch = |name: &[u8]| {
+            session
+                .create_scratch(checkout(name), |_| Ok::<_, ()>(()))
+                .unwrap()
+        };
+        let folder = |scratch: &BuildScratch<()>| scratch.path().parent().unwrap().to_path_buf();
+
+        let ended = scratch(b"ended");
+        let ended_folder = folder(&ended);
+        ended.remove().unwrap();
+        drop(ended);
+        let recorded = scratch(b"recorded");
+        let recorded_folder = folder(&recorded);
+        recorded.remove().unwrap();
+        drop(recorded);
+        std::fs::write(recorded_folder.join("attempts"), b"2").unwrap();
+        let live = scratch(b"live");
+        let live_folder = folder(&live);
+
+        let builds = family.dir().join("builds");
+        let now = SystemTime::now();
+        sweep_build_scratch(&builds, now);
+        assert!(ended_folder.join(CHECKOUT_LOCK).is_file(), "used today");
+
+        sweep_build_scratch(&builds, now + IDLE_BUILD_FOLDER * 2);
+        assert!(!ended_folder.exists(), "unused for a day");
+        assert!(recorded_folder.join("attempts").is_file(), "not empty");
+        assert!(live.path().exists() && live_folder.join(CHECKOUT_LOCK).is_file());
+
+        // The checkout's next build makes its folder again.
+        let again = scratch(b"ended");
+        assert_eq!(folder(&again), ended_folder);
+    }
+
     #[cfg(unix)]
     #[test]
     fn build_scratch_unlocks_before_inherited_descriptor_closes() {
@@ -546,10 +592,13 @@ mod build_scratch_tests {
     }
 }
 
+/// The file in a checkout's build folder that its live build holds locked.
+const CHECKOUT_LOCK: &str = "checkout.lock";
+
 /// Opens `dir`'s `checkout.lock`, creating it, and takes it if no live
 /// build holds it. `None` means a live build does.
 fn try_checkout_lock(dir: &Path) -> Result<Option<AdvisoryLockGuard>, FamilyError> {
-    let path = dir.join("checkout.lock");
+    let path = dir.join(CHECKOUT_LOCK);
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -571,7 +620,7 @@ fn try_checkout_lock(dir: &Path) -> Result<Option<AdvisoryLockGuard>, FamilyErro
 /// [`crate::family::workspace::worth_keeping`]). Only the build for that checkout
 /// compares a workspace's identity with its own; any other process judges
 /// it by liveness, its checkout's existence and its age. The lock file
-/// itself stays: another process may be about to open it.
+/// itself stays; [`sweep_build_scratch`] deletes it with the whole folder.
 fn remove_dead_workspaces(dir: &Path) -> Result<(), FamilyError> {
     let now = SystemTime::now();
     for workspace in read_dir(dir)? {
@@ -702,7 +751,13 @@ impl ScratchClaim {
 /// now (on Windows, a file another process still has open) is left for
 /// the next writer to try again, rather than refusing every writer of the
 /// family.
-fn sweep_build_scratch(builds: &Path) {
+///
+/// The folder of a checkout that no build used for [`IDLE_BUILD_FOLDER`] goes
+/// as well. Every checkout ever indexed has had one, and this sweep locks each
+/// of them before every publication. The caller holds `writer.lock`, and so
+/// does whoever claims a checkout's folder, so nobody can be about to open the
+/// lock file that is deleted here.
+fn sweep_build_scratch(builds: &Path, now: SystemTime) {
     if !builds.exists() {
         return;
     }
@@ -713,10 +768,37 @@ fn sweep_build_scratch(builds: &Path) {
         if !checkout.is_dir() {
             continue;
         }
-        if let Ok(Some(_lock)) = try_checkout_lock(&checkout) {
-            let _ = remove_dead_workspaces(&checkout);
+        let Ok(Some(lock)) = try_checkout_lock(&checkout) else {
+            continue;
+        };
+        let _ = remove_dead_workspaces(&checkout);
+        // Windows keeps the name of an open file, so close it first.
+        drop(lock);
+        if is_idle_build_folder(&checkout, now) {
+            let _ = crate::fs::remove_file(&checkout.join(CHECKOUT_LOCK));
+            let _ = std::fs::remove_dir(&checkout);
         }
     }
+}
+
+/// How long a checkout's empty build folder stays. A folder's time changes
+/// when a build makes or deletes its workspace.
+const IDLE_BUILD_FOLDER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Whether `checkout` holds nothing but its lock file and no build used it
+/// lately. A time in the future counts as recent.
+fn is_idle_build_folder(checkout: &Path, now: SystemTime) -> bool {
+    let idle = std::fs::metadata(checkout)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|used| {
+            now.duration_since(used)
+                .is_ok_and(|age| age > IDLE_BUILD_FOLDER)
+        });
+    idle && read_dir(checkout).is_ok_and(|entries| {
+        entries
+            .iter()
+            .all(|path| path.file_name().is_some_and(|name| name == CHECKOUT_LOCK))
+    })
 }
 
 impl PendingSegment {
@@ -832,7 +914,7 @@ impl<'f> WriteSession<'f> {
         // build must never change what a newer one left.
         let (base, _) = family.newest_manifest()?;
         family.check_named_formats(&base)?;
-        sweep_build_scratch(&layout.dir.join("builds"));
+        sweep_build_scratch(&layout.dir.join("builds"), SystemTime::now());
         // Only the lock holder writes `tmp/`, so whatever is there was left
         // by an earlier writer that ended before publishing it.
         let mut next_segment = 1;

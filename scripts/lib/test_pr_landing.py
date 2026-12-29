@@ -131,11 +131,13 @@ if a[:2] == ['run', 'list']:
                      'status': 'completed', 'conclusion': 'success', 'attempt': 1,
                      'url': 'https://github.com/example/repo/actions/runs/98'})
     answer(runs)
-if a[:2] == ['run', 'view']:
-    queue = a[2] == '98'
+if not a or a[0] != 'api': raise SystemExit('unhandled fake gh: '+str(a))
+listed = re.search(r'/actions/runs/(98|99)/jobs[?]per_page=40$', ' '.join(a[:3]))
+if listed:
+    assert '--paginate' in a, a
+    queue = listed[1] == '98'
     answer({'jobs': [] if queue and s.get('queue_missing') else [{'name': 'Landing policy', 'status': 'completed',
                       'conclusion': 'failure' if s.get('failed_required') or (queue and s.get('queue_red')) else 'success'}]})
-if not a or a[0] != 'api': raise SystemExit('unhandled fake gh: '+str(a))
 if a[1].startswith('search/issues?'):
     params = urllib.parse.parse_qs(a[1].split('?', 1)[1])
     assert params == {'q': [f'{head()} repo:{repo} is:pr'], 'per_page': ['100']}, a

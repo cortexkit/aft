@@ -48,7 +48,7 @@ jobs:
     # PATH, so every job installs its toolchains.
     runs-on: [self-hosted, mac-mini]
     # Allow 50 minutes for the fleet VM scheduler to grant exclusive use.
-    timeout-minutes: 200
+    timeout-minutes: 205
     outputs:
       rust_version: ${{ steps.bundle.outputs.rust_version }}
       hold_granted: ${{ steps.hold.outputs.granted }}
@@ -80,6 +80,13 @@ jobs:
         uses: ./.github/actions/release-darwin-arm64
         timeout-minutes: 150
 
+      # The next checkout deletes the build folder anyway, and until then it
+      # would take several GB of a small disk that other projects share.
+      - name: Free the Mac mini's disk
+        if: always()
+        timeout-minutes: 5
+        run: rm -rf target release-dsym "$RUNNER_TEMP/release.tar"
+
       - name: Release MOTOR macOS hold
         if: always() && steps.python-preflight.outcome == 'success'
         uses: ./.github/actions/macos-hold
@@ -95,7 +102,7 @@ jobs:
     # Same runner and limit as the ARM64 build; see the note there.
     runs-on: [self-hosted, mac-mini]
     # Allow 50 minutes for the fleet VM scheduler to grant exclusive use.
-    timeout-minutes: 200
+    timeout-minutes: 205
     outputs:
       hold_granted: ${{ steps.hold.outputs.granted }}
       rust_version: ${{ steps.bundle.outputs.rust_version }}
@@ -120,6 +127,13 @@ jobs:
         if: steps.hold.outputs.granted == 'true'
         uses: ./.github/actions/release-darwin-x64
         timeout-minutes: 150
+
+      # The next checkout deletes the build folder anyway, and until then it
+      # would take several GB of a small disk that other projects share.
+      - name: Free the Mac mini's disk
+        if: always()
+        timeout-minutes: 5
+        run: rm -rf target release-dsym "$RUNNER_TEMP/release.tar"
 
       - name: Release MOTOR macOS hold
         if: always() && steps.python-preflight.outcome == 'success'

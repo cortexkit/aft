@@ -1,6 +1,8 @@
+use aft_index::zero_gaps::{marker, Check, Part};
+
 use super::{
-    clip_read_line, is_binary, render_text_read, Path, RawRequest, Response, LINE_CONTEXT_BYTES,
-    MAX_BYTES,
+    clip_read_line, ranged_line, render_text_read, CapturedRead, Path, RawRequest, Response,
+    LINE_CONTEXT_BYTES, MAX_BYTES, MAX_FILE_READ_BYTES,
 };
 
 const CHUNK_BYTES: usize = 16 * 1024;
@@ -12,8 +14,14 @@ pub(super) fn count_lines(bytes: &[u8]) -> u32 {
         + u32::from(bytes.last().is_some_and(|&last| last != b'\n'))
 }
 
-pub(super) fn read(req: &RawRequest, path: &Path, limit: u32) -> Response {
-    scan(req, path, limit).unwrap_or_else(|error| {
+pub(super) fn read(
+    req: &RawRequest,
+    path: &Path,
+    file_size: u64,
+    limit: u32,
+    capture: &mut Option<CapturedRead>,
+) -> Response {
+    scan(req, path, file_size, limit, capture).unwrap_or_else(|error| {
         Response::error(
             &req.id,
             "io_error",
@@ -22,15 +30,19 @@ pub(super) fn read(req: &RawRequest, path: &Path, limit: u32) -> Response {
     })
 }
 
-fn scan(req: &RawRequest, path: &Path, limit: u32) -> std::io::Result<Response> {
+fn scan(
+    req: &RawRequest,
+    path: &Path,
+    file_size: u64,
+    limit: u32,
+    capture: &mut Option<CapturedRead>,
+) -> std::io::Result<Response> {
     let mut reader = crate::bounded_io::reader(path, None)?;
     let mut buffer = reader.chunk(Vec::new(), CHUNK_BYTES)?;
-    let binary = is_binary(&buffer);
-    let mut invalid_utf8 = false;
+    let mut gaps = Check::new(&buffer);
     let mut byte_size = 0;
     let mut newlines = 0;
     let mut final_byte = None;
-    let mut carry = 0;
     let mut prefix = WindowPrefix {
         text: String::new(),
         lines: 0,
@@ -40,32 +52,13 @@ fn scan(req: &RawRequest, path: &Path, limit: u32) -> std::io::Result<Response> 
         limit,
     };
 
-    loop {
-        let new_bytes = &buffer[carry..];
-        if new_bytes.is_empty() {
-            invalid_utf8 |= carry != 0;
-            break;
-        }
-        byte_size += new_bytes.len();
-        newlines += memchr::memchr_iter(b'\n', new_bytes).count() as u32;
-        final_byte = new_bytes.last().copied();
-
-        // Validate the entire file, including after the output window is full.
-        // Carry an incomplete UTF-8 character into the next read.
-        carry = 0;
-        if !binary && !invalid_utf8 {
-            let text = match std::str::from_utf8(&buffer) {
-                Ok(text) => text,
-                Err(error) if error.error_len().is_none() => {
-                    carry = buffer.len() - error.valid_up_to();
-                    std::str::from_utf8(&buffer[..error.valid_up_to()]).expect("valid UTF-8 prefix")
-                }
-                Err(_) => {
-                    invalid_utf8 = true;
-                    ""
-                }
-            };
-            prefix.push(text);
+    while !buffer.is_empty() {
+        byte_size += buffer.len();
+        newlines += memchr::memchr_iter(b'\n', &buffer).count() as u32;
+        final_byte = buffer.last().copied();
+        gaps.push(&buffer, |part| prefix.push_part(part));
+        if gaps.pending_at_least(MAX_FILE_READ_BYTES as usize) {
+            return Ok(ranged_line::binary(req, file_size.max(byte_size as u64)));
         }
         #[cfg(test)]
         super::UNRANGED_READ_RETENTION.with(|retention| {
@@ -75,15 +68,11 @@ fn scan(req: &RawRequest, path: &Path, limit: u32) -> std::io::Result<Response> 
                 peak_bytes.max(prefix.text.capacity() + buffer.capacity()),
             ));
         });
-        if carry != 0 {
-            let start = buffer.len() - carry;
-            buffer.copy_within(start.., 0);
-            buffer.truncate(carry);
-            buffer = reader.append(buffer, CHUNK_BYTES)?;
-        } else {
-            buffer = reader.chunk(buffer, CHUNK_BYTES)?;
-        }
+        buffer = reader.chunk(buffer, CHUNK_BYTES)?;
     }
+    gaps.finish(|part| prefix.push_part(part));
+    let binary = gaps.binary(true);
+    let invalid_utf8 = !gaps.valid_utf8(true);
 
     if binary || invalid_utf8 {
         let message = if binary {
@@ -97,6 +86,9 @@ fn scan(req: &RawRequest, path: &Path, limit: u32) -> std::io::Result<Response> 
                 "binary": true, "complete": true, "byte_size": byte_size, "message": message,
             }),
         ));
+    }
+    if gaps.saw_gaps() {
+        *capture = Some(CapturedRead::ZeroGaps);
     }
     let total = newlines + u32::from(final_byte.is_some_and(|last| last != b'\n'));
     if prefix.text.len() > prefix.line_start {
@@ -128,6 +120,13 @@ struct WindowPrefix {
 }
 
 impl WindowPrefix {
+    fn push_part(&mut self, part: Part<'_>) {
+        match part {
+            Part::Text(text) => self.push(std::str::from_utf8(text).expect("validated text")),
+            Part::Gap(len) => self.push(&marker(len)),
+        }
+    }
+
     fn push(&mut self, text: &str) {
         if self.lines >= self.limit || self.line_start > MAX_BYTES {
             return;
@@ -193,7 +192,7 @@ mod tests {
             "x\n".repeat(2050),
         ] {
             std::fs::write(&file, &content).unwrap();
-            let response = read(&req, &file, 2000);
+            let response = read(&req, &file, content.len() as u64, 2000, &mut None);
             let reference = render_text_read(
                 &req,
                 content.lines().map(clip_read_line),
@@ -211,7 +210,7 @@ mod tests {
         invalid.extend([0xf0, 0x80]);
         std::fs::write(&file, &invalid).unwrap();
         assert_eq!(
-            read(&req, &file, 2000).data,
+            read(&req, &file, invalid.len() as u64, 2000, &mut None).data,
             serde_json::json!({
                 "binary": true, "complete": true, "byte_size": invalid.len(),
                 "message": format!("Binary file ({} bytes), not valid UTF-8", invalid.len()),

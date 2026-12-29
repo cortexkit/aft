@@ -143,20 +143,44 @@ pub(crate) fn resolve_command_sandbox_spawn(
     host_escalation: Option<&HostEscalationAttempt>,
     requirement: Option<SandboxRequirement>,
 ) -> SpawnPlan {
+    resolve_command_sandbox_spawn_with_raise(
+        ctx,
+        principal,
+        requested_tier,
+        task_kind,
+        task_bundle_dir,
+        host_escalation,
+        requirement,
+    )
+    .0
+}
+
+pub(crate) fn resolve_command_sandbox_spawn_with_raise(
+    ctx: &dyn SandboxHost,
+    principal: &AuthenticatedPrincipal,
+    requested_tier: RequestedSandboxTier,
+    task_kind: SandboxTaskKind,
+    task_bundle_dir: &Path,
+    host_escalation: Option<&HostEscalationAttempt>,
+    requirement: Option<SandboxRequirement>,
+) -> (SpawnPlan, bool) {
     if let Some(requirement) = requirement {
         if let Err(message) = requirement.check_request(
             requested_tier,
             cfg!(any(target_os = "macos", target_os = "linux")),
         ) {
-            return SpawnPlan::Refused {
-                code: requirement.refusal_code(),
-                message,
-                mismatch_class: None,
-            };
+            return (
+                SpawnPlan::Refused {
+                    code: requirement.refusal_code(),
+                    message,
+                    mismatch_class: None,
+                },
+                false,
+            );
         }
     }
-    let mode = effective_sandbox_mode(ctx, principal);
-    let mode = requirement.map_or(mode, |requirement| requirement.raise(mode));
+    let baseline = effective_sandbox_mode(ctx, principal);
+    let mode = requirement.map_or(baseline, |requirement| requirement.raise(baseline));
     let plan = resolve_sandbox_spawn_with_mode(
         ctx,
         principal,
@@ -171,21 +195,62 @@ pub(crate) fn resolve_command_sandbox_spawn(
     if let Some(requirement) = requirement {
         if let Some(message) = plan.refusal_message() {
             if plan.refusal_code() != Some(requirement.refusal_code()) {
-                return requirement.refused(format!(
-                    "the strict sandbox could not be prepared: {message}"
-                ));
+                return (
+                    requirement.refused(format!(
+                        "the strict sandbox could not be prepared: {message}"
+                    )),
+                    false,
+                );
             }
         }
         if plan.refusal_code().is_none() {
-            return requirement.check_plan(plan);
+            let plan = requirement.check_plan(plan);
+            let raised = key_raised_sandbox(baseline, mode, plan.enforced_level());
+            return (plan, raised);
         }
     }
-    plan
+    (plan, false)
+}
+
+#[cfg(unix)]
+fn key_raised_sandbox(
+    baseline: SandboxMode,
+    mode: SandboxMode,
+    enforced: Option<SandboxMode>,
+) -> bool {
+    baseline < mode && mode == SandboxMode::Strict && enforced == Some(mode)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_key_raise_notice_requires_a_stricter_enforced_plan() {
+        for baseline in [
+            SandboxMode::Off,
+            SandboxMode::Credentials,
+            SandboxMode::Standard,
+        ] {
+            assert!(key_raised_sandbox(
+                baseline,
+                SandboxMode::Strict,
+                Some(SandboxMode::Strict)
+            ));
+            assert!(!key_raised_sandbox(baseline, SandboxMode::Strict, None));
+        }
+        assert!(!key_raised_sandbox(
+            SandboxMode::Strict,
+            SandboxMode::Strict,
+            Some(SandboxMode::Strict)
+        ));
+        assert!(!key_raised_sandbox(
+            SandboxMode::Off,
+            SandboxMode::Credentials,
+            Some(SandboxMode::Credentials)
+        ));
+    }
 
     #[cfg(unix)]
     #[test]

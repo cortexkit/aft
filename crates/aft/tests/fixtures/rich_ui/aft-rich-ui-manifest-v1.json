@@ -22,7 +22,7 @@
         ],
         "isError": false,
         "structuredContent": {
-          "text": "1: pub fn session_marker() -> u32 { session_leaf() }\n2: pub fn session_leaf() -> u32 { 42 }\n"
+          "text": "1: pub fn session_marker() -> u32 { session_leaf() }\n2: pub fn session_leaf() -> u32 { 42 }\n\n(End of file - total 2 lines)"
         }
       }
     },

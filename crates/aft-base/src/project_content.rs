@@ -175,7 +175,7 @@ impl NestedWorktreeBoundary {
 /// checkout, or a submodule admin dir for a submodule checkout. `None` when
 /// no ancestor holds `.git`, so there is no repository whose worktrees could
 /// be nested below the root.
-fn project_git_common_dir(root: &Path) -> Option<PathBuf> {
+pub fn project_git_common_dir(root: &Path) -> Option<PathBuf> {
     let mut current = if root.is_absolute() {
         root.to_path_buf()
     } else {

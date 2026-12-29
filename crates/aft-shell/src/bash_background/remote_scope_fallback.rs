@@ -203,6 +203,7 @@ impl BgTaskRegistry {
                 self.local_secret_pipe_masks(),
                 &metadata.session_id,
                 local.capture_pipeline,
+                false,
                 local.memory_limit_mib.is_some(),
                 scope,
                 if gated {
