@@ -89,7 +89,7 @@ fn authorized_scope(scope: &ScopeStamp, now_ms: u64) -> bool {
     scope.owner_authorized
         && scope.scope_epoch != 0
         && scope.expires_at_ms.is_none_or(|at| at > now_ms)
-        && scope.kind != ScopeKind::Worker
+        && !aft_base::scope_policy::is_coding_worker(scope)
         && scope.attributes.on_behalf_of_agent.is_none()
         && scope.attributes.run_id.is_none()
 }

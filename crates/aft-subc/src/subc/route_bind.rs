@@ -4,14 +4,16 @@ use super::*;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
 /// Classify the daemon's verified stamp, not the consumer harness name.
-/// When the protocol adds `personal: true`, it means "not managed".
 pub(super) fn is_managed_chat_scope(scope: Option<&ScopeStamp>) -> bool {
-    scope.is_some_and(|stamp| match stamp.kind {
-        ScopeKind::Head | ScopeKind::Worker => true,
-        ScopeKind::Ephemeral => {
-            stamp.attributes.run_id.is_some() || stamp.attributes.flow_id.is_some()
-        }
-        _ => false,
+    scope.is_some_and(|stamp| {
+        !aft_base::scope_policy::is_personal_chat(stamp)
+            && match stamp.kind {
+                ScopeKind::Head | ScopeKind::Worker => true,
+                ScopeKind::Ephemeral => {
+                    stamp.attributes.run_id.is_some() || stamp.attributes.flow_id.is_some()
+                }
+                _ => false,
+            }
     })
 }
 
@@ -778,7 +780,7 @@ pub(super) async fn handle_control_request(
             if personal_permissions::marked(scope.as_ref()) && !personal_permissions {
                 let refusal = cortexkit_role_tool_provider::errors::invalid_request(
                     "consumer_capabilities",
-                    "a person's own chat needs a head scope and a caller that can ask the person",
+                    "a person's own chat needs a head or worker scope and a caller that can ask the person",
                 );
                 return send_route_bind_error_body(tx, frame, &refusal, metrics).await;
             }

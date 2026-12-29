@@ -221,9 +221,12 @@ fn consent_stamp(identity: &RouteIdentity) -> Option<&ScopeStamp> {
         .run_owner
         .as_ref()
         .map_or(identity, |run| &run.owner_route);
+    if owner.personal_permissions() {
+        return None;
+    }
     owner.scope.as_ref().filter(|stamp| match stamp.kind {
         ScopeKind::Head => true,
-        ScopeKind::Worker => {
+        _ if aft_base::scope_policy::is_coding_worker(stamp) => {
             access_grants::alfonso_worker(identity)
                 && stamp
                     .attributes
@@ -256,7 +259,10 @@ pub(in crate::subc) fn head_default_scope(
         ctx.is_daemon_mode()
             && identity.is_some_and(|identity| {
                 !crate::sandbox_spawn::principal_requires_strict(&identity.spawn_principal)
-                    && consent_stamp(identity).is_some_and(|stamp| stamp.kind == ScopeKind::Head)
+                    // A personal subagent inherits the main chat's sandbox
+                    // default, not the ability to ask for a managed escape.
+                    && (identity.personal_permissions()
+                        || consent_stamp(identity).is_some_and(|stamp| stamp.kind == ScopeKind::Head))
             }),
     )
 }
@@ -321,6 +327,33 @@ mod head_default_tests {
     use super::*;
     use crate::config_resolve::{resolve_config_for_mode, ConfigMode, ConfigTier};
     use crate::sandbox_spawn::with_implicit_profile_availability_for_test;
+
+    #[test]
+    fn personal_subagent_uses_the_main_sandbox_profile_without_a_managed_escape() {
+        use super::super::super::route_test_fixtures::chat_route;
+        let (dir, ctx, head, _) = setup();
+        ctx.app()
+            .set_subc_connection_file(dir.path().join("connection.json"));
+        ctx.update_config(|cfg| {
+            cfg.sandbox.profile.worker = SandboxMode::Strict;
+            cfg.sandbox.profile_explicit.worker = true;
+        });
+        with_implicit_profile_availability_for_test(true, || {
+            for (kind, personal, expected) in [
+                (ScopeKind::Head, true, SandboxMode::Credentials),
+                (ScopeKind::Worker, true, SandboxMode::Credentials),
+                (ScopeKind::Worker, false, SandboxMode::Strict),
+            ] {
+                let route = chat_route(&head.root, "sandbox-chat", kind, personal);
+                let jailed = access_grants::alfonso_worker(&route);
+                assert_eq!(jailed, !personal);
+                assert_eq!(level(&ctx, &route, jailed), expected);
+                if personal {
+                    assert!(!offered(&ctx, &route));
+                }
+            }
+        });
+    }
 
     fn setup() -> (
         tempfile::TempDir,
@@ -1351,7 +1384,7 @@ pub(super) fn stored_request(request: &Value, _identity: Option<&RouteIdentity>)
                 |stamp| {
                     json!({
                         "member": member,
-                        "worker": stamp.kind == ScopeKind::Worker,
+                        "worker": aft_base::scope_policy::is_coding_worker(stamp),
                         "agent_id": agent_of(stamp),
                     })
                 },

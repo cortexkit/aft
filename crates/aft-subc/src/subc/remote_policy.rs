@@ -23,10 +23,7 @@ fn head_scope(identity: &RouteIdentity) -> bool {
         .run_owner
         .as_ref()
         .map_or(identity, |owner| &owner.owner_route);
-    identity
-        .scope
-        .as_ref()
-        .is_some_and(|scope| scope.kind == subc_protocol::scope::ScopeKind::Head)
+    identity.tool_scope_kind() == Some(subc_protocol::scope::ScopeKind::Head)
 }
 
 fn policy_key(identity: &RouteIdentity, preset: Option<&str>) -> Result<PolicyKey, &'static str> {
@@ -179,25 +176,18 @@ fn default_catalog_preset(identity: &RouteIdentity) -> tool_provider::CatalogPre
                 Ok((codemode::RunKind::Worker { .. }, _))
             )
     });
-    tool_provider::resolve_discovery_role(
-        identity.scope.as_ref().map(|stamp| stamp.kind),
-        worker_program,
-    )
-    .preset()
+    tool_provider::resolve_discovery_role(identity.tool_scope_kind(), worker_program).preset()
 }
 
 fn catalog_policy_preset<'a>(body: &'a Value, identity: &RouteIdentity) -> &'a str {
-    body.get("preset")
-        .and_then(Value::as_str)
+    identity
+        .tool_preset(body.get("preset").and_then(Value::as_str))
         .unwrap_or_else(|| {
             // A program may discover its owner's tools without a preset. That
             // does not let it save policy as if it had named a worker preset.
-            tool_provider::resolve_discovery_role(
-                identity.scope.as_ref().map(|stamp| stamp.kind),
-                false,
-            )
-            .preset()
-            .name()
+            tool_provider::resolve_discovery_role(identity.tool_scope_kind(), false)
+                .preset()
+                .name()
         })
 }
 
@@ -294,6 +284,11 @@ fn catalog_inner(
     ctx: &AppContext,
     overrides: &tool_provider::text_overrides::Registry,
 ) -> Result<Value, subc_protocol::ErrorBody> {
+    if identity.personal_permissions()
+        && body.get("preset").and_then(Value::as_str) == Some("worker")
+    {
+        body["preset"] = json!("head");
+    }
     let needs_database = catalog_needs_policy_database(&body, identity);
     let preset = catalog_policy_preset(&body, identity).to_owned();
     let original = take_catalog_routing_params(&mut body, &preset, Some(identity))?;
@@ -1160,7 +1155,7 @@ pub(super) fn worker_task_identity(
     let Some(scope) = identity
         .scope
         .as_ref()
-        .filter(|scope| scope.kind == subc_protocol::scope::ScopeKind::Worker)
+        .filter(|scope| aft_base::scope_policy::is_coding_worker(scope))
     else {
         return Ok(None);
     };

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
-use subc_protocol::scope::{ScopeKind, ScopeStamp};
+use subc_protocol::scope::ScopeStamp;
 pub(super) mod file;
 #[cfg(test)]
 mod tests;
@@ -269,12 +269,6 @@ pub(super) fn marked(scope: Option<&ScopeStamp>) -> bool {
 /// say that it can ask; without that the bind is refused, never treated as a
 /// managed chat.
 pub(super) fn for_bind(scope: Option<&ScopeStamp>, capabilities: Option<&[String]>) -> bool {
-    marked(scope)
-        && scope.is_some_and(|stamp| {
-        stamp.kind == ScopeKind::Head
-            && stamp.owner_authorized
-            && matches!(&stamp.owner, Principal::Reserved { module_id } if module_id == "thalamus-harness")
-            && stamp.attributes.agent_id.is_none()
-            && capabilities.is_some_and(|caps| caps.iter().any(|cap| cap == CAPABILITY))
-    })
+    scope.is_some_and(aft_base::scope_policy::is_personal_chat)
+        && capabilities.is_some_and(|caps| caps.iter().any(|cap| cap == CAPABILITY))
 }

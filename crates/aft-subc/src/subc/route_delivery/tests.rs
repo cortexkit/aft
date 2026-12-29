@@ -250,6 +250,40 @@ fn a_bind_knows_its_own_session_before_the_route_is_installed() {
     );
 }
 
+#[test]
+fn personal_subagent_keeps_index_refresh_enabled_on_its_own() {
+    use super::super::route_test_fixtures::chat_route;
+    use subc_protocol::scope::ScopeKind;
+
+    let (_dir, root) = test_support::test_root("personal-index");
+    let ctx = test_support::test_ctx();
+    let executor = Executor::new();
+    let metrics = DispatchPathMetrics::new();
+    assert!(executor.register_actor(root.clone(), Arc::clone(&ctx)));
+    for (kind, personal, refresh) in [
+        (ScopeKind::Worker, false, false),
+        (ScopeKind::Head, true, true),
+        (ScopeKind::Worker, true, true),
+    ] {
+        let route = chat_route(&root, "chat", kind, personal);
+        let delivery = &ctx.app().route_delivery_sessions;
+        let (mut routes, mut channels) = (HashMap::new(), HashMap::new());
+        prepare_bind(&executor, delivery, &routes, &channels, &route, &metrics);
+        assert_eq!(ctx.background_callgraph_refresh_allowed(), refresh);
+        install_route(
+            &executor,
+            delivery,
+            &mut routes,
+            &mut channels,
+            route_key(1, 1),
+            route,
+            &root,
+            &metrics,
+        );
+        assert_eq!(ctx.background_callgraph_refresh_allowed(), refresh);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn bound_legacy_spawn_pushes_completion_without_another_route_sync() {

@@ -201,6 +201,32 @@ impl RouteIdentity {
         self.5.is_some()
     }
 
+    /// The catalog role is not the scope's lifecycle kind. A personal
+    /// subagent gets the same tool rules as the chat that started it.
+    pub(super) fn tool_scope_kind(&self) -> Option<subc_protocol::scope::ScopeKind> {
+        self.scope.as_ref().map(|stamp| {
+            if self.personal_permissions() {
+                subc_protocol::scope::ScopeKind::Head
+            } else {
+                stamp.kind
+            }
+        })
+    }
+
+    pub(super) fn tool_preset<'a>(&self, preset: Option<&'a str>) -> Option<&'a str> {
+        if self.personal_permissions() && preset == Some("worker") {
+            Some("head")
+        } else {
+            preset
+        }
+    }
+
+    pub(super) fn normalize_tool_preset(&self, preset: &mut Option<String>) {
+        if self.personal_permissions() && preset.as_deref() == Some("worker") {
+            *preset = Some("head".into());
+        }
+    }
+
     pub(super) fn personal_route_closed(&self) -> Option<&PersistentCancelSignal> {
         self.5.as_ref()
     }

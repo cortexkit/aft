@@ -139,3 +139,58 @@ fn presetless_catalog_tools_admit_calls_with_the_listed_pins() {
         }
     }
 }
+
+#[test]
+fn personal_subagent_gets_the_main_catalog_and_role_under_each_preset() {
+    use crate::subc::route_test_fixtures::chat_route;
+    use subc_protocol::scope::ScopeKind;
+
+    let (_dir, root) = test_support::test_root("personal-presets");
+    let ctx = test_support::test_ctx();
+    let executor = Executor::new();
+    let main = chat_route(&root, "main", ScopeKind::Head, true);
+    let child = chat_route(&root, "child", ScopeKind::Worker, true);
+    let worker = chat_route(&root, "worker", ScopeKind::Worker, false);
+    let parent_catalog = remote_policy::catalog(json!({"preset":"head"}), &main, &ctx).unwrap();
+    let worker_catalog = remote_policy::catalog(json!({}), &worker, &ctx).unwrap();
+    assert!(worker_catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "bash_watch"));
+    assert!(!parent_catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "bash_watch"));
+    for preset in [None, Some("head"), Some("worker")] {
+        let request = preset.map_or_else(|| json!({}), |preset| json!({"preset":preset}));
+        let catalog = remote_policy::catalog(request, &child, &ctx).unwrap();
+        assert_eq!(catalog["tools"], parent_catalog["tools"]);
+        let tool: CatalogTool = serde_json::from_value(
+            catalog["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "read")
+                .expect("personal read")
+                .clone(),
+        )
+        .unwrap();
+        let mut call =
+            cortexkit_role_tool_provider::call::ToolCallRequest::new("read", arguments_for("read"));
+        call.preset = preset.map(str::to_owned);
+        call.schema_pin = Some(tool.schema_pin().encode().unwrap());
+        let sent = versions::route_call(&mut call, &executor, &child, None).unwrap();
+        let role = versions::admit_routed_call(&call, &child, 1, sent.as_deref()).unwrap();
+        assert_eq!(role, CallerRole::Head);
+        assert!(!role.has_bash_watch());
+    }
+    assert_eq!(child.scope.as_ref().unwrap().kind, ScopeKind::Worker);
+    let call =
+        cortexkit_role_tool_provider::call::ToolCallRequest::new("read", arguments_for("read"));
+    assert_eq!(
+        versions::admit_routed_call(&call, &worker, 1, None).unwrap(),
+        CallerRole::Worker
+    );
+}

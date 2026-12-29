@@ -775,7 +775,7 @@ pub fn worker_scope(stamp: &ScopeStamp) -> bool {
     use subc_protocol::scope::ScopeKind;
     stamp.owner_authorized
         && crate::access_policy::prefrontal::is_principal(&stamp.owner)
-        && (stamp.kind == ScopeKind::Worker
+        && (aft_base::scope_policy::is_coding_worker(stamp)
             || (stamp.kind == ScopeKind::Ephemeral && stamp.parent.is_some()))
 }
 
@@ -1031,7 +1031,7 @@ fn worker_write_refused(
         .filter(|launch| launch.validate().is_ok())
         .and_then(|launch| launch.run.as_ref());
     // A parented ephemeral is a worker unless it is the exact program admitted
-    // with a validated Head launch. A Worker-kind stamp is never exempt.
+    // with a validated Head launch. Coding workers cannot use the bot lane.
     [
         stamp,
         redeemed.lifecycle_scope.as_ref(),
@@ -1040,12 +1040,63 @@ fn worker_write_refused(
     .into_iter()
     .flatten()
     .any(|scope| match scope.kind {
-        subc_protocol::scope::ScopeKind::Worker => true,
+        _ if aft_base::scope_policy::is_coding_worker(scope) => true,
         subc_protocol::scope::ScopeKind::Ephemeral if scope.parent.is_some() => {
             Some(scope) != admitted_run
         }
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod personal_scope_tests {
+    use super::*;
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind};
+    use subc_protocol::Principal;
+
+    #[test]
+    fn personal_subagent_uses_no_worker_broker_or_bot_identity() {
+        use crate::gh_shim_ticket::{redeem, ScopedTicket};
+
+        for (kind, personal) in [
+            (ScopeKind::Head, true),
+            (ScopeKind::Worker, true),
+            (ScopeKind::Worker, false),
+        ] {
+            let module = if personal {
+                "thalamus-harness"
+            } else {
+                "prefrontal"
+            };
+            let session = format!("github-scope-{module}-{kind:?}");
+            let scope = ScopeStamp::new(
+                Principal::Reserved {
+                    module_id: module.into(),
+                },
+                &session,
+                1,
+                kind,
+            )
+            .with_owner_authorized(true)
+            .with_attributes(ScopeAttributes::new().with_personal(personal));
+            let ticket =
+                ScopedTicket::issue_with_scope(&session, "github-scope", "/project", &|| {
+                    Some(scope.clone())
+                });
+            let redeemed = redeem(ticket.value().unwrap()).unwrap();
+            assert_eq!(redeemed.lifecycle_scope.as_ref(), Some(&scope));
+            assert_eq!(worker_scope(&scope), !personal);
+            assert_eq!(worker_write_refused(&redeemed, Some(&scope)), !personal);
+            let context = session_context(&redeemed, Some(&scope));
+            if personal {
+                assert_eq!(context.data["refusal_code"], "session_unscoped");
+                assert!(delegating_agent(&scope).is_none());
+                assert!(redeemed.launch.is_none());
+            } else {
+                assert_eq!(context.data["worker"], true);
+            }
+        }
+    }
 }
 
 /// Relay one bot write, returning plexus's reply and the path it took.

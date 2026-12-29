@@ -740,7 +740,13 @@ fn route_notice_scope(stamp: &ScopeStamp) -> NoticeScope {
             stamp.scope_ref.clone(),
             Some(stamp.scope_epoch),
         ),
-        stamp.kind,
+        // The selector still addresses this exact session. Only the notice's
+        // delivery modes depend on whether it is a coding worker.
+        if aft_base::scope_policy::is_personal_chat(stamp) {
+            ScopeKind::Head
+        } else {
+            stamp.kind
+        },
     )
 }
 

@@ -2574,10 +2574,11 @@ impl LedgerEdge {
         >(copy_call_json(body, 0)) else {
             return Err(decoded);
         };
+        identity.normalize_tool_preset(&mut call.preset);
         if admit_host_catalog(&identity.harness, call.preset.as_deref(), &call.name).is_err() {
             return Err(decoded);
         }
-        route_head_call_name(&mut call, identity.scope.as_ref().map(|stamp| stamp.kind));
+        route_head_call_name(&mut call, identity.tool_scope_kind());
         let gate_checked = matches!(
             &prerequisites.step_resume,
             Some(step_order::Resume::Allowed)
@@ -2600,7 +2601,7 @@ impl LedgerEdge {
         } else {
             admit_for_session(
                 &call,
-                identity.scope.as_ref().map(|stamp| stamp.kind),
+                identity.tool_scope_kind(),
                 &identity.disabled_tools,
                 crate::bash_background::powershell_available(),
                 &identity.session,

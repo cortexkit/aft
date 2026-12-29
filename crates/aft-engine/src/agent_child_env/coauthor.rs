@@ -215,7 +215,7 @@ pub fn agent_id<'a>(
     head_candidates: impl IntoIterator<Item = &'a ScopeStamp>,
 ) -> Option<&'a str> {
     let present = |value: Option<&'a str>| value.filter(|id| !id.is_empty());
-    if !scope.owner_authorized {
+    if !scope.owner_authorized || aft_base::scope_policy::is_personal_chat(scope) {
         return None;
     }
     match scope.kind {
@@ -227,7 +227,7 @@ pub fn agent_id<'a>(
             ) {
                 (Some(sponsor), None) => {
                     let worker = worker_parent.filter(|worker| {
-                        worker.kind == ScopeKind::Worker && linked_to(scope, worker)
+                        aft_base::scope_policy::is_coding_worker(worker) && linked_to(scope, worker)
                     })?;
                     let head = worker_head(worker, head_candidates)?;
                     (sponsor == head).then_some(head)
@@ -236,7 +236,7 @@ pub fn agent_id<'a>(
                 _ => None,
             }
         }
-        ScopeKind::Worker => worker_head(scope, head_candidates),
+        _ if aft_base::scope_policy::is_coding_worker(scope) => worker_head(scope, head_candidates),
         _ => None,
     }
 }

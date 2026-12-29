@@ -495,10 +495,15 @@ fn insert(
                 crate::gh_shim_speech::model::LaunchAuthority::classic(stamp, None).ok()
             })
         });
-    let worker = lifecycle
-        .as_ref()
-        .is_some_and(|scope| scope.kind == subc_protocol::scope::ScopeKind::Worker);
-    let prepared = context.filter(|_| !worker).map(|context| context.prepare());
+    // Personal commands use the person's own GitHub identity, never a speech ticket.
+    let prepared = context
+        .filter(|_| {
+            !lifecycle.as_ref().is_some_and(|scope| {
+                aft_base::scope_policy::is_coding_worker(scope)
+                    || aft_base::scope_policy::is_personal_chat(scope)
+            })
+        })
+        .map(|context| context.prepare());
     let call_id = match &owner {
         Owner::Call(id) => Some(id.clone()),
         Owner::Task(_) => None,

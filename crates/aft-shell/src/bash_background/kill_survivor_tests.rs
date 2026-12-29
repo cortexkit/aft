@@ -159,6 +159,50 @@ fn scope_end_stops_three_commands_in_one_grace_window() {
     }
 }
 
+#[test]
+fn personal_subagent_scope_end_leaves_the_main_chat_command_running() {
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
+    let registry = registry();
+    let dir = tempfile::tempdir().unwrap();
+    let stamp = |scope_ref, kind| {
+        ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "thalamus-harness".into(),
+            },
+            scope_ref,
+            1,
+            kind,
+        )
+        .with_owner_authorized(true)
+        .with_attributes(ScopeAttributes::new().with_personal(true))
+    };
+    let main = stamp("personal-main", ScopeKind::Head);
+    let child = stamp("personal-child", ScopeKind::Worker);
+    let spawn = |stamp, command| {
+        let task = with_scope_spawn(Some(stamp), || {
+            spawn_for_kill(&registry, dir.path(), command)
+        });
+        let reaper = ReapGroup(task_pgid(&registry, &task));
+        (task, reaper)
+    };
+    let (main_id, _main_reaper) = spawn(main.clone(), "touch main-ready; exec sleep 30");
+    let (child_id, _child_reaper) = spawn(child.clone(), "touch child-ready; exec sleep 30");
+    for path in ["main-ready", "child-ready"] {
+        wait_for_file(&dir.path().join(path), "personal command did not start");
+    }
+    registry.kill_scope(&child);
+    let status = |task| {
+        registry
+            .status(task, SESSION, None, None, 0)
+            .unwrap()
+            .info
+            .status
+    };
+    assert_eq!(status(&child_id), BgTaskStatus::Killed);
+    assert_eq!(status(&main_id), BgTaskStatus::Running);
+    registry.kill_scope(&main);
+}
+
 fn completion_for(registry: &BgTaskRegistry, task_id: &str) -> BgCompletion {
     let completions = registry
         .pending_completions_for_session(SESSION)

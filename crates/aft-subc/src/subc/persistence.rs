@@ -479,17 +479,13 @@ impl DatabaseWaits {
         {
             return Err(decoded);
         }
-        let preset = match body.get("preset") {
+        let preset = identity.tool_preset(match body.get("preset") {
             None | Some(Value::Null) => None,
             Some(Value::String(preset)) => Some(preset.as_str()),
             Some(_) => return Err(decoded),
-        };
+        });
         if !matches!(
-            tool_provider::resolve_caller_role(
-                preset,
-                identity.scope.as_ref().map(|stamp| stamp.kind),
-                false
-            ),
+            tool_provider::resolve_caller_role(preset, identity.tool_scope_kind(), false),
             Ok(tool_provider::CallerRole::Worker)
         ) || tool_provider::admit_host_catalog(&identity.harness, preset, name).is_err()
         {
@@ -614,7 +610,7 @@ impl DatabaseWaits {
             if identity
                 .scope
                 .as_ref()
-                .is_some_and(|scope| scope.kind == subc_protocol::scope::ScopeKind::Worker)
+                .is_some_and(aft_base::scope_policy::is_coding_worker)
                 && ctx.database_runtime_initializing()
             {
                 let deadline_ms = body.get("deadline_ms").and_then(Value::as_u64);
@@ -664,6 +660,7 @@ impl DatabaseWaits {
             >(body.clone()) else {
                 return Err(decoded);
             };
+            identity.normalize_tool_preset(&mut call.preset);
             if tool_provider::admit_host_catalog(
                 &identity.harness,
                 call.preset.as_deref(),
@@ -673,7 +670,7 @@ impl DatabaseWaits {
             {
                 return Err(decoded);
             }
-            let route_scope = identity.scope.as_ref().map(|stamp| stamp.kind);
+            let route_scope = identity.tool_scope_kind();
             tool_provider::route_head_call_name(&mut call, route_scope);
             if tool_provider::admit_for_session(
                 &call,
@@ -715,8 +712,8 @@ impl DatabaseWaits {
             && tool_provider::head_catalog_key(identity).is_some()
             && matches!(
                 tool_provider::resolve_caller_role(
-                    body.get("preset").and_then(Value::as_str),
-                    identity.scope.as_ref().map(|stamp| stamp.kind),
+                    identity.tool_preset(body.get("preset").and_then(Value::as_str)),
+                    identity.tool_scope_kind(),
                     false,
                 ),
                 Ok(tool_provider::CallerRole::Head)

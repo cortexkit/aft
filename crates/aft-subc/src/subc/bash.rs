@@ -868,6 +868,37 @@ mod default_kill_tests {
         assert_eq!(deferred_wait_limit(true, Some(45_000)).await, 45_000);
     }
 
+    #[tokio::test]
+    async fn personal_subagent_wait_preserves_the_main_chat_hard_limit() {
+        use crate::subc::{route_test_fixtures::chat_route, tool_provider};
+        use subc_protocol::scope::ScopeKind;
+        let (_dir, root) = super::super::test_support::test_root("personal-wait");
+        for (kind, personal, preset, worker) in [
+            (ScopeKind::Head, true, None, false),
+            (ScopeKind::Worker, true, Some("worker"), false),
+            (ScopeKind::Worker, false, Some("worker"), true),
+        ] {
+            let route = chat_route(&root, "wait-chat", kind, personal);
+            let role = tool_provider::resolve_caller_role(
+                route.tool_preset(preset),
+                route.tool_scope_kind(),
+                false,
+            )
+            .unwrap();
+            let caller = WaitLimitCaller::new(
+                role.is_worker(),
+                super::super::runner_notices::runner_route(&route),
+            );
+            assert_eq!(caller.is_worker(), worker);
+            let observed = deferred_wait_limit(caller.is_worker(), None).await;
+            if worker {
+                assert!(observed >= 1_801_900);
+            } else {
+                assert_eq!(observed, 1_800_000);
+            }
+        }
+    }
+
     const CAP_HANDOFF_CASES: [(WaitLimitCaller, &str); 3] = [
         (
             WaitLimitCaller::Primary,

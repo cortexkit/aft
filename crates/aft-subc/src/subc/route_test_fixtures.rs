@@ -63,6 +63,40 @@ pub fn route_identity(root: &ProjectRootId, session_id: &str) -> RouteIdentity {
     route_identity_with_trust(root, session_id, BindTrust::FirstParty)
 }
 
+#[cfg(test)]
+pub(super) fn chat_route(
+    root: &ProjectRootId,
+    session: &str,
+    kind: subc_protocol::scope::ScopeKind,
+    personal: bool,
+) -> RouteIdentity {
+    use subc_protocol::scope::{ScopeAttributes, ScopeStamp};
+    let module_id = if personal {
+        "thalamus-harness"
+    } else {
+        "prefrontal"
+    };
+    let mut identity = route_identity(root, session);
+    let data = Arc::get_mut(&mut identity.0).unwrap();
+    data.role = tool_provider::RouteRole::ToolProviderV1;
+    if let AuthenticatedPrincipal::RouteBind { principal_id, .. } = &mut data.spawn_principal {
+        *principal_id = Some(format!("reserved:{module_id}"));
+    }
+    data.scope = Some(
+        ScopeStamp::new(
+            Principal::Reserved {
+                module_id: module_id.into(),
+            },
+            session,
+            1,
+            kind,
+        )
+        .with_owner_authorized(true)
+        .with_attributes(ScopeAttributes::new().with_personal(personal)),
+    );
+    identity.with_personal_permissions(personal)
+}
+
 pub fn route_identity_with_trust(
     root: &ProjectRootId,
     session_id: &str,
