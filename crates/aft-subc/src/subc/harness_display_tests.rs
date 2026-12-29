@@ -1,6 +1,34 @@
 use super::*;
 use aft_tools::harness_display::{Harness, CAPABILITY, KEY};
 
+#[test]
+fn harness_display_shell_status_does_not_repeat_the_raw_command() {
+    let raw = "PASSWORD=fixture-secret sleep 5";
+    let masked = "PASSWORD=[redacted] sleep 5";
+    let mut result = ToolCallResult {
+        text: "Task is running; last output was [redacted]".into(),
+        response: Response::success("id", json!({"command": raw, "output_preview":"[redacted]"})),
+    };
+    for known in [true, false] {
+        result.response.notices.masked_shell_command = known.then(|| masked.into());
+        tool_dispatch::harness_display::attach(
+            Some(Harness::Pi),
+            "bash_status",
+            &Value::Null,
+            &mut result,
+            Path::new("/fixture"),
+            None,
+        );
+        let display = result.response.notices.harness_display.as_ref().unwrap();
+        assert_eq!(
+            display["details"]["command"],
+            if known { json!(masked) } else { Value::Null }
+        );
+        assert!(!display.to_string().contains("fixture-secret"));
+        assert_eq!(result.response.data["command"], raw);
+    }
+}
+
 #[tokio::test]
 async fn harness_display_is_negotiated_per_trusted_service_bind() {
     let _watcher_disabled = crate::test_env::without_project_watcher();

@@ -241,6 +241,7 @@ impl WriterFrame {
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
+            harness_display: None,
             ack_receipt: None,
             ack_completion: None,
             cancelled_calls: Default::default(),

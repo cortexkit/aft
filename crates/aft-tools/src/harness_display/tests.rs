@@ -19,8 +19,8 @@ fn harness_display_matches_plugin_vectors() {
                     case["root"].as_str().unwrap(),
                 );
                 assert_eq!(
-                    actual.unwrap_or(Value::Null),
-                    case["expected"],
+                    serde_json::to_string(&actual).unwrap(),
+                    serde_json::to_string(&case["expected"]).unwrap(),
                     "{}",
                     path.display()
                 );
@@ -35,16 +35,22 @@ fn harness_display_matches_plugin_vectors() {
 fn harness_display_shortens_diff_before_text_and_keeps_complete_lines() {
     let line = "+ä🌱\n";
     let extra = "read me";
-    let value =
-        bound(json!({"details": {"diff": line.repeat(90_000), "text": extra, "truncated": false}}))
-            .unwrap();
+    let value = bound(
+        json!({"details": {"diff": line.repeat(90_000), "text": extra}}),
+        true,
+    )
+    .unwrap();
     assert!(serde_json::to_vec(&value).unwrap().len() <= MAX_BYTES);
     let diff = value["details"]["diff"].as_str().unwrap();
     assert!(!diff.is_empty());
     assert_eq!(diff.matches(line).count() * line.len(), diff.len());
     assert_eq!(value["details"]["text"], extra);
     assert_eq!(value["details"]["truncated"], true);
-    assert!(bound(json!({"metadata": {"files": ["x".repeat(MAX_BYTES)]}})).is_none());
+    assert!(bound(
+        json!({"metadata": {"files": ["x".repeat(MAX_BYTES)]}}),
+        false
+    )
+    .is_none());
 }
 
 #[test]

@@ -15,10 +15,18 @@ pub(in crate::subc) fn arguments(tool: &str, args: &Value) -> Value {
                 let value = args.get(key)?;
                 Some((
                     key.into(),
-                    if key == "patch" && value.is_string() {
-                        json!("")
-                    } else {
-                        value.clone()
+                    match (key, value.as_str()) {
+                        ("patch", Some(_)) => json!(""),
+                        ("command", Some(command)) => {
+                            json!(aft_base::log_redact::redact_command(command))
+                        }
+                        ("description", Some(description)) => {
+                            json!(aft_base::log_redact::redact_output(description))
+                        }
+                        ("path" | "filePath", Some(path)) if path.starts_with('~') => {
+                            json!(crate::git_root_resolution::expand_tilde(path))
+                        }
+                        _ => value.clone(),
                     },
                 ))
             })
@@ -28,7 +36,8 @@ pub(in crate::subc) fn arguments(tool: &str, args: &Value) -> Value {
 
 pub(in crate::subc) fn enabled(ctx: &AppContext, identity: &RouteIdentity) -> Option<Harness> {
     let harness = identity.harness_display()?;
-    if crate::context::confinement::active() || remote_policy::confined(ctx, identity) != Ok(false)
+    if crate::context::confinement::active()
+        || remote_policy::confinement_from_memory(ctx, identity) != Some(Ok(false))
     {
         return None;
     }
@@ -44,7 +53,10 @@ pub(in crate::subc) fn attach(
     input: Option<crate::edit::display_diff::Input>,
 ) {
     let Some(harness) = harness else { return };
-    if !result.response.success || !result.response.data.is_object() {
+    if !result.response.success
+        || !result.response.data.is_object()
+        || !display::supports(harness, tool)
+    {
         return;
     }
     let mut reply = result.response.data.clone();
@@ -56,6 +68,16 @@ pub(in crate::subc) fn attach(
         reply["success"] = json!(result.response.success);
     }
     reply["text"] = json!(result.text);
+    if matches!(tool, "bash_status" | "bash_kill" | "bash_write") && reply.get("command").is_some()
+    {
+        // The native field remains raw for compatibility. Display only the
+        // spelling the task registry masked with the credentials used at launch.
+        if let Some(command) = &result.response.notices.masked_shell_command {
+            reply["command"] = json!(command);
+        } else if let Some(reply) = reply.as_object_mut() {
+            reply.remove("command");
+        }
+    }
     if let Some(input) = input {
         reply["diff"] = input.diff;
         if let Some(preview) = input.preview {

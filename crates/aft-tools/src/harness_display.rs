@@ -38,6 +38,22 @@ impl Harness {
     }
 }
 
+pub fn supports(harness: Harness, tool: &str) -> bool {
+    match (harness, tool) {
+        (
+            Harness::OpenCode,
+            "bash" | "powershell" | "read" | "edit" | "write" | "apply_patch" | "patch" | "grep"
+            | "glob" | "zoom" | "aft_zoom",
+        ) => true,
+        (
+            Harness::Pi,
+            "bash" | "powershell" | "read" | "edit" | "write" | "search" | "aft_search",
+        ) => true,
+        (Harness::Pi, tool) => pi::passes_details(tool),
+        _ => false,
+    }
+}
+
 pub fn project(
     harness: Harness,
     tool: &str,
@@ -53,7 +69,15 @@ pub fn project(
         Harness::OpenCode => json!({"metadata": opencode::project(tool, args, reply, root)?}),
         Harness::Pi => json!({"details": pi::project(tool, args, reply)?}),
     };
-    let bounded = bound(display);
+    let has_truncated = matches!(
+        (harness, tool),
+        (Harness::OpenCode, "bash" | "powershell" | "grep" | "glob")
+            | (
+                Harness::Pi,
+                "bash" | "powershell" | "edit" | "write" | "grep"
+            )
+    );
+    let bounded = bound(display, has_truncated);
     if bounded.is_none() {
         log::debug!("harness display omitted for {tool}: exceeds the serialized display budget");
     }
@@ -82,15 +106,12 @@ fn live_task(reply: &Value) -> bool {
         })
 }
 
-fn bound(mut value: Value) -> Option<Value> {
+fn bound(mut value: Value, has_truncated: bool) -> Option<Value> {
     if serde_json::to_vec(&value).ok()?.len() <= MAX_BYTES {
         return Some(value);
     }
     for diff in [true, false] {
-        loop {
-            let Some(text) = longest(&mut value, "", diff) else {
-                break;
-            };
+        while let Some(text) = longest(&mut value, "", diff) {
             let prefix = text.floor_char_boundary(text.len() / 2);
             let end = if diff {
                 text[..prefix].rfind('\n').map_or(0, |p| p + 1)
@@ -99,8 +120,10 @@ fn bound(mut value: Value) -> Option<Value> {
             };
             text.truncate(end);
             for envelope in ["metadata", "details"] {
-                if let Some(flag) = value.get_mut(envelope).and_then(|v| v.get_mut("truncated")) {
-                    *flag = Value::Bool(true);
+                if let Some(fields) = value.get_mut(envelope).and_then(Value::as_object_mut) {
+                    if has_truncated || fields.contains_key("truncated") {
+                        fields.insert("truncated".into(), Value::Bool(true));
+                    }
                 }
             }
             if serde_json::to_vec(&value).ok()?.len() <= MAX_BYTES {

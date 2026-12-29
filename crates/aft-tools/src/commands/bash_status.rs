@@ -529,6 +529,8 @@ fn handle_projected(
                 response
             };
             response.notices.settings_protection = snapshot.settings_protection_notice;
+            response.notices.masked_shell_command =
+                snapshot.display_command.map(String::into_boxed_str);
             if inputs_captured == Some(false) && in_flight {
                 let mut response =
                     super::bash_orchestrate::with_input_advice(&response, inputs_copied);
