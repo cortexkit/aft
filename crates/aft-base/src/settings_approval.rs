@@ -11,7 +11,6 @@
 //! [`keeps_user_file`].
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -180,26 +179,31 @@ fn held_back(approval: &dyn SettingsApproval, path: &Path, folder: &Path) -> boo
 /// Settings files of modules whose OpenCode and Pi plugins read the file
 /// themselves, past the service. A change counts there without any approval, so
 /// it needs the usual permission. Take a name out when its plugin stops that.
-const ALSO_READ_BY_PLUGINS: [&str; 2] = ["aft.jsonc", "magic-context.jsonc"];
+const PLUGIN_MODULES: [&str; 2] = ["aft", "magic-context"];
 
 /// The name of `path` as the disk has it, if it is a file directly in the
 /// settings folder whose name ends in `.jsonc`, or could be created as one. A
 /// link is not, and neither is a file with a second name, because its content
 /// may belong somewhere else.
 ///
-/// The files in [`ALSO_READ_BY_PLUGINS`] are left out although the service holds
-/// them back too.
+/// `<module>.jsonc` and `<module>.module.jsonc` keep the usual permission for
+/// modules with old plugins. Creating the module-only file would change what
+/// the module reads the next time it starts.
 fn settings_file_name(path: &Path, folder: &Path) -> Option<String> {
     // Where the disk ignores letter case, `Foo.jsonc` opens `foo.jsonc`. The
     // service spells a module in one way, so use the name of the real file.
     let real = path.canonicalize();
     let name = real.as_deref().unwrap_or(path).file_name()?.to_str()?;
     // On Windows a colon names a stream inside another file.
-    if Path::new(name).extension() != Some(OsStr::new("jsonc"))
-        || name.contains(':')
-        || ALSO_READ_BY_PLUGINS
+    let stem = name.strip_suffix(".jsonc")?;
+    let module = stem
+        .rsplit_once('.')
+        .filter(|(_, suffix)| suffix.eq_ignore_ascii_case("module"))
+        .map_or(stem, |(module, _)| module);
+    if name.contains(':')
+        || PLUGIN_MODULES
             .iter()
-            .any(|file| name.eq_ignore_ascii_case(file))
+            .any(|id| module.eq_ignore_ascii_case(id))
     {
         return None;
     }
