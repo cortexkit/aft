@@ -938,6 +938,17 @@
           "type": "name"
         }
       ]
+    },
+    {
+      "code": "program_door_runs_project_files",
+      "as": "sentence",
+      "about": "Warning in the note under the command on a sandbox escape card for a program that can run project code, when the card does not offer to allow it always.",
+      "values": [
+        {
+          "name": "program",
+          "type": "name"
+        }
+      ]
     }
   ]
 }

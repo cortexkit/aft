@@ -126,3 +126,6 @@ program_door_pin_changed = `{ $program }` has changed since you allowed it.
 
 # Warning in the note under the command on a sandbox escape card for a program that can run project code.
 program_door_runs_project_code = `{ $program }` runs files from this project. With "Always allow", a Fonso can run anything outside the sandbox through it.
+
+# Warning in the note under the command on a sandbox escape card for a program that can run project code, when the card does not offer to allow it always.
+program_door_runs_project_files = `{ $program }` runs files from this project.

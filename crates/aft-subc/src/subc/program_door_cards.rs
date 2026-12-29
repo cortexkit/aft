@@ -114,7 +114,7 @@ fn request(
             None
         },
         command_note: if with_note {
-            Some(command_note(card)?)
+            Some(command_note(card, with_always && card.always.is_some())?)
         } else {
             None
         },
@@ -128,7 +128,7 @@ fn request(
     })
 }
 
-fn command_note(card: &Card) -> Result<CommandNote, ConsentError> {
+fn command_note(card: &Card, offers_always: bool) -> Result<CommandNote, ConsentError> {
     let program = || {
         [(
             card.program.clone(),
@@ -139,7 +139,15 @@ fn command_note(card: &Card) -> Result<CommandNote, ConsentError> {
     for (flag, wording) in [
         (Broad::AnyFolder, words::PROGRAM_DOOR_ANY_FOLDER),
         (Broad::WholeLogin, words::PROGRAM_DOOR_WHOLE_LOGIN),
-        (Broad::RunsProjectCode, words::PROGRAM_DOOR_PROJECT_CODE),
+        (
+            Broad::RunsProjectCode,
+            // The longer sentence names a choice that this card has to offer.
+            if offers_always {
+                words::PROGRAM_DOOR_PROJECT_CODE
+            } else {
+                words::PROGRAM_DOOR_PROJECT_FILES
+            },
+        ),
     ] {
         if card.broad.contains(&flag) {
             clauses.push(wording.text(program()));
@@ -214,6 +222,7 @@ mod tests {
     use super::*;
     use crate::config::SandboxMode;
     use crate::subc::ConsentFuture;
+    use aft_engine::sandbox_spawn::sandbox_escape::AlwaysPrograms;
     use std::sync::Mutex;
 
     fn card() -> Card {
@@ -233,7 +242,23 @@ mod tests {
 
     #[test]
     fn program_door_card_note_joins_all_applicable_approved_phrases() {
-        let request = request(&card(), "key".into(), true, false).unwrap();
+        let mut card = card();
+        // Without the choice "Always allow", the note doesn't speak of it.
+        let plain = request(&card, "key".into(), true, false).unwrap();
+        let note = plain.sandbox_escape.command_note.unwrap();
+        assert!(note
+            .text
+            .contains("`terraform` runs files from this project. `terraform` has"));
+        assert_eq!(
+            note.words["of"][2]["code"],
+            "program_door_runs_project_files"
+        );
+        card.always = Some(AlwaysPrograms {
+            project_root: "/example/project".into(),
+            programs: vec!["/usr/bin/terraform".into()],
+            worktrees: None,
+        });
+        let request = request(&card, "key".into(), true, true).unwrap();
         let fields = request.sandbox_escape;
         let note = fields.command_note.as_ref().unwrap();
         assert_eq!(note.text, concat!(

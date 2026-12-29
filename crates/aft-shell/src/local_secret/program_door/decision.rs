@@ -418,17 +418,30 @@ impl PendingStart {
                         .filter(|_| include_worktrees)
                         .map(PathBuf::from)
                         .collect();
-                    if let Ok(conn) = grants.db.lock() {
-                        let _ = door_grants::insert(
-                            &conn,
-                            &NewGrant {
-                                project_root: Path::new(&offer.project_root),
-                                project_id: self.project_id.as_deref(),
-                                worktrees: &worktrees,
-                                found_path: self.prepared.found_path(),
-                                pin: &self.prepared.grant_pin(),
-                                card_ref: &elicitation_id,
-                            },
+                    let saved = grants
+                        .db
+                        .lock()
+                        .map_err(|_| "database_lock")
+                        .and_then(|conn| {
+                            door_grants::insert(
+                                &conn,
+                                &NewGrant {
+                                    project_root: Path::new(&offer.project_root),
+                                    project_id: self.project_id.as_deref(),
+                                    worktrees: &worktrees,
+                                    found_path: self.prepared.found_path(),
+                                    pin: &self.prepared.grant_pin(),
+                                    card_ref: &elicitation_id,
+                                },
+                            )
+                            .map_err(|_| "database_write")
+                        });
+                    // The yes still counts for this start. The next one asks again.
+                    if let Err(code) = saved {
+                        tracing::warn!(
+                            code,
+                            program = %self.prepared.program(),
+                            "an \"Always allow\" for a program could not be saved"
                         );
                     }
                 }
