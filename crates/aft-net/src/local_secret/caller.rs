@@ -183,6 +183,31 @@ impl CallSession {
         )
     }
 
+    /// For the log after [`Self::verify_tcp`] refused: the first step that fails
+    /// now, with Windows' own error where there is one.
+    #[cfg(windows)]
+    pub fn refused_tcp_step(&self, stream: &std::net::TcpStream) -> String {
+        let last_error = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let Some(pid) = tcp_peer_pid(stream) else {
+            return format!("connection_table:{}", last_error());
+        };
+        let process = match super::windows_job::ProcessHandle::open(pid) {
+            Ok(process) => process,
+            Err(error) => return format!("open:{}", error.raw_os_error().unwrap_or(0)),
+        };
+        if process.identity().is_err() {
+            return format!("identity:{}", last_error());
+        }
+        if !self.job.is_active() {
+            return "job_ended".to_owned();
+        }
+        match self.job.contains(&process.0) {
+            Ok(true) => "none_on_second_look".to_owned(),
+            Ok(false) => "outside_job".to_owned(),
+            Err(error) => format!("job_query:{}", error.raw_os_error().unwrap_or(0)),
+        }
+    }
+
     #[cfg(unix)]
     pub fn verify_peer(
         &self,

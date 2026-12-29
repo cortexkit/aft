@@ -70,6 +70,10 @@ impl Fixture {
             env.extend([
                 ("HOME", home.as_os_str()),
                 ("USERPROFILE", home.as_os_str()),
+                // Git Bash asks this older pair first. A person's variables all
+                // name one folder; here the pair would name the runner's own.
+                ("HOMEDRIVE", OsStr::new("")),
+                ("HOMEPATH", OsStr::new("")),
             ]);
         }
         if deny_egress {

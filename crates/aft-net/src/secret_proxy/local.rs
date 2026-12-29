@@ -140,7 +140,12 @@ impl LocalDelivery {
         socket: tokio::net::TcpStream,
     ) -> Option<(tokio::net::TcpStream, AcceptedPeer)> {
         let slot = self.session.lock();
-        let session = slot.as_ref()?;
+        let Some(session) = slot.as_ref() else {
+            tracing::warn!(
+                "a program connected to a command's sign-in proxy before the command was registered"
+            );
+            return None;
+        };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let caller = session
             .verify_session(
@@ -150,7 +155,17 @@ impl LocalDelivery {
             .ok()?;
         let socket = socket.into_std().ok()?;
         #[cfg(windows)]
-        let caller = session.verify_tcp(&socket, Program::Git).ok()?;
+        let caller = session
+            .verify_tcp(&socket, Program::Git)
+            .and_then(|caller| caller.recheck(session, Program::Git).map(|()| caller))
+            .inspect_err(|_| {
+                tracing::warn!(
+                    code = %session.refused_tcp_step(&socket),
+                    "a program connected to a command's sign-in proxy and could not be verified"
+                );
+            })
+            .ok()?;
+        #[cfg(not(windows))]
         caller.recheck(session, Program::Git).ok()?;
         let retained = std::sync::Arc::new(socket.try_clone().ok()?);
         Some((

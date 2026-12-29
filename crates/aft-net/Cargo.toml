@@ -46,6 +46,7 @@ tokio-rustls.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
 tower-layer = "0.3"
 tower-service = "0.3"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 url = "2"
 zeroize = "1"
 # HPKE disables the Dalek defaults; erase temporary private keys.
