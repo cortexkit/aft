@@ -134,7 +134,7 @@ pub(super) fn append_ending_notices(
         output_preview,
         metadata.app_launch_blocked,
         metadata.missed_login.as_ref(),
-        metadata.saved_key_write_refused,
+        metadata.sandbox_saved_key_raised && metadata.saved_key_write_refused,
         metadata.macos_exec_refusal,
         trailer.as_deref(),
     );

@@ -1,75 +1,74 @@
-//! Write diagnostics that explain a failed command confined for a saved key.
+//! Diagnostics that explain a failed command confined for a saved key.
 
-pub(super) const NOTICE: &str = "This command names a saved key, so it ran in a closed sandbox that may write in fewer places than other commands: mainly the project's folder and its own temporary folder.";
+pub(super) const NOTICE: &str = "This command ran in the closed sandbox, because its text names a saved key ({{ck-secret:…}}). There it can't read saved logins, and it can write only in the project, $TMPDIR and other allowed places.";
 
 pub(super) fn shown(lines: &[String]) -> bool {
-    lines.iter().any(|line| refused_write(line))
+    lines.iter().any(|line| refused(line))
 }
 
-fn refused_write(line: &str) -> bool {
+fn refused(line: &str) -> bool {
+    if line.contains(": Permission denied (publickey") {
+        return true;
+    }
     let Some((diagnostic, reason)) = line.rsplit_once(": ") else {
         return false;
     };
     if !matches!(
         reason,
-        "Operation not permitted" | "Permission denied" | "Read-only file system"
+        "Operation not permitted"
+            | "Permission denied"
+            | "Read-only file system"
+            | "Access is denied"
+            | "Access is denied."
     ) {
         return false;
     }
-    // These tools name what they tried to change. Some print an explicit write
-    // action (GNU tools); others print just the affected path (BSD tools).
-    const WRITE_TOOLS: &[&str] = &["touch", "mkdir", "rmdir", "rm", "unlink", "tee", "truncate"];
-    const WRITE_ACTIONS: &[&str] = &[
-        "cp: cannot create regular file ",
-        "cp: cannot create directory ",
-        "mv: cannot move ",
-        "install: cannot create ",
-        "chmod: changing permissions of ",
-        "sed: couldn't open temporary file ",
-    ];
-    let names_path = |part: &str| !part.trim().is_empty();
-    if WRITE_ACTIONS
-        .iter()
-        .any(|prefix| diagnostic.strip_prefix(prefix).is_some_and(names_path))
+    let lower = diagnostic.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.starts_with("ssh: connect to host ")
+        || lower.starts_with("curl: ")
+        || lower.starts_with("wget: ")
+        || lower.starts_with("http ")
+        || lower == "remote"
+        || lower.starts_with("remote:")
+        || lower.starts_with("remote ")
+        || lower == "server"
+        || lower.starts_with("server:")
+        || lower.starts_with("server ")
+        || lower == "api"
+        || lower.starts_with("api:")
+        || lower.starts_with("api ")
     {
-        return true;
+        return false;
     }
-    if diagnostic
-        .split_once(": ")
-        .is_some_and(|(tool, path)| WRITE_TOOLS.contains(&tool) && names_path(path))
-    {
-        return true;
-    }
-
-    // Bash's Permission denied can also mean it couldn't *execute* the path.
-    // A read-only filesystem, unlike an execute bit, prevents a redirection.
-    reason == "Read-only file system"
-        && diagnostic.split_once(": ").is_some_and(|(tool, rest)| {
-            matches!(tool, "bash" | "/bin/bash" | "sh" | "/bin/sh")
-                && names_path(rest.rsplit_once(": ").map_or(rest, |(_, path)| path))
-        })
+    !diagnostic.is_empty()
 }
 
 #[cfg(test)]
 #[test]
-fn saved_key_write_requires_a_write_diagnostic() {
+fn saved_key_write_matches_read_and_write_refusals() {
     for line in [
-        "touch: cannot touch '/outside/item': Permission denied",
-        "mkdir: /outside/folder: Operation not permitted",
-        "cp: cannot create regular file '/outside/item': Read-only file system",
-        "bash: line 1: /outside/item: Read-only file system",
+        "touch: /outside/item: Permission denied",
+        "cat: /etc/secret: Operation not permitted",
+        "cp: cannot open '/etc/source' for reading: Permission denied",
+        "bash: /outside/item: Read-only file system",
+        "C:\\outside\\item: Access is denied.",
+        "git@example.test: Permission denied (publickey).",
     ] {
-        assert!(refused_write(line), "{line}");
+        assert!(shown(&[line.to_owned()]), "{line}");
     }
     for line in [
-        "git@example.test: Permission denied (publickey).",
-        "ssh: connect to host example.test port 22: Permission denied",
+        "file not found",
         "HTTP 403: Permission denied",
-        "cat: /etc/secret: Permission denied",
-        "cp: cannot open '/etc/source' for reading: Permission denied",
-        "bash: line 1: /usr/bin/script: Permission denied",
-        "previous output: touch: /outside/item: Permission denied",
+        "server: Permission denied",
+        "remote: Permission denied",
+        "remote server: Permission denied",
+        "API: Permission denied",
+        "curl: (22) server response: Permission denied",
+        "fatal: https://example.test: Permission denied",
+        "Permission denied, please try again.",
+        "ssh: connect to host example.test port 22: Permission denied",
     ] {
-        assert!(!refused_write(line), "{line}");
+        assert!(!shown(&[line.to_owned()]), "{line}");
     }
 }

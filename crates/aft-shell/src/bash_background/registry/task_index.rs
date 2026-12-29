@@ -195,7 +195,8 @@ impl BgTask {
             sudo_refusal: metadata.sudo_refusal.clone(),
             app_launch_blocked: metadata.app_launch_blocked,
             missed_login: metadata.missed_login.clone(),
-            saved_key_write_refused: metadata.saved_key_write_refused,
+            saved_key_write_refused: metadata.sandbox_saved_key_raised
+                && metadata.saved_key_write_refused,
             macos_exec_refusal: metadata.macos_exec_refusal,
             settings_protection_notice: metadata.settings_protection_notice,
             changed_files: None,
