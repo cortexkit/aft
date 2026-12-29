@@ -620,6 +620,7 @@ pub(crate) fn append_ending_notices(
         snapshot.missed_login.as_ref(),
         snapshot.saved_key_write_refused,
         snapshot.macos_exec_refusal,
+        snapshot.windows_msys_refusal,
         trailer.as_deref(),
     );
 }

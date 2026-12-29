@@ -197,6 +197,7 @@ impl BgTask {
             missed_login: metadata.missed_login.clone(),
             saved_key_write_refused: metadata.saved_key_write_refused,
             macos_exec_refusal: metadata.macos_exec_refusal,
+            windows_msys_refusal: metadata.windows_msys_refusal,
             settings_protection_notice: metadata.settings_protection_notice,
             changed_files: None,
             info: BgTaskInfo {
