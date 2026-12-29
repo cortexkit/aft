@@ -17,6 +17,9 @@ struct Transport {
     withdrawals: AtomicUsize,
     lose_first_reply: bool,
     payloads: Mutex<Vec<Value>>,
+    answer: Option<&'static str>,
+    reported: Notify,
+    reports: Mutex<Vec<Value>>,
 }
 
 impl ConsentTransport for Transport {
@@ -39,7 +42,16 @@ impl ConsentTransport for Transport {
             "consent.await" => {
                 assert_eq!(call.params["elicitation_id"], ELICITATION_ID);
                 self.read.notify_one();
-                Box::pin(std::future::pending())
+                if let Some(answer) = self.answer {
+                    let mut record = self.payloads.lock().unwrap()[0].clone();
+                    record["elicitation_id"] = json!(ELICITATION_ID);
+                    record["state"] = json!("answered");
+                    record["answered_choice_id"] = json!(answer);
+                    record["metadata"] = json!({"answered_by": "user"});
+                    Box::pin(async move { Ok(record) })
+                } else {
+                    Box::pin(std::future::pending())
+                }
             }
             "consent.withdraw" => {
                 assert_eq!(call.params["elicitation_id"], ELICITATION_ID);
@@ -47,9 +59,48 @@ impl ConsentTransport for Transport {
                 self.withdrawn.notify_one();
                 Box::pin(async { Ok(json!({"state":"withdrawn"})) })
             }
+            "consent.report_execution" => {
+                self.reports.lock().unwrap().push(call.params);
+                self.reported.notify_one();
+                Box::pin(async { Ok(json!({})) })
+            }
             _ => panic!("unexpected method {}", call.method),
         }
     }
+}
+
+#[tokio::test]
+async fn program_door_card_reports_a_run_once_answer_dropped_before_handoff() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let registry = BgTaskRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let id = registry.spawn(
+            SpawnPlan::Unsandboxed, "sleep 30", "door-lifetime".into(), root.into(),
+            Default::default(), HardKill::After(Duration::from_secs(15)), None,
+            root.into(), 1, true, false, Some(root.into()),
+        ).unwrap();
+        let task = registry.test_task(&id).unwrap();
+        let db = Arc::new(aft_db::db::DbMutex::new(aft_db::db::open(&root.join("card.db")).unwrap()));
+        let transport = Arc::new(Transport { answer: Some("run_once"), ..Transport::default() });
+        let ask = QueuedDoorCards {
+            transport: transport.clone(), scope: scope(), project_root: root.into(),
+            session: "door-lifetime".into(), db: db.clone(), runtime: tokio::runtime::Handle::current(),
+        }.ask();
+        let queue = Arc::new(CommandQueue::default());
+        let turn = queue.enter().await.unwrap();
+        transport.receipt.notify_one();
+        let answer = ask(card(root.into()), turn.card(registry.clone(), task, "vercel deploy".into())).await;
+        assert!(matches!(&answer, CardAnswer::RunOnce { report: Some(_), .. }));
+        assert!(transport.reports.lock().unwrap().is_empty());
+        drop(answer);
+        transport.reported.notified().await;
+        assert_eq!(*transport.reports.lock().unwrap(), [json!({
+            "elicitation_id": ELICITATION_ID, "execution": "approved_not_executed", "reason": "refused_at_dispatch"
+        })]);
+        assert!(!cards::has_pending(&db.lock().unwrap()).unwrap());
+        registry.kill(&id, "door-lifetime").unwrap();
+    }).await.unwrap();
 }
 
 fn scope() -> AuthorizationStamp {

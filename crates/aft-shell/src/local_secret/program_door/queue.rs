@@ -199,7 +199,7 @@ impl Inputs {
     fn execution<'a>(
         &'a self,
         registry: &'a BgTaskRegistry,
-        task: &'a BgTask,
+        task: &'a Arc<BgTask>,
         turn: &'a Turn,
         connection: &'a Connection,
     ) -> Execution<'a> {
@@ -316,7 +316,7 @@ async fn adjudicate(
     };
     match resolution {
         Resolution::Reply { reply, .. } => send_reply(&mut connection, &reply).await,
-        Resolution::HandedOff { .. } => Ok(()),
+        Resolution::HandedOff => Ok(()),
     }
 }
 

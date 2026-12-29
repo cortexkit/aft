@@ -6,6 +6,7 @@ use aft_db::login_files::{cargo_credential_denies, credential_floor_paths};
 /// Credential clients may use HOME, the password database, or explicit config
 /// overrides. Include read/write denies for every location at every non-Off level,
 /// without private-store exceptions. Backends enforce them or report their limits.
+#[cfg(windows)]
 pub(super) fn add_credential_floor(
     profile: &mut SandboxProfile,
     home: &Path,
@@ -14,11 +15,31 @@ pub(super) fn add_credential_floor(
     let account = credential_account_home().map_err(|error| {
         format!("cannot resolve account home for the credential floor: {error}")
     })?;
+    add_credential_floor_with_account_home(profile, home, &account, roots)
+}
+
+#[cfg(unix)]
+pub(super) fn add_local_credential_floor(
+    profile: &mut SandboxProfile,
+    home: &Path,
+    roots: &[PathBuf],
+    storage: PathBuf,
+) -> Result<(), String> {
+    let account = credential_account_home().map_err(|error| {
+        format!("cannot resolve account home for the credential floor: {error}")
+    })?;
     #[cfg(target_os = "linux")]
     for home in [home, &account] {
         create_missing_ssh_folder(home);
     }
-    add_credential_floor_with_account_home(profile, home, &account, roots)
+    let results = crate::local_secret::program_door::results::prepare_root(&storage)
+        .map_err(|error| format!("cannot protect the program door results directory: {error}"))?;
+    apply_floor(profile, home, &account, roots, Some(results))?;
+    #[cfg(target_os = "macos")]
+    // Take only the daemon's inherited socket, not sockets set up for a call.
+    // The final canonicalization retains both spellings.
+    profile.socket_deny.extend(super::operator_ssh_agent());
+    Ok(())
 }
 
 /// Bubblewrap can close only a folder that exists. Where `~/.ssh` is missing, a command
@@ -67,14 +88,28 @@ fn credential_account_home() -> std::io::Result<PathBuf> {
     crate::production_storage::account_home()
 }
 
+#[cfg(any(target_os = "linux", windows))]
 pub(super) fn add_credential_floor_with_account_home(
     profile: &mut SandboxProfile,
     home: &Path,
     account: &Path,
     roots: &[PathBuf],
 ) -> Result<(), String> {
-    let (denies, cargo_homes) =
+    apply_floor(profile, home, account, roots, None)
+}
+
+fn apply_floor(
+    profile: &mut SandboxProfile,
+    home: &Path,
+    account: &Path,
+    roots: &[PathBuf],
+    results: Option<PathBuf>,
+) -> Result<(), String> {
+    let (mut denies, cargo_homes) =
         credential_floor_paths(home, Some(account), roots, |key| std::env::var_os(key))?;
+    // Treat results like a login directory on every backend. In particular,
+    // bubblewrap needs the mask and Landlock needs the read and write fence.
+    denies.extend(results);
     #[cfg(unix)]
     let before_floor = profile.write_deny.len();
     profile.read_deny.extend(denies.iter().cloned());

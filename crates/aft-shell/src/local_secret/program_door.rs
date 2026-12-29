@@ -7,6 +7,7 @@ mod display;
 mod environment;
 mod launch;
 pub mod queue;
+pub mod results;
 mod search_path;
 mod shim_policy;
 mod shim_script;
@@ -135,6 +136,7 @@ pub struct Start {
 #[derive(Clone)]
 pub struct LaunchTarget {
     pub executable: PathBuf,
+    pub(crate) result_storage: Arc<PathBuf>,
     pub task_id: Arc<str>,
     pub session_id: Arc<str>,
     pub scopes: Arc<CallScopes>,
@@ -144,6 +146,7 @@ pub struct LaunchTarget {
 
 struct LaunchInventory {
     programs: BTreeMap<String, PathBuf>,
+    result_storage: Arc<PathBuf>,
     policies: BTreeMap<String, aft_base::config::SandboxProgramPolicy>,
     task_id: Arc<str>,
     session_id: Arc<str>,
@@ -211,6 +214,7 @@ async fn receive(
         }
         Some(LaunchTarget {
             executable: executable.clone(),
+            result_storage: launch.result_storage.clone(),
             task_id: launch.task_id.clone(),
             session_id: launch.session_id.clone(),
             scopes: launch.scopes.clone(),

@@ -536,6 +536,10 @@ impl BgTaskRegistry {
             compressed,
         );
         metadata.harness = metadata.harness.or_else(|| self.fallback_db_harness());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if door.is_some() {
+            metadata.program_door_results = Some(Vec::new());
+        }
         if host_sudo {
             metadata.execution_mode = Some("host_sudo".into());
         }

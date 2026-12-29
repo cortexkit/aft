@@ -16,6 +16,7 @@ pub(crate) struct DoorLaunch {
     pub eligible: EligibleDoor,
     pub decision: Decision,
     pub policies: BTreeMap<String, SandboxProgramPolicy>,
+    pub result_storage: std::path::PathBuf,
 }
 
 pub(crate) struct TaskDoor {
@@ -49,6 +50,7 @@ impl DoorLaunch {
         let scopes = Arc::new(self.eligible.scopes().clone());
         let inventory = LaunchInventory {
             programs: programs.clone(),
+            result_storage: Arc::new(self.result_storage),
             policies: self.policies.clone(),
             task_id: Arc::from(task.paths.task_id.as_str()),
             session_id: Arc::from(session_id),

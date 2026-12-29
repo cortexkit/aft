@@ -1,6 +1,7 @@
 use super::{BgTask, BgTaskRegistry};
 use crate::late_result_bus::grant_revokes::Gate;
 use crate::local_secret::helper::Connection;
+use crate::local_secret::program_door::results::{StartAudit, StartReason};
 use crate::local_secret::program_door::{OmittedNames, PreparedStart};
 use crate::sandbox_spawn::sandbox_escape::is_registered_worktree_of;
 use aft_base::project_permission::ProjectLookup;
@@ -9,6 +10,8 @@ use aft_db::db::DbMutex;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 pub struct SavedDoorGrants<'a> {
@@ -33,15 +36,21 @@ impl BgTaskRegistry {
     /// a grant row. Call on a blocking thread; no grant is reserved while queued.
     pub fn try_start_saved_door_program(
         &self,
-        task: &BgTask,
+        task: &Arc<BgTask>,
         grants: SavedDoorGrants<'_>,
         start: PreparedStart,
         connection: &Connection,
         omitted: &OmittedNames,
+        received_at: Instant,
     ) -> io::Result<SavedDoorStart> {
         let pin = start.grant_pin();
         match grants.handoff_if_covered(&pin, start, |start| {
-            self.start_door_program(task, start, connection, omitted)
+            let audit = StartAudit {
+                reason: StartReason::Saved,
+                received_at,
+                report: None,
+            };
+            self.start_door_program(task, start, connection, omitted, audit)
         }) {
             Ok(result) => result.map(|()| SavedDoorStart::HandedOff),
             Err((coverage, start)) => Ok(SavedDoorStart::NotCovered {

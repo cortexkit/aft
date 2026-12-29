@@ -22,6 +22,9 @@ pub fn with_supervisor_for_test<T>(path: std::path::PathBuf, run: impl FnOnce() 
     run()
 }
 use crate::local_secret::helper::Connection;
+use crate::local_secret::program_door::results::{
+    read_results, StartAudit, StartOutcome, StartResult,
+};
 use crate::local_secret::program_door::{OmittedNames, PreparedStart, SUPERVISOR_ARG};
 use crate::local_secret::refusal::SudoRefusal;
 use aft_base::pinned_dir::PinnedDir;
@@ -31,7 +34,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 const PREFIX: &str = "door-start-";
 
@@ -116,6 +119,60 @@ fn control(paths: &TaskPaths) -> io::Result<std::sync::Arc<PinnedDir>> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(task.dirs.control)
+}
+
+fn saved_door_results(metadata: &PersistedTask, paths: &TaskPaths) -> Option<Vec<StartResult>> {
+    metadata.program_door_results.as_ref()?;
+    let mut storage = super::super::persistence::task_store_root(&paths.session_dir)?;
+    if metadata
+        .harness
+        .as_deref()
+        .is_some_and(|harness| storage.file_name().is_some_and(|name| name == harness))
+    {
+        storage = storage.parent().unwrap_or(storage);
+    }
+    Some(read_results(storage, &paths.task_id))
+}
+
+pub(super) fn restore_door_results(metadata: &mut PersistedTask, paths: &TaskPaths) -> bool {
+    let Some(results) = saved_door_results(metadata, paths) else {
+        return false;
+    };
+    // The result directory, not the general task JSON, is the evidence. Rebuild
+    // the mirror so a partial checkpoint cannot hide a start recovered from disk.
+    if metadata.program_door_results.as_deref().unwrap_or_default() == results.as_slice() {
+        false
+    } else {
+        metadata.program_door_results = Some(results);
+        true
+    }
+}
+
+pub(super) fn rendered_door_results(
+    metadata: &PersistedTask,
+    paths: Option<&TaskPaths>,
+) -> Option<String> {
+    let results = paths.and_then(|paths| saved_door_results(metadata, paths));
+    let results = results
+        .as_deref()
+        .or(metadata.program_door_results.as_deref())?;
+    let lines: Vec<_> = results.iter().filter_map(StartResult::reply_line).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn merge_result(results: &mut Vec<StartResult>, result: StartResult) -> bool {
+    match results.binary_search_by(|prior| prior.start_id.cmp(&result.start_id)) {
+        Ok(index) => {
+            if results[index] != result {
+                crate::slog_warn!("program door: ignoring conflicting start result");
+            }
+            false
+        }
+        Err(index) => {
+            results.insert(index, result);
+            true
+        }
+    }
 }
 
 pub(super) fn recover_door_starts(metadata: &PersistedTask, paths: &TaskPaths) {
@@ -206,10 +263,11 @@ impl BgTaskRegistry {
     /// loop. Returning success means the supervisor, not AFT, owns the socket.
     pub fn start_door_program(
         &self,
-        task: &BgTask,
-        start: PreparedStart,
+        task: &Arc<BgTask>,
+        mut start: PreparedStart,
         connection: &Connection,
         omitted: &OmittedNames,
+        audit: StartAudit,
     ) -> io::Result<()> {
         let control = control(&task.paths)?;
         let mut random = [0; 8];
@@ -217,6 +275,7 @@ impl BgTaskRegistry {
         let number = format!("{:016x}", u64::from_ne_bytes(random));
         let name = std::ffi::OsString::from(format!("{PREFIX}{number}"));
         let program = start.program().to_owned();
+        let result = start.prepare_result(&task.paths.task_id, &number)?;
         let omitted_names = start.omitted().to_vec();
         #[cfg(not(feature = "test-support"))]
         let executable = crate::pinned_executable::path()?;
@@ -315,13 +374,41 @@ impl BgTaskRegistry {
                 write
             })?;
         }
+        let registry = self.clone();
+        let task = task.clone();
         staged.reap(move |status| {
+            let result = result.read();
+            audit.settle(
+                &program,
+                result
+                    .as_ref()
+                    .map_or(StartOutcome::OutcomeUnknown, |r| r.outcome),
+            );
+            if let Some(result) = result {
+                registry.save_door_result(&task, result);
+            }
             if status.is_some() {
                 forget(control.path(), &number);
                 let _ = control.remove_file(&name);
             }
         });
         Ok(())
+    }
+
+    fn save_door_result(&self, task: &BgTask, result: StartResult) {
+        let mut db = super::DeferredDbWrites::new(self, task);
+        let Ok(mut state) = task.lock_state() else {
+            return;
+        };
+        let results = state
+            .metadata
+            .program_door_results
+            .get_or_insert_with(Vec::new);
+        if merge_result(results, result) {
+            if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
+                crate::slog_warn!("program door: could not checkpoint start result: {error}");
+            }
+        }
     }
 
     pub(super) fn terminate_door_starts(&self, paths: &TaskPaths, reason: &str) -> DoorStop {
@@ -420,6 +507,51 @@ impl BgTaskRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_door_results_replay_recovers_a_start_the_old_process_never_checkpointed() {
+        use super::super::super::persistence::{allocate_task_layout, read_task_at, write_task_at};
+        use crate::local_secret::program_door::results::{ResultSlot, Visibility};
+        let storage = tempfile::tempdir().unwrap();
+        let root = storage.path();
+        let namespaced = root.join("opencode");
+        let task = allocate_task_layout(&namespaced, "replayed-session").unwrap();
+        let id = task.paths.task_id.clone();
+        let mut metadata = PersistedTask::starting(
+            id.clone(),
+            "replayed-session".into(),
+            "added-cli deploy".into(),
+            root.into(),
+            Some(root.into()),
+            None,
+            false,
+            false,
+        );
+        metadata.harness = Some("opencode".into());
+        metadata.program_door_results = Some(Vec::new());
+        metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+        write_task_at(&task, &metadata).unwrap();
+        ResultSlot::new(root, &id, "0000000000000001", Visibility::OutsideSandbox)
+            .unwrap()
+            .write("added-cli deploy", StartOutcome::Executed)
+            .unwrap();
+        assert!(read_task_at(&task)
+            .unwrap()
+            .program_door_results
+            .unwrap()
+            .is_empty());
+
+        let registry = BgTaskRegistry::default();
+        registry
+            .rehydrate_resolved_task(metadata, task.paths.clone(), "replayed-session")
+            .unwrap();
+        let records = read_task_at(&task).unwrap().program_door_results.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].reply_line().as_deref(),
+            Some("Ran outside the sandbox: `added-cli deploy`.")
+        );
+    }
 
     #[test]
     fn program_door_recovery_rejects_forged_ownership_and_stop_uses_memory() {

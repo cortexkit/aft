@@ -1,5 +1,6 @@
 use super::super::helper::Connection;
 use super::client::FORWARDED;
+use super::results::{ResultSlot, StartOutcome, Visibility};
 use super::{
     check_directory, shown_call, Descriptors, End, OutsideEnvironment, ProgramIdentity, Reply,
     Start, Stop,
@@ -13,7 +14,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,7 @@ struct Call {
     environment: Vec<(OsString, OsString)>,
     shown: String,
     gh_owners: Option<DoorOwners>,
+    result: Option<ResultSlot>,
 }
 
 /// Keep the text shown for approval, the authorized executable's identity and
@@ -39,6 +41,7 @@ pub struct PreparedStart {
     call: Call,
     descriptors: Descriptors,
     omitted: Vec<OsString>,
+    result_storage: Option<std::sync::Arc<PathBuf>>,
 }
 
 impl PreparedStart {
@@ -64,9 +67,11 @@ impl PreparedStart {
                 environment: environment.values.into_iter().collect(),
                 shown,
                 gh_owners: start.gh_owners,
+                result: None,
             },
             descriptors: start.descriptors,
             omitted,
+            result_storage: start.target.map(|target| target.result_storage),
         })
     }
 
@@ -78,6 +83,16 @@ impl PreparedStart {
     }
     pub fn omitted(&self) -> &[OsString] {
         &self.omitted
+    }
+
+    pub(crate) fn prepare_result(&mut self, task: &str, start: &str) -> io::Result<ResultSlot> {
+        let storage = self
+            .result_storage
+            .as_ref()
+            .ok_or(io::ErrorKind::NotFound)?;
+        let slot = ResultSlot::new(storage, task, start, Visibility::OutsideSandbox)?;
+        self.call.result = Some(slot.clone());
+        Ok(slot)
     }
 
     /// Path shown on the Always offer. Launchers may use this spelling to
@@ -276,8 +291,14 @@ fn supervise(
     notices: Vec<String>,
     descriptors: Descriptors,
 ) -> io::Result<()> {
+    let checkpoint = |outcome| {
+        if let Some(slot) = &call.result {
+            let _ = slot.write(&call.shown, outcome);
+        }
+    };
     client.set_nonblocking(true)?;
     if !client_alive(&client) {
+        checkpoint(StartOutcome::ApprovedNotExecuted);
         return Ok(());
     }
     let cwd = match check_directory(
@@ -286,7 +307,10 @@ fn supervise(
         descriptors.working_directory.as_fd(),
     ) {
         Ok(cwd) => cwd,
-        Err(reason) => return reply(&mut client, Reply::Refused { reason }),
+        Err(reason) => {
+            checkpoint(StartOutcome::ApprovedNotExecuted);
+            return reply(&mut client, Reply::Refused { reason });
+        }
     };
     for signal in FORWARDED {
         // SAFETY: the supervisor stays alive to wait when it signals its group.
@@ -304,14 +328,17 @@ fn supervise(
         .stderr(Stdio::from(descriptors.stderr));
     use_directory_and_signals(&mut program, cwd);
     if !call.executable.matches_current() {
+        checkpoint(StartOutcome::ApprovedNotExecuted);
         return reply(&mut client, Reply::Refused { reason: Stop::Line {
             line: format!("`{}` changed after the person was asked, so it didn't start. Start it again to ask again.", call.program),
         }});
     }
     if !client_alive(&client) {
+        checkpoint(StartOutcome::ApprovedNotExecuted);
         return Ok(());
     }
     if call.gh_owners.is_some_and(|owners| !owners.is_current()) {
+        checkpoint(StartOutcome::ApprovedNotExecuted);
         return reply(
             &mut client,
             Reply::Refused {
@@ -324,14 +351,17 @@ fn supervise(
     let mut child = match program.spawn() {
         Ok(child) => child,
         Err(_) => {
+            checkpoint(StartOutcome::ApprovedNotExecuted);
             return reply(
                 &mut client,
                 Reply::Refused {
                     reason: Stop::Protocol,
                 },
-            )
+            );
         }
     };
+    // Send launch evidence before the shim can exit and the shell can finish.
+    checkpoint(StartOutcome::Executed);
     if reply(
         &mut client,
         Reply::Started {

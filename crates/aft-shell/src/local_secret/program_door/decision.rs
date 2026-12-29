@@ -1,6 +1,7 @@
 //! Adjudicate a non-sudo start. The launch owner opens at most one card per
 //! command and cancels open cards when the client or command ends.
 
+use super::results::{OnceReport, StartAudit, StartReason};
 use super::{check_directory, shown_call, EnvironmentSources, OmittedNames, OutsideEnvironment};
 use super::{PreparedStart, ProgramIdentity, Reply, Request, Start, Stop};
 use crate::bash_background::registry::{BgTask, SavedDoorGrants, SavedDoorStart};
@@ -192,7 +193,7 @@ fn closed_argument(request: &Request, places: &[PathBuf]) -> Option<Stop> {
 
 pub struct Execution<'a> {
     pub registry: &'a BgTaskRegistry,
-    pub task: &'a BgTask,
+    pub task: &'a std::sync::Arc<BgTask>,
     pub grants: Option<SavedDoorGrants<'a>>,
     pub omitted: &'a OmittedNames,
     pub connection: &'a Connection,
@@ -231,6 +232,7 @@ pub enum NegativeAnswer {
 pub enum CardAnswer {
     RunOnce {
         elicitation_id: String,
+        report: Option<OnceReport>,
     },
     Always {
         elicitation_id: String,
@@ -244,18 +246,14 @@ pub enum Resolution {
     Reply {
         reply: Reply,
         remember: Option<NegativeAnswer>,
-        run_once_card: Option<String>,
     },
-    HandedOff {
-        run_once_card: Option<String>,
-    },
+    HandedOff,
 }
 
 fn resolved(reply: Reply) -> Resolution {
     Resolution::Reply {
         reply,
         remember: None,
-        run_once_card: None,
     }
 }
 
@@ -323,12 +321,10 @@ impl Candidate {
                 prepared,
                 execution.connection,
                 execution.omitted,
+                received_at,
             ) {
                 Ok(SavedDoorStart::HandedOff) => {
-                    log(&program, "outside", "saved", received_at);
-                    return DecisionStep::Resolved(Resolution::HandedOff {
-                        run_once_card: None,
-                    });
+                    return DecisionStep::Resolved(Resolution::HandedOff);
                 }
                 Ok(SavedDoorStart::NotCovered {
                     start,
@@ -344,7 +340,7 @@ impl Candidate {
             return DecisionStep::Resolved(execution.handoff(
                 prepared,
                 None,
-                "setting",
+                StartReason::Setting,
                 received_at,
             ));
         }
@@ -410,13 +406,15 @@ impl PendingStart {
     /// supervisor before returning.
     pub fn settle(self, execution: &Execution<'_>, answer: CardAnswer) -> Resolution {
         match answer {
-            CardAnswer::RunOnce { elicitation_id } if !elicitation_id.is_empty() => execution
-                .handoff(
-                    self.prepared,
-                    Some(elicitation_id),
-                    "run_once",
-                    self.received_at,
-                ),
+            CardAnswer::RunOnce {
+                elicitation_id,
+                report,
+            } if !elicitation_id.is_empty() => execution.handoff(
+                self.prepared,
+                report,
+                StartReason::RunOnce,
+                self.received_at,
+            ),
             CardAnswer::Always {
                 elicitation_id,
                 include_worktrees,
@@ -464,7 +462,7 @@ impl PendingStart {
                         );
                     }
                 }
-                execution.handoff(self.prepared, None, "always", self.received_at)
+                execution.handoff(self.prepared, None, StartReason::Always, self.received_at)
             }
             CardAnswer::Negative(answer) => {
                 let reason = match answer {
@@ -475,7 +473,6 @@ impl PendingStart {
                 Resolution::Reply {
                     reply: negative_line(answer, &self.card.command),
                     remember: Some(answer),
-                    run_once_card: None,
                 }
             }
             _ => {
@@ -500,24 +497,24 @@ impl Execution<'_> {
     fn handoff(
         &self,
         prepared: PreparedStart,
-        run_once_card: Option<String>,
-        reason: &'static str,
+        report: Option<OnceReport>,
+        reason: StartReason,
         received_at: Instant,
     ) -> Resolution {
-        let program = prepared.program().to_owned();
-        match self
-            .registry
-            .start_door_program(self.task, prepared, self.connection, self.omitted)
-        {
-            Ok(()) => {
-                log(&program, "outside", reason, received_at);
-                Resolution::HandedOff { run_once_card }
-            }
-            Err(_) => Resolution::Reply {
-                reply: refused(Stop::Protocol),
-                remember: None,
-                run_once_card,
-            },
+        let audit = StartAudit {
+            reason,
+            received_at,
+            report,
+        };
+        match self.registry.start_door_program(
+            self.task,
+            prepared,
+            self.connection,
+            self.omitted,
+            audit,
+        ) {
+            Ok(()) => Resolution::HandedOff,
+            Err(_) => resolved(refused(Stop::Protocol)),
         }
     }
 }

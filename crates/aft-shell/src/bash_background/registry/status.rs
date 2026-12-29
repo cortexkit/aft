@@ -178,6 +178,10 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         .as_ref()
         .and_then(|call| display_text(&metadata, None, call.description.as_deref()?));
     BgTaskSnapshot {
+        #[cfg(unix)]
+        program_door_result_note: super::program_starts::rendered_door_results(&metadata, None),
+        #[cfg(not(unix))]
+        program_door_result_note: None,
         execution_mode: metadata.execution_mode.clone(),
         sudo_refusal: metadata.sudo_refusal.clone(),
         app_launch_blocked: metadata.app_launch_blocked,
@@ -720,6 +724,8 @@ impl BgTaskRegistry {
                 );
             }
         }
+        #[cfg(unix)]
+        super::program_starts::restore_door_results(&mut metadata, &resolved.paths);
         let row = metadata.to_bash_task_row("", &resolved.paths).ok()?;
         let mut snapshot = terminal_db_row_snapshot(row, metadata.clone());
         let buffer = BgBuffer::registered(&resolved.paths, metadata.mode.clone());

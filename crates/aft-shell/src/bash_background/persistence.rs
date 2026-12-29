@@ -453,6 +453,10 @@ pub(super) fn sandbox_marker_present(paths: &TaskPaths) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedTask {
+    /// Present only on launches with a door. AFT folds in each supervisor's result.
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_door_results: Option<Vec<crate::local_secret::program_door::results::StartResult>>,
     /// Absent in older task files. Approved sudo is direct host execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<String>,
@@ -817,6 +821,8 @@ impl PersistedTask {
         let completion_has_secret_placeholders = Some(!super::secrets::labels(&command).is_empty());
         let metadata = Self {
             schema_version: SCHEMA_VERSION,
+            #[cfg(unix)]
+            program_door_results: None,
             shell_call,
             shell_revision: 0,
             shell_fingerprint: None,
@@ -1054,6 +1060,8 @@ impl From<BashTaskRow> for PersistedTask {
         let finished_at = row.completed_at.and_then(|value| u64::try_from(value).ok());
         Self {
             schema_version: SCHEMA_VERSION,
+            #[cfg(unix)]
+            program_door_results: None,
             harness: Some(row.harness.clone()),
             shell_call: None,
             shell_revision: 0,
