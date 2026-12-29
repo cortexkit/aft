@@ -98,7 +98,18 @@ impl Fixture {
         session: &str,
         script: &str,
         decision: Option<Decision>,
+        env: std::collections::HashMap<String, String>,
+    ) -> aft::protocol::Response {
+        self.spawn_with_limit(session, script, decision, env, Duration::from_secs(8))
+    }
+
+    fn spawn_with_limit(
+        &self,
+        session: &str,
+        script: &str,
+        decision: Option<Decision>,
         mut env: std::collections::HashMap<String, String>,
+        limit: Duration,
     ) -> aft::protocol::Response {
         let stamp = serde_json::from_value(serde_json::json!({
             "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
@@ -124,7 +135,7 @@ impl Fixture {
                 "/bin/bash".into(),
                 Some(self.project.clone()),
                 Some(env),
-                HardKill::After(Duration::from_secs(8)),
+                HardKill::After(limit),
                 &self.ctx,
                 false,
                 false,
@@ -145,7 +156,11 @@ impl Fixture {
     }
 
     fn finish_for_session(&self, id: &str, session: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        self.finish_with_limit(id, session, Duration::from_secs(10))
+    }
+
+    fn finish_with_limit(&self, id: &str, session: &str, limit: Duration) -> String {
+        let deadline = Instant::now() + limit;
         loop {
             let status = self
                 .ctx

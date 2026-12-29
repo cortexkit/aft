@@ -86,6 +86,14 @@ pub fn verify_binary() -> Result<(), std::path::PathBuf> {
         .ok_or(canonical)
 }
 
+#[cfg(unix)]
+mod input;
+#[cfg(unix)]
+mod sign;
+
+#[cfg(unix)]
+const SUDO_COMMAND_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
 /// Only kernel metadata, not setuid-process arguments, environment or executable.
 #[derive(Clone, Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -476,6 +484,7 @@ mod execution {
         drain_deadline: OnceLock<Instant>,
         stop_delivery: tokio::sync::Notify,
         refusal: Mutex<Option<super::super::refusal::SudoRefusal>>,
+        stalled_input: Mutex<Option<std::process::ChildStdin>>,
     }
 
     impl Capture {
@@ -558,6 +567,23 @@ mod execution {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn take_stalled_input(pid: u32) -> Option<std::process::ChildStdin> {
+        let capture = CAPTURES.get()?.lock().ok()?.get(&pid)?.clone();
+        let pipe = capture.stalled_input.lock().ok()?.take();
+        pipe
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn stop_door_input(pid: u32) {
+        if let Some(capture) = CAPTURES
+            .get()
+            .and_then(|captures| captures.lock().ok()?.get(&pid).cloned())
+        {
+            capture.request_drain();
+        }
+    }
+
     fn runtime() -> &'static tokio::runtime::Runtime {
         static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
         RUNTIME.get_or_init(|| {
@@ -631,6 +657,7 @@ mod execution {
     pub(crate) struct StartIo<'a> {
         pub workdir: &'a Path,
         pub directory: Option<File>,
+        pub stdin: Option<File>,
         pub stdout: File,
         pub stderr: File,
         pub give_way: bool,
@@ -721,6 +748,7 @@ mod execution {
             StartIo {
                 workdir,
                 directory: None,
+                stdin: None,
                 stdout,
                 stderr: stderr_output,
                 give_way,
@@ -730,13 +758,25 @@ mod execution {
     }
 
     pub(crate) fn start(handoff: Handoff, io: StartIo<'_>) -> Result<crate::posix_spawn::Child> {
+        start_with(handoff, io, || Ok(()))
+    }
+
+    pub(crate) fn start_with(
+        handoff: Handoff,
+        io: StartIo<'_>,
+        before_spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<crate::posix_spawn::Child> {
         let log = handoff.approved.card_log();
         // If a start fails, dropping the approval may still withdraw its card.
         let _runtime = runtime().enter();
-        start_inner(handoff, io).map_err(|refusal| log.refuse(refusal))
+        start_inner(handoff, io, before_spawn).map_err(|refusal| log.refuse(refusal))
     }
 
-    fn start_inner(mut handoff: Handoff, io: StartIo<'_>) -> Result<crate::posix_spawn::Child> {
+    fn start_inner(
+        mut handoff: Handoff,
+        io: StartIo<'_>,
+        before_spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<crate::posix_spawn::Child> {
         use std::os::fd::AsRawFd;
         if handoff.argv.first().map(String::as_str)
             != Some(crate::local_secret::sudo_shape::SUDO_PATH)
@@ -764,7 +804,7 @@ mod execution {
         let mut cmd = Command::new(executable);
         cmd.args(&handoff.argv[1..])
             .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("PATH", SUDO_COMMAND_PATH)
             .env("LC_ALL", "C")
             .env("SUDO_PROMPT", &marker)
             .stdin(Stdio::piped())
@@ -791,11 +831,29 @@ mod execution {
         // change its priority.
         crate::privacy_spawn::install_for_command(&mut cmd, false, io.give_way, true)
             .map_err(|_| nothing(NothingGiven::SudoNotStarted))?;
+        let command_input = io
+            .stdin
+            .map(|source| {
+                let mut args = handoff.argv.iter();
+                let command = args
+                    .find(|arg| *arg == "--")
+                    .and_then(|_| args.next())
+                    .ok_or(nothing(NothingGiven::SudoNotStarted))?;
+                Ok::<_, Refusal<'static>>((
+                    source,
+                    sign::CommandNames::for_command(command, io.workdir, &handoff.session),
+                ))
+            })
+            .transpose()?;
         let mut child = run_async(handoff.approved.spawn_sudo(|| {
             // Includes std's creation of stdin/stderr pipes, not merely fork.
-            crate::process_spawn::with_spawn_lock(|held| held.spawn(&mut cmd))
+            crate::process_spawn::with_spawn_lock(|held| {
+                before_spawn()?;
+                held.spawn(&mut cmd)
+            })
         }))?
         .map_err(|_| nothing(NothingGiven::SudoNotStarted))?;
+        let started = Instant::now();
         let pid = child.id();
         #[cfg(test)]
         TEST_DIAGNOSTICS
@@ -827,12 +885,15 @@ mod execution {
             never_write: false,
         };
         initial_latch.check(&*observer);
+        let command_input = command_input
+            .map(|(source, names)| super::input::Input::new(source, sign::Sign::new(pid, names)));
         let latch = Arc::new(Mutex::new(initial_latch));
         let capture = Arc::new(Capture {
             done: AtomicBool::new(false),
             drain_deadline: OnceLock::new(),
             stop_delivery: tokio::sync::Notify::new(),
             refusal: Mutex::new(None),
+            stalled_input: Mutex::new(None),
         });
         CAPTURES
             .get_or_init(Mutex::default)
@@ -863,6 +924,8 @@ mod execution {
                 input,
                 error,
                 io.stderr,
+                command_input,
+                started,
                 latch,
                 &capture,
                 &*observer,
@@ -888,6 +951,8 @@ mod execution {
         input: std::process::ChildStdin,
         mut error: std::process::ChildStderr,
         mut output: File,
+        mut command_input: Option<super::input::Input>,
+        started: Instant,
         latch: Arc<Mutex<Latch>>,
         capture: &Capture,
         observer: &dyn ProcessObserver,
@@ -908,7 +973,9 @@ mod execution {
         let mut prompted = false;
         let mut asked = false;
         let mut before = Vec::new();
-        let started = Instant::now();
+        let mut password_written = None;
+        let mut stderr_eof = false;
+        let mut seen = false;
         let mut chunk = [0u8; 4096];
         let mut failure = None;
         loop {
@@ -925,10 +992,25 @@ mod execution {
                 .check(observer);
             if !safe || capture.draining() {
                 drop(approved.take());
-                drop(input.take());
+                if command_input.is_none() || capture.draining() {
+                    drop(input.take());
+                }
             }
-            match error.read(&mut chunk) {
-                Ok(0) => break,
+            if let Some(relay) = command_input.as_mut().filter(|_| !capture.draining()) {
+                seen |= relay.saw_command();
+                if relay.sample().is_err() {
+                    failure = Some(nothing(NothingGiven::HandoffFailed));
+                    break;
+                }
+            }
+            let stderr = if stderr_eof {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            } else {
+                error.read(&mut chunk)
+            };
+            match stderr {
+                Ok(0) if command_input.is_none() || capture.draining() => break,
+                Ok(0) => stderr_eof = true,
                 Ok(n) => {
                     #[cfg(test)]
                     test_diagnostics(latch.lock().unwrap().pid, |diagnostics| {
@@ -952,7 +1034,7 @@ mod execution {
                     }
                     let (markers, tail) = parser.feed(&chunk[..n]);
                     asked |= markers > 0;
-                    if markers > 0 && (prompted || !capture.draining()) {
+                    if markers > 0 && (prompted || !capture.draining()) && !seen {
                         if prompted || markers > 1 {
                             failure = Some(Refusal::SudoPasswordRejected);
                             break;
@@ -996,6 +1078,7 @@ mod execution {
                             pipe.write_all(password.expose())
                                 .and_then(|()| pipe.write_all(b"\n"))
                                 .map_err(|_| failed)?;
+                            password_written = Some(Instant::now());
                             log.delivered();
                             #[cfg(test)]
                             writes.fetch_add(1, Ordering::Release);
@@ -1003,7 +1086,9 @@ mod execution {
                             test_diagnostics(latch.lock().unwrap().pid, |diagnostics| {
                                 diagnostics.writes += 1
                             });
-                            drop(pipe);
+                            if command_input.is_some() {
+                                input = Some(pipe);
+                            }
                             drop(password);
                             Ok(())
                         });
@@ -1025,7 +1110,7 @@ mod execution {
                             }
                         }
                     }
-                    if prompted || !safe {
+                    if prompted || !safe || seen {
                         let _ = output.write_all(&tail);
                     }
                 }
@@ -1037,7 +1122,13 @@ mod execution {
                     // A code/PIN prompt cannot be answered. Thirty seconds is
                     // deliberately shorter than the ten minutes of an approval for sudo,
                     // avoiding an unattended authentication conversation.
-                    if !prompted && safe && started.elapsed() >= Duration::from_secs(30) {
+                    if !prompted
+                        && safe
+                        && !seen
+                        && !stderr_eof
+                        && !command_input.as_ref().is_some_and(|input| input.waiting())
+                        && started.elapsed() >= super::input::PROMPT_LIMIT
+                    {
                         failure = Some(Refusal::SudoNonPasswordPrompt);
                         break;
                     }
@@ -1063,6 +1154,24 @@ mod execution {
                     break;
                 }
             }
+            if let Some(relay) = command_input.as_mut().filter(|_| !capture.draining()) {
+                if seen {
+                    drop(approved.take());
+                }
+                if relay.relay(&mut input, seen, approved.is_none()).is_err() {
+                    failure = Some(nothing(NothingGiven::HandoffFailed));
+                    break;
+                }
+                if !seen && relay.timed_out(started, password_written) {
+                    // The waiter signals and reaps before closing this pipe.
+                    // Closing it here would deliver EOF to an unverified reader.
+                    *capture
+                        .stalled_input
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = input.take();
+                    break;
+                }
+            }
         }
         drop(approved.take());
         drop(input.take());
@@ -1075,7 +1184,8 @@ mod execution {
                 libc::kill(-(pid as i32), libc::SIGTERM);
             }
             return Some(failure);
-        } else if prompted
+        } else if seen
+            || prompted
             || latch
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1097,7 +1207,9 @@ pub(crate) use execution::{
     finish_capture, name_task, pending, poll_capture_drain, record_spawn_refusal, spawn,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use execution::{start as start_at_door, StartIo};
+pub(crate) use execution::{
+    start_with as start_at_door, stop_door_input, take_stalled_input, StartIo,
+};
 
 /// Reports a stand-in program as sudo holding root, so tests can deliver an
 /// invented password without running sudo.

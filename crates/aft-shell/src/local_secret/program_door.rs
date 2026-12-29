@@ -37,6 +37,13 @@ pub use environment::{EnvironmentSources, OmittedNames, OutsideEnvironment};
 pub(crate) use launch::test_decision;
 #[cfg(feature = "test-support")]
 pub use launch::with_decision_for_test;
+
+/// A test can drop the server side without stopping the command's shell, as
+/// happens when AFT exits while a shim is still waiting for its answer.
+#[cfg(feature = "test-support")]
+pub fn clone_transport_for_test(connection: &Connection) -> Result<std::os::unix::net::UnixStream> {
+    connection.duplicate_door_stream()
+}
 pub(crate) use launch::DoorLaunch;
 pub use shim_policy::should_ask;
 pub use shims::{dispatch_managed_gh, dispatch_shim};

@@ -255,7 +255,7 @@ fn native_program_door_sudo_remembers_declines_and_refuses_bad_shape_before_a_ca
 }
 
 #[test]
-fn native_program_door_sudo_password_starts_directly_with_empty_input_and_keeps_streams() {
+fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects() {
     skip_if_landlock_absent!();
     use aft::local_secret::approval::{Approved, Provider};
     use aft::local_secret::refusal::{Program, Refusal};
@@ -276,7 +276,7 @@ fn native_program_door_sudo_password_starts_directly_with_empty_input_and_keeps_
         sudo: |broker, request| {
             Box::pin(async move {
                 let display = request.door_display.unwrap();
-                assert!(display.command.starts_with("sudo /bin/echo "));
+                assert!(display.command.starts_with("sudo "));
                 assert_eq!(display.description.as_deref(), Some("Install updates"));
                 assert_eq!(request.expects, "Not specified.");
                 assert_eq!(broker.context.purpose, "Install updates");
@@ -307,6 +307,14 @@ fn native_program_door_sudo_password_starts_directly_with_empty_input_and_keeps_
     });
     let f = Fixture::new();
     let session = "sudo-password-head";
+    fs::create_dir(f.path.join("pam.d")).unwrap();
+    fs::write(f.path.join("pam.d/sudo"), "auth required pam_permit.so\n").unwrap();
+    f.executable("read-under-bash", "exit 98");
+    fs::write(
+        f.path.join("read-under-bash"),
+        "#!/bin/bash\nIFS= read -r line && printf '%s\\n' \"$line\" > \"$1\"\n",
+    )
+    .unwrap();
     f.executable(
         "sudo-password",
         &format!(
@@ -316,9 +324,36 @@ fn native_program_door_sudo_password_starts_directly_with_empty_input_and_keeps_
             exit 1
         fi
         [ "$1" = -S ] && [ "$2" = -k ] || exit 99
-        printf '%s' "$SUDO_PROMPT" >&2
-        IFS= read -r password || exit 95
-        [ "$password" = {PASSWORD} ] || exit 96
+        shift 3
+        case "$2" in
+            *no-prompt*) ;;
+            *) printf '%s' "$SUDO_PROMPT" >&2
+                IFS= read -r password || exit 95
+                [ "$password" = {PASSWORD} ] || exit 96 ;;
+        esac
+        case "$2" in
+            *no-prompt-timeout*|*password-timeout*)
+                /bin/bash -c 'IFS= read -r extra; printf "input or EOF reached an unverified reader\n"' ;;
+            *no-prompt-disconnect*)
+                "$@"; /bin/sleep 20 ;;
+            *late-input*) : > "$2.ready"; exec "$@" ;;
+            *no-prompt-tee*) exec "$@" ;;
+            *delayed-login*)
+                /bin/bash -c 'IFS= read -r -t 3 extra; [ "$?" -gt 128 ]' || exit 89
+                exec "$@" ;;
+            *interpreter*) exec /bin/bash "$@" ;;
+            *pam-retry*)
+                /bin/bash -c 'if IFS= read -r -t 1 extra; then printf "%s" "$extra" > "$1"; fi' retry "$2"
+                printf '%s' "$SUDO_PROMPT" >&2
+                if IFS= read -r extra; then printf '%s' "$extra" > "$2"; fi
+                exit 90 ;;
+            *wrong-password*)
+                printf '%s' "$SUDO_PROMPT" >&2
+                if IFS= read -r extra; then printf '%s' "$extra" > "$2"; fi
+                exit 90 ;;
+            *silent-empty*) /bin/sleep 15; exit 47 ;;
+            *early-exit*) exit 61 ;;
+        esac
         if IFS= read -r extra; then exit 97; fi
         printf 'received only the password\n' >> {}
         printf 'child stdout\n'
@@ -346,23 +381,23 @@ fn native_program_door_sudo_password_starts_directly_with_empty_input_and_keeps_
         r#"
         sudo /bin/echo foreground </dev/null; echo foreground:$?
         sudo /bin/echo background </dev/null & wait $!; echo background:$?
-        printf never | sudo /bin/echo piped; echo piped:$?
+        printf '' | sudo /bin/echo pipe-eof; echo pipe-eof:$?
     "#,
         handler.clone(),
     );
-    for text in ["foreground:43", "background:43", "piped:126"] {
+    for text in ["foreground:43", "background:43", "pipe-eof:43"] {
         assert!(output.contains(text), "{output}");
     }
-    assert_eq!(REQUESTED.load(Ordering::Relaxed), 2);
-    assert_eq!(output.matches("child stdout").count(), 2, "{output}");
-    assert_eq!(output.matches("child stderr").count(), 2, "{output}");
+    assert_eq!(REQUESTED.load(Ordering::Relaxed), 3);
+    assert_eq!(output.matches("child stdout").count(), 3, "{output}");
+    assert_eq!(output.matches("child stderr").count(), 3, "{output}");
     assert!(!output.contains(PASSWORD));
     assert_eq!(
         fs::read_to_string(f.project.join("starts"))
             .unwrap()
             .lines()
             .count(),
-        2
+        3
     );
 
     let (filed, waiting) = std::sync::mpsc::channel();
@@ -375,7 +410,7 @@ fn native_program_door_sudo_password_starts_directly_with_empty_input_and_keeps_
             "sudo /bin/echo vanished </dev/null & shim=$!; echo $shim > {}; wait $shim; true",
             shell_path(&pid_path),
         ),
-        Some(handler),
+        Some(handler.clone()),
         Default::default(),
     );
     assert!(task.success, "{task:?}");
@@ -398,6 +433,157 @@ fn native_program_door_sudo_password_starts_directly_with_empty_input_and_keeps_
             .unwrap()
             .lines()
             .count(),
-        2
+        3
     );
+
+    check_input_relay(&f, session, handler.clone());
+    check_sudo_disconnect(&f, session, handler, &HELD_ANSWER);
+}
+
+fn check_input_relay(f: &Fixture, session: &str, handler: Decision) {
+    let task = f.spawn_with_limit(
+        session,
+        r#"
+        (printf 'login input\n' | sudo /usr/bin/tee delayed-login >/dev/null; echo delayed:$?) &
+        (printf 'unprompted input\n' | sudo /usr/bin/tee no-prompt-tee >/dev/null; echo unprompted:$?) &
+        ((while [ ! -f late-input.ready ]; do /bin/sleep .05; done; /bin/sleep 15; printf 'late input\n') |
+            sudo /usr/bin/tee late-input >/dev/null; echo late:$?) &
+        (printf 'script input\n' | sudo bin/read-under-bash interpreter; echo script:$?) &
+        (printf 'withheld\n' | sudo /bin/echo wrong-password; echo retry:$?) &
+        (printf 'withheld\n' | sudo /bin/echo early-exit; echo early:$?) &
+        (sudo /bin/echo silent-empty </dev/null; echo empty:$?) &
+        (SECONDS=0; printf 'withheld\n' | sudo /bin/echo password-timeout; echo timeout:$?:$SECONDS) &
+        (SECONDS=0; printf 'withheld\n' | sudo /bin/echo no-prompt-timeout; echo no-prompt:$?:$SECONDS) &
+        wait
+    "#,
+        Some(handler.clone()),
+        Default::default(),
+        Duration::from_secs(45),
+    );
+    assert!(task.success, "{task:?}");
+    let output = f.finish_with_limit(
+        task.data["task_id"].as_str().unwrap(),
+        session,
+        Duration::from_secs(48),
+    );
+    for text in [
+        "delayed:0",
+        "unprompted:0",
+        "late:0",
+        "script:0",
+        "retry:126",
+        "early:61",
+        "empty:47",
+    ] {
+        assert!(output.contains(text), "missing {text}: {output}");
+    }
+    for (label, minimum) in [("timeout", 10), ("no-prompt", 30)] {
+        let line = output
+            .lines()
+            .find(|line| line.starts_with(&format!("{label}:126:")))
+            .unwrap_or_else(|| panic!("missing {label}: {output}"));
+        let elapsed: u32 = line.rsplit(':').next().unwrap().trim().parse().unwrap();
+        assert!((minimum..minimum + 5).contains(&elapsed), "{line}");
+    }
+    assert_eq!(output.matches("aft: AFT couldn't see that `sudo` started `echo`, so it passed on no input and ended it.").count(), 2, "{output}");
+    assert!(
+        !output.contains("input or EOF reached an unverified reader"),
+        "{output}"
+    );
+    assert!(!f.project.join("wrong-password").exists());
+    for (file, expected) in [
+        ("delayed-login", "login input\n"),
+        ("no-prompt-tee", "unprompted input\n"),
+        ("late-input", "late input\n"),
+        ("interpreter", "script input\n"),
+    ] {
+        assert_eq!(fs::read_to_string(f.project.join(file)).unwrap(), expected);
+    }
+
+    fs::write(f.path.join("pam.d/sudo"), "auth include common-auth\n").unwrap();
+    fs::write(
+        f.path.join("pam.d/common-auth"),
+        "auth optional pam_exec.so /bin/bash\n",
+    )
+    .unwrap();
+    let output = launch(
+        f,
+        session,
+        "printf 'withheld\n' | sudo bin/read-under-bash pam-retry; echo pam-retry:$?",
+        handler,
+    );
+    assert!(output.contains("pam-retry:126"), "{output}");
+    assert!(
+        output.contains("sudo did not accept the password"),
+        "{output}"
+    );
+    assert!(!f.project.join("pam-retry").exists());
+}
+
+fn check_sudo_disconnect(
+    f: &Fixture,
+    session: &str,
+    handler: Decision,
+    held_answer: &Mutex<
+        Option<(
+            std::sync::mpsc::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+) {
+    let (transports, transport) = std::sync::mpsc::channel();
+    let handler: Decision = Arc::new(move |start, connection| {
+        transports
+            .send(door::clone_transport_for_test(&connection).unwrap())
+            .unwrap();
+        handler(start, connection)
+    });
+    let (filed, waiting) = std::sync::mpsc::channel();
+    let (yes, held) = tokio::sync::oneshot::channel();
+    *held_answer.lock().unwrap() = Some((filed, held));
+    let task = f.spawn_for_session(
+        session,
+        "sudo /bin/echo vanished </dev/null; echo lost:$?",
+        Some(handler.clone()),
+        Default::default(),
+    );
+    assert!(task.success, "{task:?}");
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    transport
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    let output = f.finish_for_session(task.data["task_id"].as_str().unwrap(), session);
+    assert!(
+        output.contains("aft: AFT restarted while `sudo` waited for the person. It didn't start."),
+        "{output}"
+    );
+    assert!(output.contains("lost:126"), "{output}");
+    assert!(yes.send(()).is_err());
+
+    let task = f.spawn_for_session(
+        session,
+        "printf 'already read\n' | sudo /usr/bin/tee no-prompt-disconnect >/dev/null; echo lost:$?",
+        Some(handler),
+        Default::default(),
+    );
+    assert!(task.success, "{task:?}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let file = f.project.join("no-prompt-disconnect");
+    while fs::read_to_string(&file).as_deref().ok() != Some("already read\n") {
+        assert!(
+            Instant::now() < deadline,
+            "the quiet command never read the input"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    transport
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    let output = f.finish_for_session(task.data["task_id"].as_str().unwrap(), session);
+    assert!(output.contains("aft: AFT lost contact with `sudo /usr/bin/tee no-prompt-disconnect`. Its result isn't known, and it may still run."), "{output}");
+    assert!(output.contains("lost:126"), "{output}");
 }
