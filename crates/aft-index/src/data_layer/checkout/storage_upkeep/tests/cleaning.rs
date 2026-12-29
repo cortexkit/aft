@@ -218,7 +218,7 @@ fn cleaning_keeps_every_record_while_a_checkout_has_another_extractors_graph() {
         .unwrap();
     let mut writer = family.try_write().unwrap().unwrap();
     let earlier = writer.write_state(checkout, &earlier.encode()).unwrap();
-    writer
+    let _ = writer
         .publish(&Publication {
             states: vec![earlier],
             ..Publication::default()
