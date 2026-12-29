@@ -690,23 +690,32 @@ fn is_managed_git_hooks_path(value: &Path, storage_root: &Path) -> bool {
 }
 
 fn git_config_count<V: AsRef<std::ffi::OsStr>>(environment: &HashMap<String, V>) -> Option<usize> {
-    let Some(value) = environment.get("GIT_CONFIG_COUNT") else {
+    git_config_count_with(environment.len(), |name| {
+        environment.get(name).map(AsRef::as_ref)
+    })
+}
+
+pub(crate) fn git_config_count_with<'a>(
+    environment_len: usize,
+    get: impl Fn(&str) -> Option<&'a std::ffi::OsStr>,
+) -> Option<usize> {
+    let Some(value) = get("GIT_CONFIG_COUNT") else {
         return Some(0);
     };
-    let value = value.as_ref().to_str()?;
+    let value = value.to_str()?;
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     let count = value.parse::<usize>().ok()?;
     // Each counted entry needs both a key and value. This also bounds work on
     // malformed counts without imposing a new limit on valid Git configuration.
-    if count > environment.len() / 2 || count >= i32::MAX as usize {
+    if count > environment_len / 2 || count >= i32::MAX as usize {
         return None;
     }
     (0..count)
         .all(|index| {
-            environment.contains_key(&format!("GIT_CONFIG_KEY_{index}"))
-                && environment.contains_key(&format!("GIT_CONFIG_VALUE_{index}"))
+            get(&format!("GIT_CONFIG_KEY_{index}")).is_some()
+                && get(&format!("GIT_CONFIG_VALUE_{index}")).is_some()
         })
         .then_some(count)
 }

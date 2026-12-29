@@ -106,47 +106,48 @@ fn launch(
             WindowsShell::Pwsh => "ps1",
             _ => "sh",
         }));
-    let mut environment = environment(plan, &profile.temp_dir, env)?;
     let mut capability = None;
     let mut ssh_folder = None;
-    if let Some((_, runtime)) = local_call {
-        let runtime = runtime.lock().unwrap_or_else(|poison| poison.into_inner());
-        capability = runtime.capability();
-        let routes = runtime.exec_environment_with(env);
-        let ssh_client = runtime.ssh_client();
-        drop(runtime);
-        super::super::proxy_variables::remove(&mut environment, env);
-        // Windows names ignore case, so drop any other spelling AFT replaces.
-        environment.retain(|key, _| {
-            !["GIT_ASKPASS", "SSH_ASKPASS"]
-                .into_iter()
-                .chain(routes.iter().map(|(name, _)| name.as_str()))
-                .any(|name| key.eq_ignore_ascii_case(name))
-        });
-        environment.extend(
-            routes
-                .into_iter()
-                .map(|(name, value)| (name.into(), value.into())),
-        );
-        if let Some(client) = ssh_client {
-            ssh_folder = client.bash_path_entry();
-            if let Some((_, path)) = environment
-                .iter_mut()
-                .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
-            {
-                client.prepend_to(path);
-            }
-            if let Some((name, value)) = client
-                .git_variable(|name| environment.keys().any(|key| key.eq_ignore_ascii_case(name)))
-            {
-                environment.insert(name.into(), value.into());
-                if let Some((name, value)) = client.git_variant() {
-                    environment.retain(|key, _| !key.eq_ignore_ascii_case(name));
+    let mut environment = environment(plan, &profile.temp_dir, env, |environment| {
+        if let Some((_, runtime)) = local_call {
+            let runtime = runtime.lock().unwrap_or_else(|poison| poison.into_inner());
+            capability = runtime.capability();
+            let routes = runtime.exec_environment_with(env);
+            let ssh_client = runtime.ssh_client();
+            drop(runtime);
+            super::super::proxy_variables::remove(environment, env);
+            // Windows names ignore case, so drop any other spelling AFT replaces.
+            environment.retain(|key, _| {
+                !["GIT_ASKPASS", "SSH_ASKPASS"]
+                    .into_iter()
+                    .chain(routes.iter().map(|(name, _)| name.as_str()))
+                    .any(|name| key.eq_ignore_ascii_case(name))
+            });
+            environment.extend(
+                routes
+                    .into_iter()
+                    .map(|(name, value)| (name.into(), value.into())),
+            );
+            if let Some(client) = ssh_client {
+                ssh_folder = client.bash_path_entry();
+                if let Some((_, path)) = environment
+                    .iter_mut()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+                {
+                    client.prepend_to(path);
+                }
+                if let Some((name, value)) = client.git_variable(|name| {
+                    environment.keys().any(|key| key.eq_ignore_ascii_case(name))
+                }) {
                     environment.insert(name.into(), value.into());
+                    if let Some((name, value)) = client.git_variant() {
+                        environment.retain(|key, _| !key.eq_ignore_ascii_case(name));
+                        environment.insert(name.into(), value.into());
+                    }
                 }
             }
         }
-    }
+    })?;
     for (name, value) in crate::agent_child_env::NO_SSH_QUESTIONS {
         if environment
             .get(OsStr::new(name))
@@ -329,6 +330,7 @@ pub(super) fn environment(
     plan: &SpawnPlan,
     temp: &Path,
     env: &HashMap<String, String>,
+    add_local_routes: impl FnOnce(&mut BTreeMap<OsString, OsString>),
 ) -> io::Result<BTreeMap<OsString, OsString>> {
     let mut environment = super::super::isolated_environment_for_plan(plan, env)
         .ok_or_else(|| io::Error::other("missing sandbox environment"))?;
@@ -353,6 +355,12 @@ pub(super) fn environment(
         environment.insert(key.into(), dos_temp.as_os_str().to_owned());
     }
     crate::agent_child_env::gradle_home::use_task_gradle_home(&mut environment, temp);
+    // The local proxy also appends numbered Git configuration. Give the
+    // worktree setting the next index only after the proxy entries are in place.
+    add_local_routes(&mut environment);
+    if let SpawnPlan::Launcher { project_root, .. } = plan {
+        crate::windows_git_safe_directory::add(&mut environment, project_root);
+    }
     Ok(environment)
 }
 
