@@ -2,7 +2,7 @@
 
 use aft_base::pinned_dir::{WindowsAdminMembership as Membership, WindowsFileOwner as Owner};
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 
