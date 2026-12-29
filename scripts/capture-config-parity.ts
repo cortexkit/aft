@@ -54,6 +54,7 @@ interface ParityCase {
   project?: TierContent;
   localSecretsEnabled?: boolean;
   compareSandboxEscape?: "explicit" | "default";
+  compareSandboxPrograms?: boolean;
   // Only for a user file whose retired boolean is rewritten by the binary.
   binaryOutsideProject?: "refuse";
 }
@@ -201,6 +202,15 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
           throw new Error(`${caseDef.name}: unexpected presence of sandbox.escape (${present})`);
         }
         deepStrictEqual({ ...merged.sandbox, escape: resolveSandboxEscape(merged.sandbox) }, expected.sandbox);
+      }
+      if (caseDef.compareSandboxPrograms) {
+        const other = harness === "pi" ? loadOpenCodeAftConfig(projectDir) : loadPiAftConfig(projectDir);
+        for (const config of [merged, other]) {
+          deepStrictEqual(
+            config.sandbox?.programs ?? {},
+            (expected.sandbox as { programs: unknown }).programs,
+          );
+        }
       }
       if (caseDef.binaryOutsideProject) {
         strictEqual(merged.file_access?.outside_project ?? "ask", "ask", "plugin leaves the retired key for the binary");
@@ -518,6 +528,28 @@ const CASES: ParityCase[] = [
       user: { harnesses: { [harness]: { sandbox: { escape: "unknown" } } } },
     },
   ]),
+  {
+    name: "sandbox_programs_user",
+    compareSandboxPrograms: true,
+    user: {
+      sandbox: {
+        programs: {
+          "acme-tool_2.0+build": "ask",
+          docker: "inside",
+          xcrun: "ask",
+          sudo: "inside",
+          su: "inside",
+          doas: "inside",
+          pkexec: "inside",
+        },
+      },
+    },
+  },
+  {
+    name: "sandbox_programs_project_ignored",
+    compareSandboxPrograms: true,
+    project: { sandbox: { programs: { docker: "inside", "project-tool": "ask" } } },
+  },
   { name: "privacy_user_on_project_off", user: { bash: { disclaim_privacy: true } }, project: { bash: { disclaim_privacy: false } } },
   { name: "privacy_project_on", user: { bash: { disclaim_privacy: false } }, project: { bash: { disclaim_privacy: true } } },
   { name: "privacy_project_off_dropped", project: { bash: { disclaim_privacy: false } } },
