@@ -54,6 +54,13 @@ pub(super) fn remote_running_duration(queued_ms: u64, running_ms: u64) -> String
     )
 }
 
+pub(super) fn secret_restart(adopted_at_ms: u64) -> String {
+    let minutes = adopted_at_ms / 60_000;
+    let hour = minutes / 60 % 24;
+    let minute = minutes % 60;
+    format!("AFT restarted at {hour:02}:{minute:02} UTC while this command ran. Its saved keys and sign-ins stopped working then; run it again if it still needed them.")
+}
+
 pub fn completion(value: &Value) -> String {
     let raw_status = string(value, "status");
     let reason = value["status_reason"].as_str();

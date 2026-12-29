@@ -727,6 +727,8 @@ pub struct BgTaskSnapshot {
     #[serde(skip)]
     pub saved_key_write_refused: bool,
     #[serde(skip)]
+    pub secret_restart_notice_at: Option<u64>,
+    #[serde(skip)]
     pub macos_exec_refusal: Option<super::sandbox_refusal::MacosExecRefusal>,
     #[serde(skip)]
     pub windows_msys_refusal: Option<super::sandbox_refusal::WindowsMsysRefusal>,

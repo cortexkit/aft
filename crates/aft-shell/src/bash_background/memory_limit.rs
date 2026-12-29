@@ -212,7 +212,15 @@ impl MemoryPolicy {
             self.kind, self.mib
         )
     }
+
+    pub(super) fn is_stop_reason(&self, reason: &str) -> bool {
+        reason.starts_with(&self.exceeded_reason())
+            || reason.starts_with(&self.accounting_failure_reason())
+            || reason.starts_with(MONITOR_RECOVERY_FAILED)
+    }
 }
+
+pub(super) const MONITOR_RECOVERY_FAILED: &str = "Command stopped: memory monitor recovery failed.";
 
 #[cfg(target_os = "linux")]
 pub(super) struct ScopeHolder(Option<std::process::Child>);

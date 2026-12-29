@@ -1,0 +1,1 @@
+- When AFT restarts while a command with a saved key runs, the agent now reads that the key stopped working for that command. Before, only the program's own connection error was visible.
