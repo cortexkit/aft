@@ -1327,6 +1327,8 @@ impl BgTaskRegistry {
         let (marker, process_alive, memory_reason) =
             self.replay_exit_observation(&mut metadata, &paths, process_is_alive);
         #[cfg(unix)]
+        super::program_starts::recover_door_starts(&metadata, &paths);
+        #[cfg(unix)]
         if metadata.is_terminal() || marker.is_some() || !process_alive {
             let door_stop = self.terminate_door_starts(&paths, "replayed_task_door_cleanup");
             if let Some(root) = door_stop.root {

@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 pub const SUPERVISOR_ARG: &str = "__program-door-supervisor";
@@ -149,10 +149,10 @@ impl Staged {
         self.control.write_all(&reply)
     }
 
-    pub(crate) fn reap(mut self, ended: impl FnOnce(bool) + Send + 'static) {
+    pub(crate) fn reap(mut self, ended: impl FnOnce(Option<ExitStatus>) + Send + 'static) {
         let mut child = self.child.take().unwrap();
         std::thread::spawn(move || {
-            ended(child.wait().is_ok_and(|status| status.success()));
+            ended(child.wait().ok());
         });
     }
 }

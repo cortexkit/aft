@@ -1,4 +1,6 @@
-use super::super::persistence::{read_exit_marker, resolve_task_layout, TaskLayout, TaskPaths};
+use super::super::persistence::{
+    read_exit_marker, resolve_task_layout, PersistedTask, TaskLayout, TaskPaths,
+};
 use super::verified_kill::{self, GroupEvidence};
 use super::{BgTask, BgTaskRegistry, BgTaskStatus};
 use crate::local_secret::helper::Connection;
@@ -7,28 +9,87 @@ use crate::local_secret::refusal::SudoRefusal;
 use aft_base::pinned_dir::PinnedDir;
 use aft_base::process_identity::ProcessIdentity;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const PREFIX: &str = "door-start-";
 
-#[derive(Serialize, Deserialize)]
+// Store this beside the main task record, with the same protection. Credentials
+// deliberately leaves that store writable and does not restrict a main command's
+// signals. Live Stop uses only AFT's in-memory ownership; after a restart the
+// records can only end a process whose birth and group still match.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     process: ProcessIdentity,
     pgid: i32,
     #[cfg(target_os = "linux")]
-    scope: Option<Scope>,
+    unit: Option<String>,
+}
+
+type Starts = BTreeMap<String, Record>;
+
+fn live_starts() -> MutexGuard<'static, HashMap<PathBuf, Starts>> {
+    static LIVE: OnceLock<Mutex<HashMap<PathBuf, Starts>>> = OnceLock::new();
+    LIVE.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+fn remember(paths: &TaskPaths, number: String, record: Record) {
+    live_starts()
+        .entry(paths.control_dir.clone())
+        .or_default()
+        .insert(number, record);
+}
+
+fn forget(control: &Path, number: &str) {
+    let mut live = live_starts();
+    if let Some(starts) = live.get_mut(control) {
+        starts.remove(number);
+        if starts.is_empty() {
+            live.remove(control);
+        }
+    }
+}
+
+fn valid_number(number: &str) -> bool {
+    number.len() == 16
+        && number
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn verified_record(paths: &TaskPaths, number: &str, record: &Record) -> bool {
+    // SAFETY: getpgrp only reads the calling process's group number.
+    let own_group = unsafe { libc::getpgrp() };
+    if !valid_number(number)
+        || record.pgid <= 1
+        || record.pgid == own_group
+        || record.process.pid == std::process::id()
+        || u32::try_from(record.pgid) != Ok(record.process.pid)
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(unit) = &record.unit {
+        if !super::super::task_scope::scope_unit(&scope_id(paths, number))
+            .is_ok_and(|expected| &expected == unit)
+        {
+            return false;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = paths;
+    super::super::process::is_running_in_group(&record.process, record.pgid)
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Serialize, Deserialize)]
-struct Scope {
-    id: String,
-    unit: String,
-    cgroup: PathBuf,
+fn scope_id(paths: &TaskPaths, number: &str) -> String {
+    format!("{}-door-{number}", paths.task_id)
 }
 
 fn control(paths: &TaskPaths) -> io::Result<std::sync::Arc<PinnedDir>> {
@@ -37,6 +98,48 @@ fn control(paths: &TaskPaths) -> io::Result<std::sync::Arc<PinnedDir>> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(task.dirs.control)
+}
+
+pub(super) fn recover_door_starts(metadata: &PersistedTask, paths: &TaskPaths) {
+    let Some(owner) = &metadata.launch_owner else {
+        return;
+    };
+    if ProcessIdentity::of(owner.pid).is_some_and(|current| current.same_process(owner))
+        || live_starts().contains_key(&paths.control_dir)
+    {
+        return;
+    }
+    let Ok(control) = control(paths) else { return };
+    let Ok(entries) = control.unix_entries() else {
+        return;
+    };
+    let mut recovered = Starts::new();
+    for (name, _) in entries.flatten() {
+        let Some(number) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(PREFIX))
+            .filter(|n| valid_number(n))
+        else {
+            continue;
+        };
+        let Ok(file) = control.open_file(&name, false) else {
+            continue;
+        };
+        if !file.metadata().is_ok_and(|metadata| metadata.len() < 8192) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_reader::<_, Record>(file) else {
+            continue;
+        };
+        if verified_record(paths, number, &record) {
+            recovered.insert(number.to_owned(), record);
+        }
+    }
+    if !recovered.is_empty() {
+        live_starts()
+            .entry(paths.control_dir.clone())
+            .or_insert(recovered);
+    }
 }
 
 impl BgTaskRegistry {
@@ -48,9 +151,6 @@ impl BgTaskRegistry {
         let Ok(task) = resolve_task_layout(&record.session_dir, &record.task_id) else {
             return;
         };
-        if !has_door_records(&task.paths) {
-            return;
-        }
         let has_exit_marker = read_exit_marker(&task.paths).is_ok_and(|marker| marker.is_some());
         if terminal_only && !record.terminal && !has_exit_marker {
             return;
@@ -58,6 +158,7 @@ impl BgTaskRegistry {
         let Ok(metadata) = super::super::persistence::reread_storage_task_record(record) else {
             return;
         };
+        recover_door_starts(&metadata, &task.paths);
         if !terminal_only || metadata.is_terminal() || has_exit_marker {
             let reason = if terminal_only {
                 "startup_terminal_door_cleanup"
@@ -102,7 +203,7 @@ impl BgTaskRegistry {
         let executable = crate::pinned_executable::path()?;
         let args = [std::ffi::OsString::from(SUPERVISOR_ARG)];
         #[cfg(target_os = "linux")]
-        let scope_id = format!("{}-door-{number}", task.task_id);
+        let scope_id = scope_id(&task.paths, &number);
         #[cfg(target_os = "linux")]
         let scope_launch = {
             let (runtime, memory) = {
@@ -155,17 +256,13 @@ impl BgTaskRegistry {
             process,
             pgid,
             #[cfg(target_os = "linux")]
-            scope: scope_launch
+            unit: scope_launch
                 .as_ref()
                 .map(|scope| {
-                    let handle = scope
+                    scope
                         .await_placement(staged.pid, std::time::Duration::from_secs(1))
                         .map_err(io::Error::other)?;
-                    Ok::<_, io::Error>(Scope {
-                        unit: super::super::task_scope::scope_unit(&scope_id)?,
-                        id: scope_id.clone(),
-                        cgroup: handle.cgroup().to_owned(),
-                    })
+                    super::super::task_scope::scope_unit(&scope_id)
                 })
                 .transpose()?,
         };
@@ -185,18 +282,19 @@ impl BgTaskRegistry {
                 let mut file = control.open_new_file(&name)?;
                 let write = (|| {
                     file.write_all(&serde_json::to_vec(&record)?)?;
+                    remember(&task.paths, number.clone(), record);
                     staged.release(omitted.notices(&program, &omitted_names))
                 })();
                 if write.is_err() {
+                    forget(&task.paths.control_dir, &number);
                     let _ = control.remove_file(&name);
                 }
                 write
             })?;
         }
-        staged.reap(move |settled| {
-            // An unexpectedly killed supervisor may have left processes; keep
-            // their record for cleanup. An ordinary end must not kill its daemons.
-            if settled {
+        staged.reap(move |status| {
+            if status.is_some() {
+                forget(control.path(), &number);
                 let _ = control.remove_file(&name);
             }
         });
@@ -205,32 +303,11 @@ impl BgTaskRegistry {
 
     pub(super) fn terminate_door_starts(&self, paths: &TaskPaths, reason: &str) -> DoorStop {
         let mut result = DoorStop::default();
-        let Ok(control) = control(paths) else {
+        let Some(starts) = live_starts().get(&paths.control_dir).cloned() else {
             return result;
         };
-        let Ok(entries) = control.unix_entries() else {
-            return result;
-        };
-        for (name, _) in entries.flatten() {
-            let Some(number) = name.to_str().and_then(|name| name.strip_prefix(PREFIX)) else {
-                continue;
-            };
-            if number.len() != 16 || !number.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                continue;
-            }
-            let Ok(file) = control.open_file(&name, false) else {
-                continue;
-            };
-            if !file.metadata().is_ok_and(|metadata| metadata.len() < 8192) {
-                continue;
-            }
-            let Ok(record) = serde_json::from_reader::<_, Record>(file) else {
-                continue;
-            };
-            if record.pgid <= 0
-                || u32::try_from(record.pgid) != Ok(record.process.pid)
-                || !super::super::process::is_running_in_group(&record.process, record.pgid)
-            {
+        for (number, record) in starts {
+            if !verified_record(paths, &number, &record) {
                 continue;
             }
             result.signalled = true;
@@ -248,23 +325,17 @@ impl BgTaskRegistry {
             let mut evidence =
                 GroupEvidence::for_program_start(record.process.clone(), record.pgid);
             #[cfg(target_os = "linux")]
-            let scoped = record.scope.filter(|scope| {
-                scope.id == format!("{}-door-{number}", paths.task_id)
-                    && super::super::task_scope::scope_unit(&scope.id)
-                        .is_ok_and(|unit| unit == scope.unit)
-                    && super::super::task_scope::process_in_task_scope(
-                        &scope.id,
-                        record.process.pid,
-                    )
+            let scoped = record.unit.as_ref().and_then(|_| {
+                let id = scope_id(paths, &number);
+                let cgroup = super::super::task_scope::current_cgroup(record.process.pid)?;
+                let name = cgroup.file_name()?.to_str()?;
+                (record.unit.as_deref() == Some(name)).then_some((id, cgroup))
             });
             #[cfg(target_os = "linux")]
             let mut scope_ended = false;
             #[cfg(target_os = "linux")]
-            if let Some(scope) = scoped {
-                if let Ok(Some(handle)) = self
-                    .inner
-                    .task_scopes
-                    .resolve_handle(&scope.id, Some(&scope.cgroup))
+            if let Some((id, cgroup)) = scoped {
+                if let Ok(Some(handle)) = self.inner.task_scopes.resolve_handle(&id, Some(&cgroup))
                 {
                     let note = verified_kill::terminate_scope_or_group(
                         &handle,
@@ -274,8 +345,8 @@ impl BgTaskRegistry {
                     );
                     result.warning = verified_kill::join_kill_warnings(result.warning, note);
                     let killed = self.inner.task_scopes.kill_with_audit(
-                        &scope.id,
-                        Some(&scope.cgroup),
+                        &id,
+                        Some(&cgroup),
                         Some(record.process.pid),
                         Some(record.pgid),
                         reason,
@@ -328,13 +399,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn program_door_stop_checks_the_recorded_process_birth() {
+    fn program_door_recovery_rejects_forged_ownership_and_stop_uses_memory() {
         use super::super::super::persistence::{
             allocate_task_layout, write_task_at, PersistedTask,
         };
         let storage = tempfile::tempdir().unwrap();
         let task = allocate_task_layout(storage.path(), "session").unwrap();
-        let metadata = PersistedTask::starting(
+        let mut metadata = PersistedTask::starting(
             task.paths.task_id.clone(),
             "session".into(),
             "sleep 30".into(),
@@ -344,32 +415,57 @@ mod tests {
             false,
             false,
         );
+        metadata.launch_owner = Some(ProcessIdentity::from_epoch(std::process::id(), 1));
         write_task_at(&task, &metadata).unwrap();
-        let record_name = std::ffi::OsStr::new("door-start-0000000000000001");
-        let mut command = Command::new("/bin/sleep");
-        command.arg("30");
-        aft_base::process::start_new_session(&mut command);
-        let mut child = command.spawn().unwrap();
+        let spawn = || {
+            let mut command = Command::new("/bin/sleep");
+            command.arg("30");
+            aft_base::process::start_new_session(&mut command);
+            command.spawn().unwrap()
+        };
+        let mut child = spawn();
         let birth = ProcessIdentity::of(child.id()).unwrap();
         let pgid = child.id() as i32;
-        let wrong = Record {
+        let valid = Record {
+            process: birth.clone(),
+            pgid,
+            #[cfg(target_os = "linux")]
+            unit: None,
+        };
+        let wrong_birth = Record {
             process: ProcessIdentity::from_epoch(
                 birth.pid,
                 birth.started_at_ms.saturating_sub(100_000),
             ),
-            pgid,
-            #[cfg(target_os = "linux")]
-            scope: None,
+            ..valid.clone()
         };
-        let write = |record| {
+        let own_group = Record {
+            process: ProcessIdentity::of(std::process::id()).unwrap(),
+            // SAFETY: this reads the group of the test process without signalling it.
+            pgid: unsafe { libc::getpgrp() },
+            ..valid.clone()
+        };
+        let write = |number: &str, record: &Record| {
+            let name = format!("{PREFIX}{number}");
             super::super::super::persistence::randomized_atomic_replace(
                 &task.dirs.control,
-                record_name,
-                &serde_json::to_vec(&record).unwrap(),
+                std::ffi::OsStr::new(&name),
+                &serde_json::to_vec(record).unwrap(),
             )
             .unwrap();
         };
-        write(wrong);
+        write("0000000000000001", &wrong_birth);
+        write("0000000000000002", &own_group);
+        #[cfg(target_os = "linux")]
+        write(
+            "0000000000000003",
+            &Record {
+                unit: Some("foreign.service".into()),
+                ..valid.clone()
+            },
+        );
+        recover_door_starts(&metadata, &task.paths);
+        assert!(!has_door_records(&task.paths));
         let registry = BgTaskRegistry::default();
         assert!(
             !registry
@@ -377,31 +473,35 @@ mod tests {
                 .signalled
         );
         assert!(child.try_wait().unwrap().is_none());
-        write(Record {
-            process: birth,
-            pgid,
-            #[cfg(target_os = "linux")]
-            scope: None,
-        });
+        write("0000000000000001", &valid);
+        recover_door_starts(&metadata, &task.paths);
+        assert!(has_door_records(&task.paths));
+        let mut unrelated = spawn();
+        write(
+            "0000000000000001",
+            &Record {
+                process: ProcessIdentity::of(unrelated.id()).unwrap(),
+                pgid: unrelated.id() as i32,
+                #[cfg(target_os = "linux")]
+                unit: None,
+            },
+        );
+        recover_door_starts(&metadata, &task.paths);
         assert!(
             registry
                 .terminate_door_starts(&task.paths, "test")
                 .signalled
         );
         assert!(!child.wait().unwrap().success());
+        assert!(unrelated.try_wait().unwrap().is_none());
+        unrelated.kill().unwrap();
+        let _ = unrelated.wait();
+        forget(&task.paths.control_dir, "0000000000000001");
     }
 }
 
 pub(super) fn has_door_records(paths: &TaskPaths) -> bool {
-    control(paths)
-        .and_then(|dir| dir.unix_entries())
-        .is_ok_and(|mut entries| {
-            entries.any(|entry| {
-                entry.is_ok_and(|(name, _)| {
-                    name.to_str().is_some_and(|name| name.starts_with(PREFIX))
-                })
-            })
-        })
+    live_starts().contains_key(&paths.control_dir)
 }
 
 #[derive(Default)]

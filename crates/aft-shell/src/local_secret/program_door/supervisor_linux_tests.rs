@@ -24,8 +24,11 @@ fn killed_program_door_supervisor_also_ends_the_direct_program() {
     assert!(!aft_base::process::has_exited(program));
     staged.child.as_mut().unwrap().kill().unwrap();
     let (tx, rx) = mpsc::channel();
-    staged.reap(move |ok| tx.send(ok).unwrap());
-    assert!(!rx.recv_timeout(Duration::from_secs(3)).unwrap());
+    staged.reap(move |status| tx.send(status.unwrap().signal()).unwrap());
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        Some(libc::SIGKILL)
+    );
     assert!(super::super::super::read_reply(&client).is_err());
     let deadline = Instant::now() + Duration::from_secs(3);
     while !aft_base::process::has_exited(program) {

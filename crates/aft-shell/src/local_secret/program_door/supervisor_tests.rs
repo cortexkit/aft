@@ -76,7 +76,10 @@ fn detached_supervisor_keeps_the_streams_and_exit_code() {
     assert!(!fixture.root.path().join("did-run").exists());
     staged.release(vec![]).unwrap();
     let (tx, rx) = mpsc::channel();
-    staged.reap(move |ok| tx.send(ok).unwrap());
+    staged.reap(move |status| {
+        tx.send(status.is_some_and(|status| status.success()))
+            .unwrap()
+    });
     assert_eq!(
         super::super::read_reply(&client).unwrap(),
         Reply::Started {
@@ -108,7 +111,10 @@ fn closed_gate_and_replaced_executable_do_not_start() {
     let (staged, mut client) = fixture.stage();
     let (tx, rx) = mpsc::channel();
     // Drop the gate without using Staged::drop's child.kill path.
-    staged.reap(move |ok| tx.send(ok).unwrap());
+    staged.reap(move |status| {
+        tx.send(status.is_some_and(|status| status.success()))
+            .unwrap()
+    });
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
     assert!(!rx.recv_timeout(Duration::from_secs(3)).unwrap());
     assert!(!fixture.root.path().join("did-run").exists());
@@ -158,7 +164,10 @@ fn forwarded_signal_and_disconnect_end_the_program() {
     }
     assert!(pid_path.exists());
     let (tx, rx) = mpsc::channel();
-    staged.reap(move |ok| tx.send(ok).unwrap());
+    staged.reap(move |status| {
+        tx.send(status.is_some_and(|status| status.success()))
+            .unwrap()
+    });
     let started = Instant::now();
     drop(client);
     assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap());
