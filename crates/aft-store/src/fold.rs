@@ -102,7 +102,7 @@ pub(crate) fn write_postings(
         }
         let mut heads = BinaryHeap::new();
         for (index, reader) in readers.iter_mut().enumerate() {
-            if let Some((ordinal, value)) = reader.next()? {
+            if let Some((ordinal, value)) = reader.next(writer)? {
                 heads.push(Reverse((ordinal, index, value)));
             }
         }
@@ -112,7 +112,7 @@ pub(crate) fn write_postings(
         while let Some(Reverse((ordinal, index, value))) = heads.pop() {
             ordinals.push(ordinal);
             values.push(value);
-            if let Some((ordinal, value)) = readers[index].next()? {
+            if let Some((ordinal, value)) = readers[index].next(writer)? {
                 heads.push(Reverse((ordinal, index, value)));
             }
             if ordinals.len() == BLOCK_ENTRIES || heads.is_empty() {
@@ -153,13 +153,14 @@ struct ListReader<'a, 's> {
 }
 
 impl ListReader<'_, '_> {
-    fn next(&mut self) -> Result<Option<(u32, u32)>, SegmentError> {
+    fn next(&mut self, writer: &SegmentWriter) -> Result<Option<(u32, u32)>, SegmentError> {
         loop {
             if self
                 .block
                 .as_ref()
                 .is_none_or(|block| self.position == block.ordinals.len())
             {
+                writer.checkpoint()?;
                 self.block = self.cursor.next_block()?;
                 self.position = 0;
             }

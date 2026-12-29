@@ -1,4 +1,4 @@
-//! Gives back the disk space of checkouts nobody uses any more.
+//! Gives back the disk space of retired checkouts and mostly unread segments.
 //!
 //! A publication retires the family's checkouts whose folder is gone, and
 //! reclaims what no generation in use names. A family that nobody publishes
@@ -165,6 +165,11 @@ impl StorageUpkeep {
             return Err(DataError::Store(
                 "the family copy has no usable named checkout".into(),
             ));
+        }
+        if clean::could_free_enough(&snapshot, clean::Limits::default())
+            && family.has_live_build().map_err(DataError::store)?
+        {
+            return Ok("family busy".into());
         }
         let started = Instant::now();
         let stop = || started.elapsed() >= PASS_TIME || checkpoint().is_err();
@@ -354,9 +359,8 @@ fn families_in(data: &Path, error: &mut Option<String>) -> Vec<(String, FamilyId
     families
 }
 
-/// Looks at one family and gives back what it can. Everything that takes
-/// long happens before the writer's lock is taken, and holds only if no
-/// other writer published meanwhile.
+/// Looks at one family and gives back what it can. Plan before taking the
+/// writer, and apply the plan only if no other writer published meanwhile.
 fn visit(
     upkeep: &mut StorageUpkeep,
     layer: &DataLayer,
@@ -511,6 +515,11 @@ impl StorageUpkeep {
                 .get(dir)
                 .is_some_and(|memo| memo.holds(generation, now))
             || snapshot.skipped_manifests() != 0
+        {
+            return Ok(clean::Survey::Empty(None));
+        }
+        if clean::could_free_enough(snapshot, self.limits)
+            && family.has_live_build().map_err(DataError::store)?
         {
             return Ok(clean::Survey::Empty(None));
         }

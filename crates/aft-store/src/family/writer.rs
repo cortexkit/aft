@@ -633,6 +633,37 @@ fn remove_dead_workspaces(dir: &Path) -> Result<(), FamilyError> {
     Ok(())
 }
 
+impl Family {
+    /// Checks without waiting whether a build holds its checkout lock while
+    /// working outside the family writer. Without the writer this is a hint:
+    /// a build can start just after the check.
+    pub fn has_live_build(&self) -> Result<bool, FamilyError> {
+        let builds = self.dir().join("builds");
+        let checkouts = match std::fs::read_dir(&builds) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(FamilyError::io(&builds)(error)),
+        };
+        for checkout in checkouts {
+            let checkout = checkout.map_err(FamilyError::io(&builds))?;
+            let path = checkout.path();
+            if checkout
+                .file_type()
+                .map_err(FamilyError::io(&path))?
+                .is_dir()
+            {
+                let lock = path.join(CHECKOUT_LOCK);
+                if lock.try_exists().map_err(FamilyError::io(&lock))?
+                    && try_checkout_lock(&path)?.is_none()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// Workspaces a test makes impossible to delete.
 #[cfg(test)]
 static UNDELETABLE_FOR_TEST: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -1123,22 +1154,7 @@ impl<'f> WriteSession<'f> {
     /// writer. Under the writer no new claim can start, so check the claims
     /// rather than counting scratch directories left by stopped builds.
     pub fn has_live_build(&self) -> Result<bool, FamilyError> {
-        let builds = self.family.layout.dir.join("builds");
-        let checkouts = match std::fs::read_dir(&builds) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(FamilyError::io(&builds)(error)),
-        };
-        for checkout in checkouts {
-            let checkout = checkout.map_err(FamilyError::io(&builds))?.path();
-            if checkout.is_dir()
-                && checkout.join(CHECKOUT_LOCK).is_file()
-                && try_checkout_lock(&checkout)?.is_none()
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.family.has_live_build()
     }
 
     /// Writes a new state file for `checkout`, durably, and stages it.

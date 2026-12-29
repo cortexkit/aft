@@ -95,22 +95,27 @@ fn unix_ms(at: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
+pub(super) fn could_free_enough(snapshot: &Snapshot, limits: Limits) -> bool {
+    snapshot
+        .manifest()
+        .segments()
+        .iter()
+        .filter(|entry| entry.len >= limits.min_segment)
+        .map(|entry| entry.len)
+        .sum::<u64>()
+        >= limits.min_freed
+}
+
 pub(super) fn survey(
     snapshot: &Snapshot,
     limits: Limits,
     now: SystemTime,
     stop: &dyn Fn() -> bool,
 ) -> Result<Survey, DataError> {
-    let entries = snapshot.manifest().segments();
-    if entries
-        .iter()
-        .filter(|entry| entry.len >= limits.min_segment)
-        .map(|entry| entry.len)
-        .sum::<u64>()
-        < limits.min_freed
-    {
+    if !could_free_enough(snapshot, limits) {
         return Ok(Survey::Empty(None));
     }
+    let entries = snapshot.manifest().segments();
 
     let known = known_sections();
     let cache = Arc::new(BlockCache::new(PASS_CACHE));
@@ -290,6 +295,9 @@ impl Plan {
                 || stop()
             {
                 return Ok(Written::Stopped);
+            }
+            if build_running(layer, family.dir()) {
+                return Ok(Written::Busy);
             }
             // Close the pending file before the writer renames it. The
             // source files stay open until the old snapshot is released.

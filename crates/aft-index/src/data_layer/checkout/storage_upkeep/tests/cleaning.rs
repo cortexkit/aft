@@ -36,8 +36,16 @@ impl Fixture {
                 })
                 .collect();
             write(&original, &format!("unused/{n}.txt"), &text);
+            write(
+                &original,
+                &format!("unused/stale_{n}.rs"),
+                &format!("pub fn stale_{n}() -> u32 {{ {n} }}\n"),
+            );
         }
-        store.bind(&original).build().unwrap();
+        let checkout = store.bind(&original);
+        checkout.build().unwrap();
+        assert!(matches!(checkout.fold().unwrap(), fold::Folded::Done(_)));
+        drop(checkout);
         let family = store.family();
         let snapshot = family.snapshot().unwrap();
         let largest = snapshot
@@ -117,11 +125,15 @@ impl Fixture {
     }
 }
 
-fn visible(view: &CheckoutView) -> (Vec<String>, Vec<String>, String) {
+fn visible(view: &CheckoutView) -> (Vec<String>, Vec<String>, String, Vec<PathBuf>) {
     (
         candidates_for(view, "left"),
         candidates_for(view, "right"),
         callers_of(view, "src/util.rs", "callee"),
+        view.dead_code_snapshot_shared(&NoEntryPoints)
+            .unwrap()
+            .files
+            .clone(),
     )
 }
 
