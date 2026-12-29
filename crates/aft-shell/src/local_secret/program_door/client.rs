@@ -50,7 +50,7 @@ pub(super) fn run<'a>(
     let rule = asked_programs::lookup(&launch.program);
     let words: Vec<_> = arguments.iter().map(|arg| arg.to_string_lossy()).collect();
     if !rule.map_or_else(
-        || asked_programs::harmless_call(&words, false),
+        || !asked_programs::harmless_call(&words, false),
         |rule| {
             suppressed.map_or_else(
                 || rule.asks_for_call(&words),

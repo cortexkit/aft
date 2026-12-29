@@ -209,6 +209,8 @@ fn native_program_door_shims_dispatch_only_the_installed_names_and_calls() {
         PATH=bin blocked-read || printf 'changed PATH blocked\\n'",
         shell_path(&fixture.path.join("blocked-read")),
     ));
+    let seen = calls.lock().unwrap().clone();
+    assert_eq!(seen, ["npm", "cargo", "xcrun", "added-cli"], "{out}");
     for text in [
         "startup-image/shims/npm",
         "startup-image/shims/xcrun",
@@ -224,10 +226,6 @@ fn native_program_door_shims_dispatch_only_the_installed_names_and_calls() {
     ] {
         assert!(out.contains(text), "missing {text:?} in {out}");
     }
-    assert_eq!(
-        *calls.lock().unwrap(),
-        ["npm", "cargo", "xcrun", "added-cli"]
-    );
     assert_eq!(out.matches("real blocked-read").count(), 2, "{out}");
     fixture.executable("vercel", "exit 0");
     assert!(run("command -v vercel").contains("startup-image/shims/vercel"));
