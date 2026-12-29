@@ -1,5 +1,6 @@
 use super::super::output::{json_output_pointer, quote_path, retained_json_output_pointer};
 use super::{ArtifactRecoveryAccess, RecoveryContext};
+use aft_base::tool_gate::{reply_hint, reply_tool_available};
 
 pub(super) fn recovery_marker(recovery: &RecoveryContext) -> Option<String> {
     let mut parts = Vec::new();
@@ -28,7 +29,7 @@ pub(super) fn recovery_marker(recovery: &RecoveryContext) -> Option<String> {
     }
 
     let hint = recovery_hint(recovery);
-    Some(format!("[{}; {hint}]", parts.join(", ")))
+    Some(format!("[{}{hint}]", parts.join(", ")))
 }
 
 fn bash_status_recovery_hint(access: &ArtifactRecoveryAccess, include_stderr: bool) -> String {
@@ -46,12 +47,15 @@ fn bash_status_recovery_hint(access: &ArtifactRecoveryAccess, include_stderr: bo
 
 fn recovery_hint(recovery: &RecoveryContext) -> String {
     if !recovery.artifact_access.readable {
+        if !reply_tool_available("bash_status") {
+            return String::new();
+        }
         let hint =
             bash_status_recovery_hint(&recovery.artifact_access, recovery.include_stderr_path);
         return if recovery.disk_truncated_prefix_bytes() > 0 {
-            format!("retained output: {hint}")
+            format!("; retained output: {hint}")
         } else {
-            hint
+            format!("; {hint}")
         };
     }
 
@@ -67,7 +71,7 @@ fn recovery_hint(recovery: &RecoveryContext) -> String {
         if let (Some(path), Some(line)) =
             (recovery.output_path.as_deref(), recovery.offset_start_line)
         {
-            return format!("see remaining: tail -n +{line} {}", quote_path(path));
+            return format!("; see remaining: tail -n +{line} {}", quote_path(path));
         }
     }
 
@@ -84,18 +88,19 @@ fn recovery_hint(recovery: &RecoveryContext) -> String {
     }
 
     if paths.is_empty() {
-        return "full output unavailable".to_string();
+        return "; full output unavailable".to_string();
     }
 
+    let read = reply_hint("read", "read ");
     let reads = paths
         .into_iter()
-        .map(|path| format!("read {}", quote_path(path)))
+        .map(|path| format!("{read}{}", quote_path(path)))
         .collect::<Vec<_>>()
         .join(" and ");
     if recovery.disk_truncated_prefix_bytes() > 0 {
-        format!("retained output: {reads}")
+        format!("; retained output: {reads}")
     } else {
-        format!("full output: {reads}")
+        format!("; full output: {reads}")
     }
 }
 
@@ -103,7 +108,9 @@ pub(in crate::bash_background) fn is_recovery_marker(line: &str) -> bool {
     line.starts_with('[')
         && line.ends_with(']')
         && (line.contains("full output: read ")
+            || line.contains("full output: \"")
             || line.contains("retained output: read ")
+            || line.contains("retained output: \"")
             || line.contains("see remaining: tail -n +")
             || line.contains("use bash_status({taskId:")
             || line.contains("use bash_status({task_id:")
@@ -125,12 +132,42 @@ pub(super) fn structured_output_pointer(
     }
 
     let kb = total_bytes.div_ceil(1024);
-    let hint = bash_status_recovery_hint(artifact_access, false);
+    let hint = reply_tool_available("bash_status")
+        .then(|| bash_status_recovery_hint(artifact_access, false));
     if truncated_prefix_bytes > 0 {
+        let retained = hint.map_or_else(String::new, |hint| format!("; retained output: {hint}"));
         format!(
-            "[JSON output {kb} KB; truncated {truncated_prefix_bytes} bytes from saved output prefix; retained output: {hint}]"
+            "[JSON output {kb} KB; truncated {truncated_prefix_bytes} bytes from saved output prefix{retained}]"
         )
     } else {
-        format!("[JSON output {kb} KB; full output: {hint}]")
+        let full = hint.map_or_else(String::new, |hint| format!("; full output: {hint}"));
+        format!("[JSON output {kb} KB{full}]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aft_base::tool_gate::ReplyToolAvailability;
+
+    #[test]
+    fn reply_availability_keeps_the_saved_path_without_recommending_read() {
+        let shown = |off: &[&str]| {
+            let _scope =
+                ReplyToolAvailability::configured(off.iter().map(|name| (*name).into()).collect())
+                    .enter();
+            (
+                json_output_pointer(2048, "saved.txt"),
+                retained_json_output_pointer(2048, "saved.txt", 1),
+            )
+        };
+        let (full, retained) = shown(&[]);
+        assert_eq!(full, "[JSON output 2 KB; full output: read \"saved.txt\"]");
+        assert!(retained.ends_with("; retained output: read \"saved.txt\"]"));
+        let (full, retained) = shown(&["read"]);
+        assert_eq!(full, "[JSON output 2 KB; full output: \"saved.txt\"]");
+        assert!(retained.ends_with("; retained output: \"saved.txt\"]"));
+        assert!(is_recovery_marker(&full));
+        assert!(is_recovery_marker(&retained));
     }
 }

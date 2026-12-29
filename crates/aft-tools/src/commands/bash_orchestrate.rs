@@ -150,22 +150,53 @@ pub fn format_background_handoff_tail(
     hints: BashHintNames,
 ) -> String {
     let task_arg = hints.task_id;
-    if worker_session {
+    let mut text = if worker_session {
         let waiting = if bash_watch_available {
             "wait for it before you report a result"
         } else {
             "check whether it has finished before you report a result"
         };
-        return format!(
-            "{task_id}. It won't wake you when it finishes, so {waiting}; use bash_status({{ {task_arg}: \"{task_id}\" }}) to inspect output or bash_kill({{ {task_arg}: \"{task_id}\" }}) to terminate."
-        );
+        format!("{task_id}. It won't wake you when it finishes, so {waiting}")
+    } else {
+        format!("{task_id}. A completion reminder will be delivered automatically")
+    };
+    use aft_base::tool_gate::reply_tool_available;
+    let status = reply_tool_available("bash_status");
+    if status {
+        text.push_str(&format!(
+            "; use bash_status({{ {task_arg}: \"{task_id}\" }}) to inspect output"
+        ));
     }
-    format!(
-        "{task_id}. A completion reminder will be delivered automatically; use bash_status({{ {task_arg}: \"{task_id}\" }}) to inspect output or bash_kill({{ {task_arg}: \"{task_id}\" }}) to terminate."
-    )
+    if reply_tool_available("bash_kill") {
+        let join = if status { " or " } else { "; use " };
+        text.push_str(&format!(
+            "{join}bash_kill({{ {task_arg}: \"{task_id}\" }}) to terminate"
+        ));
+    }
+    text.push('.');
+    text
 }
 
 pub(crate) use crate::shell_format::format_wait_limit;
+
+#[cfg(test)]
+mod availability_tests {
+    use super::*;
+
+    #[test]
+    fn reply_availability_names_only_available_bash_companions() {
+        let prefix = "task. A completion reminder will be delivered automatically";
+        for (hidden, suffix) in [
+            (&[][..], "; use bash_status({ taskId: \"task\" }) to inspect output or bash_kill({ taskId: \"task\" }) to terminate"),
+            (&["bash_status"][..], "; use bash_kill({ taskId: \"task\" }) to terminate"),
+            (&["bash_kill"][..], "; use bash_status({ taskId: \"task\" }) to inspect output"),
+            (&["bash_status", "bash_kill"][..], ""),
+        ] {
+            let _scope = aft_base::tool_gate::ReplyToolAvailability::configured(hidden.iter().map(|name| (*name).into()).collect()).enter();
+            assert_eq!(format_background_handoff_tail("task", false, false, BashHintNames::CATALOG), format!("{prefix}{suffix}."));
+        }
+    }
+}
 
 /// The sentence naming a task's own kill deadline, for every reply that hands
 /// a task back. It is kept apart from any wait on the task: a worker whose
@@ -365,6 +396,8 @@ fn wait_limit_message(
 ) -> String {
     let task_arg = hints.task_id;
     let limit = format_wait_limit(limit_ms);
+    use aft_base::tool_gate::reply_tool_available;
+    let status = reply_tool_available("bash_status");
     let ran = ran_ms.map_or_else(String::new, |ms| {
         format!(" It has run for {}.", format_seconds(ms))
     });
@@ -380,32 +413,51 @@ fn wait_limit_message(
         (_, None) => format!("The command hasn't started yet, after {limit}; it keeps waiting in the background as {task_id} and was not killed."),
     };
     let output = match tail.map(str::trim_end) {
-        None => format!(
-            "Its output was not read for this reply; use bash_status({{ {task_arg}: \"{task_id}\" }}) to see it."
-        ),
+        None => {
+            let hint = status
+                .then(|| format!("; use bash_status({{ {task_arg}: \"{task_id}\" }}) to see it"))
+                .unwrap_or_default();
+            format!("Its output was not read for this reply{hint}.")
+        }
         Some("") => "No output yet.".to_string(),
         Some(tail) => format!("Recent output:\n{tail}"),
     };
-    let next_step = if bash_watch_available {
-        format!(
-            "Wait for it again to keep waiting (each wait lasts up to {limit}, and while you keep waiting it is not killed for running long), inspect it with bash_status({{ {task_arg}: \"{task_id}\" }})"
-        )
-    } else if caller.is_worker() {
+    let mut next_step = if bash_watch_available && reply_tool_available("bash_watch") {
+        let inspection = status
+            .then(|| format!(", inspect it with bash_status({{ {task_arg}: \"{task_id}\" }})"))
+            .unwrap_or_default();
+        format!("Wait for it again to keep waiting (each wait lasts up to {limit}, and while you keep waiting it is not killed for running long){inspection}")
+    } else if status && caller.is_worker() {
         format!(
             "Use bash_status({{ {task_arg}: \"{task_id}\" }}) to check whether it has finished or inspect output"
         )
-    } else {
+    } else if status {
         format!("Inspect its output with bash_status({{ {task_arg}: \"{task_id}\" }})")
+    } else {
+        String::new()
     };
+    if reply_tool_available("bash_kill") {
+        let stop = if next_step.is_empty() {
+            "Stop"
+        } else {
+            ", or stop"
+        };
+        next_step.push_str(&format!("{stop} it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now"));
+    }
+    if !next_step.is_empty() {
+        next_step.insert(0, ' ');
+        next_step.push('.');
+    }
+    let no_poll = aft_base::tool_gate::reply_hint("bash_status", " Don't poll bash_status.");
     match caller {
         WaitLimitCaller::RunnerWorker => format!(
-            "{opening} Its result reaches you when it ends, even after you end your turn.{ran} {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+            "{opening} Its result reaches you when it ends, even after you end your turn.{ran}{next_step} Don't report a result until it finishes.\n{output}"
         ),
         WaitLimitCaller::PluginWorker => format!(
-            "{opening}{ran} It won't wake you when it finishes. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+            "{opening}{ran} It won't wake you when it finishes.{next_step} Don't report a result until it finishes.\n{output}"
         ),
         WaitLimitCaller::Primary => format!(
-            "{opening} A completion notice will bring the result.{ran} Don't poll bash_status. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+            "{opening} A completion notice will bring the result.{ran}{no_poll}{next_step} Don't report a result until it finishes.\n{output}"
         ),
     }
 }
@@ -463,6 +515,8 @@ pub fn format_background_launch(
     hints: BashHintNames,
 ) -> String {
     let task_arg = hints.task_id;
+    use aft_base::tool_gate::reply_tool_available;
+    let status = reply_tool_available("bash_status");
     if pty {
         let output_mode = hints.output_mode;
         let tail = if worker_session {
@@ -470,9 +524,21 @@ pub fn format_background_launch(
         } else {
             "A completion reminder fires automatically when the task exits."
         };
-        return format!(
-            "PTY task started: {task_id}. Use bash_status({{ {task_arg}: \"{task_id}\", {output_mode}: \"screen\" }}) to see the visible terminal, bash_write({{ {task_arg}: \"{task_id}\", input: ... }}) to send keystrokes. {tail}"
-        );
+        let mut text = format!("PTY task started: {task_id}.");
+        let write = reply_tool_available("bash_write");
+        if status {
+            text.push_str(&format!(" Use bash_status({{ {task_arg}: \"{task_id}\", {output_mode}: \"screen\" }}) to see the visible terminal"));
+        }
+        if write {
+            let join = if status { ", " } else { " Use " };
+            text.push_str(&format!(
+                "{join}bash_write({{ {task_arg}: \"{task_id}\", input: ... }}) to send keystrokes"
+            ));
+        }
+        if status || write {
+            text.push('.');
+        }
+        return format!("{text} {tail}");
     }
     if worker_session {
         if bash_watch_available {
@@ -480,13 +546,22 @@ pub fn format_background_launch(
                 "Background task started: {task_id}. It won't wake you when it finishes, so wait for it before you report a result."
             );
         }
-        return format!(
-            "Background task started: {task_id}. It won't wake you when it finishes, so use bash_status({{ {task_arg}: \"{task_id}\" }}) to check whether it has finished before you report a result, or bash_kill({{ {task_arg}: \"{task_id}\" }}) to stop it."
-        );
+        let mut text =
+            format!("Background task started: {task_id}. It won't wake you when it finishes");
+        if status {
+            text.push_str(&format!(", so use bash_status({{ {task_arg}: \"{task_id}\" }}) to check whether it has finished before you report a result"));
+        }
+        if reply_tool_available("bash_kill") {
+            let join = if status { ", or " } else { ". Use " };
+            text.push_str(&format!(
+                "{join}bash_kill({{ {task_arg}: \"{task_id}\" }}) to stop it"
+            ));
+        }
+        text.push('.');
+        return text;
     }
-    format!(
-        "Background task started: {task_id}. A completion reminder will be delivered automatically; don't poll bash_status."
-    )
+    let no_poll = aft_base::tool_gate::reply_hint("bash_status", "; don't poll bash_status");
+    format!("Background task started: {task_id}. A completion reminder will be delivered automatically{no_poll}.")
 }
 
 pub fn foreground_orchestrate_enabled(req: &RawRequest) -> bool {

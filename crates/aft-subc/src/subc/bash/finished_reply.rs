@@ -2,6 +2,45 @@
 
 use super::*;
 
+pub(super) fn bash_result_from_response(
+    mut response: Response,
+    format_context: &crate::subc_format::FormatContext,
+) -> ToolCallResult {
+    let _availability = format_context.enter_reply_availability();
+    response.notices.route = format_context.runner_notice.clone().map(|route| route as _);
+    response.notices.reply_availability = format_context.reply_availability.clone();
+    crate::subc::runner_notices::notice_templates::deliver(&mut response, None);
+    let mut text =
+        crate::subc_format::format_response_with_context("bash", &response, format_context);
+    sync_input_advice(&mut text, &response);
+    ToolCallResult { text, response }
+}
+
+pub(super) fn observe_completed_bash_result(
+    mut result: ToolCallResult,
+    ctx: &AppContext,
+    format_context: &crate::subc_format::FormatContext,
+    repeat: Option<crate::run_tool_call::RepeatObservation>,
+) -> ToolCallResult {
+    let _availability = format_context.enter_reply_availability();
+    // Only the reply selected for delivery records the call for repeat detection.
+    // Hash its bare command output, then restore the status bar and warning text
+    // that the executor already appended, so changing counts do not change the hash.
+    let mut text =
+        crate::subc_format::format_response_with_context("bash", &result.response, format_context);
+    let suffix = result
+        .text
+        .strip_prefix(&text)
+        .unwrap_or_default()
+        .to_owned();
+    if let Some(repeat) = repeat {
+        repeat.observe(ctx, &mut result.response, &mut text);
+    }
+    text.push_str(&suffix);
+    result.text = text;
+    result
+}
+
 /// Hands a finished shell call's reply to `replies`, which builds and sends it.
 /// Output over the reply limits is saved to a file while the frame is built,
 /// and that must not happen on the frame loop. Completions that carry no result

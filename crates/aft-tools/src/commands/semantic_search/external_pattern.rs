@@ -141,9 +141,10 @@ impl Corpus<'_> {
                     ranked.as_deref().unwrap_or(SEARCHED_ADMITTED_FILES),
                 ),
             };
-            append_reply_paragraph(data, &format!(
-                "No AFT index is available for {searched}. The bounded lexical scan {scan}. Use grep with path {searched} for an exhaustive check.",
-            ));
+            let hint = aft_base::tool_gate::reply_tool_available("grep")
+                .then(|| format!(" Use grep with path {searched} for an exhaustive check."))
+                .unwrap_or_default();
+            append_reply_paragraph(data, &format!("No AFT index is available for {searched}. The bounded lexical scan {scan}.{hint}"));
             data.insert("unindexed_scan".to_string(), self.check.to_json());
             if !self.check.verified() {
                 data.insert("complete".to_string(), serde_json::json!(false));
@@ -161,9 +162,13 @@ impl Corpus<'_> {
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
             {
-                append_reply_paragraph(data, &format!(
-                    "The pattern examination was bounded; use grep with path {searched} for an exhaustive check.",
-                ));
+                let hint = aft_base::tool_gate::reply_tool_available("grep")
+                    .then(|| format!("; use grep with path {searched} for an exhaustive check"))
+                    .unwrap_or_default();
+                append_reply_paragraph(
+                    data,
+                    &format!("The pattern examination was bounded{hint}."),
+                );
             }
         }
     }

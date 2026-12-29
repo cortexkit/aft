@@ -68,8 +68,8 @@ impl std::fmt::Display for CertificationFailure {
         };
         write!(
             f,
-            "typescript_sync_{code}: {detail}; retry {}",
-            aft_base::host_tool_names::reply_tool_name("aft_inspect")
+            "typescript_sync_{code}: {detail}{}",
+            aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", "")
         )
     }
 }

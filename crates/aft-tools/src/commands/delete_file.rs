@@ -906,6 +906,7 @@ pub fn handle_delete_deferred_with_restriction(
     let worker_cancellation = cancellation.clone();
     let (tx, rx) = crate::response_finalize::pending_response_channel();
     let reply_names = crate::host_tool_names::ReplyToolNames::current();
+    let reply_availability = crate::tool_gate::ReplyToolAvailability::current();
     let history = crate::backup::namespace::RequestNamespace::capture();
     let admission = ctx.admit_local_history(config.harness.as_ref());
     // The worker thread keeps what this call may use. Only the list of
@@ -917,6 +918,7 @@ pub fn handle_delete_deferred_with_restriction(
         crate::backup::boundary::with_history_admission(admission, || {
             let _settings_notes = settings_notes.install();
             let _names = reply_names.enter();
+            let _availability = reply_availability.as_ref().map(|tools| tools.enter());
             let writer = crate::concurrent_change::WriteScope::enter(writer);
             let _io = crate::bounded_io::enter(io_budget);
             let _ask_route = ask_route.install();

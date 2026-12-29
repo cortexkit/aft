@@ -1785,6 +1785,12 @@ pub(super) fn build_tool_response_frame_with_limit(
     let mut capped;
     let result = if aft_tools::tool_output::exceeds_limits(&result.text) {
         if let Some(scope) = &policy.output_scope {
+            let _availability = result
+                .response
+                .notices
+                .reply_availability
+                .as_ref()
+                .map(|tools| tools.enter());
             capped = ToolCallResult {
                 text: result.text.clone(),
                 response: Response {

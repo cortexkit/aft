@@ -19,15 +19,23 @@ impl SearchLaneStatus {
         let both_off = self.trigram.effective == IndexEffective::Off
             && self.semantic.effective == IndexEffective::Off;
         let search = aft_base::host_tool_names::reply_tool_name("aft_search");
+        let grep = ctx.tool_enabled("grep");
         let (code, message) = if ctx.root_too_broad() {
             (
                 "no_search_lanes_enabled",
-                format!("{search} indexing is off: root_too_broad. Open a project subdirectory, or use grep with an explicit path."),
+                format!(
+                    "{search} indexing is off: root_too_broad. Open a project subdirectory{}.",
+                    if grep {
+                        ", or use grep with an explicit path"
+                    } else {
+                        ""
+                    }
+                ),
             )
         } else if both_off {
             (
                 "no_search_lanes_enabled",
-                "Search indexes are off. Use grep for exact matches, or ask the person to enable a search index.".into(),
+                if grep { "Search indexes are off. Use grep for exact matches, or ask the person to enable a search index." } else { "Search indexes are off. Ask the person to enable a search index." }.into(),
             )
         } else {
             (
@@ -38,11 +46,17 @@ impl SearchLaneStatus {
         let advice = if self.trigram.effective == IndexEffective::Building
             || self.semantic.effective == IndexEffective::Building
         {
-            "\nRetry shortly or use grep."
+            if grep {
+                "\nRetry shortly or use grep."
+            } else {
+                "\nRetry shortly."
+            }
         } else if both_off || self.trigram.disk_paused() || self.semantic.disk_paused() {
             ""
-        } else {
+        } else if grep {
             "\nUse grep, or inspect the unavailable lane's configuration."
+        } else {
+            "\nInspect the unavailable lane's configuration."
         };
         let message = format!(
             "{message}\n{}{advice}",

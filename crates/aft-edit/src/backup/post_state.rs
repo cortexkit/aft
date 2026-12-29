@@ -16,10 +16,16 @@ pub mod installed;
 pub(super) const FILE_NAME: &str = "post-state.json";
 
 pub fn external_change_warning(checkpoint: &str) -> String {
+    let restore = if aft_base::tool_gate::reply_tool_available("safety") {
+        format!(
+            " ({} restore name={checkpoint})",
+            aft_base::host_tool_names::reply_tool_name("aft_safety")
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "The file had changed outside AFT; its content was saved as checkpoint '{checkpoint}' \
-         ({} restore name={checkpoint}) before undoing.",
-        aft_base::host_tool_names::reply_tool_name("aft_safety")
+        "The file had changed outside AFT; its content was saved as checkpoint '{checkpoint}'{restore} before undoing."
     )
 }
 

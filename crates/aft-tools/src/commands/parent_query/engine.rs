@@ -45,6 +45,7 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
     let fence = &crate::context::confinement::active().then(crate::context::confinement::capture);
     let judged = &crate::context::confinement::judged_call();
     let reply_names = aft_base::host_tool_names::ReplyToolNames::current();
+    let reply_availability = &aft_base::tool_gate::ReplyToolAvailability::current();
     std::thread::scope(|scope| {
         let run = &run;
         let searches = children
@@ -53,6 +54,7 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
             .map(|(child, checkout)| {
                 scope.spawn(move || {
                     let _names = reply_names.enter();
+                    let _availability = reply_availability.as_ref().map(|tools| tools.enter());
                     let search = || {
                         let _own_workspace =
                             crate::context::confinement::own_workspace_guard(own_workspace.clone());

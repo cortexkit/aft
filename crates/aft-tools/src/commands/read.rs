@@ -1483,14 +1483,15 @@ pub(crate) fn handle_github_zoom(
 ) -> Response {
     let resource = match parse_resource(target) {
         Ok(resource) if resource.diff_path.is_some() => {
+            let hint = aft_base::tool_gate::reply_hint("read", "Use read for diffs; ");
             return Response::error(
                 &req.id,
                 "invalid_resource",
                 format!(
-                    "Use read for diffs; {} does not support diff links",
+                    "{hint}{} does not support diff links",
                     aft_base::host_tool_names::reply_tool_name("aft_zoom")
                 ),
-            )
+            );
         }
         Ok(resource) if resource.comment_selector.is_none() => resource,
         Ok(_) => return Response::error(

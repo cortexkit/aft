@@ -1110,8 +1110,15 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
         && detect_language(&path) == Some(LangId::Json)
         && (start_line.is_some() || end_line.is_some())
     {
-        return Response::error(&req.id, "invalid_request",
-            "JSON URL zoom requires a top-level key in symbols; line ranges can select the entire JSON body. Use outline to list available keys, or narrow the URL with server-side filters.");
+        return Response::error(
+            &req.id,
+            "invalid_request",
+            if aft_base::tool_gate::reply_tool_available("outline") {
+                "JSON URL zoom requires a top-level key in symbols; line ranges can select the entire JSON body. Use outline to list available keys, or narrow the URL with server-side filters."
+            } else {
+                "JSON URL zoom requires a top-level key in symbols; line ranges can select the entire JSON body. Narrow the URL with server-side filters."
+            },
+        );
     }
 
     // Line-range mode: read arbitrary lines without requiring a symbol.

@@ -28,6 +28,7 @@ mod handoff;
 mod held_wait;
 mod wait_limit;
 pub(super) use self::finished_reply::deliver_bash_completion;
+use self::finished_reply::{bash_result_from_response, observe_completed_bash_result};
 pub(super) use self::handoff::build_drain_detach_reply;
 use self::held_wait::{
     foreground_bash_poll_interval, observe_deferred_bash_wait, send_bash_deferred_completion,
@@ -1499,7 +1500,9 @@ pub(super) fn finalized_bash_result(
     allow_bg_completions: bool,
     repeat: Option<crate::run_tool_call::RepeatObservation>,
 ) -> ToolCallResult {
+    let _availability = format_context.enter_reply_availability();
     response.notices.route = format_context.runner_notice.clone().map(|route| route as _);
+    response.notices.reply_availability = format_context.reply_availability.clone();
     crate::subc::runner_notices::notice_templates::deliver(&mut response, None);
     if let Some(hint) = &format_context.bash_code_search_hint {
         let root = ctx.config().project_root.clone().unwrap_or_default();
@@ -1523,42 +1526,6 @@ pub(super) fn finalized_bash_result(
     );
     ctx.bash_background().capture_display_reply(&response.data);
     ToolCallResult { text, response }
-}
-
-fn bash_result_from_response(
-    mut response: Response,
-    format_context: &crate::subc_format::FormatContext,
-) -> ToolCallResult {
-    response.notices.route = format_context.runner_notice.clone().map(|route| route as _);
-    crate::subc::runner_notices::notice_templates::deliver(&mut response, None);
-    let mut text =
-        crate::subc_format::format_response_with_context("bash", &response, format_context);
-    sync_input_advice(&mut text, &response);
-    ToolCallResult { text, response }
-}
-
-fn observe_completed_bash_result(
-    mut result: ToolCallResult,
-    ctx: &AppContext,
-    format_context: &crate::subc_format::FormatContext,
-    repeat: Option<crate::run_tool_call::RepeatObservation>,
-) -> ToolCallResult {
-    // Only the reply selected for delivery records the call in the repeat breaker.
-    // Hash its bare command output, then restore the status bar and warning text
-    // that the executor already appended, so changing counts do not change the hash.
-    let mut text =
-        crate::subc_format::format_response_with_context("bash", &result.response, format_context);
-    let suffix = result
-        .text
-        .strip_prefix(&text)
-        .unwrap_or_default()
-        .to_owned();
-    if let Some(repeat) = repeat {
-        repeat.observe(ctx, &mut result.response, &mut text);
-    }
-    text.push_str(&suffix);
-    result.text = text;
-    result
 }
 
 fn bash_background_launch_response(
@@ -2300,10 +2267,16 @@ fn submit_admitted_bash(
             .as_ref()
             .is_some_and(|identity| identity.reply_policy().model_only);
     // Reuse the admitted context so formatting a hint cannot wait on the scheduler lock.
-    let disabled = secret_identity
-        .as_ref()
-        .map(|identity| identity.disabled_tools.as_slice())
-        .unwrap_or_default();
+    let offers = |tool| {
+        format_context.reply_availability.as_ref().map_or_else(
+            || {
+                secret_identity.as_ref().is_none_or(|identity| {
+                    crate::tool_gate::catalog_keeps(tool, &identity.disabled_tools)
+                })
+            },
+            |availability| availability.offers(tool),
+        )
+    };
     let search_registered = server_completion || spawn_ctx.config().aft_search_registered;
     format_context.bash_code_search_hint = arguments
         .get("command")
@@ -2319,17 +2292,15 @@ fn submit_admitted_bash(
                     .get("workdir")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                (search_registered && crate::tool_gate::catalog_keeps("search", disabled)).then(
-                    || {
-                        if worker_preset || server_completion {
-                            "search"
-                        } else {
-                            "aft_search"
-                        }
-                        .into()
-                    },
-                ),
-                crate::tool_gate::catalog_keeps("grep", disabled).then(|| "grep".into()),
+                (search_registered && offers("search")).then(|| {
+                    if worker_preset || server_completion {
+                        "search"
+                    } else {
+                        "aft_search"
+                    }
+                    .into()
+                }),
+                offers("grep").then(|| "grep".into()),
                 format_context
                     .host_tool_names
                     .as_ref()
@@ -2652,6 +2623,7 @@ fn submit_admitted_bash(
     // Even submission can wait for a scheduler lock. The reply timer below
     // lives on the frame runtime; submission and every spawn syscall do not.
     let spawn_submission = tokio::task::spawn_blocking(move || {
+        let _availability = format_context_for_spawn.enter_reply_availability();
         submit_executor.submit_tool_call_with_cancellation_async(
             root_for_spawn,
             Lane::Mutating,

@@ -16,6 +16,8 @@ pub trait NoticeAcknowledgment: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct PendingNotices {
     pub route: Option<Arc<dyn NoticeSink>>,
+    /// Reply metadata needed if transport sizing adds a saved-output hint later.
+    pub reply_availability: Option<crate::tool_gate::ReplyToolAvailability>,
     pub items: Vec<Notice>,
     pub cancelled_calls: Option<Arc<dyn NoticeAcknowledgment>>,
     /// Settles a launch failure only when the reply that carries it is written.

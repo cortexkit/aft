@@ -12,6 +12,8 @@
 //! mid-session changes nothing until the next connect, so the refusals always
 //! agree with the tool descriptions the session was given.
 
+use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
+
 use serde_json::{json, Value};
 
 use crate::protocol::Response;
@@ -134,8 +136,109 @@ pub fn catalog_keeps(catalog_name: &str, disabled: &[String]) -> bool {
     canonical_tool_name(catalog_name).is_none_or(|tool| !disabled.iter().any(|name| name == tool))
 }
 
+/// A session's tool availability for reply prose. Unlike the configured
+/// disables, a call's unoffered tools must never participate in admission.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplyToolAvailability {
+    disabled: Arc<Vec<String>>,
+    not_offered: Arc<Vec<String>>,
+}
+
+impl ReplyToolAvailability {
+    pub fn new(disabled: Arc<Vec<String>>, not_offered: Vec<String>) -> Self {
+        Self {
+            disabled,
+            not_offered: Arc::new(not_offered),
+        }
+    }
+
+    pub fn configured(disabled: Vec<String>) -> Self {
+        Self::new(Arc::new(disabled), Vec::new())
+    }
+
+    pub fn offers(&self, name: &str) -> bool {
+        let canonical = canonical_tool_name(name).unwrap_or(name);
+        catalog_keeps(name, &self.disabled) && !self.not_offered.iter().any(|n| n == canonical)
+    }
+
+    /// Capture the current request's policy when handing work to another thread.
+    pub fn current() -> Option<Self> {
+        REPLY_AVAILABILITY.with(|value| value.borrow().clone())
+    }
+
+    pub fn enter(&self) -> ReplyToolAvailabilityScope {
+        ReplyToolAvailabilityScope(REPLY_AVAILABILITY.replace(Some(self.clone())), PhantomData)
+    }
+}
+
+thread_local! {
+    static REPLY_AVAILABILITY: RefCell<Option<ReplyToolAvailability>> = const { RefCell::new(None) };
+}
+
+/// Restores the previous request's availability; do not hold across an await.
+pub struct ReplyToolAvailabilityScope(Option<ReplyToolAvailability>, PhantomData<Rc<()>>);
+
+impl Drop for ReplyToolAvailabilityScope {
+    fn drop(&mut self) {
+        REPLY_AVAILABILITY.replace(self.0.take());
+    }
+}
+
+pub fn reply_tool_available(name: &str) -> bool {
+    reply_tool_available_with(name, || true)
+}
+
+pub fn reply_available(name: &str, disabled: &[String]) -> bool {
+    reply_tool_available_with(name, || catalog_keeps(name, disabled))
+}
+
+/// Keep an optional piece of reply prose only if its tool is available.
+pub fn reply_hint<'a>(name: &str, hint: &'a str) -> &'a str {
+    if reply_tool_available(name) {
+        hint
+    } else {
+        ""
+    }
+}
+
+pub fn reply_tool_available_with(name: &str, when_unscoped: impl FnOnce() -> bool) -> bool {
+    REPLY_AVAILABILITY
+        .with(|value| value.borrow().as_ref().map(|tools| tools.offers(name)))
+        .unwrap_or_else(when_unscoped)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reply_availability_combines_route_disables_and_call_metadata() {
+        use super::*;
+        let availability = ReplyToolAvailability::new(
+            Arc::new(vec!["aft_search".into(), "bash".into()]),
+            vec!["aft_zoom".into(), "apply_patch".into()],
+        );
+        assert!(reply_tool_available("zoom"));
+        let scope = availability.enter();
+        for unavailable in [
+            "search",
+            "aft_search",
+            "bash",
+            "zoom",
+            "aft_zoom",
+            "patch",
+            "apply_patch",
+        ] {
+            assert!(!reply_tool_available(unavailable), "{unavailable}");
+        }
+        assert!(reply_tool_available("read"));
+        assert!(reply_tool_available("powershell"));
+        let nested = ReplyToolAvailability::default().enter();
+        assert!(reply_tool_available("zoom"));
+        drop(nested);
+        assert!(!reply_tool_available("zoom"));
+        assert!(refusal_by_name("r", "zoom", &[]).is_none());
+        drop(scope);
+        assert!(reply_tool_available("zoom"));
+    }
     #[test]
     fn reply_catalog_disabled_name_changes_the_message_only() {
         crate::host_tool_names::for_each_reply_catalog(|catalog, bare| {

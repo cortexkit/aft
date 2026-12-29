@@ -3234,9 +3234,25 @@ pub fn not_indexed_response_with_ignore(
     Response::error_with_data(
         req_id,
         "not_indexed",
-        format!("{operation}: not_indexed: {detail}: {}; use grep or {} with pattern to find references", path.display(), aft_base::host_tool_names::reply_tool_name("aft_search")),
+        format!(
+            "{operation}: not_indexed: {detail}: {}{}",
+            path.display(),
+            reference_search_hint("")
+        ),
         serde_json::json!({ "reason": reason, "file": path, "results": serde_json::Value::Null }),
     )
+}
+
+/// A textual fallback for places a call graph cannot cover.
+pub fn reference_search_hint(suffix: &str) -> String {
+    let search = aft_base::host_tool_names::offered_reply_name("aft_search");
+    let tools = match (aft_base::tool_gate::reply_tool_available("grep"), search) {
+        (true, Some(search)) => format!("grep or {search}"),
+        (true, None) => "grep".into(),
+        (false, Some(search)) => search.into(),
+        (false, None) => return String::new(),
+    };
+    format!("; use {tools} with pattern to find references{suffix}")
 }
 
 #[cfg(test)]
@@ -3457,7 +3473,7 @@ pub fn unavailable_response(req_id: &str, operation: &str, worktree: bool) -> Re
             req_id,
             "callgraph_unavailable",
             format!(
-                "{operation}: no call graph has been built for this repository yet; it is built when the main checkout is opened; use grep or {} with pattern to find references in this checkout", aft_base::host_tool_names::reply_tool_name("aft_search")
+                "{operation}: no call graph has been built for this repository yet; it is built when the main checkout is opened{}", reference_search_hint(" in this checkout")
             ),
             IndexObservation::unavailable(cause::READ_ONLY_STORE_NOT_BUILT),
         );

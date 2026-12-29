@@ -476,7 +476,7 @@ fn format_url_outline(
     text.push('\n');
     if no_headings {
         text.push_str("No headings found on this page.");
-    } else {
+    } else if aft_base::tool_gate::reply_tool_available("zoom") {
         text.push_str(&format!(
             "Sections are read with {} using the same url plus a heading.",
             aft_base::host_tool_names::reply_tool_name("aft_zoom")
