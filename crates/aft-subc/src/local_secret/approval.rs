@@ -2230,6 +2230,7 @@ mod tests {
                 Program::Sudo => f.broker.sudo(sudo()).await.map(|_| ()),
                 Program::Ssh => f.broker.ssh_sign(ssh()).await.map(|_| ()),
                 Program::Git => f.broker.git(git()).await.map(|_| ()),
+                Program::Door => unreachable!("the door does not use vault delivery"),
             }
         };
         let revoke = async {
@@ -2270,6 +2271,7 @@ mod tests {
         deposit_sudo(&f);
         let delivered = AtomicBool::new(false);
         let mut approved = match program {
+            Program::Door => unreachable!("the door does not use vault delivery"),
             Program::Sudo => f.broker.sudo(sudo()).await.unwrap(),
             Program::Ssh => f.broker.ssh_sign(ssh()).await.unwrap(),
             Program::Git => {

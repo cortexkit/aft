@@ -18,6 +18,7 @@ pub enum Program {
     Sudo,
     Ssh,
     Git,
+    Door,
 }
 
 impl Program {
@@ -26,6 +27,7 @@ impl Program {
             Self::Sudo => "sudo",
             Self::Ssh => "ssh",
             Self::Git => "git",
+            Self::Door => "door",
         }
     }
 }
@@ -490,7 +492,7 @@ impl Refusal<'_> {
         let text = self.text();
         match program {
             Program::Sudo => text.replace("nothing was sent", "the command did not run"),
-            Program::Ssh | Program::Git => text,
+            Program::Ssh | Program::Git | Program::Door => text,
         }
     }
 

@@ -109,8 +109,7 @@ impl Listener {
         let parent = {
             let root = local_secret_temp_root()?;
             static CLEANUP: std::sync::Once = std::sync::Once::new();
-            // Only opted-in SSH calls need the sweep. Never enumerate the
-            // shared temp directory or delay startup when there is no SSH call.
+            // Sweep only when binding a helper, not on ordinary launches.
             CLEANUP.call_once(|| {
                 cleanup_dead_in(&root);
             });
@@ -199,7 +198,8 @@ impl Listener {
             #[cfg(target_os = "linux")]
             routed,
         };
-        // Of these helpers only the agent for ssh is asked from inside the sandbox.
+        // SSH-only launches retain their original channel; launches with a
+        // program door use a separate indexed channel for both listeners.
         #[cfg(target_os = "linux")]
         let (server, launchers_end) = if program == Program::Ssh {
             let (channel, launchers_end) = announced::channel()?;
@@ -862,6 +862,31 @@ pub struct Connection {
 impl Connection {
     pub fn caller(&self) -> &VerifiedCaller {
         &self.caller
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) async fn receive_with_descriptors(
+        &mut self,
+        bytes: &mut [u8],
+    ) -> Result<super::ancillary::Received> {
+        use std::os::fd::AsRawFd;
+
+        loop {
+            if self.closed || *self.stop.borrow() {
+                return Err(Refusal::SecretNotDelivered);
+            }
+            let result = tokio::select! {
+                biased;
+                _ = self.stop.changed() => return Err(unverified(self.shared.program)),
+                result = self.stream.async_io(tokio::io::Interest::READABLE, || {
+                    super::ancillary::receive(self.stream.as_raw_fd(), bytes)
+                }) => result,
+            };
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                _ => return result.map_err(|_| Refusal::SecretNotDelivered),
+            }
+        }
     }
 
     /// The call's checks, and then whether an announced process still lives. In this

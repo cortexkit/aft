@@ -505,7 +505,7 @@ macro_rules! skip_if_landlock_absent {
     };
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(all(feature = "test-hooks", any(target_os = "linux", target_os = "macos")))]
 #[path = "sandbox_launch_probe/program_door.rs"]
 mod program_door;
 
