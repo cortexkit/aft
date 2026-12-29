@@ -85,7 +85,7 @@ async fn program_door_card_reports_a_run_once_answer_dropped_before_handoff() {
         let transport = Arc::new(Transport { answer: Some("run_once"), ..Transport::default() });
         let ask = QueuedDoorCards {
             transport: transport.clone(), scope: scope(), project_root: root.into(),
-            session: "door-lifetime".into(), db: db.clone(), runtime: tokio::runtime::Handle::current(),
+            session: "door-lifetime".into(), db: Arc::downgrade(&db), runtime: tokio::runtime::Handle::current(),
         }.ask();
         let queue = Arc::new(CommandQueue::default());
         let turn = queue.enter().await.unwrap();
@@ -164,7 +164,7 @@ async fn program_door_card_cancellation_withdraws_even_before_the_receipt() {
                 scope: scope(),
                 project_root: root.into(),
                 session: "door-lifetime".into(),
-                db: db.clone(),
+                db: Arc::downgrade(&db),
                 runtime: tokio::runtime::Handle::current(),
             }
             .ask();

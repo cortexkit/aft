@@ -56,7 +56,10 @@ async fn consumer(
             wire::send_frame(&mut stream, reply).await;
         } else if frame.header.ty == FrameType::Request {
             let body: Value = serde_json::from_slice(&frame.body).unwrap();
-            let op = body["op"].as_str().unwrap_or_default();
+            let op = body["op"]
+                .as_str()
+                .or_else(|| body["method"].as_str())
+                .unwrap_or_default();
             let value = match op {
                 "catalog.list" => {
                     let modules = if approvals.is_some() {
@@ -85,9 +88,7 @@ async fn consumer(
                 | "consent.withdraw"
                 | "consent.report_execution" => {
                     let mut approvals = approvals.as_ref().unwrap().lock().unwrap();
-                    Some(
-                        json!({"op":op, "status":"ok", "data":approvals.answer(op, &body["params"])}),
-                    )
+                    Some(json!({"result":approvals.answer(op, &body["params"])}))
                 }
                 _ => None,
             };
@@ -113,7 +114,12 @@ impl Approvals {
     fn answer(&mut self, op: &str, params: &Value) -> Value {
         match op {
             "consent.request" => {
-                let id = format!("el_door_{}", self.requests.len());
+                let prefix = if params["kind"] == "sandbox_escape" {
+                    "el"
+                } else {
+                    "acc"
+                };
+                let id = format!("{prefix}_door_{}", self.requests.len());
                 self.requests.push(params.clone());
                 self.cards.insert(id.clone(), (params.clone(), false));
                 json!({"elicitation_id":id})
@@ -137,8 +143,13 @@ impl Approvals {
                     ("answered", json!("run_once"))
                 };
                 *read = true;
-                json!({"elicitation_id":id, "kind":"sandbox_escape", "state":state,
-                    "answered_by":"user", "answered_choice_id":choice, "sandbox_escape":request["sandbox_escape"]})
+                let mut record = json!({"elicitation_id":id, "kind":"sandbox_escape", "state":state,
+                    "sandbox_escape":request["sandbox_escape"]});
+                if !choice.is_null() {
+                    record["answered_by"] = json!("user");
+                    record["answered_choice_id"] = choice;
+                }
+                record
             }
             _ => json!({}),
         }

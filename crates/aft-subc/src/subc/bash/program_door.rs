@@ -116,7 +116,7 @@ impl Admission {
             scope: self.scope,
             project_root: root.to_owned(),
             session: self.session,
-            db,
+            db: Arc::downgrade(&db),
             runtime: self.runtime,
         }
         .ask();
