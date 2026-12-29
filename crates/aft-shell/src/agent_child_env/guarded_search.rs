@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -17,11 +17,11 @@ pub(crate) fn prepend(
     }
     let old = env
         .get("PATH")
-        .map(OsStr::new)
-        .unwrap_or_else(crate::effective_path::effective_path);
+        .map(OsString::from)
+        .unwrap_or_else(|| crate::effective_path::effective_path().to_os_string());
     let new = std::env::join_paths(
         std::iter::once(dir.clone())
-            .chain(std::env::split_paths(old).filter(|entry| entry != &dir)),
+            .chain(std::env::split_paths(&old).filter(|entry| entry != &dir)),
     )
     .map_err(|error| error.to_string())?;
     env.insert(
