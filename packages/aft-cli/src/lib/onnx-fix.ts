@@ -31,10 +31,13 @@ import {
   type DiagnosticReport,
   type HarnessDiagnostic,
   ONNX_CACHE_PIN_WARNING,
+  subcSystemOnnxIssue,
 } from "./diagnostics.js";
 import { formatFsError } from "./fs-errors.js";
 import { dirSize, formatBytes } from "./fs-util.js";
 import { confirm, log, note } from "./prompts.js";
+
+const SUBC_ONNX_RESTART = "Restart AFT to use the newly installed ONNX Runtime.";
 
 export interface OnnxFixCandidate {
   harness: HarnessDiagnostic;
@@ -55,6 +58,19 @@ export function findOnnxFixCandidates(report: DiagnosticReport): OnnxFixCandidat
     if (!harness.onnxRuntime.required) continue;
 
     const storageOnnxDir = join(harness.storageDir.path, "onnxruntime");
+
+    const subcSystem = subcSystemOnnxIssue(harness);
+    if (subcSystem) {
+      if (harness.onnxRuntime.autoDownloadable) {
+        candidates.push({
+          harness,
+          reason: subcSystem.message,
+          storageOnnxDir,
+          storageOnnxBytes: existsSync(storageOnnxDir) ? dirSize(storageOnnxDir) : 0,
+        });
+      }
+      continue;
+    }
 
     // A stale managed runtime needs replacement. An incompatible system
     // runtime is never deleted; the bridge resolver skips it while installing
@@ -239,6 +255,7 @@ export async function runOnnxFix(
   }
 
   const result: OnnxFixResult = { cleared: 0, installed: 0, bytesReclaimed: 0, errors: [] };
+  const installedModes = new Set<"subc" | "standalone">();
   const rmFn = options.rmFn ?? rmSync;
   const ensureFn = options.ensureFn ?? ensureManagedOnnxRuntime;
 
@@ -262,6 +279,7 @@ export async function runOnnxFix(
       }
 
       result.installed += 1;
+      installedModes.add(candidate.harness.pluginLoad?.usesSubc ? "subc" : "standalone");
       log.success(
         `${candidate.harness.displayName}: ONNX Runtime installed at ${replacement.installedPath}`,
       );
@@ -276,7 +294,8 @@ export async function runOnnxFix(
   // other doctor fixes that operate on harness adapters.
   void adapters;
 
-  if (result.installed > 0) {
+  if (installedModes.has("subc")) note(SUBC_ONNX_RESTART, "Next step");
+  if (installedModes.has("standalone")) {
     note(
       "Restart your AFT-using harness (OpenCode / Pi) so semantic indexing uses the newly installed managed runtime.",
       "Next step",
