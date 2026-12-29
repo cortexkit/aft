@@ -10,7 +10,8 @@ fn native_program_door_managed_gh_routes_before_asking() {
     fixture
         .ctx
         .update_config(|config| config.sandbox.write_allow.push(state));
-    fs::write(&owners, r#"{"format_version":1,"generation":1,"repositories":{"example/bot":"owner"},"unusable":{"example/bot":"disabled"}}"#).unwrap();
+    let owner_list = r#"{"format_version":1,"generation":1,"repositories":{"example/bot":"owner"},"unusable":{"example/bot":"disabled"}}"#;
+    fs::write(&owners, owner_list).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let decision: Decision = {
         let calls = calls.clone();
@@ -37,6 +38,7 @@ fn native_program_door_managed_gh_routes_before_asking() {
         "gh",
         r#"
         case "$1 $2" in
+            'api repos/example/project') printf 'example/project\n';;
             'variable set')
                 test -f "$GH_CONFIG_DIR/config.yml" || exit 80
                 IFS= read -r line < "$GH_CONFIG_DIR/config.yml"
@@ -96,6 +98,17 @@ fn native_program_door_managed_gh_routes_before_asking() {
         "{out}"
     );
     assert!(calls.lock().unwrap().is_empty(), "{out}");
+
+    fs::write(&owners, r#"{"format_version":999}"#).unwrap();
+    let out = run("gh variable list -R example/project; printf 'unreadable=%s\\n' \"$?\"");
+    assert!(out.contains("unreadable=126"), "{out}");
+    assert!(
+        out.contains("The list of GitHub bots changed before the command could run."),
+        "{out}"
+    );
+    assert!(!out.contains("upstream"), "{out}");
+    assert!(calls.lock().unwrap().is_empty(), "{out}");
+    fs::write(&owners, owner_list).unwrap();
 
     fixture.ctx.update_config(|config| {
         config
