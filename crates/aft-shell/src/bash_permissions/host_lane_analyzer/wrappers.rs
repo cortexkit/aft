@@ -675,9 +675,9 @@ fn assignment(text: &str) -> Result<(), Refusal> {
 }
 
 fn env(words: &mut Operands<'_>) -> Result<(), Refusal> {
-    while words.option().is_some() {
+    if words.option().is_some() {
         match words.take()? {
-            "--" => break,
+            "--" => {}
             opt if env_split_string(opt) => return Err(Refusal::Dispatcher),
             // Every other option is refused, `-i` and `-u` in any spelling
             // included. `-i` and `-u PATH` remove the checked PATH, and a

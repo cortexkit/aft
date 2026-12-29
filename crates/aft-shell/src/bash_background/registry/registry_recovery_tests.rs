@@ -597,7 +597,7 @@ fn project_replay_parks_failed_session_and_scans_remaining_sessions_in_same_batc
         healthy_task,
     );
     let blocked = session_tasks_dir(storage.path(), blocked_session);
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
     let batch = registry.replay_session_from_disk_for_project(
         storage.path(),
         project.path(),

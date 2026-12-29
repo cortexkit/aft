@@ -455,7 +455,7 @@ fn marker_sweep_does_not_open_unreadable_file_outside_project_subdir() {
     let dir = tempfile::tempdir().unwrap();
     stage_files_with_conflict_markers(dir.path());
     let protected_path = dir.path().join(OUTSIDE);
-    fs::set_permissions(&protected_path, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&protected_path, fs::Permissions::from_mode(0o000)).unwrap();
     assert_eq!(
         fs::File::open(&protected_path).unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
@@ -602,7 +602,7 @@ fn marker_sweep_permission_error_preserves_unmerged_conflict_as_named_gap() {
         .expect("read original permissions")
         .permissions()
         .mode();
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0))
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))
         .expect("make tracked file unreadable");
 
     let (aft, resp) = configure_and_conflicts(dir.path());

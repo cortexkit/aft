@@ -250,7 +250,7 @@ fn a_file_with_two_names_is_indexed_once_the_closed_folder_can_be_looked_through
     std::fs::hard_link(root.join("caller1.ts"), base.join("second-name.ts")).unwrap();
     let inner = base.join("closed/inner");
     std::fs::create_dir_all(&inner).unwrap();
-    std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read_dir(&inner).is_ok() {
         eprintln!("skipped: this account can read every folder");
         return;
