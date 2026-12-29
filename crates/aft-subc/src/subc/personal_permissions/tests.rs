@@ -109,9 +109,6 @@ fn personal_trial_permission_resources_match_host_shapes() {
             "always":[outside], "metadata":{"filepath":outside,"parentDir":outside.parent()}, "exception":true,
         })
     );
-    let long = "é".repeat(140 * 1024);
-    let capped = capped_diff(&long);
-    assert!(capped.len() <= 256 * 1024 && capped.ends_with("(diff truncated)"));
 }
 
 #[test]
@@ -149,4 +146,52 @@ fn personal_trial_catalog_has_no_implicit_permission_fallback() {
         "edit",
         &json!({"path":"a.rs","edits":[{"oldString":"x","newString":"y"}]})
     ));
+}
+
+#[test]
+fn personal_trial_bash_questions_keep_opencode_permission_resources() {
+    let unreadable = "cat <<'END'\nENDING\r\nEND\ngit stash show; echo after";
+    let unknown_cwd = r#"cd "$DEST" && cat checksums"#;
+    let reason = "Working directory is unknown; approve this exact command.";
+    for (command, scan, expected) in [
+        (
+            "cat a | grep b | wc -l",
+            json!([
+                {"kind":"bash","patterns":["cat a"],"always":["cat *"]},
+                {"kind":"bash","patterns":["grep b","grep b"],"always":["grep *"]},
+                {"kind":"bash","patterns":["wc -l"],"always":["wc *"]},
+            ]),
+            json!([{"permission":"bash","patterns":["cat a","grep b","wc -l"],
+                "always":["cat *","grep *","wc *"],"metadata":{},"exception":false}]),
+        ),
+        (
+            unknown_cwd,
+            json!([{"kind":"bash","patterns":[unknown_cwd],"always":[],"reason":reason}]),
+            json!([{"permission":"bash","patterns":[unknown_cwd],"always":[],
+                "metadata":{"aftReason":reason},"exception":false}]),
+        ),
+        (
+            unreadable,
+            json!([{"kind":"bash","patterns":["*"],"always":[],"unreadable":true}]),
+            json!([{"permission":"bash","patterns":["*"],"always":[],
+                "metadata":{"input":{"command":unreadable}},"exception":true}]),
+        ),
+    ] {
+        let plan = bash::BashElicitationPlan {
+            command: command.into(),
+            asks: serde_json::from_value(scan).unwrap(),
+            grants: Vec::new(),
+        };
+        let questions = bash_questions(&plan)
+            .into_iter()
+            .map(|question| {
+                let mut host = question.body(41)["params"]["_meta"][META].clone();
+                let shape = host.as_object_mut().unwrap();
+                shape.remove("in_reply_to");
+                shape.remove("version");
+                host
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(json!(questions), expected, "{command}");
+    }
 }

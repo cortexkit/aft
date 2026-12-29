@@ -174,7 +174,13 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
         if !fuzzy_matches.is_empty() {
             result["fuzzy_matches"] = serde_json::json!(fuzzy_matches);
         }
-        edit::attach_preview_diff(&mut result, &req.params, file, &source, &content);
+        super::edit_approval::attach_preview_diff(
+            &mut result,
+            &req.params,
+            file,
+            &source,
+            &content,
+        );
         return Response::success(&req.id, result);
     }
 

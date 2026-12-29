@@ -144,23 +144,10 @@ pub(super) fn file_question(root: &Path, path: &Path, diff: Option<&str>) -> Que
         permission,
         patterns: vec![permission_path(root, path)],
         always: vec!["*".into()],
-        metadata: diff.map_or_else(
-            || json!({}),
-            |diff| json!({"filepath": path, "diff": capped_diff(diff)}),
-        ),
+        metadata: diff.map_or_else(|| json!({}), |diff| json!({"filepath": path, "diff": diff})),
         message: format!("Allow {permission} of {}?", path.display()),
         exception: false,
     }
-}
-
-fn capped_diff(diff: &str) -> String {
-    const LIMIT: usize = 256 * 1024;
-    const MARK: &str = "\n... (diff truncated)";
-    if diff.len() <= LIMIT {
-        return diff.to_owned();
-    }
-    let end = diff.floor_char_boundary(LIMIT - MARK.len());
-    format!("{}{MARK}", &diff[..end])
 }
 
 pub(super) fn allowed_arguments(name: &str, arguments: &Value) -> bool {

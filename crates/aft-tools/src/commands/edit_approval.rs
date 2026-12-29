@@ -4,8 +4,12 @@ use crate::edit::{mutation::Version, EditObservation};
 use crate::protocol::Response;
 use std::{
     cell::RefCell,
+    fmt::{self, Write},
     path::{Path, PathBuf},
 };
+
+const DIFF_LIMIT: usize = 256 * 1024;
+const TRUNCATED: &str = "\n... (diff truncated)";
 
 #[derive(Clone)]
 pub struct Baseline(PathBuf, Version);
@@ -73,4 +77,53 @@ pub(super) fn observe(
         }
         _ => Ok(()),
     })
+}
+
+pub(super) fn attach_preview_diff(
+    result: &mut serde_json::Value,
+    params: &serde_json::Value,
+    file: &str,
+    before: &str,
+    after: &str,
+) {
+    if !STAGE.with_borrow(|stage| matches!(stage, Some(Stage::Preview(_)))) {
+        crate::edit::attach_preview_diff(result, params, file, before, after);
+        return;
+    }
+    // Permission questions carry a single diff. Ordinary tool responses have a
+    // shared budget for multiple copies and omit the entire diff at that limit.
+    let mut diff = DiffPrefix(String::new());
+    let rendered = if before == after {
+        write!(diff, "--- {file}\n+++ {file}\n")
+    } else {
+        write!(
+            diff,
+            "{}",
+            crate::edit::construct_diff(before, after)
+                .unified_diff()
+                .header(file, file)
+        )
+    };
+    if rendered.is_err() {
+        diff.0
+            .truncate(diff.0.floor_char_boundary(DIFF_LIMIT - TRUNCATED.len()));
+        diff.0.push_str(TRUNCATED);
+    }
+    result["preview_diff"] = serde_json::Value::String(diff.0);
+}
+
+struct DiffPrefix(String);
+
+impl fmt::Write for DiffPrefix {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let remaining = DIFF_LIMIT - self.0.len();
+        if text.len() <= remaining {
+            self.0.push_str(text);
+            Ok(())
+        } else {
+            self.0
+                .push_str(&text[..text.floor_char_boundary(remaining)]);
+            Err(fmt::Error)
+        }
+    }
 }

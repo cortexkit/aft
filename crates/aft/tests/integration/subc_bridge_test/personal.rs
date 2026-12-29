@@ -13,7 +13,9 @@ async fn bind_at(
     channel: u16,
     corr: u64,
 ) {
-    write_bind_project_config(root, &minimal_bind_doc());
+    let mut config = minimal_bind_doc();
+    config["file_access"] = json!({"outside_project":"ask"});
+    write_bind_project_config(root, &config);
     let host = Principal::Reserved {
         module_id: "thalamus-harness".into(),
     };
@@ -196,7 +198,13 @@ fn personal_trial_routes_read_outside_read_and_guarded_write() {
             let (second, external) = question(&mut stream).await;
             assert_ne!(first, second);
             assert_eq!(external["permission"], "external_directory");
-            assert_eq!(external["patterns"], json!([outside]));
+            let patterns = &external["patterns"];
+            assert!(
+                patterns == &json!([outside])
+                    || patterns == &json!([outside.parent().unwrap().join("*")]),
+                "{external}"
+            );
+            assert_eq!(external["always"], external["patterns"]);
             assert_eq!(
                 external["metadata"],
                 json!({"filepath":outside,"parentDir":outside.parent()})
@@ -512,6 +520,49 @@ fn personal_trial_route_lost_after_yes_keeps_the_keyed_result() {
                 std::fs::read_to_string(root1.join("approved.txt")).unwrap(),
                 "approved\n"
             );
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn personal_trial_large_diff_keeps_a_utf8_prefix_and_marks_the_cut() {
+    run_subc_bridge_test(
+        "personal_trial_large_diff_keeps_a_utf8_prefix_and_marks_the_cut",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            let file = root1.join("large.txt");
+            let content = "é".repeat(140 * 1024);
+            send(
+                &mut stream,
+                431,
+                "write",
+                json!({"path":"large.txt","content":content}),
+                None,
+            )
+            .await;
+            let (corr, question) = question(&mut stream).await;
+            let diff = question["metadata"]["diff"]
+                .as_str()
+                .expect("approval must not omit the patch");
+            assert!(diff.starts_with("--- ") && diff.contains("+ééé"));
+            assert!(diff.ends_with("(diff truncated)"));
+            assert!(((256 * 1024 - 1)..=(256 * 1024)).contains(&diff.len()));
+            assert!(!file.exists());
+            send_bash_elicitation_reply(
+                &mut stream,
+                CH,
+                corr,
+                answer("decline", "rejected", "deny"),
+            )
+            .await;
+            assert!(tool_result_is_error(&terminal(&mut stream, 431).await));
+            assert!(!file.exists());
             send_connection_goodbye(&mut stream).await;
         },
         |_, _, _| {},

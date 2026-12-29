@@ -110,7 +110,13 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
             result["no_op"] = serde_json::json!(true);
         }
         if let Some(original) = original {
-            edit::attach_preview_diff(&mut result, &req.params, file, original, content);
+            super::edit_approval::attach_preview_diff(
+                &mut result,
+                &req.params,
+                file,
+                original,
+                content,
+            );
         }
         return Response::success(&req.id, result);
     }

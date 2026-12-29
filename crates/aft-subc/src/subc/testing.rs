@@ -227,9 +227,12 @@ pub mod bash {
 
 pub mod standalone {
     pub use super::super::standalone::{
-        approval_deadline, before_rerun_for_test, reply, APPROVAL_WAIT_FOR_TEST,
-        RERUN_BUDGETS_FOR_TEST,
+        approval_deadline, before_rerun_for_test, APPROVAL_WAIT_FOR_TEST, RERUN_BUDGETS_FOR_TEST,
     };
+
+    pub fn reply(writer: &super::super::WriterSender, frame: &subc_protocol::Frame) -> bool {
+        super::super::bash_elicitation::reverse::reply(writer, frame)
+    }
 }
 
 #[cfg(feature = "test-hooks")]
