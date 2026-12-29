@@ -1,0 +1,1467 @@
+{
+  "description": "Program eligibility for receiving a saved password on standard input; head is a hex-encoded file prefix.",
+  "groups": {
+    "macos": [
+      {
+        "name": "relative selection",
+        "facts": {
+          "platform": "macos",
+          "chosen": "bin/tool",
+          "resolved": "/bin/tool",
+          "regular_file": false,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "not_absolute",
+        "why": "An absolute resolved path does not repair a relative choice."
+      },
+      {
+        "name": "control in resolved path",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/tool",
+          "resolved": "/opt/t\u0085ool",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "not_absolute",
+        "why": "A control character is refused even when it occurs only in the resolved path."
+      },
+      {
+        "name": "directory",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/Applications",
+          "resolved": "/Applications",
+          "regular_file": false,
+          "executable": false,
+          "raises_rights": false,
+          "head": ""
+        },
+        "expect": "not_a_file",
+        "why": "A directory is not a regular file."
+      },
+      {
+        "name": "socket",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/var/run/tool.sock",
+          "resolved": "/var/run/tool.sock",
+          "regular_file": false,
+          "executable": true,
+          "raises_rights": false,
+          "head": ""
+        },
+        "expect": "not_a_file",
+        "why": "A socket is not a regular file even if its mode has execute bits."
+      },
+      {
+        "name": "non-executable native file",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/tool",
+          "resolved": "/opt/tool",
+          "regular_file": true,
+          "executable": false,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "not_executable",
+        "why": "Native magic does not override missing execute bits."
+      },
+      {
+        "name": "non-executable shebang",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/tool",
+          "resolved": "/opt/tool",
+          "regular_file": true,
+          "executable": false,
+          "raises_rights": false,
+          "head": "23212f62696e2f7368"
+        },
+        "expect": "not_executable",
+        "why": "Missing execute bits are checked before the shebang."
+      },
+      {
+        "name": "shell script despite native-looking name",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/tool",
+          "resolved": "/opt/tool",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": true,
+          "head": "23212f62696e2f7368"
+        },
+        "expect": "script",
+        "why": "The shebang identifies a script before the privilege check."
+      },
+      {
+        "name": "shell name on a script",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/bin/bash",
+          "resolved": "/bin/bash",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "23212f62696e2f7368"
+        },
+        "expect": "script",
+        "why": "A shell name cannot make a shebang file native."
+      },
+      {
+        "name": "Java class magic",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/tool",
+          "resolved": "/opt/tool",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cafebabe00000041"
+        },
+        "expect": "not_a_program",
+        "why": "The Java version after CAFEBABE is not a small Mach-O architecture count."
+      },
+      {
+        "name": "truncated fat magic",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/tool",
+          "resolved": "/opt/tool",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cafebabe"
+        },
+        "expect": "not_a_program",
+        "why": "A fat signature is ambiguous without its architecture count."
+      },
+      {
+        "name": "ELF on macOS",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/tool",
+          "resolved": "/opt/tool",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "not_a_program",
+        "why": "An ELF signature does not establish a native macOS program."
+      },
+      {
+        "name": "zero fat architectures",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/tool",
+          "resolved": "/opt/tool",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cafebabe00000000"
+        },
+        "expect": "not_a_program",
+        "why": "A fat Mach-O header must name at least one architecture."
+      },
+      {
+        "name": "setgid shell",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/bin/bash",
+          "resolved": "/bin/bash",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": true,
+          "head": "cffaedfe"
+        },
+        "expect": "raises_rights",
+        "why": "The setgid fact is checked before the shell name."
+      },
+      {
+        "name": "sudo without privilege bits",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/usr/bin/sudo",
+          "resolved": "/usr/bin/sudo",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "raises_rights",
+        "why": "The elevation program is refused by name even without privilege bits."
+      },
+      {
+        "name": "versioned shell",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/homebrew/bin/bash-5.2",
+          "resolved": "/opt/homebrew/bin/bash-5.2",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "shell",
+        "why": "The version ending does not conceal bash."
+      },
+      {
+        "name": "mixed-case resolved shell",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/tool",
+          "resolved": "/bin/ZsH.EXE",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "shell",
+        "why": "The resolved filename is checked without regard to case or the EXE ending."
+      },
+      {
+        "name": "Unicode case variant of bash",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/BaſH",
+          "resolved": "/opt/BaſH",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "shell",
+        "why": "The long s folds to ASCII s on a case-insensitive platform."
+      },
+      {
+        "name": "qualified Python version",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/usr/local/bin/Python3.12-INTEL64",
+          "resolved": "/usr/local/bin/Python3.12-INTEL64",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "interpreter",
+        "why": "The architecture suffix follows a Python version and is not part of its program name."
+      },
+      {
+        "name": "versioned Lua",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/homebrew/bin/lua5.4",
+          "resolved": "/opt/homebrew/bin/lua5.4",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "interpreter",
+        "why": "The Lua version ending does not change its ability to run code."
+      },
+      {
+        "name": "versioned Perl",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/usr/bin/perl5.34",
+          "resolved": "/usr/bin/perl5.34",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "interpreter",
+        "why": "Perl can evaluate code even when invoked by its installed versioned name."
+      },
+      {
+        "name": "versioned compiler driver",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/homebrew/bin/clang-17",
+          "resolved": "/opt/homebrew/bin/clang-17",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "runs_programs",
+        "why": "The compiler driver can start other tools and the version is immaterial."
+      },
+      {
+        "name": "open",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/usr/bin/open",
+          "resolved": "/usr/bin/open",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "runs_programs",
+        "why": "The system opener can start an application."
+      },
+      {
+        "name": "md5 with digit in the name",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/sbin/md5",
+          "resolved": "/sbin/md5",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "passes_input_on",
+        "why": "The complete digest tool name is recognized before any version adjustment."
+      },
+      {
+        "name": "clipboard copier",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/usr/bin/pbcopy",
+          "resolved": "/usr/bin/pbcopy",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "passes_input_on",
+        "why": "The clipboard tool makes its input available to other programs."
+      },
+      {
+        "name": "Homebrew restic link",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/homebrew/bin/restic",
+          "resolved": "/opt/homebrew/Cellar/restic/0.18.0/bin/restic",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "allowed",
+        "why": "Although restic can start a password command or a custom SFTP command, it is eligible for invocations where restic itself consumes the password instead of passing it to a child, and the exact command still needs approval."
+      },
+      {
+        "name": "native hdiutil",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/usr/bin/hdiutil",
+          "resolved": "/usr/bin/hdiutil",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "allowed",
+        "why": "The disk image utility is eligible even when reading a passphrase from stdin."
+      },
+      {
+        "name": "native keepassxc-cli",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/Applications/KeePassXC.app/Contents/MacOS/keepassxc-cli",
+          "resolved": "/Applications/KeePassXC.app/Contents/MacOS/keepassxc-cli",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "allowed",
+        "why": "The password database client can receive a database password."
+      },
+      {
+        "name": "native age",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/homebrew/bin/age",
+          "resolved": "/opt/homebrew/bin/age",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "allowed",
+        "why": "The native encryption program is eligible for a password-taking call."
+      },
+      {
+        "name": "native sops",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/homebrew/bin/sops",
+          "resolved": "/opt/homebrew/bin/sops",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "allowed",
+        "why": "The native secrets editor is eligible subject to approval of its exact command."
+      },
+      {
+        "name": "thin 32-bit big endian",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/native-client",
+          "resolved": "/opt/native-client",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "feedface"
+        },
+        "expect": "allowed",
+        "why": "The header has a native Mach-O signature in this byte order."
+      },
+      {
+        "name": "thin 32-bit little endian",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/native-client",
+          "resolved": "/opt/native-client",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cefaedfe"
+        },
+        "expect": "allowed",
+        "why": "The header has a native Mach-O signature in this byte order."
+      },
+      {
+        "name": "thin 64-bit big endian",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/native-client",
+          "resolved": "/opt/native-client",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "feedfacf"
+        },
+        "expect": "allowed",
+        "why": "The header has a native Mach-O signature in this byte order."
+      },
+      {
+        "name": "thin 64-bit little endian",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/native-client",
+          "resolved": "/opt/native-client",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "allowed",
+        "why": "The header has a native Mach-O signature in this byte order."
+      },
+      {
+        "name": "fat 32-bit big endian",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/native-client",
+          "resolved": "/opt/native-client",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cafebabe00000002"
+        },
+        "expect": "allowed",
+        "why": "The header has a native Mach-O signature in this byte order."
+      },
+      {
+        "name": "fat 32-bit little endian",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/native-client",
+          "resolved": "/opt/native-client",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "bebafeca02000000"
+        },
+        "expect": "allowed",
+        "why": "The header has a native Mach-O signature in this byte order."
+      },
+      {
+        "name": "fat 64-bit big endian",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/native-client",
+          "resolved": "/opt/native-client",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cafebabf00000001"
+        },
+        "expect": "allowed",
+        "why": "The header has a native Mach-O signature in this byte order."
+      },
+      {
+        "name": "fat 64-bit little endian",
+        "facts": {
+          "platform": "macos",
+          "chosen": "/opt/native-client",
+          "resolved": "/opt/native-client",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "bfbafeca01000000"
+        },
+        "expect": "allowed",
+        "why": "The header has a native Mach-O signature in this byte order."
+      }
+    ],
+    "linux": [
+      {
+        "name": "relative link target",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/opt/tool",
+          "resolved": "usr/bin/tool",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "not_absolute",
+        "why": "The resolved path must be absolute as well as the choice."
+      },
+      {
+        "name": "control in selection",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/opt/to\nol",
+          "resolved": "/opt/tool",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "not_absolute",
+        "why": "A newline is not allowed in an absolute selection."
+      },
+      {
+        "name": "FIFO",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/var/run/feed",
+          "resolved": "/var/run/feed",
+          "regular_file": false,
+          "executable": true,
+          "raises_rights": false,
+          "head": ""
+        },
+        "expect": "not_a_file",
+        "why": "A named pipe is not a regular file."
+      },
+      {
+        "name": "device file",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/dev/null",
+          "resolved": "/dev/null",
+          "regular_file": false,
+          "executable": true,
+          "raises_rights": false,
+          "head": ""
+        },
+        "expect": "not_a_file",
+        "why": "A local device node is not a regular file."
+      },
+      {
+        "name": "no execute bits",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/tool",
+          "resolved": "/usr/bin/tool",
+          "regular_file": true,
+          "executable": false,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "not_executable",
+        "why": "An ELF file needs an execute bit."
+      },
+      {
+        "name": "no execute bits on sudo",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/sudo",
+          "resolved": "/usr/bin/sudo",
+          "regular_file": true,
+          "executable": false,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "not_executable",
+        "why": "Missing execute permission takes precedence over a privilege-changing name."
+      },
+      {
+        "name": "Debian psql wrapper",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/psql",
+          "resolved": "/usr/share/postgresql-common/pg_wrapper",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "23212f7573722f62696e2f7065726c"
+        },
+        "expect": "script",
+        "why": "Debian links psql to a Perl wrapper, so the wrapper is refused even though the native client is eligible."
+      },
+      {
+        "name": "ansible-vault script",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/ansible-vault",
+          "resolved": "/usr/bin/ansible-vault",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "23212f7573722f62696e2f707974686f6e33"
+        },
+        "expect": "script",
+        "why": "This entry point is a Python script, not a native program."
+      },
+      {
+        "name": "empty input for a shell name",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/bin/sh",
+          "resolved": "/bin/sh",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": ""
+        },
+        "expect": "not_a_program",
+        "why": "The file must look native before its name is classified."
+      },
+      {
+        "name": "Mach-O on Linux",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/opt/tool",
+          "resolved": "/opt/tool",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "cffaedfe"
+        },
+        "expect": "not_a_program",
+        "why": "A Mach-O signature does not establish a native Linux program."
+      },
+      {
+        "name": "file capabilities on an unknown program",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/opt/tool",
+          "resolved": "/opt/tool",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": true,
+          "head": "7f454c46"
+        },
+        "expect": "raises_rights",
+        "why": "The caller reports file capabilities that can grant rights."
+      },
+      {
+        "name": "chosen alias names doas",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/local/bin/doas",
+          "resolved": "/opt/tool",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "raises_rights",
+        "why": "The chosen name is checked even when the target has an ordinary name."
+      },
+      {
+        "name": "shell link with ordinary alias",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/opt/tool",
+          "resolved": "/bin/bash",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "shell",
+        "why": "A link to a shell is refused even if the chosen name is unknown."
+      },
+      {
+        "name": "shell takes precedence over interpreter",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/opt/python3",
+          "resolved": "/bin/dash",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "shell",
+        "why": "The higher-priority resolved shell wins over the chosen interpreter name."
+      },
+      {
+        "name": "versioned Node",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/local/bin/node22",
+          "resolved": "/usr/local/bin/node22",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "interpreter",
+        "why": "A versioned Node executable is still an interpreter."
+      },
+      {
+        "name": "sqlite3 is an exact name",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/sqlite3",
+          "resolved": "/usr/bin/sqlite3",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "interpreter",
+        "why": "The final digit belongs to sqlite3, whose command prompt has a shell escape."
+      },
+      {
+        "name": "Debian architecture-qualified Perl",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/perl5.38-x86_64-linux-gnu",
+          "resolved": "/usr/bin/perl5.38-x86_64-linux-gnu",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "interpreter",
+        "why": "The version and architecture suffix are not part of the Perl interpreter name."
+      },
+      {
+        "name": "capital R on Linux",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/R",
+          "resolved": "/usr/bin/R",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "interpreter",
+        "why": "The Linux executable uses the actual uppercase name of the R interpreter."
+      },
+      {
+        "name": "editor alternative",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/editor",
+          "resolved": "/usr/bin/vim.basic",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "runs_programs",
+        "why": "The Debian Vim alternative is an editor that can run other tools."
+      },
+      {
+        "name": "radare digit outranks shortened interpreter",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/r2",
+          "resolved": "/usr/bin/r2",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "runs_programs",
+        "why": "The complete debugger name takes precedence over the shortened R interpreter name."
+      },
+      {
+        "name": "remote launcher",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/ssh",
+          "resolved": "/usr/bin/ssh",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "runs_programs",
+        "why": "SSH can hand its stdin to a remote command."
+      },
+      {
+        "name": "bzip2 is an exact name",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/bzip2",
+          "resolved": "/usr/bin/bzip2",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "passes_input_on",
+        "why": "The digit belongs to the compression tool name, and it can transform stdin to stdout."
+      },
+      {
+        "name": "sha256sum is an exact name",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/sha256sum",
+          "resolved": "/usr/bin/sha256sum",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "passes_input_on",
+        "why": "The hash tool can print a value derived from stdin, and the digits are part of its name."
+      },
+      {
+        "name": "relay behind an alias",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/opt/tool",
+          "resolved": "/usr/bin/nc.openbsd",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "passes_input_on",
+        "why": "Both names are checked, including the resolved netcat implementation."
+      },
+      {
+        "name": "Linux name comparison is case sensitive",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/opt/BASH",
+          "resolved": "/opt/BASH",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "The uppercase unknown filename does not match the lowercase shell name on Linux."
+      },
+      {
+        "name": "native borg",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/borg",
+          "resolved": "/usr/bin/borg",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "Although borg can select an SSH command, it is eligible for invocations where borg itself consumes the password instead of passing it to a child, and the exact command still needs approval."
+      },
+      {
+        "name": "native kopia",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/kopia",
+          "resolved": "/usr/bin/kopia",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "The native backup tool is eligible to receive a repository password."
+      },
+      {
+        "name": "native rclone",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/rclone",
+          "resolved": "/usr/bin/rclone",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "Although rclone has a password-command option, it is eligible for invocations where rclone itself consumes the password instead of passing it to a child, and the exact command still needs approval."
+      },
+      {
+        "name": "native psql",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/lib/postgresql/17/bin/psql",
+          "resolved": "/usr/lib/postgresql/17/bin/psql",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "Although native psql offers a \\! escape and \\copy PROGRAM, the password prompt consumes the password before any such child reads stdin, and the exact command still needs approval."
+      },
+      {
+        "name": "native pg_dump",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/lib/postgresql/17/bin/pg_dump",
+          "resolved": "/usr/lib/postgresql/17/bin/pg_dump",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "The native database dump tool is eligible even where the installed wrapper is a script."
+      },
+      {
+        "name": "native pg_restore",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/lib/postgresql/17/bin/pg_restore",
+          "resolved": "/usr/lib/postgresql/17/bin/pg_restore",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "The native database restore tool is eligible even where the installed wrapper is a script."
+      },
+      {
+        "name": "native mysql",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/mysql",
+          "resolved": "/usr/bin/mysql",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "Although mysql offers system and \\!, the password prompt consumes the password before any such child reads stdin, and the exact command still needs approval."
+      },
+      {
+        "name": "native mysql with version in filename",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/opt/mysql8",
+          "resolved": "/opt/mysql8",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "The version suffix does not make the native MySQL client a generic interpreter."
+      },
+      {
+        "name": "native mysqldump",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/mysqldump",
+          "resolved": "/usr/bin/mysqldump",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "A native database export tool is eligible to authenticate before its export."
+      },
+      {
+        "name": "native mariadb",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/mariadb",
+          "resolved": "/usr/bin/mariadb",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "Although mariadb offers system and \\!, the password prompt consumes the password before any such child reads stdin, and the exact command still needs approval."
+      },
+      {
+        "name": "native redis-cli",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/redis-cli",
+          "resolved": "/usr/bin/redis-cli",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "A native Redis client is eligible even though it also has an interactive mode."
+      },
+      {
+        "name": "native mongosh bundle",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/mongosh",
+          "resolved": "/usr/bin/mongosh",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "Although mongosh can load Node’s child_process module, the native bundle is eligible for invocations where it consumes the password itself rather than passing it to a child, and the exact command still needs approval."
+      },
+      {
+        "name": "native smbclient",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/smbclient",
+          "resolved": "/usr/bin/smbclient",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "Although smbclient offers a ! escape, the password prompt consumes the password before any such child reads stdin, and the exact command still needs approval."
+      },
+      {
+        "name": "native msmtp",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/msmtp",
+          "resolved": "/usr/bin/msmtp",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "The SMTP client is eligible when explicitly approved for a password-taking call."
+      },
+      {
+        "name": "native cryptsetup",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/sbin/cryptsetup",
+          "resolved": "/usr/sbin/cryptsetup",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "The native disk encryption tool is eligible to read a password or key from stdin."
+      },
+      {
+        "name": "native unzip",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/unzip",
+          "resolved": "/usr/bin/unzip",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "allowed",
+        "why": "The native archive opener is eligible even though it can write extracted files to stdout."
+      }
+    ],
+    "windows": [
+      {
+        "name": "drive-relative path",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:tool.exe",
+          "resolved": "C:tool.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "not_absolute",
+        "why": "The drive-relative form does not identify a location from the drive root."
+      },
+      {
+        "name": "UNC share",
+        "facts": {
+          "platform": "windows",
+          "chosen": "\\\\server\\share\\tool.exe",
+          "resolved": "\\\\server\\share\\tool.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "not_absolute",
+        "why": "A UNC share is not a local drive path."
+      },
+      {
+        "name": "extended UNC share",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\bin\\tool.exe",
+          "resolved": "\\\\?\\UNC\\server\\share\\tool.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "not_absolute",
+        "why": "The extended UNC form is refused on the resolved path too."
+      },
+      {
+        "name": "Win32 device namespace",
+        "facts": {
+          "platform": "windows",
+          "chosen": "\\\\.\\C:\\tool.exe",
+          "resolved": "\\\\.\\C:\\tool.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "not_absolute",
+        "why": "The device namespace is refused even when a drive appears later in the path."
+      },
+      {
+        "name": "DOS device basename",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\bin\\NuL.exe",
+          "resolved": "C:\\bin\\NuL.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "not_absolute",
+        "why": "Appending EXE does not turn a reserved DOS device into a program path."
+      },
+      {
+        "name": "directory ending in EXE",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\bin\\tool.exe",
+          "resolved": "C:\\bin\\tool.exe",
+          "regular_file": false,
+          "executable": true,
+          "raises_rights": false,
+          "head": ""
+        },
+        "expect": "not_a_file",
+        "why": "An EXE suffix does not make a directory into a file."
+      },
+      {
+        "name": "non-file path with non-program name",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\bin\\folder",
+          "resolved": "C:\\bin\\folder",
+          "regular_file": false,
+          "executable": true,
+          "raises_rights": false,
+          "head": ""
+        },
+        "expect": "not_a_file",
+        "why": "The regular-file fact is checked before the filename suffix."
+      },
+      {
+        "name": "no filename suffix",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\bin\\tool",
+          "resolved": "C:\\bin\\tool",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "not_executable",
+        "why": "Windows requires a native candidate to end in EXE."
+      },
+      {
+        "name": "non-program suffix on the resolved path",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\bin\\tool.exe",
+          "resolved": "C:\\bin\\tool.dll",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "not_executable",
+        "why": "An EXE alias cannot repair a resolved filename that ends in DLL."
+      },
+      {
+        "name": "batch suffix on native bytes",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\bin\\wrapper.CmD",
+          "resolved": "C:\\bin\\wrapper.CmD",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "script",
+        "why": "A batch suffix identifies a Windows script regardless of the initial bytes."
+      },
+      {
+        "name": "PowerShell module on the resolved path",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\bin\\wrapper.exe",
+          "resolved": "C:\\bin\\module.PSM1",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "script",
+        "why": "A PowerShell module suffix is refused even when the chosen link ends in EXE."
+      },
+      {
+        "name": "shebang in an EXE",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\bin\\tool.exe",
+          "resolved": "C:\\bin\\tool.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "23212f62696e2f7368"
+        },
+        "expect": "script",
+        "why": "The shebang is checked on Windows as well."
+      },
+      {
+        "name": "DOS header without PE signature",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\bin\\tool.exe",
+          "resolved": "C:\\bin\\tool.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a"
+        },
+        "expect": "not_a_program",
+        "why": "MZ alone does not distinguish an old DOS file from a native PE program."
+      },
+      {
+        "name": "out-of-range PE offset",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\bin\\tool.exe",
+          "resolved": "C:\\bin\\tool.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffff50450000"
+        },
+        "expect": "not_a_program",
+        "why": "The pointer in the DOS header must point to a PE signature in the supplied bytes."
+      },
+      {
+        "name": "uppercase runas",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\Windows\\System32\\RUNAS.EXE",
+          "resolved": "C:\\Windows\\System32\\RUNAS.EXE",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "raises_rights",
+        "why": "The run-as launcher is refused by name despite Windows reporting no privilege bits."
+      },
+      {
+        "name": "gsudo on the resolved path",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\bin\\tool.exe",
+          "resolved": "C:\\bin\\gsudo.EXE",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "raises_rights",
+        "why": "A link cannot conceal the resolved elevation launcher."
+      },
+      {
+        "name": "cmd behind extended drive prefix",
+        "facts": {
+          "platform": "windows",
+          "chosen": "\\\\?\\C:\\Windows\\System32\\CMD.ExE",
+          "resolved": "\\\\?\\C:\\Windows\\System32\\CMD.ExE",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "shell",
+        "why": "An extended local drive path is valid but still names a command shell."
+      },
+      {
+        "name": "PowerShell with forward slashes",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:/Program Files/PowerShell/PwSh.EXE",
+          "resolved": "C:/Program Files/PowerShell/PwSh.EXE",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "shell",
+        "why": "A forward-slash drive path still has a case-insensitive shell name."
+      },
+      {
+        "name": "Windows Python GUI interpreter",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\Python\\PYTHONW.EXE",
+          "resolved": "C:\\Python\\PYTHONW.EXE",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "interpreter",
+        "why": "The Windows GUI Python launcher can still execute code."
+      },
+      {
+        "name": "Windows script host",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\Windows\\System32\\cscript.exe",
+          "resolved": "C:\\Windows\\System32\\cscript.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "interpreter",
+        "why": "The console script host evaluates code from scripts."
+      },
+      {
+        "name": "Windows Subsystem for Linux launcher",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\Windows\\System32\\wsl.exe",
+          "resolved": "C:\\Windows\\System32\\wsl.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "runs_programs",
+        "why": "The WSL launcher can pass standard input to a program in a distribution."
+      },
+      {
+        "name": "DLL launcher",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\Windows\\System32\\RUNDLL32.EXE",
+          "resolved": "C:\\Windows\\System32\\RUNDLL32.EXE",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "runs_programs",
+        "why": "The DLL launcher hands execution to code from another file."
+      },
+      {
+        "name": "clipboard copier",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\Windows\\System32\\CLIP.EXE",
+          "resolved": "C:\\Windows\\System32\\CLIP.EXE",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "passes_input_on",
+        "why": "The clipboard tool makes its input available to other programs."
+      },
+      {
+        "name": "native network relay",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\Program Files\\Nmap\\ncat.exe",
+          "resolved": "C:\\Program Files\\Nmap\\ncat.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "passes_input_on",
+        "why": "Netcat can send its stdin directly to a network peer."
+      },
+      {
+        "name": "unknown native program on extended local drive",
+        "facts": {
+          "platform": "windows",
+          "chosen": "\\\\?\\C:\\Apps\\tool.exe",
+          "resolved": "\\\\?\\C:\\Apps\\tool.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "allowed",
+        "why": "An extended local drive path with a PE header is eligible if the name has no refusal."
+      },
+      {
+        "name": "native 7z",
+        "facts": {
+          "platform": "windows",
+          "chosen": "C:\\Program Files\\7-Zip\\7z.exe",
+          "resolved": "C:\\Program Files\\7-Zip\\7z.exe",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "4d5a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000050450000"
+        },
+        "expect": "allowed",
+        "why": "The digit is part of the archive tool name and the native password-taking client is eligible."
+      }
+    ]
+  }
+}

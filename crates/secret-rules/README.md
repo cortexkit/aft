@@ -1,9 +1,9 @@
 # secret-rules
 
 The single definition of the `{{ck-secret:<label>}}` placeholder, its key
-location rules, host/port/path matching, response scrubbing and the audit
-record, shared by AFT and (later) basal. The crate has no AFT dependency and no
-I/O except `scrub::Scrubber` state.
+location rules, host/port/path matching, response scrubbing, the audit record,
+and the program eligibility rule for passwords on stdin, shared by AFT and
+basal. The crate has no AFT dependency and performs no I/O.
 
 Every rule below is exercised by committed JSON vectors under `vectors/`; the
 vectors are the acceptance artifact, the Rust tests only drive them.
@@ -18,9 +18,12 @@ vectors are the acceptance artifact, the Rust tests only drive them.
 | `scrub` | S1, S2 | encodings of a key and a streaming scrubber with an overlap window |
 | `audit` | A1 | audit record v1 |
 | `scope` | vault multi-host scopes | strict input parse, stored decode, literal target matching and pinned PSL identity |
+| `program_place` | saved password on stdin | eligibility of the chosen and resolved program at selection and at each use |
 
 `vectors/secret_rules_scope.json` holds the vault scope cases and
 `vectors/secret_rules_address.json` the proxy-side cases for IP addresses.
+`vectors/program_place.json` holds the program eligibility cases, including
+native clients and script wrappers with the same name.
 
 Vector file names are the contract: each group has committed inputs and
 expected outputs, so a behavior change shows up as a vector diff rather than
