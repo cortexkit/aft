@@ -1020,6 +1020,7 @@ pub struct RepeatObservation {
     worker_session: bool,
     /// Prevents reminders from naming a wait tool absent from the caller's catalog.
     bash_watch_available: bool,
+    inline: bool,
 }
 
 impl RepeatObservation {
@@ -1056,6 +1057,7 @@ impl RepeatObservation {
             call: crate::response_finalize::repeat_breaker::RepeatCall::new(tool, args),
             worker_session,
             bash_watch_available,
+            inline: false,
         })
     }
 
@@ -1076,7 +1078,14 @@ impl RepeatObservation {
             call: crate::response_finalize::repeat_breaker::RepeatCall::refused(tool, args),
             worker_session,
             bash_watch_available,
+            inline: false,
         })
+    }
+
+    /// Personal sessions receive the repeat reminder in the tool reply, not as a separate notice.
+    pub fn with_inline_delivery(mut self, inline: bool) -> Self {
+        self.inline = inline;
+        self
     }
 
     /// A shell question holds the original observation. The shell's key is
@@ -1092,7 +1101,7 @@ impl RepeatObservation {
     }
 
     /// Records the call and delivers a reminder when the call is a repeat
-    /// worth steering. Only standalone callers append it to the result text.
+    /// worth steering.
     ///
     /// `text` must be the rendered tool text before the status bar, alerts, and
     /// trailers are attached. Those decorations carry moving counts, so hashing
@@ -1157,6 +1166,10 @@ impl RepeatObservation {
                 self.worker_session,
                 self.bash_watch_available,
             );
+            if self.inline {
+                notices::append_text(text, &standalone);
+                return;
+            }
             let instruction = crate::response_finalize::repeat_instruction(
                 self.worker_session,
                 self.bash_watch_available,
@@ -1209,7 +1222,7 @@ pub fn run_tool_call(
         finalizer.map(|_| &finalize as &AgentFinalizeFn<'_>),
         phase_trace,
         false,
-        true,
+        RepeatDelivery::Routed,
     )
 }
 
@@ -1224,7 +1237,7 @@ pub fn run_tool_call_with_reply_visibility(
     finalizer: Option<&AgentFinalizeFn<'_>>,
     phase_trace: Option<&mut PhaseTrace>,
     from_program: bool,
-    observe_repeat: bool,
+    repeat_delivery: RepeatDelivery,
 ) -> ToolCallOutcome {
     run_tool_call_with_origin(
         bare_name,
@@ -1237,10 +1250,8 @@ pub fn run_tool_call_with_reply_visibility(
         phase_trace,
         if from_program {
             CallOrigin::Program
-        } else if !observe_repeat {
-            CallOrigin::HeldAgent
         } else {
-            CallOrigin::Agent
+            CallOrigin::Agent(repeat_delivery)
         },
     )
 }
@@ -1267,10 +1278,17 @@ pub fn run_carrier_tool_call(
     )
 }
 
+pub enum RepeatDelivery {
+    /// Use the notice route if there is one, otherwise append to the reply.
+    Routed,
+    /// Append to the reply without sending a separate notice.
+    Inline,
+    /// The host checks the result before it becomes visible to the agent.
+    Held,
+}
+
 enum CallOrigin {
-    Agent,
-    // The host checks the result before it becomes visible to the agent.
-    HeldAgent,
+    Agent(RepeatDelivery),
     // The host sees the model call the program. Its internal calls are not
     // model decisions and must not affect the calling agent's repeat history.
     Program,
@@ -1312,7 +1330,11 @@ fn run_tool_call_with_origin(
         ctx,
         app_ctx,
         phase_trace.as_deref_mut(),
-        matches!(origin, CallOrigin::Agent).then_some(&mut repeat),
+        matches!(
+            origin,
+            CallOrigin::Agent(RepeatDelivery::Routed | RepeatDelivery::Inline)
+        )
+        .then_some(&mut repeat),
     ) {
         Err(result) => result,
         Ok(prepared) => {
@@ -1456,7 +1478,9 @@ fn run_tool_call_with_origin(
             .as_array()
             .is_none_or(Vec::is_empty);
     if let Some(repeat) = repeat.filter(|_| !service_question) {
-        repeat.observe(app_ctx, &mut result.response, &mut result.text);
+        repeat
+            .with_inline_delivery(matches!(origin, CallOrigin::Agent(RepeatDelivery::Inline)))
+            .observe(app_ctx, &mut result.response, &mut result.text);
     }
     // Finalize after hashing: the status bar the finalizer may append carries moving counts.
     if let Some(agent_visible) = finalize_after_breaker {

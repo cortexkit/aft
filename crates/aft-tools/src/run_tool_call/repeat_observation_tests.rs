@@ -201,3 +201,49 @@ fn consent_permission_rounds_do_not_enter_the_repeat_history() {
         }
     }
 }
+
+#[test]
+fn inline_repeat_is_only_in_the_reply_and_leaves_other_notices_pending() {
+    let (_temp, ctx) = repeat_context();
+    let notices = Arc::new(RepeatNotices::default());
+    let start = Instant::now();
+    for call in 0..3 {
+        let mut response = Response::success("read", json!({}));
+        response.notices.route = Some(notices.clone());
+        response
+            .notices
+            .items
+            .push(Notice::diagnostic("another notice".into()));
+        let mut text = "stable output".into();
+        RepeatObservation::for_agent_call(
+            "personal",
+            "read",
+            &json!({"path":"file.txt"}),
+            false,
+            false,
+            false,
+        )
+        .unwrap()
+        .with_inline_delivery(true)
+        .observe_at(
+            &ctx,
+            &mut response,
+            &mut text,
+            start + Duration::from_secs(call * 16),
+        );
+        assert_eq!(
+            text.matches(crate::response_finalize::IDENTICAL_OBSERVATION)
+                .count(),
+            usize::from(call == 2)
+        );
+        assert!(
+            notices.0.lock().unwrap().is_empty(),
+            "the repeat must not be sent separately"
+        );
+        assert_eq!(
+            response.notices.items.len(),
+            1,
+            "another notice is still pending"
+        );
+    }
+}

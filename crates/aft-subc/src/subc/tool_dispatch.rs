@@ -118,6 +118,7 @@ impl PlainToolRun {
             worker,
             self.format_context.bash_watch_available.unwrap_or(worker),
         )
+        .map(|repeat| repeat.with_inline_delivery(self.identity.personal_permissions()))
     }
 
     /// The executor job for one run under `ask_route`. The formatted text and
@@ -259,6 +260,14 @@ impl PlainToolRun {
                     display.map(|_| harness_display::arguments(&bare_name, &arguments));
                 let observe_in_host = identity_for_run.personal_permissions()
                     && personal_permissions::is_file_tool(&bare_name);
+                use crate::run_tool_call::RepeatDelivery;
+                let repeat_delivery = if observe_in_host {
+                    RepeatDelivery::Held
+                } else if identity_for_run.personal_permissions() {
+                    RepeatDelivery::Inline
+                } else {
+                    RepeatDelivery::Routed
+                };
                 let repeat_text = std::cell::RefCell::new(None);
                 let finalizer = |response: &mut Response, text: &mut String, agent_visible| {
                     if observe_in_host {
@@ -337,7 +346,7 @@ impl PlainToolRun {
                                         Some(&finalizer),
                                         trace.as_mut(),
                                         run_id.is_some(),
-                                        !observe_in_host,
+                                        repeat_delivery,
                                     )
                                 },
                             )
@@ -1531,6 +1540,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     .bash_watch_available
                     .unwrap_or(role.is_worker()),
             )
+            .map(|repeat| repeat.with_inline_delivery(personal))
         } else {
             None
         };

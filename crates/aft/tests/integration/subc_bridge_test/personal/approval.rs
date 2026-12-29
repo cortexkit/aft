@@ -165,6 +165,7 @@ fn personal_inspect_releases_the_last_executor_thread_for_another_chat() {
                 mut stream,
                 root1,
                 root2,
+                push_burst_root,
                 executor,
                 ..
             } = open_fake_daemon_session(input).await;
@@ -182,11 +183,12 @@ fn personal_inspect_releases_the_last_executor_thread_for_another_chat() {
                 "other-personal-chat",
             )
             .await;
+            bind_at(&mut stream, &push_burst_root, CH + 2, 414).await;
 
             let (occupied, occupying) = std::sync::mpsc::channel();
             let (release_worker, held) = std::sync::mpsc::channel::<()>();
             let _blocker = executor.submit(
-                ProjectRootId::from_path(&root2).unwrap(),
+                ProjectRootId::from_path(&push_burst_root).unwrap(),
                 Lane::PureRead,
                 "hold-one-worker".into(),
                 Box::new(move |_| {
