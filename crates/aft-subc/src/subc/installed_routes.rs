@@ -222,8 +222,9 @@ impl RouteIdentity {
     }
 
     pub(super) fn normalize_tool_preset(&self, preset: &mut Option<String>) {
-        if self.personal_permissions() && preset.as_deref() == Some("worker") {
-            *preset = Some("head".into());
+        let effective = self.tool_preset(preset.as_deref());
+        if effective != preset.as_deref() {
+            *preset = effective.map(str::to_owned);
         }
     }
 
@@ -419,7 +420,7 @@ pub(super) fn status_unbound(route: &RouteIdentity) {
 fn opens_meaning_root(route: &RouteIdentity) -> bool {
     crate::semantic_admission::opens_root(
         route.harness.parse().ok().as_ref(),
-        route.scope.as_ref().map(|stamp| stamp.kind),
+        route.tool_scope_kind(),
     )
 }
 
@@ -455,17 +456,14 @@ pub(super) fn configure_for_bind(
     route: &RouteIdentity,
     prepared: Option<&Arc<crate::subc_config::PreparedBindConfig>>,
 ) -> Response {
-    crate::semantic_admission::with_daemon_bind_scope(
-        route.scope.as_ref().map(|stamp| stamp.kind),
-        || match prepared {
-            Some(snapshot) => {
-                crate::subc_config::with_prepared_bind_config(Arc::clone(snapshot), || {
-                    dispatch(request.clone(), ctx)
-                })
-            }
-            None => dispatch(request.clone(), ctx),
-        },
-    )
+    crate::semantic_admission::with_daemon_bind_scope(route.tool_scope_kind(), || match prepared {
+        Some(snapshot) => {
+            crate::subc_config::with_prepared_bind_config(Arc::clone(snapshot), || {
+                dispatch(request.clone(), ctx)
+            })
+        }
+        None => dispatch(request.clone(), ctx),
+    })
 }
 
 /// Start independent work only after the bind reply is out. Configure follow-up

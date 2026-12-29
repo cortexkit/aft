@@ -187,6 +187,19 @@ fn personal_subagent_gets_the_main_catalog_and_role_under_each_preset() {
         assert!(!role.has_bash_watch());
     }
     assert_eq!(child.scope.as_ref().unwrap().kind, ScopeKind::Worker);
+    let parent_text = remote_policy::catalog(
+        json!({"preset":"head","system_text":{"preset":"head"}}),
+        &main,
+        &ctx,
+    )
+    .unwrap();
+    let child_text = remote_policy::catalog(
+        json!({"preset":"worker","system_text":{"preset":"worker"}}),
+        &child,
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(child_text, parent_text);
     let call =
         cortexkit_role_tool_provider::call::ToolCallRequest::new("read", arguments_for("read"));
     assert_eq!(

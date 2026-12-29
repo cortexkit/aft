@@ -1031,7 +1031,7 @@ fn worker_write_refused(
         .filter(|launch| launch.validate().is_ok())
         .and_then(|launch| launch.run.as_ref());
     // A parented ephemeral is a worker unless it is the exact program admitted
-    // with a validated Head launch. Coding workers cannot use the bot lane.
+    // with a validated Head launch. Coding workers cannot write as a GitHub bot.
     [
         stamp,
         redeemed.lifecycle_scope.as_ref(),
@@ -1087,6 +1087,19 @@ mod personal_scope_tests {
             assert_eq!(redeemed.lifecycle_scope.as_ref(), Some(&scope));
             assert_eq!(worker_scope(&scope), !personal);
             assert_eq!(worker_write_refused(&redeemed, Some(&scope)), !personal);
+            let mut env = std::collections::HashMap::new();
+            assert!(crate::gh_shim_speech::start_view::inject(
+                ticket.value(),
+                &mut env,
+                std::path::Path::new("/project")
+            )
+            .is_none());
+            for name in ["AFT_GH_WORKER_WRITE_POLICY", "AFT_GH_SHIM_WORKER"] {
+                assert_eq!(
+                    env.get(name).map(String::as_str),
+                    (!personal).then_some("1")
+                );
+            }
             let context = session_context(&redeemed, Some(&scope));
             if personal {
                 assert_eq!(context.data["refusal_code"], "session_unscoped");

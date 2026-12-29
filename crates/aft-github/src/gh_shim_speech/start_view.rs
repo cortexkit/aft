@@ -56,7 +56,8 @@ pub fn inject(
     let ticket = ticket?;
     if crate::gh_shim_ticket::redeem(ticket)
         .and_then(|ticket| ticket.lifecycle_scope)
-        .is_some_and(|scope| scope.kind == subc_protocol::scope::ScopeKind::Worker)
+        .as_ref()
+        .is_some_and(aft_base::scope_policy::is_coding_worker)
     {
         env.insert(WORKER_POLICY_ENV.into(), "1".into());
         env.insert(crate::gh_shim_paths::GH_SHIM_WORKER_ENV.into(), "1".into());

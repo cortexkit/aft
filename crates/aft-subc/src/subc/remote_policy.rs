@@ -284,10 +284,17 @@ fn catalog_inner(
     ctx: &AppContext,
     overrides: &tool_provider::text_overrides::Registry,
 ) -> Result<Value, subc_protocol::ErrorBody> {
-    if identity.personal_permissions()
-        && body.get("preset").and_then(Value::as_str) == Some("worker")
-    {
-        body["preset"] = json!("head");
+    let normalize_preset = |preset: &mut Value| {
+        let effective = identity.tool_preset(preset.as_str());
+        if effective != preset.as_str() {
+            *preset = json!(effective);
+        }
+    };
+    if let Some(preset) = body.get_mut("preset") {
+        normalize_preset(preset);
+    }
+    if let Some(preset) = body.pointer_mut("/system_text/preset") {
+        normalize_preset(preset);
     }
     let needs_database = catalog_needs_policy_database(&body, identity);
     let preset = catalog_policy_preset(&body, identity).to_owned();
@@ -657,6 +664,9 @@ fn catalog_runon_policy(
     project_off: bool,
     preview: Option<&crate::exec_remote::FrozenParams>,
 ) -> Result<(), &'static str> {
+    if identity.personal_permissions() {
+        return Err("personal_scope");
+    }
     if project_off {
         return Err("project_off");
     }

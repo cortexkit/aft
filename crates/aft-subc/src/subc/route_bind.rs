@@ -505,6 +505,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn personal_subagent_is_not_a_managed_chat() {
+        use super::super::route_test_fixtures::chat_route;
+        let (_dir, root) = test_support::test_root("managed-chat-policy");
+        for kind in [ScopeKind::Head, ScopeKind::Worker] {
+            let personal = chat_route(&root, "personal", kind, true);
+            assert!(!is_managed_chat_scope(personal.scope.as_ref()));
+            let managed = chat_route(&root, "managed", kind, false);
+            assert!(is_managed_chat_scope(managed.scope.as_ref()));
+            let mut unproven = managed.scope.clone().unwrap();
+            unproven.attributes.personal = Some(true);
+            assert!(is_managed_chat_scope(Some(&unproven)));
+        }
+    }
+
+    #[test]
     fn route_bind_warns_once_per_project_about_unread_legacy_settings() {
         use crate::subc::test_support::test_root;
         use crate::subc_config::{with_prepared_bind_config, ApprovedUser, PreparedBindConfig};
