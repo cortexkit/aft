@@ -5,7 +5,10 @@ use crate::error::AftError;
 
 pub(crate) fn meaning_callgraph_off_reason(language: &str) -> String {
     let name = crate::grammar_state::display_name(language);
-    let message = format!("Meaning search did not cover {name} files because the call-graph index is off. Use grep to search them.");
+    let grep = aft_base::tool_gate::reply_hint("grep", " Use grep to search them.");
+    let message = format!(
+        "Meaning search did not cover {name} files because the call-graph index is off.{grep}"
+    );
     serde_json::json!({"code": "callgraph_off", "language": language, "state": "callgraph_off", "message": message}).to_string()
 }
 

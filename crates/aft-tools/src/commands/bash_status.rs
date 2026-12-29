@@ -32,9 +32,10 @@ pub fn format_unknown_task_message(task_id: &str) -> String {
 /// here as the host serves it (`shell_tool`). The `background task not found:`
 /// prefix stays so callers that match on it keep working.
 pub(crate) fn format_unknown_polled_task_message(task_id: &str, shell_tool: &str) -> String {
-    format!(
-        "background task not found: {task_id}. This session has no record of it (a record can be lost across an AFT restart). To run a command, use `{shell_tool}`."
-    )
+    let hint = aft_base::tool_gate::reply_tool_available("bash")
+        .then(|| format!(" To run a command, use `{shell_tool}`."))
+        .unwrap_or_default();
+    format!("background task not found: {task_id}. This session has no record of it (a record can be lost across an AFT restart).{hint}")
 }
 
 /// One-line reply when `bash_write` is given a task id this session does not
@@ -42,9 +43,11 @@ pub(crate) fn format_unknown_polled_task_message(task_id: &str, shell_tool: &str
 /// invented ids, so the reply sends them to the command tool (`shell_tool`,
 /// the host's served name for it) instead of explaining lost records.
 pub(crate) fn format_unknown_write_task_message(task_id: &str, shell_tool: &str) -> String {
-    format!(
-        "background task not found: {task_id}. To run a command, use `{shell_tool}`; `bash_write` only types into a task that `{shell_tool}` started."
-    )
+    if aft_base::tool_gate::reply_tool_available("bash") {
+        format!("background task not found: {task_id}. To run a command, use `{shell_tool}`; `bash_write` only types into a task that `{shell_tool}` started.")
+    } else {
+        format!("background task not found: {task_id}.")
+    }
 }
 
 pub(crate) fn format_erased_task_message(task_id: &str) -> String {

@@ -582,8 +582,11 @@ impl Service {
         let notice_record = id.map(|id| NoticeRecord::new("aft", id));
         match event {
             Event::Finish { outcome, summary } => {
-                let mut params = FinishParams::new(self.instance.clone(), key, outcome, summary)
-                    .with_more(format!("full output: bash_status({{ taskId: \"{key}\" }})"));
+                let mut params = FinishParams::new(self.instance.clone(), key, outcome, summary);
+                if crate::tool_gate::reply_tool_available("bash_status") {
+                    params = params
+                        .with_more(format!("full output: bash_status({{ taskId: \"{key}\" }})"));
+                }
                 params.notice_record = notice_record;
                 Request::Finish(params)
             }

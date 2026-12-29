@@ -1448,8 +1448,9 @@ pub fn quote_path(path: &str) -> String {
 
 pub fn json_output_pointer(total_bytes: u64, path: &str) -> String {
     let kb = total_bytes.div_ceil(1024);
+    let read = aft_base::tool_gate::reply_hint("read", "read ");
     format!(
-        "[JSON output {kb} KB; full output: read {}]",
+        "[JSON output {kb} KB; full output: {read}{}]",
         quote_path(path)
     )
 }
@@ -1460,8 +1461,9 @@ pub fn retained_json_output_pointer(
     truncated_prefix_bytes: u64,
 ) -> String {
     let kb = total_bytes.div_ceil(1024);
+    let read = aft_base::tool_gate::reply_hint("read", "read ");
     format!(
-        "[JSON output {kb} KB; truncated {truncated_prefix_bytes} bytes from saved output prefix; retained output: read {}]",
+        "[JSON output {kb} KB; truncated {truncated_prefix_bytes} bytes from saved output prefix; retained output: {read}{}]",
         quote_path(path)
     )
 }

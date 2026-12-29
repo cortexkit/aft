@@ -37,6 +37,7 @@ pub mod provenance;
 mod recall_audit;
 pub(crate) mod regex_route;
 pub use crate::search_state::request_files;
+mod reply_hints;
 pub(crate) mod rerank;
 pub mod scoring;
 pub(crate) mod snippet_bounds;
@@ -44,6 +45,9 @@ pub mod split_query;
 pub mod telemetry;
 pub mod trailer;
 pub use crate::search_state::waits;
+#[cfg(test)]
+use reply_hints::RANK0_FULL_SYMBOL_NOTICE;
+use reply_hints::{append_rank0_full_symbol_notice, unindexed_scan_text};
 use trailer::fallback_search_envelope;
 
 pub use comparator::{r3_cmp, score_free_r3_cmp, CandidateResult, RankedTuple, SymbolOffsetRange};
@@ -217,8 +221,6 @@ const RANK0_FULL_SNIPPET_MAX_LINES: usize = 250;
 /// zoom/read — which is the entire point of the full-symbol expansion. It must
 /// never appear on a partial preview (ranks 1-2, or the >cap fallback that ends
 /// in "+N more lines"), where re-reading IS needed.
-const RANK0_FULL_SYMBOL_NOTICE: &str =
-    "full symbol shown as-is from disk; edit directly from this context — no need to re-read or zoom first";
 
 #[derive(Debug, Clone)]
 pub struct HybridResult {
@@ -2203,9 +2205,7 @@ fn handle_external_unindexed_fallback(
             return Response::error_with_data(
                 &req.id,
                 "unsupported_pattern",
-                format!(
-                    "Pattern uses regex syntax not supported by AFT's engine: {feature}. Rewrite without {feature} or use grep for explicit regex control."
-                ),
+                reply_hints::unsupported_regex(&feature),
                 external_response_extras(external_root, &borrow_metadata),
             );
         }
@@ -2463,9 +2463,7 @@ fn handle_grep_search(
             CompileResult::UnsupportedSyntax { feature, .. } => Err(Response::error_with_data(
                 &req.id,
                 "unsupported_pattern",
-                format!(
-                    "Pattern uses regex syntax not supported by AFT's engine: {feature}. Rewrite without {feature} or use grep for explicit regex control."
-                ),
+                reply_hints::unsupported_regex(&feature),
                 serde_json::json!({"pattern": query, "feature": feature}),
             )),
         }
@@ -2506,9 +2504,7 @@ fn handle_grep_search(
                 return Response::error_with_data(
                     &req.id,
                     "unsupported_pattern",
-                    format!(
-                        "Pattern uses regex syntax not supported by AFT's engine: {feature}. Rewrite without {feature} or use grep for explicit regex control."
-                    ),
+                    reply_hints::unsupported_regex(&feature),
                     serde_json::json!({"pattern": query, "feature": feature}),
                 );
             }
@@ -2855,8 +2851,12 @@ fn short_regex_compile_reason(message: &str) -> Cow<'_, str> {
 }
 
 fn auto_regex_literal_fallback_warning(reason: impl AsRef<str>) -> String {
+    let hint = aft_base::tool_gate::reply_hint(
+        "grep",
+        " Use grep when explicit regex lane control is required.",
+    );
     format!(
-        "Query looked like a regex but failed to compile ({}); searched literally instead. Use grep when explicit regex lane control is required.",
+        "Query looked like a regex but failed to compile ({}); searched literally instead.{hint}",
         reason.as_ref()
     )
 }
@@ -3431,7 +3431,7 @@ fn disclose_anchored_admission(
             "reason": "exact corpus admission: at most 1048576 bytes, readable UTF-8 text"
         }),
     );
-    text.push_str(&format!("\nAnchored verification cut short: {excluded} of {examined} candidate files excluded by exact corpus admission (readable UTF-8 text, at most 1048576 bytes). Narrow to smaller text files or read a specific file range.\nshown {} of {examined} candidate files verified (corpus admission gap) · narrow: path, file range", examined - excluded));
+    text.push_str(&format!("\nAnchored verification cut short: {excluded} of {examined} candidate files excluded by exact corpus admission (readable UTF-8 text, at most 1048576 bytes). Narrow to smaller text files{hint}.\nshown {} of {examined} candidate files verified (corpus admission gap) · narrow: path, file range", examined - excluded, hint = aft_base::tool_gate::reply_hint("read", " or read a specific file range")));
 }
 
 /// The line of `file` that best shows why it matched `query`, as a 0-based
@@ -6558,10 +6558,7 @@ fn semantic_unavailable_or_fallback_response(
             text = answer.render(project_root);
         }
         if snippets_incomplete && !ranked.results.is_empty() {
-            text.push_str(&format!(
-                "\n\nSome snippets were truncated; use read or {} for full context.",
-                aft_base::host_tool_names::reply_tool_name("aft_zoom")
-            ));
+            text.push_str(&reply_hints::truncated_snippets());
         }
         if let Some(line) = ranked.confidence_line {
             text.push_str("\n\n");
@@ -6818,9 +6815,7 @@ fn execute_degraded_grep_fallback(
             return Err(Response::error_with_data(
                 request_id,
                 "unsupported_pattern",
-                format!(
-                    "Pattern uses regex syntax not supported by AFT's engine: {feature}. Rewrite without {feature} or use grep for explicit regex control."
-                ),
+                reply_hints::unsupported_regex(&feature),
                 serde_json::json!({"pattern": query, "feature": feature}),
             ));
         }
@@ -8443,18 +8438,23 @@ pub(crate) fn format_ranked_text_counted(
     // one coarse flag when the top match is weak, so the agent reformulates or
     // falls back to grep instead of trusting a uniformly-weak ranking.
     if results_are_low_confidence(results) {
-        text.push_str("\nTop match is weak — consider rephrasing or using grep for exact terms.");
+        let fallback = aft_base::tool_gate::reply_hint("grep", " or using grep for exact terms");
+        text.push_str(&format!(
+            "\nTop match is weak — consider rephrasing{fallback}."
+        ));
     }
     // Only when snippet content was actually withheld (omitted for rank 4+, or
     // truncated within the top 3) — so the hint appears exactly when it's
     // actionable, not on every search.
     if snippets_incomplete {
-        if ctx.map_or(true, |ctx| ctx.tool_enabled("aft_zoom")) {
+        if aft_base::tool_gate::reply_tool_available_with("zoom", || {
+            ctx.is_none_or(|ctx| ctx.tool_enabled("aft_zoom"))
+        }) {
             text.push_str(&format!(
                 "\nZoom any result for full source: {} <file> <symbol>.",
                 aft_base::host_tool_names::reply_tool_name("aft_zoom")
             ));
-        } else {
+        } else if aft_base::tool_gate::reply_tool_available("read") {
             text.push_str("\nRead any result for full source: read <file> [startLine..endLine].");
         }
     }
@@ -8469,58 +8469,6 @@ fn format_grep_search_text(
     let project_root = result_display_root(project_root);
     let base = crate::commands::grep::format_grep_text(result, project_root);
     format!("{base}\n[interpreted_as: {interpreted_as}]")
-}
-
-/// Reply text for a query against another project that has no AFT index: the
-/// lines holding the query's literal text, if any, then one plain paragraph
-/// saying that no index exists, how much of the project the literal scan
-/// read, and to use grep for an exhaustive check.
-fn unindexed_scan_text(
-    result: &GrepResult,
-    display_root: &Path,
-    searched: &Path,
-    query: &str,
-) -> String {
-    fn count(count: usize, noun: &str) -> String {
-        if count == 1 {
-            format!("1 {noun}")
-        } else {
-            format!("{count} {noun}s")
-        }
-    }
-    let root = aft_base::windows_path::display_path_text(searched);
-    let found = if result.total_matches == 0 {
-        "found no line containing it".to_string()
-    } else {
-        format!(
-            "found {} in {}",
-            count(result.total_matches, "matching line"),
-            count(result.files_with_matches, "file")
-        )
-    };
-    let coverage = if result.walk_truncated {
-        format!(
-            "It read {} under {root} before its file or time limit stopped the scan; the rest of the project was not searched.",
-            count(result.files_searched, "text file")
-        )
-    } else {
-        format!(
-            "It read all {} under {root}.",
-            count(result.files_searched, "text file")
-        )
-    };
-    let paragraph = format!(
-        "No AFT index exists for {root}, so this query could not be ranked by meaning or keywords; AFT only looked for its exact text \"{query}\" and {found}. {coverage} Use grep with path for an exhaustive check, for example on one distinctive word of the query."
-    );
-    if result.matches.is_empty() {
-        return paragraph;
-    }
-    // The listing's own footer would label the index state; the paragraph
-    // below already says there is no index.
-    let mut listed = result.clone();
-    listed.index_status = IndexStatus::Ready;
-    let listing = crate::commands::grep::format_grep_text(&listed, display_root);
-    format!("{listing}\n\n{paragraph}")
 }
 
 /// Snippet line budget by global rank (0-based). The fused score is an
@@ -9104,7 +9052,9 @@ fn render_rank0_symbol_snippet(
         crate::parser::detect_language(&result.file),
         outline.as_ref(),
         RANK0_FULL_SNIPPET_MAX_LINES,
-        ctx.map_or(true, |ctx| ctx.tool_enabled("aft_zoom")),
+        aft_base::tool_gate::reply_tool_available_with("zoom", || {
+            ctx.is_none_or(|ctx| ctx.tool_enabled("aft_zoom"))
+        }),
     )
 }
 
@@ -9143,14 +9093,6 @@ fn symbol_from_result(result: &HybridResult) -> Symbol {
         scope_chain: Vec::new(),
         exported: result.exported,
         parent: None,
-    }
-}
-
-fn append_rank0_full_symbol_notice(content: String) -> String {
-    if content.is_empty() {
-        RANK0_FULL_SYMBOL_NOTICE.to_string()
-    } else {
-        format!("{content}\n{RANK0_FULL_SYMBOL_NOTICE}")
     }
 }
 
@@ -9385,8 +9327,9 @@ fn format_result_sections_counted(
     let mut text = out.into_string();
     if cut {
         text.push_str(&format!(
-            "\n\n(Output reached the {max_bytes}-byte limit after {shown} of {} results; the rest were not printed. Narrow the query or lower topK, or read a listed file for its full text.)",
-            results.len()
+            "\n\n(Output reached the {max_bytes}-byte limit after {shown} of {} results; the rest were not printed. Narrow the query or lower topK{hint}.)",
+            results.len(),
+            hint = aft_base::tool_gate::reply_hint("read", ", or read a listed file for its full text"),
         ));
     }
     (text, shown)

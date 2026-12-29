@@ -75,6 +75,16 @@ pub fn reply_tool_name(canonical: &str) -> &str {
     ReplyToolNames::current().name(canonical)
 }
 
+/// A tool name suitable for a recommendation, if the caller has that tool.
+pub fn offered_reply_name(canonical: &str) -> Option<&str> {
+    crate::tool_gate::reply_tool_available(canonical).then(|| reply_tool_name(canonical))
+}
+
+/// A clause containing a tool recommendation, or nothing if it cannot be used.
+pub fn reply_tool_hint(canonical: &str, before: &str, after: &str) -> String {
+    offered_reply_name(canonical).map_or_else(String::new, |tool| format!("{before}{tool}{after}"))
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn for_each_reply_catalog(mut check: impl FnMut(&str, bool)) {

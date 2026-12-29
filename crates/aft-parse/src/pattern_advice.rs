@@ -13,8 +13,6 @@
 
 use std::ops::Range;
 
-use aft_base::host_tool_names::reply_tool_name;
-
 use crate::ast_grep_lang::AstGrepLang;
 
 /// The longest piece of the caller's pattern that the advice repeats.
@@ -481,17 +479,21 @@ fn alternatives(pattern: &str, code: &[u8], lang: &AstGrepLang) -> Option<String
     if count < 2 || longest < 2 {
         return None;
     }
-    Some(match example {
-        Some(name) => format!(
-            "`|` does not mean \"or\" in a pattern; it is part of the code to find. \
-             Call {} once for each name, starting with `{name}`, \
-             or use a text search for all of them.",
-            reply_tool_name("ast_grep_search")
-        ),
-        None => "`|` does not mean \"or\" in a pattern; it is part of the code to find. \
+    Some(
+        match (
+            example,
+            aft_base::host_tool_names::offered_reply_name("ast_grep_search"),
+        ) {
+            (Some(name), Some(tool)) => format!(
+                "`|` does not mean \"or\" in a pattern; it is part of the code to find. \
+             Call {tool} once for each name, starting with `{name}`, \
+             or use a text search for all of them."
+            ),
+            _ => "`|` does not mean \"or\" in a pattern; it is part of the code to find. \
                  Use a text search to find any of several names."
-            .to_string(),
-    })
+                .to_string(),
+        },
+    )
 }
 
 /// A name, a path (`a::b`, `a.b`) or a command-line flag (`--watch`).

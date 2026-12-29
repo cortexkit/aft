@@ -63,12 +63,14 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
             // the session (or by another process). Surfacing this distinction
             // saves the agent a round-trip to discover it via `ls` or stat.
             if std::fs::symlink_metadata(&dst_path).is_ok() {
+                let hint =
+                    aft_base::tool_gate::reply_hint("read", " Verify with `read` before retrying.");
                 return Response::error(
                     &req.id,
                     "file_not_found",
                     format!(
                         "move_file: source file not found: {}. Destination '{}' already exists \
-                         — was this file already moved earlier? Verify with `read` before retrying.",
+                         — was this file already moved earlier?{hint}",
                         file, destination
                     ),
                 );

@@ -75,8 +75,10 @@ pub(super) fn withhold_paused_coverage(
 pub(super) fn semantic_not_observed(worker: bool) -> &'static str {
     if worker {
         "semantic: unavailable (meaning search runs only for projects a main agent has open)"
-    } else {
+    } else if aft_base::tool_gate::reply_tool_available("grep") {
         "semantic: no index ready or building for this project; open it in a main session or use grep"
+    } else {
+        "semantic: no index ready or building for this project; open it in a main session"
     }
 }
 

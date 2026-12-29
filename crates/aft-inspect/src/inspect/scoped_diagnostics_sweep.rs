@@ -51,24 +51,23 @@ const NAME_CHECK_POLLS: usize = 20;
 
 /// Why a file the sweep opened still has no report when the budget ran out.
 use super::diagnostics_category::current_content_unverified_reason as no_publish_reason;
-use aft_base::host_tool_names::reply_tool_name;
 
 /// Why a scoped file is unknown when its document is open in a server, the
 /// file changed on disk since AFT last sent the server its text, and sending
 /// the current text failed (the file is not valid UTF-8 text, or the server
 /// rejected the change). The server's analysis describes the older text.
 fn drift_resync_failed_reason() -> String {
-    format!("changed on disk since the server last analyzed it, and AFT could not send it the current text; retry {}", reply_tool_name("aft_inspect"))
+    format!("changed on disk since the server last analyzed it, and AFT could not send it the current text{}", aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", ""))
 }
 
 fn analysis_progress_pending_reason() -> String {
-    format!("analysis_progress_pending: the server has not completed analysis of its published reports; retry {}", reply_tool_name("aft_inspect"))
+    format!("analysis_progress_pending: the server has not completed analysis of its published reports{}", aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", ""))
 }
 
 /// Why Rust files are incomplete while rust-analyzer's check of the current
 /// files is running, or was expected and never began.
 pub(crate) fn still_checking_reason() -> String {
-    format!("still checking: rust-analyzer's cargo check of the current files had not finished within the inspect budget, so compiler errors may be missing or out of date; retry {}", reply_tool_name("aft_inspect"))
+    format!("still checking: rust-analyzer's cargo check of the current files had not finished within the inspect budget, so compiler errors may be missing or out of date{}", aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", ""))
 }
 
 #[cfg(test)]
@@ -388,7 +387,7 @@ fn failed_pull_reason(failure: &str, deadline: Instant) -> String {
         no_publish_reason().to_string()
     } else {
         format!(
-            "the server did not answer the diagnostics request within the inspect budget ({failure}); retry {}", reply_tool_name("aft_inspect")
+            "the server did not answer the diagnostics request within the inspect budget ({failure}){}", aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", "")
         )
     }
 }
@@ -603,8 +602,12 @@ pub(crate) fn sweep_scoped_files_in_pass(
                     (
                         keys[0].clone(),
                         format!(
-                            "background document diagnostics are still in flight; retry {}",
-                            reply_tool_name("aft_inspect")
+                            "background document diagnostics are still in flight{}",
+                            aft_base::host_tool_names::reply_tool_hint(
+                                "aft_inspect",
+                                "; retry ",
+                                ""
+                            )
                         ),
                     ),
                 );
@@ -880,8 +883,8 @@ pub(crate) fn sweep_scoped_files_in_pass(
                 sweep.requested_reports.insert(
                     (file.clone(), key.clone()),
                     Err(format!(
-                        "document diagnostics request has not completed; retry {}",
-                        reply_tool_name("aft_inspect")
+                        "document diagnostics request has not completed{}",
+                        aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", "")
                     )),
                 );
             }
@@ -1022,8 +1025,12 @@ pub(crate) fn sweep_scoped_files_in_pass(
                     sweep.requested_reports.insert(
                         (file.clone(), key.clone()),
                         Err(format!(
-                            "document diagnostics request has not completed; retry {}",
-                            reply_tool_name("aft_inspect")
+                            "document diagnostics request has not completed{}",
+                            aft_base::host_tool_names::reply_tool_hint(
+                                "aft_inspect",
+                                "; retry ",
+                                ""
+                            )
                         )),
                     );
                 }
@@ -1073,7 +1080,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
                 let reason = if lsp.diagnostic_epoch(&key, &file).is_some()
                     && !lsp.analysis_progress_certifies_file(&key, &file)
                 {
-                    format!("analysis_progress_pending: the server has not completed analysis after didOpen; retry {}", reply_tool_name("aft_inspect"))
+                    format!("analysis_progress_pending: the server has not completed analysis after didOpen{}", aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", ""))
                 } else {
                     no_publish_reason().to_string()
                 };

@@ -4799,7 +4799,7 @@ impl AppContext {
 
     /// Return whether a tool is available to the active agent session.
     pub fn tool_enabled(&self, tool: &str) -> bool {
-        !self.config().disabled_tools.iter().any(|name| name == tool)
+        crate::tool_gate::reply_available(tool, &self.config().disabled_tools)
     }
 
     /// Access an owned configuration snapshot.

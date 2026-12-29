@@ -89,9 +89,10 @@ pub(in crate::commands) fn joined(values: &[impl AsRef<str>], conjunction: &str)
 
 pub(super) fn scoped_skip_line(categories: &[&str]) -> String {
     format!(
-        "{}: not checked for this scope; run {inspect} without scope.",
+        "{}: not checked for this scope{hint}.",
         joined(categories, "and"),
-        inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect")
+        hint =
+            aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; run ", " without scope")
     )
 }
 

@@ -244,23 +244,34 @@ impl fmt::Display for HashlineRejection {
 
 impl std::error::Error for HashlineRejection {}
 
-fn steering_for(code: HashlineRejectionCode, stage: RejectionStage) -> &'static str {
+pub(super) fn steering_for(code: HashlineRejectionCode, stage: RejectionStage) -> &'static str {
+    use aft_base::tool_gate::reply_tool_available;
+    let read = reply_tool_available("read");
+    let fresh_tag = if read {
+        "run `read <path>` again to mint a fresh tag, then retry the edit"
+    } else {
+        "retry the edit with a fresh tag"
+    };
     match (code, stage) {
         (HashlineRejectionCode::MissingTag | HashlineRejectionCode::MalformedTag, _) => {
-            "run `read <path>` on the file, then include the four-hex tag it returns"
+            if read { "run `read <path>` on the file, then include the four-hex tag it returns" } else { "include the file's four-hex tag" }
         }
         (
             HashlineRejectionCode::UnknownTag | HashlineRejectionCode::EvictedTag,
             RejectionStage::Resolution,
-        ) => "run `read <path>` again to mint a fresh tag, then retry the edit",
+        ) => fresh_tag,
         (HashlineRejectionCode::AmbiguousTag, RejectionStage::Resolution) => {
-            "use apply_patch or another available non-hashline edit surface; re-reading preserves this colliding four-hex tag"
+            if reply_tool_available("apply_patch") {
+                "use apply_patch or another available non-hashline edit surface; re-reading preserves this colliding four-hex tag"
+            } else {
+                "use an available non-hashline edit surface; re-reading preserves this colliding four-hex tag"
+            }
         }
         (HashlineRejectionCode::AmbiguousTag, RejectionStage::Recovery) => {
             "re-address the current tagged content; the stale span has multiple verbatim landings"
         }
         (HashlineRejectionCode::StaleTag, RejectionStage::Verification) => {
-            "run `read <path>` over the addressed range because required boundary context changed"
+            if read { "run `read <path>` over the addressed range because required boundary context changed" } else { "the required boundary context changed" }
         }
         (HashlineRejectionCode::StaleTag, RejectionStage::Recovery) => {
             "re-address the current tagged content; the stale span no longer occurs verbatim"
@@ -277,7 +288,7 @@ fn steering_for(code: HashlineRejectionCode, stage: RejectionStage) -> &'static 
         (HashlineRejectionCode::ParseError, _) => {
             "submit only a hashline patch with tagged section headers and valid operations"
         }
-        _ => "run `read <path>` again to mint a fresh tag, then retry the edit",
+        _ => fresh_tag,
     }
 }
 

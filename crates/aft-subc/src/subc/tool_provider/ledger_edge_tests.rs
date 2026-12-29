@@ -751,6 +751,82 @@ fn ledger_edge_fixture(name: &str) -> Attaching {
     }
 }
 
+#[tokio::test]
+async fn reply_availability_keeps_the_stored_reply_when_a_key_is_reused() {
+    let mut call = ledger_edge_fixture("same-key-new-tools");
+    let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+    let (writer, proxy) = call
+        .edge
+        .proxy(actual, call.executor.clone(), call.metrics.clone());
+    let mut body = json!({
+        "name": "zoom", "preset": "head", "call_key": call.key.call_key,
+        "arguments": {"batch": [{"target": "pr://example/project/42/diff/src/lib.rs", "symbols": "1"}]},
+        "tools_not_offered": ["read"]
+    });
+    assert!(call
+        .edge
+        .defer(
+            request(7, &body),
+            &call.routes,
+            &call.executor,
+            &writer,
+            &call.metrics
+        )
+        .is_ok());
+    let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let first = super::route_tests::exchange_decoded_with_actor(
+        admitted,
+        &call.routes,
+        &call.executor,
+        &call.metrics,
+        |req, ctx| crate::commands::zoom::handle_zoom(&req, ctx),
+    )
+    .await;
+    let result: Value = serde_json::from_slice(first.body()).unwrap();
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("does not support diff links"), "{text}");
+    assert!(!text.contains("Use read for diffs"), "{text}");
+    let frame = Frame::build(
+        FrameType::Response,
+        control_flags(),
+        42,
+        1,
+        7,
+        first.body().to_vec(),
+    )
+    .unwrap();
+    send_reliable_writer_frame(&writer, &call.metrics, frame, "store the original reply")
+        .await
+        .unwrap();
+    let original = next_frame(&mut socket).await;
+    assert_eq!(row(&call.ctx, &call.key).unwrap().state, State::Settled);
+
+    body["tools_not_offered"] = json!([]);
+    assert!(call
+        .edge
+        .defer(
+            request(8, &body),
+            &call.routes,
+            &call.executor,
+            &writer,
+            &call.metrics
+        )
+        .is_ok());
+    let mut replay = next_frame(&mut socket).await;
+    replay.prepare_client_delivery().unwrap();
+    assert_eq!(replay.header.corr, 8);
+    assert_eq!(replay.body(), original.body());
+    assert!(
+        call.ready.try_recv().is_err(),
+        "replay must not submit another job"
+    );
+    drop(writer);
+    proxy.await.unwrap();
+}
+
 /// Admits keyed call corr 7, so later requests with the same key attach to it.
 async fn admitted_call(name: &str) -> Attaching {
     let mut call = ledger_edge_fixture(name);
