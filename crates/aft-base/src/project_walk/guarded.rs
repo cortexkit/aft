@@ -49,7 +49,7 @@ impl WalkGuard {
         !self.folders.is_empty()
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", all(test, unix)))]
     fn at_home(home: &Path, root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
