@@ -1,0 +1,1 @@
+- Data-flow traces keep a possible route when a branch or loop may skip an overwrite.
