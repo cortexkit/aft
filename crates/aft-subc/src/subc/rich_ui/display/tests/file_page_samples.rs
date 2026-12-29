@@ -429,6 +429,7 @@ fn capture_file_failure(
                 tool_result_body,
                 model_only: false,
                 codemode: false,
+                harness_display: None,
             },
         )
         .unwrap();

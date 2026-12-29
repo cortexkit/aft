@@ -1,0 +1,29 @@
+{
+  "tool": "edit",
+  "name": "preview-diff",
+  "args": {
+    "path": "note.txt",
+    "oldString": "ältere",
+    "newString": "neuere"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "diff": {
+      "additions": 1,
+      "deletions": 1,
+      "truncated": true
+    },
+    "preview_diff": "Index: note.txt\n--- note.txt\n+++ note.txt\n@@ -1 +1 @@\n-old\n+new\n"
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "details": {
+      "additions": 1,
+      "deletions": 1,
+      "truncated": true
+    }
+  }
+}

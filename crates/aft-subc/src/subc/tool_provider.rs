@@ -4182,9 +4182,13 @@ impl LedgerEdge {
                         tool_body_for_job = None;
                     }
                 }
-                let record_for_job = record_for_job.unwrap_or_else(|| RecordedFrame {
-                    ty: outgoing.header.ty,
-                    body: copy_terminal_body(&outgoing.body),
+                let record_for_job = record_for_job.unwrap_or_else(|| {
+                    let mut body = copy_terminal_body(&outgoing.body);
+                    outgoing.append_retained_display(&mut body);
+                    RecordedFrame {
+                        ty: outgoing.header.ty,
+                        body,
+                    }
                 });
                 // A detached call's request was already answered, so it has
                 // no frame for the route to wait for.

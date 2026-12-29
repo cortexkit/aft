@@ -1337,7 +1337,17 @@ pub(super) async fn handle_control_request(
                 made_tool_call: AtomicBool::new(false),
                 run_owner: None,
             }))
-            .with_reply_custody(reply_custody);
+            .with_reply_custody(reply_custody)
+            .with_harness_display(
+                if tool_provider && !remote && bind_trust == BindTrust::FirstParty {
+                    aft_tools::harness_display::Harness::from_bind(
+                        &bind_harness,
+                        consumer_capabilities.as_deref(),
+                    )
+                } else {
+                    None
+                },
+            );
             if let Some(scopes) = run_scopes {
                 scopes.bind(&route_identity);
             }

@@ -1,0 +1,91 @@
+//! Adds optional drawing data only after the normal reply has been built.
+//! Leaving the body untouched on overflow keeps the original response's status,
+//! size decision, and byte representation independent of the display consumer.
+
+use aft_tools::harness_display::{Harness, KEY};
+use serde_json::{value::RawValue, Value};
+
+const PREFIX: &[u8] = b",\"_meta\":{\"cortexkit/harness-display\":";
+
+pub(super) fn format(value: &Value) -> Option<Harness> {
+    if value["metadata"].is_object() {
+        Some(Harness::OpenCode)
+    } else if value["details"].is_object() {
+        Some(Harness::Pi)
+    } else {
+        None
+    }
+}
+
+pub(super) fn present(body: &[u8]) -> bool {
+    let key = b"\"cortexkit/harness-display\":";
+    body.windows(key.len()).any(|window| window == key)
+}
+
+pub(super) fn strip_unless(result: &mut Value, form: Option<Harness>) {
+    let Some(meta) = result.get_mut("_meta").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if meta.get(KEY).and_then(format) != form || form.is_none() {
+        meta.remove(KEY);
+    }
+    if meta.is_empty() {
+        result
+            .as_object_mut()
+            .expect("metadata belongs to an object")
+            .remove("_meta");
+    }
+}
+
+pub(super) fn append(body: &mut Vec<u8>, value: &Value, limit: usize) {
+    let Ok(data) = serde_json::to_vec(value) else {
+        log::debug!("harness display could not be serialized");
+        return;
+    };
+    if body.last() != Some(&b'}') || body.len() + PREFIX.len() + data.len() + 1 > limit {
+        log::debug!("harness display omitted: insufficient reply capacity");
+        return;
+    }
+    #[derive(serde::Deserialize)]
+    struct Status {
+        #[serde(rename = "isError")]
+        is_error: bool,
+    }
+    if !serde_json::from_slice::<Status>(body).is_ok_and(|status| !status.is_error) {
+        return;
+    }
+    body.pop();
+    body.extend_from_slice(PREFIX);
+    body.extend_from_slice(&data);
+    body.extend_from_slice(b"}}");
+}
+
+pub(super) fn take(body: &mut Vec<u8>) -> Option<Value> {
+    if !present(body) {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Result<'a> {
+        #[serde(rename = "_meta", borrow)]
+        meta: Meta<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Meta<'a> {
+        #[serde(rename = "cortexkit/harness-display", borrow)]
+        display: &'a RawValue,
+    }
+    let Result { meta } = serde_json::from_slice(body).ok()?;
+    // The writer appends this field last. Remove just our suffix and keep
+    // the original result bytes for clients that did not opt in to this display format.
+    let start = (meta.display.get().as_ptr() as usize)
+        .checked_sub(body.as_ptr() as usize + PREFIX.len())?;
+    if body.get(start..start + PREFIX.len()) != Some(PREFIX)
+        || body.len() != start + PREFIX.len() + meta.display.get().len() + 2
+    {
+        return None;
+    }
+    let value = serde_json::from_str(meta.display.get()).ok()?;
+    body.truncate(start);
+    body.push(b'}');
+    Some(value)
+}

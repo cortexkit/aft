@@ -32,6 +32,8 @@ pub struct PendingNotices {
     /// A search is incomplete only because of files in languages that neither
     /// the request nor a hit concerns, so its text doesn't call it partial.
     pub search_gaps_unrelated: bool,
+    /// Optional drawing data for the service writer, not a native reply field.
+    pub harness_display: Option<Box<Value>>,
 }
 
 impl PendingNotices {

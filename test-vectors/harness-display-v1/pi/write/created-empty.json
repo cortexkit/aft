@@ -1,0 +1,29 @@
+{
+  "tool": "write",
+  "name": "created-empty",
+  "args": {
+    "path": "empty.txt",
+    "content": ""
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "created": true,
+    "diff": {
+      "before": "",
+      "after": "",
+      "additions": 0,
+      "deletions": 0
+    }
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "details": {
+      "diff": "",
+      "additions": 0,
+      "deletions": 0
+    }
+  }
+}

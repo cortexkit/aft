@@ -1,0 +1,38 @@
+{
+  "tool": "zoom",
+  "name": "several",
+  "args": {
+    "batch": [
+      {
+        "target": "src.rs",
+        "symbols": "hello"
+      },
+      {
+        "target": "other.rs",
+        "symbols": "world"
+      }
+    ]
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "content_files": [],
+    "complete": true,
+    "symbols": [
+      {
+        "name": "hello",
+        "success": true,
+        "content": "fn hello() {}"
+      }
+    ]
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "title": "2 locations",
+      "batch": "[{\"target\":\"src.rs\",\"symbols\":\"hello\"},{\"target\":\"other.rs\",\"symbols\":\"world\"}]"
+    }
+  }
+}
