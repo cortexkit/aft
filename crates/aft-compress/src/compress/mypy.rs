@@ -72,6 +72,8 @@ fn is_mypy_error_summary_signature(trimmed: &str) -> bool {
         && (rest.starts_with("file") || rest.starts_with("files"))
 }
 
+const MAX_LINES_BESIDE_SUCCESS: usize = 10;
+
 fn compress_mypy(output: &str) -> CompressionResult {
     let trimmed = output.trim();
     if is_mypy_success_signature(trimmed) {
@@ -82,7 +84,7 @@ fn compress_mypy(output: &str) -> CompressionResult {
     let mut fileless = Vec::new();
     let mut summary = None;
     let mut previous_error_file: Option<String> = None;
-    let mut unrecognized = false;
+    let mut unrecognized = 0;
     let mut saw_success = false;
 
     for line in output.lines() {
@@ -120,12 +122,14 @@ fn compress_mypy(output: &str) -> CompressionResult {
             fileless.push(trimmed.to_string());
             previous_error_file = None;
         } else {
-            unrecognized |= !trimmed.is_empty();
+            unrecognized += usize::from(!trimmed.is_empty());
             previous_error_file = None;
         }
     }
 
-    if saw_success && unrecognized {
+    // A few unknown lines can be a warning about the check itself. Many are
+    // the output of the script around it, and only its failures matter then.
+    if saw_success && (1..=MAX_LINES_BESIDE_SUCCESS).contains(&unrecognized) {
         return GenericCompressor::compress_output(output).into();
     }
 

@@ -59,7 +59,7 @@ fn trace_data_follows_a_parameter_that_only_a_callback_has() {
         ("lib.ts", "function sink(input: number) {}\nfunction entry() { run(() => run((x) => sink(x))); }"),
         ("src/lib.rs", "fn sink(input: i32) {}\nfn entry() { run(|x| { sink(x); }); }"),
         ("lib.go", "package p\nfunc sink(input int) {}\nfunc entry() { run(func(x int) { sink(x) }) }\n"),
-        ("lib.py", "def sink(input): pass\ndef entry():\n    def inner(x):\n        sink(x)\n    run(inner)\n"),
+        ("lib.py", "def sink(input): pass\ndef entry():\n    run(lambda x: sink(x))\n"),
     ] {
         assert_eq!(sink_hops(file, source), ["input"], "{source}");
     }
