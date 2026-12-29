@@ -698,7 +698,7 @@ pub(super) async fn handle_control_request(
             principal,
             consumer_capabilities,
             admission_facts: _,
-            scope,
+            mut scope,
             role_versions,
             call_mode,
         } => {
@@ -759,6 +759,18 @@ pub(super) async fn handle_control_request(
                     return send_route_bind_error_body(tx, frame, &refusal, metrics).await;
                 }
             };
+
+            let personal_permissions = tool_provider
+                && personal_permissions::for_bind(
+                    scope.as_ref(),
+                    &identity.harness,
+                    consumer_capabilities.as_deref(),
+                );
+            if personal_permissions {
+                if let Some(stamp) = &mut scope {
+                    stamp.project_id = None;
+                }
+            }
 
             let reply_custody = cortexkit_role_tool_provider::reply_custody::route_opts_in(
                 consumer_capabilities.as_deref(),
@@ -1337,6 +1349,7 @@ pub(super) async fn handle_control_request(
                 made_tool_call: AtomicBool::new(false),
                 run_owner: None,
             }))
+            .with_personal_permissions(personal_permissions)
             .with_reply_custody(reply_custody);
             if let Some(scopes) = run_scopes {
                 scopes.bind(&route_identity);

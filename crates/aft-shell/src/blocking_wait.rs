@@ -257,6 +257,18 @@ impl ReplyBudget {
             ..self
         }
     }
+
+    /// Time spent waiting for the host's decision consumes neither startup
+    /// time nor the caller's remaining reply window.
+    #[doc(hidden)]
+    pub fn after_permission_wait(self, elapsed: Duration) -> Self {
+        Self {
+            received_at: self.received_at + elapsed,
+            deadline: self.deadline + elapsed,
+            client_deadline: self.client_deadline.map(|deadline| deadline + elapsed),
+            ..self
+        }
+    }
 }
 
 impl From<Instant> for ReplyBudget {

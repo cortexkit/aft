@@ -2887,10 +2887,9 @@ pub fn refused_answer(
     }
     let target = format!("{} {}", grant.operation(), grant.path().display());
     let message = match code {
-        "access_declined" => match note {
-            Some(note) => format!("Permission to {target} was declined: {note}"),
-            None => format!("Permission to {target} was declined."),
-        },
+        "access_declined" => {
+            declined_message(grant.operation(), &grant.path().display().to_string(), note)
+        }
         "access_no_head" | "access_head_gone" => {
             format!("Outside access denied ({code}): there is no head to ask for permission to {target}.")
         }
@@ -2904,6 +2903,18 @@ pub fn refused_answer(
         },
     };
     answer(call, code, message, grant)
+}
+
+pub(super) fn declined_message(
+    operation: impl std::fmt::Display,
+    path: &str,
+    note: Option<&str>,
+) -> String {
+    let target = format!("{operation} {path}");
+    match note {
+        Some(note) => format!("Permission to {target} was declined: {note}"),
+        None => format!("Permission to {target} was declined."),
+    }
 }
 
 enum Stop {

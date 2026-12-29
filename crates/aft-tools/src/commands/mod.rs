@@ -252,5 +252,7 @@ pub mod parent_query;
 mod parent_query_tests;
 mod unscanned_task;
 
+#[doc(hidden)]
+pub mod edit_approval;
 #[cfg(all(test, target_os = "linux"))]
 mod main_parity_capture;

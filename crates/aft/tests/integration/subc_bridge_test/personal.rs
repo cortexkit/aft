@@ -1,0 +1,406 @@
+use super::*;
+
+const META: &str = "cortexkit/harness-permission";
+const CH: u16 = 21;
+
+async fn bind(stream: &mut tokio::net::TcpStream, root: &std::path::Path) {
+    write_bind_project_config(root, &minimal_bind_doc());
+    let host = Principal::Reserved {
+        module_id: "thalamus-harness".into(),
+    };
+    let mut body = serde_json::to_value(ModuleControlRequest::RouteBind {
+        route_channel: CH,
+        epoch: 1,
+        target: RouteTarget::ToolProvider {
+            module_id: "aft".into(),
+        },
+        identity: BindIdentity::new("opencode", "personal-test"),
+        principal: Some(host.clone()),
+        consumer_capabilities: Some(vec!["asks_person/v1".into()]),
+        admission_facts: Default::default(),
+        scope: Some(
+            serde_json::from_value(json!({
+                "kind":"head", "ref":"personal-test", "scope_epoch":1,
+                "owner": host, "owner_authorized":true, "project_id":"ignored-personal-project",
+            }))
+            .unwrap(),
+        ),
+        role_versions: Some(std::collections::BTreeMap::from([(
+            "tool-provider".into(),
+            "v1".into(),
+        )])),
+        call_mode: None,
+    })
+    .unwrap();
+    body["identity"]["project_root"] = json!(root);
+    send_frame(
+        stream,
+        Frame::build(
+            FrameType::Request,
+            control_flags(),
+            0,
+            0,
+            410,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap(),
+    )
+    .await;
+    expect_route_bind_ack(stream, 410).await;
+}
+
+async fn send(
+    stream: &mut tokio::net::TcpStream,
+    corr: u64,
+    name: &str,
+    args: Value,
+    deadline: Option<Duration>,
+) {
+    let mut body = json!({"name":name, "arguments":args, "preset":"head", "call_key":format!("personal-{corr}")});
+    if let Some(deadline) = deadline {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        body["deadline_ms"] = json!((now + deadline).as_millis() as u64);
+    }
+    send_frame(
+        stream,
+        Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            CH,
+            1,
+            corr,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap(),
+    )
+    .await;
+}
+
+async fn question(stream: &mut tokio::net::TcpStream) -> (u64, Value) {
+    let frame = read_frame_timeout(stream, "personal permission question").await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Request,
+        "{:?}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    assert_eq!(frame.header.channel, CH);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["method"], "elicitation/create");
+    assert_eq!(body["params"]["mode"], "form");
+    assert_eq!(
+        body["params"]["requestedSchema"]["properties"]["decision"]["enum"],
+        json!(["allow", "deny"])
+    );
+    (frame.header.corr, body["params"]["_meta"][META].clone())
+}
+
+fn answer(action: &str, outcome: &str, decision: &str) -> Value {
+    json!({"result":{"action":action, "content":{"decision":decision},
+        "_meta":{(META):{"version":1,"outcome":outcome}}}})
+}
+
+async fn allow(stream: &mut tokio::net::TcpStream, corr: u64) {
+    send_bash_elicitation_reply(stream, CH, corr, answer("accept", "allowed", "allow")).await;
+}
+
+async fn terminal(stream: &mut tokio::net::TcpStream, corr: u64) -> Frame {
+    let frame = read_frame_timeout(stream, "personal tool terminal").await;
+    assert_eq!(
+        frame.header.corr,
+        corr,
+        "{:?}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    assert!(matches!(
+        frame.header.ty,
+        FrameType::Response | FrameType::Error
+    ));
+    frame
+}
+
+#[test]
+fn personal_trial_routes_read_outside_read_and_guarded_write() {
+    run_subc_bridge_test(
+        "personal_trial_routes_read_outside_read_and_guarded_write",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            let inside = root1.join("inside.txt");
+            let outside = root1.parent().unwrap().join("outside.txt");
+            std::fs::write(&inside, "inside before\n").unwrap();
+            std::fs::write(&outside, "outside proof\n").unwrap();
+
+            send(&mut stream, 411, "read", json!({"path":"inside.txt"}), None).await;
+            let (first, ordinary) = question(&mut stream).await;
+            assert_eq!(ordinary["patterns"], json!(["inside.txt"]));
+            assert_eq!(ordinary["in_reply_to"], 411);
+            send(&mut stream, 412, "read", json!({"path":outside}), None).await;
+            let (second, external) = question(&mut stream).await;
+            assert_ne!(first, second);
+            assert_eq!(external["permission"], "external_directory");
+            assert_eq!(external["patterns"], json!([outside]));
+            assert_eq!(
+                external["metadata"],
+                json!({"filepath":outside,"parentDir":outside.parent()})
+            );
+            allow(&mut stream, first).await;
+            assert!(tool_result_text(&terminal(&mut stream, 411).await).contains("inside before"));
+            allow(&mut stream, second).await;
+            let (third, ordinary) = question(&mut stream).await;
+            assert_eq!(ordinary["patterns"], json!([outside]));
+            allow(&mut stream, third).await;
+            assert!(tool_result_text(&terminal(&mut stream, 412).await).contains("outside proof"));
+
+            send(&mut stream, 413, "edit", json!({"path":"inside.txt","edits":[{"oldString":"inside before","newString":"edited"}]}), None).await;
+            let (ask, edit) = question(&mut stream).await;
+            let diff = edit["metadata"]["diff"].as_str().unwrap();
+            assert!(
+                diff.contains("-inside before") && diff.contains("+edited"),
+                "{diff}"
+            );
+            assert_eq!(edit["patterns"], json!(["inside.txt"]));
+            allow(&mut stream, ask).await;
+            let response = terminal(&mut stream, 413).await;
+            assert!(
+                !tool_result_is_error(&response),
+                "{}",
+                tool_result_text(&response)
+            );
+            assert_eq!(std::fs::read_to_string(&inside).unwrap(), "edited\n");
+
+            send(
+                &mut stream,
+                414,
+                "write",
+                json!({"path":"inside.txt","content":"approved text\n"}),
+                None,
+            )
+            .await;
+            let (ask, edit) = question(&mut stream).await;
+            assert!(edit["metadata"]["diff"]
+                .as_str()
+                .unwrap()
+                .contains("+approved text"));
+            std::fs::write(&inside, "changed while asking\n").unwrap();
+            allow(&mut stream, ask).await;
+            let response = terminal(&mut stream, 414).await;
+            assert!(tool_result_is_error(&response));
+            assert_eq!(
+                std::fs::read_to_string(&inside).unwrap(),
+                "changed while asking\n"
+            );
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn personal_trial_non_allow_replies_and_cancel_never_write() {
+    run_subc_bridge_test(
+        "personal_trial_non_allow_replies_and_cancel_never_write",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            let path = root1.join("untouched.txt");
+            for (index, (action, outcome, decision)) in [
+                ("decline", "denied_by_rule", "deny"),
+                ("decline", "rejected", "deny"),
+                ("cancel", "cancelled", "deny"),
+                ("cancel", "unavailable", "deny"),
+                ("accept", "unrecognized", "allow"),
+                ("accept", "allowed", "deny"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let request = 420 + index as u64;
+                send(
+                    &mut stream,
+                    request,
+                    "write",
+                    json!({"path":"untouched.txt", "content":"not approved"}),
+                    None,
+                )
+                .await;
+                let (corr, _) = question(&mut stream).await;
+                send_bash_elicitation_reply(
+                    &mut stream,
+                    CH,
+                    corr,
+                    answer(action, outcome, decision),
+                )
+                .await;
+                assert!(
+                    tool_result_is_error(&terminal(&mut stream, request).await),
+                    "{outcome}"
+                );
+                assert!(!path.exists(), "{outcome}");
+            }
+
+            send(
+                &mut stream,
+                430,
+                "write",
+                json!({"path":"untouched.txt", "content":"not approved"}),
+                None,
+            )
+            .await;
+            let (corr, _) = question(&mut stream).await;
+            send_frame(
+                &mut stream,
+                Frame::build(
+                    FrameType::Error,
+                    Flags::new(false, Priority::Interactive, false),
+                    CH,
+                    1,
+                    corr,
+                    serde_json::to_vec(&json!({"code":"unavailable","message":"unavailable"}))
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
+            .await;
+            assert!(tool_result_is_error(&terminal(&mut stream, 430).await));
+            assert!(!path.exists());
+
+            send(
+                &mut stream,
+                431,
+                "write",
+                json!({"path":"untouched.txt", "content":"not approved"}),
+                None,
+            )
+            .await;
+            let (corr, _) = question(&mut stream).await;
+            send_bg_events_cancel(&mut stream, CH, 431).await;
+            let mut saw_cancel = false;
+            let mut saw_terminal = false;
+            for _ in 0..2 {
+                let frame = read_frame_timeout(&mut stream, "cancel and tool terminal").await;
+                match frame.header.ty {
+                    FrameType::Cancel => {
+                        assert_eq!(frame.header.corr, corr);
+                        saw_cancel = true;
+                    }
+                    FrameType::Response | FrameType::Error => {
+                        assert_eq!(frame.header.corr, 431);
+                        saw_terminal = true;
+                    }
+                    _ => panic!("unexpected frame: {:?}", frame.header.ty),
+                }
+            }
+            assert!(saw_cancel && saw_terminal);
+            allow(&mut stream, corr).await;
+            assert!(!path.exists());
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, roots| {
+            assert!(!roots.root1.path().join("untouched.txt").exists());
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn personal_trial_bash_permission_wait_does_not_consume_command_or_reply_time() {
+    run_subc_bridge_test(
+        "personal_trial_bash_permission_wait_does_not_consume_command_or_reply_time",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            let path = root1.join("command-proof.txt");
+            send(
+                &mut stream,
+                440,
+                "bash",
+                json!({"command":"echo denied > command-proof.txt"}),
+                None,
+            )
+            .await;
+            let (corr, ask) = question(&mut stream).await;
+            assert_eq!(ask["permission"], "bash");
+            assert_eq!(ask["in_reply_to"], 440);
+            assert!(
+                ask["always"].as_array().unwrap().contains(&json!("echo *")),
+                "{ask}"
+            );
+            send_bash_elicitation_reply(
+                &mut stream,
+                CH,
+                corr,
+                answer("decline", "denied_by_rule", "deny"),
+            )
+            .await;
+            assert!(tool_result_is_error(&terminal(&mut stream, 440).await));
+            assert!(!path.exists());
+
+            send(
+                &mut stream,
+                441,
+                "bash",
+                json!({"command":"echo allowed > command-proof.txt", "timeout":1500}),
+                Some(Duration::from_secs(3)),
+            )
+            .await;
+            let (corr, ask) = question(&mut stream).await;
+            assert_eq!(ask["permission"], "bash");
+            tokio::time::sleep(Duration::from_millis(3300)).await;
+            assert!(!path.exists());
+            allow(&mut stream, corr).await;
+            let response = terminal(&mut stream, 441).await;
+            assert!(
+                !tool_result_is_error(&response),
+                "{}",
+                tool_result_text(&response)
+            );
+            assert_eq!(std::fs::read_to_string(path).unwrap().trim(), "allowed");
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn personal_trial_route_lost_before_yes_withdraws_question() {
+    run_subc_bridge_test(
+        "personal_trial_route_lost_before_yes_withdraws_question",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            send(
+                &mut stream,
+                450,
+                "write",
+                json!({"path":"no-write.txt","content":"not approved"}),
+                None,
+            )
+            .await;
+            let (corr, _) = question(&mut stream).await;
+            send_route_goodbye(&mut stream, CH, 451).await;
+            let frame = read_frame_timeout(&mut stream, "route withdrawal").await;
+            assert_eq!(frame.header.ty, FrameType::Cancel);
+            assert_eq!(frame.header.corr, corr);
+            allow(&mut stream, corr).await;
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, roots| {
+            assert!(!roots.root1.path().join("no-write.txt").exists());
+        },
+    );
+}

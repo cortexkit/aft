@@ -2,18 +2,8 @@
 
 use super::*;
 use crate::access_policy::AskRoute;
-use std::sync::{atomic::AtomicU64, LazyLock, Mutex};
-
-struct Pending {
-    writer: WriterSender,
-    answer: oneshot::Sender<bool>,
-}
-
-// Bash permission requests allocate correlations upward from 1. Start outside
-// that range, and use Pending.writer to reject replies from another connection.
-static NEXT: AtomicU64 = AtomicU64::new(1 << 63);
-static PENDING: LazyLock<Mutex<HashMap<ReverseCorrKey, Pending>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(any(test, feature = "test-hooks"))]
+use std::sync::{LazyLock, Mutex};
 
 #[cfg(any(test, feature = "test-hooks"))]
 static BEFORE_RERUN: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
@@ -86,35 +76,6 @@ fn unanswered(call: &consent::HeldCall, grant: &crate::access_policy::AccessGran
     )
 }
 
-struct Registration(ReverseCorrKey);
-impl Drop for Registration {
-    fn drop(&mut self) {
-        PENDING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.0);
-    }
-}
-
-pub fn reply(writer: &WriterSender, frame: &Frame) -> bool {
-    let key = ReverseCorrKey {
-        route: route_key(frame.header.channel, frame.header.epoch),
-        corr: frame.header.corr,
-    };
-    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    if !pending
-        .get(&key)
-        .is_some_and(|p| p.writer.same_channel(writer))
-    {
-        return false;
-    }
-    let pending = pending.remove(&key).unwrap();
-    let _ = pending.answer.send(
-        frame.header.ty == FrameType::Response && bash_elicitation_reply_is_allow(&frame.body),
-    );
-    true
-}
-
 fn stopped(call: &consent::HeldCall, route_hold: &consent::RouteHold) -> bool {
     route_hold.closed()
         || call.connection_cancel.is_cancelled()
@@ -161,19 +122,13 @@ where
         ) {
             break;
         }
-        let key = ReverseCorrKey {
-            route: call.route,
-            corr: NEXT.fetch_add(1, Ordering::Relaxed),
-        };
-        let (answer, mut received) = oneshot::channel();
-        PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            key,
-            Pending {
-                writer: writer.clone(),
-                answer,
-            },
+        let (registration, mut received) = bash_elicitation::reverse::register(
+            writer,
+            call.route,
+            bash_elicitation_reply_is_allow,
+            None,
         );
-        let _registration = Registration(key);
+        let key = registration.0;
         let mut body = bash_elicitation_request_body(&call.tool, &[]);
         body["params"]["message"] = json!(format!(
             "Allow {} to {:?} {} once?",
@@ -184,16 +139,8 @@ where
         body["params"]["requestedSchema"]["properties"]["decision"]["description"] =
             json!("Allow this outside-path access once, or deny it.");
         body["params"]["_meta"]["aft"] = json!({"tool": call.tool, "asks": [{"kind":"external_directory", "path":grant.path, "operation":grant.operation}]});
-        let frame = Frame::build_with_version(
-            ver,
-            FrameType::Request,
-            flags,
-            call.route.channel,
-            call.route.epoch,
-            key.corr,
-            serde_json::to_vec(&body).unwrap(),
-        )
-        .ok()?;
+        let frame =
+            bash_elicitation::build_request_frame(ver, call.route, key.corr, flags, &body).ok()?;
         if send_reliable_writer_frame(writer, metrics, frame, "outside-path elicitation")
             .await
             .is_err()

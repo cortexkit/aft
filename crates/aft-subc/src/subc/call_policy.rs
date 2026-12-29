@@ -52,7 +52,13 @@ pub fn with_tool_call_policy<T, R>(
                 ctx, identity, request_id, tool, arguments, work,
             ))
         };
-        if matches!(trust, BindTrust::Untrusted) {
+        if matches!(trust, BindTrust::Untrusted)
+            || (identity.personal_permissions()
+                && matches!(
+                    crate::access_policy::current_ask_route(),
+                    crate::access_policy::AskRoute::Deny
+                ))
+        {
             ctx.with_force_restrict(request_id, run)
         } else {
             run()

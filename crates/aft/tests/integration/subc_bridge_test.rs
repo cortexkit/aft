@@ -42,6 +42,9 @@ use crate::test_helpers::{hold_bash_until_release_command, shell_path, ReleaseOn
 mod disabled_tools;
 #[cfg(feature = "test-hooks")]
 mod management_surface;
+#[cfg(feature = "personal-trial")]
+#[path = "subc_bridge_test/personal.rs"]
+mod personal;
 mod readiness;
 mod repeat_breaker;
 mod worker_wait_limit;

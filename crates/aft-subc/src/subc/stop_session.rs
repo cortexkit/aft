@@ -907,6 +907,7 @@ pub(super) async fn end_withdrawn_bash_ask(
     shutdown: &Arc<Notify>,
     metrics: &DispatchPathMetrics,
 ) -> Result<(), SubcError> {
+    withdraw_personal_bash_question(tx, metrics, &pending).await;
     let route = pending.route;
     let withdrawn = ledger_edge.withdrawn_frame(
         pending.route,

@@ -554,6 +554,9 @@ pub fn rust_analyzer_session(
 /// to Cingulate, the consent service, never to a plugin prompt. Other routes
 /// use their plugin UI or reverse elicitation, never the consent service.
 pub fn ask_route(identity: &RouteIdentity) -> crate::access_policy::AskRoute {
+    if identity.personal_permissions() {
+        return crate::access_policy::AskRoute::Deny;
+    }
     // A rich UI read has nobody to answer a permission question.
     if super::carrier_read_only::restricted(identity) {
         return crate::access_policy::AskRoute::Deny;

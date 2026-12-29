@@ -165,6 +165,9 @@ pub(super) async fn teardown_installed_route(
 ) -> Result<(), SubcError> {
     if let Some(identity) = routes.get(&channel) {
         identity.mark_custody_route_closed();
+        if let Some(closed) = identity.personal_route_closed() {
+            closed.cancel();
+        }
     }
     queued_call::close_admissions(channel, tx, metrics, ledger, run_scopes).await?;
     // A replacement project route keeps replayable calls, even those still
@@ -208,7 +211,7 @@ pub(super) async fn teardown_installed_route(
     // caller withdraws, or the ask expires.
     if routes
         .get(&channel)
-        .is_none_or(|identity| identity.scope.is_none())
+        .is_none_or(|identity| identity.scope.is_none() || identity.personal_permissions())
     {
         settle_pending_bash_asks_for_route(
             tx,

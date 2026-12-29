@@ -316,6 +316,7 @@ mod frame_loop;
 mod management_dispatch;
 #[cfg(test)]
 mod management_dispatch_tests;
+mod personal_permissions;
 #[cfg(test)]
 mod pong_priority_tests;
 mod push_subscriptions;

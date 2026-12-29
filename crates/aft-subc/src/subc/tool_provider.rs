@@ -3893,6 +3893,9 @@ impl LedgerEdge {
         let Some(ask) = asks.get(&ask_key) else {
             return Err(decoded);
         };
+        if ask.personal.is_some() {
+            return Err(decoded);
+        }
         let (root, key) = {
             let calls = self.calls.lock().unwrap();
             let Some(call) = calls.get(&(route, ask.tool_corr)) else {
@@ -13853,6 +13856,7 @@ mod authorization_failure_tests {
         let identity =
             test_support::route_identity_with_trust(root, "authorization", BindTrust::Untrusted);
         PendingBashAsk {
+            personal: None,
             custody_identity: None,
             handles_progress: false,
             route: route_key(42, 3),

@@ -85,6 +85,9 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
             return Response::error(&req.id, "file_not_found", format!("{}: {}", file, e));
         }
     };
+    if let Err(response) = super::edit_approval::observe(&req.id, &path, &observation) {
+        return response;
+    }
 
     // Phase 1: Validate all edits and resolve to byte offsets
     let mut resolved: Vec<ResolvedEdit> = Vec::with_capacity(edits.len());

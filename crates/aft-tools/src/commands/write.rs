@@ -96,6 +96,10 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
     // an honest text-diff baseline.
     let original = std::str::from_utf8(&original_bytes).ok();
 
+    if let Err(response) = super::edit_approval::observe(&req.id, &path, &observation) {
+        return response;
+    }
+
     if edit::wants_preview(&req.params) {
         let mut result = serde_json::json!({
             "file": file,

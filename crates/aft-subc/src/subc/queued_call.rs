@@ -390,6 +390,13 @@ impl Deadline {
         self.at
     }
 
+    pub(super) fn after_permission_wait(self, elapsed: Duration) -> Self {
+        Self {
+            at: self.at + elapsed,
+            ..self
+        }
+    }
+
     fn expired(self) -> bool {
         Instant::now() >= self.at
     }
@@ -443,7 +450,7 @@ pub(super) fn release_route(
     calls.retain(|(call_route, corr), call| {
         if *call_route != route
             || call.answering
-            || call.detach_policy == RouteDetachPolicy::ReplyCustody
+            || matches!(call.detach_policy, RouteDetachPolicy::ReplyCustody | RouteDetachPolicy::PersonalApproved)
             || deferred.contains(corr)
         {
             return true;

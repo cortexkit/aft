@@ -329,7 +329,8 @@ impl PlainToolRun {
                                 }
                             }
                             if let Some(db) = ctx.db().filter(|_| {
-                                result.response.data["code"] != "path_outside_confined_root"
+                                !identity_for_run.personal_permissions()
+                                    && result.response.data["code"] != "path_outside_confined_root"
                             }) {
                                 let mut observations = io_budget.permissions();
                                 if result.response.data["code"] != "macos_permission_denied" {
@@ -1252,6 +1253,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         request_id
     };
     let bind_trust = identity.trust;
+    let personal = identity.personal_permissions();
     let diagnostics_on_edit = live_roots
         .get(&identity.root)
         .map(|meta| meta.diagnostics_on_edit)
@@ -1281,6 +1283,12 @@ pub(super) async fn handle_tool_call_with_capabilities(
     });
     if let Some(response) = history_refusal
         .or(disabled_refusal)
+        .or_else(|| {
+            (personal
+                && (fork_tool.is_some()
+                    || !personal_permissions::allowed_arguments(&bare_name, &arguments)))
+            .then(|| personal_permissions::unavailable(&request_id))
+        })
         .or_else(|| {
             executor
                 .actor_context(&identity.root)
@@ -1406,7 +1414,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         } else {
             None
         };
-        if matches!(bind_trust, BindTrust::Untrusted) && module_draining {
+        if (personal || matches!(bind_trust, BindTrust::Untrusted)) && module_draining {
             // A permission ask sent now would hold this call open across the
             // drain; the command has not run, so answer with the retryable
             // restart error instead.
@@ -1443,11 +1451,13 @@ pub(super) async fn handle_tool_call_with_capabilities(
             .with_detail(json!({"permission": "bash", "resource": bare_name}));
             return send_provider_error(tx, metrics, frame, error).await;
         }
-        if matches!(bind_trust, BindTrust::Untrusted) && identity.run_owner.is_none() {
-            let plan = match bash::prepare_untrusted_bash_plan(
-                &arguments,
-                identity.project_root.as_path(),
-            ) {
+        if (personal || matches!(bind_trust, BindTrust::Untrusted)) && identity.run_owner.is_none()
+        {
+            let plan = match if personal {
+                bash::prepare_bash_elicitation_plan(&arguments, &identity.project_root, true)
+            } else {
+                bash::prepare_untrusted_bash_plan(&arguments, &identity.project_root)
+            } {
                 Ok(plan) => plan,
                 Err(error) => {
                     let response = Response::error(request_id.clone(), error.code, error.message);
@@ -1478,14 +1488,57 @@ pub(super) async fn handle_tool_call_with_capabilities(
 
             let reverse_corr =
                 allocate_reverse_corr(pending_bash_asks, route_id, next_bash_ask_corr);
-            let ask_frame = build_bash_elicitation_request_frame(
-                frame.header.ver,
-                route_id,
-                reverse_corr,
-                frame.header.flags,
-                &plan.command,
-                &plan.asks,
-            )?;
+            let (ask_frame, personal_ask) = if personal {
+                let mut questions = personal_permissions::bash_questions(&plan);
+                let Some(question) = questions.pop_front().filter(|_| {
+                    executor.actor_context(&identity.root).is_some_and(|ctx| {
+                        ctx.request_outside_roots(&request_id) == crate::access_policy::OutsideRoots::Ask
+                            || !plan.asks.iter().any(|ask| ask.kind == crate::bash_permissions::PermissionKind::ExternalDirectory)
+                    })
+                }) else {
+                    let response = personal_permissions::unavailable(&request_id);
+                    let text = crate::subc_format::format_response_with_context(&bare_name, &response, &format_context);
+                    let terminal = build_tool_response_frame_with_limit(frame.header.ver, route_id, frame.header.corr,
+                        frame.header.flags, &ToolCallResult { text, response }, identity.reply_policy(), tool_response_body_limit)?;
+                    return send_reliable_writer_frame(tx, metrics, terminal, "personal shell refusal").await;
+                };
+                let remaining = questions
+                    .into_iter()
+                    .map(|question| {
+                        (
+                            allocate_reverse_corr(pending_bash_asks, route_id, next_bash_ask_corr),
+                            question,
+                        )
+                    })
+                    .collect();
+                (
+                    bash_elicitation::build_request_frame(
+                        frame.header.ver,
+                        route_id,
+                        reverse_corr,
+                        frame.header.flags,
+                        &question.body(frame.header.corr),
+                    )?,
+                    Some(PersonalBashAsk {
+                        command: plan.command.clone(),
+                        current: reverse_corr,
+                        remaining,
+                        answered: false,
+                    }),
+                )
+            } else {
+                (
+                    build_bash_elicitation_request_frame(
+                        frame.header.ver,
+                        route_id,
+                        reverse_corr,
+                        frame.header.flags,
+                        &plan.command,
+                        &plan.asks,
+                    )?,
+                    None,
+                )
+            };
 
             let meta = live_roots
                 .entry(identity.root.clone())
@@ -1515,8 +1568,12 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     .run_owner
                     .as_ref()
                     .map(|owner| owner.ledger_carrier()),
-                connection: connection_cancel.clone(),
-                route: route_cancel.wait_signal(reply_custody),
+                connection: if personal {
+                    PersistentCancelSignal::new()
+                } else {
+                    connection_cancel.clone()
+                },
+                route: route_cancel.wait_signal(reply_custody || personal),
                 drain: module_drain.clone(),
             };
             pending_bash_asks.insert(
@@ -1525,6 +1582,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     corr: reverse_corr,
                 },
                 PendingBashAsk {
+                    personal: personal_ask,
                     custody_identity: reply_custody.then(|| identity.clone()),
                     handles_progress: call.handles_progress,
                     route: route_id,
@@ -1547,7 +1605,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     worker_preset,
                     reply_budget,
                     asked_at: Instant::now(),
-                    expires_at: reply_budget.cap(Instant::now() + bash_elicitation_timeout()),
+                    expires_at: if personal {
+                        Instant::now() + personal_permissions::QUESTION_LIMIT
+                    } else {
+                        reply_budget.cap(Instant::now() + bash_elicitation_timeout())
+                    },
                 },
             );
             metrics.step_order.shell_phase(
@@ -2239,6 +2301,32 @@ pub(super) async fn handle_tool_call_with_capabilities(
         approved_io_window: None,
         reply_deadline: reply_budget.deadline,
     };
+    if personal
+        && matches!(
+            personal_permissions::tool(&plain_run.bare_name),
+            Some(personal_permissions::Tool::Read | personal_permissions::Tool::Edit)
+        )
+    {
+        personal_permissions::file::dispatch(
+            personal_permissions::file::Call {
+                route: route_id,
+                corr: frame.header.corr,
+                request: request_meta,
+                identity,
+                executor: Arc::clone(executor),
+                active: Arc::clone(active_tool_calls),
+                writer: tx.clone(),
+                metrics: Arc::clone(metrics),
+                connection: connection_cancel.clone(),
+                drain: module_drain.clone(),
+                reply_limit: tool_response_body_limit,
+            },
+            plain_run,
+            lane,
+            phase_trace,
+        );
+        return Ok(());
+    }
     let ask_route =
         access_grants::ask_route_for_call(&identity, &plain_run.bare_name, &plain_run.arguments);
     let job = plain_run.job(

@@ -5164,7 +5164,7 @@ pub async fn handle_bash_deferred_completion(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn bash_denied_untrusted_completion(
+pub(super) fn bash_permission_denied_completion(
     route: RouteChannel,
     corr: u64,
     flags: Flags,
@@ -5172,8 +5172,9 @@ pub(super) fn bash_denied_untrusted_completion(
     root: ProjectRootId,
     request_id: String,
     format_context: crate::subc_format::FormatContext,
+    response: Option<Response>,
 ) -> BashDeferredCompletion {
-    let response = bash_denied_untrusted_response(request_id.clone());
+    let response = response.unwrap_or_else(|| bash_denied_untrusted_response(request_id.clone()));
     BashDeferredCompletion {
         route,
         corr,
@@ -11592,6 +11593,7 @@ mod grant_path_tests {
         let mut pending = HashMap::from([(
             ReverseCorrKey { route, corr: 2 },
             PendingBashAsk {
+                personal: None,
                 custody_identity: None,
                 handles_progress: false,
                 route,

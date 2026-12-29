@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(super) mod reverse;
+
 /// Host elicitation asks fail closed if the MCP facade does not answer promptly.
 const BASH_ELICITATION_TIMEOUT: Duration = Duration::from_secs(60);
 pub const BASH_ELICITATION_CREATE_METHOD: &str = "elicitation/create";
@@ -13,6 +15,7 @@ pub struct ReverseCorrKey {
 }
 
 pub struct PendingBashAsk {
+    pub(super) personal: Option<PersonalBashAsk>,
     pub(super) custody_identity: Option<RouteIdentity>,
     pub(super) handles_progress: bool,
     pub(super) route: RouteChannel,
@@ -42,6 +45,13 @@ pub struct PendingBashAsk {
     pub(super) reply_budget: crate::blocking_wait::ReplyBudget,
     pub(super) asked_at: Instant,
     pub(super) expires_at: Instant,
+}
+
+pub(super) struct PersonalBashAsk {
+    pub(super) command: String,
+    pub(super) current: u64,
+    pub(super) remaining: VecDeque<(u64, personal_permissions::Question)>,
+    pub(super) answered: bool,
 }
 
 pub(super) fn bash_elicitation_timeout() -> Duration {
@@ -171,7 +181,22 @@ pub(super) fn build_bash_elicitation_request_frame(
     command: &str,
     asks: &[crate::bash_permissions::PermissionAsk],
 ) -> Result<Frame, SubcError> {
-    let body = bash_elicitation_request_body(command, asks);
+    build_request_frame(
+        ver,
+        route,
+        corr,
+        flags,
+        &bash_elicitation_request_body(command, asks),
+    )
+}
+
+pub(super) fn build_request_frame(
+    ver: u8,
+    route: RouteChannel,
+    corr: u64,
+    flags: Flags,
+    body: &Value,
+) -> Result<Frame, SubcError> {
     Frame::build_with_version(
         ver,
         FrameType::Request,
@@ -179,9 +204,29 @@ pub(super) fn build_bash_elicitation_request_frame(
         route.channel,
         route.epoch,
         corr,
-        serde_json::to_vec(&body).map_err(SubcError::Json)?,
+        serde_json::to_vec(body).map_err(SubcError::Json)?,
     )
     .map_err(SubcError::FrameBuild)
+}
+
+pub(super) async fn send_question_cancel(
+    tx: &WriterSender,
+    metrics: &DispatchPathMetrics,
+    ver: u8,
+    flags: Flags,
+    key: ReverseCorrKey,
+) -> Result<(), SubcError> {
+    let frame = Frame::build_with_version(
+        ver,
+        FrameType::Cancel,
+        flags,
+        key.route.channel,
+        key.route.epoch,
+        key.corr,
+        Vec::new(),
+    )
+    .map_err(SubcError::FrameBuild)?;
+    send_reliable_writer_frame(tx, metrics, frame, "withdraw permission question").await
 }
 
 pub(super) fn bash_elicitation_reply_is_allow(body: &[u8]) -> bool {
@@ -221,7 +266,11 @@ async fn settle_pending_bash_ask_denied(
     shutdown: &Arc<Notify>,
     metrics: &DispatchPathMetrics,
 ) -> Result<(), SubcError> {
-    let completion = bash::bash_denied_untrusted_completion(
+    withdraw_personal_bash_question(tx, metrics, &pending).await;
+    let response = pending.personal.as_ref().map(|personal| {
+        personal_permissions::declined(&pending.request_id, "run", &personal.command)
+    });
+    let completion = bash::bash_permission_denied_completion(
         pending.route,
         pending.tool_corr,
         pending.tool_flags,
@@ -229,6 +278,7 @@ async fn settle_pending_bash_ask_denied(
         pending.root,
         pending.request_id,
         pending.format_context,
+        response,
     );
     bash::handle_bash_deferred_completion(
         tx,
@@ -240,6 +290,24 @@ async fn settle_pending_bash_ask_denied(
         metrics,
     )
     .await
+}
+
+pub(super) async fn withdraw_personal_bash_question(
+    tx: &WriterSender,
+    metrics: &DispatchPathMetrics,
+    pending: &PendingBashAsk,
+) {
+    if let Some(personal) = pending
+        .personal
+        .as_ref()
+        .filter(|personal| !personal.answered)
+    {
+        let key = ReverseCorrKey {
+            route: pending.route,
+            corr: personal.current,
+        };
+        let _ = send_question_cancel(tx, metrics, pending.tool_ver, pending.tool_flags, key).await;
+    }
 }
 
 fn take_pending_bash_asks_for_route(
@@ -330,6 +398,19 @@ pub(super) async fn settle_pending_bash_asks_for_module_drain(
         .map(|(_, pending)| pending)
         .collect::<Vec<_>>();
     for pending in pending {
+        if pending.personal.is_some() {
+            settle_pending_bash_ask_denied(
+                tx,
+                pending,
+                routes,
+                live_roots,
+                route_bash_cancels,
+                shutdown,
+                metrics,
+            )
+            .await?;
+            continue;
+        }
         let completion = bash::bash_module_draining_completion(
             pending.route,
             pending.tool_corr,
@@ -410,7 +491,7 @@ pub(super) async fn handle_bash_elicitation_reply(
         route: route_key(frame.header.channel, frame.header.epoch),
         corr: frame.header.corr,
     };
-    let Some(pending) = pending_bash_asks.remove(&key) else {
+    let Some(mut pending) = pending_bash_asks.remove(&key) else {
         return Ok(());
     };
 
@@ -440,16 +521,62 @@ pub(super) async fn handle_bash_elicitation_reply(
         .await;
     }
 
-    if frame.header.ty == FrameType::Response && bash_elicitation_reply_is_allow(&frame.body) {
+    let mut allowed = frame.header.ty == FrameType::Response;
+    if let Some(personal) = &mut pending.personal {
+        allowed &= Instant::now() < pending.expires_at
+            && personal_permissions::reply_is_allow(&frame.body);
+        personal.answered = Instant::now() < pending.expires_at;
+        if allowed {
+            let now = Instant::now();
+            pending.reply_budget = pending
+                .reply_budget
+                .after_permission_wait(now - pending.asked_at);
+            if let Some((corr, question)) = personal.remaining.pop_front() {
+                personal.current = corr;
+                personal.answered = false;
+                pending.asked_at = now;
+                pending.expires_at = now + personal_permissions::QUESTION_LIMIT;
+                let ask = build_request_frame(
+                    pending.tool_ver,
+                    pending.route,
+                    corr,
+                    pending.tool_flags,
+                    &question.body(pending.tool_corr),
+                )?;
+                pending_bash_asks.insert(
+                    ReverseCorrKey {
+                        route: key.route,
+                        corr,
+                    },
+                    pending,
+                );
+                return send_reliable_writer_frame(
+                    tx,
+                    metrics,
+                    ask,
+                    "personal shell permission question",
+                )
+                .await;
+            }
+        }
+    } else {
+        allowed &= bash_elicitation_reply_is_allow(&frame.body);
+    }
+    if allowed {
         if let Some(identity) = routes.get(&key.route).or(pending.custody_identity.as_ref()) {
+            let personal = pending.personal.is_some();
             let _secret_identity = secret_consent::SecretIdentityGuard::install(identity.clone());
             let _grant_scope =
                 crate::access_policy::scope_guard(Some(access_grants::call_scope(identity)));
             let _grants = crate::access_policy::scope_grants_guard(
                 access_grants::scope_grants_denial(identity),
             );
-            let _ask_route =
-                crate::access_policy::ask_route_guard(Some(access_grants::ask_route(identity)));
+            let ask_route = if personal {
+                crate::access_policy::AskRoute::Elicitation { once: Vec::new() }
+            } else {
+                access_grants::ask_route(identity)
+            };
+            let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
             bash::submit_deferred_bash(
                 pending.handles_progress,
                 executor,
@@ -468,7 +595,11 @@ pub(super) async fn handle_bash_elicitation_reply(
                 pending.arguments,
                 pending.format_context,
                 pending.cancel,
-                BindTrust::Untrusted,
+                if personal {
+                    identity.trust
+                } else {
+                    BindTrust::Untrusted
+                },
                 pending.spawn_principal,
                 pending.edit_slot_survives,
                 pending.call_key,

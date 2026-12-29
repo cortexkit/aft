@@ -135,7 +135,7 @@ pub fn lock_files(paths: &[&Path]) -> Vec<FileLock> {
 
 /// Strong stat evidence on Unix; identity, time and bytes on other platforms.
 /// The bytes fallback also covers symlinks and filesystems without identities.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 #[doc(hidden)]
 pub struct Version {
     exists: bool,
@@ -248,10 +248,15 @@ impl Version {
         if same {
             Ok(())
         } else {
-            Err(AftError::FileChangedSinceRead {
-                path: path.display().to_string(),
-            })
+            Err(changed_since_read(path))
         }
+    }
+}
+
+#[doc(hidden)]
+pub fn changed_since_read(path: &Path) -> AftError {
+    AftError::FileChangedSinceRead {
+        path: path.display().to_string(),
     }
 }
 

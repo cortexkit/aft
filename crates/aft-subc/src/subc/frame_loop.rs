@@ -895,7 +895,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         }
                     }
                     FrameType::Response | FrameType::Error if frame.header.channel != 0 => {
-                        if standalone::reply(&writer_tx, &frame) {
+                        if bash_elicitation::reverse::reply(&writer_tx, &frame) {
                             continue;
                         }
                         let decoded = DecodedFrame {frame, phase_trace, parsed_body, confinement, launch_restore, codemode_policies};
@@ -1412,6 +1412,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                             corr,
                             "Cancel frame",
                         );
+                        bash_elicitation::reverse::cancel_call(&writer_tx, channel, corr);
                         if cancelled_native.is_some() { step_order.handoff(channel, corr); }
                         let cancelled_call = cancelled_native.or_else(|| step_order.cancel(channel, corr)).or_else(|| database_waits.cancel(channel, corr)).or_else(|| run_scopes.cancel(channel, corr));
                         let cancelled_deferred = pending_responses.cancel_request(channel, corr);

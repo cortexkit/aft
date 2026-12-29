@@ -12,6 +12,9 @@ pub enum RouteDetachPolicy {
     RetainForReplay,
     CancelOnDetach,
     ReplyCustody,
+    /// The host approved this file call; a vanished route cannot take back
+    /// the decision, and the keyed result must still settle.
+    PersonalApproved,
 }
 
 /// The version and flags of a route request, which the module echoes on the
@@ -44,11 +47,12 @@ pub struct ActiveToolCall {
 
 pub type ActiveToolCalls = Arc<StdMutex<HashMap<(RouteChannel, u64), ActiveToolCall>>>;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PersistentCancelSignal {
     pub(super) inner: Arc<PersistentCancelInner>,
 }
 
+#[derive(Debug)]
 pub(super) struct PersistentCancelInner {
     pub(super) cancelled: AtomicBool,
     pub(super) notify: Notify,
@@ -279,7 +283,7 @@ pub(super) fn apply_route_work_disposition(
 
         for (key, call) in route_calls {
             let remove = match (call.detach_policy, disposition) {
-                (RouteDetachPolicy::ReplyCustody, _) => {
+                (RouteDetachPolicy::ReplyCustody | RouteDetachPolicy::PersonalApproved, _) => {
                     retained += 1;
                     false
                 }
@@ -356,7 +360,15 @@ pub fn cancel_all_active_tool_calls(
         let mut calls = active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        calls.drain().map(|(_, call)| call).collect::<Vec<_>>()
+        let mut cancelled = Vec::new();
+        calls.retain(|_, call| {
+            if call.detach_policy == RouteDetachPolicy::PersonalApproved {
+                return true;
+            }
+            cancelled.push(call.clone());
+            false
+        });
+        cancelled
     };
     for call in &cancelled {
         let outcome = executor.cancel_job(&call.root_id, &call.cancellation);
