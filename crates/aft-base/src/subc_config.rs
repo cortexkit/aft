@@ -97,9 +97,16 @@ pub fn module_user_config_path(canonical: &Path, fallback: impl FnOnce() -> Path
     let module = canonical.with_file_name(MODULE_USER_CONFIG_NAME);
     match std::fs::metadata(&module) {
         Ok(metadata) if metadata.is_file() => return module,
-        Ok(_) => crate::slog_warn!("config user {}: not a regular file", module.display()),
+        Ok(_) => tracing::warn!(
+            path = %module.display(),
+            "the module's own settings file is not a regular file, so the shared one is used"
+        ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && missing(&module) => {}
-        Err(error) => crate::slog_warn!("config user {}: {error}", module.display()),
+        Err(error) => tracing::warn!(
+            path = %module.display(),
+            error = %error,
+            "the module's own settings file could not be read, so the shared one is used"
+        ),
     }
     fallback()
 }
