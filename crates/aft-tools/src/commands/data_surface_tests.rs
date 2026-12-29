@@ -49,6 +49,9 @@ mod tests {
         let space = aft_base::disk_full::free_bytes_for_test(storage.path(), Some(100));
         let full = aft_base::disk_full::fail_write_for_test(storage.path(), "scratch");
         bind_for_test(&ctx);
+        // Any session opening a project makes the search ask again whether
+        // this one may be searched by meaning.
+        crate::semantic_admission::note_opened("disk-full-status-test", &root);
         let data = ctx.data_checkout().unwrap();
         configure_meaning_without_fill(&data, &ctx.config().semantic);
         let checkout = data.checkout();
