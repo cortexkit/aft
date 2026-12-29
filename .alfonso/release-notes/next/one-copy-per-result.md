@@ -1,1 +1,0 @@
-- OpenCode 2: a subagent gets the result of a finished background command once. Before, a long stretch without a tool call could add the same result hundreds of times, until the chat was too large to go on (#2354, reported by @iceteaSA).
