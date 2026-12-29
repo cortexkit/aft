@@ -1363,7 +1363,15 @@ mod preset_writer_tests {
         let storage = tempfile::tempdir().unwrap();
         let ctx = context(root.path(), storage.path(), true);
         let route = identity(root.path(), "reserved:broca");
-        catalog(json!({}), &route, &ctx).unwrap();
+        // A fetch that names no preset gets the one of its scope's kind.
+        let mut head = identity(root.path(), "reserved:broca");
+        Arc::get_mut(&mut head.0)
+            .unwrap()
+            .scope
+            .as_mut()
+            .unwrap()
+            .kind = subc_protocol::scope::ScopeKind::Head;
+        catalog(json!({}), &head, &ctx).unwrap();
         catalog(json!({"preset":"head"}), &route, &ctx).unwrap();
         for preset in ["worker", "reader"] {
             let mut unauthorized = identity(root.path(), "reserved:broca");
@@ -1383,6 +1391,8 @@ mod preset_writer_tests {
         assert_eq!(rows(&ctx), 0);
         catalog(json!({"preset":"reader"}), &route, &ctx).unwrap();
         assert_eq!(rows(&ctx), 1);
+        catalog(json!({}), &route, &ctx).unwrap();
+        assert_eq!(rows(&ctx), 2);
     }
 
     #[test]
