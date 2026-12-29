@@ -251,7 +251,7 @@ impl RouteIdentity {
         drop(self.1);
         drop(self.2);
         drop(self.4);
-        Self(self.0, None, None, self.3, None, self.5)
+        Self(self.0, None, None, self.3, None, self.5, self.6)
     }
 }
 
