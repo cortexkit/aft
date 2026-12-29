@@ -136,6 +136,7 @@ pub(super) fn append_ending_notices(
         metadata.missed_login.as_ref(),
         metadata.saved_key_write_refused,
         metadata.macos_exec_refusal,
+        metadata.windows_msys_refusal,
         trailer.as_deref(),
     );
     secret_custody::append_lines(output_preview, &metadata.approval_lines, envelope);

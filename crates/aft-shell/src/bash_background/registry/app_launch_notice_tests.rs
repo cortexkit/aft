@@ -128,6 +128,118 @@ fn saved_key_write_notice_is_saved_and_shown_once_for_a_refused_write() {
     }
 }
 
+const MSYS_CRASH: &str = concat!(
+    r"sh.exe: *** fatal error - NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0S5-1888ae32e00d56aa): 0xC0000022",
+    "\r\n",
+);
+
+#[test]
+fn windows_msys_refusal_requires_a_failed_command_in_the_windows_sandbox() {
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let task = lifecycle_running_fixture(&registry, &dir);
+    std::fs::write(&task.paths.stderr, MSYS_CRASH).unwrap();
+    let mut metadata = task.lock_state().unwrap().metadata.clone();
+    let buffer = BgBuffer::registered(&task.paths, BgMode::Pipes);
+    let found = |metadata: &PersistedTask, code, windows| {
+        Found::search_on_host(metadata, code, &buffer, &Enforced::default(), windows)
+            .windows_msys_refusal
+            .is_some()
+    };
+
+    metadata.sandbox_native = true;
+    metadata.app_launch_denied = true;
+    assert!(found(&metadata, Some(1), true));
+    assert_eq!(
+        Found::search(&metadata, Some(1), &buffer, &Enforced::default())
+            .windows_msys_refusal
+            .is_some(),
+        cfg!(windows)
+    );
+    assert!(!found(&metadata, Some(1), false));
+    assert!(!found(&metadata, Some(0), true));
+    assert!(!found(&metadata, None, true));
+    metadata.app_launch_denied = false;
+    assert!(!found(&metadata, Some(1), true));
+    metadata.app_launch_denied = true;
+    metadata.sandbox_native = false;
+    assert!(!found(&metadata, Some(1), true));
+    metadata.sandbox_native = true;
+    std::fs::write(&task.paths.sandbox_unavailable, "sandbox_unavailable").unwrap();
+    assert!(!found(&metadata, Some(1), true));
+}
+
+#[test]
+fn windows_msys_refusal_is_saved_and_shown_once_without_changing_the_capture() {
+    use crate::bash_background::closed_login::{ClosedLogins, TEST_HOME};
+
+    const LINE: &str = "Git hooks and Git Bash can't start in the sandbox with this Git for Windows. They work from version 2.98.0 on.";
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join(".git-credentials"), "").unwrap();
+    TEST_HOME.with(|slot| slot.replace(Some(home.path().to_path_buf())));
+    let diagnostic = format!("{MSYS_CRASH}fatal: unable to get password from user\r\n");
+    for (stdout, can_ask) in [(true, false), (false, true)] {
+        let registry = BgTaskRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let task = lifecycle_running_fixture(&registry, &dir);
+        let path = if stdout {
+            &task.paths.stdout
+        } else {
+            &task.paths.stderr
+        };
+        std::fs::write(path, &diagnostic).unwrap();
+        {
+            let mut state = task.lock_state().unwrap();
+            state.metadata.sandbox_native = true;
+            state.metadata.app_launch_denied = true;
+            state.metadata.closed_logins = Some(ClosedLogins {
+                can_ask,
+                ..ClosedLogins::default()
+            });
+            let mut metadata =
+                terminal_metadata_from_marker(state.metadata.clone(), ExitMarker::Code(1), None);
+            let found = |windows| {
+                Found::search_on_host(
+                    &metadata,
+                    metadata.exit_code,
+                    &state.buffer,
+                    &Enforced::default(),
+                    windows,
+                )
+            };
+            assert!(found(false).login.is_some());
+            found(true).save(&mut metadata);
+            write_task(&task.paths.json, &metadata).unwrap();
+            state.metadata = metadata;
+        }
+
+        let expected = if can_ask {
+            format!("{LINE} Ask to run this command outside the sandbox.")
+        } else {
+            LINE.to_owned()
+        };
+        let completion = registry.completion_snapshot_for_task(&task).unwrap();
+        let notices: Vec<_> = completion
+            .output_preview
+            .lines()
+            .filter(|line| line.starts_with(LINE))
+            .collect();
+        assert_eq!(notices, [expected.as_str()]);
+        assert!(!completion.output_preview.contains("saved logins closed"));
+        let saved = read_task(&task.paths.json).unwrap();
+        assert!(saved.windows_msys_refusal.is_some());
+        assert_eq!(
+            task.snapshot(0).windows_msys_refusal,
+            saved.windows_msys_refusal
+        );
+        assert_eq!(
+            terminal_metadata_snapshot(saved.clone()).windows_msys_refusal,
+            saved.windows_msys_refusal
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), diagnostic);
+    }
+}
+
 #[test]
 fn macos_exec_refusal_reports_only_a_failed_native_sandbox_diagnostic() {
     const PS: &str = "/bin/bash: line 1: /bin/ps: Operation not permitted\n";
