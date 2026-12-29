@@ -1,0 +1,1 @@
+- Local commands from CortexKit-managed chats now identify themselves so a nested OpenCode or Pi session won't accidentally load the person's CortexKit plugin.

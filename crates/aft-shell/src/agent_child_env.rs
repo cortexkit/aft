@@ -20,6 +20,8 @@ pub(crate) mod cargo_git_fetch;
 pub(crate) mod gradle_home;
 pub(crate) use gradle_home::launcher_environment;
 mod launch_names;
+#[doc(hidden)]
+pub mod managed_chat;
 #[cfg(test)]
 pub(crate) use launch_names::bounded_bash_names;
 #[cfg(unix)]
@@ -974,6 +976,7 @@ pub fn ensure_git_hooks(storage_root: &Path) -> Result<(), String> {
 /// the gh-shim invocation path (which legitimately reads the shims marker)
 /// dispatches before this runs.
 pub fn scrub_inherited_process_markers() {
+    std::env::remove_var(managed_chat::ENV);
     #[cfg(unix)]
     worker_shell::scrub_inherited_path();
     if let Some(stale) = crate::environment::non_empty_os_var(GH_SHIMS_DIR_ENV).map(PathBuf::from) {
@@ -1074,6 +1077,9 @@ pub fn apply_to_command(command: &mut Command, environment: &HashMap<String, Str
         command.env_remove(key);
     }
     command.envs(environment);
+    if !environment.contains_key(managed_chat::ENV) {
+        command.env_remove(managed_chat::ENV);
+    }
     command.env_remove(crate::shell_env_provider::REMOVALS_ENV);
     for name in crate::shell_env_provider::removals(environment) {
         command.env_remove(name);
@@ -1099,7 +1105,14 @@ pub fn apply_to_command(command: &mut Command, environment: &HashMap<String, Str
 /// Remove subc credentials from portable-pty's complete environment snapshot.
 /// CommandBuilder materializes the process environment when it is constructed,
 /// so filtering the builder covers Unix exec and Windows CreateProcess alike.
-pub(crate) fn scrub_pty_command(command: &mut portable_pty::CommandBuilder) {
+pub(crate) fn scrub_pty_command(
+    command: &mut portable_pty::CommandBuilder,
+    environment: Option<&HashMap<String, String>>,
+) {
+    command.env_remove(managed_chat::ENV);
+    if let Some(value) = environment.and_then(|env| env.get(managed_chat::ENV)) {
+        command.env(managed_chat::ENV, value);
+    }
     command.env_remove(crate::privacy_spawn::CONTROL_ENV);
     command.env_remove(crate::give_way::CONTROL_ENV);
     for key in crate::gh_shim_worker_broker::CHILD_KEYS {
@@ -3074,7 +3087,7 @@ mod tests {
             "every PTY spawn must use the scrubbed command factory"
         );
         assert!(
-            sandbox.contains("agent_child_env::scrub_pty_command(&mut command)"),
+            sandbox.contains("agent_child_env::scrub_pty_command(&mut command, Some(env))"),
             "the PTY command factory no longer scrubs child credentials"
         );
     }

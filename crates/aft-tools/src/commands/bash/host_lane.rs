@@ -80,6 +80,7 @@ pub(super) fn prepare_environment(
     let list_environment = agent_names_are_inert(input, &overrides);
     let managed_path =
         HostPathEntries::inject(ctx.config().as_ref(), storage, worker, &mut overrides)?;
+    crate::agent_child_env::managed_chat::apply_local(&mut overrides);
     let backend = (!managed_path.is_empty())
         .then(managed_path_backend)
         .flatten();

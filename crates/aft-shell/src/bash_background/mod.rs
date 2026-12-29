@@ -1437,6 +1437,9 @@ pub fn spawn_with_secrets(
             env,
             gh_shim_ticket.value(),
         )?;
+        if remote.is_none() {
+            crate::agent_child_env::managed_chat::apply_local(env);
+        }
         #[cfg(unix)]
         if let Some(shims) = worker_shims.as_ref() {
             shims.prepend_path(env)?;
@@ -1628,6 +1631,9 @@ pub fn spawn_with_secrets(
                 &workdir,
                 &mut environment,
             );
+            if remote.as_ref().is_some_and(|launch| !launch.explicit_runon) {
+                crate::agent_child_env::managed_chat::apply_local_snapshot(&mut environment);
+            }
             enter_bash_startup_step(BashStartupStep::ControlFiles);
             match crate::sandbox_spawn::prepare_task_payload(
                 &task,
