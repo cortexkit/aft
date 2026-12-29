@@ -166,7 +166,9 @@ impl PlainToolRun {
                 _ => None,
             };
             let io_budget = if let Some(window) = approved_io_window {
-                let budget = crate::bounded_io::Budget::after(window).capped(reply_deadline);
+                let budget = crate::bounded_io::Budget::after(window)
+                    .capped(reply_deadline)
+                    .without_waits_until(reply_deadline);
                 #[cfg(feature = "test-hooks")]
                 let budget = budget.with_access_budget(io_budget.access_budget_for_test());
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -1738,7 +1740,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
             bind_trust,
             request_id: request_id.clone(),
             ledger_key: ledger_key.clone(),
-            io_budget: tool_call_io_budget(plain_run_io_budget(frame.header.corr)),
+            // Waiting for an index that is being built isn't reading.
+            io_budget: tool_call_io_budget(plain_run_io_budget(frame.header.corr))
+                .without_waits_until(reply_budget.deadline),
             approved_io_window: None,
             reply_deadline: reply_budget.deadline,
         });
@@ -1748,7 +1752,10 @@ pub(super) async fn handle_tool_call_with_capabilities(
         let io_budget = consent_run
             .as_ref()
             .map(|run| run.io_budget.clone())
-            .unwrap_or_else(|| tool_call_io_budget(Duration::from_secs(25)));
+            .unwrap_or_else(|| {
+                tool_call_io_budget(Duration::from_secs(25))
+                    .without_waits_until(reply_budget.deadline)
+            });
         phase_trace.mark_executor_submitted();
         // The vault scopes are read once per submitted call, outside the job,
         // from the same identity the job runs with. A launch inside the job
@@ -2250,7 +2257,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
         bind_trust,
         request_id: request_id.clone(),
         ledger_key,
-        io_budget: tool_call_io_budget(plain_run_io_budget(frame.header.corr)),
+        io_budget: tool_call_io_budget(plain_run_io_budget(frame.header.corr))
+            .without_waits_until(reply_budget.deadline),
         approved_io_window: None,
         reply_deadline: reply_budget.deadline,
     };
