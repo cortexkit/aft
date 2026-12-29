@@ -375,6 +375,8 @@ mod tests {
                     WatcherDispatchEvent::CookieObserved(path) if path == cookie => {
                         return observed
                     }
+                    // macOS can report one file more than once.
+                    WatcherDispatchEvent::CookieObserved(_) => {}
                     event => panic!("unexpected dispatch: {event:?}"),
                 }
             }

@@ -2013,7 +2013,8 @@ mod tests {
             events
                 .iter()
                 .flat_map(|event| &event.paths)
-                .filter(|path| path.starts_with(&target))
+                // The folder itself was made just before the streams started.
+                .filter(|path| path.starts_with(&target) && **path != target)
                 .count()
         };
         let kept_count = |events: &[Event]| {
