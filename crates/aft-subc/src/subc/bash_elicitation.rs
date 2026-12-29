@@ -287,7 +287,10 @@ async fn settle_pending_bash_ask_denied(
         }
         personal_permissions::declined(&pending.request_id, "run", &personal.command)
     });
-    let mut completion = bash::bash_permission_denied_completion(
+    let repeat = pending
+        .repeat
+        .filter(|_| routes.contains_key(&pending.route) || pending.custody_identity.is_some());
+    let completion = bash::bash_permission_terminal_completion(
         pending.route,
         pending.tool_corr,
         pending.tool_flags,
@@ -296,14 +299,8 @@ async fn settle_pending_bash_ask_denied(
         pending.request_id,
         pending.format_context,
         response,
+        repeat.and_then(|(ctx, repeat)| ctx.upgrade().map(|ctx| (ctx, repeat))),
     );
-    if routes.contains_key(&pending.route) || pending.custody_identity.is_some() {
-        if let Some(((ctx, repeat), result)) = pending.repeat.zip(completion.result.as_mut()) {
-            if let Some(ctx) = ctx.upgrade() {
-                repeat.observe_shell_refusal(&ctx, &mut result.response, &mut result.text);
-            }
-        }
-    }
     bash::handle_bash_deferred_completion(
         tx,
         completion,
@@ -524,7 +521,12 @@ pub(super) async fn handle_bash_elicitation_reply(
     // Only results returned through LedgerEdge::ready can set authorization_failed;
     // consumer-sent elicitation errors still take the ordinary denial path.
     if authorization_failed {
-        let completion = bash::bash_authorization_failed_completion(
+        let response = Response::error(
+            &pending.request_id,
+            "database_unavailable",
+            tool_provider::AUTHORIZATION_FAILURE_MESSAGE,
+        );
+        let completion = bash::bash_permission_terminal_completion(
             pending.route,
             pending.tool_corr,
             pending.tool_flags,
@@ -532,6 +534,8 @@ pub(super) async fn handle_bash_elicitation_reply(
             pending.root,
             pending.request_id,
             pending.format_context,
+            Some(response),
+            None,
         );
         return bash::handle_bash_deferred_completion(
             tx,
