@@ -330,6 +330,7 @@ pub(super) fn build_relaxed_profile(
     for path in [
         crate::pinned_executable::shims_dir(&storage),
         crate::agent_child_env::managed_git_hooks_dir(&storage),
+        crate::agent_child_env::configured_git_hooks_dir(&storage),
     ] {
         if profile_candidate_exists(&path) {
             stores.read_allow.push(path.clone());

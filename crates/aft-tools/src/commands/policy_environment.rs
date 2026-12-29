@@ -17,6 +17,7 @@ fn managed_read_paths(config: &Config, storage: &Path) -> Vec<PathBuf> {
     }
     if config.git.co_author != "off" {
         managed_paths.push(crate::agent_child_env::managed_git_hooks_dir(storage));
+        managed_paths.push(crate::agent_child_env::configured_git_hooks_dir(storage));
         if config.git.co_author == "auto" {
             if let Ok(binary) = crate::agent_child_env::shim_binary(config) {
                 managed_paths.push(binary);
@@ -47,15 +48,16 @@ mod tests {
         std::fs::write(config.gh_shim.binary_path.as_ref().unwrap(), "binary").unwrap();
         let shim_dir = crate::pinned_executable::shims_dir(&storage);
         let hooks_dir = crate::agent_child_env::managed_git_hooks_dir(&storage);
+        let configured_hooks_dir = crate::agent_child_env::configured_git_hooks_dir(&storage);
         std::fs::create_dir_all(&shim_dir).unwrap();
         std::fs::create_dir_all(&hooks_dir).unwrap();
+        std::fs::create_dir_all(&configured_hooks_dir).unwrap();
 
         register();
         assert!(crate::access_policy::environment::registered());
         let current = AccessPolicy::from_config(&config, &storage, vec![project.clone()], &home);
         let mut original = current.clone();
-        // Build the expected path list independently of the registered callback
-        // and its startup wiring.
+        // Build the expected path list independently of the registered callback.
         let legacy_paths = vec![
             crate::pinned_executable::shims_dir(&storage),
             crate::agent_child_env::shim_binary(&config).unwrap(),
@@ -66,6 +68,7 @@ mod tests {
         original.private_stores.read_allow.extend(
             legacy_paths
                 .into_iter()
+                .chain([configured_hooks_dir.clone()])
                 .filter(|path| path.exists())
                 .map(|path| crate::policy_path::policy_path(&path)),
         );
@@ -79,6 +82,7 @@ mod tests {
         for path in [
             shim_dir,
             hooks_dir,
+            configured_hooks_dir,
             config.gh_shim.binary_path.unwrap(),
             environment.clone(),
         ] {

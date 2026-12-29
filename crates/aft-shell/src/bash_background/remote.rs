@@ -2400,6 +2400,8 @@ impl BgTaskRegistry {
         #[cfg(unix)]
         let shell_environment =
             crate::agent_child_env::cargo_git_fetch::without_added_value(shell_environment, &env);
+        let mut shell_environment = shell_environment;
+        crate::agent_child_env::remove_local_git_settings(&mut shell_environment, &storage_dir);
         let mut stripped = Vec::new();
         let environment = shell_environment
             .into_iter()
