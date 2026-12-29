@@ -12,6 +12,7 @@ mod search_path;
 mod shim_policy;
 mod shim_script;
 mod shims;
+mod sudo_check;
 mod supervisor;
 mod target;
 mod wire;
@@ -80,6 +81,10 @@ impl EligibleDoor {
         self.level != SandboxMode::Off || program == "sudo"
     }
 
+    pub(crate) fn is_open(&self) -> bool {
+        self.level == SandboxMode::Off
+    }
+
     /// `start_environment` is the environment AFT prepared for this command,
     /// not an environment snapshot supplied by the requesting process.
     pub fn bind(self, start_environment: Environment, decision: Decision) -> io::Result<Listener> {
@@ -137,6 +142,7 @@ pub struct Start {
 #[derive(Clone)]
 pub struct LaunchTarget {
     pub executable: PathBuf,
+    pub(crate) level: SandboxMode,
     pub(crate) result_storage: Arc<PathBuf>,
     pub task_id: Arc<str>,
     pub session_id: Arc<str>,
@@ -189,7 +195,8 @@ async fn receive(
         }
     };
 
-    if !eligibility.serves(request.program()) {
+    let open_sudo = eligibility.level == SandboxMode::Off && request.program() == "sudo";
+    if !eligibility.serves(request.program()) || request.open_sudo().is_some() != open_sudo {
         return send_reply(
             &mut connection,
             &Reply::Refused {
@@ -210,11 +217,14 @@ async fn receive(
             .await;
         };
         let arguments: Vec<_> = request.arguments().map(OsStr::to_string_lossy).collect();
-        if !should_ask(request.program(), &arguments, &launch.policies) {
+        if request.program() != "sudo"
+            && !should_ask(request.program(), &arguments, &launch.policies)
+        {
             return send_reply(&mut connection, &Reply::RunInside).await;
         }
         Some(LaunchTarget {
             executable: executable.clone(),
+            level: eligibility.level,
             result_storage: launch.result_storage.clone(),
             task_id: launch.task_id.clone(),
             session_id: launch.session_id.clone(),

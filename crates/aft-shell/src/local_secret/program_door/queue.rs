@@ -1,5 +1,9 @@
 //! One queue per command, shared by ordinary door cards and the sudo consent card.
 
+#[path = "sudo_start.rs"]
+mod sudo_start;
+pub use sudo_start::SudoOptions;
+
 use super::decision::{
     BashCardFields, CallKey, Card, CardAnswer, Classification, ClassificationResult, DecisionStep,
     Execution, NegativeAnswer, Resolution,
@@ -161,17 +165,37 @@ pub struct Inputs {
 /// Bind ordinary starts to the queue recorded for their command's launch. The returned
 /// decision does not enable discovery or install any shims by itself.
 pub fn decision(registry: &BgTaskRegistry, inputs: Inputs, ask: Ask) -> Decision {
+    decision_with_sudo(
+        registry,
+        inputs,
+        ask,
+        SudoOptions::for_call(false, None, None),
+    )
+}
+
+pub fn decision_with_sudo(
+    registry: &BgTaskRegistry,
+    inputs: Inputs,
+    ask: Ask,
+    sudo: SudoOptions,
+) -> Decision {
     let registry = Arc::downgrade(&registry.inner);
     let inputs = Arc::new(inputs);
+    let sudo = Arc::new(sudo);
     Arc::new(move |start, mut connection| {
         let registry = registry.upgrade().map(|inner| BgTaskRegistry { inner });
         let inputs = inputs.clone();
         let ask = ask.clone();
+        let sudo = sudo.clone();
         Box::pin(async move {
             let Some(registry) = registry else {
                 return protocol(&mut connection).await;
             };
-            adjudicate(registry, inputs, ask, start, connection).await
+            if start.request.program() == "sudo" {
+                sudo_start::adjudicate(registry, inputs, ask, sudo, start, connection).await
+            } else {
+                adjudicate(registry, inputs, ask, start, connection).await
+            }
         })
     })
 }

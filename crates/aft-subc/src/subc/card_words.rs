@@ -166,6 +166,11 @@ wordings! {
     SUDO_TITLE: "local_secret_sudo_title", "title", "Title asking for a one-use sudo password on a computer.", ["Type the password to run a command as the administrator on ", "?"], [name("computer")];
     SUDO_PROMPT: "local_secret_sudo_prompt", "sentence", "Warning shown when asking for a sudo password.", ["Runs as the administrator and outside the sandbox, with full access to the whole computer. The password is used for this command only, and the Fonso never sees it."], [];
     SUDO_PASSWORD: "local_secret_sudo_password", "label", "Label of the password input for a sudo user on a computer.", ["Password for ", " on ", ""], [name("user"), name("computer")];
+    SUDO_CONSENT_TITLE: "sudo_consent_title", "title", "Title asking to run one command as administrator on a computer.", ["Run a command as the administrator on ", "?"], [name("computer")];
+    SUDO_CONSENT_ACCESS: "sudo_consent_full_access", "sentence", "Warning about the access given to an administrator command.", ["The command gets full access to the whole computer."], [];
+    SUDO_CONSENT_FINGERPRINT: "sudo_consent_fingerprint", "sentence", "Warning about administrator access and the Mac's authentication window.", ["The command gets full access to the whole computer. After your yes, your Mac asks for your fingerprint or password there."], [];
+    SUDO_CONSENT_RUN: "sudo_consent_run_once", "label", "Choice to run one administrator command.", ["Run once"], [];
+    SUDO_CONSENT_DENY: "sudo_consent_dont_run", "label", "Choice not to run an administrator command.", ["Don't run"], [];
     SSH_TITLE: "local_secret_ssh_title", "title", "Title asking to allow an ssh login.", ["Allow logging in with SSH?"], [];
     SSH_PROMPT: "local_secret_ssh_prompt", "sentence", "Question asking to use an ssh key to log in as the named user at the named host.", ["Log in to ", "@", " with your SSH key?"], [name("user"), name("host")];
     SSH_ALLOWS: "local_secret_ssh_allows", "label", "Label for the fact explaining the access an ssh login gives.", ["What a yes allows"], [];

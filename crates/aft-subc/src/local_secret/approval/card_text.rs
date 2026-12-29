@@ -38,31 +38,42 @@ pub(super) fn encode_card(
     if command.len() > 2048 {
         return Err(Refusal::SecretCommandTooLong);
     }
+    let door = match card {
+        Card::Sudo(request) => request.door_display.as_ref(),
+        _ => None,
+    };
     let mut facts = vec![
-        fact(words::COMMAND.fixed(), CardText::as_written(&command)),
+        fact(
+            words::COMMAND.fixed(),
+            CardText::as_written(door.map_or(command.as_str(), |display| &display.command)),
+        ),
         fact(
             words::FOLDER.fixed(),
             CardText::as_written(&context.workdir),
         ),
     ];
-    if matches!(card, Card::Sudo(_) | Card::Git(_)) && !context.purpose.is_empty() {
-        facts.push(fact(
-            words::PURPOSE.fixed(),
-            CardText::as_written(&context.purpose),
-        ));
+    let purpose = door.map_or(Some(context.purpose.as_str()), |display| {
+        display.description.as_deref()
+    });
+    if let Some(purpose) = purpose
+        .filter(|purpose| !purpose.is_empty() && matches!(card, Card::Sudo(_) | Card::Git(_)))
+    {
+        facts.push(fact(words::PURPOSE.fixed(), CardText::as_written(purpose)));
     }
     let (title, prompt, target_kind, target_label, material_damage) = match card {
         Card::Sudo(request) => {
-            facts.push(fact(
-                words::EXPECTS.fixed(),
-                CardText::as_written(&request.expects),
-            ));
             let undoable = match request.undoable {
                 Undoable::Yes => words::UNDOABLE_YES,
                 Undoable::No => words::UNDOABLE_NO,
                 Undoable::Unknown => words::UNDOABLE_UNKNOWN,
             };
-            facts.push(fact(words::UNDOABLE.fixed(), undoable.fixed()));
+            if door.is_none() {
+                facts.push(fact(
+                    words::EXPECTS.fixed(),
+                    CardText::as_written(&request.expects),
+                ));
+                facts.push(fact(words::UNDOABLE.fixed(), undoable.fixed()));
+            }
             (
                 words::SUDO_TITLE.names(&[&request.computer]),
                 words::SUDO_PROMPT.fixed(),

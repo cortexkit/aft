@@ -124,6 +124,7 @@ fn card(cwd: PathBuf) -> Card {
         broad: &[],
         pin_changed: false,
         always: None,
+        sudo_fingerprint: None,
     }
 }
 
@@ -221,7 +222,7 @@ async fn program_door_card_outlives_an_outage_but_not_an_unreadable_answer() {
     let answers = Answers::default();
     let cards = DoorCards {
         transport: &answers,
-        scope: scope().selector(),
+        scope: scope(),
         project_root: "/work".into(),
         session: "door-lifetime".into(),
     };

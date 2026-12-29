@@ -63,6 +63,8 @@ pub struct Request {
     arguments: Vec<Bytes>,
     working_directory: Bytes,
     environment: Vec<Change>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_sudo: Option<super::sudo_check::Password>,
 }
 
 impl Request {
@@ -119,7 +121,16 @@ impl Request {
             arguments: arguments.into_iter().map(Bytes).collect(),
             working_directory: Bytes(working_directory),
             environment,
+            open_sudo: None,
         }
+    }
+
+    pub(super) fn set_open_sudo(&mut self, password: super::sudo_check::Password) {
+        self.open_sudo = Some(password);
+    }
+
+    pub(super) fn open_sudo(&self) -> Option<super::sudo_check::Password> {
+        self.open_sudo
     }
 
     pub fn program(&self) -> &str {
@@ -227,6 +238,7 @@ pub(super) fn inert_name(name: &str) -> bool {
 pub enum Reply {
     Received,
     RunInside,
+    RunOpenSudo,
     Declined {
         line: String,
     },
@@ -262,6 +274,7 @@ pub enum End {
     Exit { code: i32 },
     Signal { signal: i32 },
     SudoInputNotPassed { line: String },
+    SudoRefused { line: String },
 }
 
 pub(super) enum ReadError {

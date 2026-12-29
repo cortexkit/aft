@@ -171,7 +171,7 @@ impl Classification<'_> {
     }
 }
 
-fn closed_argument(request: &Request, places: &[PathBuf]) -> Option<Stop> {
+pub(super) fn closed_argument(request: &Request, places: &[PathBuf]) -> Option<Stop> {
     let targets = crate::bash_permissions::scan::literal_argv_targets(
         request.arguments().filter_map(OsStr::to_str),
         request.working_directory(),
@@ -221,6 +221,8 @@ pub struct Card {
     pub broad: &'static [Broad],
     pub pin_changed: bool,
     pub always: Option<AlwaysPrograms>,
+    /// Only sudo consent uses this flag; the sandbox-escape card never does.
+    pub sudo_fingerprint: Option<bool>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -230,6 +232,7 @@ pub enum NegativeAnswer {
 }
 
 pub enum CardAnswer {
+    SudoConsent,
     RunOnce {
         elicitation_id: String,
         report: Option<OnceReport>,
@@ -369,6 +372,7 @@ impl Candidate {
         });
         let description = one_line(bash.description.unwrap_or_default(), 160);
         let card = Card {
+            sudo_fingerprint: None,
             command: prepared.shown_call().into(),
             cwd,
             shell: bash.shell.into(),
@@ -519,7 +523,7 @@ impl Execution<'_> {
     }
 }
 
-fn one_line(text: &str, limit: usize) -> String {
+pub(super) fn one_line(text: &str, limit: usize) -> String {
     text.chars()
         .map(|ch| {
             if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {

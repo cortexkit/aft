@@ -23,7 +23,7 @@ pub fn with_supervisor_for_test<T>(path: std::path::PathBuf, run: impl FnOnce() 
 }
 use crate::local_secret::helper::Connection;
 use crate::local_secret::program_door::results::{
-    read_results, StartAudit, StartOutcome, StartResult,
+    read_results, ResultSlot, StartAudit, StartOutcome, StartResult, Visibility,
 };
 use crate::local_secret::program_door::{OmittedNames, PreparedStart, Receipt, SUPERVISOR_ARG};
 use crate::local_secret::refusal::SudoRefusal;
@@ -479,6 +479,118 @@ impl BgTaskRegistry {
                 crate::slog_warn!("program door: could not checkpoint start result: {error}");
             }
         }
+    }
+
+    pub(crate) fn start_door_sudo(
+        &self,
+        task: &Arc<BgTask>,
+        connection: &Connection,
+        storage: &Path,
+        shown: &str,
+        visibility: Visibility,
+        launch: impl FnOnce() -> io::Result<crate::posix_spawn::Child>,
+    ) -> io::Result<(crate::posix_spawn::Child, Box<dyn FnOnce(bool) + Send>)> {
+        let owner = result_owner().ok_or(io::ErrorKind::NotFound)?;
+        let control = control(&task.paths)?;
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+        let number = format!("{:016x}", u64::from_ne_bytes(random));
+        let name = std::ffi::OsString::from(format!("{PREFIX}{number}"));
+        let slot = ResultSlot::new(storage, &task.paths.task_id, &number, visibility)?;
+        let shown = shown.to_owned();
+        let mut db = super::DeferredDbWrites::new(self, task);
+        let mut state = task.lock_state().map_err(|_| io::ErrorKind::Other)?;
+        if !matches!(
+            state.metadata.status,
+            BgTaskStatus::Starting | BgTaskStatus::Running
+        ) || state.kill_in_flight
+            || read_exit_marker(&task.paths)?.is_some()
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let child = connection.while_door_live(|| {
+            state.metadata.program_door_result_owner = Some(owner.clone());
+            let starts = state
+                .metadata
+                .program_door_results
+                .get_or_insert_with(Vec::new);
+            starts.push(StartResult {
+                task_id: task.paths.task_id.clone(),
+                start_id: number.clone(),
+                shown_call: shown.clone(),
+                visibility,
+                outcome: StartOutcome::OutcomeUnknown,
+            });
+            if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
+                if let Some(starts) = &mut state.metadata.program_door_results {
+                    starts.pop();
+                }
+                return Err(error);
+            }
+            let mut child = match launch() {
+                Ok(child) => child,
+                Err(error) => {
+                    let _ = slot.write(&shown, StartOutcome::ApprovedNotExecuted);
+                    return Err(error);
+                }
+            };
+            let record = (|| {
+                let pid = child.id();
+                let process = ProcessIdentity::of(pid).ok_or(io::ErrorKind::NotFound)?;
+                let pgid = i32::try_from(pid).map_err(io::Error::other)?;
+                let record = Record {
+                    process,
+                    pgid,
+                    receipt: None,
+                    // AFT owns the password monitor and must observe the exact
+                    // setuid child, not a systemd scope launcher in its place.
+                    #[cfg(target_os = "linux")]
+                    unit: None,
+                };
+                if !verified_record(&task.paths, &number, &record) {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                control
+                    .open_new_file(&name)?
+                    .write_all(&serde_json::to_vec(&record)?)?;
+                remember(&task.paths, number.clone(), record);
+                Ok(())
+            })();
+            if let Err(error) = record {
+                let _ = control.remove_file(&name);
+                if child.try_wait().ok().flatten().is_some() {
+                    // A very short command may finish before it can be tracked.
+                    return Ok(child);
+                } else {
+                    // The unreaped direct child still owns this process ID.
+                    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                    std::thread::spawn(move || {
+                        let pid = child.id();
+                        let _ = child.wait();
+                        crate::local_secret::sudo::finish_capture(pid);
+                    });
+                }
+                let _ = slot.write(&shown, StartOutcome::Executed);
+                return Err(error);
+            }
+            Ok(child)
+        })?;
+        drop(state);
+        drop(db);
+        let registry = self.clone();
+        let task = task.clone();
+        Ok((
+            child,
+            Box::new(move |reaped| {
+                let outcome = StartOutcome::Executed;
+                let _ = slot.write(&shown, outcome);
+                registry.save_door_result(&task, &number, outcome);
+                if reaped {
+                    forget(control.path(), &number);
+                    let _ = control.remove_file(&name);
+                }
+            }),
+        ))
     }
 
     pub(super) fn terminate_door_starts(&self, paths: &TaskPaths, reason: &str) -> DoorStop {

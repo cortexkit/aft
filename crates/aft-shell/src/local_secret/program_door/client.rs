@@ -26,6 +26,7 @@ pub struct ClientLaunch {
     pub command_names: BTreeSet<OsString>,
     pub inside: bool,
     pub no_login: bool,
+    pub open: bool,
 }
 
 /// Run as the shim process, not in the agent daemon. On an inside answer this
@@ -54,15 +55,17 @@ pub(super) fn run<'a>(
 ) -> Option<i32> {
     let rule = asked_programs::lookup(&launch.program);
     let words: Vec<_> = arguments.iter().map(|arg| arg.to_string_lossy()).collect();
-    if !rule.map_or_else(
-        || !asked_programs::harmless_call(&words, false),
-        |rule| {
-            suppressed.map_or_else(
-                || rule.asks_for_call(&words),
-                |word| super::shim_policy::asks(rule, &words, word),
-            )
-        },
-    ) {
+    if launch.program != "sudo"
+        && !rule.map_or_else(
+            || !asked_programs::harmless_call(&words, false),
+            |rule| {
+                suppressed.map_or_else(
+                    || rule.asks_for_call(&words),
+                    |word| super::shim_policy::asks(rule, &words, word),
+                )
+            },
+        )
+    {
         return inside(launch, &arguments);
     }
     // The shim's exec shell supplies these names, not the command that called it.
@@ -104,7 +107,7 @@ pub(super) fn run<'a>(
             return Some(REFUSED);
         }
     };
-    let request = Request::from_comparison(
+    let mut request = Request::from_comparison(
         launch.program.clone(),
         arguments.clone(),
         cwd.into_os_string(),
@@ -114,6 +117,12 @@ pub(super) fn run<'a>(
     );
     if let Err(error) = shown_call(&request, []) {
         return Some(refuse(&request, error.reason(&request)));
+    }
+    if launch.open && launch.program == "sudo" {
+        let password = open_sudo_path(launch).map_or(super::sudo_check::Password::Needed, |path| {
+            super::sudo_check::probe(path, &arguments, request.working_directory(), None)
+        });
+        request.set_open_sudo(password);
     }
     let Ok(stream) = UnixStream::connect(&launch.endpoint) else {
         return fallback();
@@ -145,7 +154,23 @@ pub(super) fn run<'a>(
         }
         Outcome::Inside => {
             drop(signals);
-            inside(launch, &arguments)
+            if launch.program == "sudo" {
+                Some(REFUSED)
+            } else {
+                inside(launch, &arguments)
+            }
+        }
+        Outcome::OpenSudo => {
+            drop(signals);
+            if let Some(path) = open_sudo_path(launch) {
+                // This reply is never an outside start. Sudo still enforces the
+                // account's policy and cannot ask for a password with -n.
+                let _ = Command::new(path)
+                    .args(["-k", "-n"])
+                    .args(&arguments)
+                    .exec();
+            }
+            Some(REFUSED)
         }
         Outcome::Exit(code) => Some(code),
         Outcome::Signal(signal) => {
@@ -153,6 +178,19 @@ pub(super) fn run<'a>(
             Some(exit_by_signal(signal))
         }
     }
+}
+
+fn open_sudo_path(launch: &ClientLaunch) -> Option<&std::path::Path> {
+    if launch.program != "sudo" || !launch.open {
+        return None;
+    }
+    let system = std::path::Path::new(crate::local_secret::sudo_shape::SUDO_PATH);
+    #[cfg(feature = "test-support")]
+    if launch.executable != system && launch.executable.is_absolute() {
+        // Tests can provide a stand-in without editing system sudoers.
+        return Some(&launch.executable);
+    }
+    crate::local_secret::sudo::trusted_binary().then_some(system)
 }
 
 #[cfg(test)]
@@ -208,6 +246,7 @@ pub(super) fn exec_inside(launch: &ClientLaunch, arguments: &[OsString]) -> i32 
 enum Outcome {
     Unavailable,
     Inside,
+    OpenSudo,
     Exit(i32),
     Signal(i32),
 }
@@ -220,6 +259,7 @@ fn follow_replies(stream: &UnixStream, request: &Request) -> Outcome {
     }
     match read_reply(stream) {
         Ok(Reply::RunInside) => Outcome::Inside,
+        Ok(Reply::RunOpenSudo) => Outcome::OpenSudo,
         Ok(Reply::Refused { reason }) => Outcome::Exit(refuse(request, reason)),
         Ok(Reply::Declined { line }) => {
             notice(&line);
@@ -240,7 +280,7 @@ fn follow_replies(stream: &UnixStream, request: &Request) -> Outcome {
                     result: End::Signal { signal },
                 }) => Outcome::Signal(signal),
                 Ok(Reply::Ended {
-                    result: End::SudoInputNotPassed { line },
+                    result: End::SudoInputNotPassed { line } | End::SudoRefused { line },
                 }) => {
                     notice(&line);
                     Outcome::Exit(REFUSED)
@@ -378,6 +418,7 @@ mod tests {
             command_names: BTreeSet::new(),
             inside: false,
             no_login: false,
+            open: false,
         }
     }
 

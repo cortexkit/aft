@@ -65,6 +65,7 @@ impl Fixture {
             &format!("{module}::supervisor_test_entry"),
         ]);
         let staged = PreparedStart {
+            visibility: Visibility::OutsideSandbox,
             call,
             descriptors,
             omitted: vec![],

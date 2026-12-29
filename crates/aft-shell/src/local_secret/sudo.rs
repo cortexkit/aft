@@ -628,6 +628,14 @@ mod execution {
         pub mask_scope: subc_protocol::scope::ScopeStamp,
     }
 
+    pub(crate) struct StartIo<'a> {
+        pub workdir: &'a Path,
+        pub directory: Option<File>,
+        pub stdout: File,
+        pub stderr: File,
+        pub give_way: bool,
+    }
+
     thread_local! { static HANDOFF: RefCell<Option<Handoff>> = const { RefCell::new(None) }; }
     thread_local! { static SPAWN_REFUSAL: RefCell<Option<Refusal<'static>>> = const { RefCell::new(None) }; }
 
@@ -704,22 +712,34 @@ mod execution {
             return Ok(None);
         };
         let log = handoff.approved.card_log();
-        start(handoff, command, workdir, stdout, stderr_output, give_way)
-            .map(Some)
-            .map_err(|refusal| log.refuse(refusal))
+        if crate::local_secret::statement::quote_argv(&handoff.argv)? != command {
+            discard(handoff);
+            return Err(log.refuse(nothing(NothingGiven::SudoNotStarted)));
+        }
+        start(
+            handoff,
+            StartIo {
+                workdir,
+                directory: None,
+                stdout,
+                stderr: stderr_output,
+                give_way,
+            },
+        )
+        .map(Some)
     }
 
-    fn start(
-        mut handoff: Handoff,
-        command: &str,
-        workdir: &Path,
-        stdout: File,
-        stderr_output: File,
-        give_way: bool,
-    ) -> Result<crate::posix_spawn::Child> {
-        if crate::local_secret::statement::quote_argv(&handoff.argv)? != command
-            || handoff.argv.first().map(String::as_str)
-                != Some(crate::local_secret::sudo_shape::SUDO_PATH)
+    pub(crate) fn start(handoff: Handoff, io: StartIo<'_>) -> Result<crate::posix_spawn::Child> {
+        let log = handoff.approved.card_log();
+        // If a start fails, dropping the approval may still withdraw its card.
+        let _runtime = runtime().enter();
+        start_inner(handoff, io).map_err(|refusal| log.refuse(refusal))
+    }
+
+    fn start_inner(mut handoff: Handoff, io: StartIo<'_>) -> Result<crate::posix_spawn::Child> {
+        use std::os::fd::AsRawFd;
+        if handoff.argv.first().map(String::as_str)
+            != Some(crate::local_secret::sudo_shape::SUDO_PATH)
         {
             return Err(nothing(NothingGiven::SudoNotStarted));
         }
@@ -743,17 +763,24 @@ mod execution {
             };
         let mut cmd = Command::new(executable);
         cmd.args(&handoff.argv[1..])
-            .current_dir(workdir)
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("LC_ALL", "C")
             .env("SUDO_PROMPT", &marker)
             .stdin(Stdio::piped())
-            .stdout(stdout)
+            .stdout(io.stdout)
             .stderr(Stdio::piped());
+        if io.directory.is_none() {
+            cmd.current_dir(io.workdir);
+        }
         use std::os::unix::process::CommandExt;
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
+                if let Some(directory) = &io.directory {
+                    if libc::fchdir(directory.as_raw_fd()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -762,7 +789,7 @@ mod execution {
         }
         // Lowered before sudo starts: once it runs as root, AFT may no longer
         // change its priority.
-        crate::privacy_spawn::install_for_command(&mut cmd, false, give_way, true)
+        crate::privacy_spawn::install_for_command(&mut cmd, false, io.give_way, true)
             .map_err(|_| nothing(NothingGiven::SudoNotStarted))?;
         let mut child = run_async(handoff.approved.spawn_sudo(|| {
             // Includes std's creation of stdin/stderr pipes, not merely fork.
@@ -835,7 +862,7 @@ mod execution {
                 marker,
                 input,
                 error,
-                stderr_output,
+                io.stderr,
                 latch,
                 &capture,
                 &*observer,
@@ -1069,6 +1096,8 @@ pub use execution::{discard, run_async, wait_for_person, with_handoff, Handoff, 
 pub(crate) use execution::{
     finish_capture, name_task, pending, poll_capture_drain, record_spawn_refusal, spawn,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use execution::{start as start_at_door, StartIo};
 
 /// Reports a stand-in program as sudo holding root, so tests can deliver an
 /// invented password without running sudo.
