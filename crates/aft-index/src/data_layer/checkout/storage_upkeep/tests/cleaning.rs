@@ -246,7 +246,7 @@ fn cleaning_keeps_the_live_engine_overlay_and_dead_code_memos() {
 fn cleaning_stands_down_if_a_publication_wins_or_a_builder_holds_scratch() {
     let fixture = Fixture::new();
     let family = fixture.store.family();
-    let plan = |snapshot| match clean::survey(
+    let plan = |snapshot: &Snapshot| match clean::survey(
         snapshot,
         fixture.store.upkeep.limits,
         SystemTime::now(),
