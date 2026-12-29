@@ -131,9 +131,7 @@ pub struct RawFileAccess {
 /// absent and therefore rejected by `deny_unknown_fields`.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
-#[schemars(
-    description = "Configuration schema for the @cortexkit/aft-opencode and @cortexkit/aft-pi plugins. Place as aft.jsonc in ~/.config/opencode/, <project>/.opencode/, ~/.pi/agent/, or <project>/.pi/."
-)]
+#[schemars(description = "The settings of Agent Foundational Toolkit.")]
 pub struct RawAftConfig {
     #[schemars(
         description = "Choose lean to use less memory with slower builds, or balanced; by default, AFT picks from this machine's RAM."

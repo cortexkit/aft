@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AFT configuration",
-  "description": "Configuration schema for the @cortexkit/aft-opencode and @cortexkit/aft-pi plugins. Place as aft.jsonc in ~/.config/opencode/, <project>/.opencode/, ~/.pi/agent/, or <project>/.pi/.",
+  "description": "The settings of Agent Foundational Toolkit.",
   "type": "object",
   "properties": {
     "memory": {
@@ -471,7 +471,7 @@
               ]
             },
             "head": {
-              "description": "Choose how strictly AFT limits a main agent's shell commands. Without the CortexKit service, the default is `off`.",
+              "description": "Choose how strictly AFT limits a main agent's shell commands.",
               "type": "string",
               "enum": [
                 "off",
@@ -1517,7 +1517,7 @@
                     ]
                   },
                   "head": {
-                    "description": "Choose how strictly AFT limits a main agent's shell commands. Without the CortexKit service, the default is `off`.",
+                    "description": "Choose how strictly AFT limits a main agent's shell commands.",
                     "type": "string",
                     "enum": [
                       "off",
