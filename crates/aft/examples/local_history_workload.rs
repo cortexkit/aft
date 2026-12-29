@@ -53,7 +53,10 @@ fn main() -> ExitCode {
 fn entry() -> Result<bool> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args.is_empty() {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        // Cargo sets this for `cargo run`.
+        let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+            .ok_or_else(|| io::Error::other("run this with `cargo run --example`"))?;
+        let parent = Path::new(&manifest).join("../../target");
         fs::create_dir_all(&parent)?;
         let parent = fs::canonicalize(parent)?;
         ensure(
