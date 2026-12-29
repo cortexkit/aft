@@ -356,7 +356,7 @@ fn gh_shim_broker_t6_environment_strip_pty_and_exec_reinsertion() {
     for (key, value) in &environment {
         pty.env(key, value);
     }
-    crate::agent_child_env::scrub_pty_command(&mut pty);
+    crate::agent_child_env::scrub_pty_command(&mut pty, None);
     for key in CHILD_KEYS {
         assert!(
             !pty.iter_full_env_as_str().any(|(k, _)| k == key),
