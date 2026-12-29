@@ -57,7 +57,7 @@ impl DoorLaunch {
             self.eligible
                 .bind_with_launch(initial.clone(), self.decision, Some(inventory))?;
         let endpoint = listener.endpoint().canonicalize()?;
-        shims::install(
+        let files = shims::install(
             &task.paths.io_dir,
             &fallback,
             &endpoint,
@@ -66,6 +66,13 @@ impl DoorLaunch {
             &cwd,
             &initial,
             &command_names,
+        )?;
+        plan.grant_program_door_image(
+            &task
+                .paths
+                .io_dir
+                .join(aft_base::pinned_executable::TASK_IMAGE_DIR),
+            &files,
         )?;
         plan.enable_program_door(&listener)
             .map_err(|()| io::Error::other("program door profile setup failed"))?;

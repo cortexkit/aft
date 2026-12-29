@@ -101,11 +101,12 @@ pub(super) fn install(
     cwd: &Path,
     environment: &Environment,
     command_names: &BTreeSet<OsString>,
-) -> io::Result<()> {
+) -> io::Result<Vec<PathBuf>> {
     let image = task_executable(task_io);
     let root = image.parent().expect("task image has a parent");
     let shims = root.join(SHIMS);
     let clients = root.join(CLIENTS);
+    let mut files = vec![image.clone()];
     aft_base::private_storage::create_dir_all(&shims)?;
     if !image.is_file() {
         // A test or an unpinned process has no process-level image. Give this
@@ -124,7 +125,8 @@ pub(super) fn install(
                     symlink(gh_dir.join(fs::read_link(gh)?), retained)?
                 }
                 Ok(meta) if meta.is_file() => {
-                    fs::copy(gh, retained)?;
+                    fs::copy(gh, &retained)?;
+                    files.push(retained);
                 }
                 Ok(_) => return Err(io::Error::other("unexpected gh shim file type")),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -164,8 +166,9 @@ pub(super) fn install(
                 .write(true)
                 .create_new(true)
                 .mode(0o700)
-                .open(shim)?
+                .open(&shim)?
                 .write_all(&shim_script::script(entry, suppressed, real, &client))?;
+            files.push(shim);
         } else {
             symlink("../aft", shim)?;
         }
@@ -195,14 +198,17 @@ pub(super) fn install(
             .map(|name| name.as_bytes().to_vec())
             .collect(),
     };
+    let metadata = root.join(MANIFEST);
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(root.join(MANIFEST))?;
+        .open(&metadata)?;
     let mut writer = io::BufWriter::new(file);
     serde_json::to_writer(&mut writer, &manifest)?;
-    writer.flush()
+    writer.flush()?;
+    files.push(metadata);
+    Ok(files)
 }
 
 pub(super) fn prepend_to_path(
