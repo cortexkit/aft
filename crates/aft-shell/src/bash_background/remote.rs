@@ -2201,8 +2201,11 @@ impl BgTaskRegistry {
         let mut plan = plan;
         #[cfg(unix)]
         if plan.prepared_task().is_none() {
-            let environment =
+            let mut environment =
                 crate::sandbox_spawn::approved_payload_environment(&env, &std::env::temp_dir());
+            if !launch.explicit_runon {
+                crate::agent_child_env::managed_chat::apply_local_snapshot(&mut environment);
+            }
             let prepared = crate::sandbox_spawn::prepare_task_payload(
                 &layout,
                 command.as_bytes(),
@@ -2370,9 +2373,11 @@ impl BgTaskRegistry {
                 configured == name || (cfg!(windows) && configured.eq_ignore_ascii_case(name))
             })
         };
-        let shell_environment: crate::sandbox_spawn::ChildEnvironment =
-            if !plan.is_native_launcher() && plan.host_shell_path().is_none() {
-                std::env::vars_os()
+        let shell_environment: crate::sandbox_spawn::ChildEnvironment = if !plan
+            .is_native_launcher()
+            && plan.host_shell_path().is_none()
+        {
+            std::env::vars_os()
                     .filter(|(key, _)| {
                         !key.to_str()
                             .is_some_and(|name| is_configured(name))
@@ -2381,9 +2386,17 @@ impl BgTaskRegistry {
                     // Kept in `env` for a local fallback; it is no variable of the command.
                     .filter(|(key, _)| key != crate::give_way::CONTROL_ENV)
                     .collect()
-            } else {
-                crate::sandbox_spawn::proxy_variables::environment_for_build_server(&plan, &env)
-            };
+        } else {
+            let mut environment =
+                crate::sandbox_spawn::proxy_variables::environment_for_build_server(&plan, &env);
+            if !launch.explicit_runon {
+                crate::agent_child_env::managed_chat::restore_remote_override(
+                    &mut environment,
+                    &env,
+                );
+            }
+            environment
+        };
         #[cfg(unix)]
         let shell_environment =
             crate::agent_child_env::cargo_git_fetch::without_added_value(shell_environment, &env);
@@ -2472,7 +2485,12 @@ impl BgTaskRegistry {
             linux_scope,
             linux_scope_max_runtime_secs,
             memory_limit_mib,
-            env,
+            env: {
+                if !explicit_runon {
+                    crate::agent_child_env::managed_chat::apply_local(&mut env);
+                }
+                env
+            },
             capture_pipeline,
         };
         timings.enter("worker_dispatch");
@@ -4968,6 +4986,9 @@ pub(crate) mod seams;
 #[path = "remote/source_cancel.rs"]
 mod source_cancel;
 
+#[cfg(all(test, unix))]
+#[path = "remote/managed_chat_tests.rs"]
+mod managed_chat_tests;
 #[cfg(test)]
 #[path = "remote/reattach_tests.rs"]
 mod reattach_tests;

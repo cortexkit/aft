@@ -1,6 +1,19 @@
 //! Channel-zero control handling and route bind admission, completion, and expiry.
 
 use super::*;
+use subc_protocol::scope::{ScopeKind, ScopeStamp};
+
+/// Classify the daemon's verified stamp, not the consumer harness name.
+/// When the protocol adds `personal: true`, it means "not managed".
+pub(super) fn is_managed_chat_scope(scope: Option<&ScopeStamp>) -> bool {
+    scope.is_some_and(|stamp| match stamp.kind {
+        ScopeKind::Head | ScopeKind::Worker => true,
+        ScopeKind::Ephemeral => {
+            stamp.attributes.run_id.is_some() || stamp.attributes.flow_id.is_some()
+        }
+        _ => false,
+    })
+}
 
 pub(super) const DISPATCH_PATH_BIND_WARN_AFTER: Duration = Duration::from_secs(6);
 /// How long the subc daemon's bind relay waits for this module's RouteBind
