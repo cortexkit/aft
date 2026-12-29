@@ -34,6 +34,8 @@ use self::held_wait::{
 };
 use self::wait_limit::{unread_wait_limit_message, BlockingCapHandoff};
 #[cfg(all(test, unix))]
+mod managed_chat_tests;
+#[cfg(all(test, unix))]
 mod step_order_tests;
 
 #[derive(Clone)]
@@ -2216,6 +2218,7 @@ fn submit_admitted_bash(
     let spawn_timing_for_test = timing_for_test.clone();
     let run_scope = cancel.run_scope.clone();
     let scope_stamp = cancel.scope.clone();
+    let managed_chat = super::route_bind::is_managed_chat_scope(scope_stamp.as_ref());
     let speech_seed = cancel.speech_seed.clone();
     let secret_identity = super::secret_consent::current_identity();
     let log_issuer = secret_identity
@@ -2892,6 +2895,7 @@ fn submit_admitted_bash(
                                                                     };
                                                                     let run_dispatch = || crate::bash_permissions::with_no_shell_permission_responder(no_shell_permission_responder, run_dispatch);
                                                                     let run_dispatch = || crate::backup::boundary::with_history_admission(history_admission, run_dispatch);
+                                                                    let run_dispatch = || aft_engine::agent_child_env::managed_chat::with_route(managed_chat, run_dispatch);
                                                                    #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
                                                                    let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);
                                                                    #[cfg(any(test, all(unix, feature = "test-hooks")))]
