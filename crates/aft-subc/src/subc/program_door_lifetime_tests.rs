@@ -47,7 +47,7 @@ impl ConsentTransport for Transport {
                     record["elicitation_id"] = json!(ELICITATION_ID);
                     record["state"] = json!("answered");
                     record["answered_choice_id"] = json!(answer);
-                    record["metadata"] = json!({"answered_by": "user"});
+                    record["answered_by"] = json!("user");
                     Box::pin(async move { Ok(record) })
                 } else {
                     Box::pin(std::future::pending())
