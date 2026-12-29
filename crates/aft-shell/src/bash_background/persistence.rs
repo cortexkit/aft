@@ -457,6 +457,11 @@ pub struct PersistedTask {
     #[cfg(unix)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_door_results: Option<Vec<crate::local_secret::program_door::results::StartResult>>,
+    /// The AFT process that receives supervisor outcomes. Unlike `launch_owner`,
+    /// this stays in the record after the shell exits.
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_door_result_owner: Option<ProcessIdentity>,
     /// Absent in older task files. Approved sudo is direct host execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<String>,
@@ -823,6 +828,8 @@ impl PersistedTask {
             schema_version: SCHEMA_VERSION,
             #[cfg(unix)]
             program_door_results: None,
+            #[cfg(unix)]
+            program_door_result_owner: None,
             shell_call,
             shell_revision: 0,
             shell_fingerprint: None,
@@ -1062,6 +1069,8 @@ impl From<BashTaskRow> for PersistedTask {
             schema_version: SCHEMA_VERSION,
             #[cfg(unix)]
             program_door_results: None,
+            #[cfg(unix)]
+            program_door_result_owner: None,
             harness: Some(row.harness.clone()),
             shell_call: None,
             shell_revision: 0,

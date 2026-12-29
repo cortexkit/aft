@@ -132,10 +132,13 @@ fn saved_door_results(
     if allowed.is_empty() {
         return Some(allowed);
     }
-    let owned_here = metadata.launch_owner.as_ref().is_some_and(|owner| {
-        owner.pid == std::process::id()
-            && ProcessIdentity::of(owner.pid).is_some_and(|current| current.same_process(owner))
-    });
+    let owned_here = metadata
+        .program_door_result_owner
+        .as_ref()
+        .is_some_and(|owner| {
+            owner.pid == std::process::id()
+                && ProcessIdentity::of(owner.pid).is_some_and(|current| current.same_process(owner))
+        });
     let live = live_starts()
         .get(&paths.control_dir)
         .cloned()
@@ -407,6 +410,7 @@ impl BgTaskRegistry {
                 let mut file = control.open_new_file(&name)?;
                 let write = (|| {
                     file.write_all(&serde_json::to_vec(&record)?)?;
+                    state.metadata.program_door_result_owner = state.metadata.launch_owner.clone();
                     state
                         .metadata
                         .program_door_results
