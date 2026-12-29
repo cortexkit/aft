@@ -1549,7 +1549,7 @@ function moveDescription(ctx: PluginContext): string {
       ? "Backup capture is disabled by user config. "
       : "Creates an undo backup before moving. ";
   return (
-    `Move or rename a file. ${backupText}Creates parent directories for destination automatically\n` +
+    `Move or rename a single file. ${backupText}Creates parent directories for destination automatically\n` +
     "Note: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports."
   );
 }

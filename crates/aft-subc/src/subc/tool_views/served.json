@@ -179,7 +179,7 @@
           "type": "string"
         },
         "offset": {
-          "description": "Rows of shown results to skip; follow the next offset the reply names.",
+          "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
           "type": "integer",
           "minimum": 0,
           "maximum": 100000
@@ -216,7 +216,7 @@
           "maximum": 9007199254740991
         },
         "outputMode": {
-          "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+          "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
           "type": "string",
           "enum": [
             "screen",
@@ -2824,7 +2824,7 @@
       "schema": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
       "family": "read-side/bash_status",
       "record_schema": "aft/bash-status/1:1",
-      "template_revision": 2
+      "template_revision": 3
     },
     "tp2:bash_status:d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c:1": {
       "tool": "bash_status",
@@ -2880,7 +2880,7 @@
       "schema": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
       "family": "read-side/grep",
       "record_schema": "aft/grep/1:1",
-      "template_revision": 1
+      "template_revision": 2
     },
     "tp2:outline:264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf:1": {
       "tool": "outline",

@@ -1,0 +1,1 @@
+- The bash status output mode description now explains the raw output preview.

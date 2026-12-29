@@ -188,7 +188,7 @@ export function searchTools(ctx: PluginContext): Record<string, ToolDefinition> 
       ),
       offset: arg(
         optionalInt(0, 100000).describe(
-          "Rows of shown results to skip; follow the next offset the reply names.",
+          "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
         ),
       ),
     },

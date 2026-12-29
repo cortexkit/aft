@@ -529,7 +529,7 @@
         "type": "string"
       },
       "offset": {
-        "description": "Rows of shown results to skip; follow the next offset the reply names.",
+        "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
         "type": "integer",
         "minimum": 0,
         "maximum": 100000
@@ -1191,9 +1191,9 @@
       "path",
       "destination"
     ],
-    "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+    "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
     "description_parts": [
-      "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports."
+      "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports."
     ]
   },
   "safety": {
@@ -1263,7 +1263,7 @@
         "maximum": 9007199254740991
       },
       "outputMode": {
-        "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+        "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
         "type": "string",
         "enum": [
           "screen",

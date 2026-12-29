@@ -92,7 +92,7 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
         return Response::error(
             &req.id,
             "invalid_request",
-            format!("move_file: '{}' is a directory, not a file", file),
+            format!("'{}' is a folder, and this tool moves single files only. Rename a folder with `mv` in the shell. AFT can't undo that.", file),
         );
     }
 
@@ -361,6 +361,34 @@ mod tests {
     use std::io::{Error, ErrorKind};
     #[cfg(unix)]
     use std::path::Path;
+
+    #[test]
+    fn move_refuses_named_folder_with_shell_guidance() {
+        use super::*;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let source = root.join("named-folder");
+        fs::create_dir(&source).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(root.join("storage")),
+                ..Default::default()
+            },
+        );
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "move", "command": "move_file", "file": "named-folder", "destination": "renamed",
+        }))
+        .unwrap();
+        let result = handle_move_file(&req, &ctx);
+        assert!(!result.success, "{result:?}");
+        assert_eq!(result.data["code"], "invalid_request");
+        assert_eq!(result.data["message"], "'named-folder' is a folder, and this tool moves single files only. Rename a folder with `mv` in the shell. AFT can't undo that.");
+        assert!(source.is_dir());
+        assert!(!root.join("renamed").exists());
+    }
 
     #[test]
     fn move_preserves_a_save_after_backup() {

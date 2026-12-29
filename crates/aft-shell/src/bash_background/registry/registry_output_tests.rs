@@ -141,7 +141,10 @@ fn status_page_does_not_treat_a_growing_sample_as_terminal_for_masking() {
         true,
         Some(&mut sampled.source),
     );
-    assert!(shown.contains("ready") && shown.contains("withheld"), "{shown}");
+    assert!(
+        shown.contains("ready") && shown.contains(completion_preview::TRUNCATED_PREVIEW_WITHHELD),
+        "{shown}"
+    );
     for text in [shown.as_str(), display.as_deref().unwrap(), content.as_str()] {
         assert!(!text.contains("unfinished-value"), "{text}");
     }

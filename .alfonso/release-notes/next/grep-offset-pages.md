@@ -1,0 +1,1 @@
+- The grep offset description now explains how to page through Code Mode results.
