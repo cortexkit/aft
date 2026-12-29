@@ -111,18 +111,51 @@ fn record_at(
     }))
 }
 
-pub fn revoke(
+/// A withdrawal must reach the journal before the database commits. If the
+/// transaction fails, replaying the withdrawal only removes a saved grant.
+pub(super) fn revoke(
     conn: &Connection,
     table: GrantTable,
     id: &str,
-) -> rusqlite::Result<Option<CommittedLine>> {
-    record(conn, || Change::Revoke {
+) -> rusqlite::Result<Option<AuthorityCompaction>> {
+    let Some(CommittedLine { dir, line }) = record(conn, || Change::Revoke {
         table,
         id: id.to_owned(),
-    })
+    })?
+    else {
+        return Ok(None);
+    };
+    match files::append_revocation(&dir, &line) {
+        Ok(needs_compaction) => Ok(needs_compaction.then_some(AuthorityCompaction(dir))),
+        Err(error) => {
+            tracing::warn!(error = %error, "could not append to the database recovery journal");
+            Ok(None)
+        }
+    }
 }
 
-pub type Revocation<T> = (super::access_grant_rows::Revoke<T>, Option<CommittedLine>);
+/// Compact after the withdrawal commits, without holding the shared connection.
+#[must_use]
+pub struct AuthorityCompaction(PathBuf);
+
+impl AuthorityCompaction {
+    pub fn finish(self) {
+        if let Err(error) = files::compact_authority(&self.0) {
+            tracing::warn!(error = %error, "could not compact the database recovery journal");
+        }
+    }
+}
+
+pub fn finish_revocation(compaction: Option<AuthorityCompaction>) {
+    if let Some(compaction) = compaction {
+        compaction.finish();
+    }
+}
+
+pub type Revocation<T> = (
+    super::access_grant_rows::Revoke<T>,
+    Option<AuthorityCompaction>,
+);
 
 pub(super) fn revoke_grant<T>(
     conn: &Connection,
@@ -132,13 +165,13 @@ pub(super) fn revoke_grant<T>(
 ) -> rusqlite::Result<Revocation<T>> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let result = remove(&tx)?;
-    let journal = if matches!(result, super::access_grant_rows::Revoke::Revoked(_)) {
+    let compaction = if matches!(result, super::access_grant_rows::Revoke::Revoked(_)) {
         revoke(&tx, table, id)?
     } else {
         None
     };
     tx.commit()?;
-    Ok((result, journal))
+    Ok((result, compaction))
 }
 
 pub(super) fn claim(conn: &Connection, key: &AskKey) -> rusqlite::Result<Option<CommittedLine>> {

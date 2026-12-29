@@ -219,6 +219,54 @@ fn restored_database_reapplies_local_and_remote_folder_revokes_by_id() {
     }
 }
 
+#[test]
+fn restored_database_replays_a_withdrawal_even_when_its_commit_was_interrupted() {
+    provider(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let backup = dir.path().join("before.db");
+    let db = open(&path);
+    let id = program_grants::insert(
+        &db,
+        &program_grants::NewGrant {
+            project_root: dir.path(),
+            project_id: None,
+            worktrees: &[],
+            programs: &[dir.path().join("tool")],
+            card_ref: "card",
+            scope: &ScopeKey {
+                owner: "direct".into(),
+                scope_ref: "s".into(),
+                epoch: 1,
+            },
+            holder: &db::access_grant_rows::GrantHolder::Agent { agent_id: None },
+        },
+    )
+    .unwrap();
+    db.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+        .unwrap();
+
+    // Let the deletion succeed inside its transaction but force commit to fail.
+    db.execute_batch(
+        "CREATE TABLE block_commit (id TEXT REFERENCES program_grants(id)
+                      DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .unwrap();
+    db.execute("INSERT INTO block_commit VALUES (?1)", [&id])
+        .unwrap();
+    let error = program_grants::revoke(&db, &id).unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation)
+    );
+    assert!(program_grants::exists(&db, &id).unwrap());
+    drop(db);
+
+    fs::copy(&backup, &path).unwrap();
+    let db = reopen(&path);
+    assert!(!program_grants::exists(&db, &id).unwrap());
+}
+
 fn fixture_line(seq: i64, key: &str) -> Line {
     Line {
         seq,
@@ -388,7 +436,25 @@ fn a_full_journal_drops_used_answers_before_withdrawn_permissions() {
         at: 1,
         change: withdrawn("newest"),
     };
-    files::append(dir.path(), newest).unwrap();
+    assert!(files::append_revocation(dir.path(), &newest).unwrap());
+    let authority = dir.path().join(FILE_NAMES[2]);
+    assert_eq!(
+        fs::read_to_string(&authority)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .count(),
+        10_001
+    );
+    files::compact_authority(dir.path()).unwrap();
+    assert_eq!(
+        fs::read_to_string(authority)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .count(),
+        7_500
+    );
 
     let kept = files::read_at_start(dir.path());
     let ids: Vec<_> = kept

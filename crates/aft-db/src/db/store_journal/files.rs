@@ -52,18 +52,51 @@ pub(super) fn append(dir: &Path, line: Line) -> io::Result<()> {
             lines.push(line);
             *count = compact(dir, &mut lines)?;
         } else {
-            let mut file = open_append(&dir.join(AUTHORITY))?;
-            let first = *count == 0;
-            // Count the write even if syncing it fails: the record may be readable.
-            *count += 1;
-            write_line(&mut file, &line)?;
-            file.sync_all()?;
-            if first {
-                sync_parent(dir)?;
-            }
+            write_authority(dir, &line, count)?;
         }
         Ok(())
     }
+}
+
+pub(super) fn append_revocation(dir: &Path, line: &Line) -> io::Result<bool> {
+    let mut writer = AUTHORITY_WRITER.lock();
+    let count = writer
+        .entry(dir.to_owned())
+        .or_insert_with(|| read(&dir.join(AUTHORITY), &mut ReadHealth::default()).len());
+    write_authority(dir, line, count)?;
+    Ok(*count > AUTHORITY_LINES)
+}
+
+pub(super) fn compact_authority(dir: &Path) -> io::Result<()> {
+    let mut writer = AUTHORITY_WRITER.lock();
+    let Some(count) = writer
+        .get_mut(dir)
+        .filter(|count| **count > AUTHORITY_LINES)
+    else {
+        return Ok(());
+    };
+    let mut health = ReadHealth::default();
+    let mut lines = read(&dir.join(AUTHORITY), &mut health);
+    if health.unreadable {
+        return Err(io::Error::other(
+            "could not read authority journal for compaction",
+        ));
+    }
+    *count = compact(dir, &mut lines)?;
+    Ok(())
+}
+
+fn write_authority(dir: &Path, line: &Line, count: &mut usize) -> io::Result<()> {
+    let mut file = open_append(&dir.join(AUTHORITY))?;
+    let first = *count == 0;
+    // Count the write even if syncing it fails: the record may be readable.
+    *count += 1;
+    write_line(&mut file, line)?;
+    file.sync_all()?;
+    if first {
+        sync_parent(dir)?;
+    }
+    Ok(())
 }
 
 fn open_append(path: &Path) -> io::Result<File> {
