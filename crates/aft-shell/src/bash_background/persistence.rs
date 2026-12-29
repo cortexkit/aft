@@ -453,7 +453,7 @@ pub(super) fn sandbox_marker_present(paths: &TaskPaths) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedTask {
-    /// Present only on launches with a door. AFT folds in each supervisor's result.
+    /// Starts AFT allowed before handoff, with outcomes learned from the supervisor.
     #[cfg(unix)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_door_results: Option<Vec<crate::local_secret::program_door::results::StartResult>>,

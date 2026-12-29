@@ -1,6 +1,6 @@
 use super::super::helper::Connection;
 use super::client::FORWARDED;
-use super::results::{ResultSlot, StartOutcome, Visibility};
+use super::results::{ResultSlot, StartOutcome, StartResult, Visibility};
 use super::{
     check_directory, shown_call, Descriptors, End, OutsideEnvironment, ProgramIdentity, Reply,
     Start, Stop,
@@ -16,6 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const SUPERVISOR_ARG: &str = "__program-door-supervisor";
@@ -85,14 +86,20 @@ impl PreparedStart {
         &self.omitted
     }
 
-    pub(crate) fn prepare_result(&mut self, task: &str, start: &str) -> io::Result<ResultSlot> {
+    pub(crate) fn prepare_result(&mut self, task: &str, start: &str) -> io::Result<StartResult> {
         let storage = self
             .result_storage
             .as_ref()
             .ok_or(io::ErrorKind::NotFound)?;
         let slot = ResultSlot::new(storage, task, start, Visibility::OutsideSandbox)?;
-        self.call.result = Some(slot.clone());
-        Ok(slot)
+        self.call.result = Some(slot);
+        Ok(StartResult {
+            task_id: task.into(),
+            start_id: start.into(),
+            shown_call: self.call.shown.clone(),
+            visibility: Visibility::OutsideSandbox,
+            outcome: StartOutcome::OutcomeUnknown,
+        })
     }
 
     /// Path shown on the Always offer. Launchers may use this spelling to
@@ -176,6 +183,13 @@ pub(crate) struct Staged {
 }
 
 impl Staged {
+    pub(crate) fn receipt(&self) -> io::Result<Receipt> {
+        Ok(Receipt {
+            socket: self.control.try_clone()?,
+            outcome: Mutex::new(None),
+        })
+    }
+
     pub(crate) fn release(&mut self, notices: Vec<String>) -> io::Result<()> {
         // A complete, nonempty reply releases the gate. EOF or any partial
         // write leaves the supervisor unable to start the program.
@@ -192,6 +206,46 @@ impl Staged {
         std::thread::spawn(move || {
             ended(child.wait().ok());
         });
+    }
+}
+
+/// A terminal reply and the reaper can both observe the same byte. Neither
+/// needs to wait for the other, and the sandbox's client never gets this socket.
+pub(crate) struct Receipt {
+    socket: UnixStream,
+    outcome: Mutex<Option<StartOutcome>>,
+}
+
+impl Receipt {
+    pub(crate) fn outcome(&self) -> Option<StartOutcome> {
+        let mut outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        if outcome.is_some() {
+            return *outcome;
+        }
+        let mut byte = 0u8;
+        loop {
+            // SAFETY: the live socket is owned by this receipt, and byte holds
+            // one writable byte. Don't change the shared descriptor's flags.
+            let n = unsafe {
+                libc::recv(
+                    self.socket.as_raw_fd(),
+                    (&mut byte as *mut u8).cast(),
+                    1,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            *outcome = match (n, byte) {
+                (1, 1) => Some(StartOutcome::Executed),
+                (1, 2) => Some(StartOutcome::ApprovedNotExecuted),
+                (-1, _) => match io::Error::last_os_error().kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => None,
+                    _ => Some(StartOutcome::OutcomeUnknown),
+                },
+                _ => Some(StartOutcome::OutcomeUnknown),
+            };
+            return *outcome;
+        }
     }
 }
 
@@ -254,9 +308,9 @@ fn supervise_from_stdin() -> io::Result<()> {
     let Reply::Started { notices, .. } = super::read_reply(&control)? else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    drop(control);
     supervise(
         UnixStream::from(client),
+        control,
         call,
         notices,
         Descriptors {
@@ -287,14 +341,23 @@ fn wait_for_bootstrap(control: &UnixStream) -> io::Result<()> {
 
 fn supervise(
     mut client: UnixStream,
+    mut control: UnixStream,
     call: Call,
     notices: Vec<String>,
     descriptors: Descriptors,
 ) -> io::Result<()> {
-    let checkpoint = |outcome| {
+    let mut checkpoint = |outcome| {
         if let Some(slot) = &call.result {
             let _ = slot.write(&call.shown, outcome);
         }
+        // File evidence is for recovery only. The daemon that handed us this
+        // start learns the outcome on its private socket, before the client.
+        let byte = if outcome == StartOutcome::Executed {
+            1
+        } else {
+            2
+        };
+        let _ = control.write_all(&[byte]);
     };
     client.set_nonblocking(true)?;
     if !client_alive(&client) {

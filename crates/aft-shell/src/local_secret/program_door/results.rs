@@ -108,8 +108,17 @@ pub struct StartResult {
 
 impl StartResult {
     pub fn reply_line(&self) -> Option<String> {
-        (self.outcome == StartOutcome::Executed && self.visibility == Visibility::OutsideSandbox)
-            .then(|| format!("Ran outside the sandbox: `{}`.", self.shown_call))
+        if !valid_shown(&self.shown_call) || self.visibility == Visibility::Open {
+            return None;
+        }
+        let call = &self.shown_call;
+        match self.outcome {
+            StartOutcome::Executed => Some(format!("Ran outside the sandbox: `{call}`.")),
+            StartOutcome::ApprovedNotExecuted => None,
+            StartOutcome::OutcomeUnknown => Some(format!(
+                "AFT lost contact with `{call}`. Its result isn't known, and it may still run."
+            )),
+        }
     }
 }
 
@@ -196,7 +205,8 @@ impl ResultSlot {
         randomized_atomic_replace(&directory, name, &serde_json::to_vec(&record)?)
     }
 
-    pub(crate) fn read(&self) -> Option<StartResult> {
+    #[cfg(test)]
+    fn read(&self) -> Option<StartResult> {
         let directory = PinnedDir::open(&self.directory).ok()?;
         read_one(&directory, &self.task_id, &self.start_id)
             .filter(|r| r.visibility == self.visibility)

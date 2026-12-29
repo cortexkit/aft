@@ -39,6 +39,7 @@ pub use launch::with_decision_for_test;
 pub(crate) use launch::DoorLaunch;
 pub use shim_policy::should_ask;
 pub use shims::{dispatch_managed_gh, dispatch_shim};
+pub(crate) use supervisor::Receipt;
 pub use supervisor::{run_supervisor, PreparedStart, SUPERVISOR_ARG};
 pub use target::{check_directory, FileIdentity, ProgramIdentity};
 pub use wire::{

@@ -25,7 +25,7 @@ use crate::local_secret::helper::Connection;
 use crate::local_secret::program_door::results::{
     read_results, StartAudit, StartOutcome, StartResult,
 };
-use crate::local_secret::program_door::{OmittedNames, PreparedStart, SUPERVISOR_ARG};
+use crate::local_secret::program_door::{OmittedNames, PreparedStart, Receipt, SUPERVISOR_ARG};
 use crate::local_secret::refusal::SudoRefusal;
 use aft_base::pinned_dir::PinnedDir;
 use aft_base::process_identity::ProcessIdentity;
@@ -47,6 +47,8 @@ const PREFIX: &str = "door-start-";
 struct Record {
     process: ProcessIdentity,
     pgid: i32,
+    #[serde(skip)]
+    receipt: Option<Arc<Receipt>>,
     #[cfg(target_os = "linux")]
     unit: Option<String>,
 }
@@ -121,8 +123,35 @@ fn control(paths: &TaskPaths) -> io::Result<std::sync::Arc<PinnedDir>> {
     Ok(task.dirs.control)
 }
 
-fn saved_door_results(metadata: &PersistedTask, paths: &TaskPaths) -> Option<Vec<StartResult>> {
-    metadata.program_door_results.as_ref()?;
+fn saved_door_results(
+    metadata: &PersistedTask,
+    paths: &TaskPaths,
+    warn: bool,
+) -> Option<Vec<StartResult>> {
+    let mut allowed = metadata.program_door_results.clone()?;
+    if allowed.is_empty() {
+        return Some(allowed);
+    }
+    let owned_here = metadata.launch_owner.as_ref().is_some_and(|owner| {
+        owner.pid == std::process::id()
+            && ProcessIdentity::of(owner.pid).is_some_and(|current| current.same_process(owner))
+    });
+    let live = live_starts()
+        .get(&paths.control_dir)
+        .cloned()
+        .unwrap_or_default();
+    if owned_here || live.values().any(|entry| entry.receipt.is_some()) {
+        for start in &mut allowed {
+            if let Some(receipt) = live
+                .get(&start.start_id)
+                .and_then(|entry| entry.receipt.as_ref())
+            {
+                start.outcome = receipt.outcome().unwrap_or(StartOutcome::OutcomeUnknown);
+            }
+        }
+        return Some(allowed);
+    }
+
     let mut storage = super::super::persistence::task_store_root(&paths.session_dir)?;
     if metadata
         .harness
@@ -131,15 +160,41 @@ fn saved_door_results(metadata: &PersistedTask, paths: &TaskPaths) -> Option<Vec
     {
         storage = storage.parent().unwrap_or(storage);
     }
-    Some(read_results(storage, &paths.task_id))
+    let mut evidence: BTreeMap<_, _> = read_results(storage, &paths.task_id)
+        .into_iter()
+        .map(|record| (record.start_id.clone(), record))
+        .collect();
+    for start in &mut allowed {
+        start.outcome = match evidence.remove(&start.start_id) {
+            Some(result)
+                if start.task_id == result.task_id
+                    && start.shown_call == result.shown_call
+                    && start.visibility == result.visibility =>
+            {
+                result.outcome
+            }
+            _ => {
+                if warn {
+                    crate::slog_warn!(
+                        "program door: no matching supervisor result for an allowed start"
+                    );
+                }
+                StartOutcome::OutcomeUnknown
+            }
+        };
+    }
+    if warn && !evidence.is_empty() {
+        crate::slog_warn!("program door: ignoring results for starts AFT did not allow");
+    }
+    Some(allowed)
 }
 
 pub(super) fn restore_door_results(metadata: &mut PersistedTask, paths: &TaskPaths) -> bool {
-    let Some(results) = saved_door_results(metadata, paths) else {
+    let Some(results) = saved_door_results(metadata, paths, true) else {
         return false;
     };
-    // The result directory, not the general task JSON, is the evidence. Rebuild
-    // the mirror so a partial checkpoint cannot hide a start recovered from disk.
+    // The AFT record supplies the list of allowed starts; a supervisor result
+    // can settle one of them but cannot insert or remove a start.
     if metadata.program_door_results.as_deref().unwrap_or_default() == results.as_slice() {
         false
     } else {
@@ -152,27 +207,12 @@ pub(super) fn rendered_door_results(
     metadata: &PersistedTask,
     paths: Option<&TaskPaths>,
 ) -> Option<String> {
-    let results = paths.and_then(|paths| saved_door_results(metadata, paths));
+    let results = paths.and_then(|paths| saved_door_results(metadata, paths, false));
     let results = results
         .as_deref()
         .or(metadata.program_door_results.as_deref())?;
     let lines: Vec<_> = results.iter().filter_map(StartResult::reply_line).collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
-}
-
-fn merge_result(results: &mut Vec<StartResult>, result: StartResult) -> bool {
-    match results.binary_search_by(|prior| prior.start_id.cmp(&result.start_id)) {
-        Ok(index) => {
-            if results[index] != result {
-                crate::slog_warn!("program door: ignoring conflicting start result");
-            }
-            false
-        }
-        Err(index) => {
-            results.insert(index, result);
-            true
-        }
-    }
 }
 
 pub(super) fn recover_door_starts(metadata: &PersistedTask, paths: &TaskPaths) {
@@ -275,7 +315,7 @@ impl BgTaskRegistry {
         let number = format!("{:016x}", u64::from_ne_bytes(random));
         let name = std::ffi::OsString::from(format!("{PREFIX}{number}"));
         let program = start.program().to_owned();
-        let result = start.prepare_result(&task.paths.task_id, &number)?;
+        let allowed = start.prepare_result(&task.paths.task_id, &number)?;
         let omitted_names = start.omitted().to_vec();
         #[cfg(not(feature = "test-support"))]
         let executable = crate::pinned_executable::path()?;
@@ -329,6 +369,7 @@ impl BgTaskRegistry {
         let mut command = Command::new(executable);
         command.args(args);
         let mut staged = start.stage(connection, command)?;
+        let receipt = Arc::new(staged.receipt()?);
         let process = ProcessIdentity::of(staged.pid).ok_or(io::ErrorKind::NotFound)?;
         let pgid = i32::try_from(staged.pid).map_err(io::Error::other)?;
         if !super::super::process::is_running_in_group(&process, pgid) {
@@ -337,6 +378,7 @@ impl BgTaskRegistry {
         let record = Record {
             process,
             pgid,
+            receipt: Some(receipt.clone()),
             #[cfg(target_os = "linux")]
             unit: scope_launch
                 .as_ref()
@@ -351,7 +393,8 @@ impl BgTaskRegistry {
         {
             // Stop publishes Killing under this lock before inspecting the
             // records. The exit marker catches a shell the watchdog hasn't reaped.
-            let state = task.lock_state().map_err(|_| io::ErrorKind::Other)?;
+            let mut db = super::DeferredDbWrites::new(self, task);
+            let mut state = task.lock_state().map_err(|_| io::ErrorKind::Other)?;
             if !matches!(
                 state.metadata.status,
                 BgTaskStatus::Starting | BgTaskStatus::Running
@@ -364,8 +407,31 @@ impl BgTaskRegistry {
                 let mut file = control.open_new_file(&name)?;
                 let write = (|| {
                     file.write_all(&serde_json::to_vec(&record)?)?;
+                    state
+                        .metadata
+                        .program_door_results
+                        .get_or_insert_with(Vec::new)
+                        .push(allowed);
+                    if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
+                        if let Some(starts) = &mut state.metadata.program_door_results {
+                            starts.pop();
+                        }
+                        return Err(error);
+                    }
                     remember(&task.paths, number.clone(), record);
-                    staged.release(omitted.notices(&program, &omitted_names))
+                    if let Err(error) = staged.release(omitted.notices(&program, &omitted_names)) {
+                        if let Some(start) = state
+                            .metadata
+                            .program_door_results
+                            .as_mut()
+                            .and_then(|starts| starts.last_mut())
+                        {
+                            start.outcome = StartOutcome::ApprovedNotExecuted;
+                        }
+                        let _ = self.persist_task_locked(task, &state.metadata, &mut db);
+                        return Err(error);
+                    }
+                    Ok(())
                 })();
                 if write.is_err() {
                     forget(&task.paths.control_dir, &number);
@@ -377,16 +443,9 @@ impl BgTaskRegistry {
         let registry = self.clone();
         let task = task.clone();
         staged.reap(move |status| {
-            let result = result.read();
-            audit.settle(
-                &program,
-                result
-                    .as_ref()
-                    .map_or(StartOutcome::OutcomeUnknown, |r| r.outcome),
-            );
-            if let Some(result) = result {
-                registry.save_door_result(&task, result);
-            }
+            let outcome = receipt.outcome().unwrap_or(StartOutcome::OutcomeUnknown);
+            audit.settle(&program, outcome);
+            registry.save_door_result(&task, &number, outcome);
             if status.is_some() {
                 forget(control.path(), &number);
                 let _ = control.remove_file(&name);
@@ -395,16 +454,18 @@ impl BgTaskRegistry {
         Ok(())
     }
 
-    fn save_door_result(&self, task: &BgTask, result: StartResult) {
+    fn save_door_result(&self, task: &BgTask, start_id: &str, outcome: StartOutcome) {
         let mut db = super::DeferredDbWrites::new(self, task);
         let Ok(mut state) = task.lock_state() else {
             return;
         };
-        let results = state
+        let start = state
             .metadata
             .program_door_results
-            .get_or_insert_with(Vec::new);
-        if merge_result(results, result) {
+            .as_mut()
+            .and_then(|starts| starts.iter_mut().find(|start| start.start_id == start_id));
+        if let Some(start) = start.filter(|start| start.outcome != outcome) {
+            start.outcome = outcome;
             if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
                 crate::slog_warn!("program door: could not checkpoint start result: {error}");
             }
@@ -509,7 +570,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn program_door_results_replay_recovers_a_start_the_old_process_never_checkpointed() {
+    fn program_door_results_replay_keeps_allowed_starts_when_files_are_missing_corrupt_or_unexpected(
+    ) {
         use super::super::super::persistence::{allocate_task_layout, read_task_at, write_task_at};
         use crate::local_secret::program_door::results::{ResultSlot, Visibility};
         let storage = tempfile::tempdir().unwrap();
@@ -528,29 +590,46 @@ mod tests {
             false,
         );
         metadata.harness = Some("opencode".into());
-        metadata.program_door_results = Some(Vec::new());
+        let allowed = |start_id: &str, shown: &str| StartResult {
+            task_id: id.clone(),
+            start_id: start_id.into(),
+            shown_call: shown.into(),
+            outcome: StartOutcome::OutcomeUnknown,
+            visibility: Visibility::OutsideSandbox,
+        };
+        metadata.program_door_results = Some(vec![
+            allowed("0000000000000001", "added-cli deploy"),
+            allowed("0000000000000002", "added-cli missing"),
+            allowed("0000000000000003", "added-cli corrupt"),
+        ]);
         metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
         write_task_at(&task, &metadata).unwrap();
         ResultSlot::new(root, &id, "0000000000000001", Visibility::OutsideSandbox)
             .unwrap()
             .write("added-cli deploy", StartOutcome::Executed)
             .unwrap();
-        assert!(read_task_at(&task)
+        ResultSlot::new(root, &id, "0000000000000004", Visibility::OutsideSandbox)
             .unwrap()
-            .program_door_results
-            .unwrap()
-            .is_empty());
+            .write("added-cli forged", StartOutcome::Executed)
+            .unwrap();
+        let results = root.join("door-results").join(&id);
+        std::fs::write(results.join("0000000000000002"), "{}").unwrap();
+        std::fs::remove_file(results.join("0000000000000002")).unwrap();
+        std::fs::write(results.join("0000000000000003"), "{").unwrap();
 
         let registry = BgTaskRegistry::default();
         registry
             .rehydrate_resolved_task(metadata, task.paths.clone(), "replayed-session")
             .unwrap();
         let records = read_task_at(&task).unwrap().program_door_results.unwrap();
-        assert_eq!(records.len(), 1);
+        assert_eq!(records.len(), 3);
         assert_eq!(
             records[0].reply_line().as_deref(),
             Some("Ran outside the sandbox: `added-cli deploy`.")
         );
+        for (record, label) in records[1..].iter().zip(["missing", "corrupt"]) {
+            assert_eq!(record.reply_line().unwrap(), format!("AFT lost contact with `added-cli {label}`. Its result isn't known, and it may still run."));
+        }
     }
 
     #[test]
@@ -584,6 +663,7 @@ mod tests {
         let valid = Record {
             process: birth.clone(),
             pgid,
+            receipt: None,
             #[cfg(target_os = "linux")]
             unit: None,
         };
@@ -598,6 +678,7 @@ mod tests {
             process: ProcessIdentity::of(std::process::id()).unwrap(),
             // SAFETY: this reads the group of the test process without signalling it.
             pgid: unsafe { libc::getpgrp() },
+            receipt: None,
             ..valid.clone()
         };
         let write = |number: &str, record: &Record| {
@@ -637,6 +718,7 @@ mod tests {
             &Record {
                 process: ProcessIdentity::of(unrelated.id()).unwrap(),
                 pgid: unrelated.id() as i32,
+                receipt: None,
                 #[cfg(target_os = "linux")]
                 unit: None,
             },

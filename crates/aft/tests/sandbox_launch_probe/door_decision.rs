@@ -8,7 +8,7 @@ use aft::local_secret::program_door::decision::{
 };
 use aft::local_secret::program_door::queue;
 use aft::local_secret::program_door::results::{
-    read_results, OnceReport, ResultSlot, StartOutcome, Visibility,
+    read_results, OnceReport, ResultSlot, StartOutcome, StartResult, Visibility,
 };
 use aft_base::project_permission::ProjectLookup;
 use std::collections::HashMap;
@@ -316,7 +316,7 @@ fn native_program_door_queue_reports_each_run_once_not_the_shell_exit() {
         let (card, answer) = pending.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(card.command, format!("added-cli {argument}"));
         if replaced {
-            f.executable("added-cli", "printf 'new-outside:%s\\n' \"$1\"; exit 31");
+            f.executable("added-cli", "printf 'new-outside:%s\\n' \"$1\"; while [ ! -e go ]; do /bin/sleep .02; done; exit 31");
         }
         let reports = reports.clone();
         answer
@@ -330,6 +330,32 @@ fn native_program_door_queue_reports_each_run_once_not_the_shell_exit() {
             .unwrap();
     }
     drop(reports);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut third = loop {
+        if let Some(result) = read_results(&f.storage, &id)
+            .into_iter()
+            .find(|r| r.shown_call == "added-cli three")
+        {
+            break result;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "third supervisor didn't publish a result"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The supervisor hasn't exited, so AFT has not yet sent its report. An
+    // altered disk result still cannot change what the supervisor tells AFT.
+    third.outcome = StartOutcome::ApprovedNotExecuted;
+    fs::write(
+        f.storage
+            .join("door-results")
+            .join(&id)
+            .join(&third.start_id),
+        serde_json::to_vec(&third).unwrap(),
+    )
+    .unwrap();
+    fs::write(f.project.join("go"), "").unwrap();
     let output = f.finish(&id);
     assert!(
         output.contains("outside:one") && output.contains("new-outside:three"),
@@ -353,10 +379,20 @@ fn native_program_door_queue_reports_each_run_once_not_the_shell_exit() {
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     ));
     assert_eq!(read_results(&f.storage, &id).len(), 3);
+    let snapshot = f
+        .ctx
+        .bash_background()
+        .status(&id, SESSION, Some(&f.project), Some(&f.storage), 16384)
+        .unwrap();
+    let note = snapshot.program_door_result_note.unwrap();
+    assert!(
+        note.contains("Ran outside the sandbox: `added-cli three`."),
+        "{note}"
+    );
 }
 
 #[test]
-fn native_program_door_results_are_closed_to_shells_with_and_without_a_door() {
+fn native_program_door_results_follow_the_backend_fence_with_and_without_a_door() {
     skip_if_landlock_absent!();
     let f = fixture();
     f.executable("added-cli", "printf 'outside ran\\n'");
@@ -382,37 +418,124 @@ fn native_program_door_results_are_closed_to_shells_with_and_without_a_door() {
         dirs[1].clone(),
         format!("/proc/self/root{}", dirs[0]),
     ];
-    let probe = format!(
-        "for dir in {}; do \
-          if /bin/cat \"$dir/{start}\" >/dev/null 2>&1; then exit 31; fi; \
-          if (printf modified >> \"$dir/{start}\") 2>/dev/null; then exit 32; fi; \
-          if (printf new > \"$dir/new\") 2>/dev/null; then exit 33; fi; \
-          if /bin/mv -f replacement \"$dir/{start}\" 2>/dev/null; then exit 34; fi; \
-        done; printf 'results closed\\n'",
-        dirs.join(" ")
-    );
+    #[cfg(target_os = "linux")]
+    let direct_landlock = {
+        let output = Command::new(&f.binary)
+            .args(["sandbox-launch", "--support"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let support: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        support["backend"] == "landlock"
+    };
+    #[cfg(not(target_os = "linux"))]
+    let direct_landlock = false;
+    let original = fs::read(dir.join(start)).unwrap();
     for level in [
         SandboxMode::Credentials,
         SandboxMode::Standard,
         SandboxMode::Strict,
     ] {
+        // Without bubblewrap, the two permissive Landlock profiles give broad
+        // writes. Both still deny reading these results.
+        let writable = usize::from(direct_landlock && level != SandboxMode::Strict);
+        let probe = format!(
+        "i=0; for dir in {}; do \
+          if /bin/cat \"$dir/{start}\" >/dev/null 2>&1; then exit 31; fi; \
+          i=$((i + 1)); if [ {writable} -eq 1 ] && [ \"$i\" -ne 1 ]; then continue; fi; \
+          r=0; (printf modified >> \"$dir/{start}\") 2>/dev/null && r=1; [ \"$r\" -eq {writable} ] || exit 32; \
+          r=0; (printf new > \"$dir/new\") 2>/dev/null && r=1; [ \"$r\" -eq {writable} ] || exit 33; \
+          /bin/cp replacement probe-copy || exit 35; \
+          r=0; /bin/mv -f probe-copy \"$dir/{start}\" 2>/dev/null && r=1; [ \"$r\" -eq {writable} ] || exit 34; \
+          r=0; /bin/rm \"$dir/{start}\" 2>/dev/null && r=1; [ \"$r\" -eq {writable} ] || exit 36; \
+        done; printf 'result fence checked\\n'",
+        dirs.join(" ")
+        );
         f.ctx.update_config(|cfg| cfg.sandbox.profile.head = level);
         let (id, _) = f.launch(&probe, None);
-        assert!(f.finish(&id).contains("results closed"), "{level:?}");
+        assert!(f.finish(&id).contains("result fence checked"), "{level:?}");
+        fs::write(dir.join(start), &original).unwrap();
         let state = State::new(&f);
         let handler = decision(&f, state, SandboxEscape::Allow, Default::default(), |_| {
             panic!("allow filed a card")
         });
         let (id, _) = f.launch(&format!("added-cli probe && {{ {probe}; }}"), Some(handler));
-        assert!(f.finish(&id).contains("results closed"), "{level:?}");
+        assert!(f.finish(&id).contains("result fence checked"), "{level:?}");
         let results = read_results(&f.storage, &id);
         assert_eq!(results.len(), 1, "{level:?}");
         assert_eq!(results[0].outcome, StartOutcome::Executed);
+        fs::write(dir.join(start), &original).unwrap();
     }
     assert_eq!(
         read_results(&f.storage, task)[0].shown_call,
         "added-cli old"
     );
+    if direct_landlock {
+        check_landlock_result_recovery(&f);
+    }
+}
+
+fn check_landlock_result_recovery(f: &Fixture) {
+    use bash_background::persistence::{allocate_task_layout, write_task_at, PersistedTask};
+    let task = allocate_task_layout(&f.storage, SESSION).unwrap();
+    let id = &task.paths.task_id;
+    let mut metadata = PersistedTask::starting(
+        id.clone(),
+        SESSION.into(),
+        "true".into(),
+        f.project.clone(),
+        Some(f.project.clone()),
+        None,
+        false,
+        false,
+    );
+    metadata.mark_terminal(bash_background::BgTaskStatus::Completed, Some(0), None);
+    let row = |start: &str, shown: &str| StartResult {
+        task_id: id.clone(),
+        start_id: start.into(),
+        shown_call: shown.into(),
+        outcome: StartOutcome::Executed,
+        visibility: Visibility::OutsideSandbox,
+    };
+    let keep = row("0000000000000001", "added-cli keep");
+    let remove = row("0000000000000002", "added-cli removed");
+    let garble = row("0000000000000003", "added-cli garbled");
+    let extra = row("0000000000000004", "added-cli forged");
+    for record in [&keep, &remove, &garble] {
+        ResultSlot::new(&f.storage, id, &record.start_id, record.visibility)
+            .unwrap()
+            .write(&record.shown_call, record.outcome)
+            .unwrap();
+    }
+    metadata.program_door_results = Some(vec![keep, remove.clone(), garble.clone()]);
+    write_task_at(&task, &metadata).unwrap();
+    fs::write(
+        f.project.join("forged-result"),
+        serde_json::to_vec(&extra).unwrap(),
+    )
+    .unwrap();
+    let dir = f.storage.join("door-results").join(id);
+    let script = format!(
+        "/bin/rm {} && printf '{{' > {} && /bin/cp forged-result {}",
+        shell_path(&dir.join(remove.start_id)),
+        shell_path(&dir.join(garble.start_id)),
+        shell_path(&dir.join(extra.start_id))
+    );
+    f.ctx
+        .update_config(|cfg| cfg.sandbox.profile.head = SandboxMode::Credentials);
+    let (writer, _) = f.launch(&script, None);
+    f.finish(&writer);
+    let recovered = aft::bash_background::BgTaskRegistry::default();
+    let snapshot = recovered
+        .terminal_status_from_disk(id, SESSION, Some(&f.project), &f.storage)
+        .unwrap()
+        .0;
+    let note = snapshot.program_door_result_note.unwrap();
+    assert_eq!(note, concat!(
+        "Ran outside the sandbox: `added-cli keep`.\n",
+        "AFT lost contact with `added-cli removed`. Its result isn't known, and it may still run.\n",
+        "AFT lost contact with `added-cli garbled`. Its result isn't known, and it may still run."
+    ));
 }
 
 #[test]
