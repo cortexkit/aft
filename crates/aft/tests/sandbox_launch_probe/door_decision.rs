@@ -6,6 +6,7 @@ use aft::local_secret::program_door::decision::{
     BashCardFields, CallKey, Card, CardAnswer, Classification, ClassificationResult, DecisionStep,
     Execution, NegativeAnswer, Resolution,
 };
+use aft::local_secret::program_door::queue;
 use aft_base::project_permission::ProjectLookup;
 use std::collections::HashMap;
 
@@ -162,6 +163,235 @@ fn once(_: &Card) -> CardAnswer {
     CardAnswer::RunOnce {
         elicitation_id: "el_once".into(),
     }
+}
+
+type Question = (Card, tokio::sync::oneshot::Sender<CardAnswer>);
+
+fn queued_decision(
+    f: &Fixture,
+    env: &HashMap<String, String>,
+) -> (
+    Decision,
+    std::sync::mpsc::Receiver<Question>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    let (questions, pending) = std::sync::mpsc::channel::<Question>();
+    let (received, arrivals) = std::sync::mpsc::channel();
+    let revoke_gate = Arc::new(aft_engine::late_result_bus::grant_revokes::Gate::default());
+    let reader = revoke_gate.start_for_test();
+    revoke_gate.drain_for_test();
+    let ask: queue::Ask = Arc::new(move |card, mut slot| {
+        let questions = questions.clone();
+        Box::pin(async move {
+            assert!(slot.filed());
+            let (send, receive) = tokio::sync::oneshot::channel();
+            questions.send((card, send)).unwrap();
+            receive.await.unwrap_or(CardAnswer::Unavailable)
+        })
+    });
+    let closed = f._root.path().join("closed").canonicalize().unwrap();
+    let inputs = queue::Inputs {
+        environment: door::EnvironmentSources::from_settings(
+            std::ffi::OsStr::new("/usr/bin:/bin"),
+            &HashMap::new(),
+            env.iter()
+                .map(|(k, v)| (k.into(), Some(v.into())))
+                .collect(),
+        ),
+        policies: f.ctx.config().sandbox.programs.clone(),
+        home: f._root.path().join("fake-home"),
+        closed_to_escapes: Vec::new(),
+        sandbox_closes: Arc::new(move |path| path.canonicalize().is_ok_and(|path| path == closed)),
+        grants: Some(queue::GrantContext {
+            db: Arc::new(DbMutex::new(
+                db::open(&f.storage.join("queue-grants.db")).unwrap(),
+            )),
+            revoke_gate,
+            project_root: f.project.clone(),
+            project: ProjectLookup::Resolved {
+                id: None,
+                worktree_of: None,
+                index: Default::default(),
+            },
+        }),
+        escape: SandboxEscape::Ask,
+        shell: "/bin/bash".into(),
+        level: SandboxMode::Strict,
+        background: true,
+        description: None,
+        test_supervisor: Some(f.binary.clone()),
+    };
+    let decision = queue::decision(f.ctx.bash_background(), inputs, ask);
+    let observe: Decision = Arc::new(move |start, connection| {
+        let _keep_reader = &reader;
+        let _ = received.send(());
+        decision(start, connection)
+    });
+    (observe, pending, arrivals)
+}
+
+#[test]
+fn native_program_door_queue_always_starts_eight_clients_with_one_card() {
+    skip_if_landlock_absent!();
+    let f = fixture();
+    let closed = shell_path(&f._root.path().join("closed"));
+    f.executable(
+        "added-cli",
+        &format!("/bin/cat {closed} && printf ':outside\\n'"),
+    );
+    let (decision, pending, arrivals) = queued_decision(&f, &HashMap::new());
+    let (id, _) = f.launch(
+        "for i in 1 2 3 4 5 6 7 8; do added-cli deploy </dev/null & done; wait",
+        Some(decision),
+    );
+    for _ in 0..8 {
+        arrivals.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let (card, answer) = pending.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(card.command, "added-cli deploy");
+    assert!(card.always.is_some());
+    assert_eq!(
+        f.ctx
+            .bash_background()
+            .program_door_wait(&id, SESSION)
+            .unwrap()
+            .line,
+        "Waiting for the person to allow `added-cli deploy`."
+    );
+    assert!(pending.try_recv().is_err());
+    answer
+        .send(CardAnswer::Always {
+            elicitation_id: "el_eight".into(),
+            include_worktrees: false,
+        })
+        .ok()
+        .unwrap();
+    let output = f.finish(&id);
+    assert_eq!(output.matches(":outside").count(), 8, "{output}");
+    assert_eq!(output.matches("login fixture").count(), 8, "{output}");
+    assert!(pending.try_recv().is_err());
+}
+
+#[test]
+fn native_program_door_queue_remembers_only_the_checked_declined_call() {
+    skip_if_landlock_absent!();
+    let f = fixture();
+    f.executable("aws", "printf 'unexpected start\\n'");
+    fs::create_dir(f.project.join("other")).unwrap();
+    let env = HashMap::from([
+        (
+            "AWS_CONFIG_FILE".into(),
+            f._root.path().join("closed").to_string_lossy().into_owned(),
+        ),
+        ("AWS_PROFILE".into(), "initial".into()),
+    ]);
+    let (decision, questions, arrivals) = queued_decision(&f, &env);
+    let (id, _) = f.launch_with_env(
+        "\
+        aws s3 </dev/null & aws s3 </dev/null & wait; aws s3; \
+        AWS_PROFILE=other aws s3; (unset AWS_PROFILE; aws s3); (cd other; aws s3); true",
+        Some(decision),
+        env,
+    );
+    for _ in 0..2 {
+        arrivals.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let mut asked = Vec::new();
+    for _ in 0..4 {
+        let (card, answer) = questions.recv_timeout(Duration::from_secs(5)).unwrap();
+        asked.push((card.command, card.cwd));
+        answer
+            .send(CardAnswer::Negative(NegativeAnswer::Declined))
+            .ok()
+            .unwrap();
+    }
+    let output = f.finish(&id);
+    assert_eq!(
+        output.matches("The person declined to run").count(),
+        6,
+        "{output}"
+    );
+    assert!(!output.contains("unexpected start"), "{output}");
+    assert!(asked[0].0.contains("AWS_PROFILE=initial"));
+    assert!(asked[1].0.contains("AWS_PROFILE=other"));
+    assert!(!asked[2].0.contains("AWS_PROFILE="));
+    assert_eq!(asked[0].0, asked[3].0);
+    assert!(asked[3].1.ends_with("other"));
+    assert!(questions.try_recv().is_err());
+}
+
+#[test]
+fn native_program_door_queue_refuses_overflow_without_blocking_inside() {
+    skip_if_landlock_absent!();
+    let f = fixture();
+    f.executable("added-cli", "printf 'unexpected start\\n'");
+    f.executable("aws", "printf 'inside now\\n'");
+    let (decision, questions, arrivals) = queued_decision(&f, &HashMap::new());
+    let (id, _) = f.launch(
+        "\
+        for ((i=0;i<18;i++)); do added-cli deploy </dev/null & done; \
+        AWS_ACCESS_KEY_ID=fixture aws s3; wait",
+        Some(decision),
+    );
+    for _ in 0..18 {
+        arrivals.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let (_, answer) = questions.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = f
+            .ctx
+            .bash_background()
+            .status(&id, SESSION, Some(&f.project), Some(&f.storage), 16384)
+            .unwrap()
+            .output_preview;
+        if output.contains(queue::QUEUE_FULL) && output.contains("inside now") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{output}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    answer
+        .send(CardAnswer::Negative(NegativeAnswer::Declined))
+        .ok()
+        .unwrap();
+    let output = f.finish(&id);
+    assert_eq!(output.matches(queue::QUEUE_FULL).count(), 1, "{output}");
+    assert_eq!(
+        output.matches("The person declined to run").count(),
+        17,
+        "{output}"
+    );
+    assert!(!output.contains("unexpected start"), "{output}");
+    assert!(questions.try_recv().is_err());
+}
+
+#[test]
+fn native_program_door_queue_discards_a_late_yes_after_client_disappears() {
+    skip_if_landlock_absent!();
+    let f = fixture();
+    f.executable("added-cli", "printf 'unexpected start\\n'");
+    let (decision, questions, _) = queued_decision(&f, &HashMap::new());
+    let (id, _) = f.launch(
+        "\
+        added-cli vanished </dev/null & client=$!; \
+        while [ ! -e cancel ]; do /bin/sleep .02; done; \
+        kill -KILL \"$client\"; wait \"$client\"; added-cli next; true",
+        Some(decision),
+    );
+    let (_, late) = questions.recv_timeout(Duration::from_secs(5)).unwrap();
+    fs::write(f.project.join("cancel"), "").unwrap();
+    let (card, next) = questions.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(card.command, "added-cli next");
+    assert!(late
+        .send(CardAnswer::RunOnce {
+            elicitation_id: "late".into()
+        })
+        .is_err());
+    next.send(CardAnswer::Negative(NegativeAnswer::Declined))
+        .ok()
+        .unwrap();
+    assert!(!f.finish(&id).contains("unexpected start"));
 }
 
 #[test]

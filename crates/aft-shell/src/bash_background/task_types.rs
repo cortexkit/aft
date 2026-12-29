@@ -226,6 +226,7 @@ pub(super) struct TerminalNotification {
 
 pub struct BgTaskState {
     pub(super) awaited_runtime: awaited_work::Runtime,
+    pub(super) program_door_wait: Option<ProgramDoorWait>,
     pub(crate) metadata: PersistedTask,
     pub(super) display_text_cache: std::cell::RefCell<Option<Box<CachedTaskDisplayText>>>,
     /// Latest pre-acceptance progress. Only queue timing is saved in metadata.

@@ -12,8 +12,12 @@ mod garbage_collection;
 mod kill;
 mod launch;
 mod pipe_tail;
+mod program_door_wait;
 #[cfg(unix)]
 mod program_starts;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use program_door_wait::OpenProgramDoorWait;
+pub use program_door_wait::ProgramDoorWait;
 #[cfg(all(unix, feature = "test-support"))]
 pub use program_starts::with_supervisor_for_test;
 #[cfg(unix)]

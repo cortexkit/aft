@@ -28,6 +28,7 @@ impl DoorLaunch {
         self,
         plan: &mut SpawnPlan,
         task: &crate::bash_background::persistence::ResolvedTask,
+        session_id: &str,
         cwd: &Path,
         env: &HashMap<String, String>,
     ) -> io::Result<Option<TaskDoor>> {
@@ -50,8 +51,10 @@ impl DoorLaunch {
             programs: programs.clone(),
             policies: self.policies.clone(),
             task_id: Arc::from(task.paths.task_id.as_str()),
+            session_id: Arc::from(session_id),
             scopes,
             command_names: command_names.clone(),
+            queue: Arc::new(super::queue::CommandQueue::default()),
         };
         let listener =
             self.eligible

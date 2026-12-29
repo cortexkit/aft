@@ -13,7 +13,7 @@ use aft_db::asked_programs::{self, Broad, LoginDecision};
 use aft_db::db::door_grants::{self, NewGrant};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -42,6 +42,33 @@ pub struct CallKey {
     arguments: Vec<OsString>,
     folder: (u64, u64),
     assignments: Vec<(String, OsString)>,
+}
+
+impl CallKey {
+    /// Also used by sudo consent: remembered answers compare the directory
+    /// and real assignments, not their displayed paths or redacted values.
+    pub fn checked<'a>(
+        request: &Request,
+        directory: BorrowedFd<'_>,
+        assignments: impl IntoIterator<Item = (&'a str, &'a OsStr)>,
+    ) -> Result<Self, Stop> {
+        let program = request.program();
+        let directory = check_directory(program, request.working_directory(), directory)?;
+        let folder = directory.metadata().map_err(|_| Stop::Line {
+            line: super::target::directory_line(program),
+        })?;
+        let mut assignments: Vec<_> = assignments
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        assignments.sort_unstable();
+        Ok(Self {
+            program: program.into(),
+            arguments: request.arguments().map(OsStr::to_owned).collect(),
+            folder: (folder.dev(), folder.ino()),
+            assignments,
+        })
+    }
 }
 
 pub struct Candidate {
@@ -120,23 +147,14 @@ impl Classification<'_> {
         let prepared = (|| {
             let shown =
                 shown_call(request, outside.assignments()).map_err(|e| e.reason(request))?;
-            let directory =
-                check_directory(program, cwd, start.descriptors.working_directory.as_fd())?;
-            let folder = directory.metadata().map_err(|_| Stop::Line {
-                line: super::target::directory_line(program),
-            })?;
+            let key = CallKey::checked(
+                request,
+                start.descriptors.working_directory.as_fd(),
+                outside.assignments(),
+            )?;
             if let Some(reason) = closed_argument(request, self.closed_to_escapes) {
                 return Err(reason);
             }
-            let key = CallKey {
-                program: program.into(),
-                arguments: request.arguments().map(OsStr::to_owned).collect(),
-                folder: (folder.dev(), folder.ino()),
-                assignments: outside
-                    .assignments()
-                    .map(|(k, v)| (k.into(), v.into()))
-                    .collect(),
-            };
             Ok((key, shown))
         })();
         match prepared {
@@ -190,6 +208,7 @@ pub struct BashCardFields<'a> {
 
 /// Only display-safe text crosses into the card adapter. The pending start
 /// owns the real argv, environment and the executable identity instead.
+#[derive(Clone)]
 pub struct Card {
     pub command: String,
     pub cwd: PathBuf,

@@ -726,6 +726,14 @@ pub fn handle_deferred_yieldable(
                     let mut response = watch.reply(&thread_id, snapshot, waited);
                     if terminal {
                         response.notices.terminal_watch = completion_hold.clone();
+                    } else if let Some(wait) = watch
+                        .registry
+                        .program_door_wait(&watch.task_id, &watch.session)
+                    {
+                        super::bash_orchestrate::append_program_door_wait(
+                            &mut response,
+                            &wait.line,
+                        );
                     }
                     response
                 };
