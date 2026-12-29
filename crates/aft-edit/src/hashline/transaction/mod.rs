@@ -1038,7 +1038,8 @@ fn execute_mv(
                         fs::write(&mv.dest_canonical, b"partial")?;
                         return Err(io::Error::other("injected write and restore failure"));
                     }
-                    durable_write(&mv.dest_canonical, &mv.final_bytes)
+                    crate::edit::atomic_write_renamed(&mv.dest_canonical, &mv.final_bytes)
+                        .map(|outcome| outcome.warnings)
                 },
             )
         } else {
